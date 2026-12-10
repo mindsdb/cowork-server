@@ -2,6 +2,41 @@ class StateConflict(ValueError):
     """A well-formed request that the target's current state does not allow."""
 
 
+class EngineRecordsDeleted(StateConflict):
+    """Code's refusal to resume or continue a Factory Codex agent whose records were deleted
+    (``cowork.factory.records_delete.refuse_deleted_engine_thread``), and the Factory's refusal to give such an
+    agent its branch back (``cowork.factory.branch_worktrees.reacquire``)."""
+
+    #: The ``X-MindsHub-Error-Code`` the coding routes answer with, so the window words it in its own language.
+    code = "records_deleted"
+
+    #: Its only message, a fixed text that a route can answer without reading the exception.
+    message = "This agent's records were deleted, so it can't continue. Start a new agent."
+
+    def __init__(self, message: str = message) -> None:
+        super().__init__(message)
+
+
+class CardNoLongerPending(KeyError):
+    """Code's saved card is not the one a broker is closing, so Code records no close.
+
+    A broker has already replied to the engine when its ``on_close`` raises this.
+    """
+
+
+class UnconfirmedCancellation(RuntimeError):
+    """The local turn accepted its cancellation but delivery could not be confirmed.
+
+    ``turn_ended_under_stop`` is the flag a confirmed Stop reports
+    (``cowork.coding.service_turns.StoppedTurn``), so the cancel route still
+    reconciles a Factory writer after its 502 (``cowork.api.v1.endpoints.coding.cancel``).
+    """
+
+    def __init__(self, message: str, *, turn_ended_under_stop: bool) -> None:
+        super().__init__(message)
+        self.turn_ended_under_stop = turn_ended_under_stop
+
+
 class ModelDiscoveryAuthenticationError(RuntimeError):
     """MindsHub rejected the credential used to discover coding models."""
 

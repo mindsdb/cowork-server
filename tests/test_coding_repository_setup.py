@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from pathlib import Path
 import re
 import shlex
@@ -21,6 +22,9 @@ from cowork.coding.project_workspaces import ProjectWorkspaceManager
 from cowork.coding.repository_setup import RepositorySetupService, task_project
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
+
+
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
 
 
 def project_for(*repos: Path) -> CodeProject:
@@ -128,7 +132,7 @@ def test_branch_collision_in_second_repo_rolls_back_first_without_deleting_exist
     tmp_path,
 ):
     first, second = repository(tmp_path, "first"), repository(tmp_path, "second")
-    git(second, "branch", "feat/existing")
+    git(second, "switch", "-c", "feat/existing")
     existing = git(second, "rev-parse", "feat/existing")
     manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
     with pytest.raises(WorkspaceError):
@@ -140,6 +144,100 @@ def test_branch_collision_in_second_repo_rolls_back_first_without_deleting_exist
     assert "feat/existing" not in git(first, "branch", "--list")
     assert git(second, "rev-parse", "feat/existing") == existing
     assert not list(manager.workspaces.worktrees_root.glob("task/*"))
+
+
+def test_explicit_existing_branch_is_reused_and_preserved_on_rollback(tmp_path):
+    first, second = repository(tmp_path, "first"), repository(tmp_path, "second")
+    git(first, "switch", "-c", "feat/kept")
+    (first / "earlier.txt").write_text("work from before this task")
+    git(first, "add", "earlier.txt")
+    git(first, "commit", "-m", "Earlier work")
+    git(first, "switch", "-")
+    original = git(first, "rev-parse", "feat/kept")
+    manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
+    prepared = manager.prepare("task", project_for(first, second), TaskRepositorySetup(branch="feat/kept"))
+    assert [w.reused_task_branch for w in prepared.workspaces] == [True, False]
+    # The reused branch's diff starts at its own head, so its earlier commits aren't this task's.
+    assert [w.base_revision for w in prepared.workspaces] == [original, git(second, "rev-parse", "HEAD")]
+    assert not manager.workspaces.diff(prepared.workspaces[0].workspace_path, prepared.workspaces[0].base_revision)
+    for workspace in prepared.workspaces:
+        assert git(Path(workspace.workspace_path), "branch", "--show-current") == "feat/kept"
+    manager.cleanup("task", list(prepared.workspaces))
+    for workspace in prepared.workspaces:
+        manager.rollback_task_branch(workspace)
+    assert git(first, "rev-parse", "feat/kept") == original
+    assert not git(second, "branch", "--list", "feat/kept")
+
+    git(second, "switch", "-c", "feat/kept")
+    (first / "local-draft.txt").write_text("keep me")
+    with pytest.raises(WorkspaceError):
+        manager.prepare("retry", project_for(first, second), TaskRepositorySetup(branch="feat/kept"))
+    assert git(first, "rev-parse", "feat/kept") == original
+    assert git(first, "status", "--porcelain") == "?? local-draft.txt"
+    assert (first / "local-draft.txt").read_text() == "keep me"
+    assert not list(manager.workspaces.worktrees_root.glob("retry/*"))
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_post_checkout_failure_only_rolls_back_a_new_branch(tmp_path, exists):
+    source = repository(tmp_path, "app")
+    if exists:
+        git(source, "branch", "feat/hook")
+    hook = source / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\ntest \"$(git symbolic-ref --short -q HEAD)\" != feat/hook\n")
+    hook.chmod(0o755)
+    manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
+    with pytest.raises(WorkspaceError):
+        manager.prepare("failed", project_for(source), TaskRepositorySetup(branch="feat/hook"))
+    assert bool(git(source, "branch", "--list", "feat/hook")) == exists
+    assert git(source, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+@pytest.mark.parametrize("failure", ["branch-collision", "port-exhaustion"])
+def test_partial_project_fork_releases_its_branches_worktrees_and_ports(tmp_path, monkeypatch, failure):
+    first, second = repository(tmp_path, "first"), repository(tmp_path, "second")
+    project = project_for(first, second)
+    project.environment.port_names = []
+    manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
+    parent = manager.prepare_in_place("parent", project)
+    # A fork starts at the parent's current HEAD, even after a newer commit.
+    git(first, "commit", "--allow-empty", "-m", "parent advanced")
+    branch = "cowork/example/child"
+    if failure == "branch-collision":
+        git(second, "branch", branch)
+    original = git(second, "branch", "--list", "--format=%(objectname)", branch)
+    monkeypatch.setattr(manager.ports, "_bindable", lambda _port: True)
+    manager.ports.last = manager.ports.first
+    with pytest.raises(WorkspaceError):
+        manager.fork("child", project.name, list(parent.workspaces), ["PORT", "API_PORT"])
+
+    assert not git(first, "branch", "--list", branch)
+    assert git(second, "branch", "--list", "--format=%(objectname)", branch) == original
+    assert not (manager.workspaces.worktrees_root / "child").exists()
+    assert manager.ports.allocate("next-task", ["PORT"]) == {"PORT": manager.ports.first}
+
+
+@pytest.mark.parametrize("publish", [False, True], ids=["rollback", "published"])
+def test_project_fork_preserves_moved_and_published_branches(tmp_path, publish):
+    first, second = repository(tmp_path, "first"), repository(tmp_path, "second")
+    project = project_for(first, second)
+    project.environment.port_names = []
+    manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
+    parent = manager.prepare_in_place("parent", project)
+
+    with ExitStack() as rollback:
+        child = manager.fork("child", project.name, list(parent.workspaces), [], rollback=rollback)
+        rollback.callback(manager.cleanup, "child", list(child.workspaces), keep_recovery=False)
+        first_branch = child.primary.task_branch
+        changed = child.workspaces[1]
+        git(Path(changed.workspace_path), "commit", "--allow-empty", "-m", "keep this commit")
+        moved = git(second, "rev-parse", changed.task_branch)
+        if publish:
+            rollback.pop_all()
+            manager.cleanup("child", list(child.workspaces), keep_recovery=False)
+
+    assert bool(git(first, "branch", "--list", first_branch)) == publish
+    assert git(second, "rev-parse", changed.task_branch) == moved
 
 
 def test_conflicting_local_changes_fail_without_touching_either_checkout(tmp_path):
@@ -455,7 +553,8 @@ def test_task_setup_rejects_a_saved_checkout_replaced_by_a_directory(tmp_path, i
                              repository_setup=TaskRepositorySetup(include_local_changes=True)),
         CREDS, "fake", "fake-model",
     )
-    failed = wait_for_status(service, created.id, SessionStatus.failed)
+    # The first logged exception on a worker loads the provider SDKs before the status is saved.
+    failed = wait_for_status(service, created.id, SessionStatus.failed, timeout=30)
     assert re.search("no longer.*Git checkout", failed.last_error or "")
     assert (repo / "unrelated.txt").read_text() == "not the selected repository"
     assert (moved / ".git/index").read_bytes() == original_index

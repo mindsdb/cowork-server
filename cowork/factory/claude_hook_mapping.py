@@ -1,0 +1,157 @@
+"""Map Claude Code's typed observations to Factory events before persistence."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+from pydantic import JsonValue
+
+from cowork.coding.redaction import REDACTED, sanitize
+from cowork.factory import events, hook_inputs
+from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.measurement_contracts import TurnOpener
+from cowork.factory.resume_effort import stop_effort_level
+
+if TYPE_CHECKING:
+    from cowork.factory.hooks import ReceivedHook
+
+
+def hook_envelope(*, hook: ReceivedHook) -> dict[str, Any]:
+    scope = hook.capability.scope
+    if scope is None or scope.harness != "claude_code":
+        raise ValueError("a Claude hook requires its hosted Claude launch")
+    return {
+        "user_id": scope.user_id, "project_id": scope.project_id, "work_item_id": scope.work_item_id,
+        "session_id": hook.capability.session_id, "harness": scope.harness,
+        "harness_session_id": hook.payload.session_id, "prompt_id": hook.payload.prompt_id,
+        "at": hook.received_at, "source": "hook", "source_event_id": hook_inputs.source_event_id(hook.payload),
+    }
+
+
+def _answer_lengths(*, data: dict[str, JsonValue]) -> list[int]:
+    # AskUserQuestion keys its answers by question text. Cowork's ask_user returns one answer.
+    answers = data.get("answers")
+    if isinstance(answers, dict):
+        return [len(answer) for answer in answers.values() if isinstance(answer, str)]
+    answer = data.get("answer")
+    return [len(answer)] if isinstance(answer, str) else []
+
+
+def _json_object(*, text: str) -> dict[str, JsonValue]:
+    # A result can be ordinary prose, or a text block containing the MCP tool's JSON result.
+    if not text.lstrip().startswith("{"):
+        return {}
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _response_lengths(*, response: JsonValue) -> list[int]:
+    if isinstance(response, str):
+        response = _json_object(text=response)
+    if isinstance(response, dict):
+        lengths = _answer_lengths(data=response)
+        if lengths:
+            return lengths
+        structured = response.get("structuredContent")
+        if isinstance(structured, dict):
+            lengths = _answer_lengths(data=structured)
+            if lengths:
+                return lengths
+        response = response.get("content")
+    if not isinstance(response, list):
+        return []
+    lengths = []
+    for block in response:
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(text := block.get("text"), str):
+            lengths.extend(_answer_lengths(data=_json_object(text=text)))
+    return lengths
+
+
+def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFailure) -> events.ToolUsedData:
+    if isinstance(payload, hook_inputs.PostToolUse):
+        response, success = payload.tool_response, True
+    else:
+        response, success = payload.error, False
+    if payload.tool_name in {"AskUserQuestion", "mcp__cowork__ask_user"}:
+        # Selected labels can occur in the options, annotations, and free-form error echoes.
+        # Build both views from counts alone. No unrecognized result text enters the event.
+        input_lengths = _answer_lengths(data=payload.tool_input)
+        output_lengths = _response_lengths(response=response) if success else []
+        tool_input = {"answer_chars": input_lengths}
+        output = json.dumps({"answer_chars": output_lengths or input_lengths})
+    elif isinstance(command := payload.tool_input.get("command"), str) and displayable_command(command) is None:
+        # A tool result or error can echo the same credential as its arguments.
+        tool_input = {"command": REDACTED}
+        output = REDACTED if response is not None else None
+    else:
+        tool_input = payload.tool_input
+        # Keep field names available to the redactor until it has inspected their values.
+        if response is None or isinstance(response, str):
+            output = response
+        else:
+            output = json.dumps(sanitize(response), ensure_ascii=False)
+    return events.ToolUsedData(
+        tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, success=success, input=tool_input, output=output,
+        from_agent=payload.agent_id is not None,
+    )
+
+
+def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpener = "user") -> events.FactoryEvent | None:
+    """Map one observation. The caller resolves lifecycle boundaries and assigns the durable turn index."""
+    payload = hook.payload
+    envelope = hook_envelope(hook=hook)
+    match payload:
+        case hook_inputs.UserPromptSubmit():
+            return events.TurnStarted(**envelope, data=events.TurnStartedData(
+                turn_index=turn_index, opened_by=opened_by, prompt=payload.prompt,
+            ))
+        case hook_inputs.Stop():
+            types = [kind for task in payload.background_tasks if isinstance(kind := task.get("type"), str)]
+            recurring = any(cron.get("recurring") is True for cron in payload.session_crons)
+            return events.TurnEnded(**envelope, data=events.TurnEndedData(
+                turn_index=turn_index, reason="stop", reply=payload.last_assistant_message,
+                background_tasks=events.BackgroundTasks(count=len(payload.background_tasks), types=types),
+                session_crons=events.SessionCrons(count=len(payload.session_crons), recurring=recurring),
+                effort=stop_effort_level(payload=payload),
+            ))
+        case hook_inputs.Interrupt():
+            # An aborted turn ended, which fires no Stop. A user stop is the
+            # user's own key in the terminal on a running turn, as desktop
+            # main's claimStopKey reads it: not a client's interrupt, and not
+            # an Esc that rejected a dialog. Any abort Claude Code pins on the
+            # user is the user's intervention, a client's stop included.
+            user_stop = payload.source == "user" and payload.via != "client" and payload.reason == "stop"
+            return events.TurnEnded(**envelope, data=events.TurnEndedData(
+                turn_index=turn_index, reason="interrupt", user_stop=user_stop, by_user=payload.source == "user",
+                hook_started_at=hook.relay_started_at(),
+            ))
+        case hook_inputs.PostToolUse() | hook_inputs.PostToolUseFailure():
+            return events.ToolUsed(**envelope, data=_tool_data(payload=payload))
+        case hook_inputs.StopFailure():
+            if payload.error == "rate_limit" and hook.capability.scope.launch_mode == "own_login":
+                return events.LimitReached(**envelope, data=events.LimitReachedData())
+            return events.Failed(**envelope, data=events.FailedData(reason=payload.error))
+        case hook_inputs.Notification(notification_type="quota_auto_resume_fired"):
+            return events.LimitResumed(**envelope)
+        case hook_inputs.Notification(notification_type="quota_auto_resume_disabled" | "quota_auto_resume_stale"):
+            return events.LimitResumeNeeded(
+                **envelope, data=events.LimitResumeNeededData(notification_type=payload.notification_type),
+            )
+        case hook_inputs.Notification(notification_type="idle_prompt"):
+            return events.WaitingUser(**envelope)
+        case hook_inputs.SubagentStart():
+            return events.SubagentStarted(
+                **envelope, data=events.SubagentStartedData(agent_id=payload.agent_id, agent_type=payload.agent_type),
+            )
+        case hook_inputs.PreCompact():
+            return events.Compacted(**envelope, data=events.CompactedData(trigger=payload.trigger))
+        case hook_inputs.PostModelSwitch(source="command" | "picker"):
+            return events.ModelChanged(**envelope, data=events.ModelChangedData(
+                from_model=payload.from_model, to_model=payload.to_model, by="tab",
+            ))
+        case _:
+            return None

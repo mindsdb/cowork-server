@@ -1,0 +1,515 @@
+"""Save a card's decisions as recoverable versions of the canonical memory slots."""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import NamedTuple
+
+from sqlalchemy import or_
+from sqlalchemy.orm import aliased
+from sqlmodel import Session, col, select
+
+from cowork.db.scoped import LOCAL_SCOPE
+from cowork.factory.ask_answers import AskError
+from cowork.factory.ask_records import RuleItem
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
+from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.launch_memory import memory_project_path
+from cowork.factory.library import save_body_blob, suspected_writer
+from cowork.factory.memory_slot_files import SlotTooLarge
+from cowork.factory.models import AskRow, MemoryRuleQuote, MemorySlotVersion, PageBlobRow
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY
+from cowork.factory.write_path import startup_sessions, write_transaction, writer_lock
+from cowork.harnesses.memory.registry import MemorySlot
+from cowork.harnesses.memory.store import GlobalMemoryStore, MemoryStore, ProjectMemoryStore
+from cowork.managed import managed_folder
+
+
+def _conflict(detail: str) -> AskError:
+    return AskError(status_code=409, body={"detail": detail})
+
+
+def _head(*, session: Session, key: str, slot: str) -> MemorySlotVersion | None:
+    return session.exec(select(MemorySlotVersion).where(
+        MemorySlotVersion.project_key == key, MemorySlotVersion.slot == slot,
+    ).order_by(col(MemorySlotVersion.version).desc()).limit(1)).first()
+
+
+def _store(*, session: Session, key: str) -> MemoryStore:
+    if key == MANAGED_PROJECT_KEY:
+        raise _conflict("read_only_scope")
+    if not key:
+        return GlobalMemoryStore(scope=LOCAL_SCOPE)
+    path = memory_project_path(session=session, project_id=key)
+    if path is None:
+        raise _conflict("memory_project_unavailable")
+    return ProjectMemoryStore(path)
+
+
+def _disk(*, store: MemoryStore, slot: str) -> bytes | None:
+    try:
+        return store.read_version_bytes(slot=MemorySlot(slot), limit=LIBRARY_MAX_BODY_BYTES)
+    except (ValueError, OSError) as error:
+        raise _conflict("memory_slot_unreadable") from error
+
+
+def unversionable(error: AskError) -> bool:
+    """The file holds bytes Cowork can't record or show: too large, or not UTF-8 text."""
+    return (error.body.get("detail") == "memory_slot_unreadable"
+            and isinstance(error.__cause__, (SlotTooLarge, UnicodeDecodeError)))
+
+
+def _slot_disk(*, session: Session, key: str, slot: str) -> bytes | None:
+    if key != MANAGED_PROJECT_KEY:
+        return _disk(store=_store(session=session, key=key), slot=slot)
+    managed = managed_folder()
+    if managed is None:
+        raise _conflict("memory_slot_unavailable")
+    # Pin the managed root as well as memory/ and the named leaf. This read never creates a lock or file.
+    reader = MemoryStore(managed.memory_dir, nofollow_base=managed.root, nofollow_tail=("memory",))
+    return _disk(store=reader, slot=slot)
+
+
+def _disk_hash(body: bytes | None) -> str:
+    return "" if body is None else sha256(body).hexdigest()
+
+
+def _slot_text(*, body: bytes | None) -> str:
+    try:
+        return (body or b"").decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise _conflict("memory_slot_unreadable") from error
+
+
+def _version(
+    *, session: Session, key: str, slot: str, prior: MemorySlotVersion | None, body: bytes | None,
+    at: datetime, ask: AskRow | None = None, publish_from: str | None = None, restored_from: int | None = None,
+    outside_edit: bool = False,
+) -> MemorySlotVersion:
+    if body is not None and len(body) > LIBRARY_MAX_BODY_BYTES:
+        raise _conflict("memory_slot_too_large")
+    if outside_edit:
+        _slot_text(body=body)
+    actor = {"kind": "user", "id": ask.user_id} if ask else {"kind": "external"}
+    if outside_edit and key and key != MANAGED_PROJECT_KEY and body is not None and (owner := factory_owner_user_id()):
+        candidate = suspected_writer(session=session, owner_user_id=owner, project_id=key)
+        if candidate is not None:
+            actor["id"] = candidate
+    version = MemorySlotVersion(
+        project_key=key, slot=slot, version=prior.version + 1 if prior else 1,
+        base_version=prior.version if prior else None, sha256=save_body_blob(session=session, body=body or b""),
+        actor=actor,
+        ask_id=ask.ask_id if ask else None, created_at=at, publish_from=publish_from, restored_from=restored_from,
+    )
+    if prior is not None and body is None and ask is None:
+        from cowork.factory.memory_change_asks import REMOVED_SLOT
+
+        # The empty blob stands for the missing file. A Revert restores the comparison version.
+        version.summary = REMOVED_SLOT
+    session.flush()
+    session.add(version)
+    session.flush()
+    if outside_edit and prior is not None:
+        from cowork.factory.memory_change_versions import open_external_version
+
+        open_external_version(session=session, external=version)
+    return version
+
+
+def _publish(*, session: Session, head: MemorySlotVersion, store: MemoryStore) -> None:
+    """Replay only over the bytes this save observed; preserve a newer outside edit."""
+    if head.publish_from is None:
+        return
+    file_body = _disk(store=store, slot=head.slot)
+    current = _disk_hash(file_body)
+    if current != head.sha256:
+        if current != head.publish_from:
+            raise _conflict("memory_slot_changed")
+        blob = session.get_one(PageBlobRow, head.sha256)
+        create_only = head.publish_from == ""
+        try:
+            store.publish_version_bytes(slot=MemorySlot(head.slot), body=blob.body, create_only=create_only)
+        except OSError as error:
+            # A simultaneous create succeeds only if the complete desired bytes are already there.
+            if not (create_only and isinstance(error, FileExistsError)):
+                raise AskError(status_code=503, body={"detail": "memory_publication_failed"}) from error
+        if _disk_hash(_disk(store=store, slot=head.slot)) != head.sha256:
+            raise _conflict("memory_slot_changed")
+    head.publish_from = None
+    session.add(head)
+    session.flush()
+
+
+def _revert_pending(*, session: Session, key: str, slot: str) -> bool:
+    from cowork.factory.memory_change_asks import open_slot_card
+
+    row = open_slot_card(session=session, owner=factory_owner_user_id(), key=key, slot=slot)
+    return bool(row and row.memory_change.get("pending_revert_at"))
+
+
+def _baseline(*, session: Session, key: str, slot: str, at: datetime) -> tuple[MemorySlotVersion, bytes | None]:
+    store = _store(session=session, key=key)
+    head = _head(session=session, key=key, slot=slot)
+    # A staged Revert may already have written its bytes. Its retry, the watcher or startup finishes it
+    # first, so a Save or Undo never records Cowork's restore as an outside edit or drops the decision.
+    if (head is not None and head.publish_from is not None) or _revert_pending(session=session, key=key, slot=slot):
+        raise _conflict("memory_publication_pending")
+    body = _disk(store=store, slot=slot)
+    if head is None or _slot_differs(head=head, body=body):
+        head = _version(session=session, key=key, slot=slot, prior=head, body=body, at=at, outside_edit=True)
+    return head, body
+
+
+def _slot_differs(*, head: MemorySlotVersion, body: bytes | None) -> bool:
+    from cowork.factory.memory_change_asks import slot_removed
+
+    return (body is None) != slot_removed(head) or sha256(body or b"").hexdigest() != head.sha256
+
+
+def changed_slot_file(*, session: Session, key: str, slot: str) -> tuple[MemorySlotVersion | None, bytes | None] | None:
+    """A file Cowork has never recorded needs attention only once it exists."""
+    head = _head(session=session, key=key, slot=slot)
+    if head is not None and head.publish_from is not None:
+        return None
+    body = _slot_disk(session=session, key=key, slot=slot)
+    if (body is None and head is None) or (head is not None and not _slot_differs(head=head, body=body)):
+        return None
+    _slot_text(body=body)
+    return head, body
+
+
+def capture_slot_file(*, session: Session, key: str, slot: str) -> None:
+    """Recheck under the same writer transaction as Save and Undo before appending a version."""
+    from cowork.factory.memory_change_asks import open_slot_card
+    from cowork.factory.memory_change_versions import finish_pending_revert
+
+    row = open_slot_card(session=session, owner=factory_owner_user_id(), key=key, slot=slot)
+    if row and row.memory_change.get("pending_revert_at"):
+        # A previous publication may already have replaced the file before SQLite rolled back.
+        finish_pending_revert(session=session, row=row)
+        return
+    if change := changed_slot_file(session=session, key=key, slot=slot):
+        head, body = change
+        _version(session=session, key=key, slot=slot, prior=head, body=body, at=datetime.now(UTC), outside_edit=True)
+
+
+class _Entry(NamedTuple):
+    line: str
+    text: str | None
+    kind: str | None = None
+
+
+def _entries(*, markdown: str, slot: str) -> list[_Entry]:
+    from anton.core.memory.hippocampus import _lesson_lines, _rule_lines
+
+    if slot in ("rules", "lessons"):
+        parsed = _rule_lines(markdown) if slot == "rules" else _lesson_lines(markdown)
+        return [_Entry(line, entry.text, entry.kind) if entry else _Entry(line, None) for line, entry in parsed]
+    result = []
+    # Match Hippocampus.get_identities: plain non-heading lines and bullets are profile facts.
+    for line in markdown.splitlines(keepends=True):
+        fact = line.strip()
+        result.append(_Entry(line, fact.removeprefix("- ") if fact and not fact.startswith("#") else None))
+    return result
+
+
+def rule_kinds(*, session: Session, project_id: str, scope: str, slot: str, text: str) -> set[str | None]:
+    key = project_id if scope == "project" else ""
+    if not key and scope != "global":
+        raise _conflict("memory_project_unavailable")
+    head = _head(session=session, key=key, slot=slot)
+    if head and head.publish_from is not None:
+        raise _conflict("memory_publication_pending")
+    content = _disk(store=_store(session=session, key=key), slot=slot)
+    entries = _entries(markdown=_slot_text(body=content), slot=slot)
+    return {entry.kind if slot == "rules" else None for entry in entries if entry.text == text}
+
+
+def _add_line(*, markdown: str, item: RuleItem) -> str:
+    from cowork.factory.rule_proposals import valid_rule_text
+
+    try:
+        text = valid_rule_text(text=item.text)
+    except ValueError as error:
+        raise AskError(status_code=422, body={"detail": "invalid_memory_text"}) from error
+    ending = "\r\n" if "\r\n" in markdown else "\n"
+    entries = _entries(markdown=markdown, slot=item.slot)
+    if item.replaces:
+        previous = [entry for entry in entries if entry.text == item.replaces]
+        if (not previous or (len(previous) != 1 and item.replaces != text)
+                or (item.replaces_kind and any(entry.kind != item.replaces_kind for entry in previous))):
+            raise _conflict("replaced_rule_changed")
+    kept = [entry for entry in entries if not item.replaces or entry.text != item.replaces]
+    lines = [entry.line for entry in kept]
+    same_text = [entry for entry in kept if entry.text == text]
+    if any(entry.kind != item.rule_kind for entry in same_text) and item.slot == "rules":
+        raise _conflict("replaced_rule_changed")
+    if same_text:
+        return "".join(lines)
+    bullet = f"- {text}{ending}"
+    if item.slot == "rules":
+        if item.rule_kind is None:
+            raise AskError(status_code=422, body={"detail": "invalid_rule_kind"})
+        heading = f"## {item.rule_kind.title()}"
+        for index, line in enumerate(lines):
+            if line.strip().lower() == heading.lower():
+                if not line.endswith(("\n", "\r")):
+                    lines[index] += ending
+                lines.insert(index + 1, bullet)
+                return "".join(lines)
+        prefix = "".join(lines)
+        return prefix + (ending if prefix and not prefix.endswith(("\r", "\n")) else "") + heading + ending + bullet
+    prefix = "".join(lines)
+    return prefix + (ending if prefix and not prefix.endswith(("\r", "\n")) else "") + bullet
+
+
+def saved_rule_exists(*, session: Session, db_uri: str, project_id: str, scope: str, slot: str,
+                      text: str, at: datetime, kind: str | None = None, replaces: str | None = None,
+                      present: set[str | None] | None = None) -> datetime | None:
+    """Refresh the date only when every effect of this proposal is already present."""
+    key = project_id if scope == "project" else ""
+    kinds = present if present is not None else rule_kinds(session=session, project_id=project_id, scope=scope, slot=slot, text=text)
+    if not kinds or (kind and kinds != {kind}) or (replaces and replaces != text):
+        return None
+    digest = sha256(text.encode()).hexdigest()
+    last = session.exec(select(MemoryRuleQuote).where(
+        MemoryRuleQuote.project_key == key, MemoryRuleQuote.slot == slot, MemoryRuleQuote.text_hash == digest,
+    ).order_by(col(MemoryRuleQuote.version).desc()).limit(1)).first()
+    if last is None:
+        version, _ = _baseline(session=session, key=key, slot=slot, at=at)
+        last = MemoryRuleQuote(project_key=key, slot=slot, text_hash=digest, version=version.version,
+                               quote=None, turn_id=None, session_id=None, updated_at=at)
+    last.updated_at = at
+    session.add(last)
+    return at
+
+
+def save_rule_items(*, session: Session, db_uri: str, ask: AskRow, items: list[RuleItem], at: datetime) -> None:
+    by_slot: dict[tuple[str, str], list[RuleItem]] = defaultdict(list)
+    for item in items:
+        if item.decision in ("save", "edit"):
+            key = ask.project_id if item.scope == "project" else ""
+            if item.scope == "project" and not key:
+                raise _conflict("memory_project_unavailable")
+            by_slot[key, item.slot].append(item)
+    for (key, slot), selected in by_slot.items():
+        head, body = _baseline(session=session, key=key, slot=slot, at=at)
+        _stage_selected(session=session, ask=ask, head=head, body=body, selected=selected, at=at)
+
+
+def _stage_selected(*, session: Session, ask: AskRow, head: MemorySlotVersion, body: bytes | None,
+                    selected: list[RuleItem], at: datetime) -> None:
+    key, slot = head.project_key, head.slot
+    markdown = _slot_text(body=body)
+    for item in selected:
+        markdown = _add_line(markdown=markdown, item=item)
+    version = _version(session=session, key=key, slot=slot, prior=head, body=markdown.encode(),
+                       ask=ask, at=at, publish_from=_disk_hash(body))
+    # Two edits on this card may converge on the same text.
+    for text, item in {item.text.strip(): item for item in selected}.items():
+        session.add(MemoryRuleQuote(
+            project_key=key, slot=slot, text_hash=sha256(text.encode()).hexdigest(), version=version.version,
+            quote=item.quote, turn_id=item.quote_turn_id, session_id=ask.session_id, updated_at=at,
+        ))
+
+
+def blocked_rule_undos(*, session: Session, ask_ids: list[str]) -> set[str]:
+    """A later card touching any of the same slots blocks Undo until its restoration is published."""
+    if not ask_ids:
+        return set()
+    saved, later, restore = (aliased(MemorySlotVersion) for _ in range(3))
+    kept = select(AskRow.ask_id).where(
+        AskRow.ask_id == later.ask_id, AskRow.kind == "memory_change", AskRow.decision == "keep",
+    ).correlate(later).exists()
+    restored = select(restore.version).where(
+        restore.ask_id == later.ask_id, restore.project_key == later.project_key, restore.slot == later.slot,
+        restore.restored_from.is_not(None), restore.publish_from.is_(None),
+    ).correlate(later).exists()
+    return set(session.exec(select(saved.ask_id).distinct().join(later,
+        (later.project_key == saved.project_key) & (later.slot == saved.slot) & (later.version > saved.version)
+    ).where(saved.ask_id.in_(ask_ids), saved.restored_from.is_(None), later.ask_id != saved.ask_id,
+            or_(kept, later.restored_from.is_(None) & ~restored))).all())
+
+
+def undo_rule_items(*, session: Session, db_uri: str, ask: AskRow, at: datetime) -> None:
+    versions = session.exec(select(MemorySlotVersion).where(
+        MemorySlotVersion.ask_id == ask.ask_id, col(MemorySlotVersion.restored_from).is_(None),
+    )).all()
+    if not versions:
+        raise _conflict("no_saved_rules")
+    if blocked_rule_undos(session=session, ask_ids=[ask.ask_id]):
+        raise _conflict("memory_slot_changed")
+    # A retry over an outside edit stages a new version of that same signed card.
+    newest = {(v.project_key, v.slot): v for v in sorted(versions, key=lambda version: version.version)}
+    for saved in newest.values():
+        head, body = _baseline(session=session, key=saved.project_key, slot=saved.slot, at=at)
+        previous = session.get_one(MemorySlotVersion, (saved.project_key, saved.slot, saved.base_version))
+        blob = session.get_one(PageBlobRow, previous.sha256)
+        _version(session=session, key=saved.project_key, slot=saved.slot, prior=head, body=blob.body, at=at,
+                 ask=ask, publish_from=_disk_hash(body), restored_from=previous.version)
+
+
+def _pending_versions(*, session: Session, ask_id: str) -> list[MemorySlotVersion]:
+    return list(session.exec(select(MemorySlotVersion).where(
+        MemorySlotVersion.ask_id == ask_id, col(MemorySlotVersion.publish_from).is_not(None),
+    ).order_by(MemorySlotVersion.project_key, MemorySlotVersion.slot)).all())
+
+
+@contextmanager
+def _slot_writers(*, session: Session, pending: list[MemorySlotVersion]):
+    """Keep cooperating writers out until every slot of this decision has been checked."""
+    stores = []
+    try:
+        with ExitStack() as locks:
+            for version in pending:
+                store = _store(session=session, key=version.project_key)
+                locks.enter_context(store.version_writer(slot=MemorySlot(version.slot)))
+                stores.append((version, store))
+            yield stores
+    except OSError as error:
+        raise AskError(status_code=503, body={"detail": "memory_publication_failed"}) from error
+
+
+def _reconcile_files(*, session: Session, ask_id: str) -> None:
+    """Commit the bytes of any intervening outside edits before writing any file."""
+    now = datetime.now(UTC)
+    row = session.get(AskRow, ask_id)
+    for staged in _pending_versions(session=session, ask_id=ask_id):
+        key, slot = staged.project_key, staged.slot
+        body = _disk(store=_store(session=session, key=key), slot=slot)
+        current = _disk_hash(body)
+        if current in (staged.sha256, staged.publish_from):
+            continue
+        external = _version(session=session, key=key, slot=slot, prior=staged, body=body, at=now, outside_edit=True)
+        staged.publish_from = None
+        session.add(staged)
+        if row is None:
+            # Legacy imported versions without a card cannot authorize a new write.
+            continue
+        if staged.restored_from is not None:
+            original = session.get_one(PageBlobRow, staged.sha256)
+            _version(session=session, key=key, slot=slot, prior=external, body=original.body, at=now,
+                     ask=row, publish_from=current, restored_from=staged.restored_from)
+        else:
+            selected = [RuleItem.model_validate(item) for item in row.rules
+                        if item.get("decision") in ("save", "edit") and item["slot"] == slot
+                        and (row.project_id if item["scope"] == "project" else "") == key]
+            _stage_selected(session=session, ask=row, head=external, body=body, selected=selected, at=now)
+
+
+def _reopen_conflict(*, session: Session, row: AskRow) -> None:
+    """Compensate partial publication, preserving outside edits, and return the card to review."""
+    from cowork.factory.memory_change_asks import rebind_compensated_change
+
+    pending = _pending_versions(session=session, ask_id=row.ask_id)
+    with _slot_writers(session=session, pending=pending) as slots:
+        for version, store in slots:
+            slot = MemorySlot(version.slot)
+            body = _disk(store=store, slot=slot)
+            current = _disk_hash(body)
+            if current == version.sha256 and version.publish_from != version.sha256:
+                previous = session.get_one(MemorySlotVersion, (version.project_key, version.slot, version.base_version))
+                original = session.get_one(PageBlobRow, previous.sha256).body if version.publish_from else None
+                store.publish_version_bytes(slot=slot, body=original)
+                body = _disk(store=store, slot=slot)
+                if _disk_hash(body) != _disk_hash(original):
+                    raise _conflict("memory_slot_changed")
+            outside = current not in (version.sha256, version.publish_from)
+            recovered = _version(session=session, key=version.project_key, slot=version.slot, prior=version,
+                                 body=body, at=datetime.now(UTC), outside_edit=outside)
+            if not outside:
+                rebind_compensated_change(session=session, owner=row.user_id, recovered=recovered)
+    # Unapplied versions remain in history but cannot own an Undo or block an older card.
+    for version in session.exec(select(MemorySlotVersion).where(MemorySlotVersion.ask_id == row.ask_id)):
+        version.summary = f"Superseded decision for {row.ask_id}"
+        version.publish_from = None
+        version.ask_id = None
+        session.add(version)
+    refresh_replacements(session=session, row=row)
+
+
+def refresh_replacements(*, session: Session, row: AskRow) -> None:
+    reviewed = []
+    for item in row.rules:
+        data = {**item, "decision": None}
+        if data["slot"] == "rules":
+            previous = data.get("replaces")
+            kinds = rule_kinds(session=session, project_id=row.project_id, scope=data["scope"],
+                               slot=data["slot"], text=previous or data["text"])
+            data.pop("replaces_kind", None)
+            if not previous and kinds and kinds != {data.get("rule_kind")}:
+                data["replaces"] = data["text"]
+            elif not kinds:
+                data["replaces"] = None
+            if data.get("replaces") and len(kinds) == 1 and kinds <= {"always", "never", "when"}:
+                data["replaces_kind"] = next(iter(kinds))
+        reviewed.append(data)
+    row.rules = reviewed
+    session.add(row)
+
+
+def _prepare_publication(*, session: Session, ask_id: str) -> bool:
+    try:
+        with session.begin_nested():
+            _reconcile_files(session=session, ask_id=ask_id)
+    except AskError as error:
+        row = session.get(AskRow, ask_id)
+        if error.body.get("detail") != "replaced_rule_changed" or row is None or row.state != "open":
+            raise
+        _reopen_conflict(session=session, row=row)
+        return False
+    return True
+
+
+def _publish_decision(*, session: Session, ask_id: str) -> AskRow | None:
+    from cowork.factory.memory_change_asks import supersede_memory_change
+    from cowork.factory.rule_decisions import finish_publication
+
+    pending = _pending_versions(session=session, ask_id=ask_id)
+    with _slot_writers(session=session, pending=pending) as slots:
+        for version, store in slots:
+            _publish(session=session, head=version, store=store)
+            supersede_memory_change(session=session, version=version)
+        row = session.get(AskRow, ask_id)
+        if row is not None and pending:
+            finish_publication(session=session, row=row, restoring=pending[0].restored_from is not None)
+    return row
+
+
+def publish_rule_slots(*, db_uri: str, ask_id: str) -> AskRow | None:
+    """Finish a signed decision only after every target file contains its committed version."""
+    with writer_lock(db_uri=db_uri):
+        with write_transaction(db_uri=db_uri) as db:
+            ready = _prepare_publication(session=db, ask_id=ask_id)
+        if not ready:
+            raise _conflict("replaced_rule_changed")
+        with write_transaction(db_uri=db_uri) as db:
+            return _publish_decision(session=db, ask_id=ask_id)
+
+
+def recover_pending_rule_slots(*, db_uri: str) -> None:
+    """Recover each signed card independently before the Factory store starts serving requests."""
+    with startup_sessions(db_uri=db_uri) as (reader, writer):
+        with reader.begin():
+            ask_ids = reader.exec(select(MemorySlotVersion.ask_id).distinct().where(
+                col(MemorySlotVersion.publish_from).is_not(None), col(MemorySlotVersion.ask_id).is_not(None),
+            )).all()
+        for ask_id in ask_ids:
+            try:
+                with writer.begin():
+                    ready = _prepare_publication(session=writer, ask_id=ask_id)
+                if not ready:
+                    continue
+                with writer.begin():
+                    _publish_decision(session=writer, ask_id=ask_id)
+            except (AskError, OSError) as error:
+                logging.getLogger(__name__).warning(
+                    "Deferred pending memory card publication", extra={"error_class": type(error).__name__},
+                )
+        from cowork.factory.memory_change_versions import recover_pending_reverts
+
+        recover_pending_reverts(reader=reader, writer=writer)

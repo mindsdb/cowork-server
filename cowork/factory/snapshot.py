@@ -1,0 +1,410 @@
+"""The snapshot a consumer loads before it follows the event stream.
+
+Every part comes from one read transaction, so ``as_of_seq`` is exactly the
+last event the parts include, and a stream opened with
+``Last-Event-ID: <epoch>:<as_of_seq>`` (or ``?after=<as_of_seq>``) carries on
+from there with nothing missed or doubled. A part a later view needs, such as
+its agents or work items, is read here in the same transaction.
+
+Each open next-agent ask with a work item carries ``permission`` and
+``agent_folder`` (``OpenAsk``), whatever its proposal's harness, since its card
+lets the user switch harness. Either is None when the snapshot can't read
+the ask's Code Project. ``agent_folder`` is also None for that ask alone when
+a folder on the way to its agent's folder can't be searched. The snapshot
+logs each once per Project. Both are None for a coordinator's proposal of a
+later agent while no hand-off to that agent is open, since its card shows no
+permission line until that hand-off can take its Start.
+"""
+
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+
+from pydantic import ValidationError
+from sqlalchemy import and_, func, or_
+from sqlmodel import Session, col, select
+
+from cowork.coding.contracts import PermissionMode
+from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
+from cowork.factory.ask_broker import COWORK_RESTARTED, deadline_action, get_ask_broker, queues_inbox_answers
+from cowork.factory.ask_records import (
+    NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, proposal_of, terminal_reason,
+)
+from cowork.factory.contract import FIRST_AGENTS
+from cowork.factory.event_stream import read_stream_position
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
+from cowork.factory.memory_versions import blocked_rule_undos
+from cowork.factory.permission_contracts import AgentFolder, EnginePermission, engine_permission
+from cowork.factory.permission_setting import project_permission_mode
+from cowork.factory.rule_decisions import rule_card_undone, save_pending
+from cowork.factory.schemas import (
+    INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, FactoryState, SnapshotSessionRow, SnapshotWorkItem,
+)
+from cowork.factory.session_launches import start_lines_owed_in_transaction
+from cowork.factory.session_rows import agents_row_name, read_session_rows
+from cowork.factory.work_item_contracts import FlowAgent, public_work_item_id
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
+from cowork.factory.worktrees import AgentFolders
+from cowork.factory.write_path import read_transaction
+
+logger = logging.getLogger(__name__)
+
+
+def _asks_with_agent_name():
+    name = (
+        select(col(FactoryEventRow.data)["name"].as_string())
+        .where(
+            FactoryEventRow.session_id == AskRow.session_id,
+            FactoryEventRow.user_id == AskRow.user_id,
+            FactoryEventRow.project_id == AskRow.project_id,
+            FactoryEventRow.source == "launcher",
+            FactoryEventRow.kind == "session.launching",
+        )
+        # Ordered on an expression, which no index serves, so SQLite finds the
+        # session's few launches through ix_factory_event_turn_boundary
+        # (session_id, kind) and sorts those. Ordered on the column, it walks
+        # the session's events backwards through ix_factory_events_session_seq
+        # until it meets a launch, once for every ask it names.
+        .order_by((col(FactoryEventRow.seq) + 0).desc()).limit(1).scalar_subquery()
+    )
+    # An agent whose records were deleted has no launch left, and its Agents row still names it.
+    row_name = agents_row_name(session_id=AskRow.session_id, user_id=AskRow.user_id, project_id=AskRow.project_id)
+    return select(AskRow, func.coalesce(name, row_name))
+
+
+def _closed_at(*, kind: str):
+    """The time of the ask's latest closing event of ``kind``."""
+    close = select(FactoryEventRow.at).where(
+        FactoryEventRow.session_id == AskRow.session_id, FactoryEventRow.user_id == AskRow.user_id,
+        FactoryEventRow.kind == kind, col(FactoryEventRow.data)["ask_id"].as_string() == AskRow.ask_id,
+    )
+    return close.order_by(col(FactoryEventRow.seq).desc()).limit(1).scalar_subquery()
+
+
+def _recent_expired_asks(*, session: Session, owner: str | None) -> list[OpenAsk]:
+    """The latest expired asks whose card closes to one row: MCP questions, a Codex engine's approvals and
+    questions, and an Anton agent's questions and approval cards.
+
+    Each carries the time its ``ask.expired`` event names as ``closed_at``. A
+    Codex engine counts its own deadline, which a sleep delays past ``expires_at``,
+    and More time moves an Anton question's ``expires_at`` along with Anton's wait.
+    """
+    if owner is None:
+        return []
+    closed_at = _closed_at(kind="ask.expired")
+    rows = session.exec(
+        _asks_with_agent_name().add_columns(closed_at).where(
+            AskRow.user_id == owner, AskRow.state == "expired",
+            or_(
+                and_(AskRow.source == "mcp", AskRow.kind == "question", AskRow.expiry_effect == "no_answer"),
+                and_(AskRow.source == "engine", AskRow.harness == "codex_engine"),
+                and_(AskRow.source == "anton_stream", AskRow.harness == "anton"),
+            ),
+        ).order_by(col(AskRow.expires_at).desc(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
+    )
+    return [
+        OpenAsk(**row.model_dump(), terminal_reason=terminal_reason(row=row), agent_name=name, queue_blocked=False,
+                repeatedly_asking=False, repeatedly_asking_until=None, closed_at=at)
+        for row, name, at in rows
+    ]
+
+
+def _newest_restart_withdrawals(*, owner: str):
+    """The owner's 50 newest ``ask.withdrawn`` events that close an Anton or a
+    Codex engine ask as "Cowork restarted", each as its ask's id, the event's
+    time and the ask's opening seq, newest close first."""
+    return select(
+        AskRow.ask_id, FactoryEventRow.at.label("closed_at"), AskRow.opened_seq,
+    ).join(FactoryEventRow, and_(
+        col(FactoryEventRow.data)["ask_id"].as_string() == AskRow.ask_id,
+        FactoryEventRow.session_id == AskRow.session_id, FactoryEventRow.user_id == AskRow.user_id,
+    )).where(
+        FactoryEventRow.user_id == owner, FactoryEventRow.kind == "ask.withdrawn",
+        col(FactoryEventRow.data)["reason"].as_string() == COWORK_RESTARTED,
+        AskRow.user_id == owner, AskRow.state == "withdrawn",
+        or_(
+            and_(AskRow.source == "engine", AskRow.harness == "codex_engine"),
+            and_(AskRow.source == "anton_stream", AskRow.harness == "anton"),
+        ),
+    ).order_by(col(FactoryEventRow.at).desc(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
+
+
+def _recent_restarted_asks(*, session: Session, owner: str | None) -> list[OpenAsk]:
+    """The latest Anton and Codex engine asks a quit or restart withdrew as "Cowork restarted", newest close first.
+
+    Anton's closes give that reason at the quit's turn end (``turn_end_plan``'s
+    ``shutdown``) and, for an ask the quit left open, at the next start's
+    ``AskBroker.recover``. A Codex engine's ask closes with it when its engine's
+    turn did not survive the restart. Each ask carries the time its ``ask.withdrawn``
+    event names as ``closed_at``, and the reason as ``withdrawal_reason``.
+
+    The read picks the 50 newest withdrawals first (``_newest_restart_withdrawals``)
+    and names the agent of those 50 asks only, each from its session's
+    launches (``_asks_with_agent_name``). So the naming costs the same however
+    many asks a restart withdrew, and however many events their sessions hold.
+    """
+    if owner is None:
+        return []
+    newest = _newest_restart_withdrawals(owner=owner).subquery()
+    rows = session.exec(
+        _asks_with_agent_name().add_columns(newest.c.closed_at).join(newest, newest.c.ask_id == AskRow.ask_id)
+        .order_by(newest.c.closed_at.desc(), newest.c.opened_seq.desc(), AskRow.ask_id)
+    )
+    return [
+        OpenAsk(**row.model_dump(), terminal_reason=terminal_reason(row=row), agent_name=name, queue_blocked=False,
+                repeatedly_asking=False, repeatedly_asking_until=None, closed_at=at,
+                withdrawal_reason=COWORK_RESTARTED)
+        for row, name, at in rows
+    ]
+
+
+def _recent_rule_saves(*, session: Session, owner: str | None, now: datetime) -> list[OpenAsk]:
+    if owner is None:
+        return []
+    # A records delete removes the agent's rule turns and keeps its cards (``rule_card_undone``).
+    rows = session.exec(
+        _asks_with_agent_name().outerjoin(FactoryRuleTurn, FactoryRuleTurn.ask_id == AskRow.ask_id).where(
+            AskRow.user_id == owner, AskRow.kind == "rule_proposal", AskRow.state == "answered",
+            col(AskRow.answered_at) >= local_midnight(now=now), ~rule_card_undone(),
+        ).order_by(col(AskRow.answered_at).desc())
+    )
+    saved = [(row, name) for row, name in rows if any(item.get("decision") in {"save", "edit"} for item in row.rules)]
+    blocked = blocked_rule_undos(session=session, ask_ids=[row.ask_id for row, _ in saved])
+    return [
+        OpenAsk(**row.model_dump(), agent_name=name, queue_blocked=False,
+                repeatedly_asking=False, repeatedly_asking_until=None)
+        for row, name in saved if row.ask_id not in blocked
+    ]
+
+
+class _AskSettings:
+    """What one snapshot reads for its next-agent asks' permission lines: each Code Project's mode and folders,
+    once per Project. A Project whose stored settings fail validation gives all its asks None. A folder the
+    sidecar may not search, such as a checkout under a folder it can't open, gives only the ask whose agent
+    would work there a None folder. Each logs one warning per Project and snapshot; the go check reads the
+    Project again strictly."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+        self._modes: dict[str, PermissionMode | None] = {}
+        self._folders = AgentFolders(session)
+        #: The Projects this snapshot couldn't read, each logged once.
+        self._unreadable: set[str] = set()
+        #: The Projects with a folder this snapshot couldn't search, each logged once.
+        self._unsearchable: set[str] = set()
+
+    def permission(self, *, row: AskRow, flow_agent: FlowAgent) -> EnginePermission | None:
+        """The agent's setting on the Codex engine, from its Code Project's mode."""
+        if row.project_id not in self._modes:
+            try:
+                self._modes[row.project_id] = project_permission_mode(session=self._session, project_id=row.project_id)
+            except (ValidationError, OSError):
+                self._mark_unreadable(row=row)
+                self._modes[row.project_id] = None
+        mode = self._modes[row.project_id]
+        return None if mode is None else engine_permission(flow_agent=flow_agent, project_mode=mode)
+
+    def agent_folder(self, *, row: AskRow, proposal: Proposal) -> AgentFolder | None:
+        """The folder the agent would work in first on Claude Code (``AgentFolders``)."""
+        if row.work_item_id is None or row.project_id in self._unreadable:
+            return None
+        try:
+            item = get_work_item_in_transaction(
+                session=self._session, owner_user_id=row.user_id, work_item_id=row.work_item_id,
+            )
+        except WorkItemNotFound:
+            return None
+        try:
+            return self._folders.folder(item=item, flow_agent=proposal.flow_agent, part_label=proposal.part_label)
+        except WorkItemNotFound:
+            return None
+        except ValidationError:
+            # The Project's stored settings fail validation, so none of its asks can name a folder.
+            self._mark_unreadable(row=row)
+        except OSError:
+            # Only this ask's folder is out of reach; the Project's other asks name their own.
+            if row.project_id not in self._unsearchable:
+                self._unsearchable.add(row.project_id)
+                logger.warning(
+                    "A Code Project's folder can't be searched for a next-agent ask's Claude settings",
+                    extra={"project_id": row.project_id},
+                )
+        return None
+
+    def _mark_unreadable(self, *, row: AskRow) -> None:
+        if row.project_id not in self._unreadable:
+            self._unreadable.add(row.project_id)
+            logger.warning(
+                "A Code Project can't be read for its next-agent asks' permission settings",
+                extra={"project_id": row.project_id},
+            )
+
+
+def _shows_permission_line(
+    *, row: AskRow, proposal: Proposal, handoff: Handoff | None, open_handoffs: set[tuple[str, str, FlowAgent]],
+) -> bool:
+    """Whether the ask's card can show a permission line: an open next-agent ask with a work item and a proposal,
+    except a coordinator's proposal of a later agent, which can start only through that agent's open hand-off."""
+    if row.kind != "next_agent" or row.work_item_id is None:
+        return False
+    if proposal.proposed_by_session_id is None or handoff is not None or proposal.flow_agent in FIRST_AGENTS:
+        return True
+    return (row.project_id, row.work_item_id, proposal.flow_agent) in open_handoffs
+
+
+def _open_asks(
+    *, session: Session, now: datetime, owner: str | None = None, stopped_waiting: Callable[[str], bool] = lambda _: False,
+) -> list[OpenAsk]:
+    # Count received openings, including asks already closed. A producer's
+    # own clock cannot make its stream of arrivals disappear from the fold.
+    # A Codex engine's own approvals and questions follow the person's approval
+    # policy and each one stops the engine until it closes, so they never fold
+    # the agent's other asks.
+    window = timedelta(seconds=60)
+    recent = (
+        select(FactoryEventRow.user_id, FactoryEventRow.project_id, FactoryEventRow.session_id,
+               FactoryEventRow.received_at, func.row_number().over(
+                   partition_by=(FactoryEventRow.user_id, FactoryEventRow.project_id, FactoryEventRow.session_id),
+                   order_by=(col(FactoryEventRow.received_at).desc(), col(FactoryEventRow.seq).desc()),
+               ).label("rank"))
+        .where(
+            FactoryEventRow.kind == "ask.opened",
+            FactoryEventRow.source != "engine",
+            col(FactoryEventRow.received_at) > now - window,
+            col(FactoryEventRow.received_at) <= now,
+            col(FactoryEventRow.session_id).is_not(None),
+        )
+        .subquery()
+    )
+    # The fold ends when this agent's eleventh-newest opening leaves the window.
+    # Send the deadline with the projection so even an idle view can unfold.
+    fold_deadlines = {
+        (user_id, project_id, session_id): received_at + window
+        for user_id, project_id, session_id, received_at in session.exec(
+            select(recent.c.user_id, recent.c.project_id, recent.c.session_id, recent.c.received_at)
+            .where(recent.c.rank == 11)
+        )
+    }
+    rows = [
+        (row, name, proposal_of(row=row), None if row.handoff is None else Handoff.model_validate(row.handoff))
+        for row, name in session.exec(
+            _asks_with_agent_name().where(
+                AskRow.state == "open",
+                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change")), AskRow.user_id == owner),
+            ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
+        )
+    ]
+    page_ids = {row.page_id for row, *_ in rows if row.page_id is not None}
+    titles = dict(session.exec(
+        select(LibraryPageRow.page_id, LibraryPageRow.title).where(col(LibraryPageRow.page_id).in_(page_ids))
+    ).all()) if page_ids else {}
+    # A coordinator's proposal of a later agent starts through that agent's open hand-off on its work item.
+    open_handoffs = {
+        (row.project_id, row.work_item_id, proposal.flow_agent) for row, _, proposal, handoff in rows
+        if row.kind == "next_agent" and row.work_item_id is not None and proposal is not None
+        and handoff is not None and handoff.kind == "next"
+    }
+    settings = _AskSettings(session)
+    queued: set[tuple[str, str, str | None]] = set()
+    result: list[OpenAsk] = []
+    for row, name, proposal, handoff in rows:
+        # A Library page's question waits on the user alone, so no ask of its writer holds it back.
+        blocking = row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None
+        agent = (row.user_id, row.project_id, row.session_id)
+        permission, agent_folder = None, None
+        if proposal is not None and _shows_permission_line(
+            row=row, proposal=proposal, handoff=handoff, open_handoffs=open_handoffs,
+        ):
+            permission = settings.permission(row=row, flow_agent=proposal.flow_agent)
+            agent_folder = settings.agent_folder(row=row, proposal=proposal)
+        result.append(OpenAsk(
+            **(row.model_dump() | {"proposal": proposal, "handoff": handoff}),
+            terminal_reason=terminal_reason(row=row), agent_name=name,
+            rule_publication_pending=save_pending(row=row), queue_blocked=blocking and agent in queued,
+            repeatedly_asking=agent in fold_deadlines,
+            repeatedly_asking_until=fold_deadlines.get(agent),
+            page_title=titles.get(row.page_id) if row.page_id is not None else None,
+            permission=permission, agent_folder=agent_folder,
+        ))
+        # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
+        if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
+            queued.add(agent)
+    return result
+
+
+def _changed_seqs(*, session: Session, owner_user_id: str) -> dict[str, int]:
+    """Each work item's last seq that changes its Inbox entry, by the item's public id."""
+    user_change = or_(*(
+        func.json_type(FactoryEventRow.data, f"$.{field}").is_not(None) for field in INBOX_USER_FIELDS
+    ))
+    rows = session.exec(
+        select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))
+        .select_from(FactoryEventRow)
+        .outerjoin(FactoryWorkItemMember, col(FactoryWorkItemMember.session_id) == col(FactoryEventRow.session_id))
+        .where(
+            FactoryEventRow.user_id == owner_user_id,
+            or_(col(FactoryEventRow.work_item_id).is_not(None), col(FactoryWorkItemMember.work_item_id).is_not(None)),
+            or_(
+                col(FactoryEventRow.kind).in_(INBOX_CHANGE_KINDS),
+                FactoryEventRow.kind == "work_item.created",
+                (FactoryEventRow.kind == "work_item.changed") & user_change,
+            ),
+        )
+        .group_by(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id)
+    )
+    changed: dict[str, int] = {}
+    for event_item_id, member_item_id, seq in rows:
+        # An event that names its work item counts for that item; otherwise
+        # it counts for the item its session joined.
+        item_id = event_item_id if event_item_id is not None else public_work_item_id(member_item_id)
+        changed[item_id] = max(seq, changed.get(item_id, 0))
+    return changed
+
+
+def _work_items(*, session: Session, owner_user_id: str | None) -> list[SnapshotWorkItem]:
+    if owner_user_id is None:
+        return []
+    changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
+    return [
+        SnapshotWorkItem(**item.model_dump(), changed_seq=changed.get(item.id, 0))
+        for item in read_owner_work_items(session=session, owner_user_id=owner_user_id)
+    ]
+
+
+def _read_snapshot(
+    *, db_uri: str, now: datetime, owner_user_id: str | None, stopped_waiting: Callable[[str], bool] = lambda _: False,
+) -> FactoryState:
+    with read_transaction(db_uri=db_uri) as session:
+        position = read_stream_position(session=session)
+        rows = read_session_rows(session=session)
+        owed = start_lines_owed_in_transaction(session=session, rows=rows)
+        return FactoryState(
+            as_of_seq=position.last_seq, epoch=position.epoch,
+            open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
+            recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
+            recent_expired_asks=_recent_expired_asks(session=session, owner=owner_user_id),
+            recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
+            sessions=[SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed) for row in rows],
+            work_items=_work_items(session=session, owner_user_id=owner_user_id),
+            session_costs=read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id),
+            today=read_today(session=session, owner_user_id=owner_user_id, since=local_midnight(now=now)),
+        )
+
+
+def read_factory_state(*, db_uri: str, owner_user_id: str | None = None) -> FactoryState:
+    """The snapshot; ``work_items``, ``session_costs`` and ``today`` hold
+    ``owner_user_id``'s work items, agents' costs and totals, and none without
+    an owner."""
+    now = datetime.now(UTC)
+    broker = get_ask_broker(db_uri=db_uri)
+
+    def stopped_waiting(ask_id: str) -> bool:
+        return broker.stopped_waiting(ask_id=ask_id)
+
+    state = _read_snapshot(db_uri=db_uri, now=now, owner_user_id=owner_user_id, stopped_waiting=stopped_waiting)
+    due = [ask.ask_id for ask in state.open_asks if (action := deadline_action(row=ask, now=now)) is not None
+           and (action != "engine_overdue" or stopped_waiting(ask.ask_id))]
+    if due:
+        broker.settle_deadlines(ask_ids=due, now=now)
+        return _read_snapshot(db_uri=db_uri, now=now, owner_user_id=owner_user_id, stopped_waiting=stopped_waiting)
+    return state

@@ -1,0 +1,686 @@
+"""Record the turns of the Anton agents Factory started, from their chats' streams.
+
+An Anton agent is a conversation: its Factory session id is the conversation
+id. ``RunRegistry.start`` asks ``AntonEvents.observe`` about every interactive
+turn, on a worker thread. It follows a turn only when the Factory store holds
+an active launcher launch of harness ``anton`` for the conversation, with the
+agent's session record. A Composer chat, a scheduled run and a channel turn
+get no observer, so they get no event, ask or row. The observer then records
+the turn only when its ``response.created`` names Anton, or names Cowork's
+direct answer to a request that picked Anton (``TurnContext.harness``), and
+drops a turn another harness ran in the chat. A turn that fails or stops
+before its ``response.created`` is recorded as the agent's when its request
+picked Anton, and dropped otherwise. Each turn of the agent's starts with a
+model or effort change when its picks (``TurnContext.picks``) differ from the
+agent's own, so a send on another harness changes none of the agent's picks.
+
+The observer reads each frame the turn's buffer writes on the event loop and
+hands what Factory keeps to one FIFO writer thread, which writes it in the
+order the frames came. The writer checks in each write that the launch is
+still the one the turn started under, so a turn the user ended or whose chat
+was deleted writes nothing more.
+
+The answer route's note of where the person answered waits here, in memory,
+until the turn's ``response.ask_user_answered`` frame arrives. Notes are kept
+only for conversations a live observer follows.
+"""
+
+import logging
+import threading
+from collections import Counter, deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import partial
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlmodel import Session, col, select
+
+from cowork.common.logger import log_context
+from cowork.factory import events
+from cowork.factory.anton_asks import OpenedQuestion, ask_user_tool_used, close_anton_ask, open_anton_ask, withdraw_asks
+from cowork.factory.anton_capture import (
+    ASK_USER_TOOL, CAPTURED_FRAME_TYPES, GENERIC_TOOL_ROLE, TOOL_END_ROLES, AntonAskAnswered, AntonAskUser,
+    AntonCapture, AntonCompacted, AntonCreated, AntonEnded, AntonThought, AntonToolOutcome, AskUserInput,
+    ask_user_input, capture_frame, ends_without_tool_done,
+)
+from cowork.factory.anton_event_map import (
+    AntonScope, chat_deleted, compacted, effort_changed, interrupted_by_restart, model_changed, session_started,
+    tool_used, turn_end_plan, turn_ended, turn_started,
+)
+from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
+from cowork.factory.event_stream import append_event, append_in_transaction
+from cowork.factory.events import SessionLaunchingData, TurnStartedData
+from cowork.factory.launch_memory import memory_project_path
+from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.handlers.response_routing import DIRECT_HARNESS
+from cowork.streaming.turn_observers import (
+    AnswerNote, TurnContext, TurnEnding, TurnOutcome, TurnPicks, register_answer_hook,
+    register_conversation_deleted_hook, register_turn_observer_factory, unregister_answer_hook,
+    unregister_conversation_deleted_hook, unregister_turn_observer_factory,
+)
+
+logger = logging.getLogger(__name__)
+
+#: The row states a turn the previous process ran can have left behind.
+_RUNNING_STATES = ("starting", "working", "needs_you", "stopping")
+#: The thought roles that end a scratchpad, memorize or recall call, by the tool each names.
+_FAMILY_TOOLS = {role: role.split(".")[1] for role in TOOL_END_ROLES}
+
+
+class AntonLaunch(BaseModel):
+    """The Factory launch an Anton turn runs under."""
+
+    model_config = ConfigDict(frozen=True)
+
+    scope: AntonScope
+    launch_seq: int
+    model: str | None
+
+
+def read_anton_launch(*, db: Session, session_id: str) -> AntonLaunch | None:
+    """The conversation's active launcher launch of an Anton agent with its
+    session record, read in the caller's transaction; None for any other conversation."""
+    current = last_launch_state_in_transaction(session=db, session_id=session_id)
+    if current is None or not current[1] or current[0].harness != "anton":
+        return None
+    launch = current[0]
+    record = db.get(FactorySessionRecordRow, session_id)
+    owner = ("anton", launch.user_id, launch.project_id)
+    if record is None or (record.agent, record.user_id, record.project_id) != owner:
+        return None
+    return AntonLaunch(
+        scope=AntonScope(user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
+                         session_id=session_id),
+        launch_seq=launch.seq, model=SessionLaunchingData.model_validate(launch.data).model,
+    )
+
+
+class _Write:
+    """One write transaction's appends, and what they changed."""
+
+    def __init__(self, *, db: Session) -> None:
+        self.db = db
+        self.changed = False
+        self.closed: list[str] = []
+
+    def append(self, *, event: events.FactoryEvent) -> FactoryEventRow | None:
+        """Store ``event``; its row, or None when the stream already holds it."""
+        result = append_in_transaction(session=self.db, event=event)
+        if not result.stored:
+            return None
+        self.changed = True
+        if event.kind in {"session.ended", "interrupted"}:
+            self.closed.extend(withdraw_for_session_event(session=self.db, event=event))
+        return result.row
+
+    def close(self, *, ask_ids: list[str]) -> None:
+        if ask_ids:
+            self.changed = True
+            self.closed.extend(ask_ids)
+
+
+@dataclass(frozen=True)
+class _AskUserCall:
+    """An ``ask_user`` call whose input ended, waiting for the question it asked."""
+
+    tool_use_id: str
+    #: The call's question and option values; None when its input could not be read.
+    asked: AskUserInput | None
+
+
+@dataclass
+class _HeldCall:
+    """A tool call whose input ended, waiting for the frame that says how it
+    went: its scratchpad result, or its ``tool_done``."""
+
+    name: str
+    #: Whether the call failed when the turn ends before that frame came.
+    #: Anton's turn loop (``ChatSession._stream_and_handle_tools``) sends a
+    #: call's result or its ``tool_done`` when the call finishes or the loop
+    #: refuses it. A call still held when the turn ends never finished: a
+    #: cancel or a failure of the turn cut it, a limit's hand-back left it
+    #: undispatched, or Anton raised while it prepared or ran the call's
+    #: scratchpad cell. Only the calls the loop's interactive branch runs
+    #: send no frame even when they finish (``ends_without_tool_done``), so
+    #: they count as working.
+    fails_unsettled: bool
+
+
+class _AntonTurn:
+    """What the writer knows of one turn. Only the writer thread reads or changes it."""
+
+    def __init__(self, *, launch: AntonLaunch, run_id: str, picks: TurnPicks | None) -> None:
+        self.launch = launch
+        self.run_id = run_id
+        #: The model and effort the turn runs on (``TurnContext.picks``).
+        self.picks = picks
+        self.turn_index: int | None = None
+        self.turn_seq: int | None = None
+        #: The name of each tool call whose input has started and not ended, by its tool_use_id.
+        self.tools: dict[str, str] = {}
+        #: The tool calls whose input ended and whose outcome has not arrived, by tool_use_id.
+        self.held: dict[str, _HeldCall] = {}
+        #: The ``ask_user`` calls whose input ended, oldest first, each waiting for its question.
+        self.ask_user_calls: list[_AskUserCall] = []
+        #: The ``ask_user`` call each of the model's questions answers, by question id.
+        self.paired: dict[str, str] = {}
+        self.questions: dict[str, OpenedQuestion] = {}
+        #: Every ask this turn opened, which its end withdraws when still open.
+        self.opened: list[str] = []
+        self.asked: Counter[str] = Counter()
+        self.compactions = 0
+        self.failure_code: str | None = None
+
+    @property
+    def scope(self) -> AntonScope:
+        return self.launch.scope
+
+    def start(self, *, write: _Write, at: datetime) -> None:
+        """The turn's ``turn.started``, after the launch's ``session.started`` when the launch has none yet,
+        and after the change of the agent's model or effort when the turn runs on other picks."""
+        db, scope = write.db, self.scope
+        since_launch = select(FactoryEventRow).where(
+            FactoryEventRow.session_id == scope.session_id, FactoryEventRow.source == "anton_stream",
+            FactoryEventRow.seq > self.launch.launch_seq,
+        )
+        if db.exec(since_launch.where(FactoryEventRow.kind == "session.started").limit(1)).first() is None:
+            path = memory_project_path(session=db, project_id=scope.project_id)
+            write.append(event=session_started(scope=scope, run_id=self.run_id, at=at, cwd=str(path) if path else "",
+                                               model=self.launch.model))
+        last = db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == scope.session_id, FactoryEventRow.source == "anton_stream",
+            FactoryEventRow.kind == "turn.started",
+        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+        # A records delete removes the launch's turns, and the agent's row still
+        # says its chat had one, so the person's next turn is not the start line.
+        # A turn that runs on through Delete all writes its index back to the
+        # row at its end, and the row drops a turn numbered below its index,
+        # so the next turn counts on from the row's index too.
+        stored = db.get(FactorySessionRow, scope.session_id)
+        projection = SessionProjection.model_validate(stored.projection) if stored is not None else None
+        if projection is not None and self.picks is not None:
+            self.change_picks(write=write, recorded=projection.pick, at=at)
+        had_turn = projection is not None and projection.conversation_had_turn
+        first_since_launch = (last is None or last.seq < self.launch.launch_seq) and not had_turn
+        last_index = TurnStartedData.model_validate(last.data).turn_index if last is not None else 0
+        row_index = projection.turn_index if projection is not None and projection.turn_index is not None else 0
+        index = max(last_index, row_index) + 1
+        row = write.append(event=turn_started(scope=scope, run_id=self.run_id, at=at, turn_index=index,
+                                              opened_by="start_line" if first_since_launch else "user"))
+        if row is not None:
+            self.turn_index, self.turn_seq = index, row.seq
+
+    def change_picks(self, *, write: _Write, recorded: events.HarnessPick, at: datetime) -> None:
+        """The agent's model and effort changes, when the turn's send picked others than the row recorded.
+        A pick Factory has no shape for, such as an effort the request never checks, is logged and
+        skipped on its own, so the other pick's change and the turn are still recorded."""
+        for change in (model_changed, effort_changed):
+            try:
+                event = change(scope=self.scope, run_id=self.run_id, recorded=recorded, picks=self.picks, at=at)
+            except ValidationError:
+                logger.warning("An Anton agent's pick change has no Factory shape", extra={
+                    "event": "operation_failed", "operation": "record_anton_picks",
+                    **log_context(conversation_id=self.scope.session_id),
+                })
+                continue
+            if event is not None:
+                write.append(event=event)
+
+    def thought(self, *, frame: AntonThought) -> None:
+        """Follow a tool call to the end of its input. Every call is then held
+        until a frame says how it went, since Anton can still refuse a call
+        whose input ended. An ``ask_user`` call waits for its question to close."""
+        if frame.role in TOOL_END_ROLES:
+            name = self.tools.pop(frame.tool_use_id, _FAMILY_TOOLS[frame.role])
+        elif frame.role == GENERIC_TOOL_ROLE and frame.tool_use_id in self.tools:
+            name = self.tools.pop(frame.tool_use_id)
+            if name == ASK_USER_TOOL:
+                self.ask_user_calls.append(_AskUserCall(tool_use_id=frame.tool_use_id,
+                                                        asked=ask_user_input(content=frame.content)))
+                return
+        else:
+            # A start: a scratchpad, memorize or recall role, or a generic tool's first frame.
+            self.tools[frame.tool_use_id] = frame.label
+            return
+        self.held[frame.tool_use_id] = _HeldCall(
+            name=name, fails_unsettled=not ends_without_tool_done(name=name, content=frame.content),
+        )
+
+    def outcome(self, *, write: _Write, frame: AntonToolOutcome, at: datetime) -> None:
+        """Count a held call with the outcome its result or its ``tool_done`` gives, whichever comes first."""
+        held = self.held.pop(frame.tool_use_id, None)
+        if held is not None:
+            write.append(event=tool_used(scope=self.scope, run_id=self.run_id, at=at, turn_index=self.turn_index,
+                                         tool_name=held.name, tool_use_id=frame.tool_use_id, success=frame.success))
+
+    def pair(self, *, frame: AntonAskUser) -> None:
+        """Pair the model's question with the oldest ``ask_user`` call whose input asked it.
+
+        Anton publishes no question for a call it refuses (one option, a
+        duplicate value) and none for a call it drops, and ``generate_artifact``
+        asks its own questions under ``ask:`` ids with no ``ask_user`` call.
+        So a question pairs only with a call that asked the same question with
+        the same option values, or with none, and a call no question answers
+        is written as failed at the turn's end.
+        """
+        asked = frame.asked()
+        for call in self.ask_user_calls:
+            if call.asked == asked:
+                self.ask_user_calls.remove(call)
+                self.paired[frame.question_id] = call.tool_use_id
+                return
+
+    def ask(self, *, write: _Write, frame: AntonAskUser, at: datetime) -> None:
+        if frame.question_id.startswith("ask:"):
+            self.pair(frame=frame)
+        occurrence = self.asked[frame.question_id]
+        self.asked[frame.question_id] += 1
+        ask_id = open_anton_ask(
+            db=write.db, scope=self.scope, run_id=self.run_id, launch_seq=self.launch.launch_seq,
+            turn_seq=self._opening_turn_seq(db=write.db), frame=frame, at=at, occurrence=occurrence,
+        )
+        if ask_id is not None:
+            write.changed = True
+            self.questions[frame.question_id] = OpenedQuestion(ask_id=ask_id)
+            self.opened.append(ask_id)
+
+    def _opening_turn_seq(self, *, db: Session) -> int | None:
+        """The ``turn.started`` an ask of this turn must open under, or None to skip that check.
+
+        A records delete can remove the turn's start while the turn goes on:
+        Delete all takes a running agent's records too. The turn's questions
+        still open then. A later turn's start, when one exists, still refuses
+        this turn's ask as stale.
+        """
+        kept_or_later = db.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == self.scope.session_id, FactoryEventRow.source == "anton_stream",
+            FactoryEventRow.kind == "turn.started", col(FactoryEventRow.seq) >= self.turn_seq,
+        ).limit(1)).first()
+        return self.turn_seq if kept_or_later is not None else None
+
+    def answered(self, *, write: _Write, frame: AntonAskAnswered, note: AnswerNote | None, at: datetime) -> None:
+        opened = self.questions.pop(frame.question_id, None)
+        if opened is not None:
+            closed = close_anton_ask(db=write.db, scope=self.scope, ask_id=opened.ask_id, frame=frame, note=note, at=at)
+            write.close(ask_ids=[closed] if closed else [])
+        tool_use_id = self.paired.pop(frame.question_id, None)
+        if tool_use_id is not None:
+            write.append(event=ask_user_tool_used(scope=self.scope, run_id=self.run_id, at=at,
+                                                  turn_index=self.turn_index, tool_use_id=tool_use_id, frame=frame))
+
+    def end(self, *, write: _Write, ending: TurnEnding, at: datetime) -> None:
+        """Close what the turn left open, then write how it ended."""
+        if self.turn_index is None:
+            return
+        plan = turn_end_plan(ending=ending)
+        for tool_use_id, held in self.held.items():
+            # A call whose outcome never arrived.
+            write.append(event=tool_used(scope=self.scope, run_id=self.run_id, at=at, turn_index=self.turn_index,
+                                         tool_name=held.name, tool_use_id=tool_use_id,
+                                         success=not held.fails_unsettled))
+        for tool_use_id in [*(call.tool_use_id for call in self.ask_user_calls), *self.paired.values()]:
+            # An ask_user call whose question never closed.
+            write.append(event=tool_used(scope=self.scope, run_id=self.run_id, at=at, turn_index=self.turn_index,
+                                         tool_name=ASK_USER_TOOL, tool_use_id=tool_use_id, success=False))
+        self.held.clear()
+        self.ask_user_calls.clear()
+        self.paired.clear()
+        self.questions.clear()
+        write.close(ask_ids=withdraw_asks(db=write.db, scope=self.scope, ask_ids=self.opened, reason=plan.withdrawal,
+                                          at=at))
+        self.opened.clear()
+        for event in turn_ended(scope=self.scope, run_id=self.run_id, at=at, turn_index=self.turn_index, plan=plan,
+                                code=self.failure_code):
+            write.append(event=event)
+
+    def end_unstarted(self, *, write: _Write, ending: TurnEnding, code: str | None, at: datetime) -> None:
+        """Start and end a turn that failed or stopped before its
+        ``response.created``, with the code of its ``response.failed``, so the
+        row leaves Starting and a Stop is confirmed."""
+        self.failure_code = code
+        self.start(write=write, at=at)
+        self.end(write=write, ending=ending, at=at)
+
+    def apply(self, *, write: _Write, capture: AntonCapture, note: AnswerNote | None, at: datetime) -> None:
+        if isinstance(capture, AntonCreated):
+            if self.turn_index is None:
+                self.start(write=write, at=at)
+            return
+        if self.turn_index is None:
+            # The turn's start was never written, so nothing of it is.
+            return
+        if isinstance(capture, AntonThought):
+            self.thought(frame=capture)
+        elif isinstance(capture, AntonToolOutcome):
+            self.outcome(write=write, frame=capture, at=at)
+        elif isinstance(capture, AntonAskUser):
+            self.ask(write=write, frame=capture, at=at)
+        elif isinstance(capture, AntonAskAnswered):
+            self.answered(write=write, frame=capture, note=note, at=at)
+        elif isinstance(capture, AntonCompacted):
+            self.compactions += 1
+            write.append(event=compacted(scope=self.scope, run_id=self.run_id, at=at, count=self.compactions))
+        elif isinstance(capture, AntonEnded) and capture.failed:
+            self.failure_code = capture.code
+
+
+class AntonEventWriter:
+    """One thread that runs the adapter's writes in the order they were queued."""
+
+    def __init__(self) -> None:
+        #: Guards the fields below. Held only to queue or take one write, never while a write runs.
+        self._ready = threading.Condition()
+        #: The writes queued and not yet started, oldest first.
+        self._queued: deque[Callable[[], None]] = deque()
+        #: Set by ``close``: the thread runs what is queued, then stops.
+        self._closing = False
+        #: Set once no write queued from now on can run: the thread stopped, or ``close`` gave up on it.
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name="factory-anton-events", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def submit(self, *, work: Callable[[], None]) -> None:
+        """Queue ``work``. Never raises, and waits only for the queue's lock, so
+        the event loop can call it. Work queued after the writer stopped is
+        dropped, and logged."""
+        with self._ready:
+            if not self._stopped:
+                self._queued.append(work)
+                self._ready.notify()
+                return
+        _log_dropped(count=1)
+
+    def flush(self, *, timeout: float = 5.0) -> bool:
+        """Wait until everything queued so far is written. False when the wait timed out."""
+        done = threading.Event()
+        self.submit(work=done.set)
+        return done.wait(timeout)
+
+    def close(self, *, timeout: float) -> None:
+        """Write what is queued, for up to ``timeout`` seconds, then stop.
+
+        A thread that has not finished by then, as on a quit under load, runs
+        no further write: what it has not started is dropped, and logged with
+        its count. A write already running still finishes on the thread, and
+        a quit can cut it short too.
+        """
+        with self._ready:
+            self._closing = True
+            self._ready.notify()
+        self._thread.join(timeout)
+        if not self._thread.is_alive():
+            return
+        with self._ready:
+            self._stopped = True
+            dropped = len(self._queued)
+            self._queued.clear()
+        _log_dropped(count=dropped)
+
+    def _run(self) -> None:
+        while True:
+            with self._ready:
+                while not self._queued and not self._closing:
+                    self._ready.wait()
+                if not self._queued:
+                    self._stopped = True
+                    return
+                work = self._queued.popleft()
+            try:
+                work()
+            except Exception:
+                logger.exception("Could not record an Anton agent's event", extra={
+                    "event": "operation_failed", "operation": "record_anton_event",
+                })
+
+
+def _log_dropped(*, count: int) -> None:
+    """Log the writes the writer will never run, ``count`` of them."""
+    logger.warning("Anton agent events were dropped unwritten", extra={
+        "event": "operation_failed", "operation": "drain_anton_events", "count": count,
+    })
+
+
+class _AnswerNotes:
+    """Where the person answered each question of a followed conversation, until its frame arrives."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._followed: Counter[str] = Counter()
+        self._notes: dict[tuple[str, str], AnswerNote] = {}
+
+    def follow(self, *, conversation_id: str) -> None:
+        with self._lock:
+            self._followed[conversation_id] += 1
+
+    def forget(self, *, conversation_id: str) -> None:
+        with self._lock:
+            self._followed[conversation_id] -= 1
+            if self._followed[conversation_id] > 0:
+                return
+            del self._followed[conversation_id]
+            for key in [key for key in self._notes if key[0] == conversation_id]:
+                del self._notes[key]
+
+    def keep(self, *, note: AnswerNote) -> None:
+        with self._lock:
+            if note.conversation_id in self._followed:
+                self._notes[(note.conversation_id, note.question_id)] = note
+
+    def pop(self, *, conversation_id: str, question_id: str) -> AnswerNote | None:
+        with self._lock:
+            return self._notes.pop((conversation_id, question_id), None)
+
+
+class AntonTurnObserver:
+    """Follows one Anton agent's turn on the event loop. Never blocks, never raises."""
+
+    frame_types = CAPTURED_FRAME_TYPES
+
+    def __init__(self, *, adapter: "AntonEvents", context: TurnContext, launch: AntonLaunch) -> None:
+        self._adapter = adapter
+        self._conversation_id = context.conversation_id
+        self._turn = _AntonTurn(launch=launch, run_id=context.run_id, picks=context.picks)
+        #: Whether the request picked Anton, which says whose a turn is that ends before its
+        #: ``response.created``, and whose Cowork's direct answer is.
+        self._picked_anton = context.harness == "anton"
+        #: None until the turn's ``response.created`` names its harness, then whether it is one of the agent's own.
+        self._anton: bool | None = None
+        #: The code of a ``response.failed`` that came before any ``response.created``.
+        self._unstarted_failure: str | None = None
+        self._followed = True
+
+    def on_frame(self, *, event_type: str, data: dict[str, Any]) -> None:
+        if self._anton is False:
+            return
+        capture = capture_frame(event_type=event_type, data=data)
+        if capture is None:
+            return
+        if self._anton is None:
+            if isinstance(capture, AntonEnded) and capture.failed:
+                self._unstarted_failure = capture.code
+            if not isinstance(capture, AntonCreated):
+                return
+            # Cowork's direct answer (DIRECT_HARNESS) replies in the chat through the same turn
+            # registry without starting a harness, whichever harness the request picked. It is
+            # the agent's turn only when the request picked Anton. Any other label is another
+            # harness the person picked for the chat.
+            self._anton = capture.harness == "anton" or (capture.harness == DIRECT_HARNESS and self._picked_anton)
+            if not self._anton:
+                self._stop_following()
+                return
+        note = None
+        if isinstance(capture, AntonAskAnswered):
+            note = self._adapter.notes.pop(conversation_id=self._conversation_id, question_id=capture.question_id)
+        self._adapter.submit(turn=self._turn, work=partial(
+            self._turn.apply, capture=capture, note=note, at=datetime.now(UTC),
+        ))
+
+    def on_end(self, *, outcome: TurnOutcome) -> None:
+        self._stop_following()
+        if self._anton:
+            self._adapter.submit(turn=self._turn, work=partial(
+                self._turn.end, ending=outcome.ending, at=datetime.now(UTC),
+            ))
+        elif self._anton is None and self._picked_anton and outcome.ending in {"error", "cancelled"}:
+            # An Anton turn failed or stopped before its response.created, as
+            # when saving the question failed. The factory already found the
+            # agent's launch, so the turn is the agent's own. A turn another
+            # harness would have run in the chat writes nothing, as it would
+            # once its response.created named that harness.
+            self._adapter.submit(turn=self._turn, work=partial(
+                self._turn.end_unstarted, ending=outcome.ending, code=self._unstarted_failure, at=datetime.now(UTC),
+            ))
+
+    def _stop_following(self) -> None:
+        if self._followed:
+            self._followed = False
+            self._adapter.notes.forget(conversation_id=self._conversation_id)
+
+
+class AntonEvents:
+    """The Anton adapter of one Factory store: its turn observers, its hooks and its writer."""
+
+    def __init__(self, *, db_uri: str) -> None:
+        self.db_uri = db_uri
+        self.notes = _AnswerNotes()
+        self.writer = AntonEventWriter()
+        # A hook call already under way when the adapter closes finds it closed and does nothing.
+        self._open = True
+
+    def start(self) -> None:
+        self.writer.start()
+
+    def close(self, *, timeout: float) -> None:
+        """Take the hooks back, then write what is queued, for up to ``timeout``
+        seconds. What is still queued then is dropped and logged (``AntonEventWriter.close``)."""
+        self._open = False
+        self.unregister()
+        self.writer.close(timeout=timeout)
+
+    def register(self) -> None:
+        """Hand the observer factory and the hooks to the turn registry and the routes,
+        which call each of them with one positional argument. Registering twice registers once."""
+        register_turn_observer_factory(factory=self.observe)
+        register_answer_hook(hook=self.keep_note)
+        register_conversation_deleted_hook(hook=self.chat_deleted)
+
+    def unregister(self) -> None:
+        """Take the observer factory and the hooks back, so a turn start no longer asks this adapter."""
+        unregister_turn_observer_factory(factory=self.observe)
+        unregister_answer_hook(hook=self.keep_note)
+        unregister_conversation_deleted_hook(hook=self.chat_deleted)
+
+    def keep_note(self, note: AnswerNote) -> None:
+        if self._open:
+            self.notes.keep(note=note)
+
+    def observe(self, context: TurnContext) -> AntonTurnObserver | None:
+        """The turn's observer, or None for a turn that is no Factory Anton agent's. Runs on a worker thread."""
+        if not self._open or not context.interactive:
+            return None
+        try:
+            with read_transaction(db_uri=self.db_uri) as db:
+                launch = read_anton_launch(db=db, session_id=context.conversation_id)
+        except Exception:
+            logger.warning("Could not read the chat's Factory launch, so an Anton agent's turn may go unrecorded",
+                           exc_info=True, extra={
+                               "event": "operation_failed", "operation": "read_anton_launch",
+                               **log_context(conversation_id=context.conversation_id),
+                           })
+            return None
+        if launch is None:
+            return None
+        self.notes.follow(conversation_id=context.conversation_id)
+        return AntonTurnObserver(adapter=self, context=context, launch=launch)
+
+    def submit(self, *, turn: _AntonTurn, work: Callable[..., None]) -> None:
+        self.writer.submit(work=partial(self._commit, launch=turn.launch, apply=work))
+
+    def chat_deleted(self, conversation_id: str) -> None:
+        """End the agent whose chat was deleted, which withdraws its open asks."""
+        if not self._open:
+            return
+        at = datetime.now(UTC)
+
+        def apply(*, write: _Write) -> None:
+            launch = read_anton_launch(db=write.db, session_id=conversation_id)
+            if launch is not None:
+                write.append(event=chat_deleted(scope=launch.scope, at=at))
+
+        self.writer.submit(work=partial(self._commit_for_agent, session_id=conversation_id, apply=apply))
+
+    def _commit_for_agent(self, *, session_id: str, apply: Callable[..., None]) -> None:
+        """Run ``apply`` in one write transaction when the conversation is an
+        Anton agent's. Most are not, so a read finds that first and takes no
+        write lock; ``apply`` reads the launch again inside the write."""
+        with read_transaction(db_uri=self.db_uri) as db:
+            if read_anton_launch(db=db, session_id=session_id) is None:
+                return
+        self._commit(launch=None, apply=apply)
+
+    def _commit(self, *, launch: AntonLaunch | None, apply: Callable[..., None]) -> None:
+        """Run ``apply`` in one write transaction. With ``launch``, only while it is the session's active launch."""
+        with write_transaction(db_uri=self.db_uri) as db:
+            if launch is not None:
+                current = read_anton_launch(db=db, session_id=launch.scope.session_id)
+                if current is None or current.launch_seq != launch.launch_seq:
+                    return
+            write = _Write(db=db)
+            apply(write=write)
+        if write.changed:
+            notifier_for(db_uri=self.db_uri).publish()
+        if write.closed:
+            get_ask_broker(db_uri=self.db_uri).release_closed(ask_ids=write.closed)
+
+
+def sweep_interrupted_anton_agents(*, db_uri: str) -> None:
+    """Mark Interrupted each Anton agent whose turn the previous process left running.
+
+    Runs at startup after ``AskBroker.recover``, which has closed their asks
+    as "Cowork restarted", so the row is never left Needs you.
+    """
+    state = col(FactorySessionRow.projection)["state"].as_string()
+    harness = col(FactorySessionRow.projection)["harness"].as_string()
+    with read_transaction(db_uri=db_uri) as db:
+        rows = db.exec(select(FactorySessionRow).where(harness == "anton", state.in_(_RUNNING_STATES))).all()
+    at = datetime.now(UTC)
+    for row in rows:
+        scope = AntonScope(user_id=row.user_id, project_id=row.project_id,
+                           work_item_id=SessionProjection.model_validate(row.projection).work_item_id,
+                           session_id=row.session_id)
+        append_event(db_uri=db_uri, event=interrupted_by_restart(scope=scope, at=at))
+
+
+_registered: AntonEvents | None = None
+
+
+def register_anton_hooks(*, db_uri: str, drain_seconds: float) -> AntonEvents:
+    """Start following Anton agents' turns in this process. Called at server
+    start. An adapter a previous start left registered first writes what it
+    has queued, for up to ``drain_seconds``, as a shutdown does."""
+    global _registered
+    if _registered is not None:
+        _registered.close(timeout=drain_seconds)
+    adapter = AntonEvents(db_uri=db_uri)
+    adapter.start()
+    adapter.register()
+    _registered = adapter
+    return adapter
+
+
+def close_anton_hooks(*, timeout_seconds: float) -> None:
+    """Stop following new turns, then write the queued events of the turns the
+    shutdown ended, for up to ``timeout_seconds``. What is still queued then is
+    dropped and logged with its count (``AntonEventWriter.close``)."""
+    global _registered
+    if _registered is not None:
+        _registered.close(timeout=timeout_seconds)
+        _registered = None

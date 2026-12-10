@@ -1,0 +1,990 @@
+"""Own Factory ask transitions and the live adapter holds of one sidecar store.
+
+Call these methods on a worker thread. The Factory writer lock orders opening
+a hold, recording a decision, and handing it to the adapter. A hold must only
+enqueue the answer or release a waiter; it must never wait for the harness to
+confirm. Confirmation is a separate broker transition.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from threading import Lock
+from abc import ABC, abstractmethod
+from typing import Literal, NamedTuple
+
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import and_, or_
+from sqlmodel import Session, col, select
+
+from cowork.factory.ask_answers import AskError, WindowAnswer, invalid_answer, prepare_opening, validate_answer
+from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
+from cowork.factory.ask_records import (
+    Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
+)
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import (
+    AskAnswered, AskAnsweredData, AskExpired, AskExpiredData, AskOpened, AskReturned, AskReturnedData, AskSent,
+    AskSentData, AskWithdrawn, AskWithdrawnData,
+    END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, EventSource, FactoryEvent, HarnessPick,
+)
+from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import session_boundary
+from cowork.factory.session_state import INACTIVE_SESSION_STATES, WAITING_ASK_KINDS
+from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.worktree_ports import close_port_previews
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
+
+
+logger = logging.getLogger(__name__)
+
+#: Why an open ask closed when its agent's turn was interrupted, and when Cowork quit or restarted.
+AGENT_INTERRUPTED: EngineWithdrawal = "Agent interrupted"
+COWORK_RESTARTED: EngineWithdrawal = "Cowork restarted"
+#: Why an open ask closed when its harness no longer waits for any answer to it.
+HOLD_LOST: EngineWithdrawal = "Hold lost"
+#: Why an open ask closed when its agent's turn or session failed.
+AGENT_FAILED: EngineWithdrawal = "Agent failed"
+#: Why an open question closed when its agent's turn ended on its own without an answer.
+QUESTION_WITHDRAWN: EngineWithdrawal = "Agent withdrew the question"
+#: The reason a launcher relaunch's withdrawals give, both here and for the
+#: recovery ask ``cowork.factory.relaunch`` withdraws.
+RELAUNCH_WITHDRAW_REASON: EngineWithdrawal = "Agent relaunched"
+#: The reason an agent's session event gives the asks it withdraws; any other event interrupts them.
+SESSION_WITHDRAWALS: dict[str, EngineWithdrawal] = {"session.launching": RELAUNCH_WITHDRAW_REASON, "session.ended": "Agent ended"}
+#: How long past a Codex engine ask's deadline the Factory waits for the
+#: engine's own record of the close before it asks the engine's broker.
+ENGINE_RECORD_GRACE = timedelta(minutes=2)
+#: Why the answer route refuses an answer to an open ask with 409: one of the
+#: agent's moves (``AnswerRefusal``), or an older ask of the same agent that
+#: waits for its answer first.
+AnswerConflictReason = Literal[AnswerRefusal, "older_ask_open"]
+
+
+class AnswerConflict(BaseModel):
+    """The 409 body ``AskBroker.answer`` sends when the ask can't take this answer now."""
+
+    reason: AnswerConflictReason
+
+
+class HoldLost(Exception):
+    """The adapter knows that no waiter received this delivery."""
+
+
+class MovedOn(Exception):
+    """The harness's request closed before this delivery reached it, so another answer settled it."""
+
+
+class AnswerDropped(Exception):
+    """The harness's request closed while it took this delivery, without acting on it.
+
+    Nothing waits for an answer any more, so ``AskBroker.answer`` withdraws the
+    ask itself. The harness may have recorded the answer before it failed.
+    ``AskBroker.answer`` withdraws the ask before it releases the writer lock,
+    so an adapter that reads records under that lock, as
+    ``EngineEventAdapter.drain`` does, finds the ask already closed.
+    """
+
+
+class AskHold(ABC):
+    """deliver enqueues one answer. release unblocks any waiter still held without a decision.
+
+    check refuses, with an AskError, an answer the harness would refuse, before
+    the broker reserves it. By default a hold accepts every answer the ask's
+    own validation accepts.
+    """
+
+    @abstractmethod
+    def deliver(self, *, answer: WindowAnswer) -> None: ...
+
+    @abstractmethod
+    def release(self) -> None: ...
+
+    def check(self, *, answer: WindowAnswer) -> None:
+        return None
+
+    def waiting(self) -> bool:
+        """Whether the harness still waits for an answer through this hold."""
+        return True
+
+
+def _release_waiter(hold: AskHold) -> None:
+    try:
+        hold.release()
+    except Exception:
+        # A failing adapter cannot interrupt cleanup or notification of already committed state.
+        logger.error("Could not release a Factory ask hold", extra={
+            "event": "operation_failed", "operation": "release_ask_hold",
+        })
+
+
+class _Reservation(NamedTuple):
+    ask: Ask
+    hold: AskHold | None = None
+    body: WindowAnswer | None = None
+    refusal: AskError | None = None
+
+
+def _scope(*, row: AskRow) -> dict:
+    # A Library question keeps its writer on the record, but no harness holds its event.
+    session_id = None if _from_page(row=row) and row.harness is None else row.session_id
+    return dict(user_id=row.user_id, project_id=row.project_id, session_id=session_id,
+                work_item_id=row.work_item_id, harness=row.harness)
+
+
+def _window_conflict(*, row: AskRow) -> AskError:
+    body = {"state": row.state}
+    if row.state == "open" and row.sent_at is not None:
+        body["sent_at"] = row.sent_at.isoformat()
+    return AskError(status_code=409, body=body)
+
+
+def _refused(*, reason: AnswerConflictReason) -> AskError:
+    return AskError(status_code=409, body=AnswerConflict(reason=reason).model_dump())
+
+
+def _lost() -> AskError:
+    return _refused(reason="hold_lost")
+
+
+def _require_row(*, session: Session, ask_id: str) -> AskRow:
+    row = session.get(AskRow, ask_id)
+    if row is None:
+        raise AskError(status_code=404, body={"detail": "Ask not found"})
+    return row
+
+
+#: Why the Factory answer route refuses an Anton agent's question.
+ANSWERS_IN_CHAT = "anton_answers_in_chat"
+
+
+def answers_in_chat(*, row: AskRow) -> bool:
+    """Whether the ask is an Anton agent's question, which only its chat's answer route answers.
+
+    Anton waits in its own answer broker (``cowork.streaming.answers``), so
+    the window answers it through ``POST /api/v1/responses/answer``, and the
+    Factory answer route refuses it before writing anything.
+    """
+    return row.harness == "anton" and row.source == "anton_stream"
+
+
+def _in_chat() -> AskError:
+    return AskError(status_code=422, body={"detail": ANSWERS_IN_CHAT, "reason": ANSWERS_IN_CHAT})
+
+
+def refuse_chat_answers(*, db_uri: str, ask_id: str) -> None:
+    """Raise the Factory answer route's refusal for an Anton question, before any branch of the route writes."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+    if row is not None and answers_in_chat(row=row):
+        raise _in_chat()
+
+
+TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
+
+
+def _discard_unconfirmed_answer(*, row: AskRow) -> None:
+    row.decision = None
+    row.answer_chars = None
+    row.answer_text = None
+
+
+def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState, reason: str = "", source: EventSource,
+            at: datetime | None = None, answered_in: Literal["inbox", "auto"] = "inbox", pick: HarnessPick | None = None,
+            answer_chars_in_tab: int | None = None, decision_in_tab: str | None = None,
+            approved: bool | None = None) -> None:
+    """Store the final state with its one event, in the caller's transaction.
+    ``answered_in`` names who answered an ``answered`` ask: the user, or Auto.
+    ``answer_chars_in_tab`` is the length of a typed answer the harness itself
+    reports for an ``answered_in_tab`` close; a window's unsent answer never counts.
+    ``decision_in_tab`` is the decision the harness itself reports for that
+    close, such as an Anton option's label. ``approved`` is an Anton approval
+    card's outcome (``AskAnsweredData.approved``)."""
+    at = at or datetime.now(UTC)
+    row.state = state
+    if row.kind == "next_agent" and (state != "answered" or row.decision != "start"):
+        close_port_previews(session=session, ask_id=row.ask_id, opened_seq=row.opened_seq)
+    scope = _scope(row=row)
+    receipt = {"ask_id": row.ask_id, "opened_seq": row.opened_seq or None}
+    if row.kind == "memory_change":
+        receipt["display_kind"] = row.kind
+    if row.hook_match and row.hook_match.get("enriched") and not row.secret:
+        # The prepared label can be replayed without any grant or form contents.
+        receipt.update(display_kind=row.kind, display_summary=row.summary)
+    if state != "answered":
+        _discard_unconfirmed_answer(row=row)
+    if state == "answered_in_tab":
+        row.answer_chars = answer_chars_in_tab
+        row.decision = decision_in_tab
+    if state in ("answered", "answered_in_tab"):
+        row.answered_at = at
+        answered_by_user_at = row.sent_at if state == "answered" and row.sent_at is not None else at
+        row.waited_seconds = max(0.0, (answered_by_user_at - row.opened_at).total_seconds())
+        row.answered_in = "tab" if state == "answered_in_tab" else answered_in
+        opening = row.start_opening if pick is not None else None
+        event = AskAnswered(
+            **scope, source=source, at=at, data=AskAnsweredData(
+                **receipt, decision=row.decision, answered_in=row.answered_in,
+                waited_seconds=row.waited_seconds, answer_chars=row.answer_chars, pick=pick, memory_level=row.memory_level,
+                work_kind=row.proposal["work_kind"] if opening else None, approved=approved, **(opening or {}),
+            ),
+        )
+    elif state == "withdrawn":
+        event = AskWithdrawn(**scope, source=source, at=at, data=AskWithdrawnData(**receipt, reason=reason))
+    else:
+        event = AskExpired(**scope, source=source, at=at, data=AskExpiredData(**receipt))
+    session.add(row)
+    append_in_transaction(session=session, event=event)
+
+
+def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
+    """Leave the ask open for its Terminal only, and forget any answer the window sent, in the caller's write."""
+    row.answerable_in = ["tab"]
+    row.sent_at = None
+    _discard_unconfirmed_answer(row=row)
+    session.add(row)
+
+
+def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime) -> None:
+    """Send a Claude Code ask back to its Terminal, which still shows the prompt after the window's sent allow,
+    in the caller's write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended."""
+    tab_only_in_transaction(session=session, row=row)
+    tool = HookMatch.model_validate(row.hook_match).tool if row.hook_match is not None else None
+    append_in_transaction(session=session, event=AskReturned(
+        **_scope(row=row), source="agent_view", at=at,
+        data=AskReturnedData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, tool_name=tool),
+    ))
+
+
+def _lose_hold(*, session: Session, row: AskRow) -> None:
+    # A tab keeps its own prompt, and a Codex engine keeps its own card in the
+    # agent's Chat, which the engine's next record closes.
+    tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not (row.source == "mcp" and row.kind == "question")
+    if tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
+        tab_only_in_transaction(session=session, row=row)
+    else:
+        finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=HOLD_LOST)
+
+
+def _from_page(*, row: AskRow | Ask) -> bool:
+    return row.kind == "question" and row.page_id is not None
+
+
+def queues_inbox_answers(*, row: AskRow) -> bool:
+    """Whether an open ask holds its agent's later asks in the Inbox until it closes.
+
+    Only an ask that holds its agent and that the Inbox can answer does. A
+    hand-off's next-agent card never holds its agent, which keeps working and
+    may ask again. One that only the agent's own tab or Chat can answer leaves
+    the agent's later asks free, so they never wait on a card the Inbox offers
+    no answer for. A question on the agent's Library page waits on the user,
+    never the agent, so it holds nothing either. ``AskBroker._reserve`` refuses an
+    answer behind such an ask, and the snapshot marks the asks behind it
+    ``queue_blocked``.
+    """
+    if row.sent_at is not None and (row.harness, row.source) in (("codex_engine", "engine"), ("claude_code", "hook")):
+        # ``AskBroker.answer`` keeps ``sent_at`` past the writer lock only once
+        # the harness took the answer, so the agent's later asks no longer wait
+        # on it. The engine's own record, or Claude Code's transcript
+        # (cowork.factory.claude_permission_asks._settle), then closes it.
+        return False
+    return row.kind in WAITING_ASK_KINDS and "inbox" in row.answerable_in and not row.secret and not _from_page(row=row)
+
+
+def _can_expire(*, row: AskRow | OpenAsk) -> bool:
+    """Whether the Factory's own clock may expire the ask.
+
+    A Codex engine counts its own deadline and writes its own record when it
+    ends, which closes the engine's ask, so its asks are left to the engine.
+    Anton counts its own deadline too, which More time moves, and its
+    stream's ``timeout`` closes the ask.
+    """
+    return row.source == "mcp" and row.kind == "question" and row.expiry_effect == "no_answer"
+
+
+def deadline_action(
+    *, row: AskRow | OpenAsk, now: datetime,
+) -> Literal["expired", "tab_only", "engine_overdue"] | None:
+    if (row.state != "open" or row.sent_at is not None or row.expires_at is None
+            or row.expires_at > now or _from_page(row=row)):
+        return None
+    if _can_expire(row=row):
+        return "expired"
+    if row.harness == "codex_tab" and row.expiry_effect == "tab_dialog" and "inbox" in row.answerable_in:
+        return "tab_only"
+    if (row.harness == "codex_engine" and row.source == "engine" and "inbox" in row.answerable_in
+            and row.expires_at + ENGINE_RECORD_GRACE <= now):
+        # Only the engine's broker can say whether it still waits (AskBroker.stopped_waiting).
+        return "engine_overdue"
+    return None
+
+
+def _apply_deadline(*, session: Session, row: AskRow, now: datetime, stopped_waiting: bool) -> AskError | None:
+    action = deadline_action(row=row, now=now)
+    if action == "engine_overdue":
+        if not stopped_waiting:
+            # The engine counts its own deadline, which a sleep delays.
+            return None
+        # The engine closed its waiter, and its record of the close never came.
+        finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=HOLD_LOST)
+        return _lost()
+    if action == "expired":
+        finish_in_transaction(session=session, row=row, state="expired", source="sidecar", at=now)
+        return _window_conflict(row=row)
+    if action == "tab_only":
+        tab_only_in_transaction(session=session, row=row)
+        return _lost()
+    return None
+
+
+def settle_in_transaction(*, session: Session, row: AskRow, decision: str, source: EventSource,
+                          answered_in: Literal["inbox", "auto"], pick: HarnessPick | None = None) -> None:
+    """Answer an ask no session holds with ``decision``, and write its one ``ask.answered``, in the caller's write."""
+    row.decision = decision
+    finish_in_transaction(session=session, row=row, state="answered", source=source, answered_in=answered_in, pick=pick)
+
+
+def withdraw_in_transaction(*, session: Session, row: AskRow, reason: str) -> None:
+    """Withdraw an ask no session holds, such as the coordinator's go after its launch failed, and write its one
+    ``ask.withdrawn``, in the caller's write."""
+    finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason)
+
+
+def open_proposal_from(
+    *, session: Session, owner: str, project_id: str, work_item_id: str, proposed_by_session_id: str,
+    flow_agent: FlowAgent,
+) -> str | None:
+    """The ask id of this coordinator's open proposal of ``flow_agent`` on the work item, if one is open."""
+    return session.exec(select(AskRow.ask_id).where(
+        AskRow.user_id == owner, AskRow.project_id == project_id, AskRow.kind == "next_agent",
+        AskRow.state == "open", AskRow.work_item_id == work_item_id,
+        col(AskRow.proposal)["proposed_by_session_id"].as_string() == proposed_by_session_id,
+        col(AskRow.proposal)["flow_agent"].as_string() == flow_agent,
+    ).limit(1)).first()
+
+
+def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: Proposal | None = None) -> None:
+    """Publish the actionable card again. A retry requires a new Start click. A hand-off's go that a
+    coordinator proposal's card recorded reopens that card too, with the user's model, effort and
+    Ultracode, unless the coordinator has proposed the agent again since. Each card keeps its own
+    start line."""
+    routed = session.get(AskRow, row.go_proposal_ask_id) if row.go_proposal_ask_id else None
+    picked = (
+        {name: row.go_pick[name] for name in ("model", "effort", "ultracode")}
+        if routed is not None and row.go_pick is not None else None
+    )
+    if row.state == "open":
+        finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason)
+    row.state = "open"
+    row.opened_at = datetime.now(UTC)
+    row.sent_at = row.answered_at = row.answered_in = row.waited_seconds = row.decision = None
+    if proposal is not None:
+        row.proposal = proposal.model_dump(mode="json")
+    elif row.proposal is not None and row.go_pick is not None and row.go_proposal_ask_id is None:
+        # Preserve the user's final selection on the reopened card, using the same
+        # display sanitizer as the original. The work item's saved prompt is exact.
+        fields = {name: row.go_pick[name] for name in ("flow_agent", "harness", "launch_mode", "model", "effort", "ultracode")}
+        row.proposal = {**row.proposal, **fields, "start_line": row.go_start_line}
+    if row.proposal is not None:
+        safe = prepare_opening(ask=ask_from_row(row=row))
+        row.proposal = safe.proposal.model_dump(mode="json") if safe.proposal else None
+    close_port_previews(session=session, ask_id=row.ask_id, opened_seq=row.opened_seq)
+    row.go_recorded_at = row.go_used_at = row.go_by = row.go_start_line = row.go_pick = row.launch_session_id = None
+    row.go_proposal_ask_id = None
+    row.memory_level = None
+    row.launch_failure_reason = reason
+    ask = ask_from_row(row=row)
+    reopened = append_in_transaction(session=session, event=AskOpened(
+        **_scope(row=row), source="sidecar", at=row.opened_at,
+        data=AskOpenedData(**ask.model_dump()),
+    ))
+    row.opened_seq = reopened.row.seq
+    session.add(row)
+    if (
+        routed is not None and routed.state == "answered" and routed.decision == "start"
+        and routed.go_recorded_at is None and routed.proposal is not None
+        and open_proposal_from(
+            session=session, owner=routed.user_id, project_id=routed.project_id, work_item_id=routed.work_item_id,
+            proposed_by_session_id=routed.proposal["proposed_by_session_id"], flow_agent=routed.proposal["flow_agent"],
+        ) is None
+    ):
+        kept = Proposal.model_validate({**routed.proposal, **picked}) if picked is not None else None
+        reopen_launch_ask(session=session, row=routed, reason=reason, proposal=kept)
+
+
+def pending_start_draft(*, row: AskRow) -> bool:
+    """A submitted draft takes its answer from the person even when its submitting process is gone."""
+    return bool(row.state == "open" and row.kind == "sign_off" and row.summary and row.handoff
+                and row.handoff.get("kind") == "sign_off" and row.handoff.get("flow_agent") == "start_work")
+
+
+def withdrawable(*, row: AskRow) -> bool:
+    """Whether an agent's end, relaunch or interruption withdraws this open ask. A rule card,
+    a next-agent ask, a work item change and a Library page's question outlive the agent."""
+    return row.kind not in ("next_agent", "rule_proposal", "work_item_change") and not _from_page(row=row)
+
+
+def open_session_asks(
+    *, session: Session, user_id: str, project_id: str, session_id: str | None, harness: Harness | None,
+) -> list[AskRow]:
+    """The agent's open asks, oldest first: the ones its end, relaunch or
+    interruption filters through ``withdrawable``, and End agent's close
+    check reads (``cowork.factory.session_end``)."""
+    return list(session.exec(select(AskRow).where(
+        AskRow.state == "open", AskRow.user_id == user_id, AskRow.project_id == project_id,
+        AskRow.session_id == session_id, AskRow.harness == harness,
+    ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all())
+
+
+_ENGINE_TURN_END_REASONS = (*ENGINE_INTERRUPTION_REASONS, "failed")
+
+
+def _engine_state(*, db: Session, user_id: str, project_id: str, session_id: str | None) -> str | None:
+    """Use the same generation-aware state as the snapshot for a Factory-launched engine."""
+    if session_id is None:
+        return None
+    row = db.get(FactorySessionRow, session_id)
+    if row is None or (row.user_id, row.project_id) != (user_id, project_id):
+        return None
+    return row.projection["state"] if row.projection["harness"] == "codex_engine" else None
+
+
+def withdraw_for_session_event(*, session: Session, event: FactoryEvent) -> list[str]:
+    """An end or relaunch and the withdrawals it causes occupy one stream transaction."""
+    if event.kind == "session.launching" and event.source != "launcher":
+        return []
+    if event.kind == "session.ended" and event.source not in ("launcher", "hook"):
+        if (event.source, event.harness) not in (("engine", "codex_engine"), ("anton_stream", "anton")):
+            return []
+    if event.harness == "codex_engine" and event.kind in {"turn.ended", "interrupted", "failed"}:
+        if event.source != "engine" or (event.kind == "turn.ended" and event.data.reason not in _ENGINE_TURN_END_REASONS):
+            return []
+        state = _engine_state(db=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id)
+        if state is not None:
+            # Projection ran before this hook in the same transaction. A delayed
+            # end from a previous launch or turn cannot close a current hold.
+            if state not in INACTIVE_SESSION_STATES:
+                return []
+        elif event.kind == "turn.ended":
+            # Broker-only sessions can predate any Factory launch.
+            latest_turn = session.exec(select(FactoryEventRow).where(
+                FactoryEventRow.user_id == event.user_id, FactoryEventRow.project_id == event.project_id,
+                FactoryEventRow.session_id == event.session_id, FactoryEventRow.harness == event.harness,
+                FactoryEventRow.source == "engine", FactoryEventRow.kind == "turn.started",
+            ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+            if latest_turn and latest_turn.data["turn_index"] != event.data.turn_index:
+                return []
+    elif event.kind in {"turn.ended", "failed"}:
+        return []
+    reason = SESSION_WITHDRAWALS.get(event.kind, AGENT_INTERRUPTED)
+    if event.kind == "failed" or (event.kind == "turn.ended" and event.data.reason == "failed"):
+        reason = AGENT_FAILED
+    explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
+    closed = []
+    for row in open_session_asks(
+        session=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id,
+        harness=event.harness,
+    ):
+        if withdrawable(row=row) and (explicit_end or not pending_start_draft(row=row)):
+            finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason, at=event.at)
+            closed.append(row.ask_id)
+    return closed
+
+
+def _current_opening(*, db: Session, ask: Ask, user_id: str, project_id: str, launch_seq: int | None,
+                     turn_seq: int | None) -> bool:
+    events = select(FactoryEventRow).where(
+        FactoryEventRow.session_id == ask.session_id, FactoryEventRow.user_id == user_id,
+        FactoryEventRow.project_id == project_id,
+    ).order_by(col(FactoryEventRow.seq).desc())
+    boundaries = db.exec(events.where(session_boundary(FactoryEventRow)).limit(2)).all()
+    launch = boundaries[0] if boundaries else None
+    if launch and (launch.kind != "session.launching" or launch.harness != ask.harness):
+        return False
+    if launch_seq is not None and (launch is None or launch.seq != launch_seq):
+        return False
+    if len(boundaries) > 1 and launch_seq is None:
+        return False
+
+    # A turn may be interrupted and resumed without the engine launching a new process.
+    turns = events.where(FactoryEventRow.harness == ask.harness)
+    if launch is not None:
+        turns = turns.where(FactoryEventRow.seq > launch.seq)
+    starts = turns.where(FactoryEventRow.kind == "turn.started")
+    if ask.harness == "codex_engine":
+        starts = starts.where(FactoryEventRow.source == "engine")
+    started = db.exec(starts.limit(1)).first()
+    if turn_seq is not None and (started is None or started.seq != turn_seq):
+        return False
+    if ask.harness == "codex_engine":
+        state = _engine_state(db=db, user_id=user_id, project_id=project_id, session_id=ask.session_id)
+        if state is not None:
+            if state in INACTIVE_SESSION_STATES:
+                return False
+        else:
+            terminal_turn = and_(
+                FactoryEventRow.kind == "turn.ended",
+                col(FactoryEventRow.data)["reason"].as_string().in_(_ENGINE_TURN_END_REASONS),
+            )
+            if started is not None:
+                terminal_turn = and_(terminal_turn, col(FactoryEventRow.data)["turn_index"].as_integer() == started.data["turn_index"])
+            terminal = turns.where(FactoryEventRow.source == "engine", or_(
+                col(FactoryEventRow.kind).in_(("interrupted", "failed")), terminal_turn,
+            ))
+            if started is not None:
+                terminal = terminal.where(FactoryEventRow.seq > started.seq)
+            if db.exec(terminal.limit(1)).first() is not None:
+                return False
+    else:
+        interrupted = db.exec(turns.where(FactoryEventRow.kind == "interrupted").limit(1)).first()
+        if interrupted and (started is None or interrupted.seq > started.seq):
+            return False
+    return started is None or turn_seq is not None or ask.opened_at >= started.at
+
+
+def record_opening_in_transaction(
+    *, db: Session, ask: Ask, user_id: str, project_id: str, source: EventSource,
+    source_event_id: str | None = None, tool_name: str | None = None, tool_use_id: str | None = None,
+    launch_seq: int | None = None,
+    turn_seq: int | None = None, hook_match: dict | None = None,
+) -> tuple[Ask | None, bool]:
+    """Admit an opening with its event inside the caller's transaction."""
+    if ask.state != "open" or any(value is not None for value in (
+        ask.sent_at, ask.answered_at, ask.answered_in, ask.decision, ask.answer_chars,
+        ask.answer_text, ask.waited_seconds, ask.refused_at, ask.memory_level,
+    )):
+        raise ValueError("A new ask must be open and unanswered")
+    if ask.page_id is not None and (ask.kind != "question" or source != "sidecar" or not ask.item_key or ask.secret):
+        raise ValueError("A Library question has a sidecar-owned page and item key")
+    ask = prepare_opening(ask=ask, tool_name=tool_name)
+    if ask.kind == "permission" and "inbox" in ask.answerable_in and not (tool_name and tool_name.strip()):
+        raise ValueError("A window-answerable permission identifies its tool")
+    existing = db.get(AskRow, ask.ask_id)
+    if existing is not None:
+        if (existing.user_id, existing.project_id, existing.session_id, existing.harness, existing.kind) != (
+            user_id, project_id, ask.session_id, ask.harness, ask.kind,
+        ):
+            raise ValueError("The ask id belongs to another opening")
+        return ask_from_row(row=existing), False
+    sidecar_owned = (
+        source in ("window", "sidecar") and ask.handoff is not None
+        or source == "sidecar" and (_from_page(row=ask) or ask.kind in {"next_agent", "rule_proposal"})
+    )
+    if ask.session_id is not None and not sidecar_owned and not _current_opening(
+        db=db, ask=ask, user_id=user_id, project_id=project_id, launch_seq=launch_seq, turn_seq=turn_seq,
+    ):
+        return None, False
+    row = ask_row(ask=ask, user_id=user_id, project_id=project_id, source=source)
+    row.hook_match = hook_match
+    opened = AskOpened(
+        **_scope(row=row), source=source, source_event_id=source_event_id, at=ask.opened_at,
+        data=AskOpenedData(**ask.model_dump(), tool_name=tool_name, tool_use_id=tool_use_id),
+    )
+
+    def store_opening(transaction: Session, event_row: FactoryEventRow) -> None:
+        row.opened_seq = event_row.seq
+        transaction.add(row)
+
+    result = append_in_transaction(session=db, event=opened, records=store_opening)
+    if not result.stored:
+        if (result.row.kind, result.row.user_id, result.row.project_id, result.row.harness) != (
+            "ask.opened", user_id, project_id, ask.harness,
+        ):
+            raise ValueError("The opening event id already belongs to a different event")
+        original = db.exec(select(AskRow).where(AskRow.opened_seq == result.row.seq)).one()
+        return ask_from_row(row=original), False
+    return ask, True
+
+
+class AskBroker:
+    def __init__(self, *, db_uri: str) -> None:
+        self.db_uri = db_uri
+        self._holds: dict[str, AskHold] = {}
+
+    def open(self, *, ask: Ask, user_id: str, project_id: str, source: EventSource,
+             hold: AskHold | None = None, source_event_id: str | None = None,
+             tool_name: str | None = None, tool_use_id: str | None = None, launch_seq: int | None = None,
+             turn_seq: int | None = None, hook_match: dict | None = None) -> Ask | None:
+        """Admit an opening once. A late opening from an ended or replaced launch is ignored."""
+        if hold is not None and (ask.session_id is None or _from_page(row=ask)):
+            raise ValueError("A sidecar-settled ask has no harness hold")
+        with writer_lock(db_uri=self.db_uri):
+            with write_transaction(db_uri=self.db_uri) as db:
+                admitted, created = record_opening_in_transaction(
+                    db=db, ask=ask, user_id=user_id, project_id=project_id, source=source,
+                    launch_seq=launch_seq, source_event_id=source_event_id, tool_name=tool_name, tool_use_id=tool_use_id,
+                    turn_seq=turn_seq, hook_match=hook_match,
+                )
+            if hold is not None:
+                if created and admitted is not None and "inbox" in admitted.answerable_in:
+                    self.attach_hold(ask.ask_id, hold)
+                elif admitted is None or self._holds.get(admitted.ask_id) is not hold:
+                    _release_waiter(hold)
+        if created:
+            notifier_for(db_uri=self.db_uri).publish()
+        return admitted
+
+    def attach_hold(self, ask_id: str, hold: AskHold) -> None:
+        """Called under the store's writer lock, once the opening has committed."""
+        self._holds[ask_id] = hold
+
+    def holding(self, *, ask_id: str) -> bool:
+        """Whether an adapter still waits on this ask in this process. Read it under the store's writer lock."""
+        return ask_id in self._holds
+
+    def stopped_waiting(self, *, ask_id: str) -> bool:
+        """Whether this process holds the ask and its harness no longer waits for an answer to it."""
+        hold = self._holds.get(ask_id)
+        return hold is not None and not hold.waiting()
+
+    def _drain_stopped(self, *, ask_ids: list[str]) -> None:
+        """Read the engine's record of each close it already made, so the record decides how the ask closed.
+
+        The engine marks its waiter closed just before Code writes that record.
+        Call it under the writer lock and outside a write transaction.
+        """
+        from cowork.factory.engine_events import drain_engine_events
+
+        stopped = [ask_id for ask_id in ask_ids if self.stopped_waiting(ask_id=ask_id)]
+        if not stopped:
+            return
+        with read_transaction(db_uri=self.db_uri) as db:
+            sessions = db.exec(select(AskRow.session_id).where(
+                col(AskRow.ask_id).in_(stopped), AskRow.source == "engine", col(AskRow.session_id).is_not(None),
+            ).distinct()).all()
+        for session_id in sessions:
+            drain_engine_events(db_uri=self.db_uri, session_id=session_id)
+
+    def _reserve(self, *, session: Session, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None) -> _Reservation:
+        row = _require_row(session=session, ask_id=ask_id)
+        if answers_in_chat(row=row):
+            raise _in_chat()
+        mcp_question = row.source == "mcp" and row.kind == "question"
+        if mcp_question or row.kind in {"rule_proposal", "memory_change"}:
+            if owner_for_mcp is None:
+                raise AskError(status_code=401, body={"detail": "signed_in_account_required"})
+            if row.user_id != owner_for_mcp():
+                raise AskError(status_code=404, body={"detail": "Ask not found"})
+        if row.state != "open" or row.sent_at is not None:
+            raise _window_conflict(row=row)
+        now = datetime.now(UTC)
+        if row.kind == "memory_change":
+            from cowork.factory.memory_change_asks import MemoryChangeAnswer, stale_change
+            from cowork.factory.memory_change_versions import stage_memory_change
+
+            if (row.source != "sidecar" or row.session_id is not None or row.memory_change is None
+                    or row.secret or "inbox" not in row.answerable_in):
+                raise invalid_answer()
+            try:
+                choice = MemoryChangeAnswer.model_validate(body)
+            except ValidationError:
+                raise invalid_answer() from None
+            result = stage_memory_change(session=session, row=row, decision=choice.decision,
+                                         external_version_id=choice.external_version_id, at=now)
+            # Commit an edit discovered during this click before telling the window to reload.
+            return _Reservation(ask_from_row(row=row), refusal=stale_change() if result == "stale" else None)
+        if row.kind == "rule_proposal":
+            from cowork.factory.rule_decisions import decide
+
+            if row.source != "sidecar" or row.secret or "inbox" not in row.answerable_in:
+                raise _lost()
+            refusal = decide(session=session, db_uri=self.db_uri, row=row, body=body, at=now)
+            return _Reservation(ask_from_row(row=row), refusal=refusal)
+        deadline = _apply_deadline(session=session, row=row, now=now, stopped_waiting=self.stopped_waiting(ask_id=ask_id))
+        if deadline is not None:
+            return _Reservation(ask_from_row(row=row), refusal=deadline)
+        if "inbox" not in row.answerable_in or row.secret:
+            raise _lost()
+        validated = validate_answer(ask=ask_from_row(row=row), body=body)
+        if row.session_id is not None and queues_inbox_answers(row=row):
+            agent_asks = session.exec(select(AskRow).where(
+                AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
+                AskRow.project_id == row.project_id, AskRow.state == "open",
+            ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all()
+            # This ask queues too, so the first queueing ask always exists. An ask
+            # whose engine no longer waits holds nothing, though its record has yet to close it.
+            oldest = next(open_row.ask_id for open_row in agent_asks if queues_inbox_answers(row=open_row)
+                          and (open_row.ask_id == ask_id or not self.stopped_waiting(ask_id=open_row.ask_id)))
+            if oldest != ask_id:
+                raise _refused(reason="older_ask_open")
+        sidecar_settles = _from_page(row=row)
+        hold = self._holds.get(ask_id)
+        if not sidecar_settles and hold is None:
+            _lose_hold(session=session, row=row)
+            return _Reservation(ask_from_row(row=row), refusal=_lost())
+        if hold is not None:
+            hold.check(answer=validated.body)
+        row.decision = validated.decision
+        row.answer_chars = validated.answer_chars
+        row.answer_text = validated.page_text
+        if sidecar_settles:
+            from cowork.factory.library import LibraryError, answer_page_question_in_transaction
+
+            try:
+                answer_page_question_in_transaction(
+                    session=session, db_uri=self.db_uri, ask=row,
+                    settle=lambda: finish_in_transaction(session=session, row=row, state="answered", source="window", at=now),
+                )
+            except LibraryError as error:
+                # Nothing is written: the page moved on, or its file holds what Cowork can't keep.
+                raise AskError(status_code=409, body={"reason": error.code}) from None
+        else:
+            row.sent_at = now
+            session.add(row)
+        return _Reservation(ask_from_row(row=row), hold=hold, body=validated.body)
+
+    def _keep_page_file(self, *, ask_id: str) -> None:
+        """Keep an edit someone made in a page question's file as its own version, in its own write, before the
+        answer's write reads the page. That version's read may close the ask, and the close then stays even
+        though the answer is refused."""
+        with read_transaction(db_uri=self.db_uri) as session:
+            row = session.get(AskRow, ask_id)
+            page_id = row.page_id if row is not None and _from_page(row=row) and row.state == "open" else None
+        if page_id is None:
+            return
+        from cowork.factory.library import check_page_file
+
+        try:
+            check_page_file(db_uri=self.db_uri, page_id=page_id)
+        except OSError:
+            # The answer's own check refuses a file it can't read, with its reason.
+            logger.warning("Could not check a page question's file before its answer", extra={
+                "event": "operation_failed", "operation": "check_page_file",
+            })
+
+    def answer(self, *, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None = None) -> Ask:
+        with writer_lock(db_uri=self.db_uri):
+            self._drain_stopped(ask_ids=[ask_id])
+            self._keep_page_file(ask_id=ask_id)
+            with write_transaction(db_uri=self.db_uri) as db:
+                reservation = self._reserve(session=db, ask_id=ask_id, body=body, owner_for_mcp=owner_for_mcp)
+            if reservation.refusal is not None:
+                if reservation.ask.kind in {"rule_proposal", "memory_change"}:
+                    notifier_for(db_uri=self.db_uri).publish_state_change()
+                    raise reservation.refusal
+                self.release_closed(ask_ids=[ask_id])
+                self._notify_hold_loss(ask=reservation.ask)
+                raise reservation.refusal
+            if reservation.ask.kind == "memory_change" and reservation.ask.state == "open":
+                from cowork.factory.memory_change_versions import publish_memory_revert
+
+                return ask_from_row(row=publish_memory_revert(db_uri=self.db_uri, ask_id=ask_id))
+            if reservation.ask.kind == "rule_proposal":
+                from cowork.factory.memory_versions import publish_rule_slots
+
+                try:
+                    published = publish_rule_slots(db_uri=self.db_uri, ask_id=ask_id)
+                except AskError:
+                    notifier_for(db_uri=self.db_uri).publish_state_change()
+                    raise
+                notifier_for(db_uri=self.db_uri).publish()
+                assert published is not None
+                return ask_from_row(row=published)
+            if reservation.hold is None:
+                notifier_for(db_uri=self.db_uri).publish()
+                if _from_page(row=reservation.ask):
+                    from cowork.factory.library import publish_pending_page
+
+                    # The answer's version of the page: the Library reloads it, and its file gets it.
+                    notifier_for(db_uri=self.db_uri).publish_state_change()
+                    assert reservation.ask.page_id is not None
+                    publish_pending_page(db_uri=self.db_uri, page_id=reservation.ask.page_id)
+            else:
+                # Commit before handing the answer to the adapter. If it cannot
+                # confirm receipt, a retry sees the reservation and never resends.
+                assert reservation.body is not None
+                try:
+                    reservation.hold.deliver(answer=reservation.body)
+                except HoldLost:
+                    self.release(ask_id=ask_id)
+                    raise _lost() from None
+                except AnswerDropped:
+                    self.withdraw(ask_id=ask_id, reason=HOLD_LOST)
+                    raise _lost() from None
+                except MovedOn:
+                    self._withdraw_reservation(ask_id=ask_id)
+                    raise _refused(reason="moved_on") from None
+                else:
+                    self._record_delivery(ask_id=ask_id)
+                finally:
+                    notifier_for(db_uri=self.db_uri).publish_state_change()
+            return reservation.ask
+
+    def _record_delivery(self, *, ask_id: str) -> None:
+        """End the agent's wait once a Claude Code hook ask's answer reaches the harness (Agents §2.2). The ask
+        itself stays open until the harness's own record shows which answer won."""
+        with write_transaction(db_uri=self.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            if row is None or row.state != "open" or row.sent_at is None or row.hook_match is None:
+                return
+            append_in_transaction(session=db, event=AskSent(
+                **_scope(row=row), source="window", at=row.sent_at,
+                data=AskSentData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, decision=row.decision),
+            ))
+
+    def _withdraw_reservation(self, *, ask_id: str) -> None:
+        """Keep the ask open with no answer. The harness's own record of what settled it closes it."""
+        with write_transaction(db_uri=self.db_uri) as db:
+            row = _require_row(session=db, ask_id=ask_id)
+            if row.state == "open":
+                row.sent_at = None
+                _discard_unconfirmed_answer(row=row)
+                db.add(row)
+
+    def settle_deadlines(self, *, ask_ids: list[str], now: datetime) -> None:
+        """Recheck the snapshot's candidates under the same lock as delivery and confirmation."""
+        changed = []
+        tab_only = False
+        with writer_lock(db_uri=self.db_uri):
+            self._drain_stopped(ask_ids=ask_ids)
+            with write_transaction(db_uri=self.db_uri) as db:
+                for ask_id in ask_ids:
+                    row = db.get(AskRow, ask_id)
+                    if row is not None and _apply_deadline(
+                        session=db, row=row, now=now, stopped_waiting=self.stopped_waiting(ask_id=ask_id),
+                    ) is not None:
+                        changed.append(ask_id)
+                        tab_only |= row.state == "open"
+            self.release_closed(ask_ids=changed)
+        if tab_only:
+            notifier_for(db_uri=self.db_uri).publish_state_change()
+        elif changed:
+            notifier_for(db_uri=self.db_uri).publish()
+
+    def confirm(self, *, ask_id: str) -> Ask:
+        return self._close(ask_id=ask_id, state="answered", source="window")
+
+    def answered_in_tab(self, *, ask_id: str, source: EventSource = "agent_view") -> Ask:
+        return self._close(ask_id=ask_id, state="answered_in_tab", source=source)
+
+    def expire(self, *, ask_id: str) -> Ask:
+        return self._close(ask_id=ask_id, state="expired", source="sidecar")
+
+    def withdraw(self, *, ask_id: str, reason: str) -> Ask:
+        return self._close(ask_id=ask_id, state="withdrawn", source="sidecar", reason=reason)
+
+    def supersede_page_question(self, *, ask_id: str, page_id: str) -> Ask:
+        return self._close(ask_id=ask_id, state="withdrawn", source="sidecar",
+                           reason="A newer version of the page is available", superseded_page_id=page_id)
+
+    def _close(self, *, ask_id: str, state: TerminalState, source: EventSource, reason: str = "",
+               superseded_page_id: str | None = None) -> Ask:
+        with writer_lock(db_uri=self.db_uri):
+            with write_transaction(db_uri=self.db_uri) as db:
+                row = _require_row(session=db, ask_id=ask_id)
+                if row.state != "open":
+                    return ask_from_row(row=row)
+                if _from_page(row=row) or superseded_page_id is not None:
+                    if not _from_page(row=row) or superseded_page_id != row.page_id or state != "withdrawn":
+                        raise _window_conflict(row=row)
+                if state == "answered" and row.sent_at is None:
+                    raise _window_conflict(row=row)
+                if state == "expired" and not _can_expire(row=row):
+                    raise _window_conflict(row=row)
+                finish_in_transaction(session=db, row=row, state=state, source=source, reason=reason)
+                result = ask_from_row(row=row)
+            self.release_closed(ask_ids=[ask_id])
+        notifier_for(db_uri=self.db_uri).publish()
+        return result
+
+    def release(self, *, ask_id: str) -> Ask:
+        """Settle an ask whose hold the adapter lost.
+
+        A tab's prompt and a Codex engine's card in the agent's Chat both survive it,
+        so the ask stays open for that view alone. Any other ask is withdrawn.
+        """
+        with writer_lock(db_uri=self.db_uri):
+            with write_transaction(db_uri=self.db_uri) as db:
+                row = _require_row(session=db, ask_id=ask_id)
+                if row.state != "open" or _from_page(row=row):
+                    return ask_from_row(row=row)
+                _lose_hold(session=db, row=row)
+                result = ask_from_row(row=row)
+            self.release_closed(ask_ids=[ask_id])
+        self._notify_hold_loss(ask=result)
+        return result
+
+    def _notify_hold_loss(self, *, ask: Ask) -> None:
+        notifier = notifier_for(db_uri=self.db_uri)
+        if ask.state == "open":
+            notifier.publish_state_change()
+        else:
+            notifier.publish()
+
+    def release_closed(self, *, ask_ids: list[str]) -> None:
+        with writer_lock(db_uri=self.db_uri):
+            for ask_id in ask_ids:
+                hold = self._holds.pop(ask_id, None)
+                if hold is not None:
+                    _release_waiter(hold)
+
+    def recover(self) -> None:
+        """Settle holds from the previous process before serving the first snapshot.
+
+        A Codex engine's records close its asks first: the replay reads an
+        answer the agent's Chat or the Inbox gave before the quit, and the
+        quit's own marker. Only an engine ask the replay leaves open closes
+        here as "Cowork restarted", as after a crash. An Anton agent's
+        question waited in the previous process's memory, so it closes here
+        the same way.
+        """
+        from cowork.factory.engine_events import drain_engine_events
+
+        with read_transaction(db_uri=self.db_uri) as db:
+            engine_sessions = db.exec(select(AskRow.session_id).where(
+                AskRow.state == "open", AskRow.source == "engine", AskRow.harness == "codex_engine",
+                col(AskRow.session_id).is_not(None),
+            ).distinct()).all()
+        for session_id in engine_sessions:
+            try:
+                drain_engine_events(db_uri=self.db_uri, session_id=session_id)
+            except Exception:
+                logger.exception("Could not replay a Codex engine session before closing its asks", extra={
+                    "event": "operation_failed", "operation": "recover_engine_asks", "session_id": session_id,
+                })
+        with writer_lock(db_uri=self.db_uri):
+            changed = []
+            tab_only = False
+            with write_transaction(db_uri=self.db_uri) as db:
+                rows = db.exec(select(AskRow).where(AskRow.state == "open")).all()
+                for row in rows:
+                    if _from_page(row=row) or row.handoff is not None:
+                        continue
+                    if row.harness == "claude_code" and row.source == "hook" and row.kind in ("permission", "question"):
+                        if row.answerable_in == ["tab"] or row.sent_at is not None:
+                            # Claude Code may have applied a sent answer already. Its transcript says which
+                            # answer it applied, and the conversation's next hook reads it
+                            # (cowork.factory.claude_permission_asks._settle).
+                            continue
+                        tab_only_in_transaction(session=db, row=row)
+                        tab_only = True
+                    elif (row.source == "mcp" and row.kind == "question") or (
+                        row.harness == "codex_engine" and withdrawable(row=row)
+                    ) or (answers_in_chat(row=row) and withdrawable(row=row)):
+                        finish_in_transaction(session=db, row=row, state="withdrawn", reason=COWORK_RESTARTED, source="sidecar")
+                    else:
+                        continue
+                    changed.append(row.ask_id)
+            # A restored store can have fewer rows than the previous process had waiters.
+            self.release_closed(ask_ids=list(self._holds))
+        notifier = notifier_for(db_uri=self.db_uri)
+        if tab_only:
+            notifier.publish_state_change()
+        elif changed:
+            notifier.publish()
+
+
+_brokers: dict[str, AskBroker] = {}
+_brokers_lock = Lock()
+
+
+def get_ask_broker(*, db_uri: str) -> AskBroker:
+    # An HTTP handler can get its broker on the event loop. The registry lock
+    # only protects object construction, and never waits for a database writer.
+    with _brokers_lock:
+        if db_uri not in _brokers:
+            _brokers[db_uri] = AskBroker(db_uri=db_uri)
+        return _brokers[db_uri]

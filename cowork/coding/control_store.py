@@ -37,7 +37,7 @@ class ControlPlaneStore(Protocol):
     def list_computers(self) -> list[Computer]: ...
     def save_task(self, task: CodeTask) -> CodeTask: ...
     def get_task(self, task_id: str) -> CodeTask: ...
-    def list_tasks(self) -> list[CodeTask]: ...
+    def list_tasks(self, *, strict: bool = False) -> list[CodeTask]: ...
     def save_run(self, run: TaskRun) -> TaskRun: ...
     def get_run(self, run_id: str) -> TaskRun: ...
     def list_runs(self) -> list[TaskRun]: ...
@@ -122,8 +122,8 @@ class LocalControlPlaneStore:
     def get_task(self, task_id: str) -> CodeTask:
         return self._get("tasks", task_id, CodeTask)
 
-    def list_tasks(self) -> list[CodeTask]:
-        return self._list("tasks", CodeTask)
+    def list_tasks(self, *, strict: bool = False) -> list[CodeTask]:
+        return self._list("tasks", CodeTask, strict=strict)
 
     def save_run(self, run: TaskRun) -> TaskRun:
         run.updated_at = utc_now()
@@ -250,8 +250,11 @@ class LocalControlPlaneStore:
                 ):
                     for document in self._list_for_parent(collection, run_id, model):
                         self._delete(collection, str(document.id))
-                self._delete("runs", run_id)
             self._delete("tasks", task_id)
+            # The run can carry a pending Factory start. Retire it last so a
+            # second restart can finish removing a partially discarded claim.
+            for run_id in run_ids:
+                self._delete("runs", run_id)
 
     def prune(self, auxiliary_older_than: datetime, audit_older_than: datetime) -> int:
         """Bound non-user-visible protocol history without deleting task history."""
@@ -339,14 +342,22 @@ class LocalControlPlaneStore:
             except FileNotFoundError as exc:
                 raise KeyError(f"{model.__name__} not found") from exc
 
-    def _list(self, collection: str, model: type[Document]) -> list[Document]:
+    def _list(self, collection: str, model: type[Document], *, strict: bool = False) -> list[Document]:
         with self._lock:
             items: list[Document] = []
-            for path in (self.root / collection).glob("*.json"):
+            directory = self.root / collection
+            paths = (
+                (entry for entry in directory.iterdir() if entry.suffix == ".json")
+                if strict else directory.glob("*.json")
+            )
+            for path in paths:
                 try:
                     items.append(model.model_validate(json.loads(path.read_text(encoding="utf-8"))))
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                except FileNotFoundError:
                     continue
+                except (OSError, ValueError, TypeError, AttributeError):
+                    if strict:
+                        raise
             epoch = datetime.min.replace(tzinfo=UTC)
             return sorted(
                 items,

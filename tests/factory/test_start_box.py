@@ -1,0 +1,677 @@
+"""The user's click creates one item, starts one grant and records exactly what ran."""
+
+import asyncio
+import base64
+import hashlib
+import json
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from cowork import app_secret
+from cowork.coding.project_models import RepositoryResource
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory import library, start_box
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Ask, Proposal
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.event_stream import events_after
+from cowork.factory.kind_of_work import seed_kind_of_work
+from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_START_PREFILL_PATH
+from cowork.factory.library import get_page
+from cowork.factory.library_contracts import ANALYSIS_KINDS, PAGE_KINDS
+from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryWorkItemRow
+from cowork.factory.records import LibraryUpdateSessionRecord, StartBoxSessionRecord, read_session_record
+from cowork.factory.snapshot import read_factory_state
+from cowork.factory.work_items import get_work_item
+from cowork.factory.write_path import write_transaction
+from cowork.server import create_app
+from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, OWNER, WINDOW, check
+
+
+START = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}
+PICK = {"model": "claude-opus-5-5", "effort": "high", "ultracode": False}
+
+
+@pytest.fixture
+def api(factory_home, factory_work_item_project, monkeypatch):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    monkeypatch.setattr(app_secret, "_handoff", HANDOFF)
+    get_app_settings.cache_clear()
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    seed_kind_of_work(db_uri=factory_home.db_uri, owner=OWNER)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8769")
+
+
+@pytest.fixture
+def body(factory_work_item_project):
+    return {
+        "request_id": str(uuid4()), "project_id": factory_work_item_project, "work_kind": "small_fix",
+        "text": "the login test fails one run in ten $(id) \"quoted\" 'single'", "pick": PICK, "memory_level": "warning",
+    }
+
+
+def _events(*, home):
+    return events_after(db_uri=home.db_uri, after=0)
+
+
+# The words each first agent's start line uses to name its skills, under both harnesses' names.
+SKILLS_LINE = {
+    "small_fix": ("load your Factory skills small-fix and start-work (in Claude Code, cowork-factory:small-fix and "
+                  "cowork-factory:start-work) and follow them"),
+    "pr_review": "load your Factory skills pr-review (in Claude Code, cowork-factory:pr-review) and follow them",
+}
+# Start work's line ends with its approval and its hand-off, after what it saves; PR review's has none.
+APPROVAL_LINE = {
+    "small_fix": (" Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+                  "Omit next and end your turn. Cowork opens the next prompt when the person signs off."),
+    "pr_review": "",
+}
+
+
+@pytest.mark.parametrize(("kind", "agent", "label", "skills"), [
+    ("small_fix", "start_work", "Start work", ["small-fix", "start-work", "findings-format"]),
+    ("pr_review", "pr_review", "PR review", ["pr-review", "findings-format"]),
+])
+async def test_one_click_records_the_source_and_launches_once(api, body, factory_home, kind, agent, label, skills):
+    body["work_kind"] = kind
+    session_id = str(uuid4())
+    async with api as client:
+        posted, replay = await asyncio.gather(*[
+            client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body) for _ in range(2)
+        ])
+        assert posted.status_code == replay.status_code == 201, posted.text
+        receipt = posted.json()
+        assert replay.json() == receipt
+        assert set(receipt) == {"id", "number", "proposal_ask_id"}
+        assert [event.kind for event in _events(home=factory_home)] == ["work_item.created", "ask.opened", "ask.answered"]
+        answered = _events(home=factory_home)[-1].data
+        assert answered["memory_level"] == "warning"
+        assert answered["pick"] == {**PICK, "harness": "claude_code", "launch_mode": "own_login", "mode": "manual"}
+        different = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "text": "different click"})
+        assert (different.status_code, different.json()["reason"]) == (409, "start_request_conflict")
+        launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+        line = (f"{label} on work item 1 ({kind.replace('_', ' ')}). Read it with work_item_get for wi_1, "
+                f"{SKILLS_LINE[kind]}. Then save your findings with library_write.{APPROVAL_LINE[kind]}")
+        assert [skill["name"] for skill in launch.json()["plugin_skills"]] == skills
+        assert launch.json()["start_line"] == line
+        assert launch.json()["permission_mode"] is None
+        repeated = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
+        assert (repeated.status_code, repeated.json()["detail"]) == (409, "go_used")
+    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
+    assert (item.state, item.title, item.flow_step, item.session_ids) == ("in_progress", body["text"], agent, [session_id])
+    assert [(prompt.text, prompt.session_id) for prompt in item.prompts] == [(line, session_id)]
+    note = get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=item.notes_page_id)
+    assert note.body_markdown == body["text"]
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.started_by, record.flow_agent, record.launch.took) == ("user", agent, "own_pick")
+    assert record.launch.prefill.model is None and record.launch.launched.model == PICK["model"]
+
+
+@pytest.mark.parametrize(("ask_first", "permission_mode"), [(False, None), (True, "default")])
+async def test_ask_in_the_inbox_starts_claude_code_in_its_default_permission_mode(
+    api, body, factory_home, ask_first, permission_mode,
+):
+    """Ask in the Inbox records Claude Code's ``default`` permission mode, so the launch passes it as the flag.
+    The recorded pick reads back as the window sent it, and a retried click replays."""
+    pick = {**PICK, "ask_first": True} if ask_first else PICK
+    request = {**body, "pick": pick}
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert replay.json() == posted.json()
+        receipt = posted.json()
+        stage = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+        assert (stage["state"], stage["pick"]) == ("approved", {**pick, "harness": "claude_code"})
+        launch = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+        assert launch.json()["permission_mode"] == permission_mode
+
+
+async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(api, body, factory_home, monkeypatch):
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        ask = posted.json()["proposal_ask_id"]
+        session_id = str(uuid4())
+        first_go = await check(client, session_id=session_id, ask_id=ask)
+        assert first_go.status_code == 200, first_go.text
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=session_id), headers=DESKTOP,
+                                   json={"reason": "spawn_failed"})
+        assert failed.status_code == 204, failed.text
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        assert (card.ask_id, card.proposal.model, card.launch_failure_reason) == (ask, PICK["model"], "spawn_failed")
+        repeated = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert repeated.json() == posted.json()
+        assert (await check(client, session_id=str(uuid4()), ask_id=ask)).status_code == 404
+        encoded = "~" + base64.urlsafe_b64encode(ask.encode()).decode().rstrip("=")
+        path = f"/api/v1/factory/asks/{encoded}/answer?id_encoding=base64url"
+        spec = (await client.get("/openapi.json", headers=START)).json()
+        media = spec["paths"]["/api/v1/factory/asks/{ask_id}/answer"]["post"]["requestBody"]["content"]["application/json"]
+        answer = {**media["examples"]["first_start"]["value"], "pick": {**PICK, "model": "sonnet"},
+                  "opened_seq": card.opened_seq}
+        assert (await client.post(path, headers=START, json={k: v for k, v in answer.items() if k != "memory_level"})).status_code == 422
+        assert (await client.post(path, headers=BEARER, json=answer)).status_code == 403
+        assert (await client.post(path, headers=WINDOW, json=answer)).status_code == 401
+        with monkeypatch.context() as account:
+            account.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")
+            assert (await client.post(path, headers=START, json=answer)).status_code == 404
+        assert (await client.post(path, headers=START, json={**answer, "start_line": "replacement"})).status_code == 422
+        assert (await client.post(path, headers=START, json={**answer, "opened_seq": card.opened_seq - 1})).status_code == 409
+        assert (await client.post(path, headers=START, json=answer)).status_code == 200
+        assert (await client.post(path, headers=START, json=answer)).status_code == 409
+        retried = await check(client, session_id=str(uuid4()), ask_id=ask)
+        assert (retried.status_code, retried.json()["model"]) == (200, "sonnet")
+
+
+@pytest.mark.parametrize(("kind", "source", "model", "effort"), [
+    ("docs", "kind_of_work_table", "claude-sonnet-5-5", "low"),
+    ("general", "harness_default", None, None),
+    ("general", "user_default", "claude-sonnet-5-5", "high"),
+])
+async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_pick(
+    api, body, factory_home, kind, source, model, effort,
+):
+    async with api as client:
+        if source == "user_default":
+            saved = await client.put(FACTORY_DEFAULT_PICKS_PATH + "/claude_code", headers=START,
+                                     json={"model": model, "effort": effort})
+            assert saved.status_code == 200, saved.text
+        result = await client.get(FACTORY_START_PREFILL_PATH, headers=START,
+                                  params={"work_kind": kind, "project_id": body["project_id"]})
+        assert result.status_code == 200, result.text
+        opening = result.json()
+        assert opening == {"prefill_source": source, "prefill": {
+            "harness": "claude_code", "launch_mode": "own_login", "model": model, "effort": effort,
+            "ultracode": False, "mode": "manual",
+        }}
+        final = PICK if kind == "docs" else {"model": model, "effort": effort, "ultracode": False}
+        request = {**body, "work_kind": kind, "opening": opening, "pick": final}
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        stage = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)
+        assert (stage.json()["opening"], stage.json()["pick"]) == (opening, {**final, "harness": "claude_code"})
+        answered = next(event.data for event in _events(home=factory_home) if event.kind == "ask.answered")
+        assert {key: answered[key] for key in opening} == opening
+        assert (answered["work_kind"], answered["pick"]) == (kind, {**opening["prefill"], **final})
+        session_id = str(uuid4())
+        launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+        assert (launch.json()["model"], launch.json()["effort"], launch.json()["mode"]) == (
+            final["model"], final["effort"], "manual",
+        )
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.prefill.model_dump(), record.launch.prefill_source) == (opening["prefill"], source)
+    assert record.launch.launched.model_dump() == answered["pick"]
+    assert record.launch.took == ("own_pick" if kind == "docs" else "prefill")
+
+
+async def test_a_pending_legacy_click_replays_across_the_opening_upgrade(api, body, factory_home):
+    # The stored digest was written by a release whose request did not have an opening field.
+    original_payload = {key: body[key] for key in ("request_id", "project_id", "text", "work_kind", "pick", "memory_level")}
+    old_digest = hashlib.sha256(json.dumps(original_payload, separators=(",", ":")).encode()).hexdigest()
+    async with api as client:
+        created = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        with write_transaction(db_uri=factory_home.db_uri) as session:
+            row = session.get(AskRow, created["proposal_ask_id"])
+            assert row.start_request_digest == old_digest
+        replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "opening": None})
+        assert replay.status_code == 201 and replay.json() == created
+    assert sum(event.kind == "ask.answered" for event in _events(home=factory_home)) == 1
+
+
+@pytest.mark.parametrize("legacy_request", [False, True])
+async def test_changing_kind_resolves_a_new_opening_and_a_failed_launch_preserves_its_source(
+    api, body, factory_home, legacy_request,
+):
+    async with api as client:
+        request = dict(body)
+        if not legacy_request:
+            result = await client.get(FACTORY_START_PREFILL_PATH, headers=START,
+                                      params={"work_kind": body["work_kind"], "project_id": body["project_id"]})
+            request["opening"] = result.json()
+        created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert created.status_code == 201, created.text
+        receipt = created.json()
+        item_path = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}"
+        status_path = item_path + "/first-start"
+        ask = receipt["proposal_ask_id"]
+        answer_path = f"/api/v1/factory/asks/{ask}/answer"
+        assert (await client.patch(item_path, headers=START, json={"work_kind": "docs"})).status_code == 200
+        changed = (await client.get(status_path, headers=START)).json()
+        docs = changed["opening"]
+        assert (docs["prefill_source"], docs["prefill"]["model"], docs["prefill"]["effort"]) == (
+            "kind_of_work_table", "claude-sonnet-5-5", "low",
+        )
+        assert changed["pick"] == {"harness": "claude_code", "model": "claude-sonnet-5-5", "effort": "low", "ultracode": False}
+        answer = {"decision": "start", "opened_seq": changed["opened_seq"], "pick": PICK, "memory_level": None}
+        assert (await client.post(answer_path, headers=START, json=answer)).status_code == 200
+        first = str(uuid4())
+        assert (await check(client, session_id=first, ask_id=ask)).status_code == 200
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=first), headers=DESKTOP, json={"reason": "spawn_failed"})
+        assert failed.status_code == 204
+        recovered = (await client.get(status_path, headers=START)).json()
+        assert (recovered["state"], recovered["opening"], recovered["pick"]) == ("open", docs, {**PICK, "harness": "claude_code"})
+        assert (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)).json() == receipt
+        retry = {**answer, "opened_seq": recovered["opened_seq"]}
+        assert (await client.post(answer_path, headers=START, json=retry)).status_code == 200
+        second = str(uuid4())
+        assert (await check(client, session_id=second, ask_id=ask)).status_code == 200
+    for session_id in (first, second):
+        launch = read_session_record(db_uri=factory_home.db_uri, session_id=session_id).launch
+        assert (launch.prefill.model_dump(), launch.prefill_source, launch.took) == (
+            docs["prefill"], "kind_of_work_table", "own_pick",
+        )
+    latest = [event.data for event in _events(home=factory_home) if event.kind == "ask.answered"][-1]
+    assert (latest["work_kind"], latest["prefill"], latest["pick"]["model"]) == ("docs", docs["prefill"], PICK["model"])
+
+
+async def test_first_agent_answer_cannot_authorize_a_later_flow_step(api, body, factory_home):
+    async with api as client:
+        receipt = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        later = "later-build"
+        get_ask_broker(db_uri=factory_home.db_uri).open(
+            ask=Ask(
+                ask_id=later, kind="next_agent", summary="Build", answerable_in=["inbox"], work_item_id=receipt["id"],
+                proposal=Proposal(flow_agent="build", work_item_id=receipt["id"], start_line="Build the feature.",
+                                  harness="claude_code", launch_mode="own_login", working_folder=""),
+            ),
+            user_id=OWNER, project_id=body["project_id"], source="sidecar",
+        )
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        answer = {"decision": "start", "opened_seq": card.opened_seq, "pick": PICK, "memory_level": None}
+        response = await client.post(f"/api/v1/factory/asks/{later}/answer", headers=START, json=answer)
+        assert (response.status_code, response.json()["detail"]) == (422, "unsupported_start_proposal")
+        assert (await check(client, session_id=str(uuid4()), ask_id=later)).status_code == 404
+
+
+async def test_failed_later_spawn_preserves_previous_agent_and_reopens_exact_approval(api, body, factory_home):
+    first, failed, retried = (str(uuid4()) for _ in range(3))
+    async with api as client:
+        created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": "general"})
+        assert created.status_code == 201, created.text
+        receipt = created.json()
+        assert (await check(client, session_id=first, ask_id=receipt["proposal_ask_id"])).status_code == 200
+        from tests.factory.test_handoff_answers import _gate
+
+        ask = await _gate(client, receipt["id"])
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        answer = {"decision": "start", "opened_seq": card.opened_seq, "pick": PICK, "start_line": "Answer the question."}
+        path = f"/api/v1/factory/asks/{ask}/answer"
+        assert (await client.post(path, headers=START, json=answer)).status_code == 200
+        assert (await check(client, session_id=failed, ask_id=ask, expected_opened_seq=card.opened_seq)).status_code == 200
+        item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
+        assert (item.flow_step, item.agent_step, item.session_ids) == ("start_work", "sign_off", [first])
+        failure = await client.post(LAUNCH_FAILED_PATH.format(session_id=failed), headers=DESKTOP, json={"reason": "spawn_failed"})
+        assert failure.status_code == 204, failure.text
+        item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
+        assert (item.flow_step, item.agent_step) == ("start_work", "sign_off")
+        (reopened,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        assert reopened.ask_id == ask and reopened.opened_seq > card.opened_seq
+        assert reopened.proposal.start_line == answer["start_line"]
+        assert (await client.post(path, headers=START, json=answer)).status_code == 409
+        assert (await client.post(path, headers=START, json={**answer, "opened_seq": reopened.opened_seq})).status_code == 200
+        started = await check(client, session_id=retried, ask_id=ask, expected_opened_seq=reopened.opened_seq)
+        assert started.status_code == 200, started.text
+        assert started.json()["start_line"] == answer["start_line"]
+
+
+@pytest.mark.parametrize(("text", "ref", "title"), [
+    ("https://linear.app/acme/issue/ENG-123/short-title", "ENG-123", "ENG-123"),
+    ("https://github.com/acme/widgets/issues/45", "acme/widgets#45", "acme/widgets#45"),
+    ("<https://github.com/acme/widgets/issues/45>", "acme/widgets#45", "acme/widgets#45"),
+    ("https://github.com:443/acme/widgets/issues/45", "acme/widgets#45", "acme/widgets#45"),
+    ("https://linear.app:443/acme/issue/ENG-45", "ENG-45", "ENG-45"),
+    ("Repair the timer.\nhttps://github.com/acme/widgets/issues/45", "acme/widgets#45", "Repair the timer."),
+    ("<https://linear.app/acme/issue/ENG-45>\r\nRepair the timer.", "ENG-45", "Repair the timer."),
+    ("https://github.com:444/acme/widgets/issues/45", None, None),
+    ("https://github.com:port/acme/widgets/issues/45", None, None),
+    ("Please fix https://github.com/acme/widgets/issues/45.", "acme/widgets#45", None),
+    ("https://linear.app.example.com/issue/ENG-1", None, None),
+    ("https://github.com/acme/widgets/pull/45", None, None),
+    ("https://github.com@elsewhere.invalid/acme/widgets/issues/45", None, None),
+    ("https://outsider.test/path?url=https://github.com/acme/widgets/issues/45", None, None),
+])
+def test_recognizes_pasted_sources_without_a_connector(text, ref, title):
+    draft = start_box._draft(text=text, kind="feature")
+    assert (draft.text, draft.title) == (text, title or text)
+    assert [link.ref for link in draft.sources] == ([ref] if ref else [])
+    assert all(link.url in text for link in draft.sources)
+
+
+async def test_invalid_or_unproven_starts_make_nothing(api, body, factory_home, add_work_item_project_resources, monkeypatch):
+    async with api as client:
+        for changes in ({"work_kind": ""}, {"work_kind": "other"}, {"text": " \n "},
+                        {"pick": {**PICK, "permission_mode": "auto"}}, {"pick": {**PICK, "effort": "unsupported"}},
+                        {"pick": {**PICK, "engine_permission_mode": "supervised"}}, {"pick": {**PICK, "ask_first": 1}},
+                        {"opening": {"prefill_source": "kind_of_work_table", "prefill": {
+                            "harness": "anton", "launch_mode": None, "mode": "manual", **PICK,
+                        }}},
+                        {"memory_level": "unknown"}):
+            response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, **changes})
+            assert response.status_code == 422, response.text
+        malformed = json.dumps({**body, "text": chr(0xd800)}).encode("ascii")
+        refused = await client.post(FACTORY_WORK_ITEMS_PATH, headers={**START, "Content-Type": "application/json"},
+                                    content=malformed)
+        assert refused.status_code == 422
+        refused = await client.post(FACTORY_WORK_ITEMS_PATH, headers=BEARER, json=body)
+        assert (refused.status_code, refused.json()["detail"]) == (403, "window_proof_required")
+        assert (await client.post(FACTORY_WORK_ITEMS_PATH, headers=WINDOW, json=body)).status_code == 401
+        add_work_item_project_resources(RepositoryResource(
+            id="remote", name="Remote only", source_url="https://github.com/acme/widgets", default_branch="main",
+        ))
+        blocked = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert (blocked.status_code, blocked.json()["detail"]) == (422, "Clone this repository to start an agent on it.")
+        monkeypatch.setattr(app_secret, "_handoff", None)
+        refused = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert (refused.status_code, refused.json()["detail"]) == (403, "window_proof_required")
+    assert _events(home=factory_home) == []
+
+
+async def test_failed_go_rolls_back_draft_ask_and_note(api, body, factory_home, monkeypatch):
+    def fail(**kwargs):
+        raise RuntimeError("interrupted before the go")
+    async with api as client:
+        with monkeypatch.context() as changes:
+            changes.setattr(start_box, "record_go_in_transaction", fail)
+            with pytest.raises(RuntimeError, match="interrupted before the go"):
+                await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert _events(home=factory_home) == []
+        assert factory_home.rows(sql="SELECT count(*) FROM library_pages") == [(0,)]
+        assert factory_home.rows(sql="SELECT count(*) FROM asks") == [(0,)]
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert (posted.status_code, posted.json()["number"]) == (201, 1)
+
+
+async def test_editing_a_draft_kind_requires_a_new_click_and_dispatches_its_agent(api, body, factory_home, monkeypatch):
+    async with api as client:
+        created = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        ask = created["proposal_ask_id"]
+        item_path = f"{FACTORY_WORK_ITEMS_PATH}/{created['id']}"
+        status_path = item_path + "/first-start"
+        initial = (await client.get(status_path, headers=START)).json()
+        assert initial == {
+            "work_item_id": created["id"], "ask_id": ask, "work_kind": "small_fix", "flow_agent": "start_work",
+            "opened_seq": 2, "original_opening": True, "state": "approved", "pick": {**PICK, "harness": "claude_code"}, "session_id": None,
+        }
+        assert (await client.get(status_path, headers=BEARER)).status_code == 403
+        with monkeypatch.context() as account:
+            account.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")
+            assert (await client.get(status_path, headers=START)).status_code == 404
+        assert (await client.patch(item_path, headers=START, json={"work_kind": "docs"})).status_code == 200
+        intermediate = (await client.get(status_path, headers=START)).json()
+        assert (await client.patch(item_path, headers=START, json={"work_kind": "pr_review"})).status_code == 200
+        withdrawn = [event for event in _events(home=factory_home) if event.kind == "ask.withdrawn"]
+        assert [event.data["opened_seq"] for event in withdrawn] == [intermediate["opened_seq"]]
+        opening = (await client.get(status_path, headers=START)).json()
+        assert (opening["ask_id"], opening["state"], opening["flow_agent"], opening["work_kind"]) == (
+            ask, "open", "pr_review", "pr_review",
+        )
+        assert opening["opened_seq"] > initial["opened_seq"]
+        assert opening["original_opening"] is False
+        assert (await check(client, session_id=str(uuid4()), ask_id=ask)).status_code == 404
+        new_pick = {**PICK, "model": "sonnet"}
+        decision = {"decision": "start", "pick": new_pick, "memory_level": None, "opened_seq": opening["opened_seq"]}
+        await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=decision)
+        # The accepting response can go missing. The receipt still identifies the actual click.
+        approved = (await client.get(status_path, headers=START)).json()
+        assert approved == {**opening, "state": "approved", "pick": {**new_pick, "harness": "claude_code"}}
+        stale = await check(client, session_id=str(uuid4()), ask_id=ask, expected_opened_seq=initial["opened_seq"])
+        assert (stale.status_code, stale.json()["detail"]) == (409, "go_changed")
+        late = await client.post(LAUNCH_FAILED_PATH.format(session_id=str(uuid4())), headers=DESKTOP, json={
+            "reason": "go_check_unanswered", "ask_id": ask, "expected_opened_seq": initial["opened_seq"],
+        })
+        assert late.status_code == 204
+        assert (await client.get(status_path, headers=START)).json() == approved
+        session_id = str(uuid4())
+        launch = await check(client, session_id=session_id, ask_id=ask, expected_opened_seq=opening["opened_seq"])
+        assert launch.status_code == 200
+        assert (launch.json()["flow_agent"], launch.json()["model"]) == ("pr_review", "sonnet")
+        assert launch.json()["start_line"].startswith("PR review on work item 1 (pr review).")
+        assert (await client.get(status_path, headers=START)).json() == {**approved, "state": "used", "session_id": session_id}
+        assert (await check(client, session_id=str(uuid4()), ask_id=ask)).json()["detail"] == "go_used"
+    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=created["id"])
+    assert (item.work_kind, item.flow_step, item.session_ids) == ("pr_review", "pr_review", [session_id])
+
+
+@pytest.mark.parametrize("older_preview", [False, True])
+async def test_unchanged_reopened_pick_is_recorded_as_the_displayed_prefill(api, body, factory_home, older_preview):
+    def omit_reason(seq):
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            event = db.get(FactoryEventRow, seq)
+            event.data = {key: value for key, value in event.data.items() if key != "launch_failure_reason"}
+
+    async with api as client:
+        receipt = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        ask = receipt["proposal_ask_id"]
+        first = str(uuid4())
+        assert (await check(client, session_id=first, ask_id=ask)).status_code == 200
+        status_path = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start"
+        initial = (await client.get(status_path, headers=START)).json()
+        if older_preview:
+            omit_reason(initial["opened_seq"])
+            assert (await client.get(status_path, headers=START)).json() == initial
+        assert initial["state"] == "used" and initial["original_opening"] is True
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=first), headers=DESKTOP, json={"reason": "spawn_failed"})
+        assert failed.status_code == 204
+        opening = (await client.get(status_path, headers=START)).json()
+        if older_preview:
+            omit_reason(opening["opened_seq"])
+        assert (opening["state"], opening["pick"], opening["session_id"]) == ("open", {**PICK, "harness": "claude_code"}, None)
+        answer = {"decision": "start", "opened_seq": opening["opened_seq"], "pick": PICK, "memory_level": None}
+        assert (await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)).status_code == 200
+        approved = (await client.get(status_path, headers=START)).json()
+        assert approved == {**opening, "state": "approved", "original_opening": False}
+        assert (approved["work_kind"], approved["pick"]) == (initial["work_kind"], initial["pick"])
+        second = str(uuid4())
+        assert (await check(client, session_id=second, ask_id=ask, expected_opened_seq=opening["opened_seq"])).status_code == 200
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=second)
+    assert record.launch.prefill == record.launch.launched
+    assert record.launch.took == "prefill"
+
+
+async def test_dispatch_repairs_a_draft_edited_before_openings_tracked_kind_changes(api, body, factory_home):
+    async with api as client:
+        receipt = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        ask = receipt["proposal_ask_id"]
+        # An older sidecar allowed this edit without updating the already approved proposal.
+        with write_transaction(db_uri=factory_home.db_uri) as session:
+            row = session.get(FactoryWorkItemRow, int(receipt["id"].removeprefix("wi_")))
+            row.work_kind = "pr_review"
+        refusal = await check(client, session_id=str(uuid4()), ask_id=ask)
+        assert (refusal.status_code, refusal.json()["detail"]) == (409, "go_changed")
+        status = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+        assert (status["ask_id"], status["state"], status["flow_agent"], status["work_kind"]) == (
+            ask, "open", "pr_review", "pr_review",
+        )
+        assert (await check(client, session_id=str(uuid4()), ask_id=ask)).status_code == 404
+
+
+def _page(*, home, project_id: str, owner: str = OWNER) -> str:
+    """A page another agent wrote."""
+    return library.write_page(
+        db_uri=home.db_uri, owner_user_id=owner, project_id=project_id, session_id="writer", flow_agent="start_work",
+        harness="claude_code", work_item_id=None, kind="findings", title="Clock test", markdown="The clock drifts.\n",
+    ).page_id
+
+
+def _naming(body: dict, page_id: str) -> dict:
+    return {**body, "text": f"Bring library:{page_id}#doc-clock-test up to date", "update_page_id": page_id}
+
+
+def _made_nothing(home) -> bool:
+    counts = home.rows(sql="SELECT (SELECT count(*) FROM asks), (SELECT count(*) FROM factory_work_items)")
+    return counts == [(0, 0)]
+
+
+@pytest.mark.parametrize(("kind", "agent"), [("small_fix", "start_work"), ("pr_review", "pr_review")])
+async def test_a_start_that_names_a_page_lets_its_first_agent_update_that_page(api, body, factory_home, kind, agent):
+    page_id = _page(home=factory_home, project_id=body["project_id"])
+    request = {**_naming(body, page_id), "work_kind": kind}
+    session_id = str(uuid4())
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        assert (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)).json() == receipt
+        launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+    # The start line sends the agent to the page, so it saves a version there rather than a new page.
+    label = "PR review" if kind == "pr_review" else "Start work"
+    assert launch.json()["start_line"] == (
+        f"{label} on work item 1 ({kind.replace('_', ' ')}). Read it with work_item_get for wi_1, {SKILLS_LINE[kind]}. "
+        f"Then update Library page {page_id}: read it with library_read, and save a new "
+        "version with library_write, its page_id and the "
+        f"base_version you read.{APPROVAL_LINE[kind]}"
+    )
+    (launching,) = [event for event in _events(home=factory_home) if event.kind == "session.launching"]
+    assert (launching.data["started_by"], launching.data["update_page_id"]) == ("library_update", page_id)
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert isinstance(record, LibraryUpdateSessionRecord)
+    assert (record.update_page_id, record.flow_agent, record.work_item_id) == (page_id, agent, receipt["id"])
+    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
+    assert item.session_ids == [session_id]
+    note = get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=item.notes_page_id)
+    assert note.body_markdown == request["text"]
+    page = get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    assert (page.writer_session_id, page.work_item_id, page.version) == ("writer", None, 1)
+
+
+async def test_one_request_id_with_and_without_a_page_is_a_conflict(api, body, factory_home):
+    page_id = _page(home=factory_home, project_id=body["project_id"])
+    with_page = _naming(body, page_id)
+    without_page = {key: value for key, value in with_page.items() if key != "update_page_id"}
+    retried = str(uuid4())
+    async with api as client:
+        for first, second in ((with_page, without_page), ({**without_page, "request_id": retried},
+                                                          {**with_page, "request_id": retried})):
+            assert (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=first)).status_code == 201
+            conflict = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=second)
+            assert (conflict.status_code, conflict.json()["reason"]) == (409, "start_request_conflict")
+    stored = factory_home.rows(sql="SELECT work_item_id, update_page_id FROM asks ORDER BY opened_seq")
+    assert stored == [("wi_1", page_id), ("wi_2", None)]
+
+
+@pytest.mark.parametrize("target", [
+    "missing", "other_project", "other_owner", "trashed", *sorted(set(PAGE_KINDS) - ANALYSIS_KINDS),
+])
+async def test_a_start_naming_a_page_its_agent_cannot_update_makes_nothing(api, body, factory_home, page_of_kind, target):
+    if target == "missing":
+        page_id = "pg_" + "0" * 32
+    elif target == "other_project":
+        page_id = _page(home=factory_home, project_id=str(uuid4()))
+    elif target == "other_owner":
+        page_id = _page(home=factory_home, project_id=body["project_id"], owner="someone-else")
+    elif target == "trashed":
+        page_id = _page(home=factory_home, project_id=body["project_id"])
+        library.trash_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    else:
+        page_id = page_of_kind(kind=target, owner=OWNER, project_id=body["project_id"], work_item_id=None)
+    events_before = [event.seq for event in _events(home=factory_home)]
+    async with api as client:
+        refused = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=_naming(body, page_id))
+    assert (refused.status_code, refused.json()) == (422, {"detail": "update_page_not_found"})
+    assert [event.seq for event in _events(home=factory_home)] == events_before
+    assert _made_nothing(factory_home)
+
+
+async def test_a_start_whose_text_lost_the_pages_address_makes_nothing(api, body, factory_home):
+    page_id = _page(home=factory_home, project_id=body["project_id"])
+    async with api as client:
+        refused = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "update_page_id": page_id})
+        assert (refused.status_code, refused.json()) == (422, {"detail": "update_page_not_in_text"})
+        for malformed in ("pg_" + "A" * 32, "pg_301", f"library:{page_id}", page_id + "0", 7):
+            invalid = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+                **_naming(body, page_id), "update_page_id": malformed,
+            })
+            assert (invalid.status_code, invalid.json()) == (422, {"detail": "invalid launch request"})
+    assert _made_nothing(factory_home)
+
+
+@pytest.mark.parametrize(("text", "kept"), [
+    ("Bring {page_id} up to date", False),
+    ("Read https://example.com/notes/{page_id} first", False),
+    ("Bring library:{page_id}0 up to date", False),
+    ("Bring [Clock test](library:{page_id}) up to date", True),
+    ("Fix library:{page_id}#doc-cause", True),
+    ("library:{page_id}", True),
+])
+async def test_only_the_pages_library_address_keeps_it_in_a_start(api, body, factory_home, text, kept):
+    """The text keeps the page only while it holds the page's library: address,
+    not the bare id, an id inside another URL, or an address that runs on into
+    another hex digit."""
+    page_id = _page(home=factory_home, project_id=body["project_id"])
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "text": text.format(page_id=page_id), "update_page_id": page_id,
+        })
+    if kept:
+        assert posted.status_code == 201, posted.text
+        assert factory_home.rows(sql="SELECT update_page_id FROM asks") == [(page_id,)]
+    else:
+        assert (posted.status_code, posted.json()) == (422, {"detail": "update_page_not_in_text"})
+        assert _made_nothing(factory_home)
+
+
+async def test_a_failed_launch_keeps_the_page_for_the_next_go_of_its_start(api, body, factory_home):
+    page_id = _page(home=factory_home, project_id=body["project_id"])
+    first, second = str(uuid4()), str(uuid4())
+    async with api as client:
+        receipt = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=_naming(body, page_id))).json()
+        ask = receipt["proposal_ask_id"]
+        assert (await check(client, session_id=first, ask_id=ask)).status_code == 200
+        # The tab never spawned, so desktop main reports the failure and the proposal opens again.
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=first), headers=DESKTOP, json={"reason": "spawn_failed"})
+        assert failed.status_code == 204, failed.text
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        answer = {"decision": "start", "opened_seq": card.opened_seq, "pick": PICK, "memory_level": None}
+        assert (await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)).status_code == 200
+        launch = await check(client, session_id=second, ask_id=ask)
+        assert launch.status_code == 200, launch.text
+    assert f". Then update Library page {page_id}:" in launch.json()["start_line"]
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=second)
+    assert isinstance(record, LibraryUpdateSessionRecord)
+    assert (record.update_page_id, record.work_item_id) == (page_id, receipt["id"])
+
+
+async def test_a_page_address_typed_into_the_text_starts_an_agent_that_updates_nothing(api, body, factory_home):
+    page_id = _page(home=factory_home, project_id=body["project_id"])
+    request = {key: value for key, value in _naming(body, page_id).items() if key != "update_page_id"}
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)).json()
+        assert (await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])).status_code == 200
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert isinstance(record, StartBoxSessionRecord) and record.started_by == "user"
+    assert factory_home.rows(sql="SELECT update_page_id FROM factory_session_records") == [(None,)]
+    assert factory_home.rows(sql="SELECT update_page_id FROM asks") == [(None,)]
+    (launching,) = [event for event in _events(home=factory_home) if event.kind == "session.launching"]
+    assert launching.data["started_by"] == "user" and "update_page_id" not in launching.data
+
+
+async def test_a_new_kind_keeps_the_page_for_its_new_first_agent(api, body, factory_home):
+    page_id = _page(home=factory_home, project_id=body["project_id"])
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=_naming(body, page_id))).json()
+        ask = receipt["proposal_ask_id"]
+        item_path = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}"
+        assert (await client.patch(item_path, headers=START, json={"work_kind": "pr_review"})).status_code == 200
+        opening = (await client.get(item_path + "/first-start", headers=START)).json()
+        assert (opening["ask_id"], opening["state"], opening["flow_agent"]) == (ask, "open", "pr_review")
+        assert factory_home.rows(sql="SELECT update_page_id FROM asks") == [(page_id,)]
+        answer = {"decision": "start", "opened_seq": opening["opened_seq"], "pick": PICK, "memory_level": None}
+        assert (await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)).status_code == 200
+        launch = await check(client, session_id=session_id, ask_id=ask)
+        assert launch.status_code == 200
+    assert f". Then update Library page {page_id}:" in launch.json()["start_line"]
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert isinstance(record, LibraryUpdateSessionRecord)
+    assert (record.flow_agent, record.update_page_id) == ("pr_review", page_id)

@@ -17,6 +17,7 @@ import pytest
 
 from tests.support.coding.service_fakes import FakeEngine, FakeSession, repository
 
+from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD
 from cowork.coding.contracts import PermissionMode, utc_now
 from cowork.coding.control_models import (
     CodeTask,
@@ -1285,6 +1286,41 @@ def test_worker_returns_the_engine_decision_for_a_remote_approval(tmp_path: Path
     client.event = answer_card
     assert runtime._approval(lease, "command", {"command": "pwd"}) == {"decision": expected}
     assert client.acknowledged == ["reply"]
+
+
+TOOL_ASK = {"message": "Run issue_create?", "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_title": "Create issue"}}
+NETWORK_ASK = {"reason": "Fetch the package index", "permissions": {"network": {"enabled": True}}}
+
+
+@pytest.mark.parametrize(("method", "params", "replies"), [
+    (MCP_ELICITATION_METHOD, TOOL_ASK, {"approve_once": {"action": "accept"}, "deny": {"action": "decline"}}),
+    (PERMISSIONS_METHOD, NETWORK_ASK, {"approve_once": {"permissions": NETWORK_ASK["permissions"]}, "deny": {"permissions": {}}}),
+])
+def test_worker_answers_a_tool_or_sandbox_ask_in_the_shape_codex_reads(tmp_path: Path, method, params, replies) -> None:
+    for answer, expected in replies.items():
+        lease, start = _lease_only(f"shaped-{answer}")
+        client = FakeRuntimeClient(lease, start)
+        runtime = CodeOnlyRuntime(tmp_path / answer, client)
+        emit = client.event
+
+        def answer_card(lease: RuntimeLease, kind: str, payload: dict, answer: str = answer, runtime=runtime, emit=emit) -> None:
+            emit(lease, kind, payload)
+            if kind == "approval":
+                reply = RuntimeCommand(
+                    id="reply", run_id=lease.run.id, epoch=lease.run.epoch, kind="approve",
+                    payload={"approvalId": payload["approvalId"], "decision": answer},
+                )
+                runtime._route_command(lease, Mock(), Mock(), "turn-1", threading.Event(), reply)
+
+        client.event = answer_card
+        assert runtime._approval(lease, method, params) == expected
+    # An MCP server's own form is no tool approval, so it gets no card.
+    lease, start = _lease_only("form")
+    client = FakeRuntimeClient(lease, start)
+    assert CodeOnlyRuntime(tmp_path / "form", client)._approval(lease, MCP_ELICITATION_METHOD, {"message": "Name?"}) == {
+        "action": "decline",
+    }
+    assert client.events == []
 
 
 def test_read_only_remote_task_declines_without_a_card(tmp_path: Path) -> None:

@@ -11,10 +11,37 @@ import json
 import re
 import shlex
 from dataclasses import dataclass
+from typing import NamedTuple
 
 
 _LITERAL_COMMAND = re.compile(r"[A-Za-z0-9_./:=@%+,\- '\"]+")
 _SHELLS = {"bash", "zsh", "/bin/bash", "/bin/zsh", "/usr/bin/bash", "/usr/bin/zsh"}
+#: The longest command an approval card shows in full, and the longest a remembered rule matches.
+APPROVAL_DETAIL_CHARS = 8_192
+#: Request fields that ask for more than running the command: extra
+#: permissions, network access, a network policy change or a nested approval.
+_BEYOND_THE_COMMAND = ("additionalPermissions", "networkApprovalContext", "proposedNetworkPolicyAmendments", "approvalId")
+
+
+class ShellArgv(NamedTuple):
+    shell: str
+    flag: str
+    script: str
+
+
+def shell_argv(command: str) -> ShellArgv | None:
+    """Split Codex's ``<shell> -c|-lc '<script>'`` wrapper, or None for any other form.
+
+    Codex renders commandExecution requests as the actual shell argv. Do not
+    guess PowerShell/cmd quoting or accept arbitrary shell flags.
+    """
+    try:
+        outer = shlex.split(command)
+    except ValueError:
+        return None
+    if len(outer) != 3 or outer[0] not in _SHELLS or outer[1] not in {"-c", "-lc"}:
+        return None
+    return ShellArgv(*outer)
 
 
 @dataclass(frozen=True)
@@ -38,6 +65,37 @@ class CommandRule:
         return any(self._key(self.command[:size]) in known for size in range(1, len(self.command) + 1))
 
 
+def asks_beyond_the_command(params: dict) -> bool:
+    """Whether a command approval also asks for permissions, network access or another approval."""
+    return any(params.get(key) for key in _BEYOND_THE_COMMAND)
+
+
+def runs_only_the_command(method: str, params: dict) -> bool:
+    """Whether approving this request runs its ``command`` string, all of it on the card, and nothing else.
+
+    The command fits on the card, the request asks for nothing beyond it, and
+    it runs in the local environment.
+    """
+    command = params.get("command")
+    return ("commandExecution" in method and isinstance(command, str) and 0 < len(command) <= APPROVAL_DETAIL_CHARS
+            and not asks_beyond_the_command(params) and params.get("environmentId", "local") == "local")
+
+
+def literal_command_prefix(command: str, prefix: list[str]) -> tuple[str, ...] | None:
+    """Match literal arguments to a command, declining ambiguous shell forms."""
+    if not 0 < len(command) <= APPROVAL_DETAIL_CHARS or not _LITERAL_COMMAND.fullmatch(command):
+        return None
+    if not 0 < len(prefix) <= 32 or any(not isinstance(word, str) or not word for word in prefix):
+        return None
+    try:
+        words = tuple(shlex.split(command))
+    except ValueError:
+        return None
+    if not words or len(words) > 128 or "=" in words[0] or words[:len(prefix)] != tuple(prefix):
+        return None
+    return words
+
+
 def command_rule(method: str, params: dict) -> CommandRule | None:
     """Accept an engine-proposed prefix only for an unambiguous literal command.
 
@@ -48,30 +106,19 @@ def command_rule(method: str, params: dict) -> CommandRule | None:
     """
     if method != "item/commandExecution/requestApproval":
         return None
-    if any(params.get(key) for key in (
-        "additionalPermissions", "networkApprovalContext", "proposedNetworkPolicyAmendments", "approvalId",
-    )):
+    if asks_beyond_the_command(params):
         return None
     command, cwd = params.get("command"), params.get("cwd")
     environment = params.get("environmentId", "local")
     prefix = params.get("proposedExecpolicyAmendment", params.get("proposedExecPolicyAmendment"))
-    if not isinstance(command, str) or len(command) > 8192 or not isinstance(cwd, str) or not cwd:
+    if not isinstance(command, str) or len(command) > APPROVAL_DETAIL_CHARS or not isinstance(cwd, str) or not cwd:
         return None
-    if environment != "local" or not isinstance(prefix, list) or not 0 < len(prefix) <= 32:
+    if environment != "local" or not isinstance(prefix, list):
         return None
-    if any(not isinstance(word, str) or not word for word in prefix):
+    outer = shell_argv(command)
+    if outer is None:
         return None
-    try:
-        outer = shlex.split(command)
-        # Codex renders commandExecution requests as the actual shell argv.
-        # Do not guess PowerShell/cmd quoting or accept arbitrary shell flags.
-        if len(outer) != 3 or outer[0] not in _SHELLS or outer[1] not in {"-c", "-lc"}:
-            return None
-        if not _LITERAL_COMMAND.fullmatch(outer[2]):
-            return None
-        words = tuple(shlex.split(outer[2]))
-    except ValueError:
+    words = literal_command_prefix(outer.script, prefix)
+    if words is None:
         return None
-    if not words or len(words) > 128 or "=" in words[0] or words[:len(prefix)] != tuple(prefix):
-        return None
-    return CommandRule((cwd, environment, *outer[:2]), words, tuple(prefix))
+    return CommandRule((cwd, environment, outer.shell, outer.flag), words, tuple(prefix))

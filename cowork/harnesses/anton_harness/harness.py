@@ -28,6 +28,7 @@ from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.environment import factory_desktop_owner, factory_owner_user_id
 from cowork.common.settings.user_settings import Provider, current_settings_scope, effective_turn_limits
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
@@ -70,8 +71,8 @@ from cowork.services.live_apps import (
     turn_live_apps,
 )
 from cowork.services.projects import display_label, is_comparison_sandbox
-from cowork.services.skill_links import links_apply_to, sync_turn_skill_links
-from cowork.services.skills import artifact_skill_dirs, link_turn_skills, reads_shared_skills
+from cowork.services.skill_links import links_apply_to, ordinary_project_skill_dirs, sync_turn_skill_links
+from cowork.services.skills import artifact_skill_dirs, link_turn_skills, managed_turn_skill_dirs, reads_shared_skills
 from cowork.streaming.addons import AddonChannel, addons
 from cowork.streaming.liveness import ModelWaitTicker
 from cowork.streaming.preview_checks import preview_checks
@@ -752,6 +753,10 @@ def _learns_this_turn(conversation, learns: bool) -> bool:
     """Whether the turn may write memory: its layout's say, except on a
     model-comparison side, which reads memory like any task but never writes
     it, since two agents on the same task would each record the same lessons."""
+    # Factory desktop supplies this field even while signed out. Its memory
+    # modes enable proposals reviewed by the window, never autonomous learning.
+    if factory_desktop_owner() is not None:
+        return False
     if is_comparison_sandbox(getattr(getattr(conversation, "project", None), "name", None)):
         return False
     return learns
@@ -1907,7 +1912,6 @@ class AntonHarness:
         # source of truth — no .env reload needed.
         from cowork.common.settings.user_settings import get_user_settings
         from cowork.services.providers import web_tool_kwargs_for
-        from pydantic import SecretStr
 
         anton_settings = AntonSettings()
         anton_settings.resolve_workspace(str(base))
@@ -2284,6 +2288,7 @@ class AntonHarness:
             memory_off = memory_state.off or memory_reads_off(
                 memory_enabled=anton_settings.memory_enabled,
                 memory_mode=anton_settings.memory_mode,
+                read_in_off_mode=factory_owner_user_id() is not None,
             )
             memory_layout: TurnMemoryLayout | None = None
             if not memory_off:
@@ -2346,7 +2351,7 @@ class AntonHarness:
                 managed_skills_dir = turn_scratch_dir / "managed-skills"
                 managed_skill_dirs = {
                     slug: path
-                    for slug, path in managed.skill_dirs().items()
+                    for slug, path in managed_turn_skill_dirs(managed).items()
                     if slug not in off_for_me
                 }
                 sync_turn_skill_links(skills_dir=managed_skills_dir, wanted=managed_skill_dirs)
@@ -2400,6 +2405,17 @@ class AntonHarness:
                 if turn_skills_dir != project_skills_dir:
                     read_only_dirs.append(turn_skills_dir)
                 anton_settings.skills_root = turn_skills_dir
+            if anton_settings.skills_root == project_skills_dir:
+                # Adopted folders can contain their own skills, outside the
+                # catalog. Give Anton an eligible view without changing those files.
+                ordinary_dirs = await asyncio.to_thread(ordinary_project_skill_dirs, project_skills_dir)
+                if ordinary_dirs is not None:
+                    if turn_scratch_dir is None:
+                        turn_scratch_dir = _new_turn_scratch_dir()
+                    view = turn_scratch_dir / "project-skills"
+                    sync_turn_skill_links(skills_dir=view, wanted=ordinary_dirs)
+                    anton_settings.skills_root = view
+                    read_only_dirs.append(view)
             # The skills an artifact build follows without a recall (anton's
             # SkillStore.list_for_artifacts): the host's, the managed folder's
             # and the asker's own, never one another person shares, whose text

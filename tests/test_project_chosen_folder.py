@@ -484,7 +484,12 @@ def test_a_folder_can_be_chosen_from_loopback(projects_root, tmp_path):
     assert res.status_code == 201, res.text
     assert Path(res.json()["path"]) == folder.resolve()
     assert res.json()["capabilities"]["directoryIsExternal"] is True
-    assert res.json()["capabilities"]["canRename"] is False
+    assert res.json()["capabilities"]["canRename"] is True
+    renamed = _loopback_client().patch(f"/api/v1/projects/{res.json()['id']}", json={"name": "New display label"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["display_name"] == "New display label"
+    assert renamed.json()["name"] == res.json()["name"]
+    assert Path(renamed.json()["path"]) == folder.resolve()
 
 
 def test_a_non_loopback_caller_cannot_choose_a_folder(projects_root, tmp_path):

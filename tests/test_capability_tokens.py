@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from cowork import capability_tokens
+from cowork.coding.approvals import ApprovalBroker
 from cowork.coding.contracts import CodingSession, SessionCreateRequest, SessionStatus, WorkspaceKind
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.runtime import RuntimeManager
@@ -36,8 +37,7 @@ class TestStore:
         assert capability_tokens.verify(token=token, purpose="inference") is None
 
     def test_a_token_of_another_purpose_is_refused(self):
-        # A purpose a later change adds; the Literal does not name it yet.
-        token = capability_tokens.mint(purpose="hooks", session_id="session-1")  # type: ignore[arg-type]
+        token = capability_tokens.mint(purpose="hooks", session_id="session-1")
         assert capability_tokens.verify(token=token, purpose="inference") is None
 
     def test_a_revoked_token_is_refused(self):
@@ -56,6 +56,18 @@ class TestStore:
         assert capability_tokens.verify(token=second, purpose="inference") is None
         assert capability_tokens.verify(token=other, purpose="inference") is not None
         assert capability_tokens.revoke_session(session_id="session-1") == 0
+
+    def test_a_factory_record_is_never_a_claude_tab(self):
+        scope = capability_tokens.SessionScope(
+            db_uri="sqlite:///unused.db", user_id="user", project_id="project", work_item_id=None,
+            harness="codex_engine", flow_agent="build", launch_mode=None,
+        )
+        token = capability_tokens.mint(purpose="hooks", session_id="session-1", scope=scope)
+
+        assert capability_tokens.lookup(token=token, db_uri=scope.db_uri).anthropic_tab is None
+        assert capability_tokens.has_anthropic_tab(session_id="session-1") is False
+        assert capability_tokens.revoke_session(session_id="session-1", db_uri=scope.db_uri) == 1
+        assert capability_tokens.lookup(token=token, db_uri=scope.db_uri) is None
 
     def test_the_store_holds_no_raw_token(self):
         token = capability_tokens.mint(purpose="inference", session_id="session-1")
@@ -161,7 +173,7 @@ def _manager(*, tmp_path, engine: FakeEngine) -> RuntimeManager:
     runtimes these tests open and close."""
     registry = CodingEngineRegistry()
     registry.register(engine)
-    return RuntimeManager(tmp_path / "coding", registry, lambda *_args: {})
+    return RuntimeManager(tmp_path / "coding", registry, lambda _session_id: lambda *_args: {})
 
 
 def _session(*, tmp_path) -> CodingSession:
@@ -179,6 +191,139 @@ def _session(*, tmp_path) -> CodingSession:
 
 
 class TestRuntimeManagerRevokes:
+    @pytest.mark.parametrize("waiting", [False, True], ids=["idle-parent", "waiting-parent"])
+    def test_fork_writer_survives_shutdown_until_rollback(self, tmp_path, monkeypatch, waiting):
+        engine = FakeEngine()
+        manager = _manager(tmp_path=tmp_path, engine=engine)
+        parent = _session(tmp_path=tmp_path)
+        parent.engine_session_id = "parent-thread"
+        child = parent.model_copy(update={"id": "child", "engine_session_id": None})
+        if waiting:
+            parent.pending_approval = ApprovalBroker.describe("item/commandExecution/requestApproval", {})
+
+        # A different runtime closing confirms shutdown reached the live writers.
+        other = manager.open(parent.model_copy(update={"id": "other"}), CREDS)
+        other_closed = threading.Event()
+        monkeypatch.setattr(other, "close", other_closed.set)
+        open_session = engine.open_session
+        disposals = []
+
+        def record_writer(**kwargs):
+            opened = open_session(**kwargs)
+            config = kwargs["config"]
+            if config.fork_from_thread_id:
+                opened._session_id = "new-child"
+
+            def discard(thread_id):
+                disposals.append((thread_id, opened.is_closed, _live(config.inference_api_key) is not None))
+
+            opened.discard_unpublished_fork = discard
+            return opened
+
+        monkeypatch.setattr(engine, "open_session", record_writer)
+        shutdown = threading.Thread(target=manager.close_all)
+        with manager.session_lock(parent.id), pytest.raises(ValueError, match="parent changed"):
+            with manager.fork_thread(parent=parent, child=child, credentials=CREDS) as fork_id:
+                shutdown.start()
+                assert other_closed.wait(timeout=3)
+                assert shutdown.is_alive()
+                raise ValueError("parent changed")
+        shutdown.join(timeout=3)
+        assert not shutdown.is_alive()
+        assert fork_id != parent.engine_session_id
+        assert disposals == [(fork_id, False, True)]
+        assert engine.closed == 1
+        assert not capability_tokens._records
+
+    @pytest.mark.parametrize("returned_id,discard_fails", [("new-child", False), ("new-child", True), ("parent", False)])
+    def test_shutdown_discards_only_the_unpublished_fork(self, tmp_path, monkeypatch, returned_id, discard_fails):
+        engine = FakeEngine()
+        manager = _manager(tmp_path=tmp_path, engine=engine)
+        original_open = engine.open_session
+        discarded = []
+
+        def open_while_shutting_down(**kwargs):
+            opened = original_open(**kwargs)
+            opened._session_id = returned_id
+
+            def discard(thread_id):
+                assert not opened.is_closed
+                assert _live(engine.configs[-1].inference_api_key) is not None
+                discarded.append(thread_id)
+                if discard_fails:
+                    raise OSError("discard interrupted")
+
+            opened.discard_unpublished_fork = discard
+            manager.close_all()
+            return opened
+
+        monkeypatch.setattr(engine, "open_session", open_while_shutting_down)
+        child = _session(tmp_path=tmp_path)
+        with manager.session_lock(child.id), pytest.raises(RuntimeError, match="shutting down"):
+            manager.open_locked(child, CREDS, fork_from_thread_id="parent")
+
+        assert discarded == (["new-child"] if returned_id == "new-child" else [])
+        assert engine.closed == 1
+        assert _live(engine.configs[-1].inference_api_key) is None
+        assert child.id not in manager._runtimes
+
+    @pytest.mark.parametrize("stalled_rpc", ["fork", "delete"])
+    def test_shutdown_closes_stalled_fork_writer_once(self, tmp_path, monkeypatch, stalled_rpc):
+        monkeypatch.setattr("cowork.coding.runtime._FORK_SHUTDOWN_GRACE_SECONDS", 0)
+        engine = FakeEngine()
+        manager = _manager(tmp_path=tmp_path, engine=engine)
+        parent = _session(tmp_path=tmp_path)
+        parent.engine_session_id = "parent-thread"
+        child = parent.model_copy(update={"id": "child", "engine_session_id": None})
+        if stalled_rpc == "delete":
+            parent.pending_approval = ApprovalBroker.describe("item/commandExecution/requestApproval", {})
+
+        entered_rpc = threading.Event()
+        peer_closed = threading.Event()
+        closing_threads = []
+        errors = []
+        open_session = engine.open_session
+
+        def stalled(*_args):
+            entered_rpc.set()
+            assert peer_closed.wait(timeout=5), "shutdown never closed the blocked peer"
+            raise OSError("peer closed")
+
+        def close():
+            closing_threads.append(threading.current_thread())
+            peer_closed.set()
+
+        def open_writer(**kwargs):
+            opened = open_session(**kwargs)
+            if stalled_rpc == "fork":
+                opened.fork = stalled
+            else:
+                opened._session_id = "child-thread"
+                opened.discard_unpublished_fork = stalled
+            opened.close = close
+            return opened
+
+        def fork():
+            try:
+                with manager.session_lock(parent.id), manager.fork_thread(parent=parent, child=child, credentials=CREDS):
+                    raise ValueError("parent changed")
+            except (OSError, ValueError) as exc:
+                errors.append(str(exc))
+
+        monkeypatch.setattr(engine, "open_session", open_writer)
+        worker = threading.Thread(target=fork)
+        worker.start()
+        try:
+            assert entered_rpc.wait(timeout=3)
+            manager.close_all()
+        finally:
+            peer_closed.set()
+            worker.join(timeout=3)
+        assert not worker.is_alive()
+        assert errors == ["peer closed" if stalled_rpc == "fork" else "parent changed"]
+        assert closing_threads == [threading.current_thread()]
+        assert not manager._runtimes and not capability_tokens._records
+
     def test_reopening_a_runtime_that_closed_itself_revokes_its_token(self, tmp_path):
         """A runtime whose app-server exited stays in the manager until the
         next open replaces it. That open revokes the old runtime's token."""

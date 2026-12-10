@@ -1,0 +1,385 @@
+"""Library pages and read state in the desktop owner's active store, and the user's source pages."""
+
+from contextlib import contextmanager
+from functools import partial
+from io import BytesIO
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from cowork import app_secret
+from cowork.api.v1.permissions import WindowProof, require
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
+from cowork.db.units import busy_retry_seconds, run_to_completion
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, SaveRefusal
+from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.library import (
+    LibraryError,
+    get_page,
+    get_page_version,
+    list_page_versions,
+    list_pages,
+    page_key,
+    restore_page_file,
+    restore_page_version,
+    restore_trashed_page,
+    save_page_version,
+    set_page_read_state,
+    trash_page,
+)
+from cowork.factory.library_action_contracts import LibraryActionRequest, LibraryActionResult, LibraryUndoRequest
+from cowork.factory.library_actions import apply_action, undo_action
+from cowork.factory.library_contracts import (
+    PageDetail,
+    PageKind,
+    PageListItem,
+    PageSummary,
+    PageVersion,
+    PageVersionDetail,
+    PageWriteResult,
+    SourcePageCreate,
+)
+from cowork.factory.library_files import PAGE_IMAGE_HEADERS, read_page_image
+from cowork.factory.library_intake import attachment_available, create_attachment_page, create_source_page
+from cowork.factory.library_watcher import WatcherStopStatus, watcher_status
+from cowork.services.content_safety import MAX_FILE_BYTES, ContentSafetySettings, check_file_bytes
+
+router = APIRouter(prefix="/library/pages")
+
+
+class PageList(BaseModel):
+    pages: list[PageListItem]
+    watcher_stopped: WatcherStopStatus | None = None
+
+
+class WindowPageDetail(PageDetail):
+    watcher_stopped: WatcherStopStatus | None = None
+
+
+class PageOpened(BaseModel):
+    version: int = Field(ge=1, strict=True)
+
+
+class PageVersionList(BaseModel):
+    versions: list[PageVersion]
+
+
+class PageSave(BaseModel):
+    """The text the user saved in the window's editor, with the version the
+    editor started from, an optional one-line summary, and the id the window
+    gave the save, which it sends again with the same save when it got no
+    answer."""
+
+    base_version: int = Field(ge=1, strict=True)
+    body_markdown: str
+    summary: PageSummary = None
+    save_id: UUID
+
+
+class PageRestore(BaseModel):
+    """The head the window showed when the user chose Restore, and the id the
+    window gave the restore, which it sends again with the same restore when
+    it got no answer."""
+
+    base_version: int = Field(ge=1, strict=True)
+    restore_id: UUID
+
+
+class FileRestore(BaseModel):
+    """Restore file's request. ``confirmed`` is true only when the user
+    answered the window's ask to replace a file Cowork can't keep as a
+    version. No body means not confirmed."""
+
+    confirmed: bool = Field(default=False, strict=True)
+
+
+def library_owner() -> str:
+    owner = factory_owner_user_id()
+    if owner is None:
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    return owner
+
+
+def refuse_without_handoff(request: Request) -> None:
+    """Refuse a window-only route outside a desktop launch, where WindowProof
+    has no handoff to validate."""
+    if app_secret.held_handoff() is None:
+        raise WindowProof.refusal(request=request)
+
+
+@contextmanager
+def _page_or_404():
+    try:
+        yield
+    except LibraryError as error:
+        if error.code == "not_found":
+            raise HTTPException(status_code=404, detail="not_found") from None
+        raise
+
+
+@router.get("", response_model=PageList, response_model_exclude_unset=True)
+def read_library_pages(
+    project_id: str | None = None, work_item_id: str | None = None, writer_session_id: str | None = None,
+    q: str = "", kind: Annotated[list[PageKind] | None, Query()] = None, unread_only: bool = False,
+    include_trashed: bool = False, include_reminded: bool = False,
+) -> PageList:
+    db_uri = get_app_settings().database.uri
+    owner = library_owner()
+    pages = list_pages(
+        db_uri=db_uri, owner_user_id=owner, project_id=project_id,
+        work_item_id=work_item_id, writer_session_id=writer_session_id, q=q, kinds=kind or (), unread_only=unread_only,
+        include_trashed=include_trashed, include_reminded=include_reminded,
+    )
+    stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=project_id)
+    return PageList(pages=pages, watcher_stopped=stopped) if stopped else PageList(pages=pages)
+
+
+@contextmanager
+def _action_errors():
+    try:
+        with _page_or_404():
+            yield
+    except LibraryError as error:
+        status = {"request_conflict": 409, "action_expired": 410, "reminder_in_past": 422}.get(error.code)
+        if status is None:
+            raise
+        raise HTTPException(status_code=status, detail=error.code) from None
+
+
+@router.post("/actions", dependencies=[Depends(require(WindowProof))])
+def act_on_library_pages(request: Request, action: LibraryActionRequest) -> LibraryActionResult:
+    refuse_without_handoff(request)
+    with _action_errors():
+        return apply_action(db_uri=get_app_settings().database.uri, owner=library_owner(), request=action)
+
+
+@router.post("/actions/{action_id}/undo", dependencies=[Depends(require(WindowProof))])
+def undo_library_action(request: Request, action_id: UUID, undo: LibraryUndoRequest) -> LibraryActionResult:
+    refuse_without_handoff(request)
+    with _action_errors():
+        return undo_action(
+            db_uri=get_app_settings().database.uri, owner=library_owner(), project=undo.project_id, action_id=action_id,
+        )
+
+
+@router.get("/{page_id}", response_model=WindowPageDetail)
+def read_library_page(page_id: str) -> WindowPageDetail:
+    db_uri = get_app_settings().database.uri
+    owner = library_owner()
+    with _page_or_404():
+        page = get_page(db_uri=db_uri, owner_user_id=owner, page_id=page_id)
+    stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id)
+    return WindowPageDetail(**page.model_dump(), watcher_stopped=stopped)
+
+
+@router.get("/{page_id}/versions/{version}", response_model=PageVersionDetail)
+def read_library_page_version(page_id: str, version: int) -> PageVersionDetail:
+    with _page_or_404():
+        return get_page_version(
+            db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id, version=version,
+        )
+
+
+@router.get("/{page_id}/versions", response_model=PageVersionList)
+def read_library_page_versions(page_id: str) -> PageVersionList:
+    with _page_or_404():
+        return PageVersionList(versions=list_page_versions(
+            db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id),
+        ))
+
+
+#: A page file a save or a restore won't replace: one the sidecar can't read, a link, or one it can't keep as a version.
+_PAGE_FILE_CONFLICTS = frozenset({
+    "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text",
+})
+
+#: The status of each refusal a save from the editor or a restore answers with its code and details.
+#: Any other refusal but ``not_found`` is 422.
+_SAVE_REFUSALS: dict[SaveRefusal, int] = {
+    **dict.fromkeys(_PAGE_FILE_CONFLICTS, 409), "page_file_read_only": 409, "too_large": 413, "disk_full": 507,
+    "store_busy": 503,
+}
+
+
+@contextmanager
+def _save_refusals():
+    """Answer a refused save or restore: ``not_found`` with 404, a code in
+    ``_SAVE_REFUSALS`` with its status, code and details, and any other with
+    422. A busy store also names the wait in Retry-After, as the server's
+    busy-database answer does."""
+    try:
+        with _page_or_404():
+            yield
+    except LibraryError as error:
+        status_code = _SAVE_REFUSALS.get(error.code)
+        if status_code is None:
+            raise HTTPException(status_code=422, detail=error.code) from None
+        headers = {"Retry-After": str(busy_retry_seconds())} if error.code == "store_busy" else None
+        raise HTTPException(
+            status_code=status_code, detail={"error": error.code, **error.details}, headers=headers,
+        ) from None
+
+
+@router.post(
+    "/{page_id}/versions", status_code=201, response_model=PageWriteResult,
+    dependencies=[Depends(require(WindowProof))],
+)
+def save_library_page_version(request: Request, page_id: str, save: PageSave) -> PageWriteResult:
+    # A save writes a version as the user, so it comes only from Cowork's window.
+    refuse_without_handoff(request)
+    with _save_refusals():
+        return save_page_version(
+            db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id),
+            base_version=save.base_version, markdown=save.body_markdown, summary=save.summary,
+            save_id=str(save.save_id),
+        )
+
+
+@router.post(
+    "/{page_id}/versions/{version}/restore", status_code=201, dependencies=[Depends(require(WindowProof))],
+)
+def restore_library_page_version(request: Request, page_id: str, version: int, restore: PageRestore) -> PageWriteResult:
+    # A restore saves a version as the user, so it comes only from Cowork's window.
+    refuse_without_handoff(request)
+    with _save_refusals():
+        return restore_page_version(
+            db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id),
+            version=version, base_version=restore.base_version, restore_id=str(restore.restore_id),
+        )
+
+
+@router.delete("/{page_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
+def move_library_page_to_trash(request: Request, page_id: str) -> Response:
+    # Moving a page toward the purge deletes the user's records, so only Cowork's window may.
+    refuse_without_handoff(request)
+    try:
+        with _page_or_404():
+            trash_page(db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id)
+    except LibraryError as error:
+        raise HTTPException(status_code=409, detail={"error": error.code}) from None
+    return Response(status_code=204)
+
+
+@router.post("/{page_id}/restore", status_code=204, dependencies=[Depends(require(WindowProof))])
+def restore_library_page_from_trash(request: Request, page_id: str) -> Response:
+    refuse_without_handoff(request)
+    with _page_or_404():
+        restore_trashed_page(db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id)
+    return Response(status_code=204)
+
+
+@router.post("/{page_id}/file", status_code=204, dependencies=[Depends(require(WindowProof))])
+def restore_library_page_file(request: Request, page_id: str, restore: FileRestore | None = None) -> Response:
+    # Writes over the page's file for the user, so only Cowork's window may.
+    refuse_without_handoff(request)
+    try:
+        with _page_or_404():
+            restore_page_file(
+                db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id,
+                confirmed=restore is not None and restore.confirmed,
+            )
+    except LibraryError as error:
+        raise HTTPException(status_code=409, detail={"error": error.code}) from None
+    return Response(status_code=204)
+
+
+def _mark_page(request: Request, page_id: str, opened_version: int | None) -> Response:
+    refuse_without_handoff(request)
+    with _page_or_404():
+        set_page_read_state(
+            db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id,
+            opened_version=opened_version,
+        )
+    return Response(status_code=204)
+
+
+@router.post("/{page_id}/read", dependencies=[Depends(require(WindowProof))], status_code=204)
+def mark_page_read(request: Request, page_id: str, opened: PageOpened) -> Response:
+    return _mark_page(request, page_id, opened.version)
+
+
+@router.post("/{page_id}/unread", dependencies=[Depends(require(WindowProof))], status_code=204)
+def mark_page_unread(request: Request, page_id: str) -> Response:
+    return _mark_page(request, page_id, None)
+
+
+def signed_in_owner(
+    request: Request, signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
+) -> str:
+    refuse_without_handoff(request)
+    if signed_in != "1" or tenant_scope_required():
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    return library_owner()
+
+
+@contextmanager
+def _intake_errors():
+    try:
+        yield
+    except LibraryError as error:
+        if error.code == "too_large":
+            raise HTTPException(413, detail={"error": error.code, **error.details}) from None
+        statuses = {
+            "project_not_found": 404, "work_item_not_found": 404,
+            "project_file_exists": 409, "request_conflict": 409, "attachment_unavailable": 503,
+        }
+        raise HTTPException(status_code=statuses.get(error.code, 422), detail=error.code) from None
+
+
+@router.post("", status_code=201, dependencies=[Depends(require(WindowProof))])
+def add_source_page(page: SourcePageCreate, owner: Annotated[str, Depends(signed_in_owner)]) -> PageWriteResult:
+    with _intake_errors():
+        return create_source_page(db_uri=get_app_settings().database.uri, owner_user_id=owner, page=page)
+
+
+class AttachmentAvailability(BaseModel):
+    available: bool
+
+
+@router.get("/attachment/availability", dependencies=[Depends(require(WindowProof)), Depends(signed_in_owner)])
+def read_attachment_availability(project_id: UUID, name: str) -> AttachmentAvailability:
+    with _intake_errors():
+        return AttachmentAvailability(available=attachment_available(
+            db_uri=get_app_settings().database.uri, project_id=project_id, name=name,
+        ))
+
+
+@router.post("/attachment", status_code=201, dependencies=[Depends(require(WindowProof))])
+async def add_attachment(
+    owner: Annotated[str, Depends(signed_in_owner)], request_id: Annotated[UUID, Form()],
+    project_id: Annotated[str, Form()], title: Annotated[str, Form()], file: Annotated[UploadFile, File()],
+    work_item_id: Annotated[str | None, Form()] = None,
+) -> PageWriteResult:
+    # Match project uploads: checks run on the exact bytes later handed to the writer.
+    source = file.file
+    if ContentSafetySettings().required:
+        data = await file.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise HTTPException(413, "These files are too large for a safety check.")
+        await check_file_bytes(data, content_type=file.content_type or "", purpose="input", scope=LOCAL_SCOPE)
+        source = BytesIO(data)
+    with _intake_errors():
+        return await run_to_completion(run_in_threadpool(partial(
+            create_attachment_page, db_uri=get_app_settings().database.uri, owner_user_id=owner,
+            project_id=project_id, work_item_id=work_item_id, title=title, request_id=request_id,
+            name=file.filename or "", source=source,
+        )))
+
+
+@router.get("/{page_id}/files/{path:path}")
+def read_library_page_file(page_id: str, path: str) -> Response:
+    """An image file the page names, by its path in the page's project Library folder."""
+    try:
+        with _page_or_404():
+            image = read_page_image(
+                db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id), path=path,
+            )
+    except LibraryError as error:
+        if error.code == "too_large":
+            raise HTTPException(status_code=413, detail={"error": error.code, **error.details}) from None
+        raise
+    return Response(content=image.data, media_type=image.media_type, headers=PAGE_IMAGE_HEADERS)

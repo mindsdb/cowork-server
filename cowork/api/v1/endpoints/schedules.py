@@ -7,6 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 
+from cowork.agent_warmup import wait_for_request_agent_runtime
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import OAuthSettings
 from cowork.db.scoped import ScopedSession, ScopedSessionDep, TenantScope, TenantScopeDep
@@ -216,7 +217,8 @@ def resume_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@router.post("/{schedule_id}/run-now", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require(WindowProof))])
+@router.post("/{schedule_id}/run-now", status_code=status.HTTP_202_ACCEPTED,
+             dependencies=[Depends(require(WindowProof)), Depends(wait_for_request_agent_runtime)])
 def run_schedule_now(
     schedule_id: UUID, scoped: ScopedSessionDep, background_tasks: BackgroundTasks, trial: bool = False,
 ):

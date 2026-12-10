@@ -93,3 +93,29 @@ def test_a_remote_budget_stop_keeps_its_model_for_the_app() -> None:
     assert event.data["budget_model"] == "haiku-4-5"
     assert "budget_model" not in bad.data
     assert "budget_model" not in other.data
+
+
+def _approval_event(method: str, params: dict[str, object]) -> RuntimeEvent:
+    return RuntimeEvent(
+        run_id="run-1", computer_id="remote-computer", lease_id="lease-1", epoch=1, seq=4, kind="approval",
+        payload={"approvalId": "approval-run-1-a", "method": method, "params": params},
+    )
+
+
+def test_a_remote_tool_or_sandbox_ask_names_what_an_approval_allows() -> None:
+    tool, event = RemoteExecutionCoordinator._coding_event(_failed_run(), _approval_event(
+        "mcpServer/elicitation/request",
+        {
+            "serverName": "linear", "message": 'Allow the linear MCP server to run tool "issue_create"?',
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_title": "Create issue", "tool_params": {"title": "Fix login"}},
+        },
+    ))
+    assert (tool.id, tool.title, tool.allow_session) == ("approval-run-1-a", "Run the Create issue tool", False)
+    assert tool.detail == 'Allow the linear MCP server to run tool "issue_create"?\n\nArguments: {"title": "Fix login"}'
+    assert (event.title, event.text, event.data["approvalId"]) == (tool.title, tool.detail, "approval-run-1-a")
+
+    grant, _ = RemoteExecutionCoordinator._coding_event(_failed_run(), _approval_event(
+        "item/permissions/requestApproval",
+        {"reason": "Fetch the package index", "permissions": {"network": {"enabled": True}}},
+    ))
+    assert (grant.kind, grant.title, grant.detail) == ("network_or_permission", "Grant additional access", "Fetch the package index")

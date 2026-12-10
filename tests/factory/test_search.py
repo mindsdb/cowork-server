@@ -1,0 +1,367 @@
+"""Factory global search through the real search router, with two accounts in one store."""
+
+from datetime import UTC, datetime, timedelta
+from typing import get_args
+from uuid import UUID
+
+import pytest
+from sqlalchemy import event
+from sqlmodel import SQLModel
+
+from cowork import app_secret
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE
+from cowork.db.session import get_engine
+from cowork.db.units import unit_session
+from cowork.factory.ask_records import Ask, AskKind, ask_row
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.event_stream import append_event
+from cowork.factory.events import SessionLaunching, SessionLaunchingData
+from cowork.factory.library import trash_page, write_page
+from cowork.factory.library_contracts import SourcePageCreate, SourceText
+from cowork.factory.library_intake import create_source_page
+from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow, MailMessage
+from cowork.factory.search import FACTORY_SEARCH_PATH, SEARCH_BLOCKING_ASK_KINDS, _agents, _work_items
+from cowork.factory.work_item_contracts import WorkItemCreate, work_item_row_id
+from cowork.factory.work_items import create_work_item, join_work_item
+from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.services.conversations import ConversationService
+from tests._launch_handoff import PROOF
+
+WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
+
+
+def _launch(*, db_uri, owner, project, item, session_id, name, harness="claude_code"):
+    append_event(db_uri=db_uri, event=SessionLaunching(
+        user_id=owner, project_id=project, work_item_id=item, session_id=session_id, harness=harness, source="launcher",
+        data=SessionLaunchingData(name=name, flow_agent="build", mode="manual", model="test-model", effort="high"),
+    ))
+
+
+def _mail(*, db, owner, project, sender, recipient, subject, message_id):
+    db.add(MailMessage(
+        id=message_id, user_id=owner, project_id=project, from_session=sender, to_session=recipient,
+        subject=subject, body="A zebra appears only in a body", kind="mail" if sender else "notice",
+        created_at=datetime.now(UTC),
+    ))
+
+
+def _search(*, client, q):
+    response = client.get(FACTORY_SEARCH_PATH, params={"q": q}, headers=WINDOW)
+    assert response.status_code == 200, response.text
+    return response.json()["results"]
+
+
+def _change_item(*, db, item, **changes):
+    row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item.id))
+    for field, value in changes.items():
+        setattr(row, field, value)
+
+
+def _set_agent_state(*, db, session_id, state):
+    row = db.get(FactorySessionRow, session_id)
+    # A new dict marks the JSON column as changed.
+    row.projection = {**row.projection, "state": state}
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_projects(
+    factory_home, factory_work_item_project, add_factory_project, write_report, library_api, monkeypatch,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    other_project = add_factory_project(name="another")
+    foreign = create_work_item(db_uri=uri, owner_user_id="other", project_id=project,
+                               item=WorkItemCreate(title="Login flake in another account"))
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
+                            item=WorkItemCreate(title="Fix the login flake", work_kind="small_fix"))
+    _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id="agent-a", name="Start agent")
+    _launch(db_uri=uri, owner="other", project=project, item=foreign.id, session_id="agent-b", name="Private login flake")
+    _launch(db_uri=uri, owner="owner", project=other_project, item=None, session_id="agent-c", name="Another agent")
+    page = write_report("Login flake: a shared fixture", "zebra", project=other_project, work_item_id=None)
+    write_report("Login flake from the other owner", owner="other", project=project, work_item_id=foreign.id)
+    trash = write_report("Login flake in the Trash", project=project, work_item_id=item.id)
+    trash_page(db_uri=uri, owner_user_id="owner", page_id=trash.page_id)
+
+    with write_transaction(db_uri=uri) as db:
+        _change_item(db=db, item=item, number=12, state="in_progress", flow_step="review", agent_step="fix_plan")
+        _change_item(db=db, item=foreign, number=12)
+        # Its agent determines the work item when the ask carries no explicit item ID.
+        db.add(ask_row(ask=Ask(ask_id="ask-a", kind="question", session_id="agent-a", summary="Ready?",
+                               answerable_in=["inbox"]), user_id="owner", project_id=project, source="sidecar"))
+        _mail(db=db, owner="owner", project=project, sender="agent-a", recipient="user", subject="Login flake fixture", message_id="mail-a")
+        _mail(db=db, owner="other", project=project, sender="agent-b", recipient="user", subject="Login flake", message_id="mail-b")
+        _mail(db=db, owner="owner", project=project, sender=None, recipient="agent-a", subject="Login flake notice", message_id="notice")
+        # References into a different account/project cannot import their labels.
+        _mail(db=db, owner="owner", project=project, sender="agent-b", recipient="user", subject="Login flake bad sender", message_id="bad-owner")
+        _mail(db=db, owner="owner", project=project, sender="agent-c", recipient="user", subject="Login flake bad project", message_id="bad-project")
+        _mail(db=db, owner="owner", project=project, sender="agent-a", recipient="agent-b", subject="Old recipient", message_id="unavailable")
+
+    hits = _search(client=library_api, q=" LOGIN FLAKE ")
+    assert [(hit["type"], hit["id"]) for hit in hits] == [
+        ("work_item", item.id), ("agent", "agent-a"), ("page", page.page_id), ("message", "mail-a"),
+    ]
+    work, agent, report, mail = hits
+    assert [(hit["project_id"], hit["project_name"]) for hit in hits] == [
+        (project, "alpha"), (project, "alpha"), (other_project, "another"), (project, "alpha"),
+    ]
+    assert (work["number"], work["work_kind"], work["flow_step"], work["agent_step"], work["needs_you"], work["running"]) == (
+        12, "small_fix", "review", "fix_plan", True, True,
+    )
+    assert (agent["work_item_title"], agent["harness"], agent["effort"], agent["model"], agent["group"]) == (
+        item.title, "claude_code", "high", "test-model", "working",
+    )
+    assert (report["kind"], report["writer"], report["work_item_title"]) == ("findings", "start_work", None)
+    assert (mail["title"], mail["sender_id"], mail["sender_name"], mail["recipient_name"], mail["work_item_title"]) == (
+        "Login flake fixture", "agent-a", "Start agent", "user", item.title,
+    )
+    assert datetime.fromisoformat(mail["created_at"]).tzinfo is not None
+    for number in ("12", "#12"):
+        assert [hit["id"] for hit in _search(client=library_api, q=number)] == [item.id, "agent-a"]
+    assert [hit["id"] for hit in _search(client=library_api, q="Start agent")] == ["agent-a"]
+    assert _search(client=library_api, q="Old recipient")[0]["recipient_name"] is None
+    for negative in ("zebra", "start_work", "in the Trash", "private", "%", "_", "  "):
+        assert _search(client=library_api, q=negative) == []
+
+    # The same window with a different active sidecar owner sees that account's copy of number 12.
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "other")
+    assert [hit["id"] for hit in _search(client=library_api, q="#12")] == [foreign.id, "agent-b"]
+    assert [hit["id"] for hit in _search(client=library_api, q="Login flake") if hit["type"] == "message"] == ["mail-b"]
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_running_uses_own_agents_and_search_filters_before_its_limit(
+    factory_home, factory_work_item_project, write_report, library_api,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
+                            item=WorkItemCreate(title="Restore tests"))
+    with write_transaction(db_uri=uri) as db:
+        _change_item(db=db, item=item, state="in_progress")
+    _launch(db_uri=uri, owner="other", project=project, item=item.id, session_id="foreign", name="Foreign")
+    assert _search(client=library_api, q="Restore tests")[0]["running"] is False
+    _launch(db_uri=uri, owner="owner", project=project, item=None, session_id="joined", name="Build agent")
+    join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id="joined")
+    work, agent = _search(client=library_api, q="Restore tests")
+    assert work["running"] is True and not work["needs_you"]
+    assert (agent["id"], agent["work_item_title"]) == ("joined", item.title)
+    with write_transaction(db_uri=uri) as db:
+        _mail(db=db, owner="owner", project=project, sender="joined", recipient="user", subject="Rare result", message_id="first")
+        for index in range(30):
+            _mail(db=db, owner="other", project=project, sender="foreign", recipient="user", subject="Rare result",
+                  message_id=f"foreign-{index}")
+            _mail(db=db, owner="owner", project=project, sender="joined", recipient="user", subject="Frequent result",
+                  message_id=f"frequent-{index}")
+    rare, = _search(client=library_api, q="Rare result")
+    assert (rare["id"], rare["work_item_title"]) == ("first", item.title)
+    assert len(_search(client=library_api, q="Frequent result")) == 25
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_an_exact_number_precedes_newer_title_matches(factory_home, factory_work_item_project, write_report, library_api):
+    def create(title):
+        return create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project,
+                                item=WorkItemCreate(title=title))
+
+    original = create("Original")
+    for index in range(26):
+        create(f"Follow up #{original.number} in project {index}")
+    for query in (str(original.number), f"#{original.number}"):
+        hits = _search(client=library_api, q=query)
+        assert len(hits) == 25
+        assert hits[0]["id"] == original.id
+        assert all(f"#{original.number}" in hit["title"] for hit in hits[1:])
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_work_item_needs_you_matches_the_inbox_ask_kinds(factory_home, factory_work_item_project, write_report, library_api):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    for kind in get_args(AskKind):
+        item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
+                                item=WorkItemCreate(title=f"Ask category {kind}"))
+        with write_transaction(db_uri=uri) as db:
+            db.add(ask_row(ask=Ask(ask_id=kind, kind=kind, work_item_id=item.id, summary=kind, answerable_in=["inbox"]),
+                           user_id="owner", project_id=project, source="sidecar"))
+    hits = _search(client=library_api, q="Ask category")
+    assert {hit["title"].removeprefix("Ask category "): hit["needs_you"] for hit in hits} == {
+        kind: kind in SEARCH_BLOCKING_ASK_KINDS for kind in get_args(AskKind)
+    }
+
+
+def _item_with_agent(*, uri, project, item_state, agent_owner="owner", agent_state, joined=False):
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project, item=WorkItemCreate(title="Agent standing"))
+    _launch(db_uri=uri, owner=agent_owner, project=project, item=None if joined else item.id, session_id="agent", name="Build")
+    if joined:
+        join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id="agent")
+    with write_transaction(db_uri=uri) as db:
+        _change_item(db=db, item=item, state=item_state)
+        _set_agent_state(db=db, session_id="agent", state=agent_state)
+    return item
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("joined", [False, True], ids=["launched", "joined"])
+@pytest.mark.parametrize("agent_state", ["waiting_on_trust", "waiting_on_approval", "needs_you"])
+def test_an_agent_waiting_on_the_user_puts_its_work_item_in_needs_you_without_an_ask(
+    factory_home, factory_work_item_project, write_report, library_api, agent_state, joined,
+):
+    # No ask names the item or its agent, so only the agent's own state can raise needs_you.
+    item = _item_with_agent(uri=factory_home.db_uri, project=factory_work_item_project, item_state="in_progress",
+                            agent_state=agent_state, joined=joined)
+    work = _search(client=library_api, q="Agent standing")[0]
+    assert (work["id"], work["needs_you"], work["running"]) == (item.id, True, True)
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize(("agent_owner", "agent_state", "running"), [
+    ("owner", "working", True), ("owner", "waiting_outside", False), ("owner", "stopped", False),
+    ("other", "waiting_on_trust", False),
+], ids=["working", "waiting_outside", "stopped", "other_account_waiting"])
+def test_an_agent_that_does_not_wait_on_the_user_leaves_its_work_item_out_of_needs_you(
+    factory_home, factory_work_item_project, write_report, library_api, agent_owner, agent_state, running,
+):
+    item = _item_with_agent(uri=factory_home.db_uri, project=factory_work_item_project, item_state="in_progress",
+                            agent_owner=agent_owner, agent_state=agent_state)
+    work = _search(client=library_api, q="Agent standing")[0]
+    assert (work["id"], work["needs_you"], work["running"]) == (item.id, False, running)
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("item_state", ["done", "dropped", "combined"])
+def test_a_closed_work_item_with_a_waiting_agent_is_not_needs_you(
+    factory_home, factory_work_item_project, write_report, library_api, item_state,
+):
+    item = _item_with_agent(uri=factory_home.db_uri, project=factory_work_item_project, item_state=item_state,
+                            agent_state="waiting_on_trust")
+    work = _search(client=library_api, q="Agent standing")[0]
+    assert (work["id"], work["state"], work["needs_you"]) == (item.id, item_state, False)
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_pages_identify_the_writer_at_creation_and_the_project_of_a_personal_source(
+    factory_home, factory_work_item_project, add_factory_project, write_report, library_api,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
+                            item=WorkItemCreate(title="Build work"))
+    for agent in ("Build A", "Build B"):
+        _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id=agent, name=agent)
+        write_page(db_uri=uri, owner_user_id="owner", project_id=project, work_item_id=item.id, session_id=agent,
+                   flow_agent="build", harness="claude_code", kind="findings", title="Same report", markdown="Findings")
+    _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id="Build A", name="Newer launch")
+    found = _search(client=library_api, q="Same report")
+    assert {(hit["writer"], hit["writer_name"], hit["writer_is_user"]) for hit in found} == {
+        ("build", "Build A", False), ("build", "Build B", False),
+    }
+
+    other = add_factory_project(name="beta", display_name="Second Project")
+    for project_id in (project, other):
+        create_source_page(db_uri=uri, owner_user_id="owner", page=SourcePageCreate(
+            project_id=project_id, title="Onboarding", source=SourceText(type="text", markdown="Welcome"),
+        ))
+    sources = _search(client=library_api, q="Onboarding")
+    assert {(hit["project_id"], hit["project_name"]) for hit in sources} == {(project, "alpha"), (other, "Second Project")}
+    assert all(hit["writer_is_user"] and hit["writer"] is None and hit["writer_name"] is None for hit in sources)
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_old_work_items_and_hidden_descriptions(factory_home, factory_work_item_project, write_report, library_api):
+    reminder = datetime.now(UTC) + timedelta(days=30)
+    expected = {}
+    for label, state, item_type, snoozed in [
+        ("Finished", "done", "work_item", None), ("Combined", "combined", "work_item", None),
+        ("Dropped", "dropped", "work_item", None), ("A to-do", "draft", "todo", None),
+        ("Reminded later", "in_progress", "work_item", reminder),
+    ]:
+        item = create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project,
+                                item=WorkItemCreate(title=f"Record: {label}", text="hidden description phrase"))
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            _change_item(db=db, item=item, state=state, item_type=item_type, snoozed_until=snoozed)
+        expected[item.id] = (state, item_type, snoozed)
+    hits = _search(client=library_api, q="Record:")
+    assert all(hit["type"] == "work_item" for hit in hits)
+    assert {hit["id"]: (hit["state"], hit["item_type"],
+            datetime.fromisoformat(hit["snoozed_until"]) if hit["snoozed_until"] else None) for hit in hits} == expected
+    assert _search(client=library_api, q="hidden description phrase") == []
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_cowork_and_factory_search_in_one_store(factory_home, factory_work_item_project, write_report, library_api, monkeypatch):
+    # Cowork's run_db retains its boot settings, while the Factory store reads the fixture home.
+    monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
+    SQLModel.metadata.create_all(get_engine(factory_home.db_uri))
+    with unit_session(scope=LOCAL_SCOPE) as session:
+        task = ConversationService(session).create_conversation(topic="Shared needle ordinary chat",
+                                                               project_id=UUID(factory_work_item_project))
+        task_id = str(task.id)
+    page = write_report("Shared needle finding", "body")
+    cowork = library_api.get("/api/v1/search", params={"q": "Shared needle"})
+    assert cowork.status_code == 200, cowork.text
+    assert [(hit["type"], hit["id"]) for hit in cowork.json()["results"]] == [("task", task_id)]
+    assert [(hit["type"], hit["id"]) for hit in _search(client=library_api, q="shared needle")] == [("page", page.page_id)]
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_only_the_signed_in_local_window_can_read_search(library_api, monkeypatch):
+    for headers, expected in [({}, 403), ({**WINDOW, app_secret.WINDOW_PROOF_HEADER: "wrong"}, 403),
+                              ({app_secret.WINDOW_PROOF_HEADER: PROOF}, 401)]:
+        assert library_api.get(FACTORY_SEARCH_PATH, params={"q": ""}, headers=headers).status_code == expected
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "")
+    assert library_api.get(FACTORY_SEARCH_PATH, headers=WINDOW).status_code == 401
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    get_app_settings.cache_clear()
+    assert library_api.get(FACTORY_SEARCH_PATH, headers=WINDOW).status_code in (401, 403)
+
+
+@pytest.mark.usefixtures("nothing_held")
+def test_standalone_sidecar_needs_a_window_even_with_an_owner(library_api):
+    response = library_api.get(FACTORY_SEARCH_PATH, headers=WINDOW)
+    assert response.status_code == 403
+    assert response.headers["X-Cowork-Reason"] == "window_proof_required"
+
+@pytest.mark.usefixtures("handoff_held")
+def test_work_item_labels_require_a_canonical_id_in_the_same_account_and_project(
+    factory_home, factory_work_item_project, add_factory_project, write_report, library_api,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    other_project = add_factory_project(name="other-project")
+    def make_item(*, owner, project_id, title):
+        return create_work_item(db_uri=uri, owner_user_id=owner, project_id=project_id, item=WorkItemCreate(title=title))
+    own = make_item(owner="owner", project_id=project, title="Available")
+    foreign = make_item(owner="other", project_id=project, title="Other account")
+    elsewhere = make_item(owner="owner", project_id=other_project, title="Other project")
+    key = work_item_row_id(work_item_id=own.id)
+    refs = [own.id, foreign.id, elsewhere.id, f"wi_0{key}", f"xx_{key}", own.id + "tail", "wi_99999999999999999999999"]
+    for index, ref in enumerate(refs):
+        _launch(db_uri=uri, owner="owner", project=project, item=ref, session_id=f"probe-{index}", name=f"Probe {index}")
+    with write_transaction(db_uri=uri) as db:
+        db.add(ask_row(ask=Ask(ask_id="no-item", kind="question", summary="Coordinator?", answerable_in=["inbox"]),
+                       user_id="owner", project_id=project, source="sidecar"))
+    assert {hit["id"]: hit["work_item_title"] for hit in _search(client=library_api, q="probe")} == {
+        f"probe-{index}": own.title if ref == own.id else None for index, ref in enumerate(refs)
+    }
+    assert not _search(client=library_api, q=own.title)[0]["needs_you"]
+
+
+def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueries(factory_home, write_report):
+    # Capture the real queries. A project-index lookup in the agent join scans every item
+    # in that project for each agent. A correlated scan for running agents repeats per match.
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        connection = db.connection()
+        queries = []
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            queries.append((statement, parameters))
+        event.listen(connection, "before_cursor_execute", capture)
+        try:
+            _agents(session=db, owner="owner", needle="match")
+            _work_items(session=db, owner="owner", needle="match")
+        finally:
+            event.remove(connection, "before_cursor_execute", capture)
+        agent_query, item_query = queries
+        def plan(*, query):
+            statement, parameters = query
+            return [row[-1] for row in connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)]
+        assert any("SEARCH factory_work_items USING INTEGER PRIMARY KEY" in step for step in plan(query=agent_query))
+        assert all("CORRELATED" not in step for step in plan(query=item_query))

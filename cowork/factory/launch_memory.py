@@ -1,0 +1,70 @@
+"""Read Factory launch memory from the owning Cowork project."""
+
+from pathlib import Path
+from uuid import UUID
+
+from sqlmodel import Session
+
+from cowork.common.settings.user_settings import get_user_settings
+from cowork.factory.events import SessionLaunchingData
+from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
+from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
+from cowork.factory.write_path import read_transaction
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.harnesses.memory.adapter import BaseMemoryAdapter
+from cowork.harnesses.memory.registry import MemorySlot
+from cowork.services.projects import ProjectNotFoundError, ProjectService
+
+
+class FactoryLaunchMemory(BaseMemoryAdapter):
+    """The memory a hosted tab's ``memory.md`` holds: the user's profile and
+    rules, then the Cowork project's rules and lessons, read and headed by the
+    shared memory adapter."""
+
+    PROMPT_INJECT_SLOTS = [MemorySlot.PROFILE, MemorySlot.RULES]
+
+    def compose(self, *, project_path: Path | None) -> str:
+        if not get_user_settings(LOCAL_SCOPE).memory_enabled:
+            return ""
+        if project_path is None:
+            return self._format_global_prompt_context().strip()
+        return self.build_prompt_context(project_path).strip()
+
+
+def memory_project_path(*, session: Session, project_id: str) -> Path | None:
+    try:
+        project = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(UUID(project_id))
+    except (ValueError, ProjectNotFoundError):
+        return None
+    return Path(project.path)
+
+
+def _engine_frame(*, session: Session, session_id: str) -> str:
+    """The frame for the engine session's own launch: its agent, work item and part."""
+    launch = last_launch_state_in_transaction(session=session, session_id=session_id)
+    if launch is None or launch[0].work_item_id is None:
+        return ""
+    row = launch[0]
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return ""
+    flow_agent = SessionLaunchingData.model_validate(row.data).flow_agent
+    return agent_frame(
+        item=item, flow_agent=flow_agent, harness="codex_engine",
+        part_label=launch_part_label(session=session, session_id=session_id),
+    )
+
+
+def engine_memory_instructions(
+    *, db_uri: str, session_id: str, project_id: str | None, instructions: str | None,
+) -> str:
+    """Read the frame and the tiers once when opening an authenticated Factory engine runtime. The frame comes
+    first, then the session's own instructions, the memory and the proposal instruction."""
+    with read_transaction(db_uri=db_uri) as session:
+        frame = _engine_frame(session=session, session_id=session_id)
+        path = memory_project_path(session=session, project_id=project_id) if project_id else None
+    memory = FactoryLaunchMemory().compose(project_path=path)
+    return with_frame(frame, instructions, memory, MEMORY_PROPOSAL_INSTRUCTION)

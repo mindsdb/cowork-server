@@ -16,6 +16,9 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.skills import CodeSkillService, SkillService
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 class GitSpy(GitRunner):
     def __init__(self) -> None:
         self.calls: list[tuple[str, ...]] = []
@@ -166,7 +169,7 @@ def test_project_creation_saves_validated_skill_configuration_once(tmp_path: Pat
                 skill_sources=[ProjectSkillSource(source_id="missing", enabled_paths=[skill_path])],
             )
         )
-    assert [item.name for item in service.projects.list().items] == ["Product"]
+    assert {item.name for item in service.projects.list().items} == {"Product", "general"}
 
 
 def test_project_skill_assignments_are_atomic_across_projects(tmp_path: Path) -> None:
@@ -231,6 +234,13 @@ def test_source_catalogue_enforces_repository_branch_uniqueness(tmp_path: Path) 
 def test_task_receives_an_immutable_agent_neutral_skill_snapshot(tmp_path: Path) -> None:
     skills_repo = repository(tmp_path, "engineering-skills")
     skill_path = add_skill(skills_repo, "Review version one.")
+    for folder, meta in (("sample", ""), ("copied", 'metadata:\n  cowork.builtin: "small-fix"\n')):
+        child = skills_repo / "skills" / "review" / "resources" / folder
+        child.mkdir(parents=True)
+        (child / "SKILL.md").write_text(f"---\nname: {folder}\ndescription: Demo.\n{meta}---\n", encoding="utf-8")
+        (child / "example.txt").write_text("Nested resource", encoding="utf-8")
+    git(skills_repo, "add", ".")
+    git(skills_repo, "commit", "-m", "Add nested skill examples")
     project_repo = repository(tmp_path, "product")
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
@@ -258,6 +268,8 @@ def test_task_receives_an_immutable_agent_neutral_skill_snapshot(tmp_path: Path)
     wait_for_status(service, first.id, SessionStatus.completed)
     first = service.get_session(first.id)
     first_root = Path(first.skill_roots[0])
+    assert (first_root / "review" / "resources" / "sample" / "example.txt").is_file()
+    assert not (first_root / "review" / "resources" / "copied").exists()
     assert first.resolved_skills[0].version == source.current_revision
     assert first.resolved_skills[0].content_hash
     assert "Review version one." in (first_root / "review" / "SKILL.md").read_text(encoding="utf-8")
@@ -579,3 +591,44 @@ def test_discovery_skips_vendor_trees_and_only_indexes_github_workflows(tmp_path
         ("workflow", ".github/workflows/verify.yml"),
         ("skill", "skills/release/SKILL.md"),
     ]
+
+
+def test_legacy_skill_snapshot_view_on_resume_and_fork(tmp_path: Path) -> None:
+    from cowork.coding.contracts import ResolvedSkill
+
+    service = service_with(tmp_path, FakeEngine())
+    repo = repository(tmp_path, "code")
+    task = service.create_session(SessionCreateRequest(path=str(repo), prompt="Review"), CREDS, "fake", "test")
+    task = wait_for_status(service, task.id, SessionStatus.completed)
+    snapshot = service.skill_runtime.snapshots / task.id
+    for slug, marker in (("personal-copy", True), ("ordinary", False), ("small-fix", True)):
+        directory = snapshot / slug
+        directory.mkdir(parents=True)
+        metadata = 'metadata:\n  cowork.builtin: "small-fix"\n' if marker else ""
+        (directory / "SKILL.md").write_text(f"---\nname: {slug}\ndescription: Test.\n{metadata}---\n", encoding="utf-8")
+    task.skill_roots = [str(snapshot)]
+    task.resolved_skills = [
+        ResolvedSkill(id=identity, kind="skill", name=label, origin=origin, source_path=slug,
+                      source_name="Stored task", content_hash="old")
+        for identity, label, origin, slug in [
+            ("personal:personal-copy", "My old copy", "personal", "personal-copy"),
+            ("personal:ordinary", "Ordinary", "personal", "ordinary"),
+            ("factory:small-fix", "small-fix", "built_in", "small-fix"),
+        ]
+    ]
+    task.guidance_summary = "Project playbook · 3 skills"
+    service.store.save_session(task)
+    source = service.get_session(task.id)
+    child = service.fork_session(task.id, CREDS)
+    try:
+        for record in (source, child):
+            assert not record.factory_owned
+            assert [item.id for item in record.resolved_skills] == ["personal:ordinary", "factory:small-fix"]
+            assert record.guidance_summary == "Project playbook · 2 skills"
+            runtime = service.runtimes.open(record, CREDS)
+            assert runtime.session_id == record.engine_session_id
+        assert (Path(child.skill_roots[0]) / "small-fix" / "SKILL.md").read_bytes() == (
+            snapshot / "small-fix" / "SKILL.md"
+        ).read_bytes()
+    finally:
+        service.close_all()

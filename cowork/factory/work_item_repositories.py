@@ -1,0 +1,140 @@
+"""Copy the selected repositories from the Project in the desktop's active store."""
+
+import re
+from uuid import UUID
+
+from sqlmodel import Session
+
+from cowork.coding.git_transport import is_local_git_source, is_valid_branch_name
+from cowork.coding.project_models import RepositoryResource
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory.contract import RepositoryWithoutRemoteDetail
+from cowork.factory.work_item_contracts import RepositorySelection, WorkItemRepository
+from cowork.models.project import Project
+from cowork.services.project_repositories import ProjectRepositoryService
+from cowork.services.projects import ProjectNotFoundError, ProjectService
+
+
+class WorkItemProjectNotFound(LookupError):
+    pass
+
+
+def local_project_in_transaction(*, session: Session, project_id: str) -> Project:
+    """The Project in the desktop's active store, read in the caller's transaction.
+
+    Raises ``WorkItemProjectNotFound`` for an ID that isn't a UUID or names no Project there.
+    """
+    # The desktop selects a separate database for the signed-in account and
+    # organization. Its ordinary Project service uses the local tenant scope.
+    try:
+        project_uuid = UUID(project_id)
+    except ValueError as error:
+        raise WorkItemProjectNotFound("Project not found") from error
+    try:
+        return ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_uuid)
+    except ProjectNotFoundError as error:
+        raise WorkItemProjectNotFound("Project not found") from error
+
+
+class WorkItemRepositoryError(ValueError):
+    """The selected Project row cannot supply a work-item repository."""
+
+
+class RepositoryWithoutRemote(WorkItemRepositoryError):
+    """A work item selects a repository with no remote, which a branch and PR need."""
+
+    def __init__(self, resource: RepositoryResource) -> None:
+        self.repository = resource.name
+        super().__init__(f"Repository {resource.name} ({resource.id}) is missing its remote repository identity")
+
+
+def refusal_detail(*, error: WorkItemRepositoryError) -> str | dict[str, str]:
+    """The 422 detail for a repository a work item can't take: a code and the repository's name when it lacks a remote."""
+    if isinstance(error, RepositoryWithoutRemote):
+        return RepositoryWithoutRemoteDetail(message=str(error), repository=error.repository).model_dump()
+    return str(error)
+
+
+def has_remote_identity(*, resource: RepositoryResource) -> bool:
+    """Whether the repository names a remote that branches, PRs and connectors can key on."""
+    identity = resource.repository or ""
+    # RepositoryResource also accepts an absolute checkout path as source_url.
+    # Its derived repository string can look like a namespace but names a local file.
+    if resource.source_url and is_local_git_source(resource.source_url):
+        return False
+    segments = identity.split("/")
+    return (
+        len(segments) >= 2 and all(part not in ("", ".", "..") for part in segments)
+        and not re.search(r"[\s\\:?#\x00-\x1f]", identity)
+    )
+
+
+def runs_as_folder(*, resource: RepositoryResource) -> bool:
+    """A checkout with no remote: Factory works in it in place, as a plain folder, with no branch or PR."""
+    return bool(resource.local_path) and not has_remote_identity(resource=resource)
+
+
+def _snapshot(resource: RepositoryResource, branch: str | None) -> WorkItemRepository:
+    if not has_remote_identity(resource=resource):
+        raise RepositoryWithoutRemote(resource)
+    default_branch = _default_branch(resource)
+    if branch is not None and not is_valid_branch_name(branch):
+        raise WorkItemRepositoryError(f"Repository {resource.name} ({resource.id}) has an invalid base branch")
+    return WorkItemRepository(resource_id=resource.id, repo=resource.repository or "", base_branch=branch or default_branch)
+
+
+def _default_branch(resource: RepositoryResource) -> str:
+    """The repository's default branch. Raises ``WorkItemRepositoryError`` naming the repository when the branch
+    is missing or invalid."""
+    default_branch = resource.default_branch or ""
+    if not default_branch.strip():
+        raise WorkItemRepositoryError(f"Repository {resource.name} ({resource.id}) is missing its default branch")
+    if not is_valid_branch_name(default_branch):
+        raise WorkItemRepositoryError(f"Repository {resource.name} ({resource.id}) has an invalid default branch")
+    return default_branch
+
+
+def _project_repositories(
+    *, session: Session, project_id: str, require_checkout: bool,
+) -> dict[str, RepositoryResource]:
+    project = local_project_in_transaction(session=session, project_id=project_id)
+    resources = {
+        row.id: row for row in ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).list_resources(project)
+        if isinstance(row, RepositoryResource)
+    }
+    if require_checkout and any(not resource.local_path for resource in resources.values()):
+        raise WorkItemRepositoryError("Clone this repository to start an agent on it.")
+    return resources
+
+
+def check_coordinator_repositories(*, session: Session, project_id: str) -> None:
+    """Refuse a Project whose repositories the coordinator's worktrees can't come from: one with no checkout on
+    this computer, or with a missing or invalid default branch. A checkout with no remote is a plain folder the
+    coordinator reads in place, as a work item's agent does, so it needs no default branch.
+
+    Raises ``WorkItemProjectNotFound``, or ``WorkItemRepositoryError`` with the Start box's text.
+    """
+    for resource in _project_repositories(session=session, project_id=project_id, require_checkout=True).values():
+        if not runs_as_folder(resource=resource):
+            _default_branch(resource)
+
+
+def resolve_work_item_repositories(
+    *, session: Session, project_id: str, selection: list[RepositorySelection] | None, require_checkout: bool = False,
+) -> list[WorkItemRepository]:
+    resources = _project_repositories(session=session, project_id=project_id, require_checkout=require_checkout)
+    if selection is None:
+        # A new item takes every repository Factory can branch in. A checkout
+        # with no remote stays a plain folder of the Project instead.
+        return [_snapshot(resource, None) for resource in resources.values() if not runs_as_folder(resource=resource)]
+    selected = []
+    seen = set()
+    for entry in selection:
+        if entry.resource_id in seen:
+            raise WorkItemRepositoryError(f"Repository {entry.resource_id} is selected twice")
+        resource = resources.get(entry.resource_id)
+        if resource is None:
+            raise WorkItemRepositoryError(f"Repository {entry.resource_id} is not a repository of this Project")
+        selected.append(_snapshot(resource, entry.base_branch))
+        seen.add(entry.resource_id)
+    return selected

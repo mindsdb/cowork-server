@@ -50,6 +50,8 @@ def stub_turn_settings(monkeypatch) -> None:
         planning_model="p", coding_model="c", router_model="r",
         openai_api_key=SecretStr("test-only-key"),
         episodic_memory=False,
+        # The turn tests check what a turn that learns does; memory is off by default.
+        memory_mode="autopilot",
     )
     monkeypatch.setattr("cowork.common.settings.user_settings.get_user_settings", lambda: saved)
     monkeypatch.setattr(harness, "build_chat_session", lambda config: config)

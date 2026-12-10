@@ -1,0 +1,135 @@
+"""JSON-RPC requests for the private Factory MCP endpoint."""
+
+import asyncio
+import math
+import re
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.responses import JSONResponse
+
+from cowork.factory.credentials import MCP_PATH
+from cowork.factory.mcp_bridge import (
+    MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
+    initialize_result,
+)
+from cowork.factory.mcp_questions import QuestionRequest, question_calls
+from cowork.factory.mcp_tools import ASK_USER, MEMORY_PROPOSE, TOOLS
+from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+
+router = APIRouter()
+
+
+class RpcMessage(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    jsonrpc: Literal["2.0"]
+    id: int | str | None = None
+    method: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    meta: dict[str, Any] | None = Field(default=None, alias="_meta")
+
+
+def _error(request_id: int | str | None, code: int, message: str) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+
+def _question_request(request: Request, request_id: object) -> QuestionRequest | None:
+    client = request.headers.get("X-Cowork-MCP-Client")
+    retry = request.headers.get("X-Cowork-MCP-Retry")
+    if isinstance(request_id, bool) or not isinstance(request_id, (int, str)):
+        return None
+    if client is None or not re.fullmatch(r"[0-9a-f]{32}", client):
+        return None
+    if retry is not None and retry != "1":
+        return None
+    stamp = request.headers.get("X-Cowork-MCP-Started-At")
+    try:
+        started_at = float(stamp) if stamp is not None else None
+    except ValueError:
+        return None
+    if started_at is not None and (not math.isfinite(started_at) or started_at <= 0):
+        return None
+    return QuestionRequest(client=client, request_id=request_id, retry=retry is not None, started_at=started_at)
+
+
+@router.post(MCP_PATH)
+async def receive_mcp(request: Request) -> Response:
+    # SocketCapabilityMiddleware resolves this before any body is read.
+    capability = request.state.capability
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_MESSAGE_BYTES:
+            raise HTTPException(status_code=413, detail="MCP message is too large")
+        body.extend(chunk)
+    try:
+        message = RpcMessage.model_validate_json(body)
+    except ValidationError as exc:
+        if exc.errors(include_input=False)[0]["type"] == "json_invalid":
+            return _error(None, -32700, "Parse error")
+        return _error(None, -32600, "Invalid request")
+
+    if message.id is None:
+        if "id" in message.model_fields_set:
+            return _error(None, -32600, "Invalid request")
+        if message.method in {"notifications/cancelled", QUESTION_DISCONNECTED, QUESTION_DELIVERED} and ASK_USER.allows(capability.scope):
+            original = _question_request(request, message.params.get("requestId"))
+            if original is not None:
+                calls = question_calls(db_uri=capability.scope.db_uri)
+                call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
+                if message.method == QUESTION_DELIVERED:
+                    receipt = message.params.get("receipt")
+                    if isinstance(receipt, str):
+                        await asyncio.to_thread(calls.confirm, call_id=call_id, receipt=receipt)
+                else:
+                    await asyncio.to_thread(calls.cancel, call_id=call_id, disconnected=message.method == QUESTION_DISCONNECTED)
+        return Response(status_code=202)
+
+    headers = {}
+    supports_receipts = request.headers.get(QUESTION_RECEIPTS_SUPPORTED) == "1"
+    match message.method:
+        case "initialize":
+            result = initialize_result(requested=message.params.get("protocolVersion"))
+            if MEMORY_PROPOSE.allows(capability.scope):
+                result["instructions"] = MEMORY_PROPOSAL_INSTRUCTION
+        case "ping":
+            result = {}
+        case "tools/list":
+            result = {"tools": [tool.definition() for tool in TOOLS.values()
+                                if tool.allows(capability.scope) and (tool is not ASK_USER or supports_receipts)]}
+        case "tools/call":
+            try:
+                call = ToolCall.model_validate(message.params)
+            except ValidationError:
+                return _error(message.id, -32602, "Invalid params")
+            tool = TOOLS.get(call.name)
+            if tool is None:
+                return _error(message.id, -32602, "Unknown tool")
+            question_request = None
+            if tool is ASK_USER:
+                if not supports_receipts:
+                    return _error(message.id, -32602, "Restart the Cowork MCP bridge to ask a question")
+                question_request = _question_request(request, message.id)
+                if question_request is None:
+                    return _error(message.id, -32602, "Invalid question request")
+            try:
+                result = await tool.respond(capability=capability, arguments=call.arguments, request=question_request)
+                if question_request is not None and question_request.receipt is not None:
+                    headers[QUESTION_RECEIPT_HEADER] = question_request.receipt
+            except asyncio.CancelledError:
+                if question_request is None:
+                    raise
+                # The private listener cancels ongoing requests during graceful shutdown. Let the
+                # bridge reconnect and check whether recovery withdrew this particular question.
+                return Response(status_code=503)
+        case _:
+            return _error(message.id, -32601, "Method not found")
+    return JSONResponse({"jsonrpc": "2.0", "id": message.id, "result": result}, headers=headers)

@@ -1,0 +1,638 @@
+"""Record the window's Start clicks on sidecar proposals, and open those proposals.
+
+The Start box creates a work item and starts its first agent in one write. The
+coordinator's start card opens and starts the project's coordinator the same
+way. A coordinator's ``session_propose`` opens a proposal the user answers
+with Start or Not now on its card.
+"""
+
+import hashlib
+import re
+from typing import Annotated, Literal, Self, get_args
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sqlmodel import Session, col, select
+
+from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
+from cowork.factory.ask_answers import AskError
+from cowork.factory.ask_broker import open_proposal_from, record_opening_in_transaction, settle_in_transaction
+from cowork.factory.ask_records import Ask, Harness, Proposal, ask_from_row, harness_offers, proposal_of
+from cowork.factory.contract import (
+    COORDINATOR_RUNNING,
+    FIRST_AGENTS,
+    HOSTED_HARNESSES,
+    LIBRARY_MAX_BODY_BYTES,
+    ClaudeStartEffort,
+    CodexEffort,
+    ModelId,
+    StartHarness,
+    start_launch_mode,
+)
+from cowork.factory.coordinator import coordinator_project, coordinator_start_line
+from cowork.factory.events import MemoryLevel
+from cowork.factory.first_start import (
+    FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
+    first_start_row, is_original_opening,
+)
+from cowork.factory.go_records import (
+    GoAskClosed, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
+)
+from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.library import publish_pending_page
+from cowork.factory.library_contracts import PageId
+from cowork.factory.library_update import check_update_page
+from cowork.factory.mail import write_notice_in_transaction
+from cowork.factory.models import AskRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import active_agent_launch_in_transaction
+from cowork.factory.work_item_contracts import (
+    FLOW_AGENT_LABELS, FlowAgent, SourceLink, WorkItem, WorkItemCreate, WorkKind,
+)
+from cowork.factory.work_item_repositories import check_coordinator_repositories
+from cowork.factory.work_items import (
+    WorkItemNotFound,
+    create_work_item_in_transaction,
+    first_launch_id_in_transaction,
+    get_work_item_in_transaction,
+)
+from cowork.factory.write_path import read_transaction, write_transaction
+
+#: The agents a window's Start launches from a sidecar proposal: the first
+#: agent on a work item, and the project's coordinator.
+_STARTABLE_AGENTS: frozenset[FlowAgent] = FIRST_AGENTS | {"coordinator"}
+
+
+class FactoryProposalStart(BaseModel):
+    """Start a proposal no hand-off opened, using its displayed start line and the window's memory reading."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["start"]
+    opened_seq: Annotated[int, Field(strict=True, gt=0)]
+    pick: FactoryStartPick
+    memory_level: MemoryLevel | None
+
+
+class FactoryProposalNotNow(BaseModel):
+    """Close the proposal with no go, so no agent starts from it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["not_now"]
+    opened_seq: Annotated[int, Field(strict=True, gt=0)]
+
+
+FactoryProposalAnswer = Annotated[FactoryProposalStart | FactoryProposalNotNow, Field(discriminator="decision")]
+
+
+class FactoryStartRequest(BaseModel):
+    """The Start box's POST body. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: UUID
+    project_id: UUID
+    text: str
+    work_kind: WorkKind
+    pick: FactoryStartPick
+    memory_level: MemoryLevel | None
+    # Omit the absent field so retries from older windows still hash to the stored digest.
+    opening: StartPrefill | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The Library page the first agent may update. The text must still hold
+    #: its ``library:`` address (``cowork.factory.library_update.text_names_page``).
+    update_page_id: PageId | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("opening")
+    @classmethod
+    def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
+        if value is not None:
+            pick = value.prefill
+            if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
+                    or pick.launch_mode != start_launch_mode(harness=pick.harness)):
+                raise ValueError("the opening must be a supported first Start pick")
+            displayed_pick(pick.model_dump())
+        return value
+
+    @field_validator("text")
+    @classmethod
+    def _note_text(cls, value: str) -> str:
+        if not value.strip() or len(value.encode("utf-8")) > LIBRARY_MAX_BODY_BYTES:
+            raise ValueError("expected a nonempty work-item note within the Library size limit")
+        return value
+
+
+class FactoryStartReceipt(BaseModel):
+    """Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    id: str
+    number: int
+    proposal_ask_id: str
+
+
+class FactoryCoordinatorStartRequest(BaseModel):
+    """The coordinator's start card's POST body. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: UUID
+    project_id: UUID
+    pick: FactoryStartPick
+    #: The memory pressure the panel showed at the click, as on the Start box's request.
+    memory_level: MemoryLevel | None
+
+    @model_validator(mode="after")
+    def _the_coordinator_runs_in_a_hosted_tab(self) -> Self:
+        if self.pick.harness not in HOSTED_HARNESSES:
+            raise ValueError("the coordinator runs on Claude Code or Codex in a hosted tab")
+        return self
+
+
+class FactoryCoordinatorStartReceipt(BaseModel):
+    """Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    proposal_ask_id: str
+    #: The coordinator's launch name, such as ``coord-my-project``.
+    name: str
+
+
+#: Every agent but the coordinator, which only the start card starts.
+ProposableAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_review"]
+
+#: The most parts a proposal may ask for. Build's plan settles the count.
+PROPOSAL_PARTS_MAX = 20
+PROPOSAL_PART_LABEL_MAX_CHARS = 200
+
+
+class AgentProposal(BaseModel):
+    """An agent a coordinator proposes on a work item in its project.
+
+    Its card starts the agent on Claude Code only, and the sidecar refuses a
+    Start that picks another harness with ``unsupported_start_proposal``
+    (``_record_click``). Cowork stores ``recommended_harness`` with the
+    proposal and doesn't apply it."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    flow_agent: ProposableAgent
+    work_item_id: str = Field(min_length=1, description="The work item's ID, such as wi_12.")
+    start_line: str = Field(
+        min_length=1, max_length=MAX_SANITIZED_STRING_CHARS,
+        description="The proposed agent's first prompt, which the user reads on the card before Start.",
+    )
+    recommended_harness: Harness | None = Field(
+        default=None,
+        description=(
+            "Your suggested harness. The card opens on Claude Code, and when you omit this, the effort and"
+            " Ultracode rules below follow Claude Code."
+        ),
+    )
+    recommended_model: ModelId | None = None
+    recommended_effort: ClaudeStartEffort | CodexEffort | None = Field(
+        default=None,
+        description=(
+            "An effort the suggested harness offers: low, medium, high, xhigh or max on Claude Code, those or"
+            " ultra on Codex (codex_tab, codex_engine), and none on Anton. Any other is refused."
+        ),
+    )
+    recommended_ultracode: bool | None = Field(
+        default=None, description="Claude Code only: whether to suggest Ultracode. True is refused on Codex and Anton.",
+    )
+    recommended_mode: Literal["manual", "auto"] | None = None
+    work_kind: WorkKind | None = Field(
+        default=None,
+        description=(
+            "Only for a work item with no kind of work: your classification, stored with the proposal. Cowork"
+            " doesn't apply it, and no card shows it yet. A kind other than the work item's own is refused."
+        ),
+    )
+    parts_requested: int | None = Field(default=None, ge=1, le=PROPOSAL_PARTS_MAX)
+    part_label: str | None = Field(default=None, min_length=1, max_length=PROPOSAL_PART_LABEL_MAX_CHARS)
+
+    @field_validator("start_line")
+    @classmethod
+    def _start_line(cls, value: str) -> str:
+        # The checks Start applies when it records and launches the go, on the line the card stores.
+        line = valid_start_line(start_line=value).strip()
+        if claude_command_line(start_line=line):
+            raise ValueError("Claude Code reads the start line as its own command")
+        return line
+
+    @model_validator(mode="after")
+    def _picks_fit_the_harness(self) -> Self:
+        harness = self.recommended_harness or "claude_code"
+        if not harness_offers(harness=harness, effort=self.recommended_effort):
+            raise ValueError("the suggested harness offers no such effort")
+        if self.recommended_ultracode and harness != "claude_code":
+            raise ValueError("only Claude Code takes Ultracode")
+        return self
+
+
+class ProposalRefused(ValueError):
+    """A work item that can't take the proposal: one that is neither a Draft nor In progress, or a kind of work
+    other than the item's own."""
+
+
+_URL = re.compile(r"""(?<![\w/:])https?://[^\s<>"']+""", re.IGNORECASE)
+_LINEAR_ISSUE = re.compile(r"/[A-Za-z0-9_-]+/issue/([A-Za-z][A-Za-z0-9]*-[0-9]+)(?:/[^/]+)?/?")
+_GITHUB_ISSUE = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)/?")
+
+
+def _source(*, url: str) -> SourceLink | None:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (parsed.scheme != "https" or "\\" in url or parsed.username is not None or parsed.password is not None
+            or port not in (443, None)):
+        return None
+    if parsed.hostname == "linear.app" and (match := _LINEAR_ISSUE.fullmatch(parsed.path)):
+        return SourceLink(provider="linear", ref=match[1].upper(), url=url)
+    if parsed.hostname == "github.com" and (match := _GITHUB_ISSUE.fullmatch(parsed.path)):
+        if match[2] not in {".", ".."}:
+            return SourceLink(provider="github", ref=f"{match[1]}/{match[2]}#{match[3]}", url=url)
+    return None
+
+
+def _draft(*, text: str, kind: WorkKind) -> WorkItemCreate:
+    sources = {}
+    kept_lines = []
+    removed_link = False
+    for line in text.splitlines(keepends=True):
+        only_link = False
+        for match in _URL.finditer(line):
+            url = match[0].rstrip(".,;:!?)]}")
+            source = _source(url=url)
+            if source is not None:
+                sources.setdefault((source.provider, source.ref.casefold()), source)
+                only_link = line.strip() in (url, f"<{url}>")
+        if only_link:
+            removed_link = True
+        else:
+            kept_lines.append(line)
+    title = text
+    if removed_link:
+        sentence = "".join(kept_lines).strip("\r\n")
+        if sentence.strip():
+            title = sentence
+        elif len(sources) == 1:
+            title = next(iter(sources.values())).ref
+    return WorkItemCreate(title=title, text=text, work_kind=kind, sources=list(sources.values()))
+
+
+def _open_proposal(*, session: Session, ask_id: str, owner: str, project_id: str, proposal: Proposal) -> AskRow:
+    """Open a sidecar next-agent ask that no session holds, so it never blocks one."""
+    ask = Ask(
+        ask_id=ask_id, work_item_id=proposal.work_item_id, kind="next_agent",
+        summary=FLOW_AGENT_LABELS[proposal.flow_agent], proposal=proposal, answerable_in=["inbox"],
+    )
+    record_opening_in_transaction(db=session, ask=ask, user_id=owner, project_id=project_id, source="sidecar")
+    row = session.get(AskRow, ask_id)
+    assert row is not None
+    return row
+
+
+def _open_start(
+    *, session: Session, item: WorkItem, ask_id: str, request: FactoryStartRequest, digest: str,
+) -> tuple[AskRow, Proposal]:
+    """Open the Start box's proposal on the opening the box displayed, or on the click's pick when the request
+    carries none, and keep that opening and the Library page it may update on the row."""
+    opening = request.opening
+    proposal_pick = displayed_pick(opening.prefill.model_dump()) if opening else request.pick
+    proposal = first_proposal(item=item, pick=proposal_pick, update_page_id=request.update_page_id)
+    row = _open_proposal(
+        session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,
+    )
+    row.start_request_digest = digest
+    row.start_opening = opening.model_dump(mode="json") if opening else None
+    row.update_page_id = request.update_page_id
+    return row, proposal
+
+
+def _started_the_item(*, session: Session, ask_id: str, item: WorkItem) -> bool:
+    """Whether the go of proposal ``ask_id`` started ``item``. A failed launch keeps the item In progress under
+    that launch, and the proposal's reopened card then retries it."""
+    return item.state == "in_progress" and first_launch_id_in_transaction(
+        session=session, owner_user_id=item.owner_user_id, work_item_id=item.id,
+    ) == ask_id
+
+
+def first_agent_may_start(*, session: Session, ask_id: str, item: WorkItem) -> bool:
+    """Whether the go of first-agent proposal ``ask_id``, the Start box's or a coordinator's, may start ``item``:
+    a Draft, or the item that proposal's own go started, whose launch failed. An item that another first agent
+    started, or that closed, takes no such go."""
+    return item.state == "draft" or _started_the_item(session=session, ask_id=ask_id, item=item)
+
+
+def coordinator_proposal_starts(*, session: Session, ask_id: str, flow_agent: FlowAgent, item: WorkItem) -> bool:
+    """Whether a coordinator's proposal ``ask_id`` may start ``flow_agent`` on ``item``: the first agent of a
+    Draft's kind of work, or the same proposal again after its launch failed. A Draft with no kind, a second
+    first agent and every later agent wait."""
+    if item.work_kind is None or first_agent(item.work_kind) != flow_agent:
+        return False
+    return first_agent_may_start(session=session, ask_id=ask_id, item=item)
+
+
+def _proposal_item(*, session: Session, row: AskRow) -> WorkItem | None:
+    """The work item a proposal names, or None when it names none or the item is gone."""
+    if row.work_item_id is None:
+        return None
+    try:
+        return get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return None
+
+
+def _proposal_started_its_item(*, session: Session, row: AskRow) -> bool:
+    item = _proposal_item(session=session, row=row)
+    return item is not None and _started_the_item(session=session, ask_id=row.ask_id, item=item)
+
+
+def _coordinator_proposal_refused(*, session: Session, row: AskRow, proposal: Proposal) -> bool:
+    if proposal.proposed_by_session_id is None:
+        return False
+    item = _proposal_item(session=session, row=row)
+    return item is None or not coordinator_proposal_starts(
+        session=session, ask_id=row.ask_id, flow_agent=proposal.flow_agent, item=item,
+    )
+
+
+def _record_click(
+    *, session: Session, row: AskRow, proposal: Proposal, pick: FactoryStartPick, memory_level: MemoryLevel | None,
+) -> Ask:
+    # The proposal fixes which agent runs and its first prompt: the Start box's
+    # or the start card's own text, or the line a coordinator's
+    # ``session_propose`` wrote, which its card shows before Start. Only the
+    # model controls and Ask in the Inbox are editable in this window. Without
+    # Ask in the Inbox, its personal login inherits permissions.
+    # The Start box's first agent runs on Claude Code or Codex in a hosted tab,
+    # or as a Codex engine session. The coordinator runs in a hosted tab on the
+    # harness its start card picked, and a coordinator's proposals run on
+    # Claude Code. None of these agents writes code, so no Code Project mode
+    # binds the go.
+    coordinator = proposal.flow_agent == "coordinator"
+    by_coordinator = proposal.proposed_by_session_id is not None
+    if (proposal.flow_agent not in _STARTABLE_AGENTS or proposal.harness not in get_args(StartHarness)
+            or proposal.launch_mode != start_launch_mode(harness=proposal.harness)
+            or (coordinator and (proposal.harness not in HOSTED_HARNESSES or pick.harness != proposal.harness))
+            or (by_coordinator and (proposal.harness, pick.harness) != ("claude_code", "claude_code"))
+            or _coordinator_proposal_refused(session=session, row=row, proposal=proposal)):
+        raise AskError(status_code=422, body={"detail": "unsupported_start_proposal"})
+    if proposal.flow_agent == "coordinator" and active_agent_launch_in_transaction(
+        session=session, user_id=row.user_id, project_id=row.project_id, flow_agent="coordinator",
+    ) is not None:
+        raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
+    start_line = proposal.start_line
+    if not coordinator and not by_coordinator and pick.harness != proposal.harness:
+        # The Start box's line names its first agent's skills for the harness the box showed, and the box never
+        # lets the user edit it, so a click on another harness records the line for that harness.
+        item = _proposal_item(session=session, row=row)
+        if item is not None and item.work_kind is not None:
+            start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
+    try:
+        return record_go_in_transaction(
+            db=session, ask_id=row.ask_id, pick=pick.go_pick(flow_agent=proposal.flow_agent),
+            start_line=start_line, memory_level=memory_level, go_by="click",
+        )
+    except GoAskClosed:
+        raise AskError(status_code=409, body={"reason": "ask_closed"}) from None
+    except GoPickInvalid:
+        # A stored start line Start can't record, such as a blank one.
+        raise AskError(status_code=422, body={"detail": "invalid_start_proposal"}) from None
+
+
+def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) -> FactoryStartReceipt:
+    # The request UUID belongs to the owner across all their projects. Comparing
+    # the original payload keeps a retried click from silently changing the work.
+    ask_id = f"start-{uuid5(NAMESPACE_URL, f'cowork:factory:{owner}:{request.request_id}')}"
+    # Keep an original Claude request's digest stable across the harness addition.
+    omit_default = {"pick": {"harness"}} if request.pick.harness == "claude_code" else None
+    digest = hashlib.sha256(request.model_dump_json(exclude=omit_default).encode()).hexdigest()
+    with write_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+        if row is None:
+            check_update_page(
+                session=session, owner_user_id=owner, project_id=str(request.project_id),
+                page_id=request.update_page_id, text=request.text,
+            )
+            item = create_work_item_in_transaction(
+                session=session, owner_user_id=owner, project_id=str(request.project_id),
+                item=_draft(text=request.text, kind=request.work_kind), require_checkout=True,
+            )
+            row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
+            _record_click(
+                session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
+            )
+        else:
+            if row.user_id != owner or row.start_request_digest != digest or row.work_item_id is None:
+                raise AskError(status_code=409, body={"reason": "start_request_conflict"})
+            item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
+    notifier_for(db_uri=db_uri).publish()
+    # A crash after commit can leave the note pending. Replays finish publication too.
+    assert item.notes_page_id is not None
+    publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
+    return FactoryStartReceipt(id=item.id, number=item.number, proposal_ask_id=ask_id)
+
+
+def answer_first_proposal(
+    *, session: Session, row: AskRow, answer: FactoryProposalStart | FactoryProposalNotNow,
+) -> Ask:
+    """Answer a sidecar proposal no hand-off opened: the Start box's, or a coordinator's ``session_propose``.
+
+    A hand-off's next-agent ask takes its answers in
+    ``cowork.factory.handoff_answers`` and is refused here."""
+    proposal = proposal_of(row=row)
+    # Only the coordinator starts on no work item. Not now answers only a
+    # coordinator's proposal, so the Start box's own card keeps its Start.
+    # A proposal whose go already started its work item keeps its Start
+    # too, as the card reopened after its launch failed.
+    if (row.source != "sidecar" or row.kind != "next_agent" or proposal is None or row.handoff is not None
+            or (proposal.flow_agent == "coordinator") != (not row.work_item_id)
+            or row.secret or "inbox" not in row.answerable_in
+            or (isinstance(answer, FactoryProposalNotNow) and proposal.proposed_by_session_id is None)):
+        raise AskError(status_code=422, body={"detail": "invalid_start_proposal"})
+    if row.opened_seq != answer.opened_seq:
+        raise AskError(status_code=409, body={"reason": "ask_reopened"})
+    if isinstance(answer, FactoryProposalStart):
+        return _record_click(
+            session=session, row=row, proposal=proposal, pick=answer.pick, memory_level=answer.memory_level,
+        )
+    if row.state != "open" or row.sent_at is not None:
+        raise AskError(status_code=409, body={"reason": "ask_closed"})
+    if _proposal_started_its_item(session=session, row=row):
+        raise AskError(status_code=422, body={"detail": "invalid_start_proposal"})
+    settle_in_transaction(session=session, row=row, decision="not_now", source="window", answered_in="inbox")
+    notify_proposer_in_transaction(session=session, row=row, started=None, not_started="not_now")
+    return ask_from_row(row=row)
+
+
+def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFirstStart:
+    with read_transaction(db_uri=db_uri) as session:
+        row = first_start_row(session=session, owner=owner, work_item_id=work_item_id)
+        if row is None or row.state not in ("open", "answered") or row.proposal is None:
+            raise AskError(status_code=404, body={"detail": "first_start_not_found"})
+        if row.state == "open":
+            state = "open"
+            fields = row.proposal
+        else:
+            if row.go_recorded_at is None or row.go_pick is None:
+                raise AskError(status_code=404, body={"detail": "first_start_not_found"})
+            state = "used" if row.go_used_at is not None else "approved"
+            fields = row.go_pick
+        return FactoryFirstStart(
+            work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
+            original_opening=is_original_opening(session=session, row=row),
+            work_kind=row.proposal["work_kind"], flow_agent=fields["flow_agent"],
+            state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=row.launch_session_id,
+        )
+
+
+#: Why nothing started from a coordinator's proposal: the user's Not now, a
+#: work item that changed between the user's Start and the go check, such as
+#: one another first agent started first, or one that closed in between.
+NotStarted = Literal["not_now", "work_item_changed", "work_item_closed"]
+
+
+def notify_proposer_in_transaction(
+    *, session: Session, row: AskRow, started: str | None, not_started: NotStarted = "not_now",
+) -> None:
+    """Leave the coordinator whose ``session_propose`` opened ``row`` Cowork's notice of what came of it: the
+    launch name ``started`` once the agent's tab first registers its process, or None, with ``not_started``
+    saying why nothing started. A proposal no coordinator made leaves none.
+
+    The words are Cowork's fixed text with Cowork's own fields: the role, the
+    work item's ID, the ask's ID and the launch name. They never carry the
+    start line, a harness or anything a person or an agent wrote."""
+    proposal = proposal_of(row=row)
+    if proposal is None or proposal.proposed_by_session_id is None:
+        return
+    what = f"{proposal.flow_agent} on {proposal.work_item_id}"
+    if started is None:
+        subject = f"{what} not started"
+        if not_started == "not_now":
+            body = f"The user chose Not now on your proposal {row.ask_id}, {what}. Nothing started."
+        elif not_started == "work_item_closed":
+            body = (f"The user clicked Start on your proposal {row.ask_id}, {what}, but {proposal.work_item_id}"
+                    " closed before the launch: it is done, dropped or combined. Nothing started.")
+        else:
+            body = (f"The user clicked Start on your proposal {row.ask_id}, {what}, but {proposal.work_item_id}"
+                    " changed before the launch: another agent started it, or its kind of work changed."
+                    " Nothing started.")
+    else:
+        subject = f"{started} started"
+        body = f"The user started {started}, {what}, from your proposal {row.ask_id}."
+    write_notice_in_transaction(
+        session=session, user_id=row.user_id, project_id=row.project_id,
+        to_session=proposal.proposed_by_session_id, subject=subject, body=body,
+    )
+
+
+def start_coordinator(
+    *, db_uri: str, owner: str, request: FactoryCoordinatorStartRequest,
+) -> FactoryCoordinatorStartReceipt:
+    """Open the project's coordinator proposal and record the start card's click on it, in one write.
+
+    A failed launch withdraws the proposal (``launches.fail_launch``), so each
+    start opens a fresh one. A retry answers from the stored row before it
+    reads the project, so a changed body or another owner gets 409 even once
+    the project is gone. Its ``name`` is the project's current coordinator
+    name, which the go check also gives the launch.
+
+    The coordinator gets a worktree of each of the project's repositories with
+    a remote at its default branch, so a new start refuses a repository every
+    launch would fail on, with no checkout or no valid default branch, before
+    anything is written. A checkout with no remote is a plain folder the
+    coordinator reads in place, so it needs no default branch.
+
+    Raises ``WorkItemProjectNotFound``, ``WorkItemRepositoryError`` naming the
+    repository, or ``AskError`` with ``coordinator_running`` while the owner's
+    coordinator for the project is open.
+    """
+    ask_id = f"coordinator-{uuid5(NAMESPACE_URL, f'cowork:factory:{owner}:{request.request_id}')}"
+    digest = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+    with write_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+        if row is not None and (row.user_id != owner or row.start_request_digest != digest):
+            raise AskError(status_code=409, body={"reason": "start_request_conflict"})
+        project = coordinator_project(session=session, project_id=str(request.project_id))
+        if row is None:
+            check_coordinator_repositories(session=session, project_id=project.project_id)
+            proposal = Proposal(
+                flow_agent="coordinator", start_line=coordinator_start_line(label=project.label),
+                launch_mode=request.pick.launch_mode, working_folder="", **request.pick.model_dump(),
+            )
+            row = _open_proposal(
+                session=session, ask_id=ask_id, owner=owner, project_id=project.project_id, proposal=proposal,
+            )
+            row.start_request_digest = digest
+            _record_click(
+                session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
+            )
+    notifier_for(db_uri=db_uri).publish()
+    return FactoryCoordinatorStartReceipt(proposal_ask_id=ask_id, name=project.name)
+
+
+def propose_agent(
+    *, db_uri: str, owner: str, project_id: str, proposed_by_session_id: str, proposed_by_name: str,
+    proposal: AgentProposal,
+) -> str:
+    """Open one next-agent proposal on a work item in the coordinator's project, and return its ask id.
+
+    The ask names no session, so the coordinator keeps working while it waits.
+    The proposal stores the coordinator's session id and its launch name,
+    which the card shows as the proposer.
+    While this coordinator's proposal of the same agent on the same work item
+    is open, it returns that proposal's ask id and opens nothing.
+    Raises ``WorkItemNotFound`` for a work item outside the project, and
+    ``ProposalRefused`` for a work item that is neither a Draft nor In
+    progress, or a ``work_kind`` other than the work item's own.
+    """
+    with write_transaction(db_uri=db_uri) as session:
+        item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=proposal.work_item_id)
+        if item.project_id != project_id:
+            raise WorkItemNotFound
+        if item.state not in ("draft", "in_progress"):
+            raise ProposalRefused("the work item is closed")
+        if item.work_kind is not None and proposal.work_kind not in (None, item.work_kind):
+            raise ProposalRefused("the work item has another kind of work")
+        already = open_proposal_from(
+            session=session, owner=owner, project_id=project_id, work_item_id=item.id,
+            proposed_by_session_id=proposed_by_session_id, flow_agent=proposal.flow_agent,
+        )
+        if already is not None:
+            return already
+        opened = Proposal(
+            **proposal.model_dump(exclude={"work_item_id", "work_kind"}),
+            work_item_id=item.id, work_kind=item.work_kind or proposal.work_kind, harness="claude_code",
+            launch_mode="own_login", repositories=item.repositories, working_folder="",
+            proposed_by_session_id=proposed_by_session_id, proposed_by_name=proposed_by_name,
+        )
+        ask_id = f"propose-{uuid4()}"
+        _open_proposal(session=session, ask_id=ask_id, owner=owner, project_id=project_id, proposal=opened)
+    notifier_for(db_uri=db_uri).publish()
+    return ask_id
+
+
+def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: str | None) -> FactoryLaunchOpening:
+    """Recover a specific Start, or the latest later Start after navigation."""
+    with read_transaction(db_uri=db_uri) as session:
+        query = select(AskRow).where(
+            AskRow.user_id == owner, AskRow.work_item_id == work_item_id, AskRow.kind == "next_agent",
+            AskRow.state == "answered", col(AskRow.go_recorded_at).is_not(None),
+        )
+        if ask_id is None:
+            query = query.where(col(AskRow.handoff).is_not(None))
+        else:
+            query = query.where(AskRow.ask_id == ask_id)
+        row = session.exec(query.order_by(col(AskRow.go_recorded_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
+        if row is None or row.go_pick is None or not row.proposal or not row.proposal.get("work_kind") or row.go_start_line is None:
+            raise AskError(status_code=404, body={"detail": "launch_opening_not_found"})
+        return FactoryLaunchOpening(
+            work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
+            original_opening=row.start_request_digest is not None and is_original_opening(session=session, row=row),
+            work_kind=row.proposal["work_kind"], flow_agent=row.go_pick["flow_agent"],
+            state="used" if row.go_used_at is not None else "approved", pick=displayed_pick(row.go_pick),
+            opening=row.start_opening, session_id=row.launch_session_id, start_line=row.go_start_line,
+        )

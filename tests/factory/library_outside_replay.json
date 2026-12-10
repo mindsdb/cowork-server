@@ -1,0 +1,8 @@
+{
+  "seed": 4537,
+  "pages": 5,
+  "quiet_cycles": 50,
+  "edit_cycles": 50,
+  "outside_edits": 10,
+  "actions": ["save", "read", "open", "restart"]
+}

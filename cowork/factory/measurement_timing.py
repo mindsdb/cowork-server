@@ -1,0 +1,292 @@
+"""Project turn boundaries, human waits, and request intervals inside the event's transaction."""
+
+from collections.abc import Callable
+from datetime import datetime, timedelta
+
+import sqlalchemy as sa
+from sqlmodel import Session, col, select
+
+from cowork.factory import measurement_intervals as intervals
+from cowork.factory import measurement_rollups as rollups
+from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS
+from cowork.factory.events import FactoryEvent, ToolUsed, TurnStarted
+from cowork.factory.measurement_boundaries import boundary_event, latest_observation, observations
+from cowork.factory.measurement_contracts import TurnRecord
+from cowork.factory.models import (
+    AskRow, FactoryConversationRecordRow, FactoryEventRow, MeasurementAskWindow, MeasurementClock,
+    PendingMeasurement,
+)
+
+CloseTurn = Callable[[Session, TurnRecord], None]
+Background = Callable[[Session, str, float], None]
+
+SETTLE_DELAY = timedelta(seconds=30)
+_TURN_SOURCES = {"hook": "hook", "engine": "engine", "anton_stream": "anton", "agent_view": "agent_view"}
+# A delivered answer ends the agent's wait before the ask itself closes, unless its Terminal still asks.
+_ASK_EVENTS = {"ask.opened", "ask.sent", "ask.returned", "ask.answered", "ask.expired", "ask.withdrawn"}
+
+def _record_ask(session: Session, session_id: str, kind: str, ask_id: str, ask_kind: str | None, at: datetime) -> bool:
+    if kind == "ask.opened" and ask_kind in NONBLOCKING_ASK_KINDS:
+        return False
+    window = session.get(MeasurementAskWindow, (session_id, ask_id))
+    if window is None:
+        window = MeasurementAskWindow(session_id=session_id, ask_id=ask_id)
+        session.add(window)
+    if kind == "ask.opened":
+        window.began_at = min(at, window.began_at or at)
+    elif kind == "ask.returned":
+        window.resolved_at = None
+    else:
+        window.resolved_at = min(at, window.resolved_at or at)
+    return True
+
+
+def _initial_asks(session: Session, session_id: str, at: datetime) -> list[str]:
+    # An ask may have opened on a build which did not yet project measurement windows.
+    for ask_id, opened in session.exec(select(AskRow.ask_id, AskRow.opened_at).where(
+        AskRow.session_id == session_id, AskRow.state == "open", AskRow.opened_at <= at,
+        # A question on the agent's Library page waits on the user, never the agent.
+        col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
+    )):
+        if session.get(MeasurementAskWindow, (session_id, ask_id)) is None:
+            session.add(MeasurementAskWindow(session_id=session_id, ask_id=ask_id, began_at=opened))
+    return list(session.exec(select(MeasurementAskWindow.ask_id).where(
+        MeasurementAskWindow.session_id == session_id, col(MeasurementAskWindow.began_at) <= at,
+        sa.or_(col(MeasurementAskWindow.resolved_at).is_(None), col(MeasurementAskWindow.resolved_at) > at),
+    )).all())
+
+
+def _open(session: Session, event: TurnStarted, at: datetime, add_background: Background | None) -> MeasurementClock | None:
+    source = _TURN_SOURCES.get(event.source)
+    if event.source == "sidecar" and event.harness == "claude_code" and event.data.opened_by == "mail":
+        # The sidecar releases the Claude Code mail-wait hook. A later agent-view boundary may supersede it.
+        source = "hook"
+    if source is None:
+        return None
+    previous = session.exec(select(MeasurementClock).where(
+        MeasurementClock.session_id == event.session_id, col(MeasurementClock.ended_at) <= at,
+    ).order_by(col(MeasurementClock.ended_at).desc()).limit(1)).first()
+    if previous is not None and previous.background_after_end:
+        assert previous.ended_at is not None
+        if add_background is not None:
+            add_background(session, event.session_id, (at - previous.ended_at).total_seconds())
+        previous.background_after_end = False
+    conversation = session.exec(select(FactoryConversationRecordRow.index).where(
+        FactoryConversationRecordRow.session_id == event.session_id, FactoryConversationRecordRow.started_at <= at,
+    ).order_by(col(FactoryConversationRecordRow.index).desc()).limit(1)).first()
+    clock = MeasurementClock(
+        session_id=event.session_id, turn_index=event.data.turn_index, conversation_index=conversation or 1,
+        harness_session_id=event.harness_session_id, opened_by=event.data.opened_by,
+        source=source, began_at=at, observed_at=at, open_asks=_initial_asks(session, event.session_id, at),
+    )
+    session.add(clock)
+    return clock
+
+
+def _schedule(session: Session, session_id: str, at: datetime, turn_index: int | None = None) -> None:
+    pending = sa.update(PendingMeasurement).where(
+        PendingMeasurement.session_id == session_id, col(PendingMeasurement.retry_at).is_(None),
+        col(PendingMeasurement.due_at).is_(None),
+    )
+    if turn_index is not None:
+        pending = pending.where(PendingMeasurement.turn_index == turn_index)
+    session.execute(pending.values(due_at=at + SETTLE_DELAY))
+
+
+def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: datetime, close_turn: CloseTurn) -> None:
+    ended = max(at, clock.began_at)
+    if event.harness == "claude_code":
+        from cowork.factory.otlp_store import reconcile_closing_turn
+
+        reconcile_closing_turn(session, clock, ended)
+    consistent = intervals.finish_intervals(
+        session, clock, ended, idle_expires_at=ended + SETTLE_DELAY if event.harness == "claude_code" else None,
+    )
+    clock.ended_at = ended
+    if event.kind == "turn.ended":
+        tasks = event.data.background_tasks
+        clock.background_after_end = tasks is not None and tasks.count > 0
+    if event.source == "agent_view":
+        clock.source = "agent_view"
+    # Late adapter gaps are evaluated by every reader through the turn-record view.
+    turn = TurnRecord.model_validate({
+        "session_id": clock.session_id, "turn_index": clock.turn_index, "harness_session_id": clock.harness_session_id,
+        "conversation_index": clock.conversation_index, "opened_by": clock.opened_by, "source": clock.source,
+        "began_at": clock.began_at, "ended_at": ended, "working_seconds": max(0, clock.working),
+        "waiting_on_person_seconds": max(0, clock.waiting), "idle_gap_seconds": max(0, clock.idle),
+        "complete": consistent and event.kind not in {"session.ended", "session.launching"},
+        "interrupted": event.kind in {"stopped", "interrupted"} or (event.kind == "turn.ended" and event.data.reason == "interrupt"),
+        "compactions": clock.compactions,
+    })
+    close_turn(session, turn)
+    _schedule(session, clock.session_id, ended, clock.turn_index)
+
+
+def _recover_time(session: Session, clock: MeasurementClock, ended: datetime) -> None:
+    for at, kind, ask_id, ask_kind, trigger in observations(session, clock.session_id, clock.turn_index, clock.began_at, ended):
+        intervals.advance(session, clock, at)
+        if kind in _ASK_EVENTS:
+            _record_ask(session, clock.session_id, kind, ask_id, ask_kind, at)
+        elif kind == "compacted":
+            _compact(clock, trigger)
+    intervals.advance(session, clock, ended)
+    intervals.correct_wait(session, clock, clock.began_at)
+
+
+def observe_claude_activity(session: Session, clock: MeasurementClock, times: tuple[datetime, ...], now: datetime) -> None:
+    """Use observed activity to split gaps up to the turn's settlement deadline."""
+    if clock.ended_at is None:
+        for at in times:
+            intervals.advance(session, clock, at)
+    elif now < clock.ended_at + SETTLE_DELAY and clock.idle > 0:
+        previous = clock.working
+        for at in times:
+            intervals.observe_past(session, clock, at)
+        if clock.working > previous:
+            rollups.credit_closed_work(session, clock, clock.working - previous)
+
+
+def observe_claude_tool(session: Session, session_id: str, turn_index: int, at: datetime, now: datetime) -> None:
+    """The journal advances open clocks. Correct a closed clock using the export's original receipt time."""
+    clock = session.get(MeasurementClock, (session_id, turn_index))
+    if clock is not None and clock.ended_at is not None:
+        observe_claude_activity(session, clock, (at,), now)
+
+
+def _turn_boundary(session: Session, event: FactoryEvent, at: datetime, close_turn: CloseTurn,
+                   add_background: Background | None) -> int | None:
+    key = (event.session_id, event.data.turn_index)
+    clock = session.get(MeasurementClock, key)
+    if clock is not None:
+        if event.kind in {"turn.ended", "stopped"} and clock.ended_at is None and at >= clock.began_at:
+            _close(session, clock, event, at, close_turn)
+        return clock.turn_index
+    if event.kind == "turn.started":
+        clock = _open(session, event, at, add_background)
+        if clock is None:
+            return None
+        stop = boundary_event(session, *key, "turn.ended")
+        if stop is not None and stop.at >= at:
+            _recover_time(session, clock, stop.at)
+            _close(session, clock, stop, stop.at, close_turn)
+        else:
+            through = latest_observation(session, *key, at)
+            if through > at:
+                _recover_time(session, clock, through)
+        return clock.turn_index
+    # A Stop can arrive without a clock, including the first Stop after an upgrade.
+    # Its journal entry supplies the deadline for later submissions even if the opener is lost.
+    _schedule(session, event.session_id, at, event.data.turn_index)
+    opener = boundary_event(session, *key, "turn.started")
+    if opener is not None and opener.at <= at:
+        clock = _open(session, opener, opener.at, add_background)
+        if clock is not None:
+            _recover_time(session, clock, at)
+            _close(session, clock, event, at, close_turn)
+            return clock.turn_index
+    return None
+
+
+def _close_together(
+    *, session: Session, event: FactoryEvent, at: datetime, close_turn: CloseTurn, turn_indexes: frozenset[int],
+) -> None:
+    """Close the open clocks of the other turns a Claude Code turn end ended."""
+    for turn_index in sorted(turn_indexes):
+        clock = session.get(MeasurementClock, (event.session_id, turn_index))
+        if clock is not None and clock.ended_at is None and at >= clock.began_at:
+            _close(session, clock, event, at, close_turn)
+
+
+def _end_session_clocks(session: Session, event: FactoryEvent, at: datetime, close_turn: CloseTurn) -> None:
+    clocks = session.exec(select(MeasurementClock).where(
+        MeasurementClock.session_id == event.session_id, col(MeasurementClock.ended_at).is_(None),
+        MeasurementClock.began_at <= at,
+    ).order_by(MeasurementClock.began_at)).all()
+    for index, clock in enumerate(clocks):
+        boundary = clocks[index + 1].began_at if index + 1 < len(clocks) else at
+        _close(session, clock, event, boundary, close_turn)
+    _schedule(session, event.session_id, at)
+
+
+def _compact(clock: MeasurementClock, trigger: str) -> None:
+    key = trigger if trigger in {"auto", "manual"} else "unknown"
+    clock.compactions = {**clock.compactions, key: clock.compactions.get(key, 0) + 1}
+
+
+def _historical_tool_turn(session: Session, event: ToolUsed) -> int | None:
+    # A late report must not advance the active clock. Attribute it only when
+    # its original conversation and optional prompt identify one recorded turn.
+    candidates = select(MeasurementClock.turn_index).where(
+        MeasurementClock.session_id == event.session_id, MeasurementClock.harness_session_id == event.harness_session_id,
+    )
+    if event.prompt_id is not None:
+        openers = select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+            FactoryEventRow.session_id == event.session_id, FactoryEventRow.harness_session_id == event.harness_session_id,
+            FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == event.prompt_id,
+        )
+        candidates = candidates.where(col(MeasurementClock.turn_index).in_(openers))
+    matches = session.exec(candidates.limit(2)).all()
+    return matches[0] if len(matches) == 1 else None
+
+
+def observe_event(*, session: Session, event: FactoryEvent, at: datetime, close_turn: CloseTurn,
+                  add_background: Background | None = None, ended_together: frozenset[int] = frozenset()) -> int | None:
+    """Project a session event in event time and identify its turn for other projections.
+
+    ``ended_together`` names the turns a Claude Code turn end or StopFailure
+    ended: a Stop ends the turns that share its prompt id and that a tool
+    step folded into its own, and a StopFailure names no turn."""
+    if event.session_id is None or event.kind == "usage.request":
+        return None
+    if event.kind == "tool.used" and event.source == "otel" and event.data.turn_index is not None:
+        clock = session.get(MeasurementClock, (event.session_id, event.data.turn_index))
+        if clock is not None and clock.ended_at is None:
+            intervals.advance(session, clock, at)
+        return event.data.turn_index
+    if event.kind == "tool.used" and event.source == "hook" and (
+        event.data.after_process_exit or event.data.after_conversation_end or event.data.after_turn_end
+    ):
+        return _historical_tool_turn(session, event)
+    if event.kind in {"turn.started", "turn.ended"} or (event.kind == "stopped" and event.data.turn_index is not None):
+        index = _turn_boundary(session, event, at, close_turn, add_background)
+        if event.kind == "turn.ended":
+            others = ended_together - {event.data.turn_index}
+            _close_together(session=session, event=event, at=at, close_turn=close_turn, turn_indexes=others)
+        return index
+    if event.kind == "session.ended" or (event.kind == "session.launching" and event.source == "launcher"):
+        _end_session_clocks(session, event, at, close_turn)
+        return None
+    if event.kind == "adapter.degraded" and event.source in {"agent_view", "otel"}:
+        # A change in watch coverage does not establish that the agent performed work.
+        # The turn view intersects the hook policy with the recorded fallback windows.
+        return None
+    if event.kind == "adapter.degraded" and event.data.gap is not None:
+        start, end = event.data.gap
+        intervals.record_gap(session=session, session_id=event.session_id, start=start, end=end)
+    ask_changed = event.kind in _ASK_EVENTS and _record_ask(
+        session, event.session_id, event.kind, event.data.ask_id, event.data.kind if event.kind == "ask.opened" else None, at,
+    )
+    if ask_changed:
+        # A delayed permission opening may predate the current turn; its wait still overlaps it.
+        clocks = session.exec(select(MeasurementClock).where(
+            MeasurementClock.session_id == event.session_id, col(MeasurementClock.ended_at).is_(None),
+        )).all()
+        for clock in clocks:
+            intervals.advance(session, clock, at)
+            intervals.correct_wait(session, clock, at)
+        return None
+
+    clock = session.exec(select(MeasurementClock).where(
+        MeasurementClock.session_id == event.session_id, MeasurementClock.began_at <= at,
+        sa.or_(col(MeasurementClock.ended_at).is_(None), col(MeasurementClock.ended_at) >= at),
+    ).order_by(col(MeasurementClock.began_at).desc()).limit(1)).first()
+    if clock is None or clock.ended_at is not None:
+        return clock.turn_index if clock is not None and event.kind == "tool.used" else None
+    intervals.advance(session, clock, at)
+    if event.kind == "compacted":
+        _compact(clock, event.data.trigger)
+    elif event.kind == "failed" and ended_together:
+        _close_together(session=session, event=event, at=at, close_turn=close_turn, turn_indexes=ended_together)
+    elif event.kind in {"interrupted", "failed"}:
+        _close(session, clock, event, at, close_turn)
+    return clock.turn_index

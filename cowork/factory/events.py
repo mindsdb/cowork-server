@@ -1,0 +1,956 @@
+"""The factory's event: one typed envelope around each kind's own data.
+
+A producer builds one of the models in ``FactoryEvent``, a union discriminated
+on ``kind``, and hands it to ``cowork.factory.event_stream.append_event``. The
+writer adds ``seq``, ``event_id`` and ``received_at``, stores the event as one
+``factory_events`` row, and every view reads that row in ``seq`` order.
+
+Each kind's ``data`` is its own ``BaseModel``. A kind's model changes only by
+adding optional fields, and a breaking change takes a new ``schema_version``
+with the old model kept to read old rows, since nothing compacts the stream.
+Data models ignore fields they don't declare, so a row a newer model wrote
+still reads.
+
+The writer records a session's entry into ``failed`` or ``interrupted`` in
+``data.session_state_transition``. On failure-related receipts, null means the
+session did not enter either state. Older receipts have no such field.
+
+The append runs ``sanitize`` on ``data``, which replaces the value of a key
+whose name holds a secret word (``secret``, ``token``, ``password`` and the
+like). It keeps a boolean or a null there, which can't carry a credential, so
+a data model may name a flag ``secret``. Any other field must not have such a
+name: its value, a number, object or list included, is stored as
+``[redacted]``, except a count under a name ending in ``tokens`` or
+``token_count``, which ``sanitize`` keeps.
+
+The request record supplies the data for its own event kind.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Annotated, Any, Literal
+
+from pydantic import (
+    AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, RootModel, StringConstraints, TypeAdapter, model_validator,
+)
+
+from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
+from cowork.factory.contract import RelaunchIntent
+from cowork.factory.library_contracts import PageActorKind, PageId, PageKind
+from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
+from cowork.factory.tray_contracts import TrayReason, TraySendState
+from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkKind
+
+#: The kinds whose event may have no session: a work item's own changes, and
+#: asks no session raised, and an attempted approval with no session credential.
+SESSIONLESS_KINDS = frozenset(
+    {"work_item.created", "work_item.changed", "ask.opened", "ask.updated", "ask.answered", "ask.withdrawn", "security.denied",
+     "library.watcher_stopped"}
+)
+
+
+class EventData(BaseModel):
+    """Base for every kind's ``data``."""
+
+    model_config = ConfigDict(frozen=True)
+
+
+class NoData(EventData):
+    """The ``data`` of a kind that has nothing to add: an empty object."""
+
+
+LaunchMode = Literal["own_login", "mindshub"]
+MemoryLevel = Literal["normal", "warning", "critical"]
+
+#: Who proposed the start that launched an agent: the user, from the Start box
+#: or the coordinator's start card; any other next-agent ask of the flow; a
+#: coordinator's ``session_propose``, which the user's Start answered; or the
+#: user, to update one Library page, from the Start box or with a hand-off's run
+#: again of that agent (``cowork.factory.library_update``).
+#: A launch whose producer doesn't fill it yet writes no session record.
+StartedBy = Literal["user", "flow_step", "proposal", "library_update"]
+
+#: Where a start's prefilled pick came from.
+PrefillSource = Literal["kind_of_work_table", "project_default", "user_default", "harness_default"]
+
+#: What opened a conversation: the session's start, or a ``/clear``, ``/resume`` or fork.
+ConversationOpener = Literal["startup", "clear", "resume", "fork"]
+
+#: A harness's permission mode name, such as Claude Code's ``acceptEdits`` or
+#: Code mode's ``read_only``: a letter, then up to 39 more letters, underscores
+#: or hyphens. The Agents row's reducer (``cowork.factory.session_state.reduce_session``)
+#: takes a mode only when the whole value matches, so a redacted or cut value
+#: never becomes the row's mode.
+PERMISSION_MODE_PATTERN = r"^[A-Za-z][A-Za-z_-]{0,39}$"
+PermissionModeName = Annotated[str, StringConstraints(pattern=PERMISSION_MODE_PATTERN)]
+
+
+class ModelEffort(EventData):
+    model: str
+    effort: Effort | None = None
+
+
+class HarnessPick(EventData):
+    """One complete pick of harness, model, effort and mode."""
+
+    harness: Harness
+    #: None when the user kept the harness's own default.
+    model: str | None = None
+    #: Claude Code only: which Claude path runs.
+    launch_mode: LaunchMode | None = None
+    #: Claude Code only.
+    ultracode: bool = False
+    #: The work item's mode at the start.
+    mode: Literal["manual", "auto"]
+    effort: Effort | None = None
+
+
+class LaunchPick(EventData):
+    """What the start offered and what it launched, written once at the start."""
+
+    #: What the Start box or the next-agent ask opened on.
+    prefill: HarnessPick
+    prefill_source: PrefillSource
+    #: The proposer's recommendation; None when it suggests none.
+    recommended: ModelEffort | None = None
+    recommended_ultracode: bool | None = None
+    #: What launched, including the effective effort when the shell overrides it.
+    launched: HarnessPick
+    #: Which option the user or Auto accepted before launch.
+    took: Literal["prefill", "recommendation", "own_pick", "auto_mode"]
+
+
+class SessionLaunchingData(EventData):
+    name: str
+    flow_agent: FlowAgent
+    #: Claude Code only: "Claude · your sign-in" or "Claude · MindsHub".
+    launch_mode: LaunchMode | None = None
+    model: str | None = None
+    effort: Effort | None = None
+    ultracode: bool = False
+    mode: Literal["manual", "auto"]
+    #: The start's picks. A launch without them, or without ``started_by``,
+    #: writes no session record and logs one warning.
+    launch: LaunchPick | None = None
+    started_by: StartedBy | None = None
+    #: The Library page a ``library_update`` start lets this agent update. It is
+    #: set exactly when ``started_by`` is ``library_update``.
+    update_page_id: PageId | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: ``claude --version`` or ``codex --version`` at launch.
+    harness_version: str | None = None
+    #: 1 for a step's first run, one more for each run of the step again.
+    attempt: int = Field(default=1, ge=1)
+    #: The earlier session this one runs again.
+    redo_of: str | None = None
+    #: The session this one continues from its resume card.
+    continues: str | None = None
+    #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
+    #: (``cowork``) or left it out because the user already exports telemetry
+    #: (``user_exporter``). The choice only, never a variable's value or an
+    #: endpoint. ``None`` from a launcher that records no choice.
+    telemetry: Literal["cowork", "user_exporter"] | None = None
+    #: Set on a launch that starts an agent's process again on its recorded
+    #: conversation (``cowork.factory.relaunch``), which opens with no start
+    #: line, so its first ``session.started`` leaves the agent idle, or at a
+    #: usage limit that has not reset yet. ``start_again`` is the exception:
+    #: it starts a Codex tab's agent after its trust step with its go's start
+    #: line.
+    relaunch: RelaunchIntent | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Codex tab only: the launch opened Codex's trust step, with Cowork's
+    #: hook definitions and no start line. Left out of the stored data when
+    #: False, so every other launch stores the keys it always did.
+    trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
+        if (self.started_by == "library_update") != (self.update_page_id is not None):
+            raise ValueError("a library_update launch names its page, and no other launch names one")
+        return self
+
+
+class SessionStartedData(EventData):
+    cwd: str
+    model: str | None = None
+    #: The harness's permission mode at the start, such as Claude Code's
+    #: ``default`` or Code mode's ``read_only``.
+    permission_mode: str | None = None
+    #: Older desktops could report a replacement process without a new session.launching event.
+    legacy_restore: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class SessionTrustPendingData(EventData):
+    #: Reported by the adapter after the no-hook timeout. Only settings
+    #: delivered by the server can present a managed-settings approval prompt.
+    prompt: Literal["workspace_trust", "server_managed_settings"] = "workspace_trust"
+
+
+class ConversationStartedData(EventData):
+    opened_by: ConversationOpener
+    previous_harness_session_id: str | None = None
+
+
+class ReasonData(EventData):
+    """The ``data`` of ``conversation.ended`` and ``session.ended``."""
+
+    reason: str
+
+
+#: The ``session.ended`` reason of End agent. ``cowork.factory.session_end.end_session``
+#: stores it with source ``launcher`` after the user's confirm. A hook can send
+#: any reason, so every reader that counts this reason as the user's click also
+#: requires ``source == "launcher"``.
+END_AGENT_REASON = "end_agent"
+#: The ``session.ended`` reason the Anton adapter stores, with source
+#: ``anton_stream``, when an Anton agent's chat was deleted
+#: (``cowork.factory.anton_event_map.chat_deleted``).
+CHAT_DELETED_REASON = "deleted"
+
+
+class PromptSpan(EventData):
+    """A character range of a prompt and where its text came from. Offsets
+    count Unicode code points, as a Python ``str`` does, so a producer that
+    counts UTF-16 units, as JavaScript does, converts them first."""
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    origin: Literal["typed", "pasted", "tray_fence", "start_line", "mail", "subagent"]
+
+
+class TurnStartedData(EventData):
+    turn_index: int = Field(ge=0)
+    opened_by: TurnOpener
+    #: The native Code engine turn. Older events and other harnesses omit it.
+    engine_turn_id: str | None = Field(default=None, min_length=1)
+    #: Marks a turn Code ran for a /compact. A prompt's turn omits it.
+    command: Literal["compact"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: None when the turn was seen without its prompt, as in Claude Code's agent view.
+    prompt: str | None = None
+    #: The Library tray's ``prompt_digest`` of the whole prompt, which the
+    #: hook stores when the stream will store ``prompt`` changed by something
+    #: other than redaction, as by the 8,192-character cut
+    #: (``tray_joins.observe_tray_turns``). Omitted otherwise.
+    prompt_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None)
+    #: When the shim of the prompt's UserPromptSubmit hook started, which
+    #: Claude Code runs at the prompt's Enter, before the hook reaches
+    #: the sidecar (``HookInput.started_at``). The Library tray places a
+    #: take-back key against the prompt by it (``tray_joins``). Omitted when
+    #: the relay sent no start.
+    hook_started_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: As stored, each span covers only characters still as the user sent them:
+    #: redaction or the 8,192-character cut ends it at its first changed
+    #: character, so a span never names characters of another origin.
+    spans: list[PromptSpan] = Field(default_factory=list)
+
+
+class BackgroundTasks(EventData):
+    count: int = Field(ge=0)
+    types: list[str] = Field(default_factory=list)
+
+
+class SessionCrons(EventData):
+    count: int = Field(ge=0)
+    recurring: bool
+
+
+# Both stop the engine turn's outstanding asks. Only "interrupt" represents
+# a user cancellation; "interrupted" records a shutdown or crash.
+ENGINE_INTERRUPTION_REASONS = ("interrupt", "interrupted")
+
+#: The harnesses whose own stream reports their turns, by that stream's event
+#: source. Their turn ends name a Stop, a failure and an interruption apart.
+STREAM_SOURCES: Mapping[str, EventSource] = MappingProxyType({"codex_engine": "engine", "anton": "anton_stream"})
+
+
+class TurnEndedData(EventData):
+    turn_index: int = Field(ge=0)
+    #: A delayed Stop closes its original turn's record without settling the current session state.
+    historical: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Engine cancellation is an interrupt. Host loss and failure are
+    #: distinct terminal outcomes for the engine turn.
+    reason: Literal["stop", "interrupt", "unknown", "interrupted", "failed"]
+    #: A Claude Code Interrupt that the user's own Esc or Ctrl+C fired in the
+    #: terminal on a running turn (source ``user``, ``via`` not ``client``,
+    #: reason ``stop``), not on a dialog.
+    user_stop: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Whether a Claude Code Interrupt names the user as its source: the
+    #: user's Esc or Ctrl+C, the Esc that rejects a dialog, a rewind and a
+    #: client's stop. False for an Interrupt whose source isn't ``user``, a
+    #: missing source included, as an abort Claude Code pins on the system
+    #: or the session, which books no intervention of the user's
+    #: (``records``). None for an end that isn't a Claude Code Interrupt: a
+    #: Stop's, and the engine's and the agent list's interrupts, which book
+    #: the user's intervention.
+    by_user: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: When the shim of a Claude Code Interrupt's hook started, as a
+    #: prompt's ``TurnStartedData.hook_started_at``. The tray measures a
+    #: refired prompt's ``REFIRE_WINDOW`` from it (``tray_turns``). Omitted
+    #: when the relay sent no start.
+    hook_started_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sidecar's end of a drained turn or orphan that no hook of the
+    #: writer's confirmed, at a send whose screen read idle (``tray_phantoms``).
+    phantom: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: With ``phantom``, the StopFailure's event that drained the phantom's
+    #: queue, stored ``historical`` while the phantom ran, which shows now.
+    hidden: Literal["failed", "limit.reached"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sidecar's end of a turn whose prompt the user's key put back in
+    #: Claude Code's input before the turn showed anything, at a take-back
+    #: whose screen showed nothing of the turn (``tray_phantoms``).
+    restored: bool = Field(default=False, exclude_if=lambda value: not value)
+    reply: str | None = None
+    #: From a Claude Code Stop only.
+    background_tasks: BackgroundTasks | None = None
+    session_crons: SessionCrons | None = None
+    #: The effort level a main-thread Claude Code Stop reported
+    #: (``cowork.factory.resume_effort.stop_effort_level``).
+    effort: Effort | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: An Anton turn that the idle watchdog or a stalled view cut while Cowork
+    #: stayed open, as opposed to one a quit or restart interrupted. Both
+    #: carry reason ``interrupted``.
+    cut: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class ToolUsedData(EventData):
+    tool_name: str
+    tool_use_id: str | None = None
+    #: The turn identified by the receiver before a batched tool observation arrived.
+    turn_index: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    #: A delayed hook is tool history; the completed process can no longer become working.
+    after_process_exit: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: The hook reported a tool from an earlier conversation after a clear, resume, or fork.
+    after_conversation_end: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: The reported prompt no longer owns the current turn.
+    after_turn_end: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: A subagent's or a teammate's tool step, whose hook names its agent. It
+    #: folds no queued prompt into the writer's turn (``tray_turns``).
+    from_agent: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Adapter-selected counter source when Claude Code cannot correlate both observations.
+    measurement_source: Literal["hook", "otel"] | None = None
+    success: bool
+    input: Any = None
+    #: The tool's output; the append keeps its first 8 KiB.
+    output: str | None = None
+    #: An Anton ``ask_user`` call the person answered by typing: the typed
+    #: answer's length in characters. The answer's text is never stored.
+    answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+
+
+class AskUpdatedData(EventData):
+    """A newer slot revision on the same open card. The window reloads its own snapshot."""
+    ask_id: str
+    opened_seq: int = Field(gt=0)
+    external_version_id: str
+
+
+class AskClosedData(EventData):
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    # A detailed hook can replace a generic notice without another opening event.
+    display_kind: AskKind | None = Field(default=None, exclude_if=lambda value: value is None)
+    display_summary: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AskAnsweredData(AskClosedData):
+    decision: str | None
+    answered_in: Literal["inbox", "tab", "auto"]
+    waited_seconds: float | None = None
+    answer_chars: int | None = Field(default=None, ge=0)
+    #: A Next agent ask only: the memory pressure the ask showed when the user answered.
+    memory_level: MemoryLevel | None = None
+    #: The final pick, on an answer that starts an agent.
+    pick: HarnessPick | None = None
+    #: First Start only. The opening stays separate from the user's final pick.
+    work_kind: WorkKind | None = Field(default=None, exclude_if=lambda value: value is None)
+    prefill: HarnessPick | None = Field(default=None, exclude_if=lambda value: value is None)
+    prefill_source: PrefillSource | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: An Anton approval card only: whether the answer approved its change
+    #: (``cowork.factory.anton_asks.close_anton_ask``). None for every other ask.
+    approved: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AskWithdrawnData(AskClosedData):
+    reason: str
+
+
+class AskExpiredData(AskClosedData):
+    pass
+
+
+class AskSentData(EventData):
+    """An Inbox answer that reached the harness. The ask stays open until the harness's own record shows which
+    answer won, but the agent no longer waits on it."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    decision: str | None
+
+
+class AskReturnedData(EventData):
+    """A sent allow that Claude Code never applied: its Terminal still shows the prompt, so the agent waits again."""
+
+    ask_id: str
+    opened_seq: int | None = Field(default=None, gt=0)
+    tool_name: str | None = None
+
+
+class LimitReachedData(EventData):
+    #: The time the limit resets, from the harness's own rate-limit report;
+    #: None when it gives none.
+    resets_at: AwareDatetime | None = None
+    #: A StopFailure that ended a turn before the running one (``FailedData.historical``).
+    historical: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class LimitResumeNeededData(EventData):
+    notification_type: str
+
+
+class WaitingUserData(EventData):
+    #: The producer marked this wait New because the user was looking elsewhere.
+    marked_new: bool = Field(default=False, strict=True)
+
+
+class WaitingOutsideData(EventData):
+    reason: str
+    until: AwareDatetime | None = None
+
+
+class WaitingClearedData(EventData):
+    by: Literal["session", "task", "schedule", "user", "deadline"]
+
+
+class InterruptedData(EventData):
+    exit_code: int | None = None
+
+
+class FailedData(EventData):
+    reason: str
+    status_code: int | None = None
+    exit_code: int | None = None
+    #: A StopFailure that ended a turn before the running one. Claude Code
+    #: runs a failed turn's queued prompts as a new turn, and the writer
+    #: works on, so the failure leaves the session state alone.
+    historical: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class CompactedData(EventData):
+    trigger: str
+
+
+class SubagentStartedData(EventData):
+    agent_id: str
+    agent_type: str | None = None
+
+
+class ModelChangedData(EventData):
+    from_model: str | None = None
+    #: None when the user went back to the harness's own pick, such as Anton's Model Router.
+    to_model: str | None
+    by: Literal["window", "tab"]
+
+
+class EffortChangedData(EventData):
+    from_effort: Effort | None = None
+    #: None restores the model's own default.
+    to_effort: Effort | None
+
+
+class PermissionModeChangedData(EventData):
+    """The user changed the agent's permission mode in its harness mid-task."""
+
+    from_permission_mode: PermissionModeName | None = None
+    to_permission_mode: PermissionModeName
+
+
+class ReportWrittenData(EventData):
+    # cowork's Library reads page_id, version, concurrent_with,
+    # concurrent_actor and actor_name under these names (WrittenVersion in
+    # src/renderer/cowork/factory/library/pages.ts).
+    page_id: str
+    report_kind: str
+    #: The version this save made; None on rows written before the field.
+    version: int | None = None
+    #: The head this save raced, which stays one version back; None when it
+    #: started from the head.
+    concurrent_with: int | None = None
+    #: Who saved ``concurrent_with``: ``external`` when it is an edit made to
+    #: the page's file outside Cowork, which this save kept first. None when
+    #: ``concurrent_with`` is None.
+    concurrent_actor: PageActorKind | None = None
+    #: The name of the agent that saved this version when it isn't the page's
+    #: writer, an agent started to update the page; left out for the writer's
+    #: own saves.
+    actor_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class TraySendChangedData(EventData):
+    # A tray send's id, its page, its state, its reason and the count of the
+    # notes it carries. The event's envelope names the send's recipient.
+    send_id: str
+    page_id: str
+    state: TraySendState
+    reason: TrayReason | None = None
+    note_count: int = Field(ge=0)
+
+
+class MailSentData(EventData):
+    mail_id: str
+    #: The receiving session, or ``user`` for a message to the user.
+    to_session_id: str
+
+
+class MailReadData(EventData):
+    mail_id: str
+
+
+class MemoryProposedData(EventData):
+    #: ``pending``, ``saved``, ``duplicate`` or the refusal's code.
+    result: str
+    quote_passed: bool
+    origin: Literal["quoted", "learned_by_anton"] = "quoted"
+    ask_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    slot: str
+    scope: str
+    quote_turn_id: str | None = None
+
+
+class RuleDecisionData(EventData):
+    ask_id: str
+    index: int = Field(ge=0)
+    origin: Literal["quoted", "learned_by_anton"]
+    decision: Literal["save", "edit", "drop", "undo"]
+    waited_seconds: float = Field(ge=0)
+
+
+class SecurityDeniedData(EventData):
+    route: str
+    reason: str
+
+
+class AdapterDegradedData(EventData):
+    reason: str
+    #: Claude's adapter knows whether the agent list still sees the process.
+    watch_level: Literal["agent_list", "none"] | None = None
+    #: The time range ``[from, to]`` in which events may be missing, such as
+    #: ``[last_received_at, now]`` after the sidecar restarts.
+    gap: tuple[AwareDatetime, AwareDatetime] | None = None
+    #: A final telemetry export can identify a gap after the hosted process exited.
+    historical: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class _Envelope(BaseModel):
+    """The fields every event carries, apart from the three the writer adds:
+    ``seq``, ``event_id`` and ``received_at``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: Each kind narrows this to its own literal, the union's discriminator.
+    kind: str
+    schema_version: int = Field(default=1, ge=1)
+    #: When the source says it happened; the writer uses ``received_at`` when it's None.
+    at: AwareDatetime | None = None
+    user_id: str = Field(min_length=1)
+    #: The Cowork project the session belongs to.
+    project_id: str = Field(min_length=1)
+    #: Cowork's own id for the session, never the harness's.
+    session_id: str | None = None
+    #: The harness's id for the conversation.
+    harness_session_id: str | None = None
+    work_item_id: str | None = None
+    harness: Harness | None = None
+    source: EventSource
+    #: The dedupe key: an event with one is stored once per source and session.
+    source_event_id: str | None = None
+    #: Claude Code's prompt id, which joins hooks to OpenTelemetry.
+    prompt_id: str | None = None
+
+    @model_validator(mode="after")
+    def _scope_names_its_session(self) -> _Envelope:
+        if (self.harness is None) != (self.session_id is None):
+            raise ValueError("an event names its harness exactly when it names its session")
+        if self.session_id is None and self.kind not in SESSIONLESS_KINDS:
+            raise ValueError(f"a {self.kind} event names its session")
+        return self
+
+
+#: The envelope's field names, which the writer stores as the row's columns.
+ENVELOPE_FIELDS = frozenset(_Envelope.model_fields)
+
+
+class WorkItemFieldChange(EventData):
+    old: JsonValue
+    new: JsonValue
+
+
+_WORK_ITEM_FIELD_TYPES = {
+    name: TypeAdapter(field.rebuild_annotation()) for name, field in WorkItem.model_fields.items()
+}
+
+
+class WorkItemChanges(RootModel[dict[str, WorkItemFieldChange]]):
+    """Field names and both values follow the work item contract."""
+
+    @model_validator(mode="after")
+    def _valid_fields(self) -> WorkItemChanges:
+        if not self.root:
+            raise ValueError("a work item change names at least one field")
+        for name, change in self.root.items():
+            adapter = _WORK_ITEM_FIELD_TYPES.get(name)
+            if adapter is None:
+                raise ValueError(f"unknown work item field: {name}")
+            adapter.validate_python(change.old)
+            adapter.validate_python(change.new)
+        return self
+
+
+class LibraryWatcherStoppedData(EventData):
+    project_id: str
+    entries: int = Field(ge=0)
+    largest_folder: PageKind
+
+
+class LibraryWatcherStopped(_Envelope):
+    kind: Literal["library.watcher_stopped"] = "library.watcher_stopped"
+    source: Literal["sidecar"] = "sidecar"
+    data: LibraryWatcherStoppedData
+
+
+class WorkItemCreated(_Envelope):
+    kind: Literal["work_item.created"] = "work_item.created"
+    source: Literal["sidecar"] = "sidecar"
+    work_item_id: str = Field(min_length=1)
+    data: WorkItem
+
+
+class WorkItemChanged(_Envelope):
+    kind: Literal["work_item.changed"] = "work_item.changed"
+    source: Literal["sidecar"] = "sidecar"
+    work_item_id: str = Field(min_length=1)
+    data: WorkItemChanges
+
+
+class SessionLaunching(_Envelope):
+    kind: Literal["session.launching"] = "session.launching"
+    data: SessionLaunchingData
+
+
+class SessionStarted(_Envelope):
+    kind: Literal["session.started"] = "session.started"
+    data: SessionStartedData
+
+
+class SessionTrustPending(_Envelope):
+    kind: Literal["session.trust_pending"] = "session.trust_pending"
+    data: SessionTrustPendingData = SessionTrustPendingData()
+
+
+class ConversationEnded(_Envelope):
+    kind: Literal["conversation.ended"] = "conversation.ended"
+    data: ReasonData
+
+
+class ConversationStarted(_Envelope):
+    kind: Literal["conversation.started"] = "conversation.started"
+    data: ConversationStartedData
+
+
+class SessionEnded(_Envelope):
+    kind: Literal["session.ended"] = "session.ended"
+    data: ReasonData
+
+
+class StopRequestedData(EventData):
+    attempt_id: str = Field(min_length=1, max_length=128)
+    how: Literal["now"] = "now"
+    interrupt_pending: bool = False
+
+
+StopReceiptOutcome = Literal[
+    "authorized", "force_authorized", "dispatched", "forced", "no_row", "dialog",
+    "unconfirmed", "awaiting_confirmation", "force_offered",
+]
+StopObservationOutcome = Literal[StopReceiptOutcome, "stopped"]
+
+
+class StopUpdatedData(EventData):
+    attempt_id: str = Field(min_length=1, max_length=128)
+    outcome: Literal["claimed", "force_claimed", "idle_observed"] | StopReceiptOutcome
+
+
+class StoppedData(EventData):
+    attempt_id: str = Field(min_length=1, max_length=128)
+    how: Literal["now", "force"]
+    turn_index: int | None = Field(default=None, ge=0)
+    #: A user's held prompt began a new turn as the key stopped the previous one.
+    next_prompt: bool = False
+    #: A late confirmation closes the recorded turn while a newer one is running.
+    preserve_current_turn: bool = False
+
+
+class StopRequested(_Envelope):
+    kind: Literal["stop.requested"] = "stop.requested"
+    source: Literal["window", "sidecar"]
+    data: StopRequestedData
+
+
+class StopUpdated(_Envelope):
+    kind: Literal["stop.updated"] = "stop.updated"
+    source: Literal["window", "sidecar"]
+    data: StopUpdatedData
+
+
+class Stopped(_Envelope):
+    kind: Literal["stopped"] = "stopped"
+    source: Literal["window", "sidecar"]
+    data: StoppedData
+
+
+class TurnStarted(_Envelope):
+    kind: Literal["turn.started"] = "turn.started"
+    data: TurnStartedData
+
+
+class TurnEnded(_Envelope):
+    kind: Literal["turn.ended"] = "turn.ended"
+    data: TurnEndedData
+
+
+class ToolUsed(_Envelope):
+    kind: Literal["tool.used"] = "tool.used"
+    data: ToolUsedData
+
+
+class AskOpened(_Envelope):
+    kind: Literal["ask.opened"] = "ask.opened"
+    data: AskOpenedData
+
+
+class AskSent(_Envelope):
+    kind: Literal["ask.sent"] = "ask.sent"
+    data: AskSentData
+
+
+class AskReturned(_Envelope):
+    kind: Literal["ask.returned"] = "ask.returned"
+    data: AskReturnedData
+
+
+class AskUpdated(_Envelope):
+    kind: Literal["ask.updated"] = "ask.updated"
+    data: AskUpdatedData
+
+
+class AskAnswered(_Envelope):
+    kind: Literal["ask.answered"] = "ask.answered"
+    data: AskAnsweredData
+
+
+class AskWithdrawn(_Envelope):
+    kind: Literal["ask.withdrawn"] = "ask.withdrawn"
+    data: AskWithdrawnData
+
+
+class AskExpired(_Envelope):
+    kind: Literal["ask.expired"] = "ask.expired"
+    data: AskExpiredData
+
+
+class LimitReached(_Envelope):
+    kind: Literal["limit.reached"] = "limit.reached"
+    data: LimitReachedData
+
+
+class LimitResumed(_Envelope):
+    kind: Literal["limit.resumed"] = "limit.resumed"
+    data: NoData = NoData()
+
+
+class LimitResumeNeeded(_Envelope):
+    kind: Literal["limit.resume_needed"] = "limit.resume_needed"
+    data: LimitResumeNeededData
+
+
+class WaitingUser(_Envelope):
+    kind: Literal["waiting.user"] = "waiting.user"
+    data: WaitingUserData = WaitingUserData()
+
+
+class WaitingOutside(_Envelope):
+    kind: Literal["waiting.outside"] = "waiting.outside"
+    data: WaitingOutsideData
+
+
+class WaitingCleared(_Envelope):
+    kind: Literal["waiting.cleared"] = "waiting.cleared"
+    data: WaitingClearedData
+
+
+class Interrupted(_Envelope):
+    kind: Literal["interrupted"] = "interrupted"
+    data: InterruptedData
+
+
+class Failed(_Envelope):
+    kind: Literal["failed"] = "failed"
+    data: FailedData
+
+
+class Compacted(_Envelope):
+    kind: Literal["compacted"] = "compacted"
+    data: CompactedData
+
+
+class SubagentStarted(_Envelope):
+    kind: Literal["subagent.started"] = "subagent.started"
+    data: SubagentStartedData
+
+
+class ModelChanged(_Envelope):
+    kind: Literal["model.changed"] = "model.changed"
+    data: ModelChangedData
+
+
+class EffortChanged(_Envelope):
+    kind: Literal["effort.changed"] = "effort.changed"
+    data: EffortChangedData
+
+
+class PermissionModeChanged(_Envelope):
+    kind: Literal["permission_mode.changed"] = "permission_mode.changed"
+    data: PermissionModeChangedData
+
+
+class ReportWritten(_Envelope):
+    kind: Literal["report.written"] = "report.written"
+    data: ReportWrittenData
+
+
+class TraySendChanged(_Envelope):
+    """A send's state changed. ``session_id`` names the send's recipient, the
+    page's writer, and ``work_item_id`` the page's work item."""
+
+    kind: Literal["tray_send.changed"] = "tray_send.changed"
+    data: TraySendChangedData
+
+
+class MailSent(_Envelope):
+    kind: Literal["mail.sent"] = "mail.sent"
+    data: MailSentData
+
+
+class MailRead(_Envelope):
+    kind: Literal["mail.read"] = "mail.read"
+    data: MailReadData
+
+
+class MemoryProposed(_Envelope):
+    kind: Literal["memory.proposed"] = "memory.proposed"
+    data: MemoryProposedData
+
+
+class MemoryDecision(_Envelope):
+    kind: Literal["memory.decision"] = "memory.decision"
+    data: RuleDecisionData
+
+
+class SecurityDenied(_Envelope):
+    kind: Literal["security.denied"] = "security.denied"
+    data: SecurityDeniedData
+
+
+class AdapterDegraded(_Envelope):
+    kind: Literal["adapter.degraded"] = "adapter.degraded"
+    data: AdapterDegradedData
+
+
+class PRStateData(EventData):
+    repo: str
+    number: int
+    branch: str
+    linked_by: PullRequestLink
+    state: PullRequestState
+    ci: PullRequestCI
+
+
+class CIStateData(EventData):
+    repo: str
+    number: int
+    state: Literal["pending", "passing", "failing"]
+    failing_checks: list[str]
+
+
+class PRState(_Envelope):
+    kind: Literal["pr.state"] = "pr.state"
+    source: Literal["pr_worker", "window"] = "pr_worker"
+    work_item_id: str
+    data: PRStateData
+
+
+class CIState(_Envelope):
+    kind: Literal["ci.state"] = "ci.state"
+    source: Literal["pr_worker"] = "pr_worker"
+    work_item_id: str
+    data: CIStateData
+
+
+class UsageRequest(_Envelope):
+    kind: Literal["usage.request"] = "usage.request"
+    data: RequestRecord
+
+    @model_validator(mode="after")
+    def _same_session(self) -> UsageRequest:
+        if self.session_id != self.data.session_id:
+            raise ValueError("usage and event must name the same session")
+        return self
+
+
+FactoryEvent = Annotated[
+    WorkItemCreated
+    | LibraryWatcherStopped
+    | WorkItemChanged
+    | SessionLaunching
+    | SessionStarted
+    | SessionTrustPending
+    | ConversationEnded
+    | ConversationStarted
+    | SessionEnded
+    | StopRequested
+    | StopUpdated
+    | Stopped
+    | TurnStarted
+    | TurnEnded
+    | ToolUsed
+    | AskOpened
+    | AskSent
+    | AskReturned
+    | AskUpdated
+    | AskAnswered
+    | AskWithdrawn
+    | AskExpired
+    | LimitReached
+    | LimitResumed
+    | LimitResumeNeeded
+    | WaitingUser
+    | WaitingOutside
+    | WaitingCleared
+    | Interrupted
+    | Failed
+    | Compacted
+    | SubagentStarted
+    | ModelChanged
+    | EffortChanged
+    | PermissionModeChanged
+    | ReportWritten
+    | TraySendChanged
+    | MailSent
+    | MailRead
+    | MemoryProposed
+    | MemoryDecision
+    | SecurityDenied
+    | AdapterDegraded
+    | PRState
+    | CIState
+    | UsageRequest,
+    Field(discriminator="kind"),
+]

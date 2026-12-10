@@ -1,0 +1,364 @@
+"""The durable ask record shared by Factory's adapters, broker and views."""
+
+from datetime import UTC, datetime
+from typing import Literal, Self, get_args
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+
+from cowork.coding.contracts import ReasoningEffort
+from cowork.factory.contract import ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness
+from cowork.factory.measurement_contracts import EventSource
+from cowork.factory.models import AskRow
+from cowork.factory.permission_contracts import AgentFolder, EnginePermission
+from cowork.factory.work_item_contracts import FlowAgent, WorkItemRepository, WorkKind
+
+Harness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
+#: The efforts each harness offers. A Codex engine's entry is None: it takes
+#: the levels its model advertises in MindsHub's model listing, such as
+#: ``none`` on some GPT models, so any effort of the ``ReasoningEffort`` shape
+#: fits it here, and the engine task's creation checks the level against that
+#: listing (``cowork.coding.reasoning.resolve_reasoning_effort``). Anton has
+#: no effort set in this build, so it takes none. Mirrored in cowork's
+#: harnessOffers (src/shared/factory-contract.ts), which parseAskProposal
+#: uses to refuse the same pairs.
+_HARNESS_EFFORTS: dict[Harness, frozenset[str] | None] = {
+    "claude_code": frozenset(get_args(ClaudeStartEffort)),
+    "codex_tab": frozenset(get_args(CodexEffort)),
+    "codex_engine": None,
+    "anton": frozenset(),
+}
+_REASONING_EFFORT: TypeAdapter[str] = TypeAdapter(ReasoningEffort)
+
+
+def harness_offers(*, harness: Harness, effort: str | None) -> bool:
+    """Whether ``harness`` offers ``effort``. No effort, the harness's own default, fits every harness."""
+    if effort is None:
+        return True
+    offered = _HARNESS_EFFORTS[harness]
+    if offered is not None:
+        return effort in offered
+    try:
+        _REASONING_EFFORT.validate_python(effort)
+    except ValidationError:
+        return False
+    return True
+
+
+AskKind = Literal[
+    "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
+    "rule_proposal", "work_item_change", "memory_change", "session_close",
+]
+#: Kinds that never hold their agent: it keeps working while they wait. A
+#: ``session_close`` is an agent's own request to end, which the user confirms
+#: or cancels in the Inbox (``cowork.factory.session_end``).
+NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
+MemorySlot = Literal["profile", "rules", "lessons"]
+MemoryScope = Literal["global", "project"]
+
+
+class Grant(BaseModel):
+    type: Literal["command", "file_write", "network", "mcp_tool", "other"]
+    tool_name: str | None = None
+    command: str | None = None
+    paths: list[str] = Field(default_factory=list)
+    hosts: list[str] = Field(default_factory=list)
+    remember: str | None = None
+
+
+class AskOption(BaseModel):
+    """One choice of a question: the label an answer names, and what the agent said picking it does."""
+
+    label: str
+    description: str | None = None
+    #: What the answer sends the agent for this choice, when it differs from the
+    #: label: an Anton option's ``value``, which its chat's answer route takes.
+    value: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AskQuestion(BaseModel):
+    text: str
+    options: list[AskOption] = Field(default_factory=list)
+    multi_select: bool = False
+    #: Whether a typed answer is allowed beside the options. A question with
+    #: options and ``is_other`` false takes one of its options only.
+    is_other: bool = True
+
+
+class ProposedPart(BaseModel):
+    label: str
+    behavior: str
+    low_hours: float = Field(ge=0)
+    high_hours: float = Field(ge=0)
+    repository_ids: list[str]
+    effort: str | None = None
+
+
+class Proposal(BaseModel):
+    flow_agent: FlowAgent
+    work_item_id: str | None = None
+    work_kind: WorkKind | None = None
+    start_line: str
+    harness: Harness
+    launch_mode: Literal["own_login", "mindshub"] | None = None
+    model: ModelId | None = None
+    #: An effort ``harness`` offers (``harness_offers``): a Codex engine's
+    #: proposal holds any level its model advertises, and every other
+    #: harness's holds one of its own set.
+    effort: ReasoningEffort | None = None
+    ultracode: bool = False
+    repositories: list[WorkItemRepository] = Field(default_factory=list)
+    branch: str | None = None
+    working_folder: str
+    recommendation: str | None = None
+    checks: list[str] = Field(default_factory=list)
+    #: The proposer's suggested picks, stored with the proposal. No card shows
+    #: them yet, and the card opens on ``harness``, ``model`` and ``effort``,
+    #: never on these.
+    recommended_harness: Harness | None = None
+    recommended_model: ModelId | None = None
+    recommended_effort: ClaudeStartEffort | CodexEffort | None = None
+    recommended_ultracode: bool | None = None
+    recommended_mode: Literal["manual", "auto"] | None = None
+    parts_requested: int | None = Field(default=None, ge=1)
+    part_label: str | None = None
+    #: The coordinator session whose ``session_propose`` opened the ask, and
+    #: its launch name, which the card shows as the proposer; None for every
+    #: other proposal. The ask never waits on that session.
+    proposed_by_session_id: str | None = None
+    proposed_by_name: str | None = None
+    #: The sidecar's own opening words of ``start_line`` on each harness the
+    #: card can pick, which name the agent's skills only where they reach. A
+    #: first agent's line is all the sidecar's words. When the user picks
+    #: another harness, the card puts that harness's words in place of the
+    #: shown harness's, so Start sends the line the agent gets. None for a
+    #: proposal whose line no pick changes, such as a coordinator's. Mirrored
+    #: in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+    start_line_heads: dict[StartHarness, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _effort_fits_the_harness(self) -> Self:
+        # The card reads the two together, so a pair it would refuse is refused when it is stored.
+        if not harness_offers(harness=self.harness, effort=self.effort):
+            raise ValueError("the proposal's harness offers no such effort")
+        return self
+
+
+class Handoff(BaseModel):
+    kind: Literal["next", "sign_off", "ended", "final", "plan"]
+    flow_agent: FlowAgent
+    report_written: bool
+    redo_of: str | None = None
+    report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class RuleItem(BaseModel):
+    slot: MemorySlot
+    text: str
+    rule_kind: Literal["always", "never", "when"] | None = None
+    decision: Literal["save", "edit", "drop"] | None = None
+    quote: str | None = None
+    quote_turn_id: str | None = None
+    quote_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    scope: MemoryScope
+    replaces: str | None = None
+    replaces_kind: Literal["always", "never", "when"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    learned_by_anton: bool = False
+
+
+class MemoryChange(BaseModel):
+    slot: MemorySlot
+    scope: Literal["global", "project", "managed"]
+    external_version_id: str
+    diff: str
+    initial_snapshot: bool = False
+    suspected_writer: str | None = None
+    changed_at: AwareDatetime | None = None
+    # The file is gone. Revert writes the comparison version back; Keep leaves it removed.
+    removed: bool = Field(default=False, exclude_if=lambda value: not value)
+    revert_pending: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _journal_state(cls, data):
+        if isinstance(data, dict) and data.get("pending_revert_at"):
+            return {**data, "revert_pending": True}
+        return data
+
+
+class WorkItemChange(BaseModel):
+    action: Literal["set_kind", "set_priority", "combine", "split"]
+    work_item_id: str
+    target_id: str | None = None
+    value: int | WorkKind | None = None
+    reason: str
+    selected: bool
+
+
+class AskOpening(BaseModel):
+    """Fields known at open. The event never carries the user's eventual answer."""
+
+    ask_id: str = Field(min_length=1)
+    kind: AskKind
+    session_id: str | None = None
+    work_item_id: str | None = None
+    harness: Harness | None = None
+    summary: str
+    grant: Grant | None = None
+    questions: list[AskQuestion] = Field(default_factory=list)
+    plan: str | None = None
+    parts: list[ProposedPart] = Field(default_factory=list)
+    draft_message: str | None = None
+    secret: bool = False
+    rules: list[RuleItem] = Field(default_factory=list)
+    messages_unchecked: bool = False
+    memory_change: MemoryChange | None = None
+    proposal: Proposal | None = None
+    handoff: Handoff | None = Field(default=None, exclude_if=lambda value: value is None)
+    changes: list[WorkItemChange] = Field(default_factory=list)
+    files: list[str] = Field(default_factory=list)
+    answerable_in: list[Literal["inbox", "tab"]]
+    opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    expires_at: AwareDatetime | None = None
+    expiry_effect: Literal["model_told", "deny", "tab_dialog", "no_answer"] | None = None
+    page_id: str | None = None
+    line: int | None = Field(default=None, ge=1)
+    item_key: str | None = None
+    conversation_id: str | None = None
+    question_id: str | None = None
+
+    @model_validator(mode="after")
+    def _library_item_has_a_location(self) -> Self:
+        if any(value is not None for value in (self.page_id, self.line, self.item_key)):
+            if self.kind != "question" or not self.page_id or not self.item_key:
+                raise ValueError("a Library question identifies its page and item key")
+        return self
+
+
+class AskOpenedData(AskOpening):
+    model_config = ConfigDict(frozen=True)
+    state: Literal["open"] = "open"
+    tool_name: str | None = None
+    tool_use_id: str | None = None
+    launch_failure_reason: str | None = None
+
+
+#: Why an ask went back to its Terminal: ``still_asks`` when Claude Code still
+#: showed its permission prompt after the window's allow
+#: (``cowork.factory.claude_agent_view``), and for that tool's later asks in
+#: the same session. Mirrored in cowork's
+#: src/renderer/cowork/factory/asks/types.ts (``ASK_TERMINAL_REASONS``).
+TerminalReason = Literal["still_asks"]
+
+
+class HookMatch(BaseModel):
+    """The private mark that binds a hook-owned ask to its Claude Code dialog,
+    stored as JSON in ``AskRow.hook_match``. Digests stand in for Claude Code's
+    own ids, and the public ``Ask`` carries none of it but ``terminal_reason``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    #: The seq of the launch whose hooks reported the dialog.
+    launch: int
+    conversation: str | None = None
+    prompt: str | None = None
+    form: str | None = None
+    #: The digest of the requested tool and its input, for a permission request.
+    input: str | None = None
+    #: The hook or notification that reported the dialog.
+    origin: str | None = None
+    tool: str | None = None
+    terminal_reason: TerminalReason | None = None
+    #: A generic permission notification also announced this dialog.
+    permission_notice: bool = False
+    #: A detailed report replaced the card's first, generic label.
+    enriched: bool = False
+    reported_tool_id: str | None = None
+    #: A subagent's or an in-process teammate's hook reported the dialog,
+    #: not the writer's own turn.
+    agent: bool = False
+    #: The digest of that agent's id.
+    agent_id: str | None = None
+    #: The user's Esc or Ctrl+C rejected the dialog or stopped its turn (an
+    #: Interrupt hook), so no key in the tab answered it.
+    interrupted: bool = False
+
+
+class Ask(AskOpening):
+    model_config = ConfigDict(from_attributes=True)
+    state: Literal["open", "answered", "answered_in_tab", "withdrawn", "expired"] = "open"
+    sent_at: AwareDatetime | None = None
+    answered_at: AwareDatetime | None = None
+    answered_in: Literal["inbox", "tab", "auto"] | None = None
+    decision: str | None = None
+    memory_level: Literal["normal", "warning", "critical"] | None = None
+    answer_chars: int | None = Field(default=None, ge=0)
+    answer_text: str | None = None
+    waited_seconds: float | None = Field(default=None, ge=0)
+    refused_at: AwareDatetime | None = None
+    launch_failure_reason: str | None = None
+    #: Read from the row's private hook mark (``terminal_reason``), never stored as its own column.
+    terminal_reason: TerminalReason | None = None
+
+    @model_validator(mode="after")
+    def _answer_text_belongs_to_a_library_item(self) -> Self:
+        if self.answer_text is not None and (
+            self.kind != "question" or not self.page_id or not self.item_key or self.secret
+        ):
+            raise ValueError("only a Library open item keeps its answer text")
+        return self
+
+
+class OpenAsk(Ask):
+    rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
+    opened_seq: int = 0
+    project_id: str
+    #: Who opened the ask: ``engine`` for a Codex engine's own approval or
+    #: question, ``mcp`` for an agent's ``ask_user`` call, and so on.
+    source: EventSource
+    agent_name: str | None
+    #: A Library page question's page title, for its card's "From the finding <title>" line; None for every other ask.
+    page_title: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    repeatedly_asking: bool
+    repeatedly_asking_until: AwareDatetime | None
+    queue_blocked: bool
+    #: When an ask in ``recent_expired_asks`` expired, or one in ``recent_restarted_asks`` was withdrawn; an open
+    #: ask sends none.
+    closed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Why an ask in ``recent_restarted_asks`` was withdrawn, the reason its ``ask.withdrawn`` event gives; every
+    #: other ask sends none.
+    withdrawal_reason: EngineWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
+    # A next-agent ask with a work item carries both of these, whatever its proposal's harness, since its card
+    # lets the user switch harness; ``cowork.factory.snapshot`` says when either is None.
+    #: The agent's setting on the Codex engine, from its Code Project's mode as the snapshot reads it. Its
+    #: ``skips_asks`` holds for a Codex engine run only, so Auto keys on the harness that will run, not on
+    #: this field being present. None for every other ask, and when the Project can't be read.
+    permission: EnginePermission | None = None
+    #: The folder the agent would work in first on Claude Code, for the desktop to read the Claude settings
+    #: there. None for every other ask, and when the sidecar can't name the folder: preparing it would refuse,
+    #: the repository has no checkout on this computer, or the Project can't be read.
+    agent_folder: AgentFolder | None = None
+
+
+def ask_row(*, ask: Ask, user_id: str, project_id: str, source: str) -> AskRow:
+    # JSON columns can hold nested dates (a proposal's repository). The
+    # actual timestamp columns must reach SQLAlchemy as aware datetimes.
+    dates = {"opened_at", "expires_at", "sent_at", "answered_at", "refused_at"}
+    return AskRow(
+        **ask.model_dump(mode="json", exclude=dates | {"terminal_reason"}),
+        **ask.model_dump(include=dates),
+        user_id=user_id, project_id=project_id, source=source,
+    )
+
+
+def terminal_reason(*, row: AskRow) -> TerminalReason | None:
+    """The reason the row's private hook mark gives for sending the ask back to its Terminal."""
+    return HookMatch.model_validate(row.hook_match).terminal_reason if row.hook_match is not None else None
+
+
+def ask_from_row(*, row: AskRow) -> Ask:
+    return Ask.model_validate(row).model_copy(update={"terminal_reason": terminal_reason(row=row)})
+
+
+def proposal_of(*, row: AskRow) -> Proposal | None:
+    """The stored proposal of a next-agent ask, read as its model; None for an ask that carries none."""
+    return None if row.proposal is None else Proposal.model_validate(row.proposal)

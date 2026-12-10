@@ -1,0 +1,283 @@
+"""Prepare the work item's actual branches through the desktop worktree routes."""
+
+import asyncio
+import threading
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from cowork.coding import skill_runtime
+from cowork.coding.project_models import RepositoryResource
+from cowork.factory.models import AskRow, FactoryWorkItemRow
+from cowork.factory.records import read_session_record
+from cowork.factory.work_item_contracts import work_item_row_id
+from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory import test_engine_launch, test_start_box
+from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _start_item
+from tests.factory.test_launch_go import WINDOW
+from tests.factory.test_start_box import PICK
+from tests.factory.test_worktrees import git, make_repository, worktree_list
+
+local_engine = test_engine_launch.local_engine
+api = test_start_box.api
+body = test_start_box.body
+ROUTE = "/api/v1/factory/worktrees"
+
+
+@pytest.mark.parametrize("failure", ["thread_start", "missing_starter"])
+async def test_engine_start_failure_after_binding_keeps_no_branch_assignment(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, failure,
+):
+    from tests.factory.test_handoff_engine_roles import PICK as engine_pick, prepare, start_engine
+
+    service, engine = local_engine
+    source = make_repository(tmp_path, "source")
+    add_work_item_project_resources(RepositoryResource(
+        id="source", name="source", source_url="https://github.com/example/source", local_path=str(source),
+        default_branch="staging",
+    ))
+    session_id = str(uuid4())
+    finished = threading.Event()
+    started = threading.Thread.start
+    def fail_start(thread):
+        if thread.name == f"coding-prepare-{session_id[:8]}":
+            finished.set()
+            raise RuntimeError("could not start preparation")
+        return started(thread)
+
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=engine_pick)).status_code == 200
+        assert (await prepare(client, card, session_id)).status_code == 200
+        if failure == "thread_start":
+            monkeypatch.setattr(threading.Thread, "start", fail_start)
+        else:
+            complete = service._prepare_and_start
+            def watch_preparation(*args, **kwargs):
+                try:
+                    return complete(*args, **kwargs)
+                finally:
+                    finished.set()
+            monkeypatch.setattr(service, "_prepare_and_start", watch_preparation)
+            monkeypatch.setattr(skill_runtime, "BUILTIN_SKILLS_DIR", tmp_path / "missing-starters")
+        go = await start_engine(client, card, session_id)
+        assert go.status_code == (409 if failure == "thread_start" else 200), go.text
+        assert await asyncio.to_thread(finished.wait, 30)
+        record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+        assert record and record.ended_at and record.confirmed_worktrees == []
+        assert not (await client.get(f"{ROUTE}/authority/{session_id}", headers=WINDOW)).json()["authorized"]
+        assert engine.configs == []
+
+
+async def test_old_writer_input_cannot_start_during_end_cleanup(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    from cowork.coding.contracts import SessionStatus
+    from cowork.factory import session_end
+    from cowork.factory.contract import SESSION_END_PATH
+    from tests.factory.test_handoff_engine_roles import PICK as engine_pick, prepare, start_engine
+    from tests.factory.test_launch_go import DESKTOP
+    from tests.support.coding.service_fakes import wait_for_status
+
+    service, _engine = local_engine
+    source = make_repository(tmp_path, "source")
+    add_work_item_project_resources(RepositoryResource(
+        id="source", name="source", source_url="https://github.com/example/source", local_path=str(source),
+        default_branch="staging",
+    ))
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=engine_pick)).status_code == 200
+        session_id = str(uuid4())
+        assert (await prepare(client, card, session_id)).status_code == 200
+        assert (await start_engine(client, card, session_id)).status_code == 200
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=20)
+        await asyncio.to_thread(service.engine_events.drain, session_id=session_id)
+        stopping, finish = threading.Event(), threading.Event()
+        stop = session_end._stop_engine_session
+        def slow_cleanup(**kwargs):
+            stopping.set()
+            assert finish.wait(20)
+            stop(**kwargs)
+        monkeypatch.setattr(session_end, "_stop_engine_session", slow_cleanup)
+        end = asyncio.create_task(client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP))
+        try:
+            assert await asyncio.to_thread(stopping.wait, 20)
+            denied = await client.post(f"/api/v1/coding/sessions/{session_id}/turns", headers=WINDOW,
+                                       json={"prompt": "Write after End"})
+            assert denied.status_code == 409, denied.text
+        finally:
+            finish.set()
+            assert (await end).status_code == 204
+
+
+async def test_second_repository_part_collision_rolls_back_only_this_preparation(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    repositories = {}
+    for name in ("api", "web"):
+        checkout = make_repository(tmp_path, name)
+        repositories[name] = checkout
+        add_work_item_project_resources(RepositoryResource(
+            id=name, name=name, source_url=f"https://github.com/example/{name}", local_path=str(checkout),
+            default_branch="staging",
+        ))
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        ask_id = await _gate(client, item_id)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id))
+            row.parts = [{"label": "a", "behavior": "Edit both", "repository_ids": ["api", "web"], "low_hours": 1,
+                          "high_hours": 2, "state": "running"}]
+            ask = db.get(AskRow, ask_id)
+            ask.proposal = {**ask.proposal, "part_label": "a"}
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=PICK, name="shared")).status_code == 200
+        opening = {"work_item_id": item_id, "flow_agent": "build", "ask_id": ask_id,
+                   "opened_seq": card.opened_seq, "part_label": "a"}
+        preview = await client.post(f"{ROUTE}/preview", headers=WINDOW, json=opening)
+        assert preview.status_code == 200 and preview.json()["ports"]
+        # The second repository has an unrelated local branch of that name.
+        git(repositories["web"], "branch", "shared-a", "main")
+        original = git(repositories["web"], "rev-parse", "shared-a")
+        before = {name: worktree_list(repo) for name, repo in repositories.items()}
+        denied = await client.post(ROUTE, headers=WINDOW, json={
+            **opening, "session_id": "part-a", "env": {}, "expected_holder_session_id": None,
+        })
+        assert (denied.status_code, denied.json()["error"]) == (422, "branch_taken")
+        assert {name: worktree_list(repo) for name, repo in repositories.items()} == before
+        assert git(repositories["api"], "branch", "--list", "shared-a") == ""
+        assert git(repositories["web"], "rev-parse", "shared-a") == original
+        for table in ("factory_branch_worktrees", "factory_branch_leases"):
+            assert factory_home.rows(sql=f"SELECT COUNT(*) FROM {table}") == [(0,)]
+        # The opening keeps the ports the user saw, unclaimed, for Retry.
+        assert factory_home.rows(sql="SELECT session_id FROM factory_worktree_ports") == [(None,)]
+        retried = await client.post(f"{ROUTE}/preview", headers=WINDOW, json=opening)
+        assert retried.json()["ports"] == preview.json()["ports"]
+        assert read_session_record(db_uri=factory_home.db_uri, session_id="part-a") is None
+
+
+@pytest.mark.parametrize("part_label", [None, "a"])
+async def test_branch_or_selected_part_is_prepared_once_and_persists_after_release(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, part_label,
+):
+    checkouts = {}
+    for name in ("api", "web"):
+        checkout = make_repository(tmp_path, name)
+        checkouts[name] = checkout
+        add_work_item_project_resources(RepositoryResource(
+            id=name, name=name, source_url=f"https://github.com/example/{name}", local_path=str(checkout), default_branch="staging",
+        ))
+    async with api as client:
+        item_id, _first = await _start_item(client, body, "feature")
+        ask_id = await _gate(client, item_id)
+        if part_label:
+            # Split planning supplies the persisted selection; this route runs only the selected part.
+            with write_transaction(db_uri=factory_home.db_uri) as db:
+                row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id))
+                row.parts = [{"label": "a", "behavior": "Edit the web", "repository_ids": ["web"], "low_hours": 1,
+                              "high_hours": 2, "state": "running"}]
+                ask = db.get(AskRow, ask_id)
+                ask.proposal = {**ask.proposal, "part_label": part_label}
+        card = _only_card(factory_home)
+        opening = {"ask_id": ask_id, "opened_seq": card.opened_seq, "work_item_id": item_id, "flow_agent": "build", "part_label": part_label}
+        preview = await client.post(f"{ROUTE}/preview", headers=WINDOW, json=opening)
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["holder_busy"] is False
+        assert (await _branch_start(client, card, pick=PICK, name="factory-test")).status_code == 200
+        request = {**opening, "session_id": "build-agent", "part_label": part_label, "env": {},
+                   "expected_holder_session_id": None}
+        answer = await client.post(ROUTE, headers=WINDOW, json=request)
+        assert answer.status_code == 200, answer.text
+        prepared = answer.json()
+        assert prepared["ports"] == preview.json()["ports"]
+        expected = "factory-test-a" if part_label else "factory-test"
+        assert {entry["resource_id"] for entry in prepared["worktrees"]} == ({"web"} if part_label else set(checkouts))
+        before = {}
+        for entry in prepared["worktrees"]:
+            path = Path(entry["path"])
+            assert git(path, "branch", "--show-current") == expected
+            assert git(path, "rev-parse", "HEAD") == git(checkouts[entry["resource_id"]], "rev-parse", "staging")
+            assert entry["reused"] is False
+            (path / "unstaged file").write_text("the next agent inherits this\n")
+            before[entry["resource_id"]] = path
+        retry = await client.post(ROUTE, headers=WINDOW, json=request)
+        assert retry.status_code == 200, retry.text
+        assert all(entry["reused"] and entry["uncommitted"] == ["unstaged file"] for entry in retry.json()["worktrees"])
+        assert retry.json()["ports"] == prepared["ports"]
+        entry = prepared["worktrees"][0]
+        remove = f"{ROUTE}/{entry['worktree_id']}"
+        assert (await client.delete(remove, headers=WINDOW)).status_code == 409
+        assert (await client.post(f"{ROUTE}/release", headers=WINDOW, json={"session_id": "build-agent"})).json() == {"removed": []}
+        for name, path in before.items():
+            assert any(entry.get("branch") == f"refs/heads/{expected}" for entry in worktree_list(checkouts[name]))
+            assert (path / "unstaged file").read_text() == "the next agent inherits this\n"
+        assert all(git(repo, "branch", "--show-current") == "main" for repo in checkouts.values())
+        if part_label:
+            assert git(checkouts["api"], "branch", "--list", expected) == ""
+            with read_transaction(db_uri=factory_home.db_uri) as db:
+                assert db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id)).parts[0]["branch"] == expected
+        reader = await client.post(ROUTE, headers=WINDOW, json={
+            "work_item_id": item_id, "session_id": "reader", "flow_agent": "answer", "env": {},
+        })
+        assert reader.status_code == 200, reader.text
+        for entry in reader.json()["worktrees"]:
+            path = Path(entry["path"])
+            assert git(path, "branch", "--show-current") == ""
+            assert git(path, "rev-parse", "HEAD") == git(checkouts[entry["resource_id"]], "rev-parse", "factory-test")
+        assert (await client.delete(remove, headers=WINDOW)).status_code == 200
+        assert not next(iter(before.values())).exists()
+        recreated = await client.post(ROUTE, headers=WINDOW, json=request)
+        assert recreated.status_code == 200, recreated.text
+        assert [folder["worktree_id"] for folder in recreated.json()["worktrees"]] == [
+            folder["worktree_id"] for folder in prepared["worktrees"]
+        ]
+
+
+async def test_parent_and_two_build_parts_keep_independent_holds_on_one_repository(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    repo = make_repository(tmp_path, "parser")
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser", local_path=str(repo), default_branch="staging",
+    ))
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        parent = _only_card(factory_home)
+        assert (await _branch_start(client, parent, pick=PICK, name="work-parts")).status_code == 200
+        request = {"ask_id": parent.ask_id, "opened_seq": parent.opened_seq, "work_item_id": item_id, "flow_agent": "build",
+                   "session_id": "parent-build", "env": {}, "expected_holder_session_id": None}
+        main = await client.post(ROUTE, headers=WINDOW, json=request)
+        assert main.status_code == 200, main.text
+
+        # Split planning owns opening the independent part proposals. Seed both
+        # approved rows while the parent still holds its worktree.
+        requests = []
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id))
+            row.parts = [{"label": label, "behavior": "Edit parser", "repository_ids": ["parser"],
+                          "low_hours": 1, "high_hours": 2, "state": "running"} for label in ("a", "b")]
+            template = db.get(AskRow, parent.ask_id).model_dump()
+            for offset, label in enumerate(("a", "b"), start=1):
+                ask_id, seq = f"part-{label}", parent.opened_seq + 100 + offset
+                db.add(AskRow.model_validate({**template, "ask_id": ask_id, "opened_seq": seq,
+                                              "proposal": {**template["proposal"], "part_label": label}}))
+                requests.append({**request, "ask_id": ask_id, "opened_seq": seq, "part_label": label,
+                                 "session_id": f"build-{label}"})
+        parts = await asyncio.gather(*(client.post(ROUTE, headers=WINDOW, json=part) for part in requests))
+        assert all(part.status_code == 200 for part in parts), [part.text for part in parts]
+        prepared = [response.json() for response in (main, *parts)]
+        paths = [Path(result["worktrees"][0]["path"]) for result in prepared]
+        assert len(set(paths)) == 3
+        assert [git(path, "branch", "--show-current") for path in paths] == ["work-parts", "work-parts-a", "work-parts-b"]
+        assert all(git(path, "rev-parse", "HEAD") == git(repo, "rev-parse", "work-parts") for path in paths)
+        assignments = [port for result in prepared for port in result["ports"].values()]
+        assert assignments and len(set(assignments)) == len(assignments)
+        checked_out = [entry["branch"] for entry in worktree_list(repo)]
+        assert sorted(checked_out) == sorted(f"refs/heads/{branch}" for branch in ("main", "work-parts", "work-parts-a", "work-parts-b"))

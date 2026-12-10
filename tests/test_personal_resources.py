@@ -114,6 +114,8 @@ def test_every_store_passed_to_a_scoped_root_has_a_resource():
 # unnoticed. Keyed by file for stability against line shifts.
 _ALLOWED_UNSCOPED_ROOT_READS: dict[str, str] = {
     "common/settings/app_settings.py": "defines the root_dir/vault_dir settings fields and their cowork_home() defaults",
+    "factory/worktrees.py": "agents' worktrees under the account's factory folder; each row that names one "
+    "lives in the active organization store",
     "harnesses/anton_harness/settings.py": "anton harness settings defaults under cowork_home()",
     "harnesses/anton_harness/harness.py": "cowork_home() for the turn scratch root, not a partitioned store",
     "harnesses/memory/layout.py": "the memory layout is scoped by GlobalMemoryStore, not here",
@@ -139,9 +141,12 @@ _ALLOWED_UNSCOPED_ROOT_READS: dict[str, str] = {
     "services/skills.py": "remove_project_memory_tiers walks the shared root with an O_NOFOLLOW guard",
     "api/v1/endpoints/settings.py": "cowork_home() for the .env a desktop setting writes",
     "coding/engines/codex.py": "the coding product's skill root; the proxy refuses coding on the shipped stack",
+    "coding/project_import.py": "first-launch import of the old single-user desktop catalogue; "
+    "org and trusted-identity deployments return before opening it",
     "coding/engines/codex_config.py": "the Mac sandbox protects the entire coding store and locates shared "
     "code-skills for legacy desktop sessions",
-    "coding/service.py": "the coding store is owner-checked and the proxy refuses coding on the shipped stack",
+    "common/paths.py": "desktop_coding_root: the coding store is owner-checked and the proxy refuses coding "
+    "on the shipped stack",
     "streaming/backend.py": "turn stream buffers are owner-checked, not a per-person filesystem store",
 }
 
@@ -201,7 +206,7 @@ def _files_with_unscoped_root_reads() -> set[str]:
 def test_no_store_root_is_read_unscoped_outside_the_allowlist():
     flagged = _files_with_unscoped_root_reads()
     # The scan sees the known intentional readers (so it isn't silently empty).
-    assert "coding/service.py" in flagged and "streaming/backend.py" in flagged
+    assert "common/paths.py" in flagged and "streaming/backend.py" in flagged
     unexplained = sorted(flagged - _ALLOWED_UNSCOPED_ROOT_READS.keys())
     assert unexplained == [], (
         "a store root is read without scoped_storage_root/scoped_user_storage_root; "

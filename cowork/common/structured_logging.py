@@ -35,6 +35,13 @@ EVENT_FIELDS = frozenset(
         "provider_error",
         "conversation_id",
         "project_id",
+        # Generated identifiers for a Library backfill or pending file write.
+        "work_item_id",
+        "page_id",
+        # A Library page's version (cowork.factory.library).
+        "version",
+        # Basename of a legacy Code project skipped by the desktop import.
+        "project_file",
         "schedule_id",
         "turn_id",
         # The turn whose saved question refused a stale start
@@ -120,6 +127,21 @@ EVENT_FIELDS = frozenset(
         # The .env names cowork.cli.main dropped because they spell a launch
         # environment name in another case, names only.
         "env_names",
+        # A factory session, and the event its session record failed to take
+        # (cowork.factory.records.update_session_records).
+        "session_id",
+        "seq",
+        "event_kind",
+        # How many of a session's events a records delete removed, beside its
+        # other rows in deleted_rows (cowork.factory.records_delete).
+        "deleted_events",
+        # The store a records marker belongs to, as its folder from the
+        # account root: "." or orgs/<organization id or bucket name>
+        # (cowork.factory.records_delete._store_folder).
+        "store_folder",
+        # A Factory ask whose stored deadline More time could not move
+        # (cowork.factory.ask_routes.more_time).
+        "ask_id",
     ]
 )
 HEALTH_PATHS = frozenset(

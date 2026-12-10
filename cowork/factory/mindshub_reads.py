@@ -1,0 +1,384 @@
+"""Read each MindsHub-served agent's MindsHub total after each turn end, and whenever it stops, hands off or ends.
+
+A trigger marks the agent's session due in the same write that records the
+trigger (``mark_read_due``, or ``mark_work_item_reads_due`` for every agent
+of a work item), so the mark commits with it and outlives a sidecar restart.
+The triggers are:
+
+- each turn end, so an agent that hands off and then sits idle, or one whose
+  hand-off is answered before its last reply ends, is read after that reply
+  (``cowork.factory.event_stream._append``);
+- the session entering ``stopped``, ``done``, ``failed`` or ``interrupted``:
+  End agent, Stop, Stop now, a process exit, and a turn that a quit or a
+  crash interrupted; and each ``session.ended``, ``failed`` or
+  ``interrupted`` event, which covers a harness whose events no session row
+  projects, such as Anton (``cowork.factory.event_stream._append``);
+- a hand-off ask for the agent (``cowork.factory.handoffs._open``);
+- the work item's PR outcome turning ``merged`` or ``abandoned``
+  (``cowork.factory.pr_records._project``);
+- the work item moving to ``done``, ``dropped`` or ``combined``
+  (``cowork.factory.work_items._changed``).
+
+When the worker starts, ``mark_unread_activity_due`` also marks every
+session whose latest activity no completed read covered, such as an agent
+that stopped while Cowork was quit.
+
+One worker, ``read_due_totals``, reads the marked sessions one at a time,
+``READ_DELAY`` after their latest mark, so the several triggers of one stop
+make one read and no two reads of a session overlap. Each stored read
+overwrites the last (``cowork.factory.mindshub_usage.store_mindshub_total``),
+so a resumed agent's total keeps counting. A read stores only while the mark
+it read is still the live one, so a mark that lands during the read, or a
+records delete (``number_past_deleted_mark``), leaves it nothing to store.
+"""
+
+import asyncio
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
+
+from pydantic import ValidationError
+from sqlmodel import Session, col, select
+
+from cowork.factory.events import LaunchPick, LaunchMode
+from cowork.factory.mindshub_usage import (
+    EngineInferenceCredential,
+    MindshubTotal,
+    MindshubUsageUnavailable,
+    StoreOutcome,
+    engine_inference_credential,
+    engine_langfuse_ids,
+    mindshub_total_missing,
+    read_mindshub_total,
+    store_mindshub_total,
+)
+from cowork.factory.models import FactoryMindshubRead, FactorySessionRecordRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.write_path import read_transaction, write_transaction
+
+logger = logging.getLogger(__name__)
+
+#: How long a read waits after its latest mark. MindsHub prices a request
+#: only once its usage report reaches auth, and a stop often comes with a
+#: second trigger a moment later.
+READ_DELAY = timedelta(seconds=30)
+#: The wait before the first retry of a read; each later retry doubles it.
+RETRY_DELAY = timedelta(seconds=30)
+#: Reads per mark, counting every try since the mark, before a failing read
+#: gives up until ``mark_unread_activity_due`` marks it again at the next start.
+MAX_ATTEMPTS = 6
+#: Reads per mark, counting every try since the mark, before a read that left
+#: requests unpriced or kept a priced total stops trying. MindsHub's answer
+#: doesn't say whether a price is late or missing, so a few tries cover a late
+#: usage report without retrying a model that has no price every 30 seconds.
+#: The activity then stays uncovered, so the next start reads it again.
+UNPRICED_ATTEMPTS = 3
+#: The longest the worker sleeps with nothing due, or while no MindsHub key is set.
+IDLE_WAIT_S = 60.0
+#: The worker's wait after its start sweep or a read raised, before it tries again.
+ERROR_WAIT_S = 5.0
+
+
+@dataclass(frozen=True)
+class MindshubSource:
+    """How to tell that MindsHub served an agent, and the Langfuse ids its requests carried."""
+
+    served: Callable[[FactorySessionRecordRow], bool]
+    ids: Callable[[Session, FactorySessionRecordRow], list[str]]
+
+
+def _launch_mode(*, record: FactorySessionRecordRow) -> LaunchMode | None:
+    # Triggers run inside their event's write, so a launch this version can't
+    # parse counts as not MindsHub-served rather than failing that write. The
+    # warning repeats at each of that agent's turn ends and at each start's sweep.
+    try:
+        return LaunchPick.model_validate(record.launch).launched.launch_mode
+    except ValidationError:
+        logger.warning("factory_mindshub_launch_unreadable", extra={"session_id": record.session_id})
+        return None
+
+
+def _engine_ids(session: Session, record: FactorySessionRecordRow) -> list[str]:
+    return engine_langfuse_ids(session=session, session_id=record.session_id)
+
+
+def _no_recorded_ids(session: Session, record: FactorySessionRecordRow) -> list[str]:
+    # A MindsHub tab's requests don't record the id they send MindsHub yet,
+    # so its read finds no id and sends nothing.
+    return []
+
+
+#: Each MindsHub-served harness, by ``FactorySessionRecordRow.agent``. Codex
+#: engine agents always run on MindsHub. A Claude Code tab does on the
+#: "Claude · MindsHub" launch only. Anton is absent: Factory starts no Anton
+#: agent and records no MindsHub-or-key choice for one, so a key-paid Anton
+#: agent is never read. A Codex tab always runs on the user's own sign-in, so
+#: it is absent too.
+MINDSHUB_SOURCES: dict[str, MindshubSource] = {
+    "codex_engine": MindshubSource(served=lambda record: True, ids=_engine_ids),
+    "claude_code": MindshubSource(served=lambda record: _launch_mode(record=record) == "mindshub", ids=_no_recorded_ids),
+}
+
+
+def _source(*, record: FactorySessionRecordRow | None) -> MindshubSource | None:
+    if record is None:
+        return None
+    source = MINDSHUB_SOURCES.get(record.agent)
+    return source if source is not None and source.served(record) else None
+
+
+def _mark(*, session: Session, session_id: str, now: datetime) -> None:
+    mark = session.get(FactoryMindshubRead, session_id)
+    if mark is None:
+        mark = FactoryMindshubRead(session_id=session_id)
+        session.add(mark)
+    mark.due_at = now + READ_DELAY
+    mark.mark_seq += 1
+    mark.attempts = 0
+
+
+def mark_read_due(*, session: Session, session_id: str, now: datetime | None = None) -> bool:
+    """Mark one session's MindsHub total due, in the caller's write. False when MindsHub didn't serve it."""
+    if _source(record=session.get(FactorySessionRecordRow, session_id)) is None:
+        return False
+    _mark(session=session, session_id=session_id, now=now or datetime.now(UTC))
+    return True
+
+
+def mark_work_item_reads_due(*, session: Session, work_item_id: str, now: datetime | None = None) -> int:
+    """Mark every MindsHub-served session of a work item due, in the caller's write. Returns how many."""
+    at = now or datetime.now(UTC)
+    records = session.exec(
+        select(FactorySessionRecordRow).where(FactorySessionRecordRow.work_item_id == work_item_id)
+    ).all()
+    marked = 0
+    for record in records:
+        if _source(record=record) is not None:
+            _mark(session=session, session_id=record.session_id, now=at)
+            marked += 1
+    return marked
+
+
+def number_past_deleted_mark(*, session: Session, session_id: str, deleted_mark_seq: int) -> None:
+    """Give a reseeded session record a mark numbered past the one a records delete took, in the delete's write.
+
+    A read on the wire holds its mark's number, and it stores its total and
+    clears the mark only while that number is the live one
+    (``read_next_due``). The delete takes the mark with the session record
+    and seeds an empty record (``cowork.factory.records_delete``), so a row
+    numbered from 0 again would let a later mark take the read's number, and
+    that read would store the deleted requests' total on the seeded run
+    rollup. Numbered past the deleted mark, the row and every later mark keep
+    such a read from storing. The row holds no read due, so the agent's next
+    trigger, or the next start's sweep, marks it.
+    """
+    session.add(FactoryMindshubRead(session_id=session_id, mark_seq=deleted_mark_seq + 1))
+
+
+def _unread(*, record: FactorySessionRecordRow, mark: FactoryMindshubRead | None) -> bool:
+    if _source(record=record) is None:
+        return False
+    return mark is None or (mark.due_at is None and mark.read_activity_at != record.last_activity_at)
+
+
+def mark_unread_activity_due(*, db_uri: str, now: datetime | None = None) -> int:
+    """Mark each MindsHub-served session whose latest activity no completed read covered. Returns how many.
+
+    A read covers the activity it saw when it gets an answer for every id
+    with every request priced, finds no id to read, or finds no run rollup.
+    An answer of 404 for every id covers it only once a total is stored,
+    since the read's key may belong to another organization than the
+    agent's. A read that failed (``MAX_ATTEMPTS``), or that left requests
+    unpriced or kept a priced total (``UNPRICED_ATTEMPTS``), leaves the
+    activity uncovered once its tries run out, so the next start tries again.
+    A session already due keeps its mark.
+    """
+    at = now or datetime.now(UTC)
+
+    def candidates(session: Session) -> list[str]:
+        rows = session.exec(
+            select(FactorySessionRecordRow, FactoryMindshubRead)
+            .join(FactoryMindshubRead, col(FactoryMindshubRead.session_id) == col(FactorySessionRecordRow.session_id),
+                  isouter=True)
+            .where(col(FactorySessionRecordRow.agent).in_(list(MINDSHUB_SOURCES)))
+        ).all()
+        return [record.session_id for record, mark in rows if _unread(record=record, mark=mark)]
+
+    with read_transaction(db_uri=db_uri) as session:
+        found = candidates(session)
+    if not found:
+        return 0
+    marked = 0
+    with write_transaction(db_uri=db_uri) as session:
+        for session_id in found:
+            # Read again under the writer's lock: a trigger may have marked it since.
+            record = session.get(FactorySessionRecordRow, session_id)
+            if record is not None and _unread(record=record, mark=session.get(FactoryMindshubRead, session_id)):
+                _mark(session=session, session_id=session_id, now=at)
+                marked += 1
+    return marked
+
+
+class NextRead(NamedTuple):
+    """How long the worker may sleep, and whether a Factory commit wakes it sooner."""
+
+    wait_s: float
+    #: False while no MindsHub key is set: no Factory commit brings the key.
+    wake_on_commit: bool = True
+
+
+class _DueRead(NamedTuple):
+    session_id: str
+    mark_seq: int
+    activity_at: datetime
+    #: None when MindsHub didn't serve the session, so there is nothing to read,
+    #: and when the ids lookup raised, which counts as a failed try.
+    ids: list[str] | None
+
+
+class _ReadResult(NamedTuple):
+    total: MindshubTotal | None
+    #: Every failure counts as one try.
+    failed: bool
+
+
+def _retry_at(*, attempts: int, limit: int, now: datetime) -> datetime | None:
+    return now + RETRY_DELAY * 2 ** (attempts - 1) if attempts < limit else None
+
+
+def _read(*, due: _DueRead, credential: EngineInferenceCredential | None) -> _ReadResult:
+    """The read's total, and whether it failed."""
+    if not due.ids:
+        return _ReadResult(total=None, failed=False)
+    try:
+        if credential is None:
+            raise MindshubUsageUnavailable("no MindsHub key")
+        total = read_mindshub_total(minds_url=credential.minds_url, langfuse_ids=due.ids, api_key=credential.api_key)
+        return _ReadResult(total=total, failed=False)
+    except MindshubUsageUnavailable as error:
+        logger.warning("factory_mindshub_usage_unavailable", extra={"session_id": due.session_id, "reason": str(error)})
+    except Exception:
+        logger.exception("factory_mindshub_read_failed", extra={"session_id": due.session_id})
+    return _ReadResult(total=None, failed=True)
+
+
+def _settle(*, mark: FactoryMindshubRead, due: _DueRead, total: MindshubTotal | None,
+            outcome: StoreOutcome | None, failed: bool, uncovered: bool, now: datetime) -> None:
+    """Clear the mark after a completed read, or set its next try.
+
+    ``uncovered`` is a completed read that still leaves the activity for the
+    next start, such as a 404 for every id while no total is stored.
+    """
+    if failed:
+        limit = MAX_ATTEMPTS
+    elif outcome == "kept" or (total is not None and total.unpriced_requests > 0):
+        limit = UNPRICED_ATTEMPTS
+    else:
+        mark.due_at = None
+        mark.attempts = 0
+        mark.read_activity_at = None if uncovered else due.activity_at
+        return
+    mark.attempts += 1
+    mark.due_at = _retry_at(attempts=mark.attempts, limit=limit, now=now)
+    if mark.due_at is None:
+        # Out of tries: leave the activity uncovered, so the next start's
+        # mark_unread_activity_due marks it again. MindsHub can price a
+        # request after the tries end, and a failure can pass.
+        mark.read_activity_at = None
+
+
+def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
+    """Read the earliest due session's MindsHub total and store it.
+
+    Returns how long the worker may sleep: 0 after a read, since another may
+    be due, else the time to the next due mark, at most ``IDLE_WAIT_S``.
+    While no MindsHub key is set, reads wait and the answer's
+    ``wake_on_commit`` is False. A failing read gets up to ``MAX_ATTEMPTS``
+    tries per mark. A read that leaves requests unpriced, or whose figures
+    ``store_mindshub_total`` kept, gets up to ``UNPRICED_ATTEMPTS`` tries per
+    mark. Both limits count every try since the mark. The read stores its
+    total and settles its mark only while its mark is still the live one, in
+    the same write: a newer mark that lands during the read keeps the session
+    due for the newer mark's read, and a records delete during the read leaves
+    no mark with the read's number (``number_past_deleted_mark``).
+    """
+    at = now or datetime.now(UTC)
+    with read_transaction(db_uri=db_uri) as session:
+        mark = session.exec(
+            select(FactoryMindshubRead).where(col(FactoryMindshubRead.due_at).is_not(None))
+            .order_by(col(FactoryMindshubRead.due_at)).limit(1)
+        ).first()
+        if mark is None or mark.due_at is None:
+            return NextRead(IDLE_WAIT_S)
+        if mark.due_at > at:
+            return NextRead(min((mark.due_at - at).total_seconds(), IDLE_WAIT_S))
+        record = session.get(FactorySessionRecordRow, mark.session_id)
+        source = _source(record=record)
+        # Read once, and only for a due read: settings load fresh on each call.
+        # The wait below and the read then use the same key.
+        credential = engine_inference_credential() if source is not None else None
+        if source is not None and credential is None:
+            # A read with ids can't run without the key, so the whole queue
+            # waits for it rather than spending tries; a mark with no ids waits too.
+            return NextRead(IDLE_WAIT_S, wake_on_commit=False)
+        ids: list[str] | None = None
+        lookup_failed = False
+        if source is not None and record is not None:
+            try:
+                ids = source.ids(session, record)
+            except Exception:
+                logger.exception("factory_mindshub_ids_failed", extra={"session_id": mark.session_id})
+                lookup_failed = True
+        due = _DueRead(
+            session_id=mark.session_id, mark_seq=mark.mark_seq,
+            activity_at=record.last_activity_at if record is not None else at, ids=ids,
+        )
+    total, failed = _read(due=due, credential=credential)
+    failed = failed or lookup_failed
+    retry_from = now or datetime.now(UTC)
+    outcome: StoreOutcome | None = None
+    with write_transaction(db_uri=db_uri) as session:
+        mark = session.get(FactoryMindshubRead, due.session_id)
+        if mark is None or mark.mark_seq != due.mark_seq:
+            # A newer mark landed during the read, and its own read follows, or
+            # a records delete took the mark with the figures the read summed.
+            return NextRead(0.0)
+        if total is not None:
+            outcome = store_mindshub_total(session=session, session_id=due.session_id, total=total)
+        uncovered = (
+            not failed and total is None and bool(due.ids)
+            and mindshub_total_missing(session=session, session_id=due.session_id)
+        )
+        _settle(mark=mark, due=due, total=total, outcome=outcome, failed=failed, uncovered=uncovered, now=retry_from)
+    return NextRead(0.0)
+
+
+async def read_due_totals(*, db_uri: str) -> None:
+    """Mark unread activity once, then read marked sessions until canceled.
+
+    A trigger's ``notifier_for(...).publish()`` wakes the worker. A mark that
+    comes with no publish, such as a PR outcome with no new PR event, is seen
+    within ``IDLE_WAIT_S``. While no MindsHub key is set the worker sleeps
+    the full ``IDLE_WAIT_S`` whatever commits, since a key push is no Factory
+    commit, so reads resume within that long of the key's arrival. A start
+    sweep that fails, such as one that waited too long for the write lock, is
+    retried after ``ERROR_WAIT_S``, as a read that raises is.
+    """
+    swept = False
+    async with notifier_for(db_uri=db_uri).subscribe() as wake:
+        while True:
+            wake.clear()
+            try:
+                if not swept:
+                    await asyncio.to_thread(mark_unread_activity_due, db_uri=db_uri)
+                    swept = True
+                next_read = await asyncio.to_thread(read_next_due, db_uri=db_uri)
+                if next_read.wait_s > 0 and next_read.wake_on_commit:
+                    await wake.wait(timeout=next_read.wait_s)
+                elif next_read.wait_s > 0:
+                    await asyncio.sleep(next_read.wait_s)
+            except Exception:
+                logger.exception("Factory MindsHub worker failed; retrying in five seconds")
+                await asyncio.sleep(ERROR_WAIT_S)

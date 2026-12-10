@@ -5,12 +5,15 @@ import logging
 import threading
 import uuid
 from collections.abc import Iterable
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from typing import NamedTuple
 
 from cowork.coding.commands import CommandIntent
 from cowork.coding.connector_capabilities import ConnectorCapability
 from cowork.coding.context import message_attachments, require_attachments_exist, validate_references
 from cowork.coding.contracts import (
+    STOPPING_TASK,
     CodingEvent,
     CodingSession,
     EventType,
@@ -20,14 +23,20 @@ from cowork.coding.contracts import (
     SessionStatus,
     TaskCapability,
     WorkspaceMode,
+    utc_now,
 )
-from cowork.coding.control_errors import StateConflict
+from cowork.coding.control_errors import StateConflict, UnconfirmedCancellation
 from cowork.coding.control_models import TERMINAL_RUN_STATUSES, RunStatus, RuntimeCommand, RuntimeEvent, TaskRun
 from cowork.coding.engines.base import EngineCredentials, EngineInputReference, EngineSession
+from cowork.coding.project_activity import project_activity
 from cowork.coding.reasoning import ModelLevels
-from cowork.coding.session_factory import PendingLocalSession
+from cowork.coding.session_factory import FactoryTaskWorkspace, PendingLocalSession
 from cowork.coding.turns import RunningTurn, fail_turn, mark_running
 from cowork.coding.workspace import WorkspaceError
+from cowork.factory.input_contracts import EngineSubmission
+from cowork.factory.engine_branch_use import guard_engine_operation
+from cowork.factory.prompt_origins import save_engine_input
+from cowork.factory.records import count_engine_steer
 from cowork.services.skills import CodeSkillService
 
 
@@ -38,6 +47,21 @@ IN_PLACE_BUSY = (
     "Another task is working in this folder. Wait for it to finish, or choose Worktree to run them side by side"
 )
 FOLDER_BEING_UPDATED = "Another task is changing files in this folder. Try again when it finishes"
+
+
+class FolderBusy(RuntimeError):
+    """Another task holds a folder this task would work in; the message says which kind of hold."""
+
+
+class StoppedTurn(NamedTuple):
+    """What a Stop left: the task as it read after the Stop, and whether the turn ended under the Stop's reservation."""
+
+    session: CodingSession
+    #: Only a Stop that names its engine turn holds the task until the engine confirms the interrupt. True when the
+    #: turn ended under that reservation and no app shutdown ended it. The reservation refused the mode change a
+    #: Factory writer's turn end makes, so the cancel route reconciles the writer after its response
+    #: (``cowork.api.v1.endpoints.coding.cancel``).
+    turn_ended_under_stop: bool
 
 
 def _overlaps(left: Iterable[Path], right: Iterable[Path]) -> bool:
@@ -67,6 +91,8 @@ class CodingTurnOperations:
         default_model: str,
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
+        *,
+        factory_workspace: FactoryTaskWorkspace | None = None,
     ) -> CodingSession:
         """Record a task and return it; a local task prepares in the background."""
 
@@ -74,15 +100,23 @@ class CodingTurnOperations:
             with self._lock:
                 return self._shared_folder_conflict("", roots) is not None
 
-        begun = self.session_factory.begin(
-            request,
-            credentials,
-            default_engine,
-            default_model,
-            code_skills,
-            model_levels=model_levels,
-            folder_busy=folder_busy,
-        )
+        # Resolve aliases before reserving; begin re-reads the live setup under the
+        # reservation, then persists the task before releasing it.
+        admission = nullcontext()
+        if request.project_id:
+            canonical_id = self.project_store.canonical_id(request.project_id)
+            admission = project_activity(canonical_id, deleting=False)
+        with admission:
+            begun = self.session_factory.begin(
+                request,
+                credentials,
+                default_engine,
+                default_model,
+                code_skills,
+                model_levels=model_levels,
+                folder_busy=folder_busy,
+                factory_workspace=factory_workspace,
+            )
         if isinstance(begun, CodingSession):
             intent = self._validated_command_intent(begun, request.prompt, request.attachments)
             self.remote.queue_turn(begun, request.prompt, request.attachments, intent)
@@ -90,11 +124,14 @@ class CodingTurnOperations:
         try:
             self._validated_command_intent(self.get_session(begun.session_id), request.prompt, request.attachments)
             require_attachments_exist(request.attachments)
-            in_place_roots = (
-                self.session_factory.in_place_roots(begun.project, request.resource_ids, request.path)
-                if begun.workspace_mode == WorkspaceMode.in_place
-                else set()
-            )
+            if factory_workspace is not None:
+                in_place_roots = {Path(folder.workspace_path) for folder in factory_workspace.folders}
+            else:
+                in_place_roots = (
+                    self.session_factory.in_place_roots(begun.project, request.resource_ids, request.path)
+                    if begun.workspace_mode == WorkspaceMode.in_place
+                    else set()
+                )
             thread = threading.Thread(
                 target=self._prepare_and_start,
                 args=(begun, credentials),
@@ -104,12 +141,19 @@ class CodingTurnOperations:
             with self._lock:
                 busy = self._shared_folder_conflict(begun.session_id, in_place_roots)
                 if busy:
-                    raise RuntimeError(busy)
+                    raise FolderBusy(busy)
                 self._running[begun.session_id] = RunningTurn(engine=None, turn_id="", thread=thread, preparing=True)
+            if factory_workspace is not None:
+                # The prompt is stored. Commit its Factory identity before the
+                # preparation thread or the engine may run.
+                factory_workspace.before_start()
             thread.start()
         except Exception:
             with self._lock:
                 self._running.pop(begun.session_id, None)
+            if factory_workspace is not None:
+                # Reopen a bound launch before removing its durable recovery record.
+                factory_workspace.start_failed()
             self.session_factory.abandon(begun)
             raise
         return self.get_session(begun.session_id)
@@ -137,7 +181,15 @@ class CodingTurnOperations:
                 # after this removal (including partial preparation failures).
                 self._discard_deleted_recovery(session_id)
                 return
+            if preparing is not None and preparing.interruption_requested:
+                return
             logger.warning("Coding task %s could not prepare its workspace", session_id, exc_info=True)
+            # Reopen the approved Factory ask before a terminal Code event can
+            # end its launch. Workspace cleanup runs outside the Code lock.
+            if pending.factory_workspace is not None and self._discard_unprepared_factory_start(
+                pending.control_snapshot.run,
+            ):
+                return
             message = f"The task workspace could not be prepared: {exc}"
             self._emit(
                 session_id,
@@ -148,29 +200,40 @@ class CodingTurnOperations:
         # Setup commands may have written into the workspace since it was
         # first published.
         self.workspace_usage.invalidate()
-        with self._lock:
-            preparing = self._running.pop(session_id, None)
-            if preparing is not None and deleted():
-                try:
-                    self.session_factory.release(prepared, request)
-                finally:
-                    self._discard_deleted_recovery(session_id)
-                return
-            if preparing is None or preparing.cancel_requested:
-                self._emit(
-                    session_id,
-                    CodingEvent(
-                        type=EventType.session,
-                        title="Task stopped",
-                        text="Stopped before the agent started.",
-                        phase="completed",
-                    ),
-                    lambda current: fail_turn(current, True, ""),
-                )
-                return
-            self.store.update_session(session_id, _await_first_turn)
+        with ExitStack() as reservation:
             try:
-                self._submit_turn(session_id, request.prompt, credentials, request.attachments, announced=True)
+                with self._lock:
+                    preparing = self._running.pop(session_id, None)
+                    if preparing is not None and deleted():
+                        try:
+                            self.session_factory.release(prepared, request)
+                        finally:
+                            self._discard_deleted_recovery(session_id)
+                        return
+                    if preparing is not None and preparing.interruption_requested:
+                        return
+                    if preparing is None or preparing.cancel_requested:
+                        self._emit(
+                            session_id,
+                            CodingEvent(
+                                type=EventType.session,
+                                title="Task stopped",
+                                text="Stopped before the agent started.",
+                                phase="completed",
+                            ),
+                            lambda current: fail_turn(current, True, ""),
+                        )
+                        return
+                    self.store.update_session(session_id, _await_first_turn)
+                    if not CommandIntent.parse(request.prompt).runs_immediately:
+                        self._submit_turn(session_id, request.prompt, credentials, request.attachments, announced=True)
+                        self._running[session_id].pending_steers.extend(preparing.pending_steers)
+                        return
+                    reservation.enter_context(self._maintenance_session(session_id, IN_PLACE_BUSY))
+                # Opening a runtime may take the Factory writer. Keep the
+                # folder reservation, but release the global Code lock.
+                self._submit_turn(session_id, request.prompt, credentials, request.attachments,
+                                  announced=True, maintenance_reserved=True)
             except Exception as exc:
                 logger.warning("Coding task %s could not start its first turn", session_id, exc_info=True)
                 message = str(exc)
@@ -180,16 +243,20 @@ class CodingTurnOperations:
                     lambda current: fail_turn(current, False, message),
                 )
                 return
-            started = self._running.get(session_id)
-            if started is not None:
-                # Instructions sent while the workspace was preparing reach the
-                # first turn as soon as it is ready for steering.
-                started.pending_steers.extend(preparing.pending_steers)
-                return
-            # A first prompt such as /status runs at once and starts no turn,
-            # so work sent while the task prepared would wait for one forever.
+
+            # An immediate first command starts no turn to service pending work.
             try:
-                self._start_waiting_work(session_id, credentials, preparing.pending_steers)
+                if not preparing.pending_steers:
+                    self._run_reserved_queue(session_id, credentials)
+                    return
+                (prompt, attachments, origin), *rest = preparing.pending_steers
+                with self._lock:
+                    reservation.close()
+                    self._submit_turn(
+                        session_id, prompt, credentials,
+                        [InputReference(**dataclasses.asdict(item)) for item in attachments], announced=True, factory_input=origin,
+                    )
+                    self._running[session_id].pending_steers.extend(rest)
             except Exception as exc:
                 logger.warning("Coding task %s could not start its waiting work", session_id, exc_info=True)
                 self._emit(
@@ -197,36 +264,13 @@ class CodingTurnOperations:
                     CodingEvent(type=EventType.error, title="Follow-up did not start", text=str(exc), phase="failed"),
                 )
 
-    def _start_waiting_work(
-        self,
-        session_id: str,
-        credentials: EngineCredentials,
-        steers: list[tuple[str, tuple[EngineInputReference, ...]]],
-    ) -> None:
-        if not steers:
-            if self.get_session(session_id).queued_instructions:
-                self.run_next_queued(session_id, credentials)
-            return
-        # The first follow-up becomes the turn, and the rest steer it. Each is
-        # already in the timeline as a follow-up.
-        (prompt, attachments), *rest = steers
-        self._submit_turn(
-            session_id,
-            prompt,
-            credentials,
-            [InputReference(**dataclasses.asdict(item)) for item in attachments],
-            announced=True,
-        )
-        started = self._running.get(session_id)
-        if started is not None:
-            started.pending_steers.extend(rest)
-
     def submit_turn(
         self,
         session_id: str,
         prompt: str,
         credentials: EngineCredentials,
         attachments: list[InputReference] | tuple[InputReference, ...] = (),
+        *, factory_input: EngineSubmission | None = None,
     ) -> CodingSession:
         session = self.get_session(session_id)
         if self._is_remote(session):
@@ -234,7 +278,7 @@ class CodingTurnOperations:
             if not intent.runs_immediately:
                 session = self._continue_completed_task(session)
             return self.remote.queue_turn(session, prompt, attachments, intent)
-        return self._submit_turn(session_id, prompt, credentials, attachments, continue_completed=True)
+        return self._submit_turn(session_id, prompt, credentials, attachments, continue_completed=True, factory_input=factory_input)
 
     def _continue_completed_task(self, session: CodingSession) -> CodingSession:
         if not session.run_id:
@@ -322,6 +366,8 @@ class CodingTurnOperations:
             return {Path(session.workspace_path).resolve()}
         # Still preparing: its folders resolve to the repositories its
         # workspaces will be.
+        if session.factory_owned:
+            return {Path(path).resolve() for path in (session.source_path, *session.additional_dirs) if path}
         project = self.projects.get(session.project_id) if session.project_id else None
         resource_ids = None if session.scope_all_project_resources else session.resource_ids
         return {root.resolve() for root in self.session_factory.in_place_roots(project, resource_ids, session.source_path)}
@@ -332,6 +378,7 @@ class CodingTurnOperations:
     def runtime_connector_capabilities(self, session: CodingSession) -> list[ConnectorCapability]:
         return self.remote.connector_capabilities(session)
 
+    @guard_engine_operation
     def _submit_turn(
         self,
         session_id: str,
@@ -342,13 +389,16 @@ class CodingTurnOperations:
         maintenance_reserved: bool = False,
         continue_completed: bool = False,
         announced: bool = False,
+        factory_input: EngineSubmission | None = None,
     ) -> CodingSession:
         """Validate and launch one turn, optionally inside a service reservation.
 
         ``announced`` means the prompt is already in the timeline, as it is for
         a new task's first turn.
         """
-        intent = self._validated_command_intent(self.get_session(session_id), prompt, attachments)
+        self._refuse_deleted_engine_thread(session_id)
+        requested = self.get_session(session_id)
+        intent = self._validated_command_intent(requested, prompt, attachments)
         # Reject invalid commands before rebuilding a released workspace.
         self.ensure_workspace(session_id, reserved=maintenance_reserved)
         if intent.runs_immediately:
@@ -359,6 +409,10 @@ class CodingTurnOperations:
                 "Wait for the active turn to finish before running this command",
             ):
                 return self.commands.run_immediate(session_id, intent, prompt, credentials, announced=announced)
+        if not announced:
+            # A new task's first turn has no plan to hold yet, and its starter can hold self._lock, under which the
+            # hold must not take the session lock.
+            self._hold_factory_plan_at_start(session=requested, maintenance_reserved=maintenance_reserved)
         with self._lock:
             session = self.get_session(session_id)
             if session_id in self._maintenance and not maintenance_reserved:
@@ -405,10 +459,15 @@ class CodingTurnOperations:
                     intent.is_review,
                     intent.resumes_goal,
                 ),
+                kwargs={
+                    "compaction": intent.is_compaction,
+                    **({"factory_input": factory_input} if factory_input and not intent.name else {}),
+                },
                 name=f"coding-turn-{session_id[:8]}",
                 daemon=True,
             )
-            self._running[session_id] = RunningTurn(engine=None, turn_id="", thread=thread)
+            self._running[session_id] = RunningTurn(engine=None, turn_id="", thread=thread,
+                                                    compaction=intent.is_compaction)
             response = self.get_session(session_id)
             try:
                 thread.start()
@@ -422,6 +481,38 @@ class CodingTurnOperations:
                 )
                 raise RuntimeError(message) from exc
         return response
+
+    def _hold_factory_plan_at_start(self, *, session: CodingSession, maintenance_reserved: bool) -> None:
+        """Move a Factory writer's task back to plan before its turn starts while its newest Plan ask holds the build
+        (cowork.factory.engine_plan_go.plan_holds_build), so the turn runs read-only.
+
+        The end of each turn holds a plan the writer revised after its go (TurnExecutor.execute), but another
+        reservation or a shared-folder conflict refuses that hold, and its refusal is only logged. This start holds
+        it instead. The go's own mode turn passes: its send claims the go before it submits, so the plan no longer
+        holds. Closing the runtime ends the task's terminals, as the turn end's hold does
+        (CodingPlanningOperations.return_to_plan). Only the Factory read below runs for a Code task that no Factory
+        writer owns, and Code writes no Factory row while it holds its locks (cowork.factory.engine_branch_use).
+        """
+        if self.factory_db_uri is None or session.task_mode != "build":
+            return
+        from cowork.factory.engine_plan_go import plan_holds_build
+
+        if not plan_holds_build(db_uri=self.factory_db_uri, session_id=session.id):
+            return
+        with self.runtimes.session_lock(session.id):
+            # Read again under the lock the go's mode turn holds while it moves the task to build, so a build turn
+            # the go started since keeps its mode.
+            if not plan_holds_build(db_uri=self.factory_db_uri, session_id=session.id):
+                return
+            with self._lock:
+                if (session.id in self._running or (session.id in self._maintenance and not maintenance_reserved)
+                        or self.get_session(session.id).task_mode != "build"):
+                    # The start refuses a task that runs a turn or another operation holds, and a task already in
+                    # plan keeps its runtime.
+                    return
+                self.store.update_session(session.id, lambda current: setattr(current, "task_mode", "plan"))
+            # A turn that starts now opens its runtime under this lock, after the close, so it opens in plan.
+            self.runtimes.close_locked(session.id)
 
     def _validated_command_intent(
         self,
@@ -439,12 +530,23 @@ class CodingTurnOperations:
             self._require_task_capability(session, TaskCapability.slash_commands)
         return intent
 
+    def _refuse_deleted_engine_thread(self, session_id: str) -> None:
+        """Refuse a turn, a steer or a queued instruction of a Factory Codex agent whose records were deleted
+        (``cowork.factory.records_delete.refuse_deleted_engine_thread``). Here as well as where the runtime
+        opens: the refusal then answers the request, before the prompt reaches the task's timeline."""
+        if self.factory_db_uri:
+            from cowork.factory.records_delete import refuse_deleted_engine_thread
+
+            refuse_deleted_engine_thread(db_uri=self.factory_db_uri, session_id=session_id)
+
     def steer(
         self,
         session_id: str,
         prompt: str,
         attachments: list[InputReference] | tuple[InputReference, ...] = (),
+        *, factory_input: EngineSubmission | None = None,
     ) -> CodingSession:
+        self._refuse_deleted_engine_thread(session_id)
         session = self.get_session(session_id)
         if session.pending_question is not None:
             raise StateConflict("Answer the pending question first; the instruction can be queued meanwhile")
@@ -495,10 +597,12 @@ class CodingTurnOperations:
             running = self._running.get(session_id)
             if running is None:
                 raise RuntimeError("There is no active turn to steer")
+            if running.compaction and not intent.runs_immediately:
+                raise StateConflict("Wait for the compaction to finish; the instruction can be queued meanwhile")
             engine, turn_id = running.route_steer(
                 prompt,
                 engine_attachments,
-                require_ready=intent.runs_immediately,
+                require_ready=intent.runs_immediately, factory_input=factory_input if not intent.name else None,
             )
         if intent.runs_immediately:
             if engine is None:
@@ -523,8 +627,15 @@ class CodingTurnOperations:
                     intent.goal_objective,
                 )
             return self.get_session(session_id)
+        receipt = self._factory_steer_receipt(session, turn_id, intent)
         outcome = engine.steer(turn_id, prompt, engine_attachments) if engine is not None else None
+        if not intent.name and session.engine_id != "codex":
+            # Older non-Codex adapters keep their existing measurement path.
+            count_engine_steer(db_uri=self.factory_db_uri, session_id=session_id)
         if outcome is None:
+            if receipt and factory_input and self.factory_db_uri:
+                save_engine_input(db_uri=self.factory_db_uri, session_id=session_id, submission=factory_input,
+                                  turn_id=turn_id, prompt=prompt, steer=True)
             self._emit(
                 session.id,
                 CodingEvent(
@@ -532,7 +643,7 @@ class CodingTurnOperations:
                     title="Follow-up",
                     text=prompt,
                     phase="completed",
-                    data=message_attachments(attachments),
+                    data={**message_attachments(attachments), **receipt},
                 ),
             )
             return self.get_session(session_id)
@@ -550,17 +661,47 @@ class CodingTurnOperations:
                 data={"delivery": "unconfirmed", **message_attachments(attachments)},
             ),
         )
-        outcome.on_settled(lambda ok, detail: self._record_late_steer(session_id, prompt, ok, detail))
+        outcome.on_settled(lambda ok, detail: self._record_late_steer(session_id, prompt, ok, detail, receipt, factory_input))
         return self.get_session(session_id)
 
-    def _record_late_steer(self, session_id: str, prompt: str, ok: bool, detail: str) -> None:
+    def _factory_steer_receipt(self, session: CodingSession, turn_id: str, intent: CommandIntent) -> dict[str, str]:
+        if not turn_id or intent.name or session.engine_id != "codex" or self.engine_events is None:
+            return {}
+        if not session.factory_owned and not self.engine_events.owns(session_id=session.id):
+            return {}
+        # A delayed acknowledgement retains the turn and time at which the user
+        # steered, including when the worker projects the turn after the steer.
+        return {"factory_steer_turn_id": turn_id, "factory_steer_sent_at": utc_now().isoformat()}
+
+    def _deliver_pending_steer(
+        self, task: CodingSession, engine: EngineSession, turn_id: str, prompt: str,
+        attachments: tuple[EngineInputReference, ...], factory_input: EngineSubmission | None = None,
+    ) -> None:
+        receipt = self._factory_steer_receipt(task, turn_id, CommandIntent.parse(prompt))
+        outcome = engine.steer(turn_id, prompt, attachments)
+        if not receipt:
+            return
+        if outcome is None:
+            if factory_input and self.factory_db_uri:
+                save_engine_input(db_uri=self.factory_db_uri, session_id=task.id, submission=factory_input,
+                                  turn_id=turn_id, prompt=prompt, steer=True)
+            self._emit(task.id, CodingEvent(type=EventType.command_result, title="Follow-up delivered",
+                                            text="Codex accepted the queued instruction.", phase="completed", data=receipt))
+        else:
+            outcome.on_settled(lambda ok, detail: self._record_late_steer(task.id, prompt, ok, detail, receipt, factory_input))
+
+    def _record_late_steer(self, session_id: str, prompt: str, ok: bool, detail: str, receipt: dict[str, str],
+                           factory_input: EngineSubmission | None = None) -> None:
         if ok:
+            if factory_input and self.factory_db_uri and receipt.get("factory_steer_turn_id"):
+                save_engine_input(db_uri=self.factory_db_uri, session_id=session_id, submission=factory_input,
+                                  turn_id=receipt["factory_steer_turn_id"], prompt=prompt, steer=True)
             event = CodingEvent(
                 type=EventType.command_result,
                 title="Follow-up delivered",
                 text="Codex accepted the instruction after the deadline; it is now guiding the turn.",
                 phase="completed",
-                data={"delivery": "confirmed", "prompt": prompt[:200]},
+                data={"delivery": "confirmed", "prompt": prompt[:200], **receipt},
             )
         else:
             event = CodingEvent(
@@ -580,7 +721,9 @@ class CodingTurnOperations:
         session_id: str,
         prompt: str,
         attachments: list[InputReference] | tuple[InputReference, ...] = (),
+        *, factory_input: EngineSubmission | None = None,
     ) -> CodingSession:
+        self._refuse_deleted_engine_thread(session_id)
         intent = CommandIntent.parse(prompt)
         intent.validate_arguments()
         intent.validate_attachments(bool(attachments))
@@ -592,6 +735,7 @@ class CodingTurnOperations:
             validate_references(session, attachments)
             instruction = QueuedInstruction(
                 id=str(uuid.uuid4()),
+                factory_input=factory_input,
                 prompt=prompt,
                 attachments=list(attachments),
             )
@@ -659,7 +803,7 @@ class CodingTurnOperations:
                 lambda current: self._remove_queued_instruction(current, instruction_id),
             )
         try:
-            return self.steer(session_id, instruction.prompt, instruction.attachments)
+            return self.steer(session_id, instruction.prompt, instruction.attachments, factory_input=instruction.factory_input)
         except Exception:
             with self._lock:
                 self.store.update_session(
@@ -690,37 +834,43 @@ class CodingTurnOperations:
             session_id,
             "Wait for the active turn to finish before resuming queued work",
         ):
-            expected_instruction_id = instruction_id
-            while True:
-                session = self.get_session(session_id)
-                self._require_queue_head(session, expected_instruction_id)
-                expected_instruction_id = None
-                if not session.queued_instructions:
-                    return session
-                instruction = session.queued_instructions[0]
-                target_id = instruction.id
+            return self._run_reserved_queue(session_id, credentials, instruction_id)
+
+    def _run_reserved_queue(
+        self, session_id: str, credentials: EngineCredentials, instruction_id: str | None = None,
+    ) -> CodingSession:
+        expected_instruction_id = instruction_id
+        while True:
+            session = self.get_session(session_id)
+            self._require_queue_head(session, expected_instruction_id)
+            expected_instruction_id = None
+            if not session.queued_instructions:
+                return session
+            instruction = session.queued_instructions[0]
+            target_id = instruction.id
+            self.store.update_session(
+                session_id,
+                lambda current, target_id=target_id: self._remove_queued_instruction(current, target_id),
+            )
+            try:
+                result = self._submit_turn(
+                    session_id,
+                    instruction.prompt,
+                    credentials,
+                    instruction.attachments,
+                    factory_input=instruction.factory_input,
+                    maintenance_reserved=True,
+                    continue_completed=True,
+                )
+            except Exception:
+                queued_instruction = instruction
                 self.store.update_session(
                     session_id,
-                    lambda current, target_id=target_id: self._remove_queued_instruction(current, target_id),
+                    lambda current, queued=queued_instruction: current.queued_instructions.insert(0, queued),
                 )
-                try:
-                    result = self._submit_turn(
-                        session_id,
-                        instruction.prompt,
-                        credentials,
-                        instruction.attachments,
-                        maintenance_reserved=True,
-                        continue_completed=True,
-                    )
-                except Exception:
-                    queued_instruction = instruction
-                    self.store.update_session(
-                        session_id,
-                        lambda current, queued=queued_instruction: current.queued_instructions.insert(0, queued),
-                    )
-                    raise
-                if result.status in {SessionStatus.running, SessionStatus.awaiting_approval}:
-                    return result
+                raise
+            if result.status in {SessionStatus.running, SessionStatus.awaiting_approval}:
+                return result
 
     @staticmethod
     def _require_queue_head(session: CodingSession, instruction_id: str | None) -> None:
@@ -730,9 +880,13 @@ class CodingTurnOperations:
         if head != instruction_id:
             raise StateConflict("That queued instruction is no longer next in the queue")
 
-    def cancel(self, session_id: str) -> CodingSession:
+    def cancel(self, session_id: str, *, expected_turn_id: str | None = None) -> StoppedTurn:
+        """Stop the task's running turn. With ``expected_turn_id``, the engine turn the caller shows, the Stop holds
+        the task until the engine confirms the interrupt, and reports whether the turn ended under that hold."""
         session = self.get_session(session_id)
         if self._is_remote(session):
+            if expected_turn_id is not None:
+                raise StateConflict("The remote runtime cannot confirm the expected engine turn")
             if not session.run_id:
                 raise RuntimeError("Remote task is missing its Task Run")
             run = self.control.store.get_run(session.run_id)
@@ -744,11 +898,21 @@ class CodingTurnOperations:
                 {},
                 f"cancel-{run.epoch}-{run.last_event_seq}",
             )
-            return session
+            return StoppedTurn(session=session, turn_ended_under_stop=False)
         engine: EngineSession | None = None
         turn_id = ""
         with self._lock:
             running = self._running.get(session_id)
+            if expected_turn_id is not None:
+                if running is None or running.turn_id != expected_turn_id or running.engine is None:
+                    raise StateConflict("The expected engine turn is no longer active")
+                if running.cancel_requested:
+                    return StoppedTurn(session=session, turn_ended_under_stop=False)
+                if session_id in self._maintenance:
+                    raise StateConflict("This coding task is being updated")
+                # The brokers release input by session. Keep a successor out until
+                # this turn's questions and approvals have actually been released.
+                self._maintenance.add(session_id)
             if running is None:
                 raise RuntimeError("There is no active turn to stop")
             running.cancel_requested = True
@@ -756,25 +920,47 @@ class CodingTurnOperations:
                 engine = running.engine
                 turn_id = running.turn_id
             preparing = running.preparing
-        self._emit(
-            session_id,
-            CodingEvent(
-                type=EventType.session,
-                title="Stopping task",
-                text=(
-                    "Cancellation requested. The task stops once its current preparation step ends."
-                    if preparing
-                    else "Cancellation requested. The agent is cleaning up the active turn."
-                ),
-                phase="pending",
-            ),
-        )
+        turn_ended_under_stop = False
+        unconfirmed: Exception | None = None
         try:
-            try:
-                self.questions.cancel_session(session_id)
-            finally:
-                self.approvals.cancel_session(session_id)
+            self._cancel_local_turn(session_id, preparing, engine, turn_id)
+            stopped = self.get_session(session_id)
+        except Exception as exc:
+            if expected_turn_id is None:
+                raise
+            # Raised once the reservation is released below, so the error carries what the turn did under it.
+            unconfirmed = exc
         finally:
+            if expected_turn_id is not None:
+                with self._lock:
+                    self._maintenance.discard(session_id)
+                    # An app shutdown closes Code under the turn, so a turn it ended leaves a Factory writer's plan as
+                    # it is, as the turn's own end does (TurnExecutor.execute). prepare_shutdown marks this reservation,
+                    # and the sweep after the desktop's next MindsHub credential push holds or sends the plan.
+                    turn_ended_under_stop = session_id not in self._running and not running.interruption_requested
+        if unconfirmed is not None:
+            raise UnconfirmedCancellation("The engine cancellation could not be confirmed",
+                                          turn_ended_under_stop=turn_ended_under_stop) from unconfirmed
+        return StoppedTurn(session=stopped, turn_ended_under_stop=turn_ended_under_stop)
+
+    def _cancel_local_turn(self, session_id: str, preparing: bool, engine: EngineSession | None, turn_id: str) -> None:
+        # Release questions and approvals before asking the engine to stop.
+        # Every step still runs when an earlier notification fails to persist.
+        with ExitStack() as release:
             if engine is not None:
-                engine.cancel(turn_id)
-        return self.get_session(session_id)
+                release.callback(engine.cancel, turn_id)
+            release.callback(self.approvals.cancel_session, session_id)
+            release.callback(self.questions.cancel_session, session_id)
+            self._emit(
+                session_id,
+                CodingEvent(
+                    type=EventType.session,
+                    title=STOPPING_TASK,
+                    text=(
+                        "Cancellation requested. The task stops once its current preparation step ends."
+                        if preparing
+                        else "Cancellation requested. The agent is cleaning up the active turn."
+                    ),
+                    phase="pending",
+                ),
+            )

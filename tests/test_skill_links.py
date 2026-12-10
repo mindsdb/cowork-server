@@ -81,7 +81,7 @@ def test_reconcile_project_selects_its_directory_from_inventory(
 
     sl.reconcile_project(
         requested,
-        [SimpleNamespace(name="safe-skill", enabled=True, projects=[])],
+        [SimpleNamespace(name="safe-skill", enabled=True, projects=[], metadata={})],
     )
 
     assert calls == [(discovered / "skills" / "safe-skill", canonical)]
@@ -111,7 +111,7 @@ def test_reconcile_skill_links_removes_a_managed_slugs_store_link(tmp_path: Path
     monkeypatch.setattr(sl, "_canon_root", lambda: canonical)
     monkeypatch.setattr(sl, "managed_folder", lambda: _FakeManaged(["forecast-review"]))
 
-    sl.reconcile_skill_links(SimpleNamespace(name="forecast-review", enabled=True, projects=[]))
+    sl.reconcile_skill_links(SimpleNamespace(name="forecast-review", enabled=True, projects=[], metadata={}))
 
     assert not link.exists()
 
@@ -127,7 +127,7 @@ def test_reconcile_project_skips_a_managed_slug(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(sl, "managed_folder", lambda: _FakeManaged(["forecast-review"]))
     monkeypatch.setattr(sl, "_ensure_symlink", lambda link, target: calls.append((link, target)))
 
-    sl.reconcile_project(discovered, [SimpleNamespace(name="forecast-review", enabled=True, projects=[])])
+    sl.reconcile_project(discovered, [SimpleNamespace(name="forecast-review", enabled=True, projects=[], metadata={})])
 
     assert calls == []
 

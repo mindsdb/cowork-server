@@ -110,7 +110,7 @@ def test_foreign_host_is_refused_on_every_sensitive_route(refusing_apps, app_fix
 def test_foreign_host_never_reaches_the_agent(auth_off):
     client = TestClient(auth_off, client=("127.0.0.1", 50000))
     body = {"input": "hi", "model": "x"}
-    with patch("cowork.api.v1.endpoints.responses.ResponsesHandler") as handler:
+    with patch("cowork.handlers.responses.ResponsesHandler") as handler:
         handler.return_value.handle = AsyncMock(return_value={})
         refused = client.post("/api/v1/responses/", json=body, headers={"host": FOREIGN_HOST})
         assert refused.status_code == 403
@@ -137,8 +137,14 @@ def test_foreign_host_changes_no_setting(auth_off, isolated_settings_database):
         assert service.call_count == 0
 
         # Same write from the desktop reaches the service, so the patch target is live.
-        assert client.put(url, json={"value": "sk-local"}, headers={"host": "127.0.0.1:26866"}).status_code == 200
-        assert service.call_count == 1
+        local = {"host": "127.0.0.1:26866"}
+        try:
+            assert client.put(url, json={"value": "sk-local"}, headers=local).status_code == 200
+            assert service.call_count == 1
+        finally:
+            # The write lands in the suite's shared database as a global row,
+            # which every org reads; leave none behind.
+            assert client.delete(url, headers=local).status_code == 200
 
 
 def test_foreign_host_writes_no_project_file(auth_off):

@@ -1,0 +1,529 @@
+"""Store Factory work items and publish each committed change on the local event stream."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import UUID
+
+from sqlmodel import Session, col, delete, func, select
+
+from cowork.factory.ask_broker import reopen_launch_ask
+from cowork.factory.ask_records import Proposal
+from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
+from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
+from cowork.factory.first_start import reopen_for_kind
+from cowork.factory.library import create_work_item_note, publish_pending_page
+from cowork.factory.models import (
+    AskRow,
+    FactoryEventRow,
+    FactoryWorkItemCounter,
+    FactoryWorkItemMember,
+    FactoryWorkItemPrompt,
+    FactoryWorkItemRepositoryRow,
+    FactoryWorkItemRow,
+)
+from cowork.factory.notifier import notifier_for
+from cowork.factory.work_item_contracts import (
+    CLOSED_WORK_ITEM_STATES,
+    FlowAgent,
+    SavedPrompt,
+    WorkItem,
+    WorkItemCreate,
+    WorkItemPatch,
+    WorkItemRepository,
+    WorkItemState,
+    WorkItemSummary,
+    public_work_item_id,
+    work_item_row_id,
+)
+from cowork.factory.work_item_repositories import resolve_work_item_repositories
+from cowork.factory.write_path import read_transaction, write_transaction
+
+
+class WorkItemNotFound(LookupError):
+    """The requested item is absent or outside the caller's scope."""
+
+
+class WorkKindFixed(ValueError):
+    """The first start fixed the kind the user picked."""
+
+
+class RepositoriesFixed(ValueError):
+    """A repository already has the work item's branch, so the selection stays."""
+
+
+class BranchConflict(ValueError):
+    """The work item already records a different branch."""
+
+
+class RepositoriesChanged(ValueError):
+    """A repository the branch was made in is no longer one of the work item's own."""
+
+
+class SessionAlreadyJoined(ValueError):
+    """A session already belongs to another work item."""
+
+
+class WorkItemAlreadyStarted(ValueError):
+    """A different session already started this work item."""
+
+
+def _owned_row(*, session: Session, owner_user_id: str, work_item_id: str) -> FactoryWorkItemRow:
+    row_id = work_item_row_id(work_item_id=work_item_id)
+    if row_id is None:
+        raise WorkItemNotFound
+    row = session.get(FactoryWorkItemRow, row_id)
+    if row is None or row.owner_user_id != owner_user_id:
+        raise WorkItemNotFound
+    return row
+
+
+def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[WorkItem]:
+    """Build each row's record with one query per child table, whatever the number of rows."""
+    ids = [row.id for row in rows]
+    session_ids: dict[int, list[str]] = {row_id: [] for row_id in ids}
+    for work_item_id, session_id in session.exec(
+        select(FactoryWorkItemMember.work_item_id, FactoryWorkItemMember.session_id)
+        .where(col(FactoryWorkItemMember.work_item_id).in_(ids))
+        .order_by(col(FactoryWorkItemMember.id))
+    ):
+        session_ids[work_item_id].append(session_id)
+    repositories: dict[int, list[FactoryWorkItemRepositoryRow]] = {row_id: [] for row_id in ids}
+    for repo in session.exec(
+        select(FactoryWorkItemRepositoryRow)
+        .where(col(FactoryWorkItemRepositoryRow.work_item_id).in_(ids))
+        .order_by(col(FactoryWorkItemRepositoryRow.position))
+    ):
+        repositories[repo.work_item_id].append(repo)
+    prompts: dict[int, list[SavedPrompt]] = {row_id: [] for row_id in ids}
+    for prompt, work_item_id, session_id in session.exec(
+        select(FactoryWorkItemPrompt, FactoryWorkItemMember.work_item_id, FactoryWorkItemMember.session_id)
+        .join(FactoryWorkItemMember, col(FactoryWorkItemPrompt.member_id) == col(FactoryWorkItemMember.id))
+        .where(col(FactoryWorkItemMember.work_item_id).in_(ids))
+        .order_by(col(FactoryWorkItemPrompt.id))
+    ):
+        prompts[work_item_id].append(SavedPrompt(text=prompt.text, session_id=session_id, saved_at=prompt.saved_at))
+    return [
+        WorkItem.model_validate({
+            **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed"}),
+            "id": public_work_item_id(row.id),
+            "session_ids": session_ids[row.id],
+            "repositories": [repo.model_dump(exclude={"position", "work_item_id"}) for repo in repositories[row.id]],
+            "prompts": prompts[row.id],
+        })
+        for row in rows
+    ]
+
+
+def _read(*, session: Session, row: FactoryWorkItemRow) -> WorkItem:
+    return _read_many(session=session, rows=[row])[0]
+
+
+def read_owner_work_items(*, session: Session, owner_user_id: str) -> list[WorkItem]:
+    """Every work item the owner has, in number order, read in the caller's transaction."""
+    rows = list(session.exec(
+        select(FactoryWorkItemRow)
+        .where(FactoryWorkItemRow.owner_user_id == owner_user_id)
+        .order_by(col(FactoryWorkItemRow.number))
+    ))
+    return _read_many(session=session, rows=rows)
+
+
+def _add_repositories(
+    *, session: Session, row: FactoryWorkItemRow, repositories: list[WorkItemRepository]
+) -> None:
+    session.add_all([
+        FactoryWorkItemRepositoryRow(work_item_id=row.id, position=position, **repo.model_dump())
+        for position, repo in enumerate(repositories)
+    ])
+
+
+def create_work_item_in_transaction(
+    *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, require_checkout: bool = False,
+) -> WorkItem:
+    repositories = resolve_work_item_repositories(
+        session=session, project_id=project_id, selection=item.repositories, require_checkout=require_checkout,
+    )
+    # The Project resolver accepts UUID spellings the renderer can normalize.
+    # Store its canonical id, as the launch scope does.
+    canonical_project_id = str(UUID(project_id))
+    counter = session.get(FactoryWorkItemCounter, owner_user_id)
+    if counter is None:
+        counter = FactoryWorkItemCounter(owner_user_id=owner_user_id, last_number=0)
+        session.add(counter)
+    counter.last_number += 1
+    now = datetime.now(UTC)
+    row = FactoryWorkItemRow(
+        number=counter.last_number, owner_user_id=owner_user_id, project_id=canonical_project_id,
+        title=item.title, work_kind=item.work_kind, priority=item.priority, due=item.due,
+        sources=[source.model_dump(mode="json") for source in item.sources],
+        item_type="work_item", state="draft", flow_step="start_work", mode="manual",
+        parts=[], prs=[], combined_from=[], created_at=now, updated_at=now,
+    )
+    session.add(row)
+    session.flush()
+    _add_repositories(session=session, row=row, repositories=repositories)
+    create_work_item_note(session=session, row=row, text=item.text)
+    record = _read(session=session, row=row)
+    append_in_transaction(session=session, event=WorkItemCreated(
+        user_id=owner_user_id, project_id=record.project_id, work_item_id=record.id, data=record,
+    ))
+    return record
+
+
+def create_work_item(*, db_uri: str, owner_user_id: str, project_id: str, item: WorkItemCreate) -> WorkItem:
+    with write_transaction(db_uri=db_uri) as session:
+        created = create_work_item_in_transaction(
+            session=session, owner_user_id=owner_user_id, project_id=project_id, item=item,
+        )
+    notifier_for(db_uri=db_uri).publish()
+    assert created.notes_page_id is not None
+    publish_pending_page(db_uri=db_uri, page_id=created.notes_page_id)
+    return created
+
+
+def get_work_item_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str) -> WorkItem:
+    row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+    return _read(session=session, row=row)
+
+
+def first_launch_id_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str) -> str | None:
+    """The launch id of the go that started the work item, which is that go's ask id; None for a Draft.
+    Raises ``WorkItemNotFound``."""
+    return _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id).first_launch_id
+
+
+def get_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str) -> WorkItem:
+    with read_transaction(db_uri=db_uri) as session:
+        return get_work_item_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+
+
+def get_agent_work_item(
+    *, db_uri: str, owner_user_id: str, project_id: str, work_item_id: str, session_id: str, coordinator: bool
+) -> WorkItem:
+    """The caller supplies the verified launch identity. Ordinary sessions must also have joined."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+        if row.project_id != project_id:
+            raise WorkItemNotFound
+        if not coordinator:
+            joined = session.exec(select(FactoryWorkItemMember.id).where(
+                FactoryWorkItemMember.work_item_id == row.id,
+                FactoryWorkItemMember.session_id == session_id,
+            )).first()
+            if joined is None:
+                raise WorkItemNotFound
+        return _read(session=session, row=row)
+
+
+def list_project_work_items(
+    *, db_uri: str, owner_user_id: str, project_id: str, state: WorkItemState | None, limit: int,
+) -> list[WorkItemSummary]:
+    """The owner's work items in one project, newest first by number, each with its count of open asks."""
+    with read_transaction(db_uri=db_uri) as session:
+        query = select(FactoryWorkItemRow).where(
+            FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
+        )
+        if state is not None:
+            query = query.where(FactoryWorkItemRow.state == state)
+        rows = session.exec(query.order_by(col(FactoryWorkItemRow.number).desc()).limit(limit)).all()
+        ids = [public_work_item_id(row.id) for row in rows]
+        open_asks = dict(session.exec(
+            select(AskRow.work_item_id, func.count()).where(
+                AskRow.user_id == owner_user_id, AskRow.project_id == project_id, AskRow.state == "open",
+                col(AskRow.work_item_id).in_(ids),
+            ).group_by(col(AskRow.work_item_id))
+        ).all())
+    return [
+        WorkItemSummary(
+            id=work_item_id, number=row.number, title=row.title, state=row.state, flow_step=row.flow_step,
+            agent_step=row.agent_step, work_kind=row.work_kind, priority=row.priority,
+            open_asks=open_asks.get(work_item_id, 0),
+        )
+        for row, work_item_id in zip(rows, ids, strict=True)
+    ]
+
+
+Apply = Callable[[Session, FactoryWorkItemRow], None]
+
+
+def _changed(
+    *, session: Session, owner_user_id: str, work_item_id: str, apply: Apply,
+) -> tuple[WorkItem, WorkItemChanged | None]:
+    """Apply one change to the locked record, and the event that describes it, or None when nothing changed."""
+    row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+    before = _read(session=session, row=row)
+    apply(session, row)
+    after = _read(session=session, row=row)
+    if before == after:
+        return before, None
+    row.updated_at = datetime.now(UTC)
+    after = after.model_copy(update={"updated_at": row.updated_at})
+    if before.work_kind != after.work_kind:
+        from cowork.factory.measurement_rollups import update_work_item_rollup
+
+        update_work_item_rollup(session=session, work_item_id=after.id, values={"work_kind": after.work_kind})
+        if after.state == "draft" and after.work_kind is not None:
+            reopen_for_kind(session=session, item=after)
+    if before.state != after.state and after.state in CLOSED_WORK_ITEM_STATES:
+        # The work is finished, so mark each MindsHub-served member's total due.
+        from cowork.factory.mindshub_reads import mark_work_item_reads_due
+
+        mark_work_item_reads_due(session=session, work_item_id=work_item_id)
+    old, new = before.model_dump(mode="json"), after.model_dump(mode="json")
+    changes = {field: {"old": old[field], "new": value} for field, value in new.items() if old[field] != value}
+    return after, WorkItemChanged(
+        user_id=owner_user_id, project_id=row.project_id, work_item_id=work_item_id,
+        data=WorkItemChanges.model_validate(changes),
+    )
+
+
+def _change(*, db_uri: str, owner_user_id: str, work_item_id: str, apply: Apply) -> WorkItem:
+    return commit_work_item_change(db_uri=db_uri, change=lambda session: _changed(
+        session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply,
+    ))
+
+
+def _change_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str, apply: Apply) -> WorkItem:
+    """Apply one change and append its event in the caller's write. The caller notifies after its commit."""
+    record, event = _changed(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+    if event is not None:
+        append_in_transaction(session=session, event=event)
+    return record
+
+
+def report_agent_step(*, session: Session, item: WorkItem, agent_step: str) -> WorkItem:
+    """Publish a validated progress report in the same write that checked its caller."""
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        row.agent_step = agent_step
+
+    return _change_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=apply)
+
+
+def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: str) -> WorkItem:
+    """Record the part's branch after every selected repository has its checkout."""
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        row.parts = [dict(part, branch=branch) if part["label"] == label else part for part in row.parts]
+
+    return _change_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=apply)
+
+
+def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch: WorkItemPatch) -> WorkItem:
+    def apply(session: Session, row: FactoryWorkItemRow) -> None:
+        if "work_kind" in patch.model_fields_set and row.work_kind_fixed and row.work_kind != patch.work_kind:
+            raise WorkKindFixed
+        if "repositories" in patch.model_fields_set:
+            repositories = resolve_work_item_repositories(
+                session=session, project_id=row.project_id, selection=patch.repositories,
+            )
+            if [_selected(repo) for repo in _read(session=session, row=row).repositories] != [_selected(repo) for repo in repositories]:
+                if _branch_created(session=session, row=row):
+                    raise RepositoriesFixed
+                openings = session.exec(select(AskRow).where(
+                    AskRow.work_item_id == work_item_id, AskRow.user_id == owner_user_id,
+                    AskRow.kind == "next_agent", col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
+                    (AskRow.state == "open") | (AskRow.decision == "start"),
+                )).all()
+                # A live hosted claim is already preparing these folders. A retried
+                # edit can proceed when its process starts or its claim is cancelled.
+                if any(gate.launch_session_id for gate in openings):
+                    raise RepositoriesFixed
+                session.exec(
+                    delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id)
+                )
+                _add_repositories(session=session, row=row, repositories=repositories)
+                for gate in openings:
+                    if gate.proposal:
+                        proposal = Proposal.model_validate(gate.proposal).model_copy(update={"repositories": repositories})
+                        reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
+        for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories"}).items():
+            setattr(row, field, value)
+
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+
+
+def _selected(repository: WorkItemRepository) -> tuple[str, str, str]:
+    """What a selection sets: the repository and its base branch."""
+    return repository.resource_id, repository.repo, repository.base_branch
+
+
+def proposal_matches_checkouts(proposal: Proposal, item: WorkItem) -> bool:
+    return proposal.branch == item.branch and [_selected(repo) for repo in proposal.repositories] == [
+        _selected(repo) for repo in item.repositories
+    ]
+
+
+def _branch_created(*, session: Session, row: FactoryWorkItemRow) -> bool:
+    return session.exec(select(FactoryWorkItemRepositoryRow.position).where(
+        FactoryWorkItemRepositoryRow.work_item_id == row.id,
+        col(FactoryWorkItemRepositoryRow.branch_created_at).is_not(None),
+    )).first() is not None
+
+
+def record_branch(
+    *, db_uri: str, owner_user_id: str, work_item_id: str, branch: str, created: dict[str, datetime],
+    adopt: list[WorkItemRepository] | None = None,
+    after_record: Callable[[Session, WorkItem], None] | None = None,
+) -> WorkItem:
+    """Record the work item's branch and when it was made in each repository
+    of ``created``, keyed by resource id, as one change. ``adopt`` first gives
+    a work item with no repository the Project's, in the same change. Saves
+    nothing when one of them is no longer a repository of the work item that
+    still waits for its branch, as when a change of repositories landed while
+    Git ran."""
+    def apply(session: Session, row: FactoryWorkItemRow) -> None:
+        if row.branch is not None and row.branch != branch:
+            raise BranchConflict
+        if adopt is not None:
+            available = resolve_work_item_repositories(session=session, project_id=row.project_id, selection=None)
+            if _read(session=session, row=row).repositories or available != adopt:
+                raise RepositoriesChanged
+            _add_repositories(session=session, row=row, repositories=adopt)
+            session.flush()
+        row.branch = branch
+        pending = {
+            repository.resource_id: repository
+            for repository in session.exec(select(FactoryWorkItemRepositoryRow).where(
+                FactoryWorkItemRepositoryRow.work_item_id == row.id,
+                col(FactoryWorkItemRepositoryRow.branch_created_at).is_(None),
+            ))
+        }
+        if not created.keys() <= pending.keys():
+            raise RepositoriesChanged
+        for resource_id, created_at in created.items():
+            pending[resource_id].branch_created_at = created_at
+
+    if after_record is not None:
+        with write_transaction(db_uri=db_uri) as session:
+            item = _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+            after_record(session, item)
+        notifier_for(db_uri=db_uri).publish()
+        return item
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+
+
+def _membership(*, session: Session, row: FactoryWorkItemRow, session_id: str, join: bool) -> FactoryWorkItemMember:
+    if not session_id:
+        raise ValueError("a join requires a session id")
+    member = session.exec(
+        select(FactoryWorkItemMember).where(FactoryWorkItemMember.session_id == session_id)
+    ).one_or_none()
+    if member is not None:
+        if member.work_item_id != row.id:
+            raise SessionAlreadyJoined
+        return member
+    if not join:
+        raise WorkItemNotFound
+    member = FactoryWorkItemMember(work_item_id=row.id, session_id=session_id)
+    session.add(member)
+    return member
+
+
+def _join(*, session_id: str) -> Apply:
+    def join(session: Session, row: FactoryWorkItemRow) -> None:
+        _membership(session=session, row=row, session_id=session_id, join=True)
+
+    return join
+
+
+def join_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, session_id: str) -> str:
+    """Bind a session to the item and return the id to put on its launch and session records."""
+    return _change(
+        db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_join(session_id=session_id),
+    ).id
+
+
+def _save_start_line(*, session: Session, member: FactoryWorkItemMember, launch_id: str, start_line: str) -> None:
+    if not launch_id:
+        raise ValueError("a start line must identify its launch")
+    session.flush()  # A first start may have just joined its member in this transaction.
+    previous = session.exec(select(FactoryWorkItemPrompt.id).where(
+        FactoryWorkItemPrompt.member_id == member.id, FactoryWorkItemPrompt.launch_id == launch_id,
+    )).first()
+    if previous is None:
+        session.add(FactoryWorkItemPrompt(
+            member_id=member.id, launch_id=launch_id, text=start_line, saved_at=datetime.now(UTC),
+        ))
+
+
+def _save(*, session_id: str, launch_id: str, start_line: str) -> Apply:
+    def save(session: Session, row: FactoryWorkItemRow) -> None:
+        member = _membership(session=session, row=row, session_id=session_id, join=False)
+        _save_start_line(session=session, member=member, launch_id=launch_id, start_line=start_line)
+
+    return save
+
+
+def save_start_line(
+    *, db_uri: str, owner_user_id: str, work_item_id: str, session_id: str, launch_id: str, start_line: str,
+) -> WorkItem:
+    """Save the original line once per launch. A resumed session can have a new launch."""
+    return _change(
+        db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id,
+        apply=_save(session_id=session_id, launch_id=launch_id, start_line=start_line),
+    )
+
+
+def _start(*, session_id: str, flow_step: FlowAgent, launch_id: str, start_line: str) -> Apply:
+    def start(session: Session, row: FactoryWorkItemRow) -> None:
+        if (row.first_session_id, row.first_launch_id) == (session_id, launch_id):
+            return
+        if row.state != "draft":
+            raise WorkItemAlreadyStarted
+        member = _membership(session=session, row=row, session_id=session_id, join=True)
+        row.state = "in_progress"
+        row.flow_step = flow_step
+        row.agent_step = None
+        row.work_kind_fixed = row.work_kind is not None
+        row.first_session_id = session_id
+        row.first_launch_id = launch_id
+        _save_start_line(session=session, member=member, launch_id=launch_id, start_line=start_line)
+
+    return start
+
+
+def start_work_item(
+    *, db_uri: str, owner_user_id: str, work_item_id: str, session_id: str, flow_step: FlowAgent,
+    launch_id: str, start_line: str,
+) -> WorkItem:
+    """The first successful start joins its agent, fixes the user's choice, and saves the launch prompt."""
+    return _change(
+        db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id,
+        apply=_start(session_id=session_id, flow_step=flow_step, launch_id=launch_id, start_line=start_line),
+    )
+
+
+def launch_work_item_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, session_id: str, flow_step: FlowAgent,
+    launch_id: str, start_line: str, mode: Literal["manual", "auto"], advance: bool = False,
+) -> WorkItem:
+    """Apply the clicked mode, membership and prompt as one observable work-item change."""
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        row.mode = mode
+        if row.state == "draft":
+            _start(session_id=session_id, flow_step=flow_step, launch_id=launch_id, start_line=start_line)(db, row)
+        else:
+            member = _membership(session=db, row=row, session_id=session_id, join=True)
+            _save_start_line(session=db, member=member, launch_id=launch_id, start_line=start_line)
+            if advance:
+                row.flow_step = flow_step
+                row.agent_step = None
+
+    return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+
+
+def restore_failed_handoff(*, session: Session, owner: str, item_id: str, launch_seq: int, session_id: str) -> None:
+    """Restore the progress that this launch replaced, using its committed work-item change."""
+    change = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.user_id == owner, FactoryEventRow.work_item_id == item_id,
+        FactoryEventRow.kind == "work_item.changed", FactoryEventRow.seq < launch_seq,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if change is None or session_id not in change.data.get("session_ids", {}).get("new", []):
+        return
+
+    def restore(db: Session, row: FactoryWorkItemRow) -> None:
+        for field in ("flow_step", "agent_step", "mode"):
+            if field in change.data:
+                setattr(row, field, change.data[field]["old"])
+
+    _change_in_transaction(session=session, owner_user_id=owner, work_item_id=item_id, apply=restore)

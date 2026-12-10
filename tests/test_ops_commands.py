@@ -34,6 +34,7 @@ from cowork.api.v1.endpoints import skills as skills_ep
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession
 from cowork.db.session import get_open_session
+from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
 from cowork.harnesses.memory import store as store_mod
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.managed import readonly_skill_dirs
@@ -680,7 +681,8 @@ def test_skills_snapshot_lists_what_the_agent_sees_with_a_stable_hash(stack, cap
     assert skills["my-notes"] == "(own)"
     assert skills["team-skill"] == "(managed)"
     assert skills["connect-datasource"] == "(host)"
-    assert all(skills[slug] == "(own)" for slug in BUILTIN_SKILL_SLUGS)
+    assert all(skills[slug] == "(own)" for slug in BUILTIN_SKILL_SLUGS - FACTORY_SKILL_SLUGS)
+    assert FACTORY_SKILL_SLUGS.isdisjoint(skills)
 
     # The hash is sha256 over sha256sum's lines for every file of each skill.
     own_root = SkillService(personal_scope(ALICE)).root

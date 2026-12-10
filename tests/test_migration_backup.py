@@ -581,6 +581,37 @@ def test_nothing_is_removed_while_the_desktop_app_restores(tmp_path):
     assert restoring.read_bytes() == b"the restore's intent"
 
 
+@pytest.mark.parametrize("refused", [("temp",), ("temp", "backup")], ids=["the_temp", "both"])
+@pytest.mark.parametrize("remove", ["leftover", "after_delete"])
+def test_a_copy_whose_removal_fails_still_lets_the_other_go_and_raises_the_first_failure(
+    tmp_path, monkeypatch, refused, remove,
+):
+    path = tmp_path / "cowork.db"
+    path.write_bytes(b"")
+    copies = {"temp": path.parent / "cowork.db.pre-migration.tmp", "backup": path.parent / "cowork.db.pre-migration"}
+    for copy in copies.values():
+        copy.write_bytes(b"left by an earlier process")
+        _age(copy)
+    unlink = migration_backup.dir_unlink
+
+    def refuse(folder, name):
+        if name in {copies[kind].name for kind in refused}:
+            raise PermissionError(errno.EACCES, "Permission denied", name)
+        unlink(folder, name)
+
+    monkeypatch.setattr(migration_backup, "dir_unlink", refuse)
+    removal = {
+        "leftover": migration_backup.remove_leftover_backup,
+        "after_delete": migration_backup.remove_backup_after_delete,
+    }[remove]
+
+    with pytest.raises(PermissionError) as raised:
+        removal(database_file=path)
+
+    assert raised.value.filename == copies["temp"].name
+    assert [kind for kind, copy in copies.items() if copy.exists()] == list(refused)
+
+
 def test_a_leftover_that_cannot_be_removed_is_logged_and_the_start_goes_on(tmp_path, monkeypatch, owned_logger):
     logged = owned_logger(migrations.logger.name, level=logging.WARNING)
     _path, uri = _database_at(tmp_path, expected_head())

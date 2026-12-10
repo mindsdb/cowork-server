@@ -56,6 +56,7 @@ from cowork.services.skill_sharing import (
 )
 from cowork.services.skill_user_settings import stage_enabled_for_me
 from cowork.services.skills import (
+    FactorySkillUnavailable,
     SkillService,
     SkillSharingError,
     builtin_skill_refusal,
@@ -149,10 +150,12 @@ def _set_skill_enabled_for_me(
     service.ensure_builtin_skills()
     try:
         visible = service.get_visible_skill(skill_id)
+    except FactorySkillUnavailable as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Packaged skill is unavailable.") from e
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     try:
-        if stage_enabled_for_me(scoped, visible.skill.name, body.enabled):
+        if stage_enabled_for_me(scoped, visible.setting_slug or visible.catalog_id, body.enabled):
             scoped.commit()
     except PermissionError as e:
         scoped.rollback()
@@ -339,7 +342,7 @@ def _set_org_skill_sharing(
     try:
         service.refuse_unchangeable(skill_id)
         skill = service.get_seen_skill(skill_id)
-        if is_builtin_skill(skill.name):
+        if is_builtin_skill(skill.name) and not service.has_stored_factory_identity(skill.name):
             raise PermissionError(builtin_skill_refusal(skill.name))
         try:
             team_ids = (

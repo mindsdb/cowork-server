@@ -9,6 +9,22 @@ import pytest
 from cowork.common.logger import setup_console_handler
 
 
+@pytest.mark.parametrize(("event", "field", "identifier"), [
+    ("factory_library_backfill_too_large", "work_item_id", "wi_7"),
+    ("factory_library_publish_pending", "page_id", "pg_345"),
+])
+def test_factory_library_diagnostics_keep_the_record_identifier(event, field, identifier):
+    from cowork.common.structured_logging import make_formatter
+
+    record = logging.getLogger("cowork.factory.library").makeRecord(
+        "cowork.factory.library", logging.WARNING, __file__, 1, "Library write deferred", (), None,
+        extra={"event": event, field: identifier, "markdown": "private report", "url": "https://private.example"},
+    )
+    rendered = json.loads(make_formatter().format(record))
+    assert (rendered["event"], rendered[field]) == (event, identifier)
+    assert "private" not in json.dumps(rendered)
+
+
 @pytest.mark.parametrize(
     ("expected_org", "status", "reason"),
     [

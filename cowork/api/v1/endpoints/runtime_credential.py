@@ -1,26 +1,25 @@
 """Runtime hand-overs from the desktop app: the MindsHub credential, and the
 address and launch key of the app's own browser.
 
-Write-only for the values themselves. The desktop app is the only caller and it
-already holds what it is sending, so no route reads them back. ``GET
+The desktop app hands over credentials and its browser launch key. ``GET
 /settings/reveal-key/minds`` reads the resolved credential, and ``GET
 /minds/inference-key`` the key LLM calls bill with, both loopback and desktop
 only. ``GET /minds/organization`` answers which organization the held
 credential acts in, never the credential.
 """
 
+import asyncio
+import logging
 import re
 from typing import Annotated, Self
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
 from sqlmodel import Session
 
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.coding import anthropic_grant
 from cowork.common.settings import runtime_credential
-from cowork.common.settings.user_settings import Provider, inference_api_key_str
-from cowork.db.scoped import TenantScope, get_tenant_scope
-from cowork.db.session import get_session
 from cowork.common.settings.runtime_credential import (
     LocalBrowserHost,
     clear_browser_host,
@@ -30,12 +29,15 @@ from cowork.common.settings.runtime_credential import (
     set_browser_host,
     set_minds_credential,
 )
+from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.db.scoped import TenantScope, get_tenant_scope
+from cowork.db.session import get_session
+from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.services.inference_key import (
     refresh_inference_key,
     revoke_all_inference_keys,
     revoke_held_inference_keys,
 )
-from cowork.schemas.base import CamelResponse
 from cowork.services.settings import SettingService
 
 # Both guards sit on the router rather than on the route, so a second route
@@ -44,9 +46,10 @@ from cowork.services.settings import SettingService
 # remote peer choose which credential the agent spends; desktop-only because an
 # org pod is handed a per-turn credential and has no use for a stored one.
 router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
+logger = logging.getLogger(__name__)
 
 
-class MindsCredentialBody(BaseModel):
+class MindsCredentialBody(CamelRequest):
     """The credential being handed over.
 
     Blank clears it, which is what sign-out sends. Modelled rather than read
@@ -55,6 +58,9 @@ class MindsCredentialBody(BaseModel):
     """
 
     value: str = ""
+    # The desktop sign-in identity used for the Claude Code grant.
+    account_id: str | None = None
+    active_organization_id: str | None = None
     # The organization the desktop has mounted. When sent, LLM calls bill a
     # turn key pinned to it rather than the session token.
     organization_id: str | None = None
@@ -62,34 +68,70 @@ class MindsCredentialBody(BaseModel):
     revoke_token: str | None = None
 
 
-@router.put("/minds", dependencies=[Depends(require(WindowProof))])
-def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
-    if not body.value:
-        token = body.revoke_token or runtime_credential.get_minds_credential()
-        clear_minds_credential()
-        if token:
-            # Earlier keys may still sit in a scratchpad, so revoke them all, not just the held one.
-            revoke_all_inference_keys(token)
-        return {"ok": True}
+def _send_due_build_turns() -> None:
+    """Send each Codex writer's build turn whose go waited for a MindsHub key,
+    and hold a plan an app shutdown left unheld
+    (``cowork.factory.engine_plan_go.send_due_build_turns``). It runs after the
+    push's response, and a failure here leaves the push as it was."""
+    from cowork.dev_setup import local_factory_store
+    from cowork.factory.engine_plan_go import send_due_build_turns
 
-    outgoing = get_minds_credential()
-    if body.value.startswith("mdb_") and outgoing and not outgoing.startswith("mdb_"):
-        # The key takes over unpinned first, so turns never see no credential and returning
-        # to the organization mints afresh; then revoke with the outgoing session token.
+    db_uri = local_factory_store()
+    if db_uri is None:
+        return
+    try:
+        send_due_build_turns(db_uri=db_uri)
+    except Exception as error:  # noqa: BLE001 - the next push runs the sweep again.
+        logger.warning("Could not send the build turns due at a MindsHub credential push",
+                       extra={"error_type": type(error).__name__})
+
+
+@router.put("/minds", dependencies=[Depends(require(WindowProof))])
+async def put_minds_credential(body: MindsCredentialBody, background: BackgroundTasks) -> dict[str, bool]:
+    previous = get_minds_credential()
+    previous_manual_key = bool(previous and previous.startswith("mdb_"))
+    manual_key = body.value.startswith("mdb_")
+    revoke_token = None
+    organization_id = None
+
+    if body.value:
         set_minds_credential(body.value)
-        runtime_credential.set_organization(None)
-        runtime_credential.set_inference_key(None)
-        revoke_all_inference_keys(outgoing)
-    # Repeated after a swap on purpose: one path for every hand-over.
-    set_minds_credential(body.value)
-    # A hand-entered mdb_ key already names its organization, and auth won't mint with one.
-    # A token with no organization keeps the pin; only sign-out or an mdb_ key clears it.
-    organization_id = (
-        None if body.value.startswith("mdb_") else body.organization_id or runtime_credential.get_organization()
-    )
-    runtime_credential.set_organization(organization_id)
-    if organization_id:
-        refresh_inference_key(body.value, organization_id)
+        if manual_key:
+            # The key already names its organization. Leave the old pin and
+            # discard its held key so returning to that organization mints afresh.
+            runtime_credential.set_organization(None)
+            runtime_credential.set_inference_key(None)
+            if previous and not previous_manual_key:
+                revoke_token = previous
+        else:
+            # A session token with no organization keeps the existing pin.
+            organization_id = body.organization_id or runtime_credential.get_organization()
+            runtime_credential.set_organization(organization_id)
+    else:
+        revoke_token = body.revoke_token or previous
+        clear_minds_credential()
+
+    if anthropic_grant.is_desktop_sidecar():
+        # A saved key can belong to a different account even when the sign-in
+        # identity stays the same. Update the grant before waiting on turn keys.
+        anthropic_grant.desktop_grant.handoff(
+            account_id=body.account_id,
+            active_org=body.active_organization_id,
+            key_changed=previous != body.value and (previous_manual_key or manual_key),
+        )
+
+    if revoke_token:
+        # Earlier keys can still be held by a scratchpad, so revoke them all.
+        await asyncio.to_thread(revoke_all_inference_keys, revoke_token)
+    elif organization_id:
+        await asyncio.to_thread(refresh_inference_key, body.value, organization_id)
+    if body.value:
+        # Code turns open only with the key this push carries, so a writer's
+        # plan go that came before it starts its build now, after the response,
+        # since the desktop gives this push 10 seconds. Every push that sets a
+        # credential runs it, a key that replaces a sign-in included: one whose
+        # turn key could not be minted leaves the go due for the next.
+        background.add_task(_send_due_build_turns)
     return {"ok": True}
 
 

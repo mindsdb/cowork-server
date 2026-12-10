@@ -1,0 +1,193 @@
+"""The factory's API router, mounted at ``/api/v1/factory``.
+
+The router declares ``LoopbackDesktopOnly`` once, and every route added here
+inherits it. A loopback caller can be agent code on the same machine that holds
+the bearer token, so a route that approves, starts or changes what an agent may
+do also declares ``WindowProof`` (cowork.api.v1.permissions).
+``BearerTokenMiddleware`` (cowork/auth_middleware.py) still checks the token,
+since neither ``_EXEMPT_PATHS`` nor the paths ``create_app`` exempts name a
+factory path.
+"""
+
+import asyncio
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from cowork import app_secret
+from cowork.api.v1.endpoints.guards import require_single_user
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.agent_view_routes import router as agent_view_router
+from cowork.factory.agents_preferences import router as agents_preferences_router
+from cowork.factory.ask_routes import router as ask_router
+from cowork.factory.branch_routes import router as branch_router
+from cowork.factory.checkout import read_checkout_revision
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.event_stream import event_frames, parse_after, parse_event_id, stream_position
+from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
+from cowork.factory.kind_of_work_routes import router as kind_of_work_router
+from cowork.factory.launch_routes import router as launch_router
+from cowork.factory.library_preferences import router as library_preferences_router
+from cowork.factory.library_routes import router as library_router
+from cowork.factory.notifier_cursor import router as notifier_cursor_router
+from cowork.factory.otlp import router as otlp_router
+from cowork.factory.project_connections import (
+    ProjectConnections,
+    ProjectConnectionsChanged,
+    ProjectConnectionsPatch,
+    get_connections,
+    update_connections,
+)
+from cowork.factory.prompt_origins import router as prompt_router
+from cowork.factory.records_delete_routes import router as records_delete_router
+from cowork.factory.redirects import router as redirect_router
+from cowork.factory.schemas import FactoryState, FactoryVersion, StreamRefusal
+from cowork.factory.session_end_routes import router as session_end_router
+from cowork.factory.snapshot import read_factory_state
+from cowork.factory.start_routes import router as start_router, start_owner
+from cowork.factory.token_routes import router as token_router
+from cowork.factory.tray_routes import router as tray_router
+from cowork.factory.work_item_contracts import WorkItem, WorkItemPatch
+from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
+from cowork.factory.work_items import RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item
+from cowork.factory.worktree_routes import router as worktree_router
+from cowork.services.projects import ProjectNotFoundError
+
+router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
+router.include_router(ask_router)
+router.include_router(start_router)
+router.include_router(kind_of_work_router)
+router.include_router(library_router)
+router.include_router(library_preferences_router)
+router.include_router(agents_preferences_router)
+router.include_router(notifier_cursor_router)
+router.include_router(tray_router)
+router.include_router(token_router)
+router.include_router(otlp_router)
+router.include_router(redirect_router)
+router.include_router(prompt_router)
+router.include_router(worktree_router)
+router.include_router(launch_router)
+router.include_router(branch_router)
+router.include_router(session_end_router)
+router.include_router(agent_view_router)
+router.include_router(records_delete_router)
+
+def _db_uri() -> str:
+    return get_app_settings().database.uri
+
+
+@router.post("/work-items/{work_item_id}/gate", dependencies=[Depends(require(WindowProof))], status_code=201)
+def open_gate(work_item_id: str, request: Request, body: GateRequest | None = None) -> dict[str, str]:
+    try:
+        ask = open_manual_gate(db_uri=_db_uri(), owner=start_owner(request=request), work_item_id=work_item_id,
+                               request=body or GateRequest())
+    except WorkItemNotFound:
+        raise HTTPException(status_code=404, detail="work_item_not_found") from None
+    except HandoffError as error:
+        raise HTTPException(status_code=422 if str(error) == "invalid_argument" else 409, detail=str(error)) from None
+    return {"gate_ask_id": ask.ask_id}
+
+
+@router.get(
+    "/projects/{project_id}/connections",
+    dependencies=[Depends(require_single_user)],
+    response_model=ProjectConnections,
+)
+def project_connections(*, project_id: UUID) -> ProjectConnections:
+    try:
+        return get_connections(db_uri=_db_uri(), project_id=project_id)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+
+
+@router.patch(
+    "/projects/{project_id}/connections",
+    dependencies=[Depends(require(WindowProof)), Depends(require_single_user)],
+    response_model=ProjectConnections,
+)
+def edit_project_connections(
+    *, project_id: UUID, patch: ProjectConnectionsPatch, request: Request,
+    signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
+) -> ProjectConnections:
+    if app_secret.held_handoff() is None:
+        raise WindowProof.refusal(request=request)
+    if signed_in != "1" or factory_owner_user_id() is None:
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    try:
+        return update_connections(db_uri=_db_uri(), project_id=project_id, patch=patch)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+    except ProjectConnectionsChanged as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+
+
+@router.patch("/work-items/{work_item_id}", dependencies=[Depends(require(WindowProof))], response_model=WorkItem)
+def edit_work_item(
+    work_item_id: str,
+    patch: WorkItemPatch,
+    signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
+) -> WorkItem | JSONResponse:
+    owner = factory_owner_user_id()
+    # Outside a v2 desktop launch WindowProof has no handoff to validate.
+    if owner is None or app_secret.held_handoff() is None or signed_in != "1":
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    try:
+        return patch_work_item(db_uri=_db_uri(), owner_user_id=owner, work_item_id=work_item_id, patch=patch)
+    except (WorkItemNotFound, WorkItemProjectNotFound):
+        raise HTTPException(status_code=404, detail="work_item_not_found") from None
+    except WorkItemRepositoryError as error:
+        raise HTTPException(status_code=422, detail=refusal_detail(error=error)) from None
+    except WorkKindFixed:
+        return JSONResponse(status_code=409, content={"error": "work_kind_fixed"})
+    except RepositoriesFixed:
+        return JSONResponse(status_code=409, content={"error": "repositories_fixed"})
+
+
+@router.get("/version", response_model=FactoryVersion)
+async def get_factory_version() -> FactoryVersion:
+    """The factory API version this server speaks, and its checkout's branch
+    and commit."""
+    revision = await asyncio.to_thread(read_checkout_revision)
+    return FactoryVersion(branch=revision.branch, commit=revision.commit)
+
+
+@router.get("/state", response_model=FactoryState)
+async def get_factory_state() -> FactoryState:
+    """The snapshot a consumer loads before it follows the stream."""
+    return await asyncio.to_thread(read_factory_state, db_uri=_db_uri(), owner_user_id=factory_owner_user_id())
+
+
+@router.get(
+    "/stream",
+    response_class=StreamingResponse,
+    responses={400: {"model": StreamRefusal}, 409: {"model": StreamRefusal}},
+)
+async def stream_factory_events(
+    after: str = Query(default="0"),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+):
+    """The store's events after a cursor, then each new one as it commits.
+
+    ``Last-Event-ID`` (``<epoch>:<seq>``) wins over ``?after=``, which takes
+    ``<epoch>:<seq>`` or a bare ``<seq>``. A cursor from another epoch, or
+    past the newest event, gets **409** ``cursor_stale``: the consumer loads
+    the snapshot again rather than resume where events could be missing.
+    """
+    cursor = parse_event_id(value=last_event_id) if last_event_id else parse_after(value=after)
+    if cursor is None:
+        return JSONResponse(status_code=400, content=StreamRefusal(error="cursor_invalid").model_dump())
+    db_uri = _db_uri()
+    position = await asyncio.to_thread(stream_position, db_uri=db_uri)
+    if not position.serves(cursor):
+        return JSONResponse(status_code=409, content=StreamRefusal(error="cursor_stale").model_dump())
+    return StreamingResponse(
+        event_frames(db_uri=db_uri, epoch=position.epoch, after=cursor.seq),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

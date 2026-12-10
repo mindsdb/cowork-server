@@ -20,6 +20,7 @@ from cowork.coding.contracts import (
     TaskWorkspace,
     WorkspaceKind,
     WorkspaceMode,
+    task_runs_only_here,
 )
 from cowork.coding.control_models import RunStatus, TaskControlSnapshot, TaskResourceScope
 from cowork.coding.control_service import ControlPlaneService
@@ -27,7 +28,7 @@ from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.playbooks import PlaybookService
 from cowork.coding.integrations import code_provider_mcp_url
-from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectConnection, canonical_model_id
+from cowork.coding.project_models import CodeProject, LocalFolderResource, ProjectCommand, ProjectConnection, canonical_model_id
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.project_workspaces import CommandResult, ProjectWorkspaceManager
 from cowork.coding.repository_setup import task_project
@@ -88,6 +89,41 @@ class RemoteSessionSettings:
 
 
 @dataclass(frozen=True)
+class FactoryTaskWorkspace:
+    """A server-verified Factory reservation, never part of the public task-create body."""
+
+    session_id: str
+    folders: tuple[TaskWorkspace, ...]
+    skill_names: tuple[str, ...]
+    before_start: Callable[[], None]
+    start_failed: Callable[[], None]
+    permission_mode: PermissionMode = PermissionMode.read_only
+    db_uri: str | None = None
+    #: The agent writes code, so it starts only in the Factory's prepared worktrees, in Read only too.
+    #: One that writes none reads in build mode and keeps its Read only setting.
+    writes_code: bool = False
+
+    def uses_managed_folders(self) -> bool:
+        from cowork.factory.worktrees import managed_engine_workspace_paths
+
+        return bool(self.folders) and len(managed_engine_workspace_paths(self.session_id, self.folders, db_uri=self.db_uri)) == len(self.folders)
+
+    def project_snapshot(self, *, project: CodeProject, computer_id: str) -> CodeProject:
+        resources = [
+            LocalFolderResource(id=folder.folder_id, name=folder.folder_name, path=folder.workspace_path, computer_id=computer_id)
+            for folder in self.folders
+        ]
+        return CodeProject.model_validate({**project.model_dump(), "resources": resources})
+
+    def preparation(self, *, project: CodeProject) -> LocalSessionPreparation:
+        return LocalSessionPreparation(
+            project=project, primary=self.folders[0], task_workspaces=self.folders, fallback_workspace=None,
+            permission_mode=self.permission_mode, additional_dirs=tuple(folder.workspace_path for folder in self.folders[1:]),
+            allocated_ports={}, guidance="", playbook_summary=None, environment={},
+        )
+
+
+@dataclass(frozen=True)
 class PendingLocalSession:
     """A local task recorded by ``begin`` whose workspace is not prepared yet."""
 
@@ -101,6 +137,7 @@ class PendingLocalSession:
     workspace_mode: WorkspaceMode
     control_snapshot: TaskControlSnapshot
     code_skills: CodeSkillService | None
+    factory_workspace: FactoryTaskWorkspace | None = None
 
 
 # CodingSession fields that only workspace preparation and skill resolution
@@ -133,6 +170,16 @@ def _adopt_preparation(current: CodingSession, prepared: CodingSession) -> None:
     # Other project folders are prepared as extra directories; keep any the
     # user added while the task prepared.
     current.additional_dirs = list(dict.fromkeys([*prepared.additional_dirs, *current.additional_dirs]))
+
+
+def _network_access(*, request: SessionCreateRequest, permission_mode: PermissionMode, factory: bool) -> bool:
+    """Whether a new local task starts with network access: when its request asks for it, or on Full access.
+
+    A Factory task plans first, in a read-only sandbox that asks nothing, so on Full access it starts with its
+    network off and reaches nothing before the user approves its plan. After that go, Full access runs with no
+    sandbox, which leaves the network open.
+    """
+    return request.network_access or (permission_mode == PermissionMode.full_access and not factory)
 
 
 def task_title(prompt: str) -> str:
@@ -242,6 +289,7 @@ class CodingSessionFactory:
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
         folder_busy: Callable[[set[Path]], bool] | None = None,
+        factory_workspace: FactoryTaskWorkspace | None = None,
     ) -> CodingSession | PendingLocalSession:
         """Validate a new task and record it before any slow workspace work.
 
@@ -251,6 +299,38 @@ class CodingSessionFactory:
         says whether another task holds any of the given folders.
         """
         project = self.projects.get(request.project_id) if request.project_id else None
+        if factory_workspace is not None:
+            # An agent that writes no code reads in build mode and stays Read only;
+            # Codex's plan mode instructions would keep it from calling Cowork's
+            # tools. An agent that writes code plans first, and its go picks the
+            # mode (cowork.factory.go_records.engine_task_mode): read only on a
+            # Read only Project, supervised when the user asked first, else the
+            # Project's own, which the go check binds. Only that last case may
+            # carry Approve for me or Full access.
+            task_mode = "plan" if factory_workspace.writes_code else "build"
+            if (project is None or request.engine_id != "codex" or request.task_mode != task_mode
+                    or request.workspace_mode != WorkspaceMode.in_place
+                    or request.permission_mode != factory_workspace.permission_mode
+                    or (not factory_workspace.writes_code and request.permission_mode != PermissionMode.read_only)
+                    or (request.permission_mode in {PermissionMode.workspace, PermissionMode.full_access}
+                        and request.permission_mode != project.permission_mode)):
+                raise ValueError("A Factory start requires a Project and the approved local Codex task")
+            # Every agent that writes code, and every mode that writes, starts in the
+            # Factory's own worktrees, a writer on a Read only Project included. Full
+            # access is not confined to them: after the plan go it runs with no sandbox.
+            if (factory_workspace.writes_code or request.permission_mode != PermissionMode.read_only) and (
+                not factory_workspace.uses_managed_folders() or not all(folder.base_revision for folder in factory_workspace.folders)
+            ):
+                raise ValueError("A Factory start that writes requires prepared repository worktrees")
+            project = factory_workspace.project_snapshot(project=project, computer_id=self.control.local_computer.id)
+            try:
+                self.store.load_session(factory_workspace.session_id)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("The reserved task ID is already in use")
+        if project is not None and not project.resources:
+            raise ValueError("Add a folder or repository to this project before starting a coding task")
         if request.repository_setup is not None and project is not None:
             if request.computer_id not in {None, self.control.local_computer.id}:
                 raise ValueError("Repository choices are available on this computer. Switch to this computer first")
@@ -260,13 +340,15 @@ class CodingSessionFactory:
             )
             project = self.control.runtime_project(project, TaskResourceScope(), self.control.local_computer.id)
         engine_id = request.engine_id or (project.default_engine_id if project else default_engine)
-        model = canonical_model_id(request.model or (project.default_model if project else default_model))
-        # A task chooses its own effort; otherwise it inherits the project's,
-        # provided the model it runs on advertises that level.
+        # Factory sends both approved fields, including null for the engine's own
+        # default. An omitted field still inherits the Code Project preference.
+        supplied = request.model_fields_set
+        model_default = project.default_model if project and "model" not in supplied else default_model
+        model = canonical_model_id(request.model or model_default)
         reasoning_effort = resolve_reasoning_effort(
             model,
             request.reasoning_effort,
-            project.default_reasoning_effort if project else None,
+            project.default_reasoning_effort if project and "reasoning_effort" not in supplied else None,
             model_levels,
         )
         capabilities = self.registry.get(engine_id).capabilities()
@@ -275,9 +357,13 @@ class CodingSessionFactory:
         if not credentials.minds_api_key:
             raise RuntimeError(runtime_credential.missing_minds_key_message())
 
-        session_id = str(uuid.uuid4())
-        if request.task_mode == "plan" and request.computer_id not in {None, self.control.local_computer.id}:
-            raise ValueError("Plan mode is available on this computer; choose Build for a connected computer")
+        session_id = factory_workspace.session_id if factory_workspace else str(uuid.uuid4())
+        runs_only_here = task_runs_only_here(request.task_mode, factory_owned=factory_workspace is not None)
+        if runs_only_here and request.computer_id not in {None, self.control.local_computer.id}:
+            raise ValueError(
+                "Plan mode is available on this computer; choose Build for a connected computer"
+                if factory_workspace is None else "A Factory agent runs only on this computer"
+            )
         with self.control.leases_held():
             control_snapshot = self.control.create_task_run(
                 task_id=session_id,
@@ -285,30 +371,36 @@ class CodingSessionFactory:
                 prompt=request.prompt,
                 project=project,
                 requested_resource_ids=request.resource_ids,
-                computer_id=self.control.local_computer.id if request.task_mode == "plan" or request.repository_setup is not None else request.computer_id,
+                computer_id=self.control.local_computer.id if runs_only_here or request.repository_setup is not None else request.computer_id,
                 engine_id=engine_id,
                 repository_setup=request.repository_setup,
                 standalone_computer_id=self.control.local_computer.id if project is None else None,
+                factory_start_pending=factory_workspace is not None,
             )
             runs_locally = control_snapshot.computer.id == self.control.local_computer.id
             explicit_mode = request.explicit_workspace_mode
             moved_from_busy_folder = False
             try:
-                workspace_mode = resolve_workspace_mode(
-                    explicit_mode,
-                    (request.workspace_mode if request.workspace_mode_is_default else None)
-                    or (project.default_workspace_mode if project else None),
-                    runs_locally=runs_locally,
-                    org_mode=_org_mode(),
-                )
+                org_mode = _org_mode()
+                if factory_workspace and runs_locally and not org_mode and factory_workspace.uses_managed_folders():
+                    # Factory already prepared these isolated folders. Code must use
+                    # them directly instead of preparing another checkout.
+                    workspace_mode = WorkspaceMode.in_place
+                else:
+                    workspace_mode = resolve_workspace_mode(
+                        explicit_mode,
+                        (request.workspace_mode if request.workspace_mode_is_default else None)
+                        or (project.default_workspace_mode if project else None),
+                        runs_locally=runs_locally,
+                        org_mode=org_mode,
+                    )
                 if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
                     if explicit_mode is not None:
                         raise ValueError("Branch choices start an isolated worktree; choose Worktree")
                     # The project default is a preference; branch choices need a worktree.
                     workspace_mode = WorkspaceMode.worktree
             except ValueError:
-                with suppress(KeyError, ValueError):
-                    self.control.set_run_status(control_snapshot.run.id, RunStatus.failed)
+                self._discard_unstarted_run(run_id=control_snapshot.run.id, factory_owned=factory_workspace is not None)
                 raise
             if not runs_locally:
                 return self._create_remote_session(
@@ -326,7 +418,7 @@ class CodingSessionFactory:
         try:
             # Preparation runs in the background, so reject a folder it would
             # refuse now, while the composer can still show the error.
-            if workspace_mode == WorkspaceMode.in_place:
+            if workspace_mode == WorkspaceMode.in_place and factory_workspace is None:
                 try:
                     roots = self.in_place_roots(project, request.resource_ids, request.path)
                 except (WorkspaceError, ValueError):
@@ -370,8 +462,7 @@ class CodingSessionFactory:
                         raise problem from exc
             validate_directories(request.additional_dirs)
         except Exception:
-            with suppress(KeyError, ValueError):
-                self.control.set_run_status(control_snapshot.run.id, RunStatus.failed)
+            self._discard_unstarted_run(run_id=control_snapshot.run.id, factory_owned=factory_workspace is not None)
             raise
         self.control.set_run_status(control_snapshot.run.id, RunStatus.preparing)
         pending = PendingLocalSession(
@@ -385,6 +476,7 @@ class CodingSessionFactory:
             workspace_mode=workspace_mode,
             control_snapshot=control_snapshot,
             code_skills=code_skills,
+            factory_workspace=factory_workspace,
         )
         try:
             self.store.save_session(self._placeholder_session(pending))
@@ -457,11 +549,18 @@ class CodingSessionFactory:
         request = pending.request
         preparation: LocalSessionPreparation | None = None
         try:
-            preparation = self._prepare_local_session(
-                session_id, request, pending.project, pending.workspace_mode, deleted=deleted,
-            )
+            if pending.factory_workspace is not None:
+                assert pending.project is not None
+                preparation = pending.factory_workspace.preparation(project=pending.project)
+                skill_resolution = self.skills.resolve(
+                    session_id, preparation.project, factory_skill_names=pending.factory_workspace.skill_names,
+                )
+            else:
+                preparation = self._prepare_local_session(
+                    session_id, request, pending.project, pending.workspace_mode, deleted=deleted,
+                )
+                skill_resolution = self.skills.resolve(session_id, preparation.project, pending.code_skills)
             contexts = list(request.source_contexts)
-            skill_resolution = self.skills.resolve(session_id, preparation.project, pending.code_skills)
             session = self._build_local_session(
                 session_id=session_id,
                 request=request,
@@ -474,6 +573,7 @@ class CodingSessionFactory:
                 contexts=contexts,
                 reasoning_effort=pending.reasoning_effort,
                 workspace_mode=pending.workspace_mode,
+                factory=pending.factory_workspace is not None,
             )
             # The placeholder has been visible and editable since ``begin``:
             # queued follow-ups, title, pin and config changes stay, and only
@@ -489,6 +589,10 @@ class CodingSessionFactory:
             )
             self.control.set_run_status(pending.control_snapshot.run.id, RunStatus.ready)
             self._emit_workspace_ready(session)
+            if pending.factory_workspace is not None:
+                self.control.store.update_run(
+                    pending.control_snapshot.run.id, lambda run: setattr(run, "factory_start_pending", False),
+                )
             # The user's own checkouts are already set up; setup commands are
             # for the fresh folders an isolated task gets.
             if preparation.project and session.workspace_mode != WorkspaceMode.in_place and not cancelled():
@@ -505,12 +609,19 @@ class CodingSessionFactory:
                 self.store.update_session(session_id, self._forget_workspace)
             raise
 
+    def _discard_unstarted_run(self, *, run_id: str, factory_owned: bool) -> None:
+        if factory_owned:
+            # A retried go reuses its prepared folders and reserved task ID.
+            self.control.delete_task(run_id)
+        else:
+            with suppress(KeyError, ValueError):
+                self.control.set_run_status(run_id, RunStatus.failed)
+
     def abandon(self, pending: PendingLocalSession) -> None:
         """Remove a task that never started preparing its workspace."""
-        with suppress(KeyError, ValueError):
-            self.control.set_run_status(pending.control_snapshot.run.id, RunStatus.failed)
         with suppress(FileNotFoundError):
             self.store.delete_session(pending.session_id)
+        self._discard_unstarted_run(run_id=pending.control_snapshot.run.id, factory_owned=pending.factory_workspace is not None)
 
     def _placeholder_session(self, pending: PendingLocalSession) -> CodingSession:
         request = pending.request
@@ -523,6 +634,8 @@ class CodingSessionFactory:
         snapshot = pending.control_snapshot
         return CodingSession(
             id=pending.session_id,
+            factory_owned=pending.factory_workspace is not None,
+            factory_reads_only=pending.factory_workspace is not None and not pending.factory_workspace.writes_code,
             title=task_title(request.prompt),
             engine_id=pending.engine_id,
             engine_adapter_version=pending.adapter_version,
@@ -532,7 +645,9 @@ class CodingSessionFactory:
             reasoning_effort=pending.reasoning_effort,
             service_tier=request.service_tier,
             personality=request.personality,
-            network_access=request.network_access or permission_mode.value == "full_access",
+            network_access=_network_access(
+                request=request, permission_mode=permission_mode, factory=pending.factory_workspace is not None,
+            ),
             web_search=request.web_search,
             task_id=snapshot.task.id,
             run_id=snapshot.run.id,
@@ -544,7 +659,8 @@ class CodingSessionFactory:
             runtime_epoch=snapshot.run.epoch,
             project_id=project.id if project else None,
             project_name=project.name if project else None,
-            source_path=request.path or "",
+            source_path=pending.factory_workspace.folders[0].workspace_path if pending.factory_workspace else request.path or "",
+            additional_dirs=[folder.workspace_path for folder in pending.factory_workspace.folders[1:]] if pending.factory_workspace else [],
             # Empty until ``complete`` prepares it; workspace operations refuse
             # a local task without one.
             workspace_path="",
@@ -705,6 +821,7 @@ class CodingSessionFactory:
         contexts: list[SourceContext],
         reasoning_effort: str | None,
         workspace_mode: WorkspaceMode,
+        factory: bool,
     ) -> CodingSession:
         project = preparation.project
         instructions = project_instructions(
@@ -732,7 +849,9 @@ class CodingSessionFactory:
             reasoning_effort=reasoning_effort,
             service_tier=request.service_tier,
             personality=request.personality,
-            network_access=request.network_access or preparation.permission_mode.value == "full_access",
+            network_access=_network_access(
+                request=request, permission_mode=preparation.permission_mode, factory=factory,
+            ),
             web_search=request.web_search,
             additional_dirs=list(dict.fromkeys(preparation.additional_dirs)),
             writes_allowed=not untracked,

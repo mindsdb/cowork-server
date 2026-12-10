@@ -1,0 +1,660 @@
+"""Work-item progress and the asks that hand control from one Factory agent to the next."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import Literal, NamedTuple, get_args
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlmodel import Session, col, select
+
+from cowork.capability_tokens import SessionScope
+from cowork.factory.ask_answers import prepare_opening
+from cowork.factory.ask_broker import finish_in_transaction, pending_start_draft, record_opening_in_transaction
+from cowork.factory.ask_records import Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row
+from cowork.factory.contract import LaunchFailedReason, StartHarness
+from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
+from cowork.factory.first_start import first_start_row, update_page_instruction
+from cowork.factory.kind_of_work import resolve_start_prefill
+from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.library import publish_pending_page, save_start_draft
+from cowork.factory.library_update import update_page_of
+from cowork.factory.mindshub_reads import mark_read_due
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow, LibraryPageRow,
+    PageVersionRow,
+)
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import (
+    active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
+)
+from cowork.factory.starter_skills import approval_instruction, skills_instruction
+from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
+from cowork.factory.write_path import read_transaction, write_transaction
+
+
+class HandoffError(ValueError):
+    """A refusal code shared by the MCP caller and the gate route. ``str()`` stays the bare code, which the routes
+    compare; ``hint`` tells an agent what to do instead, and only the MCP refusal shows it."""
+
+    def __init__(self, code: str, *, hint: str | None = None) -> None:
+        super().__init__(code)
+        self.hint = hint
+
+    def agent_text(self) -> str:
+        return f"{self}: {self.hint}" if self.hint else str(self)
+
+
+class StepDoneInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    agent_step: str | None = None
+    summary: str | None = Field(default=None, min_length=1)
+    next: FlowAgent | None = None
+    findings: dict | None = None
+    parts: list[ProposedPart] | None = None
+
+    @field_validator("summary")
+    @classmethod
+    def _readable_summary(cls, value: str | None) -> str | None:
+        if value is not None:
+            if not value.strip() or "\x00" in value:
+                raise ValueError("The summary must contain text")
+            value.encode("utf-8")
+        return value
+
+
+class GateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["next_agent", "sign_off"] = "next_agent"
+
+
+def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
+    if work_kind == "pr_review":
+        return ("pr_review",)
+    if work_kind == "general":
+        return ("start_work", "answer")
+    return ("start_work", "debug" if work_kind == "debug" else "build", "review")
+
+
+def following_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> FlowAgent | None:
+    flow = flow_agents(work_kind)
+    if flow_agent not in flow:
+        raise HandoffError("invalid_argument")
+    index = flow.index(flow_agent) + 1
+    return flow[index] if index < len(flow) else None
+
+
+#: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
+#: work, so callers check a step with ``step_allowed``.
+AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
+    "start_work": frozenset({"picks", "draft", "ticket_draft", "sign_off", "create_ticket"}),
+    "build": frozenset({"picks", "plan", "code", "sign_off"}),
+    "review": frozenset({"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"}),
+    "debug": frozenset({"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"}),
+    "pr_review": frozenset({"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
+    "answer": frozenset({"picks", "answer"}),
+}
+
+
+@dataclass(frozen=True)
+class WriterPlan:
+    """A writer's plan step, and the label of the step its build turn goes on to, as its skill names them."""
+
+    plan_step: str
+    build_step_label: str
+
+
+#: Each agent that writes code, which plans before it builds. Every flow agent outside NO_CODE_AGENTS is here.
+WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
+    "build": WriterPlan(plan_step="plan", build_step_label="Code"),
+    "debug": WriterPlan(plan_step="plan_fix", build_step_label="Fix"),
+    "review": WriterPlan(plan_step="fix_plan", build_step_label="Push fixes"),
+}
+#: Each writer's plan step: Build's Plan, Debug's Plan the fix and Review's Fix plan.
+PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
+
+
+def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str) -> bool:
+    """Whether the sidecar takes this step id from this agent on this kind of work."""
+    if flow_agent == "review" and step == "verify":
+        return work_kind == "debug"
+    if flow_agent == "start_work" and work_kind == "general" and step == "create_ticket":
+        return False
+    return step in AGENT_STEPS.get(flow_agent, frozenset())
+
+
+def _valid_step(*, item: WorkItem, step: str) -> bool:
+    if item.flow_step not in flow_agents(item.work_kind):
+        return False
+    return step_allowed(work_kind=item.work_kind, flow_agent=item.flow_step, step=step)
+
+
+def current_flow_session(*, session: Session, item: WorkItem) -> str | None:
+    """Only the most recent successful start owns this role, including after a redo."""
+    if item.state != "in_progress" or not item.flow_step:
+        return None
+    cancelled = select(FactoryLaunchCancellation.session_id)
+    current = session.exec(select(AskRow.launch_session_id).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        AskRow.kind == "next_agent", col(AskRow.go_used_at).is_not(None),
+        col(AskRow.launch_session_id).is_not(None), col(AskRow.launch_session_id).not_in(cancelled),
+        col(AskRow.go_pick)["flow_agent"].as_string() == item.flow_step,
+    ).order_by(col(AskRow.go_used_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
+    if current is not None:
+        return current
+    # Earlier stores recorded the first go on the work item itself.
+    first = session.exec(select(FactoryWorkItemRow.first_session_id).where(
+        FactoryWorkItemRow.id == work_item_row_id(work_item_id=item.id),
+        col(FactoryWorkItemRow.first_session_id).not_in(cancelled),
+    )).first()
+    if first is None:
+        return None
+    launch = last_launch_state_in_transaction(session=session, session_id=first)
+    if launch and (launch[0].user_id, launch[0].project_id, launch[0].work_item_id, launch[0].data["flow_agent"]) == (
+        item.owner_user_id, item.project_id, item.id, item.flow_step,
+    ):
+        return first
+    return None
+
+
+def _subject_asks(*, item: WorkItem, subject_session_id: str):
+    return select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
+        AskRow.work_item_id == item.id, AskRow.session_id == subject_session_id,
+        col(AskRow.handoff).is_not(None),
+    ).order_by(col(AskRow.opened_seq).desc())
+
+
+def latest_sign_off(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    return session.exec(_subject_asks(item=item, subject_session_id=subject_session_id).where(
+        AskRow.kind == "sign_off", col(AskRow.handoff)["kind"].as_string() == "sign_off",
+    ).limit(1)).first()
+
+
+def approved_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    sign_off = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
+    if (sign_off and sign_off.state == "answered" and sign_off.decision == "sign_off"
+            and sign_off.summary and sign_off.answered_in == "inbox"):
+        return sign_off
+    return None
+
+
+def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    if item.flow_step != "start_work":
+        return None
+    signed = approved_start_draft(session=session, item=item, subject_session_id=subject_session_id)
+    if signed is None:
+        raise HandoffError("sign_off_required", hint=(
+            'Open the draft with step_done(agent_step="sign_off", summary=...) and wait for the person to sign off.'
+        ))
+    return signed
+
+
+def _outstanding(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    asks = _subject_asks(item=item, subject_session_id=subject_session_id)
+    return session.exec(asks.where(
+        (AskRow.state == "open") | ((AskRow.decision == "start") & col(AskRow.go_recorded_at).is_not(None)
+                                    & col(AskRow.go_used_at).is_(None))
+    ).limit(1)).first()
+
+
+def _report_written(*, session: Session, item: WorkItem, subject_session_id: str) -> bool:
+    """Whether the subject wrote a page on the work item, or saved a version of the page it was started to update."""
+    if session.exec(select(LibraryPageRow.page_id).where(
+        LibraryPageRow.owner_user_id == item.owner_user_id, LibraryPageRow.project_id == item.project_id,
+        LibraryPageRow.work_item_id == item.id, LibraryPageRow.writer_session_id == subject_session_id,
+    ).limit(1)).first() is not None:
+        return True
+    page_id = update_page_of(session=session, owner_user_id=item.owner_user_id, project_id=item.project_id,
+                             session_id=subject_session_id)
+    return page_id is not None and session.exec(select(PageVersionRow.version).where(
+        PageVersionRow.page_id == page_id,
+        col(PageVersionRow.actor)["kind"].as_string() == "session",
+        col(PageVersionRow.actor)["id"].as_string() == subject_session_id,
+    ).limit(1)).first() is not None
+
+
+def _start_line_head(*, item: WorkItem, next_agent: FlowAgent, harness: Harness, update_page_id: str | None) -> str:
+    """The sidecar's own words that open a hand-off's start line on ``harness``. A note follows on its own line."""
+    kind = item.work_kind
+    if kind is None:
+        raise HandoffError("invalid_argument")
+    skills = skills_instruction(kind, next_agent, harness=harness)
+    head = (
+        f"{FLOW_AGENT_LABELS[next_agent]} on work item {item.number} ({kind.replace('_', ' ')}). "
+        f"Read it with work_item_get for {item.id}" + (f", and {skills}." if skills else ".")
+    )
+    if update_page_id:
+        head += f" Then {update_page_instruction(update_page_id)}"
+    return head + approval_instruction(next_agent, harness=harness)
+
+
+def start_line_for_harness(
+    *, start_line: str, item: WorkItem, next_agent: FlowAgent, update_page_id: str | None, proposed: Harness,
+    picked: Harness,
+) -> str:
+    """A hand-off go's start line on the harness the user picked. The card already puts the picked harness's
+    opening words in place (``Proposal.start_line_heads``), so its line passes unchanged. A line that still opens
+    with the words for the proposal's harness names skills that may not reach ``picked``, so those words are
+    rebuilt for ``picked``, and the rest of the line, the note and any edit after those words, stays. A line
+    whose opening words the user edited stays as written."""
+    head = _start_line_head(item=item, next_agent=next_agent, harness=proposed, update_page_id=update_page_id)
+    if picked == proposed or not start_line.startswith(head):
+        return start_line
+    rebuilt = _start_line_head(item=item, next_agent=next_agent, harness=picked, update_page_id=update_page_id)
+    return rebuilt + start_line.removeprefix(head)
+
+
+def _proposal(
+    *, item: WorkItem, next_agent: FlowAgent, note: str | None, opening: StartPrefill, update_page_id: str | None,
+) -> Proposal:
+    kind = item.work_kind
+    if kind is None:
+        raise HandoffError("invalid_argument")
+    start_line = _start_line_head(item=item, next_agent=next_agent, harness=opening.prefill.harness,
+                                  update_page_id=update_page_id)
+    if note:
+        start_line += "\n" + note
+    heads = {harness: _start_line_head(item=item, next_agent=next_agent, harness=harness, update_page_id=update_page_id)
+             for harness in get_args(StartHarness)}
+    return Proposal(
+        flow_agent=next_agent, work_item_id=item.id, work_kind=kind, start_line=start_line,
+        repositories=item.repositories, branch=item.branch, working_folder="", start_line_heads=heads,
+        **opening.prefill.model_dump(exclude={"mode"}),
+    )
+
+
+def _open(
+    *, session: Session, item: WorkItem, subject_session_id: str, kind: Literal["next", "ended", "final", "sign_off"],
+    next_agent: FlowAgent | None, summary: str, source: EventSource = "sidecar", redo_of: str | None = None,
+    note: str | None = None, report_digest: str | None = None, update_page_id: str | None = None,
+) -> Ask:
+    """Open the subject's hand-off ask. ``update_page_id`` is the Library page the next agent may update, which
+    only a run again of an agent started to update it carries."""
+    assert update_page_id is None or next_agent is not None
+    subject = last_launch_state_in_transaction(session=session, session_id=subject_session_id)
+    if subject is None or item.flow_step is None:
+        raise HandoffError("wrong_agent")
+    launch = subject[0]
+    if (launch.user_id, launch.project_id, launch.work_item_id, launch.data["flow_agent"]) != (
+        item.owner_user_id, item.project_id, item.id, item.flow_step,
+    ):
+        raise HandoffError("wrong_agent")
+    # A hand-off often leaves its agent idle and never ended, so mark its MindsHub total due.
+    mark_read_due(session=session, session_id=subject_session_id)
+    opening = proposal = None
+    if next_agent:
+        if item.work_kind is None:
+            raise HandoffError("invalid_argument")
+        # A gate opened by the agent has no window to supply the user's defaults.
+        # Keep the original default available below any current kind or project setting.
+        first = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
+        default = None
+        fallback_harness = None
+        if first and first.start_opening:
+            original = StartPrefill.model_validate(first.start_opening)
+            if original.prefill_source == "user_default":
+                default = original.prefill
+            elif original.prefill_source in ("project_default", "harness_default"):
+                fallback_harness = original.prefill.harness
+        opening = resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
+                                        work_kind=item.work_kind, user_default=default, fallback_harness=fallback_harness)
+        proposal = _proposal(item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=update_page_id)
+    opened, _ = record_opening_in_transaction(
+        db=session, user_id=item.owner_user_id, project_id=item.project_id, source=source,
+        ask=Ask(
+            ask_id=str(uuid4()), kind="sign_off" if kind == "sign_off" else "next_agent",
+            session_id=subject_session_id, work_item_id=item.id, harness=launch.harness, summary=summary,
+            proposal=proposal, answerable_in=["inbox", "tab"],
+            handoff=Handoff(kind=kind, flow_agent=item.flow_step, redo_of=redo_of, report_digest=report_digest,
+                            report_written=_report_written(session=session, item=item, subject_session_id=subject_session_id)),
+        ),
+    )
+    assert opened is not None
+    if note and (not opened.proposal or opened.proposal.start_line != proposal.start_line):
+        raise HandoffError("invalid_argument")
+    if opening is not None:
+        row = session.get(AskRow, opened.ask_id)
+        assert row is not None
+        row.start_opening = opening.model_dump(mode="json")
+        row.update_page_id = update_page_id
+    return opened
+
+
+def open_next_in_transaction(
+    *, session: Session, item: WorkItem, subject_session_id: str, next_agent: FlowAgent | None,
+    summary: str, redo_of: str | None = None, note: str | None = None, update_page_id: str | None = None,
+) -> Ask:
+    return _open(
+        session=session, item=item, subject_session_id=subject_session_id, kind="next" if next_agent else "final",
+        next_agent=next_agent, summary=summary, redo_of=redo_of, note=note, update_page_id=update_page_id,
+    )
+
+
+_SIGN_OFF_AGENTS = {"start_work", "build", "debug", "review", "pr_review"}
+
+
+def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None) -> FlowAgent | None:
+    """The successor Cowork proposes on approval, once this writer has no separate draft PR action due."""
+    from cowork.factory.mcp_tools import TOOLS
+
+    draft_pr = TOOLS.get("pr_create_draft")
+    if flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
+        flow_agent=flow_agent, harness=harness, work_item_id=item.id,
+    ):
+        return None
+    return following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
+
+
+def _check_sign_off(*, item: WorkItem) -> None:
+    if item.flow_step not in _SIGN_OFF_AGENTS:
+        raise HandoffError("invalid_argument")
+
+
+def open_manual_gate_in_transaction(*, session: Session, item: WorkItem, subject_session_id: str,
+                                    request: GateRequest) -> Ask:
+    signed = None
+    if request.kind == "next_agent":
+        signed = _require_start_draft(session=session, item=item, subject_session_id=subject_session_id)
+    if _outstanding(session=session, item=item, subject_session_id=subject_session_id):
+        raise HandoffError("gate_open")
+    if item.flow_step is None:
+        raise HandoffError("not_open")
+    if request.kind == "sign_off":
+        _check_sign_off(item=item)
+        target = None
+        kind = "sign_off"
+    else:
+        target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+        kind = "next" if target else "final"
+    return _open(session=session, item=item, subject_session_id=subject_session_id, source="window",
+                 kind=kind, next_agent=target, summary=signed.summary if signed else "")
+
+
+def open_manual_gate(*, db_uri: str, owner: str, work_item_id: str, request: GateRequest) -> Ask:
+    with write_transaction(db_uri=db_uri) as db:
+        item = get_work_item_in_transaction(session=db, owner_user_id=owner, work_item_id=work_item_id)
+        subject = current_flow_session(session=db, item=item)
+        if subject is None:
+            raise HandoffError("not_open")
+        opened = open_manual_gate_in_transaction(session=db, item=item, subject_session_id=subject, request=request)
+    notifier_for(db_uri=db_uri).publish()
+    return opened
+
+
+def _engine_plan(*, item: WorkItem, scope: SessionScope, args: StepDoneInput) -> bool:
+    """Whether this is a Codex · MindsHub writer's report of its plan, which opens its Plan ask with or without parts.
+
+    Claude Code asks for an unsplit plan's go through ExitPlanMode, which Cowork's hook turns into a Plan ask
+    (``cowork.factory.claude_permission_asks``). Code's engine has no plan approval the Factory shows, so the
+    sidecar opens the ask, and the go starts the agent's build turn (``cowork.factory.engine_plan_go``).
+    """
+    return (scope.harness == "codex_engine" and item.flow_step in PLAN_STEPS
+            and args.agent_step == PLAN_STEPS[item.flow_step] and args.next is None)
+
+
+class PlanSubmission(NamedTuple):
+    """The subject's Plan ask after a plan report: its id, or None when the report names none, whether this report
+    opened it, and whether it still waits for the user's answer."""
+
+    ask_id: str | None
+    opened: bool
+    is_open: bool
+
+
+_NO_PLAN = PlanSubmission(ask_id=None, opened=False, is_open=False)
+
+
+def _plan_submission(
+    *, session: Session, item: WorkItem, session_id: str, scope: SessionScope, args: StepDoneInput, gate_open: bool,
+    unsplit: bool,
+) -> PlanSubmission:
+    """Open or keep the subject's Plan ask. Only a plan with parts opens one, unless ``unsplit`` lets a plan
+    without them open it too."""
+    plans = _subject_asks(item=item, subject_session_id=session_id).where(
+        AskRow.source == "sidecar", AskRow.kind == "plan_review", col(AskRow.handoff)["kind"].as_string() == "plan",
+    )
+    existing = session.exec(plans.limit(1)).first()
+    if not args.parts and not unsplit:
+        if existing and existing.state == "open":
+            return PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=True)
+        return _NO_PLAN
+
+    finishing = args.next == "review"
+    parts = [part.model_dump(mode="json") for part in args.parts or ()]
+    if existing and existing.parts == parts and (finishing or existing.plan == args.summary):
+        if existing.state == "open":
+            return PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=True)
+        if existing.state == "answered" and existing.decision == "approve_review_edits":
+            return _NO_PLAN if finishing else PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=False)
+    if gate_open:
+        raise HandoffError("gate_open")
+    if existing and existing.state == "open":
+        finish_in_transaction(session=session, row=existing, state="withdrawn", reason="Plan revised", source="sidecar")
+    opened, _ = record_opening_in_transaction(
+        db=session, user_id=item.owner_user_id, project_id=item.project_id, source="sidecar", launch_seq=scope.launch_seq,
+        ask=Ask(ask_id=str(uuid4()), kind="plan_review", work_item_id=item.id, session_id=session_id,
+                handoff=Handoff(kind="plan", flow_agent=item.flow_step, report_written=False),
+                harness=scope.harness, summary=args.summary, plan=args.summary, parts=args.parts or [],
+                answerable_in=["inbox"]),
+    )
+    if opened is None:
+        raise HandoffError("invalid_argument")
+    if opened.plan != args.summary or opened.parts != (args.parts or []):
+        # Only offer an approval for content the user can read in full. The broker's redaction of credential-shaped
+        # text, or its cut of a long string, changed what the agent sent, so the agent can shorten or rephrase it.
+        raise HandoffError("plan_not_shown_in_full")
+    return PlanSubmission(ask_id=opened.ask_id, opened=True, is_open=True)
+
+
+def _submit(
+    *, session: Session, item: WorkItem, session_id: str, scope: SessionScope, args: StepDoneInput,
+) -> tuple[dict, Literal["event", "refresh"] | None]:
+    existing = _outstanding(session=session, item=item, subject_session_id=session_id)
+    if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
+        raise HandoffError("invalid_argument")
+    if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
+        _require_start_draft(session=session, item=item, subject_session_id=session_id)
+    sign_off_digest = None
+    if args.agent_step == "sign_off" and args.summary and "next" not in args.model_fields_set:
+        sign_off_digest = sha256(args.summary.encode()).hexdigest()
+        if not (existing and existing.kind == "sign_off" and existing.source == "window" and not existing.summary):
+            # A deliberately reopened window can receive a new report. Otherwise a
+            # delayed retry still refers to the exact report the user already answered.
+            saved_digest = col(AskRow.handoff)["report_digest"].as_string()
+            previous = session.exec(_subject_asks(item=item, subject_session_id=session_id).where(
+                AskRow.kind == "sign_off", AskRow.state == "answered",
+                (saved_digest == sign_off_digest) | (saved_digest.is_(None) & (AskRow.summary == args.summary)),
+            ).limit(1)).first()
+            if previous:
+                return {"gate_ask_id": previous.ask_id}, None
+        if (existing and existing.handoff["kind"] == "next" and not existing.handoff.get("redo_of")
+                and (existing.state == "open" or (item.flow_step == "start_work" and existing.launch_session_id is None
+                                                   and not approved_start_draft(session=session, item=item, subject_session_id=session_id)))):
+            # A new report needs its own go. Retire the old proposal before it can start a successor.
+            finish_in_transaction(session=session, row=existing, state="withdrawn", reason="Report revised", source="sidecar")
+            existing = None
+    if existing is not None and (existing.handoff.get("redo_of") or existing.go_recorded_at is not None):
+        raise HandoffError("gate_open")
+    if args.model_fields_set == {"agent_step"} and args.agent_step is not None:
+        if item.agent_step == args.agent_step:
+            return {"agent_step": args.agent_step}, None
+        report_agent_step(session=session, item=item, agent_step=args.agent_step)
+        return {"agent_step": args.agent_step}, "event"
+    if args.summary is None:
+        raise HandoffError("invalid_argument")
+    if args.parts and (item.flow_step != "build" or args.agent_step not in (None, "plan")
+                       or args.next not in (None, "build", "review")):
+        raise HandoffError("invalid_argument")
+    engine_plan = _engine_plan(item=item, scope=scope, args=args)
+    if item.flow_step == "build" or engine_plan:
+        plan = _plan_submission(
+            session=session, item=item, session_id=session_id, scope=scope, args=args,
+            gate_open=existing is not None and existing.kind != "plan_review", unsplit=engine_plan,
+        )
+        if plan.ask_id:
+            changed = plan.opened
+            if engine_plan and item.agent_step != args.agent_step and plan.is_open:
+                # A Codex writer's plan that waits for its go moves the step strip to its plan step, as the step
+                # alone would. A repeat of an approved plan, and a Claude Code split plan, leave the strip.
+                report_agent_step(session=session, item=item, agent_step=args.agent_step)
+                changed = True
+            return {"gate_ask_id": plan.ask_id}, "event" if changed else None
+    if "next" in args.model_fields_set:
+        target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+        if args.agent_step is not None:
+            if args.agent_step == "sign_off" and item.flow_step in _SIGN_OFF_AGENTS:
+                opening = 'Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+                successor = sign_off_successor(item=item, flow_agent=item.flow_step, harness=scope.harness)
+                if successor is not None:
+                    raise HandoffError("invalid_argument", hint=(
+                        f"{opening} End your turn. On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[successor]}."
+                    ))
+                first_call = f"{opening} After approval,"
+            else:
+                first_call = "Report the step with step_done(agent_step=...) alone. Then"
+            raise HandoffError(
+                "invalid_argument",
+                hint=f"{first_call} hand off with step_done(summary=..., next=...), omitting agent_step.",
+            )
+        if args.next != target:
+            raise HandoffError("invalid_argument")
+        kind = "next" if target else "final"
+    elif args.agent_step == "sign_off":
+        _check_sign_off(item=item)
+        target = None
+        kind = "sign_off"
+    else:
+        raise HandoffError("invalid_argument")
+    if existing:
+        if existing.handoff["kind"] != kind:
+            raise HandoffError("gate_open")
+        if existing.source == "window" and not existing.summary and existing.state == "open":
+            if kind == "sign_off":
+                report_agent_step(session=session, item=item, agent_step="sign_off")
+            update = prepare_opening(ask=ask_from_row(row=existing).model_copy(update={"summary": args.summary}))
+            existing.summary = update.summary
+            existing.handoff = {**existing.handoff, "report_written": _report_written(
+                session=session, item=item, subject_session_id=session_id,
+            )}
+            if sign_off_digest:
+                existing.handoff = {**existing.handoff, "report_digest": sign_off_digest}
+            return {"gate_ask_id": existing.ask_id}, "refresh"
+        if kind == "sign_off" and item.flow_step == "start_work" and existing.summary != args.summary:
+            raise HandoffError("gate_open", hint="The person is still deciding on the earlier draft shown for sign-off.")
+        return {"gate_ask_id": existing.ask_id}, None
+    if kind == "next":
+        approved = latest_sign_off(session=session, item=item, subject_session_id=session_id)
+        if approved and approved.state == "answered" and approved.decision == "sign_off":
+            # A delayed completion after Not now returns the proposal the user's sign-off already opened.
+            successor = session.exec(_subject_asks(item=item, subject_session_id=session_id).where(
+                AskRow.opened_seq > approved.opened_seq, col(AskRow.handoff)["kind"].as_string() == "next",
+            ).limit(1)).first()
+            if successor:
+                return {"gate_ask_id": successor.ask_id}, None
+    if kind == "sign_off":
+        report_agent_step(session=session, item=item, agent_step="sign_off")
+    opened = _open(session=session, item=item, subject_session_id=session_id, kind=kind, next_agent=target,
+                   summary=args.summary, report_digest=sign_off_digest)
+    return {"gate_ask_id": opened.ask_id}, "event"
+
+
+def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> dict:
+    if scope.work_item_id is None:
+        raise HandoffError("wrong_agent")
+    with write_transaction(db_uri=scope.db_uri) as db:
+        try:
+            item = get_work_item_in_transaction(session=db, owner_user_id=scope.user_id, work_item_id=scope.work_item_id)
+        except WorkItemNotFound:
+            raise HandoffError("wrong_agent") from None
+        if item.project_id != scope.project_id:
+            raise HandoffError("wrong_agent")
+        if item.state != "in_progress":
+            raise HandoffError("not_open")
+        launch = active_launch_in_transaction(session=db, session_id=session_id)
+        if (not launch or launch.seq != scope.launch_seq or item.flow_step != scope.flow_agent
+                or session_id != current_flow_session(session=db, item=item)):
+            raise HandoffError("wrong_agent")
+        result, notification = _submit(session=db, item=item, session_id=session_id, scope=scope, args=args)
+        saved_page = None
+        if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
+            ask = db.get(AskRow, result["gate_ask_id"])
+            if ask.summary != args.summary:
+                raise HandoffError("draft_not_shown_in_full", hint="Shorten the draft or remove credential-shaped text.")
+            saved_page = item.notes_page_id
+            if saved_page is None:
+                raise HandoffError("draft_page_missing")
+            save_start_draft(session=db, db_uri=scope.db_uri, page_id=saved_page, owner=item.owner_user_id,
+                             project_id=item.project_id, work_item_id=item.id, session_id=session_id, draft=ask.summary)
+    if saved_page:
+        publish_pending_page(db_uri=scope.db_uri, page_id=saved_page)
+    # A late agent summary enriches the window's existing opening without a second ask.opened event.
+    if notification == "refresh":
+        notifier_for(db_uri=scope.db_uri).publish_state_change()
+    elif notification == "event":
+        notifier_for(db_uri=scope.db_uri).publish()
+    return result
+
+
+def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict:
+    with read_transaction(db_uri=db_uri) as db:
+        asks = _subject_asks(item=item, subject_session_id=session_id)
+        result = {}
+        for kind in ("sign_off", "plan_review"):
+            row = db.exec(asks.where(AskRow.kind == kind).limit(1)).first()
+            if row is not None:
+                result[kind] = {"gate_ask_id": row.ask_id, "opened_seq": row.opened_seq,
+                                "state": row.state, "decision": row.decision}
+        return result
+
+
+def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) -> None:
+    if (not event.work_item_id or not event.session_id or event.data.reason in {"clear", "resume", "fork", "branch"}
+            or event.source == "launcher" and event.data.reason in get_args(LaunchFailedReason)):
+        return
+    if not session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.seq == row.seq, session_boundary(FactoryEventRow),
+    )).first():
+        return
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=event.user_id, work_item_id=event.work_item_id)
+    except WorkItemNotFound:
+        return
+    if item.project_id != event.project_id or current_flow_session(session=session, item=item) != event.session_id:
+        return
+    subject = last_launch_state_in_transaction(session=session, session_id=event.session_id)
+    if not subject or subject[0].harness != event.harness or subject[0].data["flow_agent"] != item.flow_step:
+        return
+    users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
+    if not users_end and owes_start_line(launch=subject[0], tab=session.get(FactoryHostedTab, event.session_id)):
+        # No agent ran yet: Codex's trust step sends no start line, and a Start again that no process registered
+        # on started nothing. The user's Start again starts this agent, and an ended card's Run again would start
+        # a second one beside it. End agent rules Start again out, so it opens the ended card, whose Run again
+        # runs the step again on any harness.
+        return
+    asks = _subject_asks(item=item, subject_session_id=event.session_id)
+    saw_sign_off = False
+    for gate in session.exec(asks).all():
+        if not users_end and pending_start_draft(row=gate):
+            return
+        if gate.kind == "sign_off":
+            saw_sign_off = True
+        if gate.kind == "next_agent" and not saw_sign_off and gate.state != "withdrawn":
+            # A later revised report supersedes a prior proposal, even one the user declined.
+            # An empty window proposal was never submitted by the agent. A declined
+            # manual opening must not conceal the agent's subsequent exit.
+            if gate.source != "window" or gate.summary or gate.decision == "start" or gate.handoff.get("redo_of"):
+                return
+        if gate.state == "open":
+            finish_in_transaction(session=session, row=gate, state="withdrawn", reason="Agent ended", source="sidecar")
+    next_agent = (following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+                  if item.work_kind and item.flow_step in flow_agents(item.work_kind) else None)
+    if item.flow_step == "start_work" and not approved_start_draft(
+        session=session, item=item, subject_session_id=event.session_id,
+    ):
+        next_agent = None
+    _open(session=session, item=item, subject_session_id=event.session_id, kind="ended", next_agent=next_agent,
+          summary=f"{FLOW_AGENT_LABELS[item.flow_step]} ended without a hand-off.")

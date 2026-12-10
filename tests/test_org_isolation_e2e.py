@@ -620,6 +620,9 @@ B_ADMIN = {**B, "X-User-Roles": "manage-organization"}
 
 
 def test_settings_writes_are_org_isolated(client, isolated_settings_database):
+    # Every org reads global rows by design, so a global key left by another
+    # test in the shared database would read as B's own.
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is False, "a global decision_model_api_key row is left in the database"
     # org A's admin stores an org credential (an own model provider's key is
     # refused in org mode, so this uses the org's decision-model key)
     assert client.put("/api/v1/settings/decision_model_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200

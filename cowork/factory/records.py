@@ -1,0 +1,877 @@
+"""One session record per agent Factory starts, with its conversations and interventions.
+
+Only the launcher's ``session.launching`` that carries the start's picks
+(``launch``) and ``started_by`` creates a record, so a session Factory didn't
+start never gets one. Every later event of that session updates the record in
+the event's own write transaction: ``cowork.factory.event_stream`` calls
+``update_session_records`` once per stored event. The update runs in a
+savepoint, so a failure in it rolls back the record's change alone, logs one
+error line, and still stores the event.
+
+Records hold no message text: no prompt, reply, title or note, and a source
+link keeps its URL only up to the ticket's id. They're kept until a user
+deletes them.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal, NamedTuple
+from urllib.parse import urlsplit
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
+from sqlmodel import Session, col, or_, select
+
+from cowork.coding.git_transport import is_valid_branch_name
+from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
+from cowork.factory.events import (
+    END_AGENT_REASON,
+    ConversationOpener,
+    EventSource,
+    FactoryEvent,
+    HarnessPick,
+    LaunchPick,
+    ModelEffort,
+    PrefillSource,
+    SessionLaunching,
+    SessionLaunchingData,
+)
+from cowork.factory.library_contracts import PageId
+from cowork.factory.measurement_contracts import FindingCounts, InterventionKind, PullRequestId, RequestInput
+from cowork.factory.models import (
+    AskRow,
+    FactoryConversationRecordRow,
+    FactoryEventRow,
+    FactoryInterventionRecordRow,
+    FactorySessionRecordRow,
+    FactoryWorkItemMember,
+    FactoryWorkItemRepositoryRow,
+    FactoryWorkItemRow,
+)
+from cowork.factory.pr_attribution import RecordBranchFacts
+from cowork.factory.work_item_contracts import ConfirmedWorktree, NO_CODE_AGENTS, FlowAgent, SourceLink, WorkKind, public_work_item_id, work_item_row_id
+from cowork.factory.write_path import read_transaction, write_transaction
+
+logger = logging.getLogger(__name__)
+
+#: The version of the three records' shapes. A breaking change takes a new
+#: version, with the old shape kept to read old rows.
+SCHEMA_VERSION = 1
+
+InterventionActor = Literal["user", "coordinator", "auto"]
+
+#: Which intervention an answered ask writes. A next-agent answer is a start,
+#: recorded in the next agent's ``launch``, or a Not now, which starts nothing,
+#: so it writes none, and neither does any other kind this map leaves out.
+ASK_INTERVENTIONS: dict[AskKind, InterventionKind] = {
+    "permission": "approval",
+    "question": "answer",
+    "plan_review": "answer",
+    "sign_off": "answer",
+    "rule_proposal": "answer",
+}
+
+#: The kinds this module reads. Every other kind skips the record write.
+_RECORD_KINDS = frozenset({
+    "session.launching", "session.started", "conversation.started", "conversation.ended", "session.ended",
+    "turn.started", "turn.ended", "stopped", "interrupted", "failed", "ask.answered", "memory.proposed", "model.changed",
+    "effort.changed",
+})
+
+
+class _SessionRecordFields(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: int
+    record_version: int
+    session_id: str
+    user_id: str
+    project_id: str
+    work_item_id: str | None
+    flow_agent: FlowAgent
+    work_kind: WorkKind | None
+    flow_step: FlowAgent | None
+    #: The step its agent last reported; None until its first report.
+    agent_step: str | None
+    source_ref: SourceLink | None
+    #: "owner/name".
+    repo: str | None
+    #: None in a detached worktree.
+    branch: str | None
+    #: Each repository and branch the session took, in order. A repository appears again each time
+    #: the session reclaimed its branch's folder from another agent.
+    confirmed_worktrees: list[ConfirmedWorktree] | None = None
+    prs: list[PullRequestId]
+    attempt: int
+    redo_of: str | None
+    continues: str | None
+    launch: LaunchPick
+    agent: Harness
+    harness_version: str | None
+    models: list[ModelEffort]
+    working_seconds: float
+    elapsed_seconds: float
+    #: Micro-USD; None when any request is unpriced.
+    usd_list: int | None
+    usd_unpriced_requests: int
+    interventions: dict[InterventionKind, int]
+    outcome: Literal["merged", "accepted", "abandoned", "open"]
+    outcome_source: Literal["pr", "work_item", "none"]
+    findings: FindingCounts | None
+    started_at: AwareDatetime
+    ended_at: AwareDatetime | None
+    last_activity_at: AwareDatetime
+
+
+class StartBoxSessionRecord(_SessionRecordFields):
+    """An agent the user started from the Start box, or a coordinator from its start card."""
+
+    started_by: Literal["user"]
+
+
+class NextAgentSessionRecord(_SessionRecordFields):
+    """An agent the flow's next-agent ask started."""
+
+    started_by: Literal["flow_step"]
+
+
+class ProposalSessionRecord(_SessionRecordFields):
+    """An agent the user started with Start on a coordinator's ``session_propose`` ask."""
+
+    started_by: Literal["proposal"]
+
+
+class LibraryUpdateSessionRecord(_SessionRecordFields):
+    """An agent the user started to update one Library page, from the Start box or
+    with a hand-off's run again of that agent."""
+
+    started_by: Literal["library_update"]
+    #: The page this agent may read and save as its writer would (``cowork.factory.library_update``).
+    update_page_id: PageId
+
+
+SessionRecord = Annotated[
+    StartBoxSessionRecord | NextAgentSessionRecord | ProposalSessionRecord | LibraryUpdateSessionRecord,
+    Field(discriminator="started_by"),
+]
+_SESSION_RECORD = TypeAdapter(SessionRecord)
+
+
+class ConversationRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: int
+    record_version: int
+    session_id: str
+    #: 1 for the session's first conversation, then one more for each.
+    index: int
+    harness_session_id: str | None
+    opened_by: ConversationOpener
+    previous_index: int | None
+    started_at: AwareDatetime
+    ended_at: AwareDatetime | None
+    turns: int
+    usd_list: int | None
+    input_tokens: int
+
+
+class InterventionRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: int
+    record_version: int
+    session_id: str
+    conversation_index: int | None
+    harness_session_id: str | None
+    turn_index: int | None
+    kind: InterventionKind
+    actor: InterventionActor
+    at: AwareDatetime
+    waited_seconds: float | None
+    ask_id: str | None
+    #: The source of the event that wrote it, or of the route a redirect came through.
+    source: EventSource
+
+
+def harness_default_pick(*, launched: HarnessPick) -> HarnessPick:
+    """The pick a start opens on before anything fills it: the harness's own model and effort."""
+    return HarnessPick(harness=launched.harness, launch_mode=launched.launch_mode, mode=launched.mode)
+
+
+def launch_pick(
+    *,
+    launched: HarnessPick,
+    approved: HarnessPick | None = None,
+    prefill: HarnessPick | None = None,
+    prefill_source: PrefillSource = "harness_default",
+    recommended: ModelEffort | None = None,
+    recommended_ultracode: bool | None = None,
+    by_auto: bool = False,
+) -> LaunchPick:
+    """The ``launch`` for a start's ``session.launching``: what the start
+    opened on, what it recommended, and what launched.
+
+    ``prefill`` defaults to the harness's own default, with ``prefill_source``
+    ``harness_default``, until a start fills its picks from elsewhere. When
+    the shell overrides an approved pick, the approval still determines ``took``.
+    """
+    selected = approved or launched
+    opened_on = prefill or harness_default_pick(launched=selected)
+    if by_auto:
+        took = "auto_mode"
+    elif selected == opened_on:
+        took = "prefill"
+    elif recommended is not None and (selected.model, selected.effort) == (recommended.model, recommended.effort) and (
+        recommended_ultracode is None or selected.ultracode == recommended_ultracode
+    ):
+        took = "recommendation"
+    else:
+        took = "own_pick"
+    return LaunchPick(
+        prefill=opened_on, prefill_source=prefill_source, recommended=recommended,
+        recommended_ultracode=recommended_ultracode, launched=launched, took=took,
+    )
+
+
+def source_ref_without_title(*, source: SourceLink) -> SourceLink:
+    """``source`` with its URL cut after the ticket's id, so no title or text
+    is kept. A URL with no id where the provider puts it keeps only its host.
+    A user and password before the host are dropped too."""
+    parts = urlsplit(source.url)
+    host = parts.netloc.rpartition("@")[2]
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if source.provider == "linear":
+        marks, ticket = {"issue"}, source.ref
+    else:
+        marks, ticket = {"issues", "pull"}, source.ref.rpartition("#")[2]
+    for position, segment in enumerate(segments[1:], start=1):
+        if segments[position - 1] in marks and segment.casefold() == ticket.casefold():
+            path = "/" + "/".join(segments[: position + 1])
+            return source.model_copy(update={"url": f"{parts.scheme}://{host}{path}"})
+    return source.model_copy(update={"url": f"{parts.scheme}://{host}"})
+
+
+def update_session_records(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> None:
+    """Update the records ``event`` touches, in the event's transaction."""
+    if event.session_id is None or event.kind not in _RECORD_KINDS:
+        return
+    if event.kind == "stopped":
+        # The stop acknowledgement owns this intervention. Retrying a committed
+        # acknowledgement cannot repair a missing record.
+        _apply(session=session, event=event, row=row)
+        return
+    # The caller's own pending writes flush here, so an error in them is never
+    # logged as the record's.
+    session.flush()
+    try:
+        with session.begin_nested():
+            _apply(session=session, event=event, row=row)
+    except Exception:
+        logger.exception(
+            "factory session record update failed",
+            extra={"session_id": event.session_id, "seq": row.seq, "event_kind": event.kind},
+        )
+
+
+#: The openers of a conversation that holds no history until its first turn: a first start and a ``/clear``.
+_EMPTY_OPENERS = ("startup", "clear")
+
+#: How a reseeded record's conversation is opened (``reseed_session_record``): as one that holds history from its
+#: first moment, as a ``/resume`` opens one. No hook opens a ``resume`` with no conversation before it, since a
+#: ``/resume`` always leaves one.
+_KEPT_CONVERSATION_OPENER: ConversationOpener = "resume"
+
+
+class KeptConversation(NamedTuple):
+    """A conversation that holds history, whose record a records delete removes while the harness keeps it."""
+
+    harness_session_id: str | None
+
+
+def reseed_session_record(
+    *, session: Session, launch: FactoryEventRow, branch_facts: RecordBranchFacts | None,
+    conversation: KeptConversation | None,
+) -> bool:
+    """Create an empty session record from a stored launcher ``session.launching``, as storing it first did.
+
+    A records delete calls this for an agent whose launch is still open, so
+    the agent records again from its next turn. The new record keeps the
+    deleted record's branch facts (``branch_facts``), as the launcher stored
+    them for the launch: its ``confirmed_worktrees``, None included, and its
+    ``repo`` and ``branch``, which a record with None there owns its branch
+    by. So a pull request the agent opens on its branch still finds it
+    (``pr_attribution.branch_targets``). With no deleted record, the new one
+    keeps what ``_create`` gives it. ``conversation`` is the newest
+    conversation the delete removed the record of while the harness keeps it.
+    The new record then opens on it as a conversation that holds history from
+    its first moment, opened by ``resume`` with no conversation before it and
+    no turn, so a relaunch still resumes it
+    (``latest_conversation_empty_in_transaction``) and the agent's next turn
+    counts in it. The record's write runs in a savepoint:
+    a stored launch that no longer parses, or a record that fails, logs one
+    line, writes nothing and returns False, and the delete still commits.
+    """
+    session.flush()
+    try:
+        event = SessionLaunching(
+            user_id=launch.user_id, project_id=launch.project_id, session_id=launch.session_id,
+            harness_session_id=launch.harness_session_id, work_item_id=launch.work_item_id,
+            harness=launch.harness, source="launcher", at=launch.at,
+            data=SessionLaunchingData.model_validate(launch.data),
+        )
+        with session.begin_nested():
+            _create(session=session, event=event, at=launch.at)
+            created = session.get(FactorySessionRecordRow, launch.session_id)
+            if created is not None and branch_facts is not None:
+                created.repo, created.branch = branch_facts.repo, branch_facts.branch
+                worktrees = branch_facts.confirmed_worktrees
+                created.confirmed_worktrees = (
+                    None if worktrees is None else [worktree.model_dump(mode="json") for worktree in worktrees]
+                )
+            if created is not None and conversation is not None:
+                session.add(_conversation(
+                    session_id=launch.session_id, index=1, opened_by=_KEPT_CONVERSATION_OPENER, previous_index=None,
+                    at=launch.at, harness_session_id=conversation.harness_session_id,
+                ))
+    except Exception:
+        logger.exception(
+            "factory session record reseed failed",
+            extra={"session_id": launch.session_id, "seq": launch.seq, "event_kind": launch.kind},
+        )
+        return False
+    return session.get(FactorySessionRecordRow, launch.session_id) is not None
+
+
+def record_redirect(*, db_uri: str, session_id: str, at: datetime, source: EventSource) -> bool:
+    """Count a line the user sent to a working session, in its own transaction.
+
+    A time later than now counts as now. A read checks first, so a session
+    with nothing to count never waits on the writer lock. Call it from a
+    worker thread, never on the event loop.
+    """
+    at = min(at.astimezone(UTC), datetime.now(UTC))
+    with read_transaction(db_uri=db_uri) as session:
+        if _redirect_turn(session=session, session_id=session_id, at=at) is None:
+            return False
+    with write_transaction(db_uri=db_uri) as session:
+        return add_redirect(session=session, session_id=session_id, at=at, source=source)
+
+
+def count_engine_steer(*, db_uri: str | None, session_id: str) -> None:
+    """Count a steer the Code mode engine took, on a desktop with a factory store.
+
+    The steer already happened, so a failed count logs one error line and
+    leaves the steer as it was.
+    """
+    if db_uri is None:
+        return
+    try:
+        record_redirect(db_uri=db_uri, session_id=session_id, at=datetime.now(UTC), source="engine")
+    except Exception:
+        logger.exception("factory steer count failed", extra={"session_id": session_id})
+
+
+def add_redirect(*, session: Session, session_id: str, at: datetime, source: EventSource,
+                 engine_turn_id: str | None = None) -> bool:
+    """Count a line the user sent to a working session. Writes nothing, and
+    answers False, unless the session has a record and was Working at ``at``."""
+    turn_index = _redirect_turn(session=session, session_id=session_id, at=at, engine_turn_id=engine_turn_id)
+    record = session.get(FactorySessionRecordRow, session_id)
+    if turn_index is None or record is None:
+        return False
+    _add_intervention(
+        session=session, record=record, kind="redirect", actor="user", at=at, source=source, turn_index=turn_index,
+    )
+    _touch(record=record, at=at)
+    session.add(record)
+    return True
+
+
+def confirm_session_worktrees(
+    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, session_id: str,
+    assignments: Sequence[ConfirmedWorktree], reacquired: bool = False,
+) -> None:
+    """Record successful branch checkouts or handovers in the launcher's transaction.
+
+    A session has one working branch per repository. A retry keeps its original
+    confirmation time. An initial empty sequence records that no checkout was
+    confirmed. Reclaiming the same branch adds the new effective time and
+    preserves the earlier owner's interval for PRs opened before the reclaim.
+    """
+    row = session.get(FactorySessionRecordRow, session_id)
+    item = _joined_work_item(session=session, session_id=session_id, work_item_id=work_item_id)
+    if (
+        item is None or row is None or row.work_item_id != work_item_id
+        or item.owner_user_id != owner_user_id or row.user_id != owner_user_id
+        or item.project_id != project_id or row.project_id != project_id
+    ):
+        raise ValueError("worktree confirmations require a session of the work item")
+    repositories = {repo.casefold() for repo in session.exec(
+        select(FactoryWorkItemRepositoryRow.repo).where(FactoryWorkItemRepositoryRow.work_item_id == item.id)
+    )}
+    history = [ConfirmedWorktree.model_validate(raw) for raw in row.confirmed_worktrees or []]
+    by_repo = {entry.repo.casefold(): entry for entry in history}
+    for assignment in assignments:
+        key = assignment.repo.casefold()
+        if key not in repositories or not is_valid_branch_name(assignment.branch):
+            raise ValueError("worktree must name a selected repository and a valid branch")
+        previous = by_repo.get(key)
+        if previous and previous.branch != assignment.branch:
+            raise ValueError("session already confirmed a different branch in this repository")
+        if previous is None or (reacquired and assignment != previous):
+            history.append(assignment)
+            by_repo[key] = assignment
+    stored = [entry.model_dump(mode="json") for entry in history]
+    if stored != row.confirmed_worktrees:
+        row.confirmed_worktrees = stored
+        row.record_version += 1
+
+
+def read_session_record(*, db_uri: str, session_id: str) -> SessionRecord | None:
+    with read_transaction(db_uri=db_uri) as session:
+        record = session.get(FactorySessionRecordRow, session_id)
+        return None if record is None else session_record(row=record)
+
+
+def session_record(*, row: FactorySessionRecordRow) -> SessionRecord:
+    """A stored record, read as the arm its ``started_by`` names."""
+    return _SESSION_RECORD.validate_python(row.model_dump())
+
+
+def read_conversations(*, db_uri: str, session_id: str) -> list[ConversationRecord]:
+    with read_transaction(db_uri=db_uri) as session:
+        rows = session.exec(
+            select(FactoryConversationRecordRow)
+            .where(FactoryConversationRecordRow.session_id == session_id)
+            .order_by(col(FactoryConversationRecordRow.index))
+        ).all()
+        return [ConversationRecord.model_validate(row.model_dump()) for row in rows]
+
+
+def read_interventions(*, db_uri: str, session_id: str) -> list[InterventionRecord]:
+    with read_transaction(db_uri=db_uri) as session:
+        rows = session.exec(
+            select(FactoryInterventionRecordRow)
+            .where(FactoryInterventionRecordRow.session_id == session_id)
+            .order_by(col(FactoryInterventionRecordRow.id))
+        ).all()
+        return [InterventionRecord.model_validate(row.model_dump()) for row in rows]
+
+
+def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> None:
+    session_id = event.session_id
+    assert session_id is not None
+    record = session.get(FactorySessionRecordRow, session_id)
+    if isinstance(event, SessionLaunching):
+        if event.source != "launcher":
+            return
+        if record is None:
+            _create(session=session, event=event, at=row.at)
+        else:
+            _relaunch(session=session, record=record, data=event.data, at=row.at)
+        return
+    if record is None:
+        return
+    at = row.at
+    match event.kind:
+        case "session.started":
+            _current_conversation(session=session, record=record, at=at, harness_session_id=event.harness_session_id)
+        case "conversation.started":
+            _open_conversation(
+                session=session, record=record, opened_by=event.data.opened_by, at=at,
+                harness_session_id=event.harness_session_id,
+            )
+        case "conversation.ended":
+            current = _latest_conversation(session=session, session_id=session_id)
+            if current is not None and current.ended_at is None:
+                current.ended_at = at
+                current.record_version += 1
+                session.add(current)
+        case "turn.started":
+            current = _current_conversation(
+                session=session, record=record, at=at, harness_session_id=event.harness_session_id,
+            )
+            current.turns += 1
+            current.record_version += 1
+            session.add(current)
+        case "turn.ended":
+            record.last_activity_at = max(record.last_activity_at, at)
+            # A turn interrupted at or after the session's end stopped as part
+            # of that end, as when End agent cancels an engine turn, so one End
+            # counts once. An Esc before the end still counts when its report
+            # arrives after the end. A turn Stop already recorded counts once too.
+            # An abort Claude Code pins on the system or the session is no
+            # intervention of the user's (``TurnEndedData.by_user``).
+            if (
+                event.data.reason == "interrupt" and event.data.by_user is not False
+                and (record.ended_at is None or at < record.ended_at)
+                and not _already_stopped(session=session, session_id=session_id, turn_index=event.data.turn_index)
+            ):
+                _add_intervention(
+                    session=session, record=record, kind="interrupt", actor="user", at=at, source=event.source,
+                    turn_index=event.data.turn_index,
+                )
+        case "stopped":
+            _add_intervention(
+                session=session, record=record, kind="stop", actor="user", at=at, source=event.source,
+                turn_index=event.data.turn_index,
+            )
+        case "interrupted" | "failed":
+            record.last_activity_at = max(record.last_activity_at, at)
+        case "session.ended":
+            _end(session=session, record=record, at=at)
+            # Only the launcher's end is the user's click; a hook can send any reason.
+            if event.data.reason == END_AGENT_REASON and event.source == "launcher":
+                _add_intervention(session=session, record=record, kind="end", actor="user", at=at, source=event.source)
+        case "ask.answered":
+            ask = session.get(AskRow, event.data.ask_id)
+            kind = ASK_INTERVENTIONS.get(ask.kind) if ask is not None else None
+            # A completion observes the tool, not who approved it. User-configured
+            # Claude hooks can answer the same native prompt as a person.
+            if ask is not None and ask.hook_match is not None and event.data.answered_in == "tab":
+                kind = None
+            if kind is not None:
+                _add_intervention(
+                    session=session, record=record, kind=kind, at=at, source=event.source,
+                    actor="auto" if event.data.answered_in == "auto" else "user",
+                    # A Claude Code hook ask settles at a later hook, which can store the turn's end or the next
+                    # turn's start first. The answer belongs to the turn open when the window sent it.
+                    turn_index=(_turn_at(session=session, session_id=session_id, at=ask.sent_at)
+                                if ask.hook_match is not None and ask.sent_at is not None
+                                else _open_turn(session=session, session_id=session_id, before_seq=row.seq)),
+                    waited_seconds=event.data.waited_seconds, ask_id=event.data.ask_id,
+                )
+        case "memory.proposed":
+            if event.data.quote_passed:
+                _add_intervention(
+                    session=session, record=record, kind="correction", actor="user", at=at, source=event.source,
+                    turn_index=_open_turn(session=session, session_id=session_id, before_seq=row.seq),
+                )
+        case "model.changed" | "effort.changed":
+            _add_intervention(
+                session=session, record=record, at=at, source=event.source, actor="user",
+                kind="model_change" if event.kind == "model.changed" else "effort_change",
+                turn_index=_open_turn(session=session, session_id=session_id, before_seq=row.seq),
+            )
+    _touch(record=record, at=at)
+    session.add(record)
+
+
+def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
+    data = event.data
+    if data.launch is None or data.started_by is None:
+        logger.warning(
+            "factory session launch carries no start picks; no session record written",
+            extra={"session_id": event.session_id},
+        )
+        return
+    work_kind = flow_step = source_ref = repo = branch = None
+    outcome, outcome_source = "open", "none"
+    item = _joined_work_item(session=session, session_id=event.session_id, work_item_id=event.work_item_id)
+    if item is None and event.work_item_id and data.started_by in ("flow_step", "library_update"):
+        # Hosted setup has reserved a hand-off's click, such as a run again of
+        # an update agent. Its process joins the item only after spawn, but its
+        # attempt already has the approved launch context.
+        claim = session.exec(select(AskRow.ask_id).where(
+            AskRow.launch_session_id == event.session_id, AskRow.work_item_id == event.work_item_id,
+            AskRow.user_id == event.user_id, AskRow.project_id == event.project_id, col(AskRow.handoff).is_not(None),
+        )).first()
+        if claim:
+            item = session.get(FactoryWorkItemRow, work_item_row_id(work_item_id=event.work_item_id))
+    if item is not None and (item.owner_user_id, item.project_id) == (event.user_id, event.project_id):
+        work_kind = item.work_kind
+        flow_step = data.flow_agent if data.started_by == "flow_step" else item.flow_step
+        if item.sources:
+            source_ref = source_ref_without_title(source=SourceLink.model_validate(item.sources[0])).model_dump()
+        repo = session.exec(
+            select(FactoryWorkItemRepositoryRow.repo)
+            .where(FactoryWorkItemRepositoryRow.work_item_id == item.id)
+            .order_by(col(FactoryWorkItemRepositoryRow.position))
+            .limit(1)
+        ).first()
+        branch = None if data.flow_agent in NO_CODE_AGENTS else item.branch
+        if item.prs:
+            from cowork.factory import measurement_rollup_tables as totals
+
+            inherited = session.scalar(select(totals.items.c.outcome).where(
+                totals.items.c.work_item_id == event.work_item_id
+            ))
+            if inherited in {"open", "merged", "abandoned"}:
+                outcome, outcome_source = inherited, "pr"
+    values: dict[str, Any] = dict(
+        session_id=event.session_id, schema_version=SCHEMA_VERSION, record_version=1, started_by=data.started_by,
+        update_page_id=data.update_page_id, user_id=event.user_id, project_id=event.project_id, work_item_id=event.work_item_id,
+        flow_agent=data.flow_agent, work_kind=work_kind, flow_step=flow_step, agent_step=None,
+        source_ref=source_ref, repo=repo, branch=branch, confirmed_worktrees=[], prs=[], attempt=data.attempt, redo_of=data.redo_of,
+        continues=data.continues, launch=data.launch.model_dump(mode="json"), agent=event.harness,
+        harness_version=data.harness_version, models=[], working_seconds=0.0, elapsed_seconds=0.0, usd_list=0,
+        usd_unpriced_requests=0, interventions={}, outcome=outcome, outcome_source=outcome_source, findings=None,
+        started_at=at, ended_at=None, last_activity_at=at,
+    )
+    # A value no read could parse fails here, inside the savepoint, and never commits.
+    _SESSION_RECORD.validate_python(values)
+    session.add(FactorySessionRecordRow(**values))
+
+
+def _relaunch(*, session: Session, record: FactorySessionRecordRow, data: SessionLaunchingData, at: datetime) -> None:
+    """A relaunch under the same session id, as after a quit, keeps the one
+    record. Its first ``session.started`` continues the newest conversation
+    and opens none, so an ended record and its newest conversation open
+    again."""
+    if record.ended_at is not None:
+        record.ended_at = None
+        current = _latest_conversation(session=session, session_id=record.session_id)
+        if current is not None and current.ended_at is not None:
+            current.ended_at = None
+            current.record_version += 1
+            session.add(current)
+    if data.harness_version is not None:
+        record.harness_version = data.harness_version
+    _touch(record=record, at=at)
+    session.add(record)
+
+
+def _joined_work_item(*, session: Session, session_id: str | None, work_item_id: str | None) -> FactoryWorkItemRow | None:
+    """The work item the launcher joined this session to before its launch,
+    when it's the one the launch names."""
+    if session_id is None or work_item_id is None:
+        return None
+    member = session.exec(
+        select(FactoryWorkItemMember).where(FactoryWorkItemMember.session_id == session_id)
+    ).one_or_none()
+    if member is None or public_work_item_id(member.work_item_id) != work_item_id:
+        return None
+    return session.get(FactoryWorkItemRow, member.work_item_id)
+
+
+def _touch(*, record: FactorySessionRecordRow, at: datetime) -> None:
+    """Every update bumps ``record_version`` and moves the wall clock on."""
+    record.record_version += 1
+    elapsed = ((record.ended_at or at) - record.started_at).total_seconds()
+    record.elapsed_seconds = max(record.elapsed_seconds, elapsed)
+
+
+def _end(*, session: Session, record: FactorySessionRecordRow, at: datetime) -> None:
+    if record.ended_at is None:
+        record.ended_at = at
+    record.last_activity_at = max(record.last_activity_at, at)
+    current = _latest_conversation(session=session, session_id=record.session_id)
+    if current is not None and current.ended_at is None:
+        current.ended_at = at
+        current.record_version += 1
+        session.add(current)
+
+
+def _latest_conversation(*, session: Session, session_id: str) -> FactoryConversationRecordRow | None:
+    return session.exec(
+        select(FactoryConversationRecordRow)
+        .where(FactoryConversationRecordRow.session_id == session_id)
+        .order_by(col(FactoryConversationRecordRow.index).desc())
+        .limit(1)
+    ).first()
+
+
+def latest_conversation_empty_in_transaction(*, session: Session, session_id: str) -> bool:
+    """Whether the session's newest conversation holds no history, read in the
+    caller's transaction: the session has none yet, or its newest is a first
+    start or a ``/clear`` with no turn since. A ``/resume`` or ``/branch``
+    opens on a conversation that already holds history, so it is never empty.
+
+    Conversation rows exist only beside the session's record, so a session
+    with no record, as from an older build or a record write that failed,
+    reads as not empty: nothing says its conversation holds no history."""
+    if session.get(FactorySessionRecordRow, session_id) is None:
+        return False
+    latest = _latest_conversation(session=session, session_id=session_id)
+    return latest is None or (latest.turns == 0 and latest.opened_by in _EMPTY_OPENERS)
+
+
+def kept_conversation_in_transaction(*, session: Session, session_id: str) -> KeptConversation | None:
+    """The session's newest conversation when it holds history, read in the caller's transaction; None when the
+    session has none, or its newest is a first start or a ``/clear`` with no turn since.
+
+    A records delete reads it before it removes the conversation's record. It reads columns only, so no loaded
+    row holds the key that the reseeded record's conversation takes (``reseed_session_record``)."""
+    conversation = FactoryConversationRecordRow
+    latest = session.exec(
+        select(conversation.harness_session_id, conversation.opened_by, conversation.turns)
+        .where(conversation.session_id == session_id)
+        .order_by(col(conversation.index).desc())
+        .limit(1)
+    ).first()
+    if latest is None or (latest.turns == 0 and latest.opened_by in _EMPTY_OPENERS):
+        return None
+    return KeptConversation(harness_session_id=latest.harness_session_id)
+
+
+def latest_conversation_reseeded_in_transaction(*, session: Session, session_id: str) -> bool:
+    """Whether the session's newest conversation is the one a records delete opened its reseeded record on
+    (``reseed_session_record``), with no turn in it yet, read in the caller's transaction."""
+    latest = _latest_conversation(session=session, session_id=session_id)
+    return (
+        latest is not None and latest.turns == 0 and latest.previous_index is None
+        and latest.opened_by == _KEPT_CONVERSATION_OPENER
+    )
+
+
+def _current_conversation(
+    *, session: Session, record: FactorySessionRecordRow, at: datetime, harness_session_id: str | None,
+) -> FactoryConversationRecordRow:
+    """The session's latest conversation, opening its first when it has none.
+
+    A relaunch whose newest conversation is empty
+    (``latest_conversation_empty_in_transaction``) starts a fresh harness
+    session, so that conversation takes the new id.
+    """
+    current = _latest_conversation(session=session, session_id=record.session_id)
+    if current is None:
+        current = _conversation(
+            session_id=record.session_id, index=1, opened_by="startup", previous_index=None, at=at,
+            harness_session_id=harness_session_id,
+        )
+        session.add(current)
+        session.flush()
+    elif current.turns == 0 and harness_session_id is not None and current.harness_session_id != harness_session_id:
+        current.harness_session_id = harness_session_id
+        current.record_version += 1
+        session.add(current)
+    return current
+
+
+def _open_conversation(
+    *, session: Session, record: FactorySessionRecordRow, opened_by: ConversationOpener, at: datetime,
+    harness_session_id: str | None,
+) -> None:
+    previous = _latest_conversation(session=session, session_id=record.session_id)
+    if previous is not None and previous.ended_at is None:
+        previous.ended_at = at
+        previous.record_version += 1
+        session.add(previous)
+    index = 1 if previous is None else previous.index + 1
+    session.add(_conversation(
+        session_id=record.session_id, index=index, opened_by=opened_by,
+        previous_index=None if previous is None else previous.index, at=at, harness_session_id=harness_session_id,
+    ))
+    session.flush()
+
+
+def _conversation(
+    *, session_id: str, index: int, opened_by: ConversationOpener, previous_index: int | None, at: datetime,
+    harness_session_id: str | None,
+) -> FactoryConversationRecordRow:
+    return FactoryConversationRecordRow(
+        session_id=session_id, index=index, schema_version=SCHEMA_VERSION, record_version=1,
+        harness_session_id=harness_session_id, opened_by=opened_by, previous_index=previous_index, started_at=at,
+        ended_at=None, turns=0, usd_list=0, input_tokens=0,
+    )
+
+
+def _latest_open_turn(*, session: Session, session_id: str, through, order, engine_turn_id: str | None = None) -> int | None:
+    # An interrupt for an older turn may arrive after a newer turn opens. Only
+    # that newer turn's end (or a whole-session boundary) can close it.
+    rows = select(FactoryEventRow.kind, FactoryEventRow.data).where(FactoryEventRow.session_id == session_id, through)
+    opener = session.exec(rows.where(FactoryEventRow.kind == "turn.started").order_by(*order).limit(1)).first()
+    if opener is None or type(opener.data.get("turn_index")) is not int:
+        return None
+    if engine_turn_id is not None and opener.data.get("engine_turn_id") != engine_turn_id:
+        return None
+    turn_index = opener.data["turn_index"]
+    index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    boundary = or_(
+        col(FactoryEventRow.kind).in_(("turn.started", "interrupted", "failed", "session.ended", "session.launching")),
+        (FactoryEventRow.kind == "turn.ended") & (index >= turn_index),
+        ((FactoryEventRow.kind == "stopped") & (index.is_(None) | (index >= turn_index))
+         & col(FactoryEventRow.data)["next_prompt"].as_boolean().is_(False)
+         & col(FactoryEventRow.data)["preserve_current_turn"].as_boolean().is_not(True)),
+    )
+    latest = session.exec(rows.where(boundary).order_by(*order).limit(1)).one()
+    return turn_index if latest.kind == "turn.started" else None
+
+
+def _open_turn(*, session: Session, session_id: str, before_seq: int) -> int | None:
+    return _latest_open_turn(session=session, session_id=session_id, through=FactoryEventRow.seq < before_seq,
+                             order=(col(FactoryEventRow.seq).desc(),))
+
+
+def _turn_at(*, session: Session, session_id: str, at: datetime, engine_turn_id: str | None = None) -> int | None:
+    """The turn open at ``at`` by event time, including late openers and closers."""
+    return _latest_open_turn(session=session, session_id=session_id, through=FactoryEventRow.at <= at,
+                             order=(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()), engine_turn_id=engine_turn_id)
+
+
+def _redirect_turn(*, session: Session, session_id: str, at: datetime, engine_turn_id: str | None = None) -> int | None:
+    """Attribute a line by event time, including late openers and closers."""
+    if session.get(FactorySessionRecordRow, session_id) is None:
+        return None
+    turn = _turn_at(session=session, session_id=session_id, at=at, engine_turn_id=engine_turn_id)
+    return None if turn is None or _waits_on_an_ask(session=session, session_id=session_id, at=at) else turn
+
+
+def _waits_on_an_ask(*, session: Session, session_id: str, at: datetime) -> bool:
+    """Whether the session waited on an ask at ``at``. An ask it waits on
+    moves it from Working to Needs you. An Enter then answers the
+    ask's menu, and the answer counts on its own. An ask the agent doesn't
+    wait on, such as a rule proposal or a question on its Library page, leaves it Working,
+    and so does an ask whose answer the window delivered."""
+    query = select(AskRow.ask_id).where(
+        AskRow.session_id == session_id,
+        col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
+        AskRow.opened_at <= at,
+        or_(AskRow.state == "open", col(AskRow.answered_at) > at),
+        or_(col(AskRow.sent_at).is_(None), col(AskRow.sent_at) > at),
+    )
+    return session.exec(query.limit(1)).first() is not None
+
+
+def _already_stopped(*, session: Session, session_id: str, turn_index: int) -> bool:
+    conversation = _latest_conversation(session=session, session_id=session_id)
+    return session.exec(select(FactoryInterventionRecordRow.id).where(
+        FactoryInterventionRecordRow.session_id == session_id, FactoryInterventionRecordRow.kind == "stop",
+        FactoryInterventionRecordRow.turn_index == turn_index,
+        FactoryInterventionRecordRow.conversation_index == (conversation.index if conversation else None),
+    ).limit(1)).first() is not None
+
+
+def record_page_answer_in_transaction(*, session: Session, ask: AskRow) -> None:
+    """Write the writer's ``answer`` intervention for its Library page question, answered in the Inbox, in the
+    answer's own write. The ask's ``ask.answered`` names no session, since no harness holds a page's question, so
+    the event fold never reaches the writer's record."""
+    if ask.session_id is None or ask.answered_at is None:
+        return
+    record = session.get(FactorySessionRecordRow, ask.session_id)
+    if record is None or (record.user_id, record.project_id) != (ask.user_id, ask.project_id):
+        return
+    _add_intervention(
+        session=session, record=record, kind=ASK_INTERVENTIONS["question"], actor="user", at=ask.answered_at,
+        source="window", waited_seconds=ask.waited_seconds, ask_id=ask.ask_id,
+    )
+    _touch(record=record, at=ask.answered_at)
+    session.add(record)
+
+
+def _add_intervention(
+    *, session: Session, record: FactorySessionRecordRow, kind: InterventionKind, actor: InterventionActor,
+    at: datetime, source: EventSource, turn_index: int | None = None, waited_seconds: float | None = None,
+    ask_id: str | None = None,
+) -> None:
+    current = _latest_conversation(session=session, session_id=record.session_id)
+    session.add(FactoryInterventionRecordRow(
+        session_id=record.session_id, schema_version=SCHEMA_VERSION, record_version=1,
+        conversation_index=None if current is None else current.index,
+        harness_session_id=None if current is None else current.harness_session_id,
+        turn_index=turn_index, kind=kind, actor=actor, at=at, waited_seconds=waited_seconds, ask_id=ask_id,
+        source=source,
+    ))
+    # A new dict, so the JSON column sees the change.
+    record.interventions = {**record.interventions, kind: record.interventions.get(kind, 0) + 1}
+    from cowork.factory.measurement_rollups import add_intervention
+
+    add_intervention(session=session, session_id=record.session_id, kind=kind)
+
+def record_request(*, db_uri: str, request: RequestInput, now: datetime | None = None) -> None:
+    """Submit one model attempt to the session's durable measurement writer."""
+    from cowork.factory.measurement_writer import record_request as submit
+
+    submit(db_uri=db_uri, request=request, now=now)

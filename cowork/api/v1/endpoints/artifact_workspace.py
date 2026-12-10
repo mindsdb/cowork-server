@@ -57,7 +57,7 @@ from cowork.services.preview_html import prepare_preview_html
 from cowork.services.quick_edit import direct_edit_available, edits_in_place, quick_edit_available
 from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.artifact_metadata import WIDGET_PUBLISH_REFUSAL, ArtifactMetadata, is_widget
-from cowork.schemas.artifact_export import ExportRequest, ExportResult
+from cowork.schemas.artifact_export import ExportRequest, ExportResult, RenderPdfFailed
 from cowork.schemas.artifact_access import (
     ArtifactAccessRequest,
     ArtifactAccessView,
@@ -75,7 +75,6 @@ from cowork.services.artifact_export import (
     org_export_refused,
     primary_export_source,
 )
-from cowork.services.render_pdf_client import RenderPdfFailed
 from cowork.services.artifact_revisions import (
     INLINE_PAGE_FILES,
     JOURNAL_DIRNAME,

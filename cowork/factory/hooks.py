@@ -1,0 +1,244 @@
+"""The desktop Unix-socket hook endpoint and its ordered adapter queue."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from functools import partial
+from datetime import UTC, datetime, timedelta
+from time import monotonic, perf_counter
+from weakref import WeakValueDictionary
+
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import JsonValue, ValidationError
+from starlette.requests import ClientDisconnect
+
+from cowork.capability_tokens import CapabilityRecord, live_hook_sessions
+from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionWait
+from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
+from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, source_event_id
+from cowork.factory.mcp import router as mcp_router
+from cowork.streaming.disconnect import DisconnectWatch
+
+MAX_HOOK_BYTES = 4 * 1024 * 1024
+# Bound both tiny hooks and heavily populated tool results while a consumer is
+# catching up. Report overload before accepting a hook or reserving its retry ID.
+_MAX_QUEUED_HOOKS = 4096
+_MAX_QUEUED_BYTES = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ReceivedHook:
+    capability: CapabilityRecord
+    payload: ClaudeHook
+    received_at: datetime
+    #: ``perf_counter()`` at ``received_at``; None for a hook no socket received.
+    received_clock: float | None = None
+
+    def answered_at(self) -> datetime:
+        """When the sidecar answers the hook if it answers now: its receipt
+        plus the time it has waited and run since, on ``received_at``'s
+        clock. Claude Code waits for every hook's answer before it absorbs or
+        drains its queue. A hook no socket received answers at its receipt."""
+        if self.received_clock is None:
+            return self.received_at
+        return self.received_at + timedelta(seconds=max(0.0, perf_counter() - self.received_clock))
+
+    def relay_started_at(self) -> datetime | None:
+        """When the hook's shim started (``HookInput.started_at``),
+        and never after the hook's receipt, since both read one machine
+        clock; None when the relay sent no start."""
+        started = self.payload.started_at
+        return None if started is None else min(started, self.received_at)
+
+
+@dataclass(frozen=True)
+class HookTiming:
+    received_at: datetime
+    kind: str
+    handling_ms: float
+
+
+PermissionHandler = Callable[[ReceivedHook], Awaitable[dict[str, JsonValue]]]
+
+
+async def _release_after_admission(operation: asyncio.Task[tuple[bool, PermissionWait | None]]) -> None:
+    _, opened = await operation
+    if opened is not None:
+        await opened.disconnect()
+
+
+@dataclass
+class QueuedHook:
+    hook: ReceivedHook
+    size: int
+    committed: asyncio.Future[tuple[bool, PermissionWait | None]] | None
+
+
+class HookReceiver:
+    """One receiver per socket and organization store, on its listener's loop."""
+
+    def __init__(
+        self, *, permission_handler: PermissionHandler | None = None,
+        consumer: Callable[[ReceivedHook], bool | tuple[bool, PermissionWait | None]] | None = None,
+    ) -> None:
+        self.permission_handler = permission_handler
+        self._consumer = consumer
+        self._drain_task: asyncio.Task[None] | None = None
+        self._queue: asyncio.Queue[QueuedHook] = asyncio.Queue(maxsize=_MAX_QUEUED_HOOKS)
+        self._queued_bytes = 0
+        self._seen: dict[str, set[bytes]] = {}
+        self._next_prune = 0.0
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # Only timing data crosses into the summary. Its consumer can drain the
+        # samples independently of the adapter and the permission handler.
+        self.timings: deque[HookTiming] = deque(maxlen=16_384)
+
+    async def next_hook(self) -> ReceivedHook:
+        """Take the oldest admitted, nonduplicate hook across all sessions."""
+        item = await self._queue.get()
+        self._queued_bytes -= item.size
+        return item.hook
+
+    async def _drain(self) -> None:
+        # Each HTTP request waits for its own write. A bad write leaves the
+        # next request and a retry free to commit.
+        assert self._consumer is not None
+        while not self._queue.empty():
+            item = self._queue.get_nowait()
+            assert item.committed is not None
+            try:
+                accepted = await asyncio.to_thread(self._consumer, item.hook)
+            except Exception:
+                if not item.committed.cancelled():
+                    item.committed.set_exception(HTTPException(status_code=503, detail="Hook storage unavailable"))
+            else:
+                if not item.committed.cancelled():
+                    item.committed.set_result((accepted, None) if isinstance(accepted, bool) else accepted)
+            finally:
+                self._queued_bytes -= item.size
+
+    async def _admit(self, hook: ReceivedHook, size: int, db_uri: str) -> tuple[bool, PermissionWait | None]:
+        # The production consumer deduplicates with the write, including
+        # after restart. A standalone queue has only its in-memory keys.
+        session_id = hook.capability.session_id
+        digest = None
+        if self._consumer is None:
+            now = monotonic()
+            if now >= self._next_prune:
+                live = live_hook_sessions(db_uri=db_uri)
+                for expired in self._seen.keys() - live:
+                    del self._seen[expired]
+                self._next_prune = now + 60
+            event_id = source_event_id(hook.payload)
+            if event_id is not None:
+                digest = hashlib.sha256(event_id.encode()).digest()
+                if digest in self._seen.get(session_id, ()):
+                    return False, None
+
+        if self._queue.full() or self._queued_bytes + size > _MAX_QUEUED_BYTES:
+            raise HTTPException(status_code=503, detail="Hook queue is full")
+        committed = asyncio.get_running_loop().create_future() if self._consumer is not None else None
+        self._queue.put_nowait(QueuedHook(hook, size, committed))
+        self._queued_bytes += size
+        if committed is not None:
+            if self._drain_task is None or self._drain_task.done():
+                self._drain_task = asyncio.create_task(self._drain())
+            # A disconnected waiter can cancel its future. The worker still commits the observation.
+            return await committed
+        if digest is not None:
+            self._seen.setdefault(session_id, set()).add(digest)
+        return True, None
+
+    async def handle(self, request: Request, *, db_uri: str) -> dict[str, JsonValue]:
+        capability: CapabilityRecord = request.state.capability
+        received_at = datetime.now(UTC)
+        started = perf_counter()
+        # Queue in arrival order for this Cowork session even if the first
+        # request's body arrives in several chunks. No decision waits here.
+        lock = self._locks.setdefault(capability.session_id, asyncio.Lock())
+        async with lock:
+            body = await _read_hook_body(request)
+            try:
+                payload = HOOK_INPUT.validate_json(body)
+            except ValidationError:
+                # Pydantic's input/context can contain the prompt or tool input.
+                raise HTTPException(status_code=422, detail="Invalid hook input") from None
+            hook = ReceivedHook(capability=capability, payload=payload, received_at=received_at, received_clock=started)
+            operation = asyncio.create_task(self._admit(hook, len(body), db_uri))
+            del body
+            try:
+                admitted, wait = await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                # Keep the per-session lock through both persistence and
+                # release, even if shutdown cancels this request a second time.
+                cleanup = asyncio.create_task(_release_after_admission(operation))
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+                cleanup.result()
+                raise
+
+        # The person can take hours to decide. This records the sidecar's work
+        # to validate and queue the hook, independently of that wait.
+        self.timings.append(HookTiming(received_at, payload.hook_event_name, (perf_counter() - started) * 1000))
+        handler = self.permission_handler
+        if wait is not None:
+            response = wait.wait()
+        elif admitted and isinstance(payload, PermissionRequest) and handler is not None:
+            response = handler(hook)
+        else:
+            return {}
+        watch = DisconnectWatch(request.receive)
+        try:
+            return await watch.prepare(response)
+        except ClientDisconnect:
+            if wait is not None:
+                await wait.disconnect()
+            return {}
+        except asyncio.CancelledError:
+            if wait is not None:
+                await wait.disconnect()
+            raise
+        finally:
+            await watch.close()
+
+
+async def _read_hook_body(request: Request) -> bytearray:
+    length = request.headers.get("content-length")
+    if length is not None:
+        if not length.isascii() or not length.isdecimal():
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
+        significant = length.lstrip("0")
+        if len(significant) > len(str(MAX_HOOK_BYTES)) or (significant and int(significant) > MAX_HOOK_BYTES):
+            raise HTTPException(status_code=413, detail="Hook exceeds 4 MiB")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_HOOK_BYTES:
+            raise HTTPException(status_code=413, detail="Hook exceeds 4 MiB")
+        body.extend(chunk)
+    return body
+
+
+def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None) -> FastAPI:
+    """Mount only the private capability routes. Bind this app to the checked Unix socket."""
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    if receiver is None:
+        from cowork.factory.claude_hook_adapter import store_hook_with_permissions
+
+        receiver = HookReceiver(consumer=partial(store_hook_with_permissions, permissions=ClaudePermissions(db_uri)))
+    hook_receiver = receiver
+    app.state.hook_receiver = hook_receiver
+    app.add_middleware(SocketCapabilityMiddleware, db_uri=db_uri)
+    app.include_router(mcp_router)
+
+    @app.post(HOOKS_PATH, response_model=None)
+    async def receive_hook(request: Request) -> dict[str, JsonValue]:
+        return await hook_receiver.handle(request, db_uri=db_uri)
+
+    return app

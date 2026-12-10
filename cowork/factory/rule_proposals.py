@@ -1,0 +1,322 @@
+"""Collect verified proposals during one Factory turn and open its rule card at the end."""
+
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import Literal, NamedTuple, Self
+from unicodedata import category
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sqlalchemy import func
+from sqlmodel import Session, col, select
+
+from cowork.capability_tokens import SessionScope
+from cowork.coding.redaction import sanitize
+from cowork.common.settings.user_settings import get_user_settings
+from cowork.db.scoped import LOCAL_SCOPE
+from cowork.factory.ask_answers import AskError, prepare_opening
+from cowork.factory.ask_records import Ask, MemorySlot, RuleItem
+from cowork.factory.events import MemoryProposed, MemoryProposedData
+from cowork.factory.models import AskRow, FactoryDroppedRule, FactoryEventRow, FactoryRuleTurn
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import active_launch_in_transaction
+from cowork.factory.source_text import strip_hidden_characters
+from cowork.factory.write_path import write_transaction
+
+
+RuleKind = Literal["always", "never", "when"]
+
+
+class RuleRefusal(Exception):
+    """A code an agent can act on."""
+
+
+def valid_rule_text(*, text: str) -> str:
+    if not text.strip() or len(text.splitlines()) != 1 or text != text.strip() or "\x00" in text:
+        raise ValueError("A memory item must be one line of text")
+    text.encode("utf-8")
+    if (sanitize(text) != text or strip_hidden_characters(text=text) != text or any(category(c) == "Cf" for c in text)
+            or "<!--" in text or "-->" in text):
+        raise ValueError("A memory item must be safe to display in full")
+    return text
+
+
+class RuleProposalInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    slot: MemorySlot
+    scope: Literal["global", "project", "managed"]
+    kind: RuleKind | None = None
+    text: str = Field(min_length=1, max_length=2048)
+    quote: str | None = Field(default=None, max_length=2048)
+    replaces: str | None = Field(default=None, min_length=1, max_length=2048, description="Exact existing rule to replace in the same scope.")
+
+    @field_validator("text", "replaces")
+    @classmethod
+    def _item(cls, value: str | None) -> str | None:
+        return valid_rule_text(text=value) if value is not None else None
+
+    @field_validator("quote")
+    @classmethod
+    def _encodable(cls, value: str | None) -> str | None:
+        if value is not None:
+            value.encode("utf-8")
+        return value
+
+    @model_validator(mode="after")
+    def _slot_kind(self) -> Self:
+        if self.replaces is not None and self.slot != "rules":
+            raise ValueError("Only a changed rule can replace another rule")
+        if (self.slot == "rules") != (self.kind is not None):
+            raise ValueError("Only a rule takes a kind")
+        return self
+
+
+def rule_text_hash(*, text: str) -> str:
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def memory_is_on() -> bool:
+    settings = get_user_settings(LOCAL_SCOPE)
+    return settings.memory_enabled and settings.memory_mode in {"autopilot", "copilot"}
+
+
+class TypedQuote(NamedTuple):
+    turn_id: str
+    at: datetime
+
+
+def typed_quote_start(*, prompt: str, spans: list[dict], quote: str) -> int | None:
+    # Conservatively discard ambiguous origins. Gaps and non-keyboard text
+    # separate otherwise adjacent pieces of a user correction.
+    end = start = 0
+    matched = None
+    for span in spans:
+        left, right = span["start"], span["end"]
+        if left < end or not 0 <= left <= right <= len(prompt):
+            return None
+        if span["origin"] != "typed":
+            start = right
+        elif left != end:
+            start = left
+        end = right
+        if matched is None and span["origin"] == "typed":
+            offset = prompt.find(quote, start, end)
+            if offset >= 0:
+                matched = offset
+    return matched
+
+
+def _find_quote(*, db: Session, scope: SessionScope, turn: FactoryEventRow,
+                boundaries, quote: str) -> TypedQuote | None:
+    if turn.data.get("engine_turn_id") and scope.harness == "codex_engine":
+        from cowork.factory.prompt_origins import engine_steer_inputs
+
+        for steer in engine_steer_inputs(db=db, launch_seq=scope.launch_seq, engine_turn_id=turn.data["engine_turn_id"]):
+            if quote in steer.prompt:
+                if typed_quote_start(prompt=steer.prompt, spans=[span.model_dump() for span in steer.spans], quote=quote) is not None:
+                    return TypedQuote("steer:" + steer.id, steer.at)
+                return None
+    candidates = boundaries.where(
+        FactoryEventRow.kind == "turn.started", func.instr(col(FactoryEventRow.data)["prompt"].as_string(), quote) > 0,
+    ).order_by(col(FactoryEventRow.seq).desc())
+    # The latest matching prompt supplies the quote, including its own origins.
+    row = db.exec(candidates.limit(1)).first()
+    if row and row.data.get("opened_by") == "user" and typed_quote_start(
+        prompt=row.data["prompt"], spans=row.data.get("spans", []), quote=quote,
+    ) is not None:
+        return TypedQuote(row.event_id, row.at)
+    return None
+
+
+def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RuleProposalInput,
+             at: datetime, enabled: bool, launch: FactoryEventRow) -> tuple[dict, TypedQuote | None]:
+    from cowork.factory.memory_versions import rule_kinds, saved_rule_exists
+
+    if not enabled:
+        return {"error": "memory_off"}, None
+    if (args.scope == "managed" or (args.scope == "project" and args.slot == "profile")
+            or (args.scope == "global" and args.slot == "lessons")):
+        return {"error": "read_only_scope"}, None
+    if args.quote is None or not args.quote.strip():
+        return {"error": "missing_quote"}, None
+
+    source = "hook" if scope.harness == "claude_code" else "engine"
+    session_events = select(FactoryEventRow).where(
+        FactoryEventRow.user_id == scope.user_id, FactoryEventRow.project_id == scope.project_id,
+        FactoryEventRow.session_id == session_id, FactoryEventRow.harness == scope.harness,
+        FactoryEventRow.seq > scope.launch_seq,
+    )
+    boundaries = session_events.where(FactoryEventRow.source == source)
+    turn = db.exec(boundaries.where(FactoryEventRow.kind == "turn.started")
+                   .order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if turn is None:
+        return {"error": "quote_not_typed"}, None
+    ended = session_events.where(
+        FactoryEventRow.seq > turn.seq,
+        col(FactoryEventRow.data)["turn_index"].as_integer() == turn.data["turn_index"],
+        ((FactoryEventRow.kind == "turn.ended") & (FactoryEventRow.source == source)) |
+        ((FactoryEventRow.kind == "stopped") & col(FactoryEventRow.source).in_(("window", "sidecar"))),
+    )
+    if turn.harness_session_id:
+        ended = ended.where(col(FactoryEventRow.harness_session_id).is_(None) |
+                            (FactoryEventRow.harness_session_id == turn.harness_session_id))
+    if db.exec(ended.limit(1)).first() is not None:
+        return {"error": "quote_not_typed"}, None
+    quoted = _find_quote(db=db, scope=scope, turn=turn, boundaries=boundaries, quote=args.quote)
+    if quoted is None:
+        return {"error": "quote_not_typed"}, None
+    if db.get(FactoryDroppedRule, (scope.user_id, rule_text_hash(text=args.text))) is not None:
+        return {"error": "dropped_before"}, quoted
+    replaces = args.replaces
+    replaces_kind = None
+    try:
+        present = rule_kinds(session=db, project_id=scope.project_id, scope=args.scope, slot=args.slot, text=args.text)
+        if replaces is None and args.slot == "rules" and present and present != {args.kind}:
+            replaces = args.text
+        if replaces:
+            previous = present if replaces == args.text else rule_kinds(
+                session=db, project_id=scope.project_id, scope=args.scope, slot=args.slot, text=replaces)
+            if not previous:
+                return {"error": "invalid_argument"}, quoted
+            if len(previous) == 1 and previous <= {"always", "never", "when"}:
+                replaces_kind = next(iter(previous))
+        duplicate = saved_rule_exists(session=db, db_uri=scope.db_uri, project_id=scope.project_id,
+                                      scope=args.scope, slot=args.slot, text=args.text, at=at,
+                                      kind=args.kind, replaces=replaces, present=present)
+    except AskError as error:
+        return {"error": error.body["detail"]}, quoted
+    if duplicate is not None:
+        return {"state": "duplicate", "date": duplicate.isoformat()}, quoted
+
+    draft = db.get(FactoryRuleTurn, turn.seq)
+    if draft is None:
+        open_cards = db.exec(select(func.count()).select_from(AskRow).where(
+            AskRow.user_id == scope.user_id, AskRow.session_id == session_id, AskRow.kind == "rule_proposal",
+            AskRow.state == "open",
+        )).one()
+        # A later turn can start before the previous end is delivered. Its
+        # predecessor already has a promised card and uses one of the slots.
+        pending_cards = db.exec(select(func.count()).select_from(FactoryRuleTurn).where(
+            FactoryRuleTurn.launch_seq == scope.launch_seq, func.json_array_length(FactoryRuleTurn.items) > 0,
+        )).one()
+        if open_cards + pending_cards >= 3:
+            return {"error": "too_many_proposals"}, quoted
+        draft = FactoryRuleTurn(turn_seq=turn.seq, ask_id=f"rule-{turn.event_id}", user_id=scope.user_id,
+                                session_id=session_id, launch_seq=scope.launch_seq, items=[])
+    item = RuleItem(slot=args.slot, scope=args.scope, text=args.text, rule_kind=args.kind,
+                    quote=args.quote, quote_turn_id=quoted.turn_id, quote_at=quoted.at,
+                    replaces=replaces, replaces_kind=replaces_kind)
+    data = item.model_dump(mode="json")
+    if data not in draft.items:
+        items = [*draft.items, data]
+        # A clicked decision must refer to the entire original card. The ask broker
+        # and the event stream share the redactor's bounded display representation.
+        card = _card(draft=draft, launch=launch, items=items, at=at)
+        if not _fits_opening(card=card, launch=launch):
+            return {"error": "too_many_proposals"}, quoted
+        draft.items = items
+        db.add(draft)
+    return {"state": "pending", "ask_id": draft.ask_id}, quoted
+
+
+def propose(*, scope: SessionScope, session_id: str, args: RuleProposalInput) -> dict:
+    from cowork.factory.event_stream import append_in_transaction
+
+    enabled = memory_is_on()
+    if enabled and scope.harness == "codex_engine":
+        from cowork.factory.engine_events import drain_engine_events
+
+        drain_engine_events(db_uri=scope.db_uri, session_id=session_id)
+    at = datetime.now(UTC)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        launch = active_launch_in_transaction(session=db, session_id=session_id)
+        if launch is None or launch.seq != scope.launch_seq:
+            raise RuleRefusal("unknown_session")
+        result, quoted = _collect(db=db, scope=scope, session_id=session_id, args=args, at=at, enabled=enabled, launch=launch)
+        append_in_transaction(session=db, event=MemoryProposed(
+            session_id=session_id, user_id=scope.user_id, work_item_id=scope.work_item_id,
+            project_id=scope.project_id, harness=scope.harness, source="mcp", at=at,
+            data=MemoryProposedData(result=result.get("state") or result["error"], quote_passed=quoted is not None,
+                                    quote_turn_id=quoted.turn_id if quoted else None, slot=args.slot, scope=args.scope,
+                                    ask_id=result.get("ask_id")),
+        ))
+    notifier_for(db_uri=scope.db_uri).publish()
+    if "error" in result:
+        raise RuleRefusal(result["error"])
+    return result
+
+
+def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None:
+    native_source = {"claude_code": "hook", "codex_engine": "engine"}.get(end.harness)
+    launcher_end = end.kind == "session.ended" and end.source == "launcher"
+    confirmed_stop = end.kind == "stopped" and end.source in {"window", "sidecar"}
+    if end.session_id is None or native_source is None or (end.source != native_source and not launcher_end and not confirmed_stop):
+        return
+    launch = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == end.session_id, FactoryEventRow.source == "launcher",
+        FactoryEventRow.kind == "session.launching", FactoryEventRow.seq < end.seq,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if launch is None or (launch.user_id, launch.project_id, launch.harness) != (end.user_id, end.project_id, end.harness):
+        return
+    # A confirmed process exit or End agent can precede the final native turn-end.
+    # Deliver every card already promised by this launch in the same transaction.
+    if end.kind == "session.ended":
+        drafts = session.exec(select(FactoryRuleTurn).where(
+            FactoryRuleTurn.launch_seq == launch.seq, func.json_array_length(FactoryRuleTurn.items) > 0,
+        ).order_by(FactoryRuleTurn.turn_seq)).all()
+        for draft in drafts:
+            _open_draft(session=session, draft=draft, launch=launch, at=end.at)
+        return
+    if end.data.get("turn_index") is None:
+        return
+    # Turn-end delivery may lag the next start. Select the start by native turn
+    # number within this launch, then consume that start's draft once.
+    starts = select(FactoryEventRow).where(
+        FactoryEventRow.session_id == end.session_id, FactoryEventRow.user_id == end.user_id,
+        FactoryEventRow.project_id == end.project_id, FactoryEventRow.harness == end.harness,
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.source == native_source,
+        FactoryEventRow.seq > launch.seq, FactoryEventRow.seq < end.seq,
+        col(FactoryEventRow.data)["turn_index"].as_integer() == end.data["turn_index"],
+    )
+    if confirmed_stop and end.harness_session_id:
+        starts = starts.where(FactoryEventRow.harness_session_id == end.harness_session_id)
+    turn = session.exec(starts.order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if turn is None or (turn.prompt_id and end.prompt_id and turn.prompt_id != end.prompt_id):
+        return
+    draft = session.get(FactoryRuleTurn, turn.seq)
+    if draft is not None and draft.launch_seq == launch.seq and draft.items:
+        _open_draft(session=session, draft=draft, launch=launch, at=end.at)
+
+
+def _card(*, draft: FactoryRuleTurn, launch: FactoryEventRow, items: list[dict], at: datetime) -> Ask:
+    rules = [RuleItem.model_validate(item) for item in items]
+    return Ask(ask_id=draft.ask_id, kind="rule_proposal", session_id=launch.session_id, work_item_id=launch.work_item_id,
+               harness=launch.harness, summary=f"{launch.data['name']} wants to remember {len(rules)} "
+               f"{'rule' if len(rules) == 1 else 'rules'}", rules=rules, messages_unchecked=launch.harness == "claude_code",
+               answerable_in=["inbox"], opened_at=at)
+
+
+def _fits_opening(*, card: Ask, launch: FactoryEventRow) -> bool:
+    from cowork.factory.ask_records import AskOpenedData
+    from cowork.factory.event_stream import bounded_data
+    from cowork.factory.events import AskOpened
+
+    prepared = prepare_opening(ask=card)
+    if prepared.rules != card.rules or prepared.answerable_in != card.answerable_in:
+        return False
+    event = AskOpened(user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
+                      session_id=launch.session_id, harness=launch.harness, source="sidecar",
+                      data=AskOpenedData(**prepared.model_dump()))
+    wire = bounded_data(event=event)
+    return wire.get("rules") == [item.model_dump(mode="json") for item in card.rules] and wire.get("answerable_in") == ["inbox"]
+
+
+def _open_draft(*, session: Session, draft: FactoryRuleTurn, launch: FactoryEventRow, at: datetime) -> None:
+    from cowork.factory.ask_broker import record_opening_in_transaction
+
+    card = _card(draft=draft, launch=launch, items=draft.items, at=at)
+    record_opening_in_transaction(db=session, ask=card, user_id=launch.user_id, project_id=launch.project_id,
+                                  source="sidecar", source_event_id=draft.ask_id, launch_seq=draft.launch_seq,
+                                  turn_seq=draft.turn_seq)
+    draft.items = []
+    session.add(draft)

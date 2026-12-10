@@ -1,0 +1,118 @@
+"""Read only regular files named by Factory records, relative to their tier or Library folder."""
+
+import errno
+import os
+import stat
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from pathlib import Path, PureWindowsPath
+from typing import Literal
+
+from cowork.common.paths import (
+    O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_lstat, dir_mkdir, dir_open, is_child_name,
+    open_pinned_child, pinned_dir, read_bounded,
+)
+
+FileRead = bytes | Literal["missing", "link", "too_large", "not_regular"]
+
+
+# Project ids are UUIDs. This key identifies the operator tier in the slot-version table.
+MANAGED_PROJECT_KEY = "managed"
+
+
+def is_link(*, info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
+
+
+class NotRegularFile(PermissionError):
+    """The registered leaf exists, but cannot supply ordinary file bytes."""
+
+
+def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> None:
+    for index, name in enumerate(parts):
+        if host_root and index == 0 and os.name != "nt":
+            # A user-picked POSIX project or tier may contain a literal backslash.
+            valid = name not in ("", ".", "..") and "/" not in name and "\0" not in name
+        else:
+            valid = is_child_name(name)
+        if not valid or (os.name == "nt" and (
+            ":" in name or name.endswith((".", " ")) or PureWindowsPath(name).is_reserved()
+        )):
+            raise ValueError("Invalid Factory file name")
+
+
+def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextManager[PinnedDir]:
+    root = directory.parent.parent if project_key else directory
+    if project_key == MANAGED_PROJECT_KEY:
+        root = directory.parent
+    return named_folder(base=root.parent, parts=directory.relative_to(root.parent).parts, host_root=True)
+
+
+@contextmanager
+def named_folder(*, base: Path, parts: tuple[str, ...], create: bool = False, host_root: bool = False) -> Iterator[PinnedDir]:
+    _check_parts(parts=parts, host_root=host_root)
+    if os.name == "nt":
+        from cowork.factory.windows_hunk_file import hold_workspace_directory
+
+        folder = base.joinpath(*parts)
+        with hold_workspace_directory(path=folder, create_below=base if create else None):
+            yield PinnedDir(None, folder)
+        return
+    with ExitStack() as stack:
+        current = stack.enter_context(pinned_dir(base))
+        for name in parts:
+            if create:
+                try:
+                    dir_mkdir(current, name)
+                except FileExistsError:
+                    pass
+            try:
+                child = open_pinned_child(current, name)
+            except NotADirectoryError:
+                # Some kernels return ENOTDIR for O_DIRECTORY | O_NOFOLLOW on a link.
+                if is_link(info=dir_lstat(current, name)):
+                    raise OSError(errno.ELOOP, "Factory directory is a link") from None
+                raise
+            stack.callback(child.close)
+            current = child
+        yield current
+
+
+@contextmanager
+def open_named_file(*, base: Path, parts: tuple[str, ...], host_root: bool = False) -> Iterator[int]:
+    """Pin a registered regular file without following links, through the last component."""
+    if not parts:
+        raise ValueError("A Factory file needs a registered name")
+    _check_parts(parts=parts, host_root=host_root)
+    if os.name == "nt":
+        from cowork.factory.windows_hunk_file import open_workspace_file
+
+        with open_workspace_file(base.joinpath(*parts)) as stream:
+            yield stream.fileno()
+        return
+    with named_folder(base=base, parts=parts[:-1], host_root=host_root) as folder:
+        fd = dir_open(folder, parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise NotRegularFile("Factory file is not regular")
+            yield fd
+        finally:
+            os.close(fd)
+
+
+def read_named_file(*, base: Path, parts: tuple[str, ...], limit: int, host_root: bool = False) -> FileRead:
+    """Return a bounded snapshot or the reason there is no body to compare."""
+    try:
+        with open_named_file(base=base, parts=parts, host_root=host_root) as fd:
+            size = os.fstat(fd).st_size
+            if size > limit:
+                return "too_large"
+            return b"".join(read_bounded(fd, size))
+    except NotRegularFile:
+        return "not_regular"
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return "link"
+        if error.errno in (errno.ENOENT, errno.ENOTDIR):
+            return "missing"
+        raise

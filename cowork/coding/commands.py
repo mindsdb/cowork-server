@@ -33,7 +33,12 @@ class CommandIntent:
 
     @property
     def runs_immediately(self) -> bool:
-        return self.name in {"compact", "status"} or self.goal_action in _IMMEDIATE_GOAL_ACTIONS
+        return self.name == "status" or self.goal_action in _IMMEDIATE_GOAL_ACTIONS
+
+    @property
+    def is_compaction(self) -> bool:
+        """A /compact runs as a turn of its own, which the engine starts and ends."""
+        return self.name == "compact"
 
     @property
     def resumes_goal(self) -> bool:
@@ -89,18 +94,20 @@ class CodingCommandHandler:
         get_session: Callable[[str], CodingSession],
         emit: EmitEvent,
         state_lock: Any,
-        is_running: Callable[[str], bool],
     ) -> None:
         self._registry = registry
         self._runtimes = runtimes
         self._get_session = get_session
         self._emit = emit
         self._state_lock = state_lock
-        self._is_running = is_running
 
     def validate(self, session: CodingSession, command: str) -> None:
         if not command:
             return
+        if session.factory_owned and command not in {"compact", "status"}:
+            # Factory's composer offers no commands, and a goal, review or init
+            # would run outside the agent's flow, whether sent, steered or queued.
+            raise ValueError("A Factory agent takes only /compact and /status")
         capabilities = self._registry.get(session.engine_id).capabilities()
         supported = {item.name: item for item in capabilities.commands}
         registered = supported.get(command)
@@ -125,8 +132,6 @@ class CodingCommandHandler:
                 session = self._get_session(session_id)
                 if not session.workspace_path:
                     raise RuntimeError("This task has no prepared workspace for commands. Start a new task.")
-                if intent.name == "compact" and self._is_running(session_id):
-                    raise RuntimeError("Wait for the active turn to finish before compacting this task")
                 # A new task's first prompt is already in its timeline.
                 if not announced:
                     self._emit(
@@ -139,19 +144,7 @@ class CodingCommandHandler:
                         ),
                     )
             runtime = self._runtimes.open_locked(session, credentials)
-            if intent.name == "compact":
-                runtime.compact()
-                self._emit(
-                    session_id,
-                    CodingEvent(
-                        type=EventType.session,
-                        title="Compaction started",
-                        text="Codex is compacting the task context. Future turns will continue from the compacted history.",
-                        phase="completed",
-                        data={"command": "compact"},
-                    ),
-                )
-            elif intent.name == "goal":
+            if intent.name == "goal":
                 self.emit_goal_result(
                     session_id,
                     runtime,

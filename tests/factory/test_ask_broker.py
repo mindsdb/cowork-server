@@ -1,0 +1,812 @@
+"""Exercise one store's Ask records, live holds, and ordered lifecycle events together."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from threading import Barrier
+
+import pytest
+
+from cowork.factory import ask_broker as broker_module
+from cowork.factory.ask_broker import AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker
+from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, Handoff
+from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.events import (
+    Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunching, SessionLaunchingData,
+    SessionStarted, SessionStartedData,
+    TurnEnded, TurnEndedData, TurnStarted, TurnStartedData,
+)
+from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.models import AskRow
+from cowork.factory.snapshot import read_factory_state
+from cowork.factory.write_path import read_transaction
+from tests.factory._findings_pages import store_findings_page
+
+SCOPE = {"user_id": "user", "project_id": "project"}
+START = datetime.now(UTC) - timedelta(minutes=2)
+
+
+class Hold(AskHold):
+    def __init__(self):
+        self.deliveries = []
+        self.releases = 0
+
+    def deliver(self, *, answer):
+        self.deliveries.append(answer)
+
+    def release(self):
+        self.releases += 1
+
+
+@pytest.fixture
+def broker(factory_home):
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    return get_ask_broker(db_uri=factory_home.db_uri)
+
+
+def _ask(*, ask_id="ask", **changes):
+    fields = dict(ask_id=ask_id, kind="permission", harness="claude_code", session_id="start",
+                  work_item_id="item", summary="Run the test?", answerable_in=["inbox", "tab"], opened_at=START)
+    fields.update(changes)
+    if fields["kind"] == "permission":
+        fields.setdefault("grant", Grant(type="command", command="make test"))
+    return Ask(**fields)
+
+
+def _open(*, broker, ask=None, hold=None, source="hook", **options):
+    ask = ask or _ask()
+    return broker.open(ask=ask, hold=hold, source=source, tool_name="Bash" if ask.kind == "permission" else None,
+                       **SCOPE, **options)
+
+
+def _events(*, broker):
+    return events_after(db_uri=broker.db_uri, after=0)
+
+
+def _stored(*, broker, ask_id="ask"):
+    with read_transaction(db_uri=broker.db_uri) as db:
+        return broker_module.ask_from_row(row=db.get(AskRow, ask_id))
+
+
+def test_replayed_openings_and_simultaneous_answers_settle_once(broker):
+    hold = Hold()
+    _open(broker=broker, hold=hold, source_event_id="opening")
+    _open(broker=broker, hold=Hold(), source_event_id="opening")
+    replay = _open(broker=broker, ask=_ask(ask_id="other"), source_event_id="opening")
+    assert replay.ask_id == "ask"
+    barrier = Barrier(2)
+
+    def answer(decision):
+        barrier.wait(timeout=5)
+        try:
+            return broker.answer(ask_id="ask", body={"decision": decision}).state
+        except AskError as exc:
+            assert exc.status_code == 409
+            assert exc.body["sent_at"]
+            return "duplicate"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(answer, ["allow_once", "deny"])) == ["duplicate", "open"]
+    assert len(hold.deliveries) == 1
+    for _ in range(2):
+        final = broker.confirm(ask_id="ask")
+        assert final.state == "answered" and final.answered_in == "inbox"
+        assert final.decision == hold.deliveries[0].decision
+    assert hold.releases == 1
+    with pytest.raises(AskError) as duplicate:
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    assert (duplicate.value.status_code, duplicate.value.body) == (409, {"state": "answered"})
+    opened, answered = _events(broker=broker)
+    assert (opened.kind, answered.kind) == ("ask.opened", "ask.answered")
+    assert opened.data["tool_name"] == "Bash"
+    assert answered.data["waited_seconds"] >= 0 and answered.data["answered_in"] == "inbox"
+
+
+def test_oldest_open_ask_controls_delivery_and_repeated_confirms_are_noops(broker):
+    first, second = Hold(), Hold()
+    # Equal producer timestamps; the older ask's ID sorts last.
+    _open(broker=broker, ask=_ask(ask_id="z"), hold=first)
+    _open(broker=broker, ask=_ask(ask_id="b"), hold=second)
+    with pytest.raises(AskError) as blocked:
+        broker.answer(ask_id="b", body={"decision": "allow_once"})
+    assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+    assert not second.deliveries
+    broker.answer(ask_id="z", body={"decision": "deny"})
+    # The tab's own affirmative answer can beat a sent denial.
+    assert broker.answered_in_tab(ask_id="z").decision is None
+    assert broker.confirm(ask_id="z").answered_in == "tab"
+    assert broker.answer(ask_id="b", body={"decision": "allow_once"}).sent_at is not None
+    assert len(second.deliveries) == 1
+    assert [event.kind for event in _events(broker=broker)] == ["ask.opened", "ask.opened", "ask.answered"]
+
+
+def test_restart_settles_only_hosted_hook_and_engine_holds(broker):
+    held, unsent = Hold(), Hold()
+    _open(broker=broker, hold=held)
+    _open(broker=broker, ask=_ask(ask_id="unsent", session_id="other"), hold=unsent)
+    _open(broker=broker, ask=_ask(ask_id="engine", session_id="engine", harness="codex_engine"), source="engine")
+    ask = _ask(ask_id="page", kind="question", page_id="page", item_key="q1", line=3, session_id="engine", harness="codex_engine",
+               questions=[AskQuestion(text="Who reviews?", options=[], multi_select=False)])
+    _open(broker=broker, ask=ask, source="sidecar")
+    broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    broker.recover()
+    broker.recover()
+    # Claude Code may have applied the sent answer, so the ask keeps it until its transcript says which answer won.
+    sent = _stored(broker=broker)
+    assert (sent.state, sent.decision, sent.answerable_in) == ("open", "allow_once", ["inbox", "tab"]) and sent.sent_at
+    restarted = _stored(broker=broker, ask_id="unsent")
+    assert restarted.state == "open" and restarted.sent_at is None and restarted.answerable_in == ["tab"]
+    assert (held.releases, unsent.releases) == (1, 1)
+    assert _stored(broker=broker, ask_id="engine").state == "withdrawn"
+    assert _stored(broker=broker, ask_id="page").state == "open"
+    assert [event.data["reason"] for event in _events(broker=broker) if event.kind == "ask.withdrawn"] == ["Cowork restarted"]
+    with pytest.raises(AskError) as resent:
+        broker.answer(ask_id="ask", body={"decision": "deny"})
+    assert resent.value.status_code == 409 and resent.value.body["sent_at"]
+    with pytest.raises(AskError) as no_hold:
+        broker.answer(ask_id="unsent", body={"decision": "allow_once"})
+    assert (no_hold.value.status_code, no_hold.value.body) == (409, {"reason": "hold_lost"})
+    assert broker.answered_in_tab(ask_id="unsent").state == "answered_in_tab"
+
+
+def test_end_withdraws_held_ask_and_survives_replayed_late_open_but_page_question_has_own_lifetime(broker):
+    hold = Hold()
+    _open(broker=broker, hold=hold)
+    store_findings_page(db_uri=broker.db_uri, page_id="page", owner=SCOPE["user_id"], project=SCOPE["project_id"])
+    question = _ask(ask_id="page", kind="question", page_id="page", item_key="q1", line=3, questions=[
+        AskQuestion(text="Who reviews?", options=[], multi_select=False),
+    ])
+    _open(broker=broker, ask=question, source="sidecar")
+    append_event(db_uri=broker.db_uri, event=SessionEnded(
+        **SCOPE, session_id="start", harness="claude_code", source="hook", data=ReasonData(reason="exit"),
+    ))
+    assert _open(broker=broker, ask=_ask(ask_id="late")) is None
+    assert hold.releases == 1 and _stored(broker=broker).state == "withdrawn"
+    assert [e.kind for e in _events(broker=broker)] == ["ask.opened", "ask.opened", "session.ended", "ask.withdrawn"]
+    answer = broker.answer(ask_id="page", body={"answers": [{"index": 0, "values": [], "text": "A teammate"}]})
+    assert (answer.state, answer.answer_text, answer.answer_chars) == ("answered", "A teammate", 10)
+    assert "A teammate" not in repr(_events(broker=broker)[-1].data)
+
+
+def test_question_shape_and_private_text_settle_with_confirmation(broker):
+    hold = Hold()
+    _open(broker=broker, hold=hold, ask=_ask(kind="question", questions=[
+        AskQuestion(text="Which suites?", options=[AskOption(label="unit"), AskOption(label="api")], multi_select=True),
+        AskQuestion(text="Details?", options=[], multi_select=False),
+    ]))
+    for body in [
+        {"decision": "deny"}, {"answers": [{"index": 0, "values": ["missing"]}]},
+        {"answers": [{"index": 0, "values": ["unit"]}, {"index": 0, "text": "detail"}]},
+        {"answers": [{"index": 0, "values": ["unit"]}, {"index": 1, "text": "\ud800"}]},
+    ]:
+        with pytest.raises(AskError) as invalid:
+            broker.answer(ask_id="ask", body=body)
+        assert invalid.value.status_code == 422
+    assert _stored(broker=broker).sent_at is None and not hold.deliveries
+    broker.answer(ask_id="ask", body={"answers": [
+        {"index": 1, "text": "private note"}, {"index": 0, "values": ["unit", "api"]},
+    ]})
+    record = broker.confirm(ask_id="ask")
+    assert record.answer_text is None and record.answer_chars == len("private note")
+    assert "private note" not in str(record.model_dump()) and "private note" not in repr(_events(broker=broker)[-1].data)
+    assert "private note" in hold.deliveries[0].model_dump_json()
+
+
+def test_lost_hold_falls_back_to_terminal_without_an_answer(broker):
+    class Lost(Hold):
+        def deliver(self, *, answer):
+            raise HoldLost
+
+    lost = Lost()
+    _open(broker=broker, hold=lost)
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    assert refused.value.body == {"reason": "hold_lost"}
+    record = _stored(broker=broker)
+    assert (record.state, record.sent_at, record.decision, record.answerable_in) == ("open", None, None, ["tab"])
+    assert lost.releases == 1 and not lost.deliveries
+
+
+def test_an_answer_the_harness_dropped_withdraws_the_ask_once(broker):
+    class Dropped(Hold):
+        def deliver(self, *, answer):
+            self.deliveries.append(answer)
+            raise AnswerDropped
+
+    dropped = Dropped()
+    _open(broker=broker, ask=_ask(harness="codex_engine"), hold=dropped, source="engine")
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    assert (refused.value.status_code, refused.value.body) == (409, {"reason": "hold_lost"})
+    record = _stored(broker=broker)
+    assert (record.state, record.decision, record.answered_in) == ("withdrawn", None, None)
+    assert dropped.releases == 1 and len(dropped.deliveries) == 1
+    assert [(event.kind, event.data.get("reason")) for event in _events(broker=broker)] == [
+        ("ask.opened", None), ("ask.withdrawn", "Hold lost"),
+    ]
+    # Nothing is left for a retry to send.
+    with pytest.raises(AskError) as closed:
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    assert (closed.value.status_code, closed.value.body) == (409, {"state": "withdrawn"})
+    assert len(dropped.deliveries) == 1
+
+
+def test_failed_event_rolls_back_the_close_and_keeps_the_hold(broker, monkeypatch):
+    hold = Hold()
+    _open(broker=broker, hold=hold)
+    broker.answer(ask_id="ask", body={"decision": "deny"})
+
+    def fail(**kwargs):
+        raise RuntimeError("failed event")
+
+    monkeypatch.setattr(broker_module, "append_in_transaction", fail)
+    with pytest.raises(RuntimeError, match="failed event"):
+        broker.confirm(ask_id="ask")
+    assert _stored(broker=broker).state == "open" and hold.releases == 0
+    assert [e.kind for e in _events(broker=broker)] == ["ask.opened"]
+
+
+def test_expiry_and_tool_cancellation_close_once_and_release_unchosen_waiters(broker):
+    mcp, canceled, engine, anton = Hold(), Hold(), Hold(), Hold()
+    _open(broker=broker, ask=_ask(ask_id="mcp", session_id="mcp", kind="question", expiry_effect="no_answer"),
+          hold=mcp, source="mcp")
+    _open(broker=broker, ask=_ask(ask_id="canceled"), hold=canceled)
+    _open(broker=broker, ask=_ask(ask_id="engine", session_id="engine", harness="codex_engine"), hold=engine, source="engine")
+    _open(broker=broker, ask=_ask(ask_id="anton", session_id="anton", harness="anton", kind="question",
+                                  expiry_effect="model_told"), hold=anton, source="anton_stream")
+    assert broker.expire(ask_id="mcp").state == "expired"
+    assert broker.expire(ask_id="mcp").state == "expired"
+    assert broker.withdraw(ask_id="canceled", reason="Tool canceled").state == "withdrawn"
+    # A Codex engine's own record expires its ask, and Anton's stream expires
+    # its question, never the Factory's clock.
+    for owned in ("engine", "anton"):
+        with pytest.raises(AskError) as refused:
+            broker.expire(ask_id=owned)
+        assert refused.value.status_code == 409 and _stored(broker=broker, ask_id=owned).state == "open"
+    assert mcp.releases == canceled.releases == 1 and engine.releases == anton.releases == 0
+    assert not mcp.deliveries and not canceled.deliveries
+    assert [e.kind for e in _events(broker=broker)] == ["ask.opened"] * 4 + ["ask.expired", "ask.withdrawn"]
+
+
+def test_only_a_matching_page_version_change_withdraws_the_page_question(broker):
+    own = _ask(ask_id="question", kind="question", page_id="findings", item_key="q1", line=3)
+    _open(broker=broker, ask=own, source="sidecar")
+    for change in (
+        lambda: broker.withdraw(ask_id="question", reason="Tool canceled"),
+        lambda: broker.answered_in_tab(ask_id="question"),
+        lambda: broker.supersede_page_question(ask_id="question", page_id="other"),
+    ):
+        with pytest.raises(AskError) as refused:
+            change()
+        assert refused.value.status_code == 409
+    assert broker.supersede_page_question(ask_id="question", page_id="findings").state == "withdrawn"
+    assert [e.kind for e in _events(broker=broker)] == ["ask.opened", "ask.withdrawn"]
+
+
+def test_without_a_live_hook_hold_the_window_cannot_settle_an_agent_question(broker):
+    _open(broker=broker, ask=_ask(kind="question", questions=[AskQuestion(text="Where?", options=[], multi_select=False)]))
+    with pytest.raises(AskError) as missing:
+        broker.answer(ask_id="ask", body={"answers": [{"index": 0, "text": "here"}]})
+    assert missing.value.body == {"reason": "hold_lost"}
+    updated = _stored(broker=broker)
+    assert (updated.state, updated.sent_at, updated.answerable_in) == ("open", None, ["tab"])
+
+
+def test_uncertain_delivery_never_replays_on_retry(broker):
+    class Interrupted(Hold):
+        def deliver(self, *, answer):
+            self.deliveries.append(answer)
+            raise RuntimeError("adapter disconnected after receipt")
+
+    hold = Interrupted()
+    _open(broker=broker, hold=hold)
+    with pytest.raises(RuntimeError, match="disconnected after receipt"):
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    with pytest.raises(AskError) as duplicate:
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    assert duplicate.value.status_code == 409 and duplicate.value.body["sent_at"]
+    assert len(hold.deliveries) == 1
+    assert broker.confirm(ask_id="ask").state == "answered"
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    ("bash", "bash"), ("/bin/sh -c echo", "Bash(/bin/sh -c:*)"),
+    ("python3.12 check.py", "Bash(python3.12:*)"), ("node check.js", "node *"),
+])
+def test_an_interpreter_rule_is_never_offered_or_accepted(broker, command, rule):
+    grant = Grant(type="command", command=command, remember=rule)
+    _open(broker=broker, ask=_ask(grant=grant), hold=Hold())
+    assert _stored(broker=broker).grant.remember is None
+    with pytest.raises(AskError) as invalid:
+        broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": rule})
+    assert invalid.value.status_code == 422 and _stored(broker=broker).sent_at is None
+
+
+@pytest.mark.parametrize(("granted", "command"), [
+    ("Bash(make test:*)", "make test api"),
+    ("Bash(npm run test:api:*)", "npm run test:api"),
+    ('Bash(make "client tests":*)', 'make "client tests"'),
+])
+def test_exact_remember_rule_is_delivered_only_after_the_matching_confirmation(broker, granted, command):
+    hold = Hold()
+    _open(broker=broker, ask=_ask(grant=Grant(type="command", command=command, remember=granted)), hold=hold)
+    with pytest.raises(AskError) as invalid:
+        broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": "Bash(make:*)"})
+    assert invalid.value.status_code == 422 and not hold.deliveries
+    broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": granted})
+    assert hold.deliveries[0].rule == granted
+
+
+def test_replayed_and_late_adapter_holds_are_released_without_a_decision(broker):
+    original, duplicate, late = Hold(), Hold(), Hold()
+    _open(broker=broker, hold=original)
+    _open(broker=broker, hold=duplicate)
+    assert duplicate.releases == 1 and not duplicate.deliveries and original.releases == 0
+    append_event(db_uri=broker.db_uri, event=SessionEnded(
+        **SCOPE, session_id="start", harness="claude_code", source="hook", data=ReasonData(reason="end"),
+    ))
+    assert _open(broker=broker, ask=_ask(ask_id="late"), hold=late) is None
+    assert late.releases == original.releases == 1 and not late.deliveries
+
+
+def test_session_boundary_and_all_its_withdrawals_roll_back_together(broker, monkeypatch):
+    first, second = Hold(), Hold()
+    _open(broker=broker, ask=_ask(ask_id="first"), hold=first)
+    _open(broker=broker, ask=_ask(ask_id="second"), hold=second)
+    append_in_transaction = broker_module.append_in_transaction
+
+    def fail_second(**kwargs):
+        if kwargs["event"].data.ask_id == "second":
+            raise RuntimeError("second ask failed")
+        return append_in_transaction(**kwargs)
+
+    monkeypatch.setattr(broker_module, "append_in_transaction", fail_second)
+    with pytest.raises(RuntimeError, match="second ask failed"):
+        append_event(db_uri=broker.db_uri, event=SessionEnded(
+            **SCOPE, session_id="start", harness="claude_code", source="hook", data=ReasonData(reason="exit"),
+        ))
+    assert _stored(broker=broker, ask_id="first").state == _stored(broker=broker, ask_id="second").state == "open"
+    assert [event.kind for event in _events(broker=broker)] == ["ask.opened", "ask.opened"]
+    assert first.releases == second.releases == 0
+
+
+def test_secret_question_can_only_be_answered_in_its_tab(broker):
+    hold = Hold()
+    opened = _open(broker=broker, source="engine", hold=hold, ask=_ask(
+        kind="question", harness="codex_engine", secret=True, questions=[AskQuestion(text="Private answer?")],
+    ))
+    assert opened.answerable_in == ["tab"] and _stored(broker=broker).answerable_in == ["tab"]
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id="ask", body={"answers": [{"index": 0, "text": "private test value"}]})
+    assert refused.value.status_code == 409
+    assert hold.deliveries == [] and _stored(broker=broker).answer_text is None
+    assert "private test value" not in repr([event.data for event in _events(broker=broker)])
+
+
+def test_deadline_is_checked_before_delivering_an_answer(broker):
+    hold = Hold()
+    _open(broker=broker, ask=_ask(harness="codex_tab", expiry_effect="tab_dialog", expires_at=START + timedelta(seconds=1)),
+          hold=hold, source="hook")
+    for _ in range(2):
+        with pytest.raises(AskError) as late:
+            broker.answer(ask_id="ask", body={"decision": "allow_once"})
+        assert (late.value.status_code, late.value.body) == (409, {"reason": "hold_lost"})
+    record = _stored(broker=broker)
+    assert record.state == "open" and record.sent_at is None
+    assert hold.releases == 1 and not hold.deliveries
+    assert [event.kind for event in _events(broker=broker)] == ["ask.opened"] and record.answerable_in == ["tab"]
+
+
+def test_the_factory_answer_refuses_an_anton_question_before_its_deadline_or_hold(broker):
+    # Only Anton's chat answers its question, so even a question past its
+    # deadline stays open, keeps its hold, and gets no event.
+    hold = Hold()
+    _open(broker=broker, ask=_ask(harness="anton", kind="question", expiry_effect="model_told",
+                                  expires_at=START + timedelta(seconds=1)), hold=hold, source="anton_stream")
+    for _ in range(2):
+        with pytest.raises(AskError) as refused:
+            broker.answer(ask_id="ask", body={"answers": [{"index": 0, "text": "Ship it"}]})
+        assert (refused.value.status_code, refused.value.body) == (
+            422, {"detail": "anton_answers_in_chat", "reason": "anton_answers_in_chat"},
+        )
+    record = _stored(broker=broker)
+    assert record.state == "open" and record.sent_at is None and record.answerable_in == ["inbox", "tab"]
+    assert hold.releases == 0 and not hold.deliveries
+    assert [event.kind for event in _events(broker=broker)] == ["ask.opened"]
+
+
+def test_an_engine_ask_past_its_deadline_still_reaches_the_engine(broker):
+    hold = Hold()
+    _open(broker=broker, ask=_ask(harness="codex_engine", expiry_effect="deny", expires_at=START + timedelta(seconds=1)),
+          hold=hold, source="engine")
+    assert [ask.ask_id for ask in read_factory_state(db_uri=broker.db_uri).open_asks] == ["ask"]
+    assert broker.answer(ask_id="ask", body={"decision": "allow_once"}).sent_at is not None
+    assert [answer.decision for answer in hold.deliveries] == ["allow_once"] and hold.releases == 0
+    assert [event.kind for event in _events(broker=broker)] == ["ask.opened"]
+
+
+def _agent_question(*, ask_id, session_id="engine"):
+    """An agent's own ask_user question, as the MCP endpoint opens it."""
+    return _ask(ask_id=ask_id, session_id=session_id, harness="codex_engine", kind="question", expiry_effect="no_answer",
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                questions=[AskQuestion(text="Ship it now?", options=[AskOption(label="yes"), AskOption(label="no")])])
+
+
+@pytest.mark.parametrize(("grant", "queued"), [
+    (Grant(type="file_write"), False),
+    (Grant(type="command", command="make deploy"), True),
+], ids=["tab-only-card", "inbox-card"])
+def test_only_an_engine_card_the_inbox_can_answer_queues_the_agents_later_question(broker, grant, queued):
+    engine, mcp = Hold(), Hold()
+    card = _open(broker=broker, ask=_ask(ask_id="engine", session_id="engine", harness="codex_engine",
+                                         expiry_effect="deny", grant=grant), hold=engine, source="engine")
+    assert card.answerable_in == (["inbox", "tab"] if queued else ["tab"])
+    _open(broker=broker, ask=_agent_question(ask_id="mcp"), hold=mcp, source="mcp")
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("engine", False), ("mcp", queued)]
+    body = {"answers": [{"index": 0, "values": ["yes"]}]}
+    if not queued:
+        assert broker.answer(ask_id="mcp", body=body, owner_for_mcp=lambda: "user").sent_at is not None
+        assert [answer.answers[0].values for answer in mcp.deliveries] == [["yes"]]
+        return
+    with pytest.raises(AskError) as blocked:
+        broker.answer(ask_id="mcp", body=body, owner_for_mcp=lambda: "user")
+    assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+    assert not mcp.deliveries and _stored(broker=broker, ask_id="mcp").sent_at is None
+
+
+@pytest.mark.parametrize(("kind", "handoff", "queued"), [
+    ("next_agent", Handoff(kind="next", flow_agent="build", report_written=True), False),
+    ("sign_off", Handoff(kind="sign_off", flow_agent="build", report_written=True), True),
+], ids=["next-agent-card", "sign-off-card"])
+def test_only_a_hand_off_that_holds_its_agent_queues_the_agents_later_engine_approval(broker, kind, handoff, queued):
+    """A next-agent card leaves its agent working, so the agent's later approval answers in the Inbox at once."""
+    _open(broker=broker, ask=_ask(ask_id="gate", kind=kind, session_id="engine", harness="codex_engine",
+                                  answerable_in=["inbox"], handoff=handoff), source="sidecar")
+    engine = Hold()
+    _open(broker=broker, ask=_ask(ask_id="engine", session_id="engine", harness="codex_engine", expiry_effect="deny",
+                                  opened_at=START + timedelta(seconds=1), grant=Grant(type="command", command="make deploy")),
+          hold=engine, source="engine")
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("gate", False), ("engine", queued)]
+    if queued:
+        with pytest.raises(AskError) as blocked:
+            broker.answer(ask_id="engine", body={"decision": "allow_once"})
+        assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+        assert not engine.deliveries
+        return
+    assert broker.answer(ask_id="engine", body={"decision": "allow_once"}).sent_at is not None
+    assert [answer.decision for answer in engine.deliveries] == ["allow_once"]
+
+
+def test_an_engine_card_the_inbox_answered_frees_the_agents_later_question_before_the_engines_record(broker):
+    engine, mcp = Hold(), Hold()
+    _open(broker=broker, ask=_ask(ask_id="engine", session_id="engine", harness="codex_engine", expiry_effect="deny",
+                                  grant=Grant(type="command", command="make lint")), hold=engine, source="engine")
+    _open(broker=broker, ask=_agent_question(ask_id="mcp"), hold=mcp, source="mcp")
+    # The engine's broker took the answer. Only the engine's own record, which
+    # no drain has read yet, is left to close the card.
+    assert broker.answer(ask_id="engine", body={"decision": "allow_once"}).sent_at is not None
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert [(ask.ask_id, ask.state, ask.queue_blocked) for ask in snapshot.open_asks] == [
+        ("engine", "open", False), ("mcp", "open", False),
+    ]
+    body = {"answers": [{"index": 0, "values": ["yes"]}]}
+    assert broker.answer(ask_id="mcp", body=body, owner_for_mcp=lambda: "user").sent_at is not None
+    assert [answer.answers[0].values for answer in mcp.deliveries] == [["yes"]]
+
+
+def test_engine_openings_never_fold_the_agents_question_but_eleven_agent_questions_do(broker):
+    # Twenty file writes the person answers in the agent's Chat, inside one minute.
+    for number in range(20):
+        ask = _ask(ask_id=f"write-{number}", session_id="engine", harness="codex_engine", expiry_effect="deny",
+                   grant=Grant(type="file_write"))
+        _open(broker=broker, ask=ask, source="engine")
+        broker.answered_in_tab(ask_id=ask.ask_id, source="engine")
+    _open(broker=broker, ask=_agent_question(ask_id="engine-agent"), hold=Hold(), source="mcp")
+    for number in range(11):
+        _open(broker=broker, ask=_agent_question(ask_id=f"asking-{number:02}", session_id="asking"), hold=Hold(), source="mcp")
+    folded = {ask.ask_id: ask.repeatedly_asking for ask in read_factory_state(db_uri=broker.db_uri).open_asks}
+    assert folded == {"engine-agent": False, **{f"asking-{number:02}": True for number in range(11)}}
+
+
+def test_the_factory_clock_expires_an_mcp_question_but_never_an_engine_question(broker):
+    engine, mcp = Hold(), Hold()
+    question = dict(kind="question", harness="codex_engine", expiry_effect="no_answer", expires_at=START + timedelta(seconds=1),
+                    questions=[AskQuestion(text="Which parser?", options=[AskOption(label="fast"), AskOption(label="strict")])])
+    _open(broker=broker, ask=_ask(ask_id="engine", session_id="engine", **question), hold=engine, source="engine")
+    _open(broker=broker, ask=_ask(ask_id="mcp", session_id="mcp", **question), hold=mcp, source="mcp")
+    assert [ask.ask_id for ask in read_factory_state(db_uri=broker.db_uri).open_asks] == ["engine"]
+    assert _stored(broker=broker, ask_id="mcp").state == "expired" and mcp.releases == 1
+    # The engine's own "Question cancelled" record expires its question.
+    with pytest.raises(AskError) as engine_owned:
+        broker.expire(ask_id="engine")
+    assert engine_owned.value.status_code == 409 and _stored(broker=broker, ask_id="engine").state == "open"
+    assert broker.answer(ask_id="engine", body={"answers": [{"index": 0, "values": ["fast"]}]}).sent_at is not None
+    assert [answer.answers[0].values for answer in engine.deliveries] == [["fast"]] and engine.releases == 0
+    assert [(event.kind, event.data["ask_id"]) for event in _events(broker=broker)] == [
+        ("ask.opened", "engine"), ("ask.opened", "mcp"), ("ask.expired", "mcp"),
+    ]
+
+
+@pytest.mark.parametrize("is_other", [False, True])
+def test_typed_text_reaches_a_question_with_options_only_when_it_takes_other_answers(broker, is_other):
+    # This hold accepts every answer, so only the ask's own validation can refuse one.
+    hold = Hold()
+    _open(broker=broker, hold=hold, ask=_ask(kind="question", questions=[
+        AskQuestion(text="Which parser?", options=[AskOption(label="fast"), AskOption(label="strict")], is_other=is_other),
+    ]))
+    body = {"answers": [{"index": 0, "text": "my own parser"}]}
+    if is_other:
+        assert broker.answer(ask_id="ask", body=body).sent_at is not None
+        assert [answer.answers[0].text for answer in hold.deliveries] == ["my own parser"]
+        return
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id="ask", body=body)
+    assert refused.value.status_code == 422
+    assert _stored(broker=broker).sent_at is None and not hold.deliveries
+
+
+def test_snapshot_settles_deadlines_and_unblocks_the_next_ask_once(broker, monkeypatch):
+    holds = [Hold() for _ in range(3)]
+    for hold, ask_id, harness, source, kind, effect in zip(
+        holds, ("codex_engine", "mcp", "codex_tab"), ("codex_engine", "claude_code", "codex_tab"),
+        ("engine", "mcp", "hook"), ("permission", "question", "permission"), ("deny", "no_answer", "tab_dialog"),
+        strict=True,
+    ):
+        _open(broker=broker, ask=_ask(ask_id=ask_id, session_id=ask_id, harness=harness, kind=kind,
+              expires_at=START + timedelta(seconds=1), expiry_effect=effect), hold=hold, source=source)
+    next_hold = Hold()
+    _open(broker=broker, ask=_ask(ask_id="next", session_id="mcp"), hold=next_hold, source="hook")
+
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    # The engine's ask waits for the engine's own expiry record.
+    assert [(ask.ask_id, ask.source, ask.queue_blocked) for ask in snapshot.open_asks] == [
+        ("codex_engine", "engine", False), ("codex_tab", "hook", False), ("next", "hook", False),
+    ]
+    assert [ask.answerable_in for ask in snapshot.open_asks[:2]] == [["inbox", "tab"], ["tab"]]
+    assert snapshot.as_of_seq == 5
+    assert [hold.releases for hold in holds] == [0, 1, 1]
+    assert [event.data["ask_id"] for event in _events(broker=broker) if event.kind == "ask.expired"] == ["mcp"]
+    with monkeypatch.context() as patch:
+        def unexpected_write(**kwargs):
+            pytest.fail("ordinary snapshots should take only a read transaction")
+        patch.setattr(broker_module, "write_transaction", unexpected_write)
+        assert read_factory_state(db_uri=broker.db_uri) == snapshot
+    broker.answer(ask_id="next", body={"decision": "deny"})
+    assert [answer.decision for answer in next_hold.deliveries] == ["deny"]
+
+
+def test_snapshot_deadline_rechecks_a_consumed_hold(broker):
+    deadline = datetime.now(UTC) + timedelta(minutes=1)
+    hold = Hold()
+    _open(broker=broker, ask=_ask(kind="question", expires_at=deadline, expiry_effect="no_answer"),
+          hold=hold, source="mcp")
+    broker.answer(ask_id="ask", body={"answers": [{"index": 0, "text": "fast"}]}, owner_for_mcp=lambda: SCOPE["user_id"])
+    # The snapshot saw an unsent ask before the writer committed delivery.
+    broker.settle_deadlines(ask_ids=["ask"], now=deadline)
+    assert _stored(broker=broker).sent_at is not None and hold.releases == 0
+    assert broker.confirm(ask_id="ask").state == "answered"
+    broker.settle_deadlines(ask_ids=["ask"], now=deadline)
+    assert hold.releases == 1 and [event.kind for event in _events(broker=broker)] == ["ask.opened", "ask.answered"]
+
+
+@pytest.mark.parametrize("grant", [
+    None, Grant(type="file_write", paths=[]), Grant(type="network", hosts=[" "]),
+    Grant(type="command", command="  "), Grant(type="mcp_tool"), Grant(type="other"),
+])
+def test_incomplete_permission_uses_native_prompt(broker, grant):
+    hold = Hold()
+    ask = _open(broker=broker, ask=_ask(grant=grant), hold=hold)
+    assert ask.answerable_in == ["tab"]
+    assert hold.releases == 1
+    with pytest.raises(AskError) as lost:
+        broker.answer(ask_id=ask.ask_id, body={"decision": "allow_once"})
+    assert lost.value.body == {"reason": "hold_lost"} and not hold.deliveries
+
+
+def test_permission_redacts_original_storage_and_releases_without_a_decision(broker):
+    hold = Hold()
+    raw = "token=illustrative-value"
+    ask = _ask(summary=f"Run a task with {raw}?", grant=Grant(type="command", command=f"make test {raw}"))
+    _open(broker=broker, ask=ask, hold=hold)
+    for stored in (_stored(broker=broker), read_factory_state(db_uri=broker.db_uri).open_asks[0]):
+        assert stored.answerable_in == ["tab"] and stored.grant.remember is None
+        assert "[redacted]" in stored.summary and "[redacted]" in stored.grant.command
+        assert "illustrative-value" not in stored.model_dump_json()
+    assert "illustrative-value" not in repr(_events(broker=broker)[0].data)
+    with pytest.raises(AskError, match="hold_lost"):
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    assert hold.releases == 1 and hold.deliveries == []
+
+
+def test_unrelated_remember_rule_is_dropped_but_allow_once_reaches_waiter(broker):
+    hold = Hold()
+    opened = _open(broker=broker, ask=_ask(
+        grant=Grant(type="command", command="make test", remember="Bash(git status:*)"),
+    ), hold=hold)
+    assert opened.grant.remember is None and "inbox" in opened.answerable_in
+    with pytest.raises(AskError) as invalid:
+        broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": "Bash(git status:*)"})
+    assert invalid.value.status_code == 422
+    broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    assert [answer.decision for answer in hold.deliveries] == ["allow_once"]
+
+
+def test_writer_owned_library_question_opens_and_settles_without_a_harness(broker):
+    store_findings_page(db_uri=broker.db_uri, page_id="findings", owner=SCOPE["user_id"], project=SCOPE["project_id"],
+                        writer="writer")
+    opened = _open(broker=broker, ask=_ask(kind="question", session_id="writer", harness=None,
+        page_id="findings", item_key="q1", line=3, summary="Who reviews?"), source="sidecar")
+    assert opened.questions == [AskQuestion(text="Who reviews?")] and opened.session_id == "writer"
+    result = broker.answer(ask_id=opened.ask_id, body={"answers": [{"index": 0, "text": "Jo"}]})
+    assert result.answer_text == "Jo" and result.session_id == "writer"
+    opening, closing = _events(broker=broker)
+    assert opening.data["session_id"] == "writer"
+    assert [event.kind for event in (opening, closing)] == ["ask.opened", "ask.answered"]
+    assert all(event.session_id is None and event.harness is None for event in (opening, closing))
+
+
+def test_ended_session_keeps_its_sidecar_handoff(broker):
+    append_event(db_uri=broker.db_uri, event=SessionEnded(
+        **SCOPE, session_id="start", harness="claude_code", source="hook", data=ReasonData(reason="exit"),
+    ))
+    assert _open(broker=broker, ask=_ask(ask_id="late")) is None
+    handoff = _open(broker=broker, ask=_ask(ask_id="next", kind="next_agent"), source="sidecar")
+    assert handoff and handoff.state == "open" and handoff.session_id == "start"
+
+
+def test_only_the_matching_generation_can_open_after_relaunch(broker):
+    def launch():
+        return append_event(db_uri=broker.db_uri, event=SessionLaunching(
+            **SCOPE, session_id="start", harness="claude_code", source="launcher",
+            data=SessionLaunchingData(name="Build", flow_agent="build", mode="manual"),
+        )).row.seq
+
+    first, latest = launch(), launch()
+    assert _open(broker=broker, launch_seq=first) is None
+    assert _open(broker=broker) is None
+    assert _open(broker=broker, launch_seq=latest).ask_id == "ask"
+
+
+@pytest.mark.parametrize("reason", ["interrupt", "interrupted", "failed", None], ids=["cancel", "shutdown", "failure", "interrupted-event"])
+def test_interrupted_engine_releases_the_turn_and_admits_its_followup(broker, reason):
+    scope = dict(**SCOPE, session_id="engine", harness="codex_engine", source="engine")
+
+    def event(value):
+        return append_event(db_uri=broker.db_uri, event=value).row
+
+    def engine_ask(ask_id, when, hold=None, **options):
+        return _open(broker=broker, source="engine", hold=hold, ask=_ask(
+            ask_id=ask_id, session_id="engine", harness="codex_engine", opened_at=when,
+        ), **options)
+
+    old_start = event(TurnStarted(**scope, at=START, data=TurnStartedData(turn_index=0, opened_by="user")))
+    hold = Hold()
+    assert engine_ask("old", START, hold)
+    end = TurnEnded(**scope, data=TurnEndedData(turn_index=0, reason=reason or "interrupt"))
+    event(end if reason else Interrupted(**scope, data=InterruptedData()))
+    assert _stored(broker=broker, ask_id="old").state == "withdrawn" and hold.releases == 1
+    withdrawn, = (e.data["reason"] for e in _events(broker=broker) if e.kind == "ask.withdrawn")
+    assert withdrawn == ("Agent failed" if reason == "failed" else "Agent interrupted")
+    assert engine_ask("late", START) is None
+    new_start = event(TurnStarted(**scope, data=TurnStartedData(turn_index=1, opened_by="user")))
+    assert engine_ask("late", START, turn_seq=old_start.seq) is None
+    assert engine_ask("late", START) is None
+    fresh = engine_ask("new", new_start.at, turn_seq=new_start.seq)
+    assert fresh and fresh.state == "open"
+    event(end)  # A delayed end for the first turn must not withdraw the new ask.
+    assert _stored(broker=broker, ask_id="new").state == "open"
+
+
+@pytest.mark.parametrize("terminal", ["interrupt", "interrupted", "failed", "failed_event", "interrupted_event"])
+def test_only_the_current_engine_turn_can_release_or_refuse_a_permission(broker, terminal):
+    scope = dict(**SCOPE, session_id="engine", harness="codex_engine", work_item_id="item")
+    launch_data = SessionLaunchingData(name="Build", flow_agent="build", mode="manual")
+
+    def append(value):
+        return append_event(db_uri=broker.db_uri, event=value).row
+
+    def launch(harness_id, when):
+        generation = append(SessionLaunching(**scope, source="launcher", at=when, data=launch_data))
+        append(SessionStarted(**scope, source="engine", harness_session_id=harness_id, at=when,
+                              data=SessionStartedData(cwd="/repo")))
+        turn = append(TurnStarted(**scope, source="engine", harness_session_id=harness_id, at=when,
+                                  data=TurnStartedData(turn_index=0, opened_by="user")))
+        return generation.seq, turn.seq
+
+    def end(key, harness_id, when, *, turn_index=0, **overrides):
+        fields = {**scope, "source": "engine", "harness_session_id": harness_id, "at": when,
+                  "source_event_id": key, **overrides}
+        if terminal == "failed_event":
+            return Failed(**fields, data=FailedData(reason="engine_error"))
+        if terminal == "interrupted_event":
+            return Interrupted(**fields, data=InterruptedData())
+        return TurnEnded(**fields, data=TurnEndedData(turn_index=turn_index, reason=terminal))
+
+    def ask(ask_id, turn, hold=None):
+        return _open(broker=broker, source="engine", hold=hold, launch_seq=current_launch, turn_seq=turn,
+                     ask=_ask(ask_id=ask_id, session_id="engine", harness="codex_engine", opened_at=now))
+
+    launch("old", START)
+    now = START + timedelta(seconds=10)
+    current_launch, current_turn = launch("current", now)
+    hold = Hold()
+    assert ask("live", current_turn, hold)
+    for stale in (
+        end("wrong-conversation", "old", now),
+        end("previous-generation", None, START),
+        end("wrong-source", "current", now, source="otel"),
+        end("wrong-item", "current", now, work_item_id="elsewhere"),
+    ):
+        append(stale)
+    if terminal in {"interrupt", "interrupted", "failed"}:
+        append(end("different-turn", "current", now, turn_index=9))
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert (snapshot.sessions[0].state, [entry.ask_id for entry in snapshot.open_asks]) == ("needs_you", ["live"])
+    assert hold.releases == 0
+    assert ask("second", current_turn)
+
+    current_end = end("current-end", "current", now)
+    append(current_end)
+    before_retry = read_factory_state(db_uri=broker.db_uri)
+    assert before_retry.open_asks == []
+    assert before_retry.sessions[0].state == {
+        "interrupt": "stopped", "failed": "failed", "failed_event": "failed",
+        "interrupted": "interrupted", "interrupted_event": "interrupted",
+    }[terminal]
+    append(current_end)
+    assert read_factory_state(db_uri=broker.db_uri) == before_retry
+    assert _stored(broker=broker, ask_id="live").state == "withdrawn"
+    assert hold.releases == 1 and hold.deliveries == []
+    delayed_hold = Hold()
+    assert ask("delayed", current_turn, delayed_hold) is None
+    assert delayed_hold.releases == 1
+
+    followup = append(TurnStarted(**scope, source="engine", at=now + timedelta(seconds=2),
+                                  harness_session_id="current", data=TurnStartedData(turn_index=1, opened_by="user")))
+    assert ask("fresh", followup.seq)
+    assert read_factory_state(db_uri=broker.db_uri).sessions[0].state == "needs_you"
+
+
+def test_waiter_cleanup_continues_if_the_first_adapter_disconnected(broker, caplog):
+    class Gone(Hold):
+        def release(self):
+            raise RuntimeError("waiter disconnected")
+    second = Hold()
+    _open(broker=broker, ask=_ask(ask_id="one"), hold=Gone())
+    _open(broker=broker, ask=_ask(ask_id="two"), hold=second)
+    append_event(db_uri=broker.db_uri, event=SessionEnded(
+        **SCOPE, session_id="start", harness="claude_code", source="hook", data=ReasonData(reason="exit"),
+    ))
+    assert second.releases == 1
+    assert [event.kind for event in _events(broker=broker)][-2:] == ["ask.withdrawn", "ask.withdrawn"]
+    assert any(getattr(record, "operation", None) == "release_ask_hold" for record in caplog.records)
+
+
+def test_replay_uses_recorded_opening_sequence_when_the_event_id_was_truncated(broker):
+    original_id = "a" * 9000
+    _open(broker=broker, ask=_ask(ask_id=original_id), source_event_id="source")
+    assert _events(broker=broker)[0].data["ask_id"] != original_id
+    assert _open(broker=broker, ask=_ask(ask_id="retry"), source_event_id="source").ask_id == original_id
+
+
+def test_confirmed_wait_ends_at_the_window_decision(broker):
+    _open(broker=broker, hold=Hold())
+    sent = broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    settled = broker.confirm(ask_id="ask")
+    assert settled.answered_at > sent.sent_at
+    assert settled.waited_seconds == (sent.sent_at - sent.opened_at).total_seconds()
+    assert _events(broker=broker)[-1].data["waited_seconds"] == settled.waited_seconds
+
+
+def test_open_session_asks_reads_one_agents_open_asks_oldest_first(broker):
+    """The one query an agent's end and End agent's close check share."""
+    _open(broker=broker, ask=_ask(ask_id="later", opened_at=START + timedelta(seconds=2)))
+    _open(broker=broker, ask=_ask(ask_id="first"))
+    _open(broker=broker, ask=_ask(ask_id="closed", opened_at=START + timedelta(seconds=1)))
+    broker.withdraw(ask_id="closed", reason="Answered in the terminal")
+    _open(broker=broker, ask=_ask(ask_id="other-agent", session_id="other"))
+    _open(broker=broker, ask=_ask(ask_id="other-harness", harness="codex_engine"), source="engine")
+    with read_transaction(db_uri=broker.db_uri) as db:
+        asks = broker_module.open_session_asks(session=db, **SCOPE, session_id="start", harness="claude_code")
+    assert [ask.ask_id for ask in asks] == ["first", "later"]

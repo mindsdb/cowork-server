@@ -15,7 +15,7 @@ import pytest
 
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.engines import codex, codex_config, codex_models
-from cowork.coding.engines.base import EngineCredentials, EngineSessionConfig
+from cowork.coding.engines.base import EngineCredentials, EngineMcpServer, EngineSessionConfig
 
 
 @pytest.fixture
@@ -178,7 +178,8 @@ def _install_fake_codex_sdk(*, monkeypatch, client: type) -> None:
     sdk.CodexConfig = _FakeCodexConfig
     sdk.CodexClient = client
     monkeypatch.setitem(sys.modules, "openai_codex.client", sdk)
-    monkeypatch.setattr(codex.CodexEngineSession, "_register_skill_roots", lambda self: None)
+    monkeypatch.setattr(codex.CodexEngineSession, "_register_skill_roots", lambda self, roots: None)
+    monkeypatch.setattr(codex.codex_skills.NativeSkillPolicy, "refresh", lambda self, client: None)
     monkeypatch.setattr(codex.CodexEngineSession, "_route_global_notifications", lambda self: None)
     monkeypatch.setattr(codex.CodexEngineSession, "_app_server_pid", lambda self: None)
     monkeypatch.setattr(codex, "terminate_descendants", lambda pid: None)
@@ -192,7 +193,7 @@ class _FakeCodexStart(NamedTuple):
     thread_params: list[dict]
 
 
-def _start_fake_codex_session(*, monkeypatch, tmp_path: Path) -> _FakeCodexStart:
+def _start_fake_codex_session(*, monkeypatch, tmp_path: Path, factory_mcp: EngineMcpServer | None = None) -> _FakeCodexStart:
     """Start a local workspace session on the fake Codex SDK, and record what
     it asks the app-server for."""
     started: list[dict] = []
@@ -216,10 +217,14 @@ def _start_fake_codex_session(*, monkeypatch, tmp_path: Path) -> _FakeCodexStart
             pass
 
     _install_fake_codex_sdk(monkeypatch=monkeypatch, client=FakeClient)
+    # This fake exercises the reaper, independently of the real app-server
+    # configuration check covered by test_codex_mcp_inventory.
+    monkeypatch.setattr(codex.CodexEngineSession, "_check_factory_mcp", lambda *args: None)
     session = codex.CodexEngineSession(
         cowork_root=tmp_path, workspace=tmp_path,
         config=EngineSessionConfig(
             model="fable", permission_mode=PermissionMode.workspace, inference_api_key="session-inference-token",
+            factory_mcp=factory_mcp,
         ),
         credentials=EngineCredentials(minds_url="https://upstream", minds_api_key="real-secret"),
         existing_session_id=None, approval_handler=lambda *args: {},
@@ -343,6 +348,41 @@ def test_session_with_a_catalog_keeps_the_reviewer_without_a_notice(monkeypatch,
     assert start.thread_params[0]["approvalsReviewer"] == "auto_review"
     assert not start.session._reviewer_notice_pending
     start.session.close()
+
+
+@pytest.mark.parametrize("factory", [False, True])
+def test_turn_completion_preserves_only_its_factory_bridge(monkeypatch, tmp_path, catalog, factory):
+    mock_catalog(monkeypatch, catalog)
+    shim = str(tmp_path / "bin" / "cowork-mcp")
+    folder = str(tmp_path / "factory" / "sessions" / "one")
+    fingerprint = "a" * 64
+    server = EngineMcpServer(name="cowork", command=shim, args=(folder, fingerprint))
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path, factory_mcp=server if factory else None)
+    session = start.session
+    monkeypatch.setattr(session._client, "next_turn_notification", lambda turn_id: SimpleNamespace(
+        method="turn/completed", payload={"turn": {"id": turn_id, "status": "completed"}},
+    ), raising=False)
+    monkeypatch.setattr(session._client, "unregister_turn_notifications", lambda _: None, raising=False)
+    kept = []
+
+    def reap(pid, *, protected):
+        for args in (
+            [shim, folder, fingerprint],
+            ["/bin/sh", shim, folder, fingerprint],
+            [sys.executable, "-I", "-S", shim, folder, fingerprint],
+            [sys.executable, "-I", "-S", shim, folder + "-other", fingerprint],
+            [sys.executable, "-I", "-S", shim, folder, "b" * 64],
+            [sys.executable, "-I", "-S", "/tmp/cowork-mcp", folder, fingerprint],
+            ["/tmp/python", "-I", "-S", shim, folder, fingerprint],
+        ):
+            kept.append(protected(SimpleNamespace(name=lambda: Path(args[0]).name, cmdline=lambda: args, environ=dict)))
+
+    monkeypatch.setattr(codex, "terminate_command_trees", reap)
+    try:
+        list(session.events("turn-1"))
+        assert kept == [factory, factory, factory, False, False, False, False]
+    finally:
+        session.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")

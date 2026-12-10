@@ -759,6 +759,7 @@ class UserSettings(Settings):
         title="Auto Pin",
         description="Automatically pin important items.",
     )
+    factory_branch_prefix: str | None = Field(default=None, title="Branch Prefix", description="The Factory's branch prefix: null until filled once, empty when the person cleared it.")
     show_dots: bool = Field(
         default=True,
         title="Show Dots",
@@ -923,9 +924,9 @@ class UserSettings(Settings):
         description="Offer Claude Code as a per-task harness choice in Coding Mode.",
     )
     memory_mode: Annotated[str, PINNED] = Field(
-        default="autopilot",
+        default="off",
         title="Memory Mode",
-        description="How memory is managed (autopilot or manual).",
+        description="How memory is managed: autopilot, copilot or off.",
     )
     episodic_memory: Annotated[bool, PINNED] = Field(
         default=True,

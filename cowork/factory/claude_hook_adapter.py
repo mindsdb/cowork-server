@@ -1,0 +1,455 @@
+"""Commit one authenticated Claude Code observation and its receipt together."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import and_, func, or_
+from sqlmodel import Session, col, select
+
+from cowork.coding.redaction import redact_text
+from cowork.factory import events, hook_inputs
+from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionChanges, PermissionWait
+from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
+from cowork.factory.contract import SESSION_ID_PATTERN
+from cowork.factory.event_stream import append_in_transaction, bounded_data
+from cowork.factory.measurement_boundaries import last_turn_index, recorded_boundary
+from cowork.factory.models import AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission
+from cowork.factory.prompt_origins import consume_terminal_spans
+from cowork.factory.resume_effort import observe_stop_effort
+from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.session_rows import finish_managed_hook_gap
+from cowork.factory.tray_joins import answered_sends, observe_tray_turns
+from cowork.factory.tray_turns import UNSTORED_SEQ, LaunchTurns, PendingEnd, Place
+from cowork.factory.write_path import write_transaction, writer_lock
+
+if TYPE_CHECKING:
+    from cowork.factory.hooks import ReceivedHook
+
+
+def _ended_by_agent_list(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
+    """Whether the agent list stored this turn's end during this launch."""
+    return recorded_boundary(
+        db, session_id, turn_index, "turn.ended", after_seq=launch_seq, source="agent_view",
+    ) is not None
+
+
+def _ended_restored(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
+    """Whether the sidecar's restored end already ended this turn and settled
+    the writer during this launch: the take-back that put its prompt back in
+    the input (``tray_phantoms``). A historical one, of a queued prompt,
+    leaves the turn it queued under to end it."""
+    data = col(FactoryEventRow.data)
+    return db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
+        FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "sidecar",
+        data["restored"].as_boolean().is_(True), data["historical"].as_boolean().is_not(True),
+        data["turn_index"].as_integer() == turn_index,
+    ).limit(1)).first() is not None
+
+
+def _kept_after_agent_list(*, db: Session, launch: FactoryEventRow, ended: events.TurnEnded) -> bool:
+    """Whether the tray still needs a hook end of a turn the agent list
+    ended first: the agent list's end places no turn of the writer's hooks
+    (``tray_turns``), so without this end a prompt queued under the turn
+    never drains, or drains at a later end, the user's own Esc never puts
+    the turn's prompt back, and the turn's reply never answers the send it
+    read (``tray_joins``). Nor does a turn of the writer's hooks that ended
+    in view of the agent list alone ever end when the end is a later
+    prompt's whose hook never came, whose reply answers none of its sends
+    (``LaunchTurns.replied_at``)."""
+    assert ended.at is not None
+    place = Place(at=ended.at, seq=UNSTORED_SEQ)
+    turns = LaunchTurns(session=db, launch=launch, end=PendingEnd(
+        place=place, turn_index=ended.data.turn_index, prompt_id=ended.prompt_id, user_stop=ended.data.user_stop,
+    ))
+    closed = turns.ended_at(place=place)
+    return (turns.drains_at(place=place) or any(turns.place(turn_index=index).queued for index in closed)
+            or bool(closed - turns.replied_at(place=place))
+            or (ended.data.user_stop and bool(closed | turns.confirmed_at(place=place)))
+            or bool(answered_sends(session=db, ended=ended)))
+
+
+def _receipt(db: Session, hook: ReceivedHook, launch_seq: int) -> FactoryClaudeHookState:
+    session_id = hook.capability.session_id
+    state = db.get(FactoryClaudeHookState, session_id)
+    if state is None:
+        previous = db.exec(select(FactoryEventRow.harness_session_id).where(
+            FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq, FactoryEventRow.source == "hook",
+            col(FactoryEventRow.kind).in_(("session.started", "conversation.started")),
+            col(FactoryEventRow.harness_session_id).is_not(None),
+        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+        state = FactoryClaudeHookState(
+            session_id=session_id, launch_seq=launch_seq, last_received_at=hook.received_at,
+            turn_index=0, harness_session_id=previous,
+        )
+    elif state.launch_seq != launch_seq:
+        # Turn indexes span the Cowork session. A new launch gets its own first SessionStart.
+        state.launch_seq = launch_seq
+        state.last_accepted_at = None
+        state.harness_session_id = None
+        state.pending_end_reason = None
+        state.expected_restore_id = None
+    # A previous build, or the agent list while no hook arrived in any launch, may
+    # have stored later turns. A prompt then takes the next index, and a Stop the
+    # list's open turn.
+    state.turn_index = max(state.turn_index, last_turn_index(db=db, session_id=session_id) or 0)
+    state.last_received_at = max(hook.received_at, state.last_received_at)
+    db.add(state)
+    return state
+
+
+def _session_started(hook: ReceivedHook, tab: FactoryHostedTab | None, *, legacy_restore: bool) -> events.SessionStarted:
+    payload = hook.payload
+    assert isinstance(payload, hook_inputs.SessionStart)
+    return events.SessionStarted(**hook_envelope(hook=hook), data=events.SessionStartedData(
+        cwd=payload.cwd or (tab.cwd if tab else ""), model=payload.model, permission_mode=payload.permission_mode,
+        legacy_restore=legacy_restore,
+    ))
+
+
+def _lifecycle(
+    hook: ReceivedHook, state: FactoryClaudeHookState, tab: FactoryHostedTab | None,
+) -> list[events.FactoryEvent]:
+    payload = hook.payload
+    envelope = hook_envelope(hook=hook)
+    previous = state.harness_session_id
+    if isinstance(payload, hook_inputs.SessionEnd):
+        state.harness_session_id = payload.session_id
+        state.pending_end_reason = redact_text(payload.reason)[:256]
+        if state.conversation_ended:
+            return [events.ConversationEnded(**envelope, data=events.ReasonData(reason=payload.reason))]
+        # Only a subsequent start in the same process, or the launcher's exit,
+        # distinguishes an ambiguous conversation change from an actual process exit.
+        return []
+
+    assert isinstance(payload, hook_inputs.SessionStart)
+    pending = None if state.conversation_ended else state.pending_end_reason
+    state.pending_end_reason = None
+    if payload.source == "compact":
+        # This start proves the process survived. Compact keeps its conversation and never confirms an end.
+        return []
+    result: list[events.FactoryEvent] = []
+    if pending is not None:
+        result.append(events.ConversationEnded(
+            **{**envelope, "harness_session_id": previous}, data=events.ReasonData(reason=pending),
+        ))
+    if previous is None:
+        result.append(_session_started(hook, tab, legacy_restore=state.expected_restore_id is not None))
+        state.expected_restore_id = None
+    elif payload.source in ("clear", "resume", "fork"):
+        result.append(events.ConversationStarted(**envelope, data=events.ConversationStartedData(
+            opened_by=payload.source, previous_harness_session_id=previous,
+        )))
+    state.harness_session_id = payload.session_id
+    if tab is not None:
+        tab.harness_session_id = payload.session_id
+    return result
+
+
+def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
+    """The writer's current turn by its own hooks: the newest turn a prompt of
+    its hooks opened in this launch, and ``state.turn_index`` before the first.
+    The agent list's turns raise ``state.turn_index`` (``_receipt``), so a
+    prompt takes the index after them, but they open no turn of the writer's
+    hooks (``tray_turns``)."""
+    newest = db.exec(select(func.max(col(FactoryEventRow.data)["turn_index"].as_integer())).where(
+        FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+    )).one()
+    return state.turn_index if newest is None else newest
+
+
+def _historic(*, db: Session, state: FactoryClaudeHookState, turn_index: int, seq: int) -> bool:
+    """Whether ``turn_index``, whose newest opener is at ``seq``, is no longer
+    the writer's current turn by its own hooks (``_own_turn``)."""
+    # /resume can return to the same harness ID after leaving it, even with no new prompts.
+    return turn_index != _own_turn(db=db, state=state) or db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > seq,
+        col(FactoryEventRow.kind).in_(("session.started", "conversation.started")),
+    ).limit(1)).first() is not None
+
+
+def _prompt_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookState) -> tuple[int | None, bool]:
+    """Resolve a supplied prompt ID without assigning a conflicting observation to the newest turn.
+
+    Claude Code gives a prompt submitted while a turn runs that running
+    turn's prompt ID, so the turns of the prompts queued under a turn share
+    its ID. A tool step with that ID belongs to the newest of them, since it
+    folds their prompts into the running turn."""
+    index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    openers = select(index, func.max(FactoryEventRow.seq)).where(
+        FactoryEventRow.session_id == state.session_id, FactoryEventRow.harness_session_id == hook.payload.session_id,
+        FactoryEventRow.seq > state.launch_seq, FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+    )
+    newest = db.exec(openers.where(FactoryEventRow.prompt_id == hook.payload.prompt_id).group_by(index).order_by(
+        index.desc(),
+    ).limit(1)).first()
+    if newest is not None:
+        turn_index, seq = newest
+        return turn_index, _historic(db=db, state=state, turn_index=turn_index, seq=seq)
+    # Older harnesses omit prompt_id on the opener. Preserve their existing attribution.
+    known = db.exec(openers.where(index == state.turn_index, col(FactoryEventRow.prompt_id).is_not(None)).group_by(index)).first()
+    return (state.turn_index, False) if known is None else (None, True)
+
+
+def _turn_end_recorded(*, db: Session, session_id: str, turn_index: int) -> bool:
+    """Whether the writer's own hooks or Cowork's Stop ended ``turn_index``.
+    The agent list's ``turn.ended`` ends no turn of the writer's hooks (``tray_turns``)."""
+    return db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        or_(and_(FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "hook"), FactoryEventRow.kind == "stopped"),
+    ).limit(1)).first() is not None
+
+
+def _opener_seq(*, db: Session, state: FactoryClaudeHookState, turn_index: int) -> int:
+    """The stream order of the newest prompt of the writer's own hooks that opened ``turn_index``."""
+    return db.exec(select(func.max(FactoryEventRow.seq)).where(
+        FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+    )).one() or state.launch_seq
+
+
+def _ended_turn(
+    *, db: Session, hook: ReceivedHook, state: FactoryClaudeHookState, launch: FactoryEventRow, at: datetime,
+) -> tuple[int | None, bool]:
+    """The turn a Stop or an Interrupt with a prompt ID, stored at ``at``,
+    ends: the newest of the turns it ends (``tray_turns.LaunchTurns``).
+
+    The Stop of a turn whose queued prompts no tool step folded ends only
+    that turn, so it names it, as historical once a queued prompt's turn
+    started after it: Claude Code runs those prompts as a drained turn,
+    and the writer works on. That turn's own end carries a prompt ID no
+    prompt carried, and it names the newest prompt it ran. The end of a
+    turn no hook opened, as a teammate's message opens one of the lead's,
+    ends no turn here, and when it drains the prompts queued under it, it
+    names an earlier turn, as historical: the newest that carries its
+    prompt ID, or else the newest that ended. An end that ends no running
+    turn and drains nothing is resolved by its prompt ID alone
+    (``_prompt_turn``)."""
+    place = Place(at=at, seq=UNSTORED_SEQ)
+    prompt_id = hook.payload.prompt_id
+    turns = LaunchTurns(session=db, launch=launch, end=PendingEnd(place=place, turn_index=None, prompt_id=prompt_id))
+    ended = turns.ended_at(place=place)
+    if not ended:
+        earlier = turns.ended_before(prompt_id=prompt_id, place=place) if turns.drains_at(place=place) else None
+        if earlier is not None:
+            return earlier, True
+        return _prompt_turn(db=db, hook=hook, state=state)
+    turn_index = max(ended)
+    seq = _opener_seq(db=db, state=state, turn_index=turn_index)
+    return turn_index, _historic(db=db, state=state, turn_index=turn_index, seq=seq)
+
+
+def _answered_hook(*, hook: ReceivedHook) -> bool:
+    """Whether the hook's observation takes the time the sidecar answers it,
+    not its receipt: Claude Code drains its queue only after a Stop's hooks
+    answer."""
+    return isinstance(hook.payload, hook_inputs.Stop)
+
+
+def store_hook(hook: ReceivedHook) -> bool:
+    accepted, _ = store_hook_with_permissions(hook)
+    return accepted
+
+
+def store_hook_with_permissions(
+    hook: ReceivedHook, *, permissions: ClaudePermissions | None = None,
+) -> tuple[bool, PermissionWait | None]:
+    """Commit the observation, its receipt and its asks together, then wake live waiters."""
+    scope = hook.capability.scope
+    if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
+        return False, None
+    changes = PermissionChanges()
+    with writer_lock(db_uri=scope.db_uri):
+        with write_transaction(db_uri=scope.db_uri) as db:
+            current, stored = _store_in_transaction(db, hook, permissions, changes)
+        changes.after_commit(scope.db_uri, observed=stored)
+    return current, changes.wait
+
+
+def _store_in_transaction(
+    db: Session, hook: ReceivedHook, permissions: ClaudePermissions | None, changes: PermissionChanges,
+) -> tuple[bool, bool]:
+    scope = hook.capability.scope
+    session_id = hook.capability.session_id
+    latest = last_launch_state_in_transaction(session=db, session_id=session_id)
+    if latest is None or latest[0].seq != scope.launch_seq:
+        return False, False
+    state = _receipt(db, hook, scope.launch_seq)
+    tab = db.get(FactoryHostedTab, session_id)
+    if tab is not None and tab.launch_seq != scope.launch_seq:
+        tab = None
+    exit_receipt = db.get(FactoryHostedExit, session_id)
+    exited = exit_receipt is not None and exit_receipt.launch_seq == scope.launch_seq
+    active = latest[1] and not exited
+
+    payload = hook.payload
+    # Taken once the writer lock is held, so the wait for it counts. The
+    # transaction's own work and its commit follow this.
+    answered = hook.answered_at()
+    observed_at = answered if _answered_hook(hook=hook) else hook.received_at
+    if (exit_receipt is not None and exited and exit_receipt.quitting and not exit_receipt.sequence_supplied and exit_receipt.pid is not None
+            and hook.received_at >= exit_receipt.at and isinstance(payload, hook_inputs.SessionStart)
+            and payload.source in ("startup", "resume") and re.fullmatch(SESSION_ID_PATTERN, payload.session_id)):
+        # A late hook alone cannot revive a quit process. Keep only the bounded Start
+        # metadata until an unsequenced spawn confirms a different PID and the same ID.
+        start = _session_started(hook, None, legacy_restore=True)
+        exit_receipt.pending_restore_start = {
+            "harness_session_id": payload.session_id, "at": hook.received_at.isoformat(),
+            "prompt_id": redact_text(payload.prompt_id)[:255] if payload.prompt_id else None,
+            "data": bounded_data(event=start),
+        }
+    # Only an explicit conversation switch can replace the current harness ID.
+    # Older hooks still refresh the receipt. Completed tools also keep their history.
+    switching = isinstance(payload, hook_inputs.SessionStart) and payload.source in ("clear", "resume", "fork")
+    awaiting_restore = state.expected_restore_id is not None and not (
+        isinstance(payload, hook_inputs.SessionStart) and payload.source in ("startup", "resume")
+        and payload.session_id == state.expected_restore_id
+    )
+    stale_conversation = awaiting_restore or (not switching and (
+        state.conversation_ended or (state.harness_session_id is not None and payload.session_id != state.harness_session_id)
+    ))
+    current = active and not stale_conversation
+    tool = isinstance(payload, (hook_inputs.PostToolUse, hook_inputs.PostToolUseFailure))
+    if not current and not tool:
+        return False, False
+    # A subagent's or a teammate's prompt and turn end name its agent and
+    # carry the lead's prompt ID. They start and end no turn of the writer's,
+    # as desktop main's trackTurn reads them, so they store no event. The
+    # agent's own dialogs still close at its turn's end (``permissions``).
+    agents_turn = payload.agent_id is not None and isinstance(payload, (
+        hook_inputs.UserPromptSubmit, hook_inputs.Stop, hook_inputs.StopFailure, hook_inputs.Interrupt,
+    ))
+    turn_index = state.turn_index
+    stale_turn = False
+    failed_before = False
+    if current and not agents_turn and isinstance(payload, hook_inputs.StopFailure) and payload.prompt_id is not None:
+        # A StopFailure is stored even when it names no known turn, since it
+        # may be the only sign of the failure. One that ends a turn before the
+        # running one leaves the writer working on its drained queue.
+        failed_turn, failed_before = _ended_turn(db=db, hook=hook, state=state, launch=latest[0], at=observed_at)
+        failed_before = failed_turn is not None and failed_before
+    if current and (tool or (
+        not agents_turn and isinstance(payload, (hook_inputs.Stop, hook_inputs.Interrupt)) and payload.prompt_id is not None
+    )):
+        matched = state.turn_index
+        if payload.prompt_id is not None and not tool:
+            matched, stale_turn = _ended_turn(db=db, hook=hook, state=state, launch=latest[0], at=observed_at)
+        elif payload.prompt_id is not None:
+            matched, stale_turn = _prompt_turn(db=db, hook=hook, state=state)
+            if matched is None:
+                # A drained turn's tool steps carry its prompt ID, which no prompt carried.
+                matched = LaunchTurns(session=db, launch=latest[0]).drained_turn(
+                    place=Place(at=hook.received_at, seq=UNSTORED_SEQ),
+                )
+                stale_turn = matched is None
+        if matched is None and not tool:
+            # A missed UserPromptSubmit leaves this Stop outside the adapter's
+            # turn history. Its explicit ID can still release its own open asks.
+            if permissions is not None:
+                permissions.observe(db, hook, latest[0], changes, exact_prompt_only=True)
+            return False, False
+        stale_turn = stale_turn or (tool and _turn_end_recorded(
+            db=db, session_id=session_id, turn_index=_own_turn(db=db, state=state),
+        ))
+        if matched is not None:
+            turn_index = matched
+        current = not stale_turn
+    if current and tab is not None and payload.permission_mode is not None:
+        tab.permission_mode = payload.permission_mode
+    if current and tab is not None:
+        observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
+    if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):
+        pending = db.get(FactoryPromptSubmission, (scope.launch_seq, "next"))
+        if pending is not None:
+            db.delete(pending)
+        observations = _lifecycle(hook, state, tab)
+    elif agents_turn:
+        observations = []
+    else:
+        opened_by = "user"
+        if isinstance(payload, hook_inputs.UserPromptSubmit):
+            # The session's first prompt of the writer's hooks may be the go's
+            # start line. The agent list's turns, which may come first, hold
+            # no prompt.
+            prior_turn = select(FactoryEventRow.seq).where(
+                FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
+                FactoryEventRow.source == "hook",
+            ).exists()
+            start = db.exec(select(AskRow.go_start_line).where(
+                AskRow.launch_session_id == session_id, ~prior_turn,
+            )).first()
+            if start is not None and start == payload.prompt:
+                opened_by = "start_line"
+            state.turn_index += 1
+            turn_index = state.turn_index
+        event = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
+        if event is not None and _answered_hook(hook=hook):
+            event = event.model_copy(update={"at": answered})
+        if isinstance(event, events.TurnEnded) and _ended_by_agent_list(
+            db=db, session_id=session_id, launch_seq=scope.launch_seq, turn_index=event.data.turn_index,
+        ):
+            # The agent list saw this turn end on an Esc. The late end keeps
+            # only its receipt, unless the tray still needs it, which keeps
+            # it historical, since the agent list's end settled the writer.
+            if _kept_after_agent_list(db=db, launch=latest[0], ended=event):
+                stale_turn = True
+            else:
+                event = None
+        if isinstance(event, events.TurnEnded) and _ended_restored(
+            db=db, session_id=session_id, launch_seq=scope.launch_seq, turn_index=event.data.turn_index,
+        ):
+            # The Interrupt of the Esc whose take-back already ended its turn
+            # as restored: the writer settled at that end.
+            stale_turn = True
+        if isinstance(event, events.TurnStarted):
+            spans = consume_terminal_spans(db=db, launch_seq=latest[0].seq, event=event)
+            if payload.agent_id or payload.agent_type:
+                spans = []
+            if opened_by == "start_line" and event.data.prompt:
+                spans = [events.PromptSpan(start=0, end=len(event.data.prompt), origin="start_line")]
+            event = event.model_copy(update={"data": event.data.model_copy(update={
+                "spans": spans, "hook_started_at": hook.relay_started_at(),
+            })})
+        if (isinstance(event, events.TurnEnded) and stale_turn) or (
+            isinstance(event, (events.Failed, events.LimitReached)) and failed_before
+        ):
+            event = event.model_copy(update={"data": event.data.model_copy(update={"historical": True})})
+        if isinstance(event, events.ToolUsed) and not current:
+            data = event.data.model_copy(update={
+                "after_process_exit": not active, "after_conversation_end": stale_conversation, "after_turn_end": stale_turn,
+            })
+            event = event.model_copy(update={"data": data})
+        observations = [event] if event is not None else []
+    # An Esc that rejected a dialog closes its ask before the Interrupt ends
+    # the turn, so the writer reads idle after it, not working.
+    settled_first = current and isinstance(payload, hook_inputs.Interrupt)
+    if settled_first and permissions is not None:
+        permissions.observe(db, hook, latest[0], changes)
+    # A prompt's relay ends when the sidecar answers its hook, so the stamp
+    # is taken again here, after the work above.
+    observations = observe_tray_turns(session=db, observations=observations, relayed_at=hook.answered_at())
+    stored = False
+    for observation in observations:
+        if append_in_transaction(session=db, event=observation).stored:
+            stored = True
+    accepted = current and (stored or not observations)
+    if permissions is not None and not settled_first:
+        if accepted:
+            permissions.observe(db, hook, latest[0], changes)
+        elif active and not stale_conversation and stored and payload.prompt_id and (
+            tool or isinstance(payload, (hook_inputs.Stop, hook_inputs.Interrupt))
+        ):
+            # Historical tool and Stop events may settle only an ask for their
+            # explicit prompt in the same conversation.
+            permissions.observe(db, hook, latest[0], changes, exact_prompt_only=True)
+    if accepted:
+        state.last_accepted_at = max(state.last_accepted_at or hook.received_at, hook.received_at)
+        if finish_managed_hook_gap(session=db, session_id=session_id, until=hook.received_at, recovered=True):
+            # Compact SessionStart can restore coverage without emitting a journal event.
+            changes.enriched = True
+    return accepted, stored

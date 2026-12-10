@@ -18,6 +18,7 @@ from cowork.coding.context import (
 )
 from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.inference_trace import trace_headers
+from cowork.factory import engine_inference
 
 INFERENCE_PATHS = {"models", "responses", "responses/compact"}
 MAX_INFERENCE_BODY_BYTES = 16 * 1024 * 1024
@@ -261,20 +262,20 @@ def inference_headers(request: Request, api_key: str) -> dict[str, str]:
     return headers
 
 
-async def read_inference_body(request: Request) -> bytes:
-    """Read a bounded request body without allowing an untrusted allocation."""
+async def read_inference_body(request: Request, *, limit: int = MAX_INFERENCE_BODY_BYTES) -> bytes:
+    """Read a request body of at most ``limit`` bytes without allowing an untrusted allocation."""
     content_length = request.headers.get("content-length")
     if content_length:
         try:
             declared_length = int(content_length)
         except ValueError:
             declared_length = -1
-        if declared_length > MAX_INFERENCE_BODY_BYTES:
+        if declared_length > limit:
             raise HTTPException(status_code=413, detail="Inference request is too large")
 
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_INFERENCE_BODY_BYTES:
+        if len(body) + len(chunk) > limit:
             raise HTTPException(status_code=413, detail="Inference request is too large")
         body.extend(chunk)
     return bytes(body)
@@ -288,6 +289,7 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
 
     body = inference_body(await read_inference_body(request))
     headers = {**inference_headers(request, credentials.minds_api_key), **trace_headers(request)}
+    headers = await engine_inference.prepare(request=request, path=path, body=body, headers=headers)
     url = inference_url(credentials.minds_url, path, request.url.query)
     upstream = await _send_through_rate_limits(_inference_client(), request.method, url, headers, body)
     if isinstance(upstream, Response):

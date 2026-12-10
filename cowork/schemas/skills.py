@@ -124,6 +124,9 @@ class SkillResponse(CamelResponse):
     projects: list[str]
     attribution: ResourceAttribution
     is_builtin: bool
+    # Shipped Factory instructions and copies with their origin marker appear
+    # in the library. Ordinary chat offers the other entries.
+    factory_only: bool = Field(default=False, exclude_if=lambda value: not value)
     # In the shared-skill list: one someone else shares with the caller,
     # read-only for them, or one of the caller's own they share. With skills
     # left shared, also one someone else created, read-only for the caller.

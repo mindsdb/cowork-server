@@ -471,8 +471,13 @@ def test_a_token_from_its_file_gets_no_copy_with_identity_headers_off(stack, tmp
 
     app = cowork_server.create_app()
 
-    bearer = [m for m in app.user_middleware if m.cls is cowork_server.BearerTokenMiddleware]
-    assert [m.kwargs["token"] for m in bearer] == ["token-from-the-file"]
+    client = TestClient(app, client=("127.0.0.1", 40000))
+    try:
+        path = "/api/v1/factory/version"
+        assert client.get(path, headers={"Authorization": "Bearer an-earlier-copy"}).status_code == 401
+        assert client.get(path, headers={"Authorization": "Bearer token-from-the-file"}).status_code == 200
+    finally:
+        client.close()
     left = env.read_text(encoding="utf-8")
     assert "COWORK_AUTH_TOKEN" not in left
     assert "A=1" in left

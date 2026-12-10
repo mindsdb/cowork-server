@@ -54,6 +54,7 @@ class EngineSessionConfig:
     writes_allowed: bool = True
     developer_instructions: str = ""
     skill_roots: tuple[str, ...] | None = None
+    factory_skill_names: tuple[str, ...] = ()
     environment: tuple[tuple[str, str], ...] = ()
     session_id: str = ""
     cowork_root: str = ""
@@ -64,8 +65,14 @@ class EngineSessionConfig:
     inference_base_url: str = ""
     inference_api_key: str = ""
     mcp_servers: tuple[EngineMcpServer, ...] = ()
+    factory_mcp: EngineMcpServer | None = None
+    factory_ports: tuple[tuple[str, int], ...] = ()
+    # Factory validates the writer's hold or the reader's detached folders before granting these paths.
+    factory_workspaces: tuple[str, ...] = ()
     # The connected worker keeps its identity and run credentials beside its coding tree.
     worker_storage_root: str | None = None
+    # Fork this source thread in the new runtime, which owns the resulting child.
+    fork_from_thread_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -154,13 +161,20 @@ class EngineSession(Protocol):
 
     def cancel(self, turn_id: str) -> None: ...
 
-    def compact(self) -> None: ...
+    def start_compaction(self) -> str:
+        """Start compacting the task's context as a turn of its own, and return its turn ID.
+
+        events() then streams that turn like any other.
+        """
+        ...
 
     def goal_status(self) -> dict[str, Any] | None: ...
 
     def extension_inventory(self) -> ExtensionInventory: ...
 
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str: ...
+
+    def discard_unpublished_fork(self, thread_id: str) -> None: ...
 
     def platform_status(self) -> RuntimePlatformStatus: ...
 
@@ -199,6 +213,7 @@ class CodingEngine(Protocol):
         credentials: EngineCredentials,
         existing_session_id: str | None,
         approval_handler: ApprovalHandler,
+        on_closed: Callable[[EngineSession], None] | None = None,
     ) -> EngineSession: ...
 
     def discover_models(self, credentials: EngineCredentials) -> list[str]: ...

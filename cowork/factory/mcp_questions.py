@@ -1,0 +1,273 @@
+"""The life of one Factory MCP question, across concurrent socket requests and a sidecar restart."""
+
+import asyncio
+import hashlib
+import json
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from threading import Lock, Timer
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sqlmodel import col, select
+from starlette.responses import JSONResponse
+
+from cowork.capability_tokens import SessionScope
+from cowork.factory.ask_answers import AskError, QuestionAnswer, WindowAnswer, prepare_opening
+from cowork.factory.ask_broker import COWORK_RESTARTED, AskHold, HoldLost, get_ask_broker
+from cowork.factory.ask_records import Ask, AskOption, AskQuestion
+from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
+from cowork.factory.mcp_bridge import CONNECT_SECONDS, MAX_MESSAGE_BYTES
+from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.write_path import read_transaction, writer_lock
+
+
+# Allow a lost data response and a retried receipt to settle before forgetting the in-memory answer.
+RECEIPT_TIMEOUT_SECONDS = 2 * CONNECT_SECONDS + 5
+
+
+class QuestionError(Exception):
+    """A public MCP tool refusal."""
+
+
+class QuestionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    question: str = Field(min_length=1, description="The decision the user needs to make.")
+    options: list[str] = Field(default_factory=list, description="Choices the user can select. Omit for a typed answer.")
+    files: list[str] = Field(default_factory=list, description="Files in this session's worktrees with conflicts to show.")
+
+    @field_validator("files")
+    @classmethod
+    def _distinct_files(cls, files: list[str]) -> list[str]:
+        return list(dict.fromkeys(files))
+
+    @model_validator(mode="after")
+    def _valid_display(self) -> Self:
+        for text in (self.question, *self.options, *self.files):
+            if not text.strip() or "\x00" in text:
+                raise ValueError("Question, choices, and files must contain text")
+            text.encode("utf-8")
+        if len(set(self.options)) != len(self.options):
+            raise ValueError("Choices must be distinct")
+        return self
+
+
+@dataclass
+class QuestionRequest:
+    client: str
+    request_id: int | str
+    retry: bool
+    started_at: float | None = None
+    receipt: str | None = None
+
+    def ask_id(self, *, scope: SessionScope, session_id: str) -> str:
+        # JSON preserves integer versus string request IDs. The bridge's client ID changes on
+        # each stdio launch, where a new MCP client can legitimately reuse the same request ID.
+        key = [scope.user_id, scope.project_id, session_id, scope.launch_seq, self.client, self.request_id]
+        digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("ascii")).hexdigest()
+        return f"mcp-question-{digest}"
+
+    def deadline(self, *, now: datetime, scope: SessionScope) -> datetime:
+        budget = float(ASK_USER_TIMEOUT_SECONDS)
+        if scope.harness in ("codex_tab", "codex_engine"):
+            # Codex starts tool_timeout_sec before stdio dispatch. Reserve a second to commit
+            # expiry and send no_answer back before the client abandons the call.
+            budget -= min(1.0, budget / 2)
+            if self.started_at is not None:
+                budget -= max(0, now.timestamp() - self.started_at)
+        return now + timedelta(seconds=max(0, budget))
+
+
+@dataclass(frozen=True)
+class QuestionWait:
+    ask_id: str
+    expires_at: datetime
+    answer: Future[str | None]
+    receipt: str
+
+
+class QuestionHold(AskHold):
+    """The raw answer lives only in the future that returns this tool result."""
+
+    def __init__(self, *, ask_id: str, request_id: int | str, expires_at: datetime,
+                 on_release: Callable[[], None], on_unconfirmed: Callable[[], None]) -> None:
+        self.wait = QuestionWait(ask_id, expires_at, Future(), uuid.uuid4().hex)
+        self.request_id = request_id
+        self._receipt_timer = Timer(RECEIPT_TIMEOUT_SECONDS, on_unconfirmed)
+        self._receipt_timer.daemon = True
+        self._on_release = on_release
+
+    def reconnect(self) -> QuestionWait:
+        # A retry may reach this process after the original connection died. Only the new
+        # transport may receive the user's text, even if the first handler is still alive.
+        if not self.wait.answer.done():
+            self.wait.answer.set_result(None)
+            self.wait = QuestionWait(self.wait.ask_id, self.wait.expires_at, Future(), self.wait.receipt)
+        return self.wait
+
+    @staticmethod
+    def _value(answer: WindowAnswer) -> str:
+        assert isinstance(answer, QuestionAnswer)
+        item, = answer.answers
+        return item.text if item.text is not None else item.values[0]
+
+    def check(self, *, answer: WindowAnswer) -> None:
+        """Refuse an answer too large for the bridge before the broker reserves it."""
+        # Match the nested tool text and the UTF-8 JSON-RPC response sent to the bridge.
+        value = self._value(answer)
+        text = json.dumps({"answer": "", "answered_in": "inbox"})
+        result = {"content": [{"type": "text", "text": text}], "isError": False}
+        size = len(JSONResponse({"jsonrpc": "2.0", "id": self.request_id, "result": result}).body)
+        # Count the two levels of escaping in bounded chunks; a rejected paste should
+        # never allocate the entire escaped response. String contents compose across chunks.
+        for start in range(0, len(value), 8192):
+            escaped = json.dumps(value[start:start + 8192])[1:-1]
+            size += len(JSONResponse(escaped).body) - 2
+            if size > MAX_MESSAGE_BYTES:
+                raise AskError(status_code=413, body={"detail": "Answer is too large to deliver"})
+
+    def deliver(self, *, answer: WindowAnswer) -> None:
+        try:
+            self._receipt_timer.start()
+        except RuntimeError as error:
+            # The broker withdraws the reservation if the adapter cannot supervise delivery.
+            raise HoldLost from error
+        self.wait.answer.set_result(self._value(answer))
+
+    def release(self) -> None:
+        self._receipt_timer.cancel()
+        if not self.wait.answer.done():
+            self.wait.answer.set_result(None)
+        self._on_release()
+
+
+class QuestionCalls:
+    """The broker writer lock serializes admission, retries, and cancellation with answers."""
+
+    def __init__(self, *, db_uri: str):
+        self.db_uri = db_uri
+        self.broker = get_ask_broker(db_uri=db_uri)
+        self._live: dict[str, QuestionHold] = {}
+        # Notifications use a different socket and can reach the listener before tools/call.
+        self._cancelled: OrderedDict[str, float] = OrderedDict()
+
+    def confirm(self, *, call_id: str, receipt: str) -> None:
+        with writer_lock(db_uri=self.db_uri):
+            hold = self._live.get(call_id + "-retry") or self._live.get(call_id)
+            if hold is not None and hold.wait.receipt == receipt and hold.wait.answer.done():
+                self.broker.confirm(ask_id=hold.wait.ask_id)
+
+    def _unconfirmed(self, ask_id: str) -> None:
+        with writer_lock(db_uri=self.db_uri):
+            if ask_id in self._live:
+                self.broker.withdraw(ask_id=ask_id, reason="Answer delivery was not confirmed")
+
+    def cancel(self, *, call_id: str, disconnected: bool = False) -> None:
+        with writer_lock(db_uri=self.db_uri):
+            hold = self._live.get(call_id + "-retry") or self._live.get(call_id)
+            if hold is not None:
+                if disconnected:
+                    self.broker.withdraw(ask_id=hold.wait.ask_id, reason="Agent disconnected")
+                else:
+                    self.broker.answered_in_tab(ask_id=hold.wait.ask_id, source="mcp")
+            else:
+                now = time.monotonic()
+                while self._cancelled and (len(self._cancelled) >= 1024 or next(iter(self._cancelled.values())) <= now):
+                    self._cancelled.popitem(last=False)
+                self._cancelled[call_id] = now + 30
+                self._cancelled.move_to_end(call_id)
+
+    def open(self, *, session_id: str, scope: SessionScope, request: QuestionRequest, args: QuestionInput) -> QuestionWait:
+        call_id = request.ask_id(scope=scope, session_id=session_id)
+        with writer_lock(db_uri=self.db_uri):
+            if self._cancelled.get(call_id, 0) > time.monotonic():
+                raise QuestionError("no_answer")
+            now = datetime.now(UTC)
+            expires_at = request.deadline(now=now, scope=scope)
+            ask_id = call_id
+            with read_transaction(db_uri=self.db_uri) as db:
+                original = db.get(AskRow, call_id)
+                if original is not None:
+                    # Compare the questions as models, so a stored row that leaves a
+                    # defaulted field out of its JSON still matches the same question.
+                    if original.source != "mcp" or original.kind != "question" or list(dict.fromkeys(original.files)) != args.files or (
+                        [AskQuestion.model_validate(item) for item in original.questions]
+                        != [AskQuestion(text=args.question, options=[AskOption(label=option) for option in args.options])]
+                    ):
+                        raise QuestionError("question_request_conflict")
+                    live = self._live.get(call_id + "-retry") or self._live.get(call_id)
+                    if live is not None:
+                        if not request.retry:
+                            raise QuestionError("question_in_progress")
+                        return live.reconnect()
+                    if not request.retry or original.state != "withdrawn":
+                        raise QuestionError("question_already_closed")
+                    # A relaunch, interruption or session end can also withdraw an ask. Only startup
+                    # recovery authorizes a new card for a dispatched call whose response was lost.
+                    restarted = db.exec(select(FactoryEventRow.seq).where(
+                        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "ask.withdrawn",
+                        FactoryEventRow.source == "sidecar", FactoryEventRow.seq > original.opened_seq,
+                        col(FactoryEventRow.data)["opened_seq"].as_integer() == original.opened_seq,
+                        col(FactoryEventRow.data)["reason"].as_string() == COWORK_RESTARTED,
+                    ).limit(1)).first()
+                    ask_id = call_id + "-retry"
+                    if restarted is None or db.get(AskRow, ask_id) is not None:
+                        raise QuestionError("question_already_closed")
+                    expires_at = original.expires_at
+                    if expires_at is None or expires_at <= now:
+                        raise QuestionError("no_answer")
+                elif request.retry:
+                    raise QuestionError("question_retry_unknown")
+
+            if expires_at <= now:
+                raise QuestionError("no_answer")
+            ask = Ask(ask_id=ask_id, kind="question", session_id=session_id, harness=scope.harness,
+                      work_item_id=scope.work_item_id, summary=args.question, files=args.files,
+                      questions=[AskQuestion(text=args.question, options=[AskOption(label=option) for option in args.options])], answerable_in=["inbox", "tab"],
+                      opened_at=now, expires_at=expires_at, expiry_effect="no_answer")
+            safe = prepare_opening(ask=ask)
+            if "inbox" not in safe.answerable_in or safe.files != ask.files:
+                raise QuestionError("invalid_argument")
+            hold = QuestionHold(ask_id=ask_id, request_id=request.request_id, expires_at=expires_at,
+                                on_release=lambda: self._live.pop(ask_id, None), on_unconfirmed=lambda: self._unconfirmed(ask_id))
+            admitted = self.broker.open(ask=ask, user_id=scope.user_id, project_id=scope.project_id, source="mcp",
+                                        launch_seq=scope.launch_seq, hold=hold, tool_name="ask_user")
+            if admitted is None:
+                raise QuestionError("unknown_session")
+            self._live[ask_id] = hold
+            return hold.wait
+
+    async def ask(self, *, session_id: str, scope: SessionScope, request: QuestionRequest, args: QuestionInput) -> dict:
+        if scope.work_item_id is None and scope.flow_agent != "coordinator":
+            raise QuestionError("not_your_work_item")
+        hold = await asyncio.to_thread(self.open, session_id=session_id, scope=scope, request=request, args=args)
+        result = asyncio.wrap_future(hold.answer)
+        remaining = max(0.0, (hold.expires_at - datetime.now(UTC)).total_seconds())
+        try:
+            answer = await asyncio.wait_for(asyncio.shield(result), timeout=remaining)
+        except TimeoutError:
+            # The writer lock chooses the winner even if the window reserved an answer exactly
+            # when the timer fired. Expiry also runs when nobody has a Factory view open.
+            await asyncio.to_thread(self.broker.settle_deadlines, ask_ids=[hold.ask_id], now=hold.expires_at)
+            answer = await result
+        if answer is None:
+            raise QuestionError("no_answer")
+        request.receipt = hold.receipt
+        return {"answer": answer, "answered_in": "inbox"}
+
+
+_stores: dict[str, QuestionCalls] = {}
+_stores_lock = Lock()
+
+
+def question_calls(*, db_uri: str) -> QuestionCalls:
+    with _stores_lock:
+        if db_uri not in _stores:
+            _stores[db_uri] = QuestionCalls(db_uri=db_uri)
+        return _stores[db_uri]

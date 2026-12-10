@@ -7,6 +7,7 @@ import socket
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -33,6 +34,7 @@ from cowork.coding.workspace import (
 from cowork.coding.workspace_key import managed_key
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 from cowork.coding.repository_setup import inspect_repository_checkout
+from cowork.factory.project_branch_checkout import switch_to_task_branch
 
 if TYPE_CHECKING:
     from cowork.coding.integrations import GitPushCredentials
@@ -121,16 +123,18 @@ class ProjectCommandRunner:
         on_start: Callable[[ProjectCommand, TaskWorkspace], None] | None = None,
         on_result: Callable[[CommandResult], None] | None = None,
         stop: Callable[[], bool] | None = None,
+        environment: dict[str, str] | None = None,
     ) -> list[CommandResult]:
         """Run a phase's commands in order, reporting each as it starts and ends.
 
         ``stop`` is checked before each command, so a cancelled task skips the
         rest of its commands.
+        ``environment``, when given, replaces this process's own as the base.
         """
         if _org_mode():
             raise WorkspaceError("Local Code Project commands are not available on this deployment")
         by_id = {workspace.folder_id: workspace for workspace in workspaces}
-        environment = os.environ.copy()
+        environment = dict(environment) if environment is not None else os.environ.copy()
         environment.update(project.environment.variables)
         environment.update({name: str(value) for name, value in ports.items()})
         results: list[CommandResult] = []
@@ -171,7 +175,22 @@ class ProjectCommandRunner:
                 return_code=completed.returncode,
                 output=output[:32_000],
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            # The end of what the command printed before it was stopped, then why.
+            printed = [
+                part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part
+                for part in (exc.stdout, exc.stderr) if part
+            ]
+            output = "\n".join([*(part.strip() for part in printed if part.strip()), str(exc)])
+            return CommandResult(
+                command_id=command.id,
+                label=command.label,
+                folder_id=workspace.folder_id,
+                phase=command.phase,
+                return_code=-1,
+                output=output[-32_000:],
+            )
+        except OSError as exc:
             return CommandResult(
                 command_id=command.id,
                 label=command.label,
@@ -343,7 +362,7 @@ class ProjectWorkspaceManager:
 
     def rollback_task_branch(self, workspace: TaskWorkspace) -> None:
         """Delete only our still-unmodified branch after failed preparation."""
-        if workspace.task_branch and workspace.base_revision:
+        if workspace.task_branch and workspace.base_revision and not workspace.reused_task_branch:
             self.workspaces.git.run(
                 Path(workspace.source_path), "update-ref", "-d", f"refs/heads/{workspace.task_branch}",
                 workspace.base_revision, check=False,
@@ -422,15 +441,7 @@ class ProjectWorkspaceManager:
         environment = None
         if credentials:
             source_url = validate_git_source(credentials.remote_url)
-            # Auth is process-local and URL-scoped. Do not forward it through
-            # redirects or save it in the repository's config.
-            config_count = int(credentials.environment.get("GIT_CONFIG_COUNT", "0"))
-            environment = {
-                **credentials.environment,
-                "GIT_CONFIG_COUNT": str(config_count + 1),
-                f"GIT_CONFIG_KEY_{config_count}": "http.followRedirects",
-                f"GIT_CONFIG_VALUE_{config_count}": "false",
-            }
+            environment = credentials.fetch_environment()
         root = self.workspaces.root / "repositories" / key
         if root.is_dir():
             self._refresh_repository_cache(root, resource, environment)
@@ -526,9 +537,11 @@ class ProjectWorkspaceManager:
         project_name: str,
         parent_workspaces: list[TaskWorkspace],
         port_names: list[str],
+        *,
+        rollback: ExitStack | None = None,
     ) -> PreparedProjectWorkspace:
         """Copy every project workspace while preserving each original baseline."""
-        with self._lock:
+        with self._lock, ExitStack() as branches:
             prepared: list[TaskWorkspace] = []
             try:
                 for parent in parent_workspaces:
@@ -553,15 +566,19 @@ class ProjectWorkspaceManager:
                             folder,
                             item,
                             parent.base_branch,
+                            fork_branches=branches,
                         )
                     )
                 ports = self.ports.allocate(session_id, port_names)
-                return PreparedProjectWorkspace(primary=prepared[0], workspaces=tuple(prepared), ports=ports)
+                result = PreparedProjectWorkspace(primary=prepared[0], workspaces=tuple(prepared), ports=ports)
             except Exception:
-                for workspace in reversed(prepared):
-                    self._cleanup_one(session_id, workspace)
-                self.ports.release(session_id)
+                self.cleanup(session_id, prepared, keep_recovery=False)
                 raise
+            created_branches = branches.pop_all()
+            if rollback is not None:
+                # The caller owns these refs until the fork is published.
+                rollback.callback(created_branches.close)
+            return result
 
     def restore_ports(self, session_id: str, ports: dict[str, int]) -> None:
         self.ports.restore(session_id, ports)
@@ -720,14 +737,23 @@ class ProjectWorkspaceManager:
         base_branch: str | None = None,
         task_branch: str | None = None,
         *, deleted: Callable[[], bool] = lambda: False,
+        fork_branches: ExitStack | None = None,
     ) -> TaskWorkspace:
         branch = None
         branch_created = False
+        reused_head = None
         try:
             if prepared.kind == WorkspaceKind.git_worktree:
                 branch = task_branch or self._task_branch(project_name, session_id)
-                self.workspaces.create_branch(str(prepared.workspace_path), branch)
-                branch_created = True
+                if fork_branches is not None:
+                    self._create_fork_branch(prepared, branch, fork_branches)
+                    branch_created = True
+                elif task_branch:
+                    reused_head = switch_to_task_branch(git=self.workspaces.git, folder=prepared.workspace_path, name=branch)
+                    branch_created = reused_head is None
+                else:
+                    self.workspaces.create_branch(str(prepared.workspace_path), branch)
+                    branch_created = True
             resolved_base_branch = base_branch or folder.base_branch
             if prepared.kind == WorkspaceKind.git_worktree and not resolved_base_branch:
                 resolved_base_branch = self.workspaces.inspect(str(prepared.source_path)).branch
@@ -738,9 +764,10 @@ class ProjectWorkspaceManager:
                 workspace_path=str(prepared.workspace_path),
                 workspace_kind=prepared.kind,
                 repository_root=str(prepared.repository_root) if prepared.repository_root else None,
-                base_revision=prepared.base_revision,
+                base_revision=reused_head or prepared.base_revision,
                 base_branch=resolved_base_branch,
                 task_branch=branch,
+                reused_task_branch=reused_head is not None,
                 source_dirty=prepared.source_dirty,
             )
         except Exception:
@@ -750,7 +777,7 @@ class ProjectWorkspaceManager:
                 str(prepared.workspace_path),
                 prepared.kind,
                 prepared.base_revision,
-                keep_recovery=not deleted(),
+                keep_recovery=fork_branches is None and not deleted(),
             )
             if task_branch and branch_created and prepared.base_revision:
                 self.workspaces.git.run(
@@ -758,6 +785,16 @@ class ProjectWorkspaceManager:
                     prepared.base_revision, check=False,
                 )
             raise
+
+    def _create_fork_branch(self, prepared: PreparedWorkspace, branch: str, rollback: ExitStack) -> None:
+        # The parent may have committed since its review baseline. Pin the
+        # detached fork's actual HEAD before claiming the new ref.
+        git = self.workspaces.git
+        revision = git.run(prepared.workspace_path, "rev-parse", "--verify", "HEAD").stdout.strip()
+        ref = f"refs/heads/{branch}"
+        git.run(prepared.workspace_path, "update-ref", "--no-deref", ref, revision, "")
+        rollback.callback(git.run, prepared.source_path, "update-ref", "--no-deref", "-d", ref, revision, check=False)
+        git.run(prepared.workspace_path, "switch", "--no-guess", branch)
 
     @staticmethod
     def _key(session_id: str, folder_id: str) -> str:

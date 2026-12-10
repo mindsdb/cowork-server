@@ -1,0 +1,548 @@
+"""Bring a hosted agent back in a new process: the list desktop main restores
+at its start, and the relaunch itself. A hosted agent runs Claude Code or
+Codex (``codex_tab``) in its tab.
+
+A relaunch starts the agent's process again on its recorded conversation
+(``claude --resume``, or ``codex resume``, which opens Codex's own picker in
+the tab's folder while no conversation id reached Cowork), under the same
+Cowork session id, as a new launch: one
+launcher ``session.launching`` that keeps the agent's stable name, its role,
+its start's picks, its attempt and the Library page an update agent may save
+(``cowork.factory.library_update``), and takes the agent's current model,
+effort and mode from its row. It joins no work item, claims no go and opens
+no hand-off, since the session already did all three at its first launch.
+
+Four intents reach it. ``restore`` is desktop main's start, for an agent
+whose process ended with Cowork: a quit, a crash or a power loss leaves its
+newest launch open. ``resume`` is the user's Resume after the process exited
+while Cowork ran, for a Stopped agent, whose process a quit, a crash or a
+power loss ended, and for a relaunch whose process never registered.
+``reopen`` brings back an agent whose launch ended, End agent's included.
+``start_again`` is the user's Start again after a Codex tab's trust step,
+which opened Codex with Cowork's hook definitions and no start line: it starts
+the agent with its go's start line, as its first launch would have.
+
+Desktop main sends the session's newest launch in ``X-Cowork-Launch-Seq``,
+so two relaunches of one session never both write. A relaunch whose process
+then fails to start is ended by desktop main's sequenced exit for the new
+launch (``hosted_tabs.record_exit``), which appends ``failed`` and
+``session.ended``; a later ``resume`` brings it back. A Start again whose
+process never registered still owes the agent its start line
+(``session_launches.owes_start_line``): the next Start again sends it, and a
+restore, Resume or reopen opens the trust step again. The agent's row in the
+state snapshot says so (``SnapshotSessionRow.owes_start_line``), so desktop
+main can offer Start again on it after a restart.
+
+A relaunch whose answer desktop main lost leaves its new launch open with no
+process, as a crash leaves a launch. The next relaunch names the older
+launch and gets 412, whose ``NEWEST_LAUNCH_SEQ_HEADER`` names the new one,
+so desktop main retries on it. A relaunch past ``GO_CHECK_BUDGET_SECONDS``
+writes nothing and answers 503, as the go check does, so desktop main's
+timeout never follows a committed launch.
+"""
+
+import logging
+import time
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic import TypeAdapter, ValidationError
+from sqlalchemy.orm import aliased
+from sqlmodel import Session, col, select
+
+from cowork.factory import branch_worktrees
+from cowork.factory.ask_broker import (
+    RELAUNCH_WITHDRAW_REASON, finish_in_transaction, get_ask_broker, withdraw_for_session_event,
+)
+from cowork.factory.contract import (
+    GO_CHECK_BUDGET_SECONDS,
+    HOSTED_HARNESSES,
+    ClaudeRelaunchAnswer,
+    ClaudeStartEffort,
+    CodexConversationIdText,
+    CodexEffort,
+    CodexRelaunchAnswer,
+    ModelId,
+    PermissionModeFlag,
+    RelaunchAnswer,
+    RelaunchIntent,
+    RelaunchRefusal,
+    RelaunchRequest,
+    RestorableTab,
+    RestorableTabs,
+    SessionIdText,
+)
+from cowork.factory.coordinator import coordinator_project
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import SessionLaunching, SessionLaunchingData
+from cowork.factory.go_records import GoPick
+from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
+from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.launches import plugin_skills, reinstall_mcp_shim_if_missing, unique_launch_name
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
+)
+from cowork.factory.notifier import notifier_for
+from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.records import (
+    latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
+)
+from cowork.factory.session_launches import (
+    LaunchSequenceError,
+    ended_by_user_in_transaction,
+    last_launch_state_in_transaction,
+    launch_for_sequence,
+    launch_name_held_in_transaction,
+    open_hosted_launches_in_transaction,
+    owes_start_line,
+    registered_on,
+)
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.work_item_contracts import WorkItem
+from cowork.factory.work_item_repositories import WorkItemProjectNotFound
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
+from cowork.factory.worktree_ports import session_ports
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
+
+logger = logging.getLogger(__name__)
+
+_REFUSED_INTENT: dict[RelaunchIntent, RelaunchRefusal] = {
+    "restore": "not_restorable", "resume": "not_resumable", "reopen": "not_reopenable",
+    "start_again": "not_startable_again",
+}
+
+_CLAUDE_EFFORT = TypeAdapter(ClaudeStartEffort)
+_CODEX_EFFORT = TypeAdapter(CodexEffort)
+_CODEX_CONVERSATION = TypeAdapter(CodexConversationIdText)
+_MODEL_ID = TypeAdapter(ModelId)
+_PERMISSION_FLAG = TypeAdapter(PermissionModeFlag)
+_SESSION_ID = TypeAdapter(SessionIdText)
+
+#: The sources of a model change the agent's pick takes, as ``session_state`` reads them.
+_MODEL_CHANGE_SOURCES = ("hook", "window")
+
+
+class RelaunchRefused(Exception):
+    """The relaunch's no, having written nothing. ``detail`` is the contract's
+    ``RelaunchRefusal``, or ``relaunch_late`` when the write ran past the go
+    check's budget."""
+
+    def __init__(self, *, status_code: int, detail: RelaunchRefusal | Literal["relaunch_late"]) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class StaleRelaunch(LaunchSequenceError):
+    """The relaunch named a launch other than the session's newest, which
+    ``newest_seq`` names for the 412's ``NEWEST_LAUNCH_SEQ_HEADER``."""
+
+    def __init__(self, *, status_code: int, detail: str, newest_seq: int) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.newest_seq = newest_seq
+
+
+@dataclass(frozen=True)
+class _NewestLaunch:
+    """The session's newest launcher launch and what its relaunch checks read."""
+
+    launch: FactoryEventRow
+    #: The launch's data, which names a relaunch's intent.
+    data: SessionLaunchingData
+    #: No later launch or process end, and no closed tab row on this launch.
+    active: bool
+    #: The session's one tab row, which may still be on an earlier launch
+    #: when this launch's process never registered.
+    tab: FactoryHostedTab | None
+    #: The exit receipt of this launch's process; None when none came, as after a crash.
+    receipt: FactoryHostedExit | None
+    projection: SessionProjection | None
+    ended_by_user: bool
+    #: False for a writer that a go approved and that no longer holds its
+    #: branch folders, as when another agent's Start took them.
+    holds_branch: bool
+
+    @property
+    def unregistered_relaunch(self) -> bool:
+        """This launch is a relaunch whose process never registered a tab row
+        on it: desktop main lost the relaunch's answer and started nothing, or
+        Cowork closed before the process registered."""
+        return self.data.relaunch is not None and not registered_on(launch=self.launch, tab=self.tab)
+
+    @property
+    def owes_start_line(self) -> bool:
+        """A Codex tab whose go's start line no process has received
+        (``session_launches.owes_start_line``): its trust step, or a Start
+        again that no process registered on. A relaunch of either opens the
+        trust step again, so the owed line carries over a chain of them."""
+        return owes_start_line(launch=self.launch, tab=self.tab)
+
+
+def _newest_launch(*, session: Session, launch: FactoryEventRow, active: bool) -> _NewestLaunch:
+    """Raises ``ValidationError`` when the launch's data or the agent's row no longer reads."""
+    receipt = session.get(FactoryHostedExit, launch.session_id)
+    stored = session.get(FactorySessionRow, launch.session_id)
+    data = SessionLaunchingData.model_validate(launch.data)
+    return _NewestLaunch(
+        launch=launch, data=data, active=active,
+        tab=session.get(FactoryHostedTab, launch.session_id),
+        receipt=receipt if receipt is not None and receipt.launch_seq == launch.seq else None,
+        projection=SessionProjection.model_validate(stored.projection) if stored is not None else None,
+        ended_by_user=ended_by_user_in_transaction(session=session, launch=launch),
+        holds_branch=_holds_branch(session=session, launch=launch, data=data),
+    )
+
+
+def _holds_branch(*, session: Session, launch: FactoryEventRow, data: SessionLaunchingData) -> bool:
+    """The spawn's check (``hosted_tabs.record_spawned``): an approved writer
+    starts only in the branch folders it holds."""
+    if not branch_worktrees.approved_writer(session=session, session_id=launch.session_id, flow_agent=data.flow_agent):
+        return True
+    return branch_worktrees.has_branch_authority(session=session, session_id=launch.session_id)
+
+
+def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusal | None:
+    """Why ``intent`` may not relaunch the session, or None when it may.
+    The intent's own refusal answers a session with no tab row or agent row,
+    and one whose state the intent doesn't relaunch. A session the intent
+    would relaunch still needs, for a writer a go approved, the branch folders
+    it holds (``branch_not_held``), and a conversation the tab row recorded
+    that its harness's resume takes (``conversation_unknown``): a session id
+    for ``claude --resume``, and for a Codex tab either none or an id
+    ``codex resume`` takes."""
+    if newest.tab is None or newest.projection is None:
+        return _REFUSED_INTENT[intent]
+    match intent:
+        case "restore":
+            # The process ended with Cowork: a quit's receipt, or none after a
+            # crash. A Stopped agent stays Stopped until the user resumes it.
+            allowed = (newest.active and not newest.ended_by_user and newest.projection.state != "stopped"
+                       and (newest.receipt is None or newest.receipt.quitting))
+        case "resume":
+            # The process exited and left its receipt. A crash leaves none, so
+            # Resume also brings back two open launches with no receipt: a
+            # Stopped agent's, and a relaunch's that no process registered on.
+            allowed = not newest.ended_by_user and (
+                newest.receipt is not None
+                or (newest.active and (newest.projection.state == "stopped" or newest.unregistered_relaunch))
+            )
+        case "reopen":
+            # After End agent the launch is closed. A reopen whose answer was
+            # lost leaves its own launch open with no process on it, and the
+            # retry naming that launch reopens it.
+            allowed = not newest.active or (newest.unregistered_relaunch and newest.data.relaunch == "reopen")
+        case "start_again":
+            # Whatever ended the trust step's process: the user quitting
+            # Codex, desktop main stopping it, or a crash that left no receipt.
+            # A Start again that no process registered on may run again.
+            allowed = newest.owes_start_line and not newest.ended_by_user
+    if not allowed:
+        return _REFUSED_INTENT[intent]
+    if not newest.holds_branch:
+        return "branch_not_held"
+    if intent == "start_again":
+        # Start again opens a new conversation, so no recorded one need fit.
+        return None
+    conversation = newest.tab.harness_session_id
+    if newest.launch.harness == "codex_tab":
+        known = conversation is None or _known(adapter=_CODEX_CONVERSATION, value=conversation) is not None
+    else:
+        known = _known(adapter=_SESSION_ID, value=conversation) is not None
+    if not known:
+        return "conversation_unknown"
+    return None
+
+
+def _known[T](*, adapter: TypeAdapter[T], value: str | None) -> T | None:
+    """``value`` as the contract's literal, or None when it is not one of its values."""
+    if value is None:
+        return None
+    try:
+        return adapter.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _model_picked_since_turn(
+    *, session: Session, session_id: str, harness_session_id: str, model: str | None,
+) -> str | None:
+    """``model`` when the user's newest model change set it and no turn has
+    replied on it in ``harness_session_id``, the conversation ``--resume``
+    reopens, so that conversation's last reply still names the older model;
+    None otherwise. A change the agent's pick did not take is never passed.
+
+    A turn replied on the change when it started after the change and its own
+    Stop ended it. A turn that started before the change keeps the older model
+    even when its Stop arrives after a ``/model``, an Esc before any reply ends
+    a turn with no Stop, and another conversation's turns, as before a
+    ``/resume``, are not the one the resume reopens.
+
+    A records delete removes the model changes and turns that say whether
+    the conversation's last reply carries the pick, and opens the agent's
+    reseeded record on the conversation Claude Code keeps. Until a turn runs
+    in that conversation, this answers the pick, so ``--resume`` keeps a
+    ``/model`` the user picked before the delete."""
+    if model is not None and latest_conversation_reseeded_in_transaction(session=session, session_id=session_id):
+        return model
+    changed = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "model.changed",
+        col(FactoryEventRow.source).in_(_MODEL_CHANGE_SOURCES),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if model is None or changed is None or changed.data.get("to_model") != model:
+        return None
+    started = aliased(FactoryEventRow)
+    ended = aliased(FactoryEventRow)
+    replied = select(ended.seq).where(
+        ended.session_id == session_id, ended.kind == "turn.ended", ended.seq > started.seq,
+        col(ended.data)["turn_index"].as_integer() == col(started.data)["turn_index"].as_integer(),
+        col(ended.data)["reason"].as_string() == "stop",
+    ).exists()
+    turn_since = session.exec(select(started.seq).where(
+        started.session_id == session_id, started.kind == "turn.started", started.seq > changed.seq,
+        started.harness_session_id == harness_session_id, replied,
+    ).limit(1)).first()
+    return model if turn_since is None else None
+
+
+def restorable_tabs(*, db_uri: str, owner: str) -> RestorableTabs:
+    """The owner's hosted agents, on Claude Code or Codex, that a restore relaunches, oldest launch first.
+
+    A restore needs an open newest launch, so one query narrows the owner's
+    agents to the open ones, and only those get the per-agent checks: the
+    rows of every agent that ever exited or ended stay out of the loop. An
+    agent whose launch or row no longer reads is logged and left out, so the
+    others still come back.
+    """
+    listed: list[RestorableTab] = []
+    with read_transaction(db_uri=db_uri) as db:
+        for launch in open_hosted_launches_in_transaction(session=db, user_id=owner, harnesses=HOSTED_HARNESSES):
+            if db.get(FactoryLaunchCancellation, launch.session_id) is not None:
+                continue
+            try:
+                newest = _newest_launch(session=db, launch=launch, active=True)
+            except ValidationError:
+                logger.warning(
+                    "factory restorable list skipped an agent whose launch or row does not read",
+                    extra={"event": "restorable_agent_unreadable", "session_id": launch.session_id, "seq": launch.seq},
+                )
+                continue
+            if _refusal(intent="restore", newest=newest) is not None:
+                continue
+            tab, projection = newest.tab, newest.projection
+            assert tab is not None and projection is not None
+            flow_agent = newest.data.flow_agent
+            item = _work_item(session=db, owner=owner, work_item_id=launch.work_item_id)
+            listed.append(RestorableTab(
+                session_id=tab.tab_id, launch_seq=launch.seq, name=projection.name, flow_agent=flow_agent,
+                work_item_id=launch.work_item_id,
+                work_item_title=item.title if item is not None else None,
+                project_label=(
+                    _project_label(session=db, project_id=launch.project_id) if flow_agent == "coordinator" else None
+                ),
+                state=projection.state, tab_open=tab.tab_open, pid=tab.pid,
+                harness_session_id=tab.harness_session_id, harness=launch.harness,
+            ))
+    return RestorableTabs(tabs=listed)
+
+
+def _work_item(*, session: Session, owner: str, work_item_id: str | None) -> WorkItem | None:
+    if work_item_id is None:
+        return None
+    try:
+        return get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+    except WorkItemNotFound:
+        return None
+
+
+def _project_label(*, session: Session, project_id: str) -> str | None:
+    try:
+        return coordinator_project(session=session, project_id=project_id).label
+    except WorkItemProjectNotFound:
+        return None
+
+
+def _owned_newest_launch(
+    *, session: Session, owner: str, session_id: str, intent: RelaunchIntent, expected_seq: int | None,
+) -> tuple[FactoryEventRow, bool]:
+    """The session's newest launcher launch and whether it is open, once the
+    caller named it. Refuses a session the owner never launched with 404, a
+    missing ``X-Cowork-Launch-Seq`` with 428 and another launch's with 412,
+    which names the newest launch. An agent of the owner's that kept its
+    Agents row when a records delete removed its closed launch
+    (``records_delete.delete_session_records``) gets the intent's own 409."""
+    latest = last_launch_state_in_transaction(session=session, session_id=session_id)
+    stored = session.get(FactorySessionRow, session_id) if latest is None else None
+    if stored is not None and stored.user_id == owner:
+        raise RelaunchRefused(status_code=409, detail=_REFUSED_INTENT[intent])
+    if latest is None or latest[0].user_id != owner:
+        raise RelaunchRefused(status_code=404, detail="session_not_found")
+    if expected_seq is None:
+        raise LaunchSequenceError(status_code=428, detail="X-Cowork-Launch-Seq is required for a relaunch")
+    try:
+        launch_for_sequence(session=session, session_id=session_id, expected_seq=expected_seq)
+    except LaunchSequenceError as stale:
+        raise StaleRelaunch(status_code=stale.status_code, detail=str(stale), newest_seq=latest[0].seq) from None
+    return latest
+
+
+def _withdraw_ended_recovery(*, session: Session, launch: FactoryEventRow) -> list[str]:
+    """Withdraw the agent's open "ended without a hand-off" ask, which
+    ``handoffs.agent_ended`` opened when its process exited."""
+    withdrawn = []
+    for row in session.exec(select(AskRow).where(
+        AskRow.user_id == launch.user_id, AskRow.project_id == launch.project_id,
+        AskRow.work_item_id == launch.work_item_id, AskRow.session_id == launch.session_id,
+        AskRow.kind == "next_agent", AskRow.state == "open", col(AskRow.handoff)["kind"].as_string() == "ended",
+    )).all():
+        finish_in_transaction(
+            session=session, row=row, state="withdrawn", source="sidecar", reason=RELAUNCH_WITHDRAW_REASON,
+        )
+        withdrawn.append(row.ask_id)
+    return withdrawn
+
+
+def _relaunch_in_transaction(
+    *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
+    memory_md: str,
+) -> tuple[RelaunchAnswer, list[str]]:
+    """The relaunch's write, and the asks it withdrew."""
+    launch, active = _owned_newest_launch(
+        session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
+    )
+    if launch.harness not in HOSTED_HARNESSES:
+        raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
+    if session.get(FactoryLaunchCancellation, session_id) is not None:
+        # Every hosted-tab write for the session refuses it (hosted_tabs._launch).
+        raise RelaunchRefused(status_code=409, detail="launch_cancelled")
+    newest = _newest_launch(session=session, launch=launch, active=active)
+    refusal = _refusal(intent=request.intent, newest=newest)
+    if refusal is not None:
+        raise RelaunchRefused(status_code=409, detail=refusal)
+    tab, projection = newest.tab, newest.projection
+    assert tab is not None and projection is not None
+    codex = launch.harness == "codex_tab"
+    # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
+    # keeps a Codex tab's flags.
+    go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first() if codex else None
+    ask_first = go is not None and go.go_pick is not None and GoPick.model_validate(go.go_pick).ask_first
+    start_line = None
+    if request.intent == "start_again":
+        if go is None or not go.go_start_line:
+            raise RelaunchRefused(status_code=409, detail="not_startable_again")
+        start_line = go.go_start_line
+    # A restore, Resume or reopen of the trust step, or of a Start again no process registered on, opens the
+    # trust step again; Start again leaves it.
+    trust_step = newest.owes_start_line and start_line is None
+    item = _work_item(session=session, owner=owner, work_item_id=launch.work_item_id)
+    started = newest.data
+    pick = projection.pick
+    name = projection.name
+    if item is not None and launch_name_held_in_transaction(
+        session=session, user_id=launch.user_id, project_id=launch.project_id, name=name, session_id=session_id,
+    ):
+        # Another agent started while this one's launch was closed took its
+        # name. Tools address an agent by name, so the relaunch takes a fresh one.
+        name = unique_launch_name(
+            session=session, user_id=launch.user_id, project_id=launch.project_id, flow_agent=started.flow_agent,
+            number=item.number,
+        )
+    event = SessionLaunching(
+        user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
+        work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
+        data=SessionLaunchingData(
+            name=name, flow_agent=started.flow_agent, launch_mode=pick.launch_mode, model=pick.model,
+            # The effort the user's shell exports overrides a Claude Code pick, as at the go.
+            effort=(None if codex else request.shell_effort_override) or pick.effort, ultracode=pick.ultracode,
+            mode=pick.mode,
+            # An agent started to update a Library page keeps that page, as a run again of it does.
+            launch=started.launch, started_by=started.started_by, update_page_id=started.update_page_id,
+            harness_version=request.harness_version,
+            attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
+            telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
+        ),
+    )
+    launched = append_in_transaction(session=session, event=event)
+    withdrawn = withdraw_for_session_event(session=session, event=event)
+    withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
+    common = dict(
+        session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
+        work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
+        model=_known(adapter=_MODEL_ID, value=pick.model),
+        conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
+        # Only Claude Code reads memory.md today, so only its relaunch takes the frame.
+        memory_md=memory_md if codex else with_frame(agent_frame(
+            item=item, flow_agent=started.flow_agent, harness="claude_code",
+            part_label=launch_part_label(session=session, session_id=session_id),
+        ), memory_md),
+        tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
+        sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
+    )
+    if codex:
+        conversation = None if start_line is not None else tab.harness_session_id
+        # ``codex resume`` with no id opens Codex's picker, which shows each conversation by its first message,
+        # so the go's start line tells the user which one is this agent's, or that its start line never ran.
+        opens_the_picker = conversation is None and start_line is None and not trust_step
+        pick_hint = (go.go_start_line or None) if opens_the_picker and go is not None else None
+        # Codex's resume keeps the conversation's own model and loads no plugin.
+        answer: RelaunchAnswer = CodexRelaunchAnswer(
+            **common, harness="codex_tab", harness_session_id=conversation,
+            effort=_known(adapter=_CODEX_EFFORT, value=pick.effort),
+            resume_effort=_known(adapter=_CODEX_EFFORT, value=tab.resume_effort), plugin_skills=[],
+            start_line=start_line, trust_step=trust_step, ask_first=ask_first, pick_hint=pick_hint,
+        )
+    else:
+        assert tab.harness_session_id is not None
+        answer = ClaudeRelaunchAnswer(
+            **common, harness="claude_code", harness_session_id=tab.harness_session_id,
+            effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
+            resume_effort=_known(adapter=_CLAUDE_EFFORT, value=tab.resume_effort),
+            resume_model=_known(adapter=_MODEL_ID, value=_model_picked_since_turn(
+                session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
+            )),
+            permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
+            permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
+            plugin_skills=plugin_skills(
+                work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
+            ),
+        )
+    return answer, withdrawn
+
+
+def relaunch(
+    *, db_uri: str, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
+) -> RelaunchAnswer:
+    """Record a new launch of the session for ``request.intent`` and answer
+    what desktop main needs to start it. A refusal raises ``RelaunchRefused``
+    or ``LaunchSequenceError`` and writes nothing.
+
+    The shim and the memory are prepared before the write, as the go check
+    prepares them. The memory comes from the launch's project, since End
+    agent can clear the go's ``launch_session_id``. A write that ends past
+    ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503, as the go check's.
+    """
+    started = time.monotonic()
+    with read_transaction(db_uri=db_uri) as db:
+        launch, _ = _owned_newest_launch(
+            session=db, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
+        )
+        project_path = memory_project_path(session=db, project_id=launch.project_id)
+    try:
+        reinstall_mcp_shim_if_missing()
+    except OSError:
+        # A failed repair, as on a full disk, is the sidecar's own failure, as
+        # ``launch_routes.repair_mcp_shim`` answers it.
+        raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
+    memory_md = FactoryLaunchMemory().compose(project_path=project_path)
+    with writer_lock(db_uri=db_uri):
+        with write_transaction(db_uri=db_uri) as db:
+            answer, withdrawn = _relaunch_in_transaction(
+                session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
+                memory_md=memory_md,
+            )
+            # Raised inside the write, so it rolls back.
+            if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
+                raise RelaunchRefused(status_code=503, detail="relaunch_late")
+    notifier_for(db_uri=db_uri).publish()
+    if withdrawn:
+        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=withdrawn)
+    return answer

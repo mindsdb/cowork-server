@@ -18,11 +18,12 @@ from tests.support.coding.service_fakes import FakeEngine, repository
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
+def server(tmp_path, monkeypatch, desktop_project_catalogue):
+    # Code Projects live in the desktop database. The server process inherits
+    # the catalogue's DATABASE_URI, so every restart opens the same projects.
     monkeypatch.setenv("COWORK_HOME", str(tmp_path))
     monkeypatch.setenv("COWORK_CODING_DIR", str(tmp_path / "coding"))
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
-    monkeypatch.setenv("DATABASE_URI", "sqlite://")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()

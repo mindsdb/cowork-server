@@ -1,0 +1,812 @@
+"""The Agents row, reduced in stream order from the stored, redacted Factory events.
+
+A launcher event establishes an agent's identity. Later events can describe that
+agent even when its work item is absent (for example a project's coordinator).
+Hook and engine payload text is never an input to a state transition.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Literal, get_args
+
+from pydantic import (
+    AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, computed_field, model_validator,
+)
+
+from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState
+from cowork.factory.events import (
+    CHAT_DELETED_REASON,
+    END_AGENT_REASON,
+    ENGINE_INTERRUPTION_REASONS,
+    PERMISSION_MODE_PATTERN,
+    STREAM_SOURCES,
+    HarnessPick,
+    SessionLaunchingData,
+)
+from cowork.factory.models import FactoryEventRow
+from cowork.factory.pr_attribution import KeptBranchOwner
+from cowork.factory.session_stops import StopAttempt, apply_stop
+from cowork.factory.work_item_contracts import FlowAgent
+
+_PERMISSION_MODE = re.compile(r"[A-Za-z][A-Za-z_-]{0,39}")
+
+StateGroup = Literal["needs_you", "working", "idle", "stopped", "ended"]
+#: The harnesses a launch makes an agent row for: ``_launch`` refuses the rest,
+#: so the Agents list's harness filter covers every row.
+AgentHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+WatchLevel = Literal["full", "agent_list", "none"]
+WatchCause = Literal[
+    "trust_declined", "sidecar_restarted", "managed_hooks_only", "all_hooks_off", "agent_view_disabled", "no_hooks",
+]
+MANAGED_HOOK_CAUSES = ("managed_hooks_only", "all_hooks_off")
+#: Why an agent runs without Cowork's skills and MCP server. ``sideload_flags``: its launch, under the user's
+#: ``disableSideloadFlags``, could pass neither ``--plugin-dir`` nor ``--mcp-config`` and had no worktree to
+#: hold them instead. The launcher's ``adapter.degraded`` names it (``hosted_tabs.record_spawned``).
+ToolsCause = Literal["sideload_flags"]
+WatchCode = Literal["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
+ActionCode = Literal["open_terminal", "resume", "stop_now", "force_stop"]
+LineCode = Literal[
+    "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
+    "stopping_now", "stop_no_row", "stop_dialog", "stop_force_offered", "stop_unconfirmed",
+    "stop_pending_ask", "stop_pending_limit", "stopped_then_sent", "stop_codex_unconfirmed",
+    "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
+    "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
+    "chat_deleted", "turn_cut",
+]
+
+_GROUPS: dict[SessionState, StateGroup] = {
+    "starting": "working", "working": "working", "stopping": "working", "limit_reached": "working",
+    "needs_you": "needs_you", "waiting_on_trust": "needs_you", "waiting_on_approval": "needs_you",
+    "idle": "idle", "waiting_outside": "idle",
+    "stopped": "stopped", "failed": "stopped", "interrupted": "stopped", "done": "ended",
+}
+_STARTING = {"starting", "waiting_on_trust", "waiting_on_approval"}
+INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"})
+#: The states in which the agent is inside a turn: running it, stopping it, or
+#: waiting mid-turn on an ask or a usage limit.
+_TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
+_ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
+#: The ask kinds that hold their agent until answered, so the Agents row shows it needs you.
+WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people"})
+#: A harness's permission mode name, such as ``acceptEdits`` or ``read_only``.
+#: Anything else, a redacted or cut value included, leaves the row's mode as it was.
+_PERMISSION_MODE = re.compile(PERMISSION_MODE_PATTERN)
+# Launcher setup ends the reserved launch and makes its go available again.
+# The process may never have started, so this event carries no exit code.
+_LAUNCH_FAILURE_REASONS = frozenset(get_args(LaunchFailedReason))
+# Only these events demonstrate a working hook. In particular an idle reminder,
+# an ask's prose, or a model writing tool output cannot identify a wait.
+_HOOK_ACTIVITY = {
+    "session.started", "turn.started", "turn.ended", "tool.used", "compacted", "subagent.started",
+    "model.changed", "limit.reached", "limit.resumed", "limit.resume_needed", "failed", "waiting.user", "ask.opened",
+    "ask.answered", "ask.withdrawn", "conversation.started", "conversation.ended", "waiting.cleared",
+}
+
+
+def state_group(*, state: SessionState) -> StateGroup:
+    """The group the Agents list and search use for this state."""
+    return _GROUPS[state]
+
+
+class LineArguments(BaseModel):
+    exit_code: int | None = None
+    background_tasks: int = 0
+    recurring_crons: int = 0
+    reason: str | None = None
+    until: AwareDatetime | None = None
+
+
+class SessionRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    session_id: str
+    project_id: str
+    work_item_id: str | None
+    name: str
+    harness: Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+    flow_agent: FlowAgent
+    pick: HarnessPick
+    harness_session_id: str | None = None
+    conversation_count: int = 0
+    #: The harness's current permission mode, from its start and its later changes.
+    permission_mode: str | None = None
+    #: Number of running tasks reported by the latest Claude Stop hook.
+    background_tasks: int = 0
+    #: Number of recurring session crons reported by the latest Claude Stop hook.
+    recurring_crons: int = 0
+    #: Number of session crons, one-shot or recurring, reported by the latest
+    #: Claude Stop hook: the wakeups still pending when the agent ends.
+    pending_wakeups: NonNegativeInt = 0
+    #: The harness's current permission mode, from its start and its later changes.
+    permission_mode: str | None = None
+    #: When the latest launch began: the Agents list shows how long a coordinator has been open.
+    launched_at: AwareDatetime | None = None
+    #: The seq of the latest launch, which a relaunch names in
+    #: ``X-Cowork-Launch-Seq`` when desktop main holds no tab of the agent,
+    #: as after a restart.
+    launch_seq: int | None = None
+    #: The latest launch opened a Codex tab's trust step. Its process's exit
+    #: leaves the agent Stopped for the user's Start again, never Failed or
+    #: Done, and that Start again names ``launch_seq``. A Start again that no
+    #: process registered on also leaves Start again open, which only the
+    #: snapshot's ``schemas.SnapshotSessionRow.owes_start_line`` says.
+    trust_step: bool = False
+    state: SessionState
+    state_since: AwareDatetime
+    last_signal_at: AwareDatetime
+    watch_level: WatchLevel
+    watch_cause: WatchCause | None = None
+    #: Hooks still report for such an agent, so this leaves ``watch_level`` and ``watch_cause`` as they set them,
+    #: and no hook clears it. The agent's next launch clears it, and that launch's spawn names it again when it
+    #: too starts without Cowork's tools.
+    tools_cause: ToolsCause | None = None
+    line_code: LineCode
+    line_args: LineArguments = Field(default_factory=LineArguments)
+    action_code: ActionCode | None = None
+    stop_pending: Literal["now"] | None = None
+    #: The user deleted this agent's records (``cowork.factory.records_delete``).
+    #: Its next launch, or a turn the user opens, clears it.
+    records_deleted: bool = False
+
+    @computed_field
+    @property
+    def group(self) -> StateGroup:
+        return state_group(state=self.state)
+
+    @computed_field
+    @property
+    def watch_codes(self) -> list[WatchCode]:
+        if self.harness in HOSTED_HARNESSES and self.watch_level != "full":
+            codes: list[WatchCode] = ["asks_in_terminal", "chat_unavailable"]
+            if self.watch_level == "none":
+                codes.append("cost_unavailable")
+            return codes
+        return []
+
+    @computed_field
+    @property
+    def watch_action_code(self) -> Literal["open_terminal"] | None:
+        return "open_terminal" if self.state != "done" and self.watch_codes else None
+
+
+class BlockingAsk(BaseModel):
+    ask_id: str
+    from_agent_list: bool
+    tool_name: str | None = None
+    tool_use_id: str | None = None
+
+
+class SessionProjection(SessionRow):
+    """Internal bookkeeping persisted with the public row for subsequent events."""
+
+    # Sequence survives lossy redaction and truncation of an ask's ID.
+    blocking_asks: dict[int, BlockingAsk] = Field(default_factory=dict)
+    turn_index: int | None = None
+    stop_attempt: StopAttempt | None = None
+    engine_turn_id: str | None = None
+    # A delivery receipt or engine interrupt can arrive after a newer turn has started.
+    past_stops: dict[str, StopAttempt] = Field(default_factory=dict)
+    # A hook for a held prompt can arrive just after the agent-list confirmation.
+    last_stop_sent_at: AwareDatetime | None = None
+    #: An interrupted session restored by the launcher opens without a new turn.
+    restoring: bool = False
+    #: The usage limit a relaunch's first start shows again: the agent was at
+    #: its limit when its process ended, and the limit had not reset by the relaunch.
+    restoring_limit: LineArguments | None = None
+    #: A first hook establishes full coverage; agent-list polling is the fallback.
+    seen_hook: bool = False
+    #: The start of a confirmed managed hook gap, kept across sidecar restarts until observation resumes.
+    managed_hook_gap_since: AwareDatetime | None = None
+    #: A delayed poll can refine historical turns but cannot undo a newer coverage decision.
+    watch_checked_at: AwareDatetime | None = None
+    #: Required here: every stored projection has its launch time.
+    launched_at: AwareDatetime
+    relaunched: bool = False
+    awaiting_relaunch_start: bool = False
+    conversation_had_turn: bool = False
+    #: Claude's StopFailure ends a turn but leaves its process available for /exit.
+    failed_in_hook: bool = False
+    #: A records delete removed this Codex · MindsHub agent's records, and its
+    #: Code task folder and Codex rollout aren't removed yet: they wait while
+    #: the agent runs, and go at End agent, or at the next start after a Stop
+    #: or a removal that failed
+    #: (``cowork.factory.records_delete.remove_pending_engine_files``).
+    engine_files_pending: bool = False
+    #: The branch facts of each session record a records delete removed
+    #: from this agent, oldest first, so a pull request it opened before a
+    #: delete still finds it (``cowork.factory.pr_records.branch_owners``),
+    #: also once a reseeded record or a new launch's record starts later.
+    #: Every launch keeps them.
+    kept_branch_owners: list[KeptBranchOwner] = Field(default_factory=list)
+    #: The ``seq`` of the open launch whose empty session record and run
+    #: rollup a records delete seeded again. A later delete that finds nothing
+    #: recorded since leaves them alone
+    #: (``cowork.factory.records_delete.delete_session_records``). The
+    #: launch's exit counts the seeded record for the start and turn events
+    #: the delete removed (``hosted_tabs._project_exit``). A new launch starts
+    #: without it.
+    reseeded_launch_seq: int | None = None
+    #: The index of the turn this row was in when a records delete removed
+    #: that turn's start from its open launch, while the agent may still run
+    #: it (``without_deleted_turns``). A Stop binds its key to it
+    #: (``stop_turn_index``), and a Stop of the idle row the delete left sends
+    #: the agent its key, as for a Working row
+    #: (``cowork.factory.stop_commands.claim_stop``). The row's next turn, its
+    #: next conversation and its stop or end clear it
+    #: (``_past_the_deleted_turn``), and so does the removal of an engine
+    #: agent's Code task (``cowork.factory.records_delete``).
+    deleted_turn_index: int | None = None
+    #: Whether the turn ``deleted_turn_index`` names may run at an effort
+    #: level of its own, as its start said before the delete removed it. A
+    #: Stop of that turn reads it here, since the start is gone, so a Stop at
+    #: the user's ``/effort`` level still clears the tab's resume effort
+    #: (``cowork.factory.resume_effort``).
+    deleted_turn_at_own_level: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_older_stop(cls, value):
+        if isinstance(value, dict) and value.get("unconfirmed_stop") and not value.get("stop_attempt"):
+            attempt = {**value["unconfirmed_stop"], "phase": "awaiting_confirmation"}
+            return {**value, "stop_attempt": attempt}
+        return value
+
+    def stop_by_id(self, attempt_id: str) -> StopAttempt | None:
+        if self.stop_attempt is not None and self.stop_attempt.id == attempt_id:
+            return self.stop_attempt
+        return self.past_stops.get(attempt_id)
+
+    @property
+    def starting(self) -> bool:
+        """The row is in a start state: its launch starting, or Claude Code on its trust or approval prompt.
+        Its launch hasn't reached the harness yet, since the first sign that it did moves the row on."""
+        return self.state in _STARTING
+
+    @property
+    def engine_thread_deleted(self) -> bool:
+        """A Codex · MindsHub agent whose records were deleted, so nothing continues its thread: Code refuses
+        its turns (``cowork.factory.records_delete.refuse_deleted_engine_thread``), and it takes no branch back
+        (``cowork.factory.branch_worktrees.reacquire``)."""
+        return self.harness == "codex_engine" and self.records_deleted
+
+    @property
+    def awaiting_engine_cancel(self) -> bool:
+        return (self.harness in STREAM_SOURCES and self.stop_attempt is not None
+                and self.stop_attempt.phase == "awaiting_confirmation")
+
+    @property
+    def stop_turn_index(self) -> int | None:
+        """The turn a Stop binds its key to: the row's own, or else the turn whose start a records delete
+        removed while the agent may still run it (``deleted_turn_index``). The agent list's answer carries
+        the same index (``claude_agent_view._current_turn``), so desktop main's Stop sends its key."""
+        return self.turn_index if self.turn_index is not None else self.deleted_turn_index
+
+    def in_a_deleted_turn(self, *, launch_seq: int) -> bool:
+        """Whether the agent may still run the turn whose start a records delete removed from the open launch
+        ``launch_seq``, with no turn started since (``without_deleted_turns``): the row was in that turn at the
+        delete (``deleted_turn_index``), or it is Working again after the delete. No stored start shows that
+        turn open, so its readers take the row's word."""
+        return self.turn_index is None and (
+            self.deleted_turn_index is not None
+            or (self.state == "working" and self.reseeded_launch_seq == launch_seq)
+        )
+
+
+def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> SessionProjection | None:
+    if not event.session_id or event.harness not in get_args(AgentHarness):
+        return previous
+    if previous and event.at < previous.launched_at:
+        return previous
+    # The optional nested launch/metrics snapshot may be truncated in old
+    # events. The launcher's stable identity and picks precede that payload.
+    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "trust_step")
+    launch_fields = {key: event.data[key] for key in fields if key in event.data}
+    if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
+        launch_fields["name"] = event.session_id
+    try:
+        launch = SessionLaunchingData.model_validate(launch_fields)
+    except ValidationError:
+        return previous
+    pick = HarnessPick(
+        harness=event.harness, mode=launch.mode, launch_mode=launch.launch_mode,
+        model=launch.model, effort=launch.effort, ultracode=launch.ultracode,
+    )
+    # Start again after a Codex tab's trust step opens the agent with its
+    # start line, as a first launch does, and a relaunch of the trust step
+    # opens the trust step again, so neither carries the earlier state.
+    fresh = launch.relaunch == "start_again" or launch.trust_step
+    stopped = previous is not None and previous.state == "stopped" and not fresh
+    # A relaunch on the recorded conversation sends no start line, so its
+    # first session.started leaves the agent at its prompt, as an
+    # interrupted agent's restore does.
+    resumed = previous is not None and not stopped and not fresh and launch.relaunch is not None
+    # The new process waits on the same usage limit until its reset, so the
+    # relaunch keeps the limit and its reset time unless that time has passed.
+    limit = previous.line_args if resumed and previous is not None and previous.state == "limit_reached" else None
+    if limit is not None and limit.until is not None and limit.until <= event.at:
+        limit = None
+    # A relaunch names the agent as its row did, or a fresh name when another
+    # open agent took that one (``cowork.factory.relaunch``); any other later
+    # launch keeps the row's stable name.
+    return SessionProjection(
+        session_id=event.session_id, project_id=event.project_id, work_item_id=event.work_item_id,
+        name=previous.name if previous is not None and launch.relaunch is None else launch.name,
+        flow_agent=launch.flow_agent,
+        harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
+        state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
+        line_code="stopped" if stopped else "starting", action_code="resume" if stopped else None,
+        watch_level="none" if event.harness in HOSTED_HARNESSES else "full",
+        conversation_count=previous.conversation_count if previous else 0,
+        harness_session_id=previous.harness_session_id if previous else None,
+        turn_index=previous.turn_index if stopped else None,
+        launched_at=event.at, launch_seq=event.seq,
+        relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
+        conversation_had_turn=previous.conversation_had_turn if previous else False,
+        restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
+        restoring_limit=LineArguments(until=limit.until) if limit is not None else None,
+        # A relaunch reuses the task folder, so the removal still waits for an end.
+        engine_files_pending=previous.engine_files_pending if previous else False,
+        # A pull request the agent opened before a records delete still finds it after a relaunch.
+        kept_branch_owners=previous.kept_branch_owners if previous else [],
+        trust_step=launch.trust_step,
+    )
+
+
+def without_deleted_turns(row: SessionProjection, *, at: datetime) -> SessionProjection:
+    """The row once a records delete removed the start and turn events of its open launch.
+
+    The turn index goes, so the next turn the hooks or the agent list number
+    counts, whatever its index. The agent list numbers it from the turns it
+    finds stored, which start again at 1. A row in a turn keeps that turn's
+    index as ``deleted_turn_index``, since the agent may still run it. A
+    Working row goes idle, as a turn's end leaves it, since its open turn's
+    start is gone. The agent's next tool use or turn makes it Working again.
+    """
+    deleted = row.stop_turn_index if row.state in _TURN_STATES else row.deleted_turn_index
+    row = row.model_copy(update={"turn_index": None, "deleted_turn_index": deleted})
+    if row.state == "working":
+        return _transition(row, "idle", "idle", at)
+    return row
+
+
+def _past_the_deleted_turn(*, current: SessionProjection, reduced: SessionProjection) -> SessionProjection:
+    """Clear ``deleted_turn_index`` once the row numbers a turn, opens another conversation, or stops or ends."""
+    if reduced.deleted_turn_index is None or (
+        reduced.turn_index is None and reduced.state not in INACTIVE_SESSION_STATES
+        and reduced.conversation_count == current.conversation_count
+    ):
+        return reduced
+    return reduced.model_copy(update={"deleted_turn_index": None})
+
+
+def _transition(row: SessionProjection, state: SessionState, line: LineCode, at: datetime, *,
+                action: ActionCode | None = None, args: LineArguments | None = None) -> SessionProjection:
+    return row.model_copy(update={
+        "state": state, "state_since": at if state != row.state else row.state_since,
+        "line_code": line, "line_args": args or LineArguments(), "action_code": action,
+        "last_signal_at": max(row.last_signal_at, at),
+    })
+
+
+def _activity(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    return row.model_copy(update={"last_signal_at": max(event.at, row.last_signal_at)})
+
+
+def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    data = event.data
+    ask_id = data.get("ask_id")
+    if not isinstance(ask_id, str) or not ask_id or row.state in INACTIVE_SESSION_STATES:
+        return row
+    outstanding = row.blocking_asks.copy()
+    if event.kind == "ask.opened":
+        if data.get("kind") not in WAITING_ASK_KINDS or data.get("page_id") or data.get("proposal"):
+            return row
+        # Library questions are sidecar-owned. Their page metadata can have
+        # fallen outside the stored preview after a particularly large card.
+        if data.get("kind") == "question" and event.source == "sidecar" and "page_id" not in data:
+            return row
+        outstanding[event.seq] = BlockingAsk(
+            ask_id=ask_id, from_agent_list=event.source == "agent_view",
+            tool_use_id=data.get("tool_use_id"), tool_name=data.get("tool_name"),
+        )
+        row = row.model_copy(update={"blocking_asks": outstanding})
+        return _transition(row, "needs_you", "needs_you", event.at)
+    if event.kind == "ask.returned":
+        # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
+        opened_seq = data.get("opened_seq")
+        if not isinstance(opened_seq, int) or opened_seq in outstanding:
+            return row
+        outstanding[opened_seq] = BlockingAsk(ask_id=ask_id, from_agent_list=False, tool_name=data.get("tool_name"))
+        row = row.model_copy(update={"blocking_asks": outstanding})
+        return _transition(row, "needs_you", "needs_you", event.at)
+    # A delivered answer ends the wait. The ask's own close, when the harness's record settles it, then finds
+    # nothing left to release.
+    if event.kind not in {"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"}:
+        return row
+    opened_seq = data.get("opened_seq")
+    if opened_seq is None:
+        matches = [seq for seq, ask in outstanding.items() if ask.ask_id == ask_id]
+        if len(matches) != 1:
+            return row
+        opened_seq = matches[0]
+    if opened_seq not in outstanding or outstanding[opened_seq].ask_id != ask_id:
+        return row
+    del outstanding[opened_seq]
+    row = row.model_copy(update={"blocking_asks": outstanding})
+    if row.state == "needs_you" and not outstanding:
+        return _transition(row, "working", "working", event.at)
+    return _activity(row, event)
+
+
+def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    level = event.data.get("watch_level")
+    reason = event.data.get("reason")
+    if reason in get_args(ToolsCause):
+        # Only the launcher knows which tools its launch gave the agent. The watch stays as hooks set it.
+        return row.model_copy(update={"tools_cause": reason}) if event.source == "launcher" else row
+    if level is None:
+        if reason == "agent_view_disabled":
+            level = "none"
+        elif reason in ("sidecar_restarted", "trust_declined", "no_hooks", *MANAGED_HOOK_CAUSES):
+            level = "agent_list"
+    if level not in ("agent_list", "none"):
+        return row
+    if reason == "sidecar_restarted" and row.watch_level != "full" and row.watch_cause not in (None, reason):
+        # The row already reads less than every hook for another cause, such
+        # as hooks that never reach the sidecar, which the restart doesn't end.
+        return _activity(row, event)
+    cause = reason if reason in get_args(WatchCause) else None
+    gap_since = row.managed_hook_gap_since
+    if cause == "no_hooks":
+        gap_since = None
+    elif cause in MANAGED_HOOK_CAUSES and event.data.get("gap"):
+        gap_since = datetime.fromisoformat(event.data["gap"][0])
+    row = row.model_copy(update={"watch_level": level, "watch_cause": cause, "seen_hook": False,
+                                 "managed_hook_gap_since": gap_since,
+                                 "watch_checked_at": event.at if event.source == "agent_view" else row.watch_checked_at})
+    if event.source == "agent_view" and row.state in _STARTING:
+        # Claude Code's agent list shows a process only once it is past its
+        # start prompts. Its busy or waiting row follows as its own event.
+        return _transition(row, "idle", "idle", event.at)
+    return _activity(row, event)
+
+
+def _failed(row: SessionProjection, event: FactoryEventRow, *, in_hook: bool | None = None) -> SessionProjection:
+    """``in_hook`` says whether a hook reported the failure, by default when ``event`` is a hook's."""
+    exit_code = event.data.get("exit_code")
+    line: LineCode = "failed_exit" if type(exit_code) is int else "failed"
+    if row.state == "waiting_on_trust":
+        line = "trust_not_accepted"
+    elif row.state == "waiting_on_approval":
+        line = "managed_settings_rejected"
+    action: ActionCode | None = None
+    if row.harness == "claude_code":
+        action = "open_terminal" if row.state in _STARTING else "resume"
+    args = LineArguments(exit_code=exit_code if type(exit_code) is int else None)
+    in_hook = event.source == "hook" if in_hook is None else in_hook
+    row = row.model_copy(update={"blocking_asks": {}, "failed_in_hook": in_hook})
+    return _transition(row, "failed", line, event.at, action=action, args=args)
+
+
+def _phantom(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """The sidecar's end of a drained turn no hook confirmed, or of a turn
+    whose prompt the user's take-back key put back in the input
+    (``tray_phantoms``). The StopFailure that drained a phantom's queue,
+    which the drained turn kept historical, shows now, as the hook's own
+    failure, so a clean exit after it still ends the row. A ``historical``
+    restored end, of a queued prompt the box holds again while the turn it
+    queued under runs on, settles nothing."""
+    if row.state not in {"working", "idle"} or row.blocking_asks or event.data.get("historical") is True:
+        return row
+    hidden = event.data.get("hidden")
+    if hidden == "failed" or (hidden == "limit.reached" and row.pick.launch_mode == "mindshub"):
+        return _failed(row, event, in_hook=True)
+    if hidden == "limit.reached" and row.pick.launch_mode == "own_login":
+        return _transition(row, "limit_reached", "limit_reached", event.at)
+    if row.state == "working":
+        return _transition(row, "idle", "idle", event.at)
+    return row
+
+
+def _conversation(row: SessionProjection, event: FactoryEventRow, *, first: bool) -> SessionProjection:
+    conversation = event.harness_session_id
+    if first and row.conversation_count:
+        if row.awaiting_relaunch_start:
+            # A resumed conversation keeps its index. A fresh harness id
+            # replaces an empty slot or opens the next conversation after work.
+            fresh = conversation is not None and conversation != row.harness_session_id
+            return _activity(row.model_copy(update={
+                "awaiting_relaunch_start": False,
+                "harness_session_id": conversation or row.harness_session_id,
+                "conversation_count": row.conversation_count + int(fresh and row.conversation_had_turn),
+                "conversation_had_turn": row.conversation_had_turn and not fresh,
+                "turn_index": None if fresh else row.turn_index, "engine_turn_id": None if fresh else row.engine_turn_id,
+            }), event)
+        if row.harness_session_id is None and conversation is not None:
+            return _activity(row.model_copy(update={"harness_session_id": conversation}), event)
+        return row
+    previous_id = event.data.get("previous_harness_session_id")
+    if previous_id and row.harness_session_id and previous_id != row.harness_session_id:
+        return row
+    return _activity(row.model_copy(update={
+        "conversation_count": row.conversation_count + 1, "harness_session_id": conversation, "turn_index": None, "engine_turn_id": None,
+        "awaiting_relaunch_start": False, "conversation_had_turn": False,
+    }), event)
+
+
+def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    data = event.data
+    index = data.get("turn_index")
+    if type(index) is not int or (row.turn_index is not None and index < row.turn_index):
+        return row
+    if event.kind == "turn.started":
+        if row.state == "stopped" and row.turn_index is not None and index <= row.turn_index:
+            return row
+        engine_id = None
+        if row.harness in STREAM_SOURCES:
+            engine_id = (row.engine_turn_id if row.turn_index == index else None) or data.get("engine_turn_id")
+        if not row.awaiting_relaunch_start:
+            row = _conversation(row, event, first=True)
+        row = row.model_copy(update={"turn_index": index, "engine_turn_id": engine_id, "conversation_had_turn": True})
+        if row.state == "needs_you" or row.blocking_asks:
+            if event.source != "agent_view":
+                return _transition(row, "needs_you", "needs_you", event.at)
+            # The fallback adapter reconciles its observed waiting/busy pair.
+            # A separate permission/question hold needs its own settlement.
+            remaining = {seq: ask for seq, ask in row.blocking_asks.items() if not ask.from_agent_list}
+            row = row.model_copy(update={"blocking_asks": remaining})
+            if remaining:
+                return _transition(row, "needs_you", "needs_you", event.at)
+        if row.state in {"failed", "stopped", "interrupted", "limit_reached"} and data.get("opened_by") not in {"user", "resume"}:
+            return row
+        return _transition(row, "working", "working", event.at)
+    if row.harness in STREAM_SOURCES and row.blocking_asks and row.turn_index is not None and index != row.turn_index:
+        # A terminal for another turn cannot settle the current approval.
+        return row
+    row = row.model_copy(update={"turn_index": index, "conversation_had_turn": True})
+    if row.harness in STREAM_SOURCES:
+        reason = data.get("reason")
+        if row.state in {"interrupted", "failed"}:
+            return row
+        if reason == "failed":
+            return _failed(row, event)
+        if reason in ENGINE_INTERRUPTION_REASONS:
+            state = "stopped" if reason == "interrupt" else "interrupted"
+            # A turn the watchdog or a stalled view cut while Cowork stayed open reads apart from a quit's.
+            line: LineCode = "turn_cut" if state == "interrupted" and data.get("cut") is True else state
+            row = row.model_copy(update={"blocking_asks": {}})
+            return _transition(row, state, line, event.at, action="resume")
+    elif data.get("reason") in {"failed", "interrupted"}:
+        return row
+    background = None
+    if event.source == "hook" and data.get("reason") == "stop":
+        tasks = data.get("background_tasks")
+        crons = data.get("session_crons")
+        count = tasks.get("count") if isinstance(tasks, dict) else 0
+        wakeups = crons.get("count") if isinstance(crons, dict) else 0
+        recurring = wakeups if isinstance(crons, dict) and crons.get("recurring") is True else 0
+        background = LineArguments(
+            background_tasks=count if type(count) is int and count > 0 else 0,
+            recurring_crons=recurring if type(recurring) is int and recurring > 0 else 0,
+        )
+        row = row.model_copy(update={
+            "background_tasks": background.background_tasks, "recurring_crons": background.recurring_crons,
+            "pending_wakeups": wakeups if type(wakeups) is int and wakeups > 0 else 0,
+        })
+    if row.state in INACTIVE_SESSION_STATES or row.state in {"needs_you", "limit_reached"}:
+        return row
+    if row.state == "waiting_outside" and (background is None or row.line_args.reason is not None):
+        return row
+    if background is not None:
+        if background.background_tasks:
+            return _transition(row, "waiting_outside", "background_tasks", event.at, args=background)
+        if background.recurring_crons:
+            return _transition(row, "waiting_outside", "recurring_crons", event.at, args=background)
+        if row.state == "waiting_outside":
+            return _transition(row, "waiting_outside", "waiting_outside", event.at)
+    return _transition(row, "idle", "idle", event.at)
+
+
+def reduce_session(current: SessionProjection | None, event: FactoryEventRow) -> SessionProjection | None:
+    """Apply a bounded stored row. Irrelevant events return the original projection."""
+    if event.kind == "session.launching" and event.source == "launcher":
+        return _launch(current, event)
+    if current is None:
+        return current
+    if event.data.get("historical") is True and (
+        (event.kind in {"turn.ended", "failed", "limit.reached"} and event.source == "hook")
+        or (event.kind == "adapter.degraded" and event.source == "otel")
+    ):
+        return current
+    if event.kind == "tool.used" and event.source == "hook" and (
+        event.data.get("after_process_exit") is True or event.data.get("after_conversation_end") is True
+        or event.data.get("after_turn_end") is True
+    ):
+        return current
+    row = current
+    kind, source, data = event.kind, event.source, event.data
+    if kind == "session.started" and source == "hook" and data.get("legacy_restore") is True:
+        row = row.model_copy(update={"awaiting_relaunch_start": True, "restoring": row.state == "interrupted"})
+    if row.relaunched and event.at < row.launched_at:
+        return row
+    claude = row.harness == "claude_code"
+    harness_source = STREAM_SOURCES.get(row.harness, "hook")
+    fallback = claude and source == "agent_view"
+    if source in {"engine", "hook", "agent_view", "anton_stream"} and source != harness_source and not fallback:
+        return row
+    first_after_relaunch = row.awaiting_relaunch_start and kind == "session.started"
+    if (source in {harness_source, "agent_view"} and kind != "conversation.started" and not first_after_relaunch
+            and row.harness_session_id and event.harness_session_id
+            and row.harness_session_id != event.harness_session_id):
+        return row
+    reduced = _reduce_signal(row=row, event=event, claude=claude, harness_source=harness_source, fallback=fallback)
+    if reduced.records_deleted and kind == "turn.started" and data.get("opened_by") in {"user", "resume"}:
+        reduced = reduced.model_copy(update={"records_deleted": False})
+    if (claude and row.state == "stopped" and reduced.state == "working" and row.last_stop_sent_at
+            and source == "hook" and kind == "turn.started" and data.get("opened_by") == "user"
+            and row.last_stop_sent_at <= event.at <= row.state_since
+            and (row.turn_index is None or reduced.turn_index is not None and reduced.turn_index > row.turn_index)):
+        reduced = reduced.model_copy(update={"line_code": "stopped_then_sent", "last_stop_sent_at": None})
+    elif row.stop_attempt is not None or row.past_stops or kind == "stop.requested":
+        reduced = apply_stop(current=row, reduced=reduced, event=event)
+    return _past_the_deleted_turn(current=row, reduced=reduced)
+
+
+def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bool,
+                   harness_source: str, fallback: bool) -> SessionProjection:
+    kind, source, data = event.kind, event.source, event.data
+    if row.harness == "anton" and source == "anton_stream" and kind == "session.ended" and data.get("reason") == CHAT_DELETED_REASON:
+        if row.line_code == "chat_deleted":
+            return row
+        # Deleting the agent's chat ends the agent, whatever state its last turn left.
+        return _transition(row.model_copy(update={"blocking_asks": {}}), "done", "chat_deleted", event.at)
+    if not claude and source == "engine" and kind == "session.ended":
+        line = _ENGINE_TASK_END_LINES.get(data.get("reason"))
+        if line is not None:
+            if row.line_code in {line, "task_deleted"}:
+                return row
+            # Deleting or archiving the engine task can happen after its
+            # agent ended. Keep its row and records, updating the end reason.
+            return _transition(row.model_copy(update={"blocking_asks": {}}), "done", line, event.at)
+    # The CLI can send its final hook before the desktop observes the process
+    # result. That receipt still reports a failed exit or an interrupted turn.
+    hosted_process_result = claude and source == "launcher" and (
+        kind == "interrupted" or (kind == "failed" and data.get("reason") == "process_exit")
+    )
+    if row.state == "done" and not hosted_process_result:
+        return row
+    if kind == "adapter.degraded" and claude and source in {"agent_view", "sidecar", "launcher", "otel"}:
+        return _degraded(row, event)
+    if kind == "session.trust_pending" and fallback and row.state in _STARTING and not row.seen_hook:
+        # The observer emits this signal after seeing the process with no hook
+        # for the trust timeout. Startup silence by itself proves no wait.
+        approval = data.get("prompt") == "server_managed_settings" and row.pick.launch_mode == "own_login"
+        state = "waiting_on_approval" if approval else "waiting_on_trust"
+        row = row.model_copy(update={"watch_level": "agent_list"})
+        return _transition(row, state, state, event.at, action="open_terminal")
+    if kind.startswith("ask.") and source in {harness_source, "agent_view", "window", "mcp", "sidecar"}:
+        changed = _ask(row, event)
+        if claude and source == "hook" and row.state not in INACTIVE_SESSION_STATES:
+            # The agent list may have observed the answer already. The later
+            # settlement hook still proves hooks are arriving again.
+            settlement = kind in {"ask.answered", "ask.withdrawn"} and bool(data.get("ask_id"))
+            if changed is not row or (settlement and not row.seen_hook):
+                changed = changed.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True})
+                if changed.state in _STARTING:
+                    return _transition(changed, "working", "working", event.at)
+                return _activity(changed, event)
+        if changed is not row and fallback and not row.seen_hook:
+            return changed.model_copy(update={"watch_level": "agent_list"})
+        return changed
+    if kind == "interrupted" and source == ("launcher" if claude else harness_source) and row.state != "failed":
+        row = row.model_copy(update={"blocking_asks": {}})
+        return _transition(row, "interrupted", "interrupted", event.at, action="resume")
+    if kind == "failed" and source == "hook" and data.get("reason") == "rate_limit" and row.pick.launch_mode == "own_login":
+        kind = "limit.reached"
+    if kind == "failed" and source in {harness_source, "launcher"}:
+        if source == "hook":
+            row = row.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True})
+        return _failed(row, event)
+    if kind == "session.ended" and source in {"launcher", harness_source}:
+        reason = data.get("reason")
+        if row.state == "stopped" and row.harness in HOSTED_HARNESSES and source == "hook" and reason != "end_agent":
+            # The same hook arrives for /exit and for Cowork closing the PTY.
+            # The launcher's exit receipt distinguishes them in either order.
+            return row
+        if reason in {"clear", "resume", "fork"}:
+            return row
+        if row.trust_step and source == "launcher" and reason == "process_exit":
+            return _transition(row.model_copy(update={"blocking_asks": {}}), "stopped", "stopped", event.at, action="resume")
+        if row.state in _STARTING and source == "launcher" and reason in _LAUNCH_FAILURE_REASONS:
+            return _failed(row, event)
+        # A nonzero process exit first writes a launcher failure, clearing failed_in_hook.
+        clean_exit_after_turn_failure = row.state == "failed" and row.failed_in_hook and (
+            source == "hook" or (source == "launcher" and reason == "process_exit")
+        )
+        # The user's End agent is a launcher event (``session_end.end_session``). A hook
+        # that copies its reason ends a Failed or Interrupted row no more than any hook end.
+        users_end = source == "launcher" and reason == END_AGENT_REASON
+        if row.state in {"failed", "interrupted"} and not users_end and not clean_exit_after_turn_failure:
+            return row
+        return _transition(row.model_copy(update={"blocking_asks": {}}), "done", "done", event.at)
+    if kind == "waiting.outside" and claude and source == "mcp" and row.state == "working":
+        args = LineArguments(reason=data.get("reason"), until=data.get("until"))
+        return _transition(row, "waiting_outside", "waiting_outside", event.at, args=args)
+    if kind in {"model.changed", "effort.changed"} and source in {harness_source, "window"}:
+        field = "model" if kind == "model.changed" else "effort"
+        value = data.get("to_" + field)
+        # None restores the harness's own pick: the default effort, or Anton's Model Router.
+        if isinstance(value, str) or ("to_" + field in data and value is None):
+            try:
+                pick = HarnessPick.model_validate({**row.pick.model_dump(), field: value})
+            except ValidationError:
+                return row
+            row = _activity(row.model_copy(update={"pick": pick}), event)
+    if kind == "permission_mode.changed" and source == harness_source:
+        mode = data.get("to_permission_mode")
+        if not isinstance(mode, str) or not _PERMISSION_MODE.fullmatch(mode):
+            return row
+        return _activity(row.model_copy(update={"permission_mode": mode}), event)
+    if source == "hook" and kind in _HOOK_ACTIVITY:
+        row = _activity(row.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True}), event)
+    if kind == "waiting.cleared" and claude and source in {"mcp", "hook", "sidecar"} and row.state == "waiting_outside":
+        if data.get("by") == "deadline":
+            if source != "sidecar" or row.line_code != "waiting_outside" or row.line_args.until is None or event.at < row.line_args.until:
+                return row
+            return _transition(row, "idle", "wait_ended", event.at, args=row.line_args)
+        return _transition(row, "working", "working", event.at)
+    if kind == "turn.ended" and claude and source == "sidecar" and (
+        data.get("phantom") is True or data.get("restored") is True
+    ):
+        return _phantom(row, event)
+    if source != harness_source and not fallback:
+        return row
+    if fallback and row.seen_hook:
+        # A user Esc has no Stop hook. Busy can also confirm an answer made
+        # in the terminal before its answer hook reaches the sidecar.
+        confirms_answer = kind == "turn.started" and row.state == "needs_you"
+        confirms_escape = kind == "turn.ended" and data.get("reason") in {"unknown", "interrupt"}
+        if not (confirms_answer or confirms_escape):
+            return row
+    if source in {"engine", "anton_stream"} and kind in {"tool.used", "subagent.started", "compacted"}:
+        row = _activity(row, event)
+    if fallback and not row.seen_hook and kind in {"turn.started", "turn.ended"}:
+        row = row.model_copy(update={"watch_level": "agent_list"})
+    if kind == "conversation.started" and source == harness_source:
+        return _conversation(row, event, first=False)
+    if kind == "session.started" and source == harness_source:
+        mode = data.get("permission_mode")
+        if isinstance(mode, str) and _PERMISSION_MODE.fullmatch(mode):
+            row = row.model_copy(update={"permission_mode": mode})
+        row = _conversation(row, event, first=True)
+        if row.restoring or row.state == "interrupted":
+            limit = row.restoring_limit
+            row = row.model_copy(update={"restoring": False, "restoring_limit": None})
+            if limit is not None:
+                return _transition(row, "limit_reached", "limit_reached", event.at, args=limit)
+            return _transition(row, "idle", "idle", event.at)
+        if row.state in _STARTING:
+            return _transition(row, "working", "working", event.at)
+        return row
+    if kind in {"turn.started", "turn.ended"}:
+        return _turn(row, event)
+    if (kind == "limit.reached" and row.harness in HOSTED_HARNESSES and source == "hook"
+            and row.state not in INACTIVE_SESSION_STATES):
+        if row.pick.launch_mode == "mindshub":
+            return _failed(row, event)
+        # A Codex tab always runs on the user's own sign-in, so its limit is a wait like Claude's own login.
+        own_sign_in = row.harness == "codex_tab" or row.pick.launch_mode == "own_login"
+        if own_sign_in and row.state == "working" and not row.blocking_asks:
+            args = LineArguments(until=data.get("resets_at"))
+            return _transition(row, "limit_reached", "limit_reached", event.at, args=args)
+    if kind == "limit.resumed" and source == "hook" and row.state == "limit_reached":
+        if row.blocking_asks:
+            return _transition(row, "needs_you", "needs_you", event.at)
+        return _transition(row, "working", "working", event.at)
+    if kind == "tool.used" and source == harness_source and (row.state == "idle" or row.state in _STARTING):
+        return _transition(row, "working", "working", event.at)
+    if row.state in _STARTING and source == "hook" and kind in _HOOK_ACTIVITY:
+        return _transition(row, "working", "working", event.at)
+    return row
