@@ -5002,6 +5002,22 @@ async def test_a_failed_writable_list_sends_an_empty_one(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_busy_database_on_the_writable_list_ends_the_turn_busy_before_the_job(monkeypatch, tmp_path):
+    from cowork.db.units import DatabaseBusy
+
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=DatabaseBusy("no connection"))
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+    buffer = _RecBuffer()
+
+    await _run_staging_turn(handler, buffer=buffer)
+
+    assert "enqueue" not in calls["order"]
+    failed = [frame for frame in buffer.frames if "response.failed" in frame]
+    assert failed and "server_busy" in failed[-1] and "retry_after" in failed[-1]
+    assert buffer.frames[-1] == "CLOSE:error"
+
+
+@pytest.mark.asyncio
 async def test_a_failed_adoption_before_the_turn_does_not_stop_it(monkeypatch, tmp_path):
     handler, saved, calls = _staging_turn(
         monkeypatch, tmp_path, before=RuntimeError("boom"), writable=["mine-1"],

@@ -3613,6 +3613,10 @@ class ResponsesHandler:
                             scope=scope, project_path=artifacts.project_path,
                             project_id=artifacts.project_id, artifacts_base=artifacts.base,
                         )
+                    except PoolTimeoutError:
+                        # The busy frame with its Retry-After, rather than a turn
+                        # whose owner finds their own artifacts read-only.
+                        raise
                     except Exception:
                         # Fail closed: the pod then writes no existing artifact.
                         logger.warning(
