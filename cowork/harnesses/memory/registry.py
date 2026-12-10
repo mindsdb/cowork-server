@@ -39,8 +39,8 @@ SLOT_REGISTRY: dict[MemorySlot, SlotMeta] = {
 
 STANDARD_REGISTRY: dict[StandardSlot, SlotMeta] = {
     StandardSlot.CODING: SlotMeta("coding.md", "Coding standards"),
-    StandardSlot.WRITING: SlotMeta("writing.md", "Writing standards"),
-    StandardSlot.REVIEW: SlotMeta("review.md", "Review standards"),
+    StandardSlot.WRITING: SlotMeta("writing.md", "Writing register"),
+    StandardSlot.REVIEW: SlotMeta("review.md", "Review rules"),
 }
 
 #: A slot whose versions Factory's writer keeps (``cowork.factory.memory_versions``).

@@ -191,7 +191,7 @@ async def test_hosted_start_hands_a_general_item_to_an_engine_answer(api, body, 
         assert (task.task_mode, task.permission_mode.value, task.factory_reads_only) == ("build", "read_only", True)
         assert engine.configs[0].factory_mcp.name == "cowork"
         # The answer agent takes the writing standard alone.
-        assert "## Writing standards\nWrite full sentences." in engine.configs[0].developer_instructions
+        assert "## Writing register\nWrite full sentences." in engine.configs[0].developer_instructions
         assert "Prefer typed models." not in engine.configs[0].developer_instructions
         record = read_session_record(db_uri=factory_home.db_uri, session_id=answer_id)
         assert (record.started_by, record.flow_agent, record.attempt, record.redo_of) == ("flow_step", "answer", 1, None)
