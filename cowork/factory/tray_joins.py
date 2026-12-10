@@ -813,7 +813,9 @@ def _edit_tool_version(
     (``_made_by_step``). The edit joins skip a send that is not read yet, so
     a send read at a drain looks back at the edits they skipped then. The
     file then shows nothing of what it held at a step, so a step whose
-    PostToolUse landed after the sidecar kept its edit counts too."""
+    PostToolUse landed after the sidecar kept its edit counts too. A page
+    whose stored path no Library folder holds answers None, with one warning
+    (``_library_file``)."""
     kept = [
         version for version, at in session.exec(select(PageVersionRow.version, PageVersionRow.created_at).where(
             PageVersionRow.page_id == send.page_id, col(PageVersionRow.actor)["kind"].as_string() == "external",
@@ -825,7 +827,11 @@ def _edit_tool_version(
     page = session.get(LibraryPageRow, send.page_id) if kept else None
     if page is None:
         return None
-    steps = _file_steps(session=session, file=_library_file(session=session, page=page), matching=(
+    file = _library_file(session=session, page=page)
+    if file is None:
+        _warn_unplaced(join="edit_tool_answer", pages=1)
+        return None
+    steps = _file_steps(session=session, file=file, matching=(
         FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
         FactoryEventRow.project_id == send.project_id, placed_after(place=after),
         true() if until is None else col(FactoryEventRow.at) <= until,
@@ -1116,12 +1122,28 @@ def _made_by_step(*, session: Session, send: LibraryTraySendRow, version: int, s
     )
 
 
-def _library_file(*, session: Session, page: LibraryPageRow) -> Path:
-    """Where the Library publishes ``page``'s file."""
+def _library_file(*, session: Session, page: LibraryPageRow) -> Path | None:
+    """Where the Library publishes ``page``'s file. None for a page whose
+    stored path no Library folder holds, as a listed page of a deleted
+    project that had its own folder: no step can have written its file, so a
+    join leaves only that page's file out and goes on for the others."""
     # The library imports this module, so its import waits for the call.
-    from cowork.factory.library import page_file_path
+    from cowork.factory.library import PageLocationError, page_file_path
 
-    return page_file_path(session=session, page=page)
+    try:
+        return page_file_path(session=session, page=page)
+    except PageLocationError:
+        return None
+
+
+def _warn_unplaced(*, join: str, pages: int) -> None:
+    """One warning for the ``pages`` whose file ``join`` left out
+    (``_library_file``), with their number in ``count``, a field the JSON
+    log keeps (``EVENT_FIELDS`` in ``cowork.common.structured_logging``)."""
+    logger.warning(
+        "A tray send join left out pages whose stored path no Library folder holds",
+        extra={"event": "factory_tray_join_unplaced", "join": join, "count": pages},
+    )
 
 
 def answer_sends_with_outside_edit(
@@ -1216,16 +1238,25 @@ def answer_sends_at_edit_step(*, session: Session, step: ToolUsed, row: FactoryE
 
         turns = LaunchTurns(session=session, launch=launch)
         placed = Place(at=row.at, seq=row.seq)
+        unplaced: set[str] = set()
         for send in sends:
             assert send.reading_turn_index is not None
             prompt = _reading_prompt(session=session, send=send)
             page = session.get(LibraryPageRow, send.page_id)
             if prompt is None or page is None or not turns.runs_turn_at(
                 turn_index=send.reading_turn_index, place=placed,
-            ) or not _names_file(path=path, file=_library_file(session=session, page=page)):
+            ):
+                continue
+            file = _library_file(session=session, page=page)
+            if file is None:
+                unplaced.add(page.page_id)
+                continue
+            if not _names_file(path=path, file=file):
                 continue
             kept = _kept_edit(
                 session=session, page=page, turns=turns, turn_index=send.reading_turn_index, since=prompt.at,
             )
             if kept is not None and kept.sha256 == page_file_sha256(session=session, page=page):
                 _answer_with_version(session=session, send=send, version=kept.version)
+        if unplaced:
+            _warn_unplaced(join="edit_step", pages=len(unplaced))

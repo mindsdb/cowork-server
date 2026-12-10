@@ -5,14 +5,18 @@ PostToolUse for the step can land before or after the sidecar keeps the
 edit, so each order answers. Which agents of the project work at the time
 decides nothing."""
 
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory import library
+from cowork.factory import library, tray_joins
+from cowork.factory.library_contracts import path_key
+from cowork.factory.models import LibraryPageRow
 from cowork.factory.tray_joins import _names_file
+from cowork.factory.write_path import write_transaction
 from tests.factory.test_tray_joins import (  # noqa: F401
     _edit_step,
     _page_file,
@@ -359,3 +363,83 @@ def test_two_edits_of_the_writers_in_a_row_each_answer_the_send_in_turn(
         factory_home=factory_home, capability=capability, page_id=page_id, text=SECOND, order=second, call="toolu-2",
     )
     assert _send(factory_home=factory_home, send_id=answer["send_id"]).answered_version == 3
+
+
+def _orphan(*, factory_home, page_id: str) -> None:
+    """Give the page a stored path no Library folder holds: a listed page's
+    path in its project's own folder, once a delete of the project took the
+    folder's row."""
+    path = "reports/Q4 review/Clock test.md"
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        page = session.get(LibraryPageRow, page_id)
+        page.path, page.path_key, page.file_origin = path, path_key(path=path), "folder"
+        session.add(page)
+
+
+def _unplaced_warnings(*, caplog) -> list[tuple[str, int]]:
+    """Each warning a tray join logged for the pages whose file it left out: its join and the count."""
+    return [
+        (record.join, record.count) for record in caplog.records
+        if record.name == tray_joins.__name__ and record.levelno == logging.WARNING
+        and getattr(record, "event", None) == "factory_tray_join_unplaced"
+    ]
+
+
+def test_an_edit_step_answers_its_pages_send_past_a_send_on_a_page_no_library_folder_holds(
+    *, factory_home, library_api, writer, caplog,
+):
+    """One prompt reads two sends: one on the writer's page, and one on a
+    page whose stored path no Library folder holds. The writer's Edit step on
+    its page's file answers that page's send with the kept edit. The other
+    page costs only its own file: its send stays read, and the step's join
+    logs one warning and goes on."""
+    page_id, capability = writer
+    other_id = write(db_uri=factory_home.db_uri, title="Clock test, part two").page_id
+    first = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    second = _typed_send(factory_home=factory_home, library_api=library_api, page_id=other_id)
+    prompt = f"{_prompt(answer=first)}\n{_prompt(answer=second)}"
+    hook(capability=capability, kind="UserPromptSubmit", prompt=prompt, prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    reads = [_send(factory_home=factory_home, send_id=answer["send_id"]) for answer in (first, second)]
+    assert [(stored.state, stored.reading_turn_index) for stored in reads] == [("read", 2), ("read", 2)]
+    _orphan(factory_home=factory_home, page_id=other_id)
+    path = _page_file(factory_home=factory_home, page_id=page_id)
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+
+    with caplog.at_level(logging.WARNING, logger=tray_joins.__name__):
+        _edit_step(capability=capability, path=path)
+
+    answered = [_send(factory_home=factory_home, send_id=answer["send_id"]) for answer in (first, second)]
+    assert [(stored.state, stored.answered_version) for stored in answered] == [("answered", 2), ("read", None)]
+    assert _unplaced_warnings(caplog=caplog) == [("edit_step", 1)]
+
+
+def test_a_turns_end_reads_a_send_on_a_page_no_library_folder_holds_and_answers_it_with_its_reply(
+    *, factory_home, library_api, writer, caplog,
+):
+    """A tool step folded the queued prompt into the running turn, and the
+    sidecar kept the writer's edit of the page's file, as in the test above
+    that answers with that edit. Then the page's stored path fits no Library
+    folder. The turn's end still reads the send and answers it with its
+    reply: only the edit's answer, which needs the page's file, is left out,
+    with one warning."""
+    page_id, capability = writer
+    answer = _working_send(factory_home=factory_home, library_api=library_api, page_id=page_id,
+                           capability=capability, at=datetime.now(UTC))
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    _ran(capability=capability, prompt_id="p-1", call="test")
+    _edit_step(capability=capability, path=_page_file(factory_home=factory_home, page_id=page_id))
+    _edit_the_file(factory_home=factory_home, page_id=page_id)
+    _orphan(factory_home=factory_home, page_id=page_id)
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "next_step"
+    ended = datetime.now(UTC) + timedelta(seconds=5)
+
+    with caplog.at_level(logging.WARNING, logger=tray_joins.__name__):
+        hook(capability=capability, kind="Stop", last_assistant_message="Rewrote it.", prompt_id="p-1",
+             received_at=ended)
+
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.read_at, stored.answered_version, stored.reply) == (
+        "answered", ended, None, "Rewrote it.",
+    )
+    assert _unplaced_warnings(caplog=caplog) == [("edit_tool_answer", 1)]
