@@ -39,6 +39,9 @@ REFUSAL_TEXT = {
     "too_large": "the artifact is too large",
 }
 _EXISTS_TEXT = "an artifact with this name already exists"
+#: Only a pass of this conversation retries: a scheduled run's next run, or a
+#: conversation moved to another project, may never retry it.
+_RETRY_TEXT = "It is saved when this conversation gets its next message."
 _SKIPPED_SHOWN = 10
 #: scratchpad-controller holds this key while a worker runs one of the
 #: conversation's jobs, on the Redis this server shares with it.
@@ -77,7 +80,7 @@ class AdoptOutcome:
             elif result.status == "exists" and result.dropped_writes:
                 lines.append(f"Not saved: {name} — {_EXISTS_TEXT}")
             elif result.status in ("deferred", "failed"):
-                lines.append(f"Not saved yet: {name} — will be saved before the next turn")
+                lines.append(f"{name} is not saved to the project yet. {_RETRY_TEXT}")
             elif result.status == "adopted" and result.skipped:
                 shown = ", ".join(_printable(path) for path in result.skipped[:_SKIPPED_SHOWN])
                 rest = len(result.skipped) - _SKIPPED_SHOWN
