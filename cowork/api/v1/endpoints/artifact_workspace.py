@@ -1152,7 +1152,7 @@ class CheckedAccess(NamedTuple):
 async def _checked_team_audience(
     access: ArtifactAccessRequest,
     *,
-    request: Request,
+    bearer_token: str,
     scope: TenantScope,
     principal: Principal | None,
     stored_rule: Callable[[], Awaitable[ArtifactRule]],
@@ -1194,7 +1194,8 @@ async def _checked_team_audience(
       id on the rule and refuses it on the next write.
 
     The caller's teams and permissions, and the org's members, are read with
-    the Authorization the gateway validated (cowork.principal.caller_bearer).
+    ``bearer_token``: the Authorization the gateway validated
+    (cowork.principal.caller_bearer), the route's or the turn's.
     ``principal`` is the route's get_principal dependency, so an override of
     it applies here too.
 
@@ -1202,7 +1203,6 @@ async def _checked_team_audience(
     is returned as it is: there are no teams or org members there, and
     artifact_audience.for_publisher keeps a rule that names them
     restricted to its owner."""
-    from cowork.principal import caller_bearer
     from cowork.services.artifact_access import FOREIGN_TEAM_REFUSAL, NOT_A_MEMBER_REFUSAL
     from cowork.services.mindshub_client import (
         PERMISSIONS_UNREACHABLE,
@@ -1213,8 +1213,8 @@ async def _checked_team_audience(
     from cowork.services.publish import ShareOrgRequired
     from cowork.services.skill_sharing import (
         default_team_as_org,
-        get_org_member_lookup,
         members_checked,
+        org_member_lookup,
         normalize_team_ids,
         normalize_user_ids,
         resolve_skill_viewer,
@@ -1236,7 +1236,7 @@ async def _checked_team_audience(
         rule = await stored_rule()
         if team_ids or (org_allowed and not rule.org_allowed):
             viewer = await resolve_skill_viewer(
-                scope=scope, principal=principal, bearer_token=caller_bearer(request)
+                scope=scope, principal=principal, bearer_token=bearer_token
             )
             # The org's default team has everyone in the org as members:
             # naming it is "Everyone at <org>", which is org_allowed.
@@ -1259,7 +1259,7 @@ async def _checked_team_audience(
                 # read would pass here and be refused by MindsHub only after
                 # the upload had made the save's emails and org flag live.
                 current = await read_mindshub_teams_now(
-                    bearer_token=caller_bearer(request),
+                    bearer_token=bearer_token,
                     org_id=scope.org_id or "",
                     user_id=scope.user_id or "",
                 )
@@ -1275,7 +1275,7 @@ async def _checked_team_audience(
                 # An admin's team they aren't in. Checked before the publish:
                 # MindsHub would refuse it only after the lambda had already
                 # made the save's emails and org flag live.
-                org_teams = await org_team_ids(bearer_token=caller_bearer(request))
+                org_teams = await org_team_ids(bearer_token=bearer_token)
                 if org_teams is None:
                     raise MindsHubUnreachable(TEAMS_UNREACHABLE)
                 foreign = [t for t in outside if t not in org_teams]
@@ -1289,7 +1289,7 @@ async def _checked_team_audience(
             me = (scope.user_id or "").lower()
             asked = [u for u in user_ids if u != me]
             members = await members_checked(
-                await get_org_member_lookup(request),
+                org_member_lookup(bearer_token),
                 added=[u for u in asked if u not in stored_people],
                 kept=[u for u in asked if u in stored_people],
                 refusal=NOT_A_MEMBER_REFUSAL,
@@ -1584,6 +1584,25 @@ async def set_artifact_access(
     shared URL survives the change. This is the same call autopublish makes on
     every turn, with the owner's selection in place of the first-publish default.
     """
+    return await save_artifact_access(
+        scope, project_ref, artifact_id, body.access,
+        principal=principal, bearer_token=caller_bearer(request),
+    )
+
+
+async def save_artifact_access(
+    scope: TenantScope,
+    project_ref: str,
+    artifact_id: str,
+    access: ArtifactAccessRequest,
+    *,
+    principal: Principal | None,
+    bearer_token: str,
+):
+    """The Share dialog's save, for its route and for the agent's
+    share_artifact tool (cowork.services.agent_share): the same checks, the
+    same publish, the same refusals as HTTPExceptions. ``bearer_token`` is the
+    caller's validated Authorization, which MindsHub's reads act as."""
     await require_product_permission(scope, "artifact.manage")
     source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
@@ -1599,7 +1618,6 @@ async def set_artifact_access(
 
     # "Notify people" belongs to this save alone: read here and passed on its
     # own, so it is never stored with the access a later re-publish reads.
-    access = body.access
     try:
         notify = share_notify(access.notify)
     except ValueError as exc:
@@ -1621,14 +1639,14 @@ async def set_artifact_access(
         # its rule between the check's read and this publish, which plans
         # against the rule the check read rather than reading it again.
         checked = await _checked_team_audience(
-            access, request=request, scope=scope, principal=principal, stored_rule=stored_rule
+            access, bearer_token=bearer_token, scope=scope, principal=principal, stored_rule=stored_rule
         )
         return checked.access, checked.stored
 
     return await _publish_live(
         scope, source, folder, artifact_id,
         plan=plan, notify=notify or None, owner_save=True, principal=principal,
-        failure_log="Could not change access for artifact %s", bearer_token=caller_bearer(request),
+        failure_log="Could not change access for artifact %s", bearer_token=bearer_token,
     )
 
 
