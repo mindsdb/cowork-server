@@ -27,7 +27,7 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schedule_lifecycle import ScheduleEvent, apply
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, ScheduleConflict, ScheduleEvent, account_missing, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
@@ -595,21 +595,18 @@ async def _renew_lease(run_id: UUID, *, schedule_id: UUID, lost: asyncio.Event |
 
 def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTurn:
     schedule = ScheduleService(session).get_schedule(schedule_id)
-    # A scheduled run has no request, so it derives its tenant identity from
-    # the schedule row (see _principal_for_schedule). None in local mode.
-    try:
-        principal = _principal_for_schedule(schedule)
-    except MissingTenantScopeError:
-        # A corrupt row (NULL org in org mode) can never resolve an
-        # identity, so it can never run. Disable it, else the unadvanced
-        # next_run_at keeps the slot due and every poll re-fires the same
-        # failure. The re-raise records the run as failed.
+    if account_missing(schedule):
+        # It can never run. Switch it off, else the unadvanced next_run_at
+        # keeps the slot due and every poll re-fires the same failure. The
+        # raise records the run as failed, with the reason.
         schedule.enabled = False
         session.add(schedule)
         session.commit()
-        raise
+        raise ScheduleConflict(ACCOUNT_MISSING)
     return _ScheduledTurn(
-        principal=principal,
+        # A scheduled run has no request, so it derives its tenant identity
+        # from the schedule row. None in local mode.
+        principal=_principal_for_schedule(schedule),
         title=schedule.title,
         prompt=schedule.prompt,
         model=schedule.model,
@@ -891,6 +888,7 @@ async def _execute_schedule(
     trial = trigger == RunTrigger.trial
     from cowork.handlers.responses import ResponsesHandler
     from cowork.schemas.responses import ResponsesRequest
+    from cowork.services.model_list_refresh import refresh_saved_model_list_if_stale
     from cowork.services.product_permissions import (
         ProductPermissionUnavailable,
         report_permission_unavailable,
@@ -967,6 +965,8 @@ async def _execute_schedule(
         scheduled = await run_db(partial(_read_schedule, schedule_id=schedule_id), scope=SYSTEM_SCOPE)
 
         await require_product_permission(scope_from_principal(scheduled.principal), "product.execute")
+        # Nobody picked this run's model: resolve it against a fresh model list (zero data retention, rules).
+        await refresh_saved_model_list_if_stale(scope_from_principal(scheduled.principal))
 
         conversation_id = await run_db(
             partial(_link_conversation, run_id=run_id, scheduled=scheduled, conversation_id=conversation_id),
@@ -1185,6 +1185,8 @@ async def _execute_schedule(
         }.get(outcome, _UNCERTAIN_ERROR)
         if end is not None and end.error:
             error = end.error
+        elif isinstance(exc, ScheduleConflict):
+            error = str(exc)
         # A run that raised consumes its cron slot like one that failed inside
         # its turn. Left due, the next poll starts it again, and a failure that
         # repeats (a timeout, a revoked permission) re-fires every poll. A busy
@@ -1320,9 +1322,16 @@ def _push_run_ending(
         scheduled_run_ended(
             org_id=principal.org_id, user_id=principal.user_id, schedule_name=scheduled.title,
             conversation_id=str(conversation_id) if conversation_id else None, succeeded=succeeded,
+            zdr=_turn_zdr(conversation_id),
         )
     except Exception:
         logger.warning("Could not push a scheduled run's ending", exc_info=True, extra={"event": "push_schedule_failed"})
+
+
+def _turn_zdr(conversation_id: UUID | None):
+    """The ZDR state the run's turn read at its start (TurnLifecycle.zdr); None without one."""
+    handle = registry.get(str(conversation_id)) if conversation_id else None
+    return getattr(getattr(handle, "lifecycle", None), "zdr", None)
 
 
 def _teams_delivery_owed(deliver_to_teams: bool) -> str | None:
