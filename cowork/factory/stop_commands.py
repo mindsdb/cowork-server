@@ -90,7 +90,8 @@ _STATE = col(FactorySessionRow.projection)["state"].as_string()
 _ELIGIBLE = ("working", "needs_you", "limit_reached", "waiting_outside", "idle")
 _UNAUTHORIZED = ("claimed", "force_claimed")
 _WATCHABLE = ("dispatched", "force_offered", "forced")
-_PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED)
+# A wrap-up waiting for its turn's end, or for work outside its turn, keeps desktop main's ready poll going.
+_PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED, "awaiting_turn_end", "pending_outside")
 # Only a reservation that has never authorized a write can expire safely.
 _CLAIM_TIMEOUT = timedelta(minutes=1)
 
@@ -143,10 +144,11 @@ def _append(session: Session, record: FactorySessionRow, data: StopRequestedData
 
 
 def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequest | None, ready_only: bool,
-           at: datetime) -> tuple[StopCommand | None, bool]:
+               at: datetime, how: StopHow = "now") -> tuple[StopCommand | None, bool]:
     row = SessionProjection.model_validate(record.projection)
     attempt = row.stop_attempt
     force = request is not None and request.force
+    how = request.how if request is not None else how
     changed = False
     if row.awaiting_engine_cancel:
         # The engine accepted cancellation of this turn. Its event may arrive
@@ -160,14 +162,16 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         if row.harness != "claude_code" or attempt is None or attempt.phase != "force_offered":
             return None, False
     elif not ready_only:
-        if row.state not in _ELIGIBLE and not (row.state == "stopping" and request):
+        if row.state not in _ELIGIBLE and not (row.state == "stopping" and request and how == "now"):
             return None, False
-        if attempt is not None and not (
-            request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
+        # Stop now replaces a Stop's wrap-up; a second Stop, or a Stop over Stop now, changes nothing.
+        replaces_wrap_up = attempt is not None and attempt.how == "wrap_up" and how == "now"
+        if attempt is not None and not replaces_wrap_up and not (
+            how == "now" and request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
         ):
             return None, False
         row = _append(session, record, StopRequestedData(
-            attempt_id=attempt.id if attempt else str(uuid4()),
+            attempt_id=attempt.id if attempt and not replaces_wrap_up else str(uuid4()), how=how,
             interrupt_pending=bool(request and request.interrupt_pending),
         ), at=at)
         attempt = row.stop_attempt
@@ -177,17 +181,19 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
     # A records delete leaves idle a row whose agent may still run the turn it was in
     # (``SessionProjection.deleted_turn_index``), so that agent gets its key, as a Working one does.
     if row.state in {"idle", "waiting_outside"} and row.deleted_turn_index is None:
-        _append(session, record, StoppedData(attempt_id=attempt.id, how="now"), deferred=attempt.deferred, at=at)
+        # An idle agent stops with nothing typed, and keeps the note it wrote last.
+        _append(session, record, StoppedData(attempt_id=attempt.id, how=attempt.how), deferred=attempt.deferred, at=at)
         return None, True
     _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="force_claimed" if force else "claimed"),
             deferred=attempt.deferred, at=at)
-    return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, force=force,
+    return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how, force=force,
                        turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
                        # An Anton turn's id is its run_id, which its cancel names.
                        engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None), True
 
 
-def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False) -> StopBatch:
+def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False,
+                  how: StopHow = "now") -> StopBatch:
     """A bulk click enumerates every agent of this owner, including coordinators without work items.
 
     A repeated click cannot claim a key twice. Ready polling only takes a write lock when there is work.
@@ -212,14 +218,17 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
             raise NoSuchAgent
         at = datetime.now(UTC)
         for record in rows:
-            command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at)
+            command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how)
             changed |= updated
             if command:
                 commands.append(command)
         batch = _batch(session, owner, commands, ready_only=ready_only)
     if changed:
         notifier_for(db_uri=db_uri).publish()
-    return batch
+    # An engine agent has no terminal, so the sidecar gives it its wrap-up text once the claim has committed.
+    from cowork.factory.engine_wrap_up import deliver_engine_wrap_ups
+
+    return deliver_engine_wrap_ups(db_uri=db_uri, owner=owner, batch=batch)
 
 
 def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> None:

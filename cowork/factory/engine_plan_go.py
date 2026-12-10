@@ -17,7 +17,7 @@ import threading
 import time
 import weakref
 from datetime import UTC, datetime
-from typing import NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from pydantic import ValidationError
 from sqlmodel import Session, col, select
@@ -53,6 +53,10 @@ def _sender_lock(session_id: str) -> threading.RLock:
     lock and the Factory write lock, so no caller of a sender holds either one."""
     with _sender_locks_guard:
         return _sender_locks.setdefault(session_id, threading.RLock())
+
+
+if TYPE_CHECKING:
+    from cowork.coding.service import CodingService
 
 
 class ModeTurns(Protocol):
@@ -280,7 +284,7 @@ def log_build_turn_failure(*, session_id: str, error: Exception) -> None:
                    extra={"session_id": session_id, "error_type": type(error).__name__})
 
 
-def _desktop_credentials() -> EngineCredentials:
+def desktop_credentials() -> EngineCredentials:
     """The credentials a Code turn the desktop starts runs with, as a Factory start reads them."""
     from cowork.api.v1.endpoints.coding import engine_credentials
     from cowork.common.settings.user_settings import get_user_settings
@@ -302,10 +306,10 @@ def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:
     A move that Code refuses for a moment, while a reservation holds the task or because the task just changed, is
     tried again after each of the _REFUSED_MOVE_WAITS: an idle writer has no turn whose end would try again soon.
     """
-    service = _desktop_code_service(db_uri=db_uri)
+    service = desktop_code_service(db_uri=db_uri)
     if service is None:
         return
-    credentials = _desktop_credentials()
+    credentials = desktop_credentials()
     for wait in (*_REFUSED_MOVE_WAITS, None):
         try:
             reconcile_writer(db_uri=db_uri, session_id=session_id, service=service, credentials=credentials)
@@ -320,15 +324,16 @@ def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:
         time.sleep(wait)
 
 
-def _desktop_code_service(*, db_uri: str) -> ModeTurns | None:
+def desktop_code_service(*, db_uri: str, start: bool = True) -> "CodingService | None":
     """The desktop's own Code service, when this process serves the desktop's Factory store and that service writes
-    to it. None for an org deployment's store, whose writers this process doesn't run."""
+    to it. None for an org deployment's store, whose writers this process doesn't run, and, unless ``start``, None
+    when this process hasn't started Code."""
     if not serves_desktop_store(db_uri=db_uri):
         return None
-    from cowork.coding.service import get_coding_service
+    from cowork.coding.service import get_coding_service, running_coding_service
 
-    service = get_coding_service()
-    return service if service.factory_db_uri == db_uri else None
+    service = get_coding_service() if start else running_coding_service()
+    return service if service is not None and service.factory_db_uri == db_uri else None
 
 
 def writers_with_plans(*, db_uri: str) -> list[str]:
@@ -351,13 +356,13 @@ def send_due_build_turns(*, db_uri: str) -> None:
     revised in that turn is held here. Every push runs the sweep again, and a task that already matches its plan,
     still runs or is gone changes nothing.
     """
-    service = _desktop_code_service(db_uri=db_uri)
+    service = desktop_code_service(db_uri=db_uri)
     if service is None:
         return
     session_ids = writers_with_plans(db_uri=db_uri)
     if not session_ids:
         return
-    credentials = _desktop_credentials()
+    credentials = desktop_credentials()
     for session_id in session_ids:
         try:
             reconcile_writer(db_uri=db_uri, session_id=session_id, service=service, credentials=credentials)

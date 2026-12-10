@@ -52,7 +52,7 @@ from cowork.factory.contract import (
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.stop_commands import (
-    NoSuchAgent, StaleObservation, StopBatch, StopObservation, StopRequest, observe_stop, request_stops,
+    NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation, StopRequest, observe_stop, request_stops,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
@@ -305,8 +305,10 @@ def stop_agent(body: StopRequest, db_uri: RegistrationStore) -> StopBatch:
 
 
 @router.post(factory_route(STOP_ALL_NOW_PATH))
-def stop_all_agents(db_uri: RegistrationStore) -> StopBatch:
-    return request_stops(db_uri=db_uri, owner=_owner())
+def stop_all_agents(db_uri: RegistrationStore, body: StopAllRequest | None = None) -> StopBatch:
+    """Stop all. An empty body is Stop now's stop-everyone-now call; ``{"how": "wrap_up"}`` is the dialog's main
+    button, which has every listed agent write its note, then stop."""
+    return request_stops(db_uri=db_uri, owner=_owner(), how=body.how if body is not None else "now")
 
 
 @router.post(factory_route(STOP_READY_PATH))

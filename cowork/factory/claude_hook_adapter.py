@@ -13,10 +13,12 @@ from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionChanges, PermissionWait
 from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
-from cowork.factory.contract import SESSION_ID_PATTERN
+from cowork.factory.contract import SESSION_ID_PATTERN, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.measurement_boundaries import last_turn_index, recorded_boundary
-from cowork.factory.models import AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission
+from cowork.factory.models import (
+    AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission, FactorySessionRow,
+)
 from cowork.factory.prompt_origins import consume_terminal_spans
 from cowork.factory.resume_effort import observe_stop_effort
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -28,6 +30,14 @@ from cowork.factory.write_path import write_transaction, writer_lock
 if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
 
+
+
+def _wrap_up_typed(*, db: Session, session_id: str) -> bool:
+    """Whether desktop main holds or used the grant to type Stop's text into this agent: only then is a prompt
+    with that exact text the wrap-up's turn, never text the user typed on their own."""
+    stored = db.get(FactorySessionRow, session_id)
+    attempt = (stored.projection.get("stop_attempt") if stored is not None else None) or {}
+    return attempt.get("how") == "wrap_up" and attempt.get("phase") in {"claimed", "authorized", "dispatched"}
 
 def _ended_by_agent_list(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
     """Whether the agent list stored this turn's end during this launch."""
@@ -385,6 +395,8 @@ def _store_in_transaction(
             )).first()
             if start is not None and start == payload.prompt:
                 opened_by = "start_line"
+            elif payload.prompt == WRAP_UP_TEXT and _wrap_up_typed(db=db, session_id=session_id):
+                opened_by = "wrap_up"
             state.turn_index += 1
             turn_index = state.turn_index
         event = map_observation(hook, turn_index=turn_index, opened_by=opened_by)

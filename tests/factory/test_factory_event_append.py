@@ -333,7 +333,8 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         notification_type="quota_auto_resume_disabled")),
     ev.StopRequested(**SESSION, source="window", data=ev.StopRequestedData(attempt_id="s")),
     ev.StopUpdated(**SESSION, source="window", data=ev.StopUpdatedData(attempt_id="s", outcome="claimed")),
-    ev.Stopped(**SESSION, source="window", data=ev.StoppedData(attempt_id="s", how="now")),
+    ev.Stopped(**SESSION, source="sidecar", data=ev.StoppedData(attempt_id="w", how="wrap_up", wrote_note=True)),
+    ev.ResumeCardWritten(**SESSION, data=ev.ResumeCardWrittenData(page_id="pg_1", version=2)),
     ev.WaitingUser(**SESSION, source="hook"),
     ev.WaitingOutside(**SESSION, source="mcp", data=ev.WaitingOutsideData(
         reason="waiting for checks", until=datetime(2026, 12, 3, tzinfo=UTC))),

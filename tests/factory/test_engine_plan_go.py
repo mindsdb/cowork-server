@@ -1127,7 +1127,7 @@ async def test_the_sweep_moves_only_the_desktops_own_code_tasks(caller, factory_
         return CREDS
 
     monkeypatch.setattr(coding_service, "get_coding_service", code_service)
-    monkeypatch.setattr(engine_plan_go, "_desktop_credentials", credentials)
+    monkeypatch.setattr(engine_plan_go, "desktop_credentials", credentials)
     with caplog.at_level(logging.WARNING):
         # A Code service that keeps another Factory store reads no task and no key for this one, from the sweep or
         # from a route's reconcile.
@@ -1155,7 +1155,7 @@ async def test_the_sweep_passes_over_a_writer_whose_code_task_was_deleted(
 
     monkeypatch.setattr(coding_service, "get_coding_service",
                         lambda: SimpleNamespace(factory_db_uri=writer.db_uri, get_session=deleted))
-    monkeypatch.setattr(engine_plan_go, "_desktop_credentials", lambda: CREDS)
+    monkeypatch.setattr(engine_plan_go, "desktop_credentials", lambda: CREDS)
     with caplog.at_level(logging.WARNING):
         send_due_build_turns(db_uri=writer.db_uri)
     # The hold and the send each looked for the task, and neither had anything to move.

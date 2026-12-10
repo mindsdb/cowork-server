@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
+from cowork.factory import session_wrap_up
 from cowork.factory.contract import StopHow
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.models import FactoryEventRow
@@ -20,8 +21,8 @@ StopPhase = Literal[
     # A Stop's wrap-up (cowork.factory.session_wrap_up). ``pending_outside``: the agent waits outside its turn on
     # background tasks, crons or a set wait. ``awaiting_turn_end``: its running turn hasn't ended, so nothing is
     # typed yet. ``ready`` to ``dispatched`` then grant and record the one typing of WRAP_UP_TEXT, as for a key.
-    # ``wrap_up_running``: the turn that text opened runs.
-    "pending_outside", "awaiting_turn_end", "wrap_up_running",
+    # ``wrap_up_running``: the turn that text opened runs. ``wrap_up_done``: it ended, and ``stopped`` follows.
+    "pending_outside", "awaiting_turn_end", "wrap_up_running", "wrap_up_done",
 ]
 
 
@@ -95,11 +96,15 @@ def forget_stop(row: SessionProjection, attempt: StopAttempt, *, line: str | Non
 
 
 def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
-    if event.source not in {"window", "sidecar"} or event.data.get("how") != "now":
+    how = event.data.get("how")
+    if event.source not in {"window", "sidecar"} or how not in {"now", "wrap_up"}:
         return row
     attempt_id = event.data.get("attempt_id")
     if not isinstance(attempt_id, str) or not attempt_id:
         return row
+    if row.stop_attempt is not None and row.stop_attempt.how == "wrap_up" and how == "now" and row.stop_attempt.id != attempt_id:
+        # Stop now during a Stop's wrap-up replaces it.
+        row = session_wrap_up.replace_for_stop_now(row)
     if row.stop_attempt is not None:
         if (event.data.get("interrupt_pending") is True and row.stop_attempt.id == attempt_id
                 and row.stop_attempt.phase in {"pending_ask", "pending_tool"}):
@@ -107,6 +112,14 @@ def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjec
         return row
     if row.state not in {"working", "idle", "waiting_outside", "needs_you", "limit_reached", "stopping"}:
         return row
+    if how == "wrap_up":
+        if row.state == "stopping":
+            return row
+        attempt = StopAttempt(
+            id=attempt_id, how="wrap_up", phase="awaiting_turn_end", turn_index=row.stop_turn_index,
+            harness_session_id=row.harness_session_id, requested_at=event.at, deferred=True,
+        )
+        return session_wrap_up.request(row, event, attempt)
     phase: StopPhase = {"needs_you": "pending_ask", "limit_reached": "pending_limit"}.get(row.state, "ready")
     attempt = StopAttempt(
         id=attempt_id, phase=phase, turn_index=row.stop_turn_index, harness_session_id=row.harness_session_id,
@@ -118,6 +131,8 @@ def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjec
 def _feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> SessionProjection:
     if event.source not in {"window", "sidecar"}:
         return row
+    if attempt.how == "wrap_up":
+        return session_wrap_up.feedback(row, event, attempt) if attempt == row.stop_attempt else row
     if event.kind == "stopped":
         if attempt.phase not in _DELIVERED and row.state not in {"idle", "waiting_outside"}:
             return row
@@ -252,6 +267,8 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
     if event.kind in {"stop.updated", "stopped"}:
         attempt = current.stop_by_id(event.data.get("attempt_id"))
         return _feedback(row=current, event=event, attempt=attempt) if attempt else reduced
+    if current.stop_attempt is not None and current.stop_attempt.how == "wrap_up":
+        return session_wrap_up.follow(current=current, reduced=reduced, event=event, attempt=current.stop_attempt)
     if event.kind == "conversation.started" and reduced.conversation_count != current.conversation_count:
         changes = {"past_stops": {}}
         if current.stop_attempt:

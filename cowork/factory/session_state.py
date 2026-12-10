@@ -806,7 +806,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return _failed(row, event)
         # A Codex tab always runs on the user's own sign-in, so its limit is a wait like Claude's own login.
         own_sign_in = row.harness == "codex_tab" or row.pick.launch_mode == "own_login"
-        if own_sign_in and row.state == "working" and not row.blocking_asks:
+        # A Stop's wrap-up keeps its row Stopping while a turn runs, and a limit pauses that turn too.
+        if own_sign_in and row.state in {"working", "stopping"} and not row.blocking_asks:
             args = LineArguments(until=data.get("resets_at"))
             return _transition(row, "limit_reached", "limit_reached", event.at, args=args)
     if kind == "limit.resumed" and source == "hook" and row.state == "limit_reached":

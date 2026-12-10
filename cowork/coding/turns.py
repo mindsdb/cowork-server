@@ -228,7 +228,8 @@ class TurnExecutor:
             if factory_input and self._factory_db_uri:
                 save_engine_input(db_uri=self._factory_db_uri, session_id=session_id, submission=factory_input,
                                   turn_id=turn_id, prompt=prompt)
-            cancel_requested, pending_steers = self._activate_turn(session, turn_id, compaction=compaction)
+            cancel_requested, pending_steers = self._activate_turn(session, turn_id, compaction=compaction,
+                                                                   factory_input=factory_input)
             if cancel_requested:
                 engine_session.cancel(turn_id)
             else:
@@ -343,6 +344,7 @@ class TurnExecutor:
         session: CodingSession,
         turn_id: str,
         *, compaction: bool,
+        factory_input: EngineSubmission | None,
     ) -> tuple[bool, list[tuple[str, tuple[EngineInputReference, ...], EngineSubmission | None]]]:
         def activate(current: CodingSession) -> None:
             record_active_turn(current, turn_id)
@@ -357,9 +359,12 @@ class TurnExecutor:
             if session.factory_owned:
                 # Some engines return the turn ID without sending turn/started.
                 # Stop now must see the same ID that cancel() will validate.
+                data: dict[str, str] = {"command": "compact"} if compaction else {}
+                if factory_input and factory_input.wrap_up_attempt_id:
+                    # Factory reads this turn as a Stop's wrap-up (cowork.factory.engine_event_map).
+                    data["factory_wrap_up_attempt"] = factory_input.wrap_up_attempt_id
                 self._store.append_event(session.id, CodingEvent(
-                    type=EventType.session, title="Agent started", phase="started", turn_id=turn_id,
-                    data={"command": "compact"} if compaction else {},
+                    type=EventType.session, title="Agent started", phase="started", turn_id=turn_id, data=data,
                 ), activate)
             else:
                 self._store.update_session(session.id, activate)
