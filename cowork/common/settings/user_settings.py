@@ -435,7 +435,7 @@ ORG = _OrgScoped()
 class _OperatorPinned:
     """Annotated marker: the operator sets this for the whole deployment (the
     model, its endpoint, memory and cost, and how the agent acts: act_first,
-    proactive_dashboards, inline_visuals), so a personal partition reads and
+    proactive_dashboards, inline_visuals, proactive_mode), so a personal partition reads and
     writes it on the global row and never keeps a row of its own. SecretStr
     credentials are pinned regardless. Read by setting_is_operator_pinned."""
 
@@ -959,6 +959,17 @@ class UserSettings(Settings):
         description=(
             "Let the agent draw charts, diagrams and small interactive pages inside its "
             "replies. Turn off to keep replies to text, tables and full artifacts."
+        ),
+    )
+    # ENG-5349: "Suggest next steps". anton ends real work with one short offer
+    # of the obvious next step and steers a new person toward making something.
+    # Off in standalone anton; on here, where the Cowork chat is the product.
+    proactive_mode: Annotated[bool, PINNED] = Field(
+        default=True,
+        title="Suggest next steps",
+        description=(
+            "After real work, the agent may end with one short idea for what to do "
+            "next, such as sending a report or keeping a dashboard updated."
         ),
     )
     # One switch for every call to Jev on MindsHub: the route gate (jev_route)
@@ -1771,7 +1782,7 @@ def setting_is_operator_pinned(key: str) -> bool:
     """True for a key the operator sets for the whole deployment: the model and
     provider choices, their endpoints and credentials, memory, the per-turn
     budgets and the switch that applies them, and how the agent acts
-    (act_first, proactive_dashboards, inline_visuals).
+    (act_first, proactive_dashboards, inline_visuals, proactive_mode).
     SecretStr credentials are pinned structurally; other fields iff
     tagged with the PINNED marker. A personal partition resolves these from the
     global row, then the environment, and ignores a row of its own

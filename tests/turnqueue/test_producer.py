@@ -3558,3 +3558,60 @@ async def test_the_job_carries_the_inline_visuals_setting(monkeypatch, enabled, 
         conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
 
     assert json.loads(fake.added[0][1]["payload"])["params"]["inline_visuals"] is expected
+
+
+@pytest.mark.parametrize("enabled, expected", [(True, True), (False, False), (None, True)])
+async def test_the_job_carries_the_suggest_next_steps_setting(monkeypatch, enabled, expected):
+    """ENG-5349: proactive mode rides every turn, on unless the setting is off."""
+    from cowork.common.settings import user_settings
+
+    extra = {} if enabled is None else {"proactive_mode": enabled}
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="", **extra),
+    )
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    assert json.loads(fake.added[0][1]["payload"])["params"]["proactive_mode"] is expected
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_the_job_carries_where_the_person_is_only_with_suggestions_on(monkeypatch, enabled):
+    """ENG-5349: with "Suggest next steps" on, the pod hears what the person has
+    done so far; off, nothing is read or sent."""
+    from cowork.common.settings import user_settings
+
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id="",
+                                      proactive_mode=enabled),
+    )
+    calls = []
+
+    async def fake_progress(scope, conversation_id, *, connectors_total=None, plan=None):
+        calls.append((conversation_id, connectors_total, plan))
+        return {"artifacts_total": 0, "schedules_total": 0, "connectors_total": connectors_total}
+
+    monkeypatch.setattr(prod, "user_progress", fake_progress)
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    if enabled:
+        assert calls == [("conv-1", 0, None)]
+        assert params["user_progress"] == {"artifacts_total": 0, "schedules_total": 0, "connectors_total": 0}
+    else:
+        assert calls == [] and "user_progress" not in params
+
+
+def test_a_connection_block_counts_its_connections():
+    assert prod._connection_count({"connections": [{}, {}]}) == 2
+    for empty in (None, {}, {"connections": None}, {"connections": "x"}, []):
+        assert prod._connection_count(empty) == 0
