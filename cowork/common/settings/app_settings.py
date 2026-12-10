@@ -1818,9 +1818,12 @@ class AppSettings(Settings):
 
     # For an eval run far from the gateway, where the gate's own decision budget
     # measures the network rather than the gate. Unset keeps the gate's own budget.
+    # Capped so the gate's raised total stays far inside the turn index's
+    # STALE_START_WINDOW_SECONDS, past which a slow start is admitted at a stale number.
     gate_first_event_seconds: float | None = Field(
         default=None,
         gt=0,
+        le=60,
         allow_inf_nan=False,
         validation_alias=AliasChoices("COWORK_GATE_FIRST_EVENT_SECONDS"),
         description=(
