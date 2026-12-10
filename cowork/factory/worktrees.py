@@ -31,7 +31,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,8 +83,9 @@ from cowork.factory.work_item_repositories import (
 )
 from cowork.factory.work_items import WorkItemNotFound, get_work_item
 from cowork.factory.worktree_cleanup import WorktreeRemovals, prune_workspace_parent
+from cowork.factory.worktree_folder_settings import folder_at_start
 from cowork.factory.worktree_roots import (
-    WorktreeFolderError, legacy_root, prepare_managed_root, private_folders, verified_managed_root,
+    WorktreeFolderError, legacy_root, managed_directory, prepare_managed_root, private_folders, verified_managed_root,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.project_repositories import ProjectRepositoryService
@@ -133,6 +134,14 @@ class WorktreeRefused(Exception):
         super().__init__(f"{code}: {message or git}")
         self.code = code
         self.git = git
+
+
+class WorktreeLocationUnavailable(WorktreeRefused, OSError):
+    """A filesystem refusal whose root identifies the setting responsible for a new launch."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__("checkout_failed", "The recorded worktrees folder is unavailable")
+        self.root = root
 
 
 class WorktreeNotFound(LookupError):
@@ -366,20 +375,22 @@ def _manager(root: Path | None = None) -> WorkspaceManager:
                 manager = _managers[root] = WorkspaceManager(root, git=_FactoryGit(), pending_removals=queue)
             return manager
     except WorktreeFolderError as error:
-        raise WorktreeRefused("checkout_failed", "The recorded worktrees folder is unavailable") from error
+        raise WorktreeLocationUnavailable(root) from error
 
 
 def _private_folders(root: Path, *parts: str) -> None:
     try:
         private_folders(root, *parts)
     except WorktreeFolderError as error:
-        raise OSError("The Factory working folder is unavailable") from error
+        raise WorktreeLocationUnavailable(root) from error
 
 
-def _new_root(*, db_uri: str, owner: str, project_id: str) -> Path:
-    from cowork.factory.worktree_folder_settings import effective_root
-
-    return effective_root(db_uri=db_uri, owner=owner, project_id=project_id)
+def verify_session_parent(root: Path, key: str) -> None:
+    try:
+        with managed_directory(root, "workspaces", key, create=False):
+            pass
+    except WorktreeFolderError as error:
+        raise WorktreeLocationUnavailable(root) from error
 
 
 @contextmanager
@@ -949,14 +960,14 @@ def prepare_worktrees(
             db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, environment=environment,
             deadline=deadline,
         )
-    with session_worktree_lock(session_id):
+    with session_worktree_lock(session_id), ExitStack() as preparation:
         item = get_work_item(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id)
         with read_transaction(db_uri=db_uri) as session:
             if session.exec(select(FactoryBranchLease.worktree_id).where(FactoryBranchLease.session_id == session_id)).first():
                 raise WorktreeRefused("checkout_failed", "The session already prepared a branch workspace")
             existing = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
             project = _project(session, project_id=item.project_id)
-        root = _new_root(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id)
+        root = preparation.enter_context(folder_at_start(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id))
         if existing:
             if any(row.work_item_id != _row_number(item) for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
@@ -1079,12 +1090,12 @@ def _prepare_coordinator(
 ) -> PreparedFolders:
     """A worktree of each of the project's repositories with a remote at its default branch, else its plain folders
     or a private folder."""
-    with session_worktree_lock(session_id):
+    with session_worktree_lock(session_id), ExitStack() as preparation:
         project_id = _coordinator_project_id(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id)
         with read_transaction(db_uri=db_uri) as session:
             existing = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
             project = _project(session, project_id=project_id)
-        root = _new_root(db_uri=db_uri, owner=owner_user_id, project_id=project_id)
+        root = preparation.enter_context(folder_at_start(db_uri=db_uri, owner=owner_user_id, project_id=project_id))
         if existing:
             if any(row.work_item_id is not None or row.project_id != project_id for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)

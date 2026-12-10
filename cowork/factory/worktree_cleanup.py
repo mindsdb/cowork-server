@@ -13,8 +13,16 @@ from pathlib import Path
 
 from cowork.coding.contracts import WorkspaceCleanupStatus
 from cowork.common.paths import (
-    PinnedDir, dir_atomic_write, dir_exists, dir_lstat, dir_rename, dir_rmdir, dir_rmtree, dir_scandir,
-    dir_unlink, open_pinned_child,
+    PinnedDir,
+    dir_atomic_write,
+    dir_exists,
+    dir_lstat,
+    dir_rename,
+    dir_rmdir,
+    dir_rmtree,
+    dir_scandir,
+    dir_unlink,
+    open_pinned_child,
 )
 from cowork.factory.worktree_roots import WorktreeFolderError, managed_directory
 

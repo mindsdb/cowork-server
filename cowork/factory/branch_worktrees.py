@@ -452,6 +452,7 @@ def _registered_paths(*, manager: WorkspaceManager, source: Path, branch: str) -
 def verify_folder(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str) -> Path:
     if not row.resource_id or not row.source_path:
         raise wt.WorktreeRefused("checkout_failed", "Incomplete branch worktree")
+    wt.verify_session_parent(manager.root, row.session_id)
     expected = wt._workspaces_root(manager.root) / row.session_id / row.resource_id
     actual = Path(row.path)
     if actual.resolve() != expected or not actual.is_dir() or row.removed_at:
@@ -597,7 +598,7 @@ def _compensate(*, made: list[Checkout]) -> None:
 def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow_agent: FlowAgent, part_label: str | None,
             ask_id: str, opened_seq: int, expected: str | None, environment: dict[str, str], retry_setup: bool) -> wt.PreparedFolders:
     deadline = wt._setup_deadline()
-    with wt.session_worktree_lock(session_id):
+    with wt.session_worktree_lock(session_id), ExitStack() as preparation:
         with branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
             with read_transaction(db_uri=db_uri) as session:
                 item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
@@ -628,7 +629,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                 if held.holder_busy or (held.holder_session_id != expected and not leases):
                     raise _held(held, "holder_changed")
                 session.expunge_all()
-            root = wt._new_root(db_uri=db_uri, owner=owner, project_id=item.project_id)
+            root = preparation.enter_context(wt.folder_at_start(db_uri=db_uri, owner=owner, project_id=item.project_id))
             resources = wt._repositories(code)
             made: list[Checkout] = []
             ordered: list[Checkout] = []

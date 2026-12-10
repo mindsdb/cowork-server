@@ -1,5 +1,7 @@
 """The folders a person chooses for new Factory worktrees on this computer."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -11,7 +13,14 @@ from sqlmodel import Session, select
 from cowork.coding.engines.codex_config import within
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.models import FactoryProjectWorktreeFolder
-from cowork.factory.worktree_roots import FACTORY_FOLDER, WorktreeFolderError, checked_pick, legacy_root, validate_pick
+from cowork.factory.worktree_roots import (
+    FACTORY_FOLDER,
+    WorktreeFolderError,
+    check_existing_manager_dirs,
+    checked_pick,
+    legacy_root,
+    validate_pick,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.setting import Setting
 from cowork.services.projects import ProjectService
@@ -101,9 +110,24 @@ def save_setting(*, db_uri: str, owner: str, project: UUID | None, folder: str |
         return _settings(session, owner, project)
 
 
-def effective_root(*, db_uri: str, owner: str, project_id: str | None) -> Path:
-    """Choose a manager root for a new worktree. Legacy Factory project names have no Project override."""
+def _unavailable(override: bool):
     from cowork.factory.worktrees import WorktreeRefused
+
+    if override:
+        return WorktreeRefused(
+            "worktrees_folder_project_unavailable",
+            "This project’s worktrees folder is missing or can’t hold worktrees. Choose another in Project settings.",
+        )
+    return WorktreeRefused(
+        "worktrees_folder_default_unavailable",
+        "Your worktrees folder is missing or can’t hold worktrees. Choose another in Settings › Factory › Work.",
+    )
+
+
+@contextmanager
+def folder_at_start(*, db_uri: str, owner: str, project_id: str | None) -> Iterator[Path]:
+    """Keep the chosen setting's source until all of this preparation's directories have been opened."""
+    from cowork.factory.worktrees import WorktreeLocationUnavailable
 
     try:
         project = UUID(project_id) if project_id else None
@@ -113,19 +137,25 @@ def effective_root(*, db_uri: str, owner: str, project_id: str | None) -> Path:
         settings = _settings(session, owner, project)
         override = settings.folder if project is not None else None
         folder = override or settings.default_folder
-        if folder is None:
-            return legacy_root()
-        try:
-            picked = checked_pick(folder)
-            _check_extra_folders(session, picked)
-        except WorktreeFolderError as error:
-            if override:
-                raise WorktreeRefused(
-                    "worktrees_folder_project_unavailable",
-                    "This project’s worktrees folder is missing or can’t hold worktrees. Choose another in Project settings.",
-                ) from error
-            raise WorktreeRefused(
-                "worktrees_folder_default_unavailable",
-                "Your worktrees folder is missing or can’t hold worktrees. Choose another in Settings › Factory › Work.",
-            ) from error
-        return picked / FACTORY_FOLDER
+        root = legacy_root()
+        if folder is not None:
+            try:
+                picked = checked_pick(folder)
+                root = picked / FACTORY_FOLDER
+                check_existing_manager_dirs(root)
+                _check_extra_folders(session, picked)
+            except WorktreeFolderError as error:
+                raise _unavailable(bool(override)) from error
+    try:
+        yield root
+    except WorktreeLocationUnavailable as error:
+        # An old worktree can still live under a previous setting. Direct the user to the
+        # current setting only if it actually controls the directory that failed.
+        if folder is None or root != error.root:
+            raise
+        raise _unavailable(bool(override)) from error
+
+
+def effective_root(*, db_uri: str, owner: str, project_id: str | None) -> Path:
+    with folder_at_start(db_uri=db_uri, owner=owner, project_id=project_id) as root:
+        return root

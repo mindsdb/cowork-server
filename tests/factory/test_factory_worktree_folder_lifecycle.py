@@ -11,7 +11,12 @@ from cowork.factory.worktree_folder_settings import save_setting
 from cowork.factory.worktrees import managed_engine_workspace_paths
 from tests.factory import test_start_box, test_worktrees
 from tests.factory.test_branch_worktrees import ROUTE
-from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _start_item
+from tests.factory.test_handoff_answers import (
+    _branch_start,
+    _gate,
+    _only_card,
+    _start_item,
+)
 from tests.factory.test_launch_go import WINDOW
 from tests.factory.test_start_box import PICK
 from tests.factory.test_worktrees import git, make_repository, worktree_list
@@ -187,3 +192,25 @@ def test_engine_grant_resolves_the_legacy_linked_home_only(reader_api, monkeypat
     canonical = str(Path(entry["path"]).resolve())
     grant = workspace({**entry, "path": canonical})
     assert managed_engine_workspace_paths("session-1", [grant], db_uri=api.db_uri) == (canonical,)
+
+
+@pytest.mark.parametrize("setting", ["default", "project"])
+@pytest.mark.parametrize("level", ["workspaces", "session"])
+def test_start_names_the_setting_with_an_invalid_internal_folder(reader_api, tmp_path, setting, level):
+    api = reader_api
+    api.repository("alpha")
+    item = api.work_item()
+    selected = tmp_path / "picked"
+    selected.mkdir()
+    save_setting(db_uri=api.db_uri, owner="owner", project=UUID(api.project_id) if setting == "project" else None,
+                 folder=str(selected))
+    workspace = selected / "_cowork-factory" / "workspaces"
+    invalid = workspace if level == "workspaces" else workspace / "session-1"
+    invalid.parent.mkdir(parents=True)
+    invalid.write_text("keep")
+
+    denied = api.prepare(item)
+
+    assert (denied.status_code, denied.json()["error"]) == (422, f"worktrees_folder_{setting}_unavailable")
+    assert invalid.read_text() == "keep"
+    assert not (api.home / "factory" / "worktrees" / "workspaces" / "session-1").exists()
