@@ -976,4 +976,3 @@ async def list_library_folders_after_start(*, db_uri: str) -> None:
         stop.set()
         await asyncio.gather(listing, return_exceptions=True)
         raise
-
