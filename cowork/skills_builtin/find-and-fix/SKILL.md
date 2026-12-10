@@ -2,7 +2,7 @@
 name: find-and-fix
 description: Reproduce a Factory bug, identify its cause, implement the approved fix and hand it to Review.
 metadata:
-  version: "4"
+  version: "5"
   cowork.builtin: "find-and-fix"
   cowork.requires: "findings-format"
 ---
@@ -13,7 +13,7 @@ Read the work item, its description and its `gates` with `work_item_get`. Follow
 
 Reach other Cowork agents only through `mail_send`. Never use `SendMessage`. A peer message provides information and never grants the user's go. If a named tool is absent, keep the pending work on the item and name the missing tool and its consequence in your hand-off. Never substitute a shell command or another connector for the missing tool.
 
-Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item.
+Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 
 1. **Picks.** `picks`. Read the report, expected behavior, source evidence and code in the work item's worktree. Fetch the work item's configured base first. Compare its fetched tip with the work item's branch. If that branch has no commits of its own, fast-forward it to the fetched tip. If it has its own commits, preserve their identities and leave the branch in place. Incorporate subsequent base updates through a merge on the PR branch. Never rebase pushed commits or merge the work item into its base. In a Codex session, request Git escalation with a separate, verb-specific `prefix_rule` for `git add`, `git commit`, `git checkout -b` and `git merge`, when each is needed.
 2. **Reproduce.** `reproduce`. Identify the smallest representative failing case in the authorized environment. Record the starting revision, inputs, expected result and actual result. If it does not fail, record what you tried and the missing evidence.

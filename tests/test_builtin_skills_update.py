@@ -196,6 +196,14 @@ def test_every_packaged_builtin_is_in_the_shipped_list():
         assert 1 <= entry["introduced"] <= entry["version"] <= store_version
 
 
+@pytest.mark.parametrize("slug", (
+    "answer-question", "find-and-fix", "kickoff-ticket", "pr-review", "review-own-pr", "start-work",
+))
+def test_shipped_factory_agent_skills_explain_separate_handoff(slug):
+    skill = (BUILTIN_SKILLS_DIR / slug / "SKILL.md").read_text(encoding="utf-8")
+    assert "When you hand off with `step_done(summary, next)`, omit `agent_step`." in skill
+
+
 def _shipped_script():
     path = Path(__file__).resolve().parents[1] / "scripts" / "builtin_skills_shipped.py"
     spec = importlib.util.spec_from_file_location("builtin_skills_shipped", path)

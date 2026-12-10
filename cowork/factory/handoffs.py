@@ -314,13 +314,16 @@ def open_next_in_transaction(
     )
 
 
+_SIGN_OFF_AGENTS = {"build", "debug", "review", "pr_review"}
+
+
 def _check_sign_off(item: WorkItem, *, harness: Harness | None = None) -> None:
     """``harness`` is the calling agent's, whose refusal says what to do instead. The window's route passes none,
     since it shows only the bare code."""
     # Start work's approval is its ask_user Approve or Revise ask, and creating a ticket has its own.
     if item.flow_step == "start_work":
         raise HandoffError("invalid_argument", hint=start_work_sign_off_hint(harness) if harness else None)
-    if item.flow_step not in {"build", "debug", "review", "pr_review"}:
+    if item.flow_step not in _SIGN_OFF_AGENTS:
         raise HandoffError("invalid_argument")
 
 
@@ -464,7 +467,19 @@ def _submit(
             return {"gate_ask_id": plan.ask_id}, "event" if changed else None
     if "next" in args.model_fields_set:
         target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
-        if args.next != target or args.agent_step is not None:
+        if args.agent_step is not None:
+            if args.agent_step == "sign_off" and item.flow_step in _SIGN_OFF_AGENTS:
+                first_call = (
+                    'Open Your sign-off with step_done(agent_step="sign_off", summary=...), '
+                    'omitting next. After approval,'
+                )
+            else:
+                first_call = "Report the step with step_done(agent_step=...) alone. Then"
+            raise HandoffError(
+                "invalid_argument",
+                hint=f"{first_call} hand off with step_done(summary=..., next=...), omitting agent_step.",
+            )
+        if args.next != target:
             raise HandoffError("invalid_argument")
         kind = "next" if target else "final"
     elif args.agent_step == "sign_off":
