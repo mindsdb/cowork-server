@@ -57,8 +57,18 @@ def test_private_connector_handoff_is_used_only_by_settings(nothing_held, monkey
     assert OAuthSettings(_env_file=None).github_client_secret == value
 
 
-def test_unknown_connector_settings_are_refused_without_echoing_input(nothing_held):
-    payload = {**GOOD, "connector_secrets": {"synthetic-private-name": "synthetic-private-value"}}
+def test_unknown_connector_names_are_dropped_so_a_newer_desktop_still_starts(nothing_held):
+    payload = {**GOOD, "connector_secrets": {
+        "NEWER_CONNECTOR_CLIENT_SECRET": "synthetic-newer", "GITHUB_CLIENT_SECRET": "synthetic-known",
+    }}
+    handoff = app_secret.read_handoff_from_stdin(stream=io.StringIO(_line(payload)))
+    assert {name: value.get_secret_value() for name, value in handoff.connector_secrets.items()} == {
+        "GITHUB_CLIENT_SECRET": "synthetic-known",
+    }
+
+
+def test_malformed_connector_secrets_are_refused_without_echoing_input(nothing_held):
+    payload = {**GOOD, "connector_secrets": {"GITHUB_CLIENT_SECRET": ["synthetic-private-value"]}}
     with pytest.raises(app_secret.LaunchHandoffError) as refused:
         app_secret.read_handoff_from_stdin(stream=io.StringIO(_line(payload)))
     assert "synthetic-private" not in str(refused.value)

@@ -154,12 +154,11 @@ class LaunchHandoff(BaseModel):
     def validate_connector_secrets(cls, values: object) -> object:
         from cowork.common.launch_environment import DESKTOP_CONNECTOR_SECRETS
 
-        if not isinstance(values, dict) or any(
-            name not in DESKTOP_CONNECTOR_SECRETS or not isinstance(value, str)
-            for name, value in values.items()
-        ):
+        if not isinstance(values, dict) or not all(isinstance(value, str) for value in values.values()):
             raise ValueError("expected desktop connector credentials")
-        return values
+        # A newer desktop may send a connector this server predates. Drop it
+        # rather than refuse the hand-off, which would stop the server starting.
+        return {name: value for name, value in values.items() if name in DESKTOP_CONNECTOR_SECRETS}
 
 
 class LaunchHandoffError(Exception):
