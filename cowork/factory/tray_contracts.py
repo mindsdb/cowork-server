@@ -12,8 +12,9 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from cowork.factory.ask_records import Harness
 from cowork.factory.contract import TRAY_LINE_MAX, TRAY_NOTE_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_SEND_MAX_NOTES
-from cowork.factory.library_contracts import Anchor
+from cowork.factory.library_contracts import ANCHOR_QUOTE_PART, Anchor
 
 #: Where a send stands. ``read`` is recorded when the writer's UserPromptSubmit
 #: holds the send's whole message, and the tray shows the writer working on the notes for
@@ -159,8 +160,9 @@ TrayRefusal = Literal[
     "invalid_argument",
 ]
 
-#: The harnesses a page's writer can run, as its launch names them.
-TrayWriterHarness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
+#: The harnesses a page's writer can run, as its launch names them
+#: (``ask_records.Harness``).
+TrayWriterHarness = Harness
 
 #: What desktop main reports after a send's answer said ``to_type``.
 #: ``taken_back`` follows ``written``, at a key in the tab after the send's
@@ -177,6 +179,10 @@ TrayWriterHarness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
 #: (``tray_turns``). Neither changes the send.
 TrayDeliveryResult = Literal["written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done"]
 
+#: The delivery results that report something desktop main's mirror saw
+#: after the send's Enter, at the time ``TrayDelivery.at`` says.
+_TIMED_RESULTS: frozenset[TrayDeliveryResult] = frozenset({"taken_back", "hooks_running", "hooks_done"})
+
 #: How a send reached desktop main: ``to_type`` names the tab and the parts to
 #: type, and ``held`` means the sidecar returned the notes with ``reason``.
 TrayDelivered = Literal["to_type", "held"]
@@ -187,7 +193,13 @@ TrayPartKind = Literal["typed", "pasted"]
 
 
 class TrayNoteCreate(BaseModel):
-    """The window's body for a new note. A highlight has no ``note``."""
+    """The window's body for a new note. A highlight has no ``note``.
+
+    The anchor's passage holds some text once the tray drops the characters
+    it never hands the writer (``tray_message.tray_text``). A passage with an
+    ``end_quote`` is a selection over ``ANCHOR_QUOTE_MAX``, which keeps only
+    its first and last ``ANCHOR_QUOTE_PART`` code points, so its ``quote`` is
+    no longer than that part."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -197,6 +209,17 @@ class TrayNoteCreate(BaseModel):
     #: Repeating a create with the same id answers the note it made while
     #: that note is still in the tray, and makes a new note once it isn't.
     request_id: UUID
+
+    @model_validator(mode="after")
+    def _passage_holds_text_in_its_parts(self) -> Self:
+        # tray_message imports this module, so its cleaning is imported here.
+        from cowork.factory.tray_message import tray_text
+
+        if self.anchor.end_quote is not None and len(self.anchor.quote) > ANCHOR_QUOTE_PART:
+            raise ValueError("a passage with an end_quote keeps only the first part of its start in quote")
+        if not tray_text(text=self.anchor.quote):
+            raise ValueError("a passage holds some text the tray hands the writer")
+        return self
 
 
 class TrayNote(BaseModel):
@@ -356,7 +379,9 @@ class TrayStaleNotes(BaseModel):
 
 
 class TrayDelivery(BaseModel):
-    """Desktop main's report after it typed the message or held it."""
+    """Desktop main's report after it typed the message or held it. Each
+    field below comes with the results it names and with no other, so a
+    report that mixes two results up is refused as ``invalid_argument``."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -391,6 +416,18 @@ class TrayDelivery(BaseModel):
     #: message when the evidence says Claude Code runs nothing of it.
     evidence: TrayTakeBackEvidence | None = None
 
+    @model_validator(mode="after")
+    def _fields_match_the_result(self) -> Self:
+        if (self.result == "queued") != (self.reason is not None):
+            raise ValueError("a reason comes with a queued report, and only with it")
+        if (self.result in _TIMED_RESULTS) != (self.at is not None):
+            raise ValueError("a time comes with a take-back or hooks report, and only with it")
+        if self.evidence is not None and self.result != "taken_back":
+            raise ValueError("evidence comes only with a take-back report")
+        if (self.result == "written") != (self.entered_at is not None):
+            raise ValueError("Cowork's Enter comes with a written report, and only with it")
+        return self
+
 
 class TraySendRow(BaseModel):
     """One send in a page's Sent tab."""
@@ -402,6 +439,8 @@ class TraySendRow(BaseModel):
     agent_name: str
     state: TraySendState
     reason: TrayReason | None
+    #: The notes the send carried when it was made. A note the user later
+    #: removes from the tray still counts.
     note_count: int
     created_at: AwareDatetime
     updated_at: AwareDatetime
@@ -409,7 +448,11 @@ class TraySendRow(BaseModel):
     answered_at: AwareDatetime | None
     resolved_at: AwareDatetime | None
     #: The reading turn's last reply, redacted and cut as the event stream
-    #: stores a reply.
+    #: stores a reply. Back to tray keeps an answered send's reply, with
+    #: ``answered_at`` and ``answered_version``, since that send never reads
+    #: again and the writer's answer still stands. Every other return clears
+    #: them, so a send that reads again takes a reply with the same text as a
+    #: new answer.
     reply: str | None
     #: A version of the page the writer saved in the reading turn.
     answered_version: int | None

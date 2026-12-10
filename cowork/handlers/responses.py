@@ -84,6 +84,7 @@ from cowork.streaming import liveness
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
 from cowork.streaming.records import TerminalReason
 from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.streaming.turn_observers import TurnPicks
 from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
 from cowork.turnqueue.preview_checks import ARTIFACT_CHECK_STEP, register_remote_check
@@ -554,6 +555,9 @@ class _TurnStart:
     # Set when the conversation is a contained model-comparison side: what it
     # was set up with, read here because the side row stays in the unit.
     comparison_pin: "_ComparisonPin | None" = None
+    # The model and effort the turn runs on as the chat saved them, which an
+    # Anton agent's observer compares with the agent's recorded pick.
+    picks: TurnPicks | None = None
 
 
 @dataclass(frozen=True)
@@ -1191,6 +1195,7 @@ class ResponsesHandler:
                         original_content=original_content,
                         question=prompt_text(start.harness_input),
                         route=route,
+                        picks=start.picks,
                     )
                 finally:
                     # The gate minted this key for a turn that now never runs.
@@ -1235,6 +1240,7 @@ class ResponsesHandler:
                                 original_content=original_content,
                                 question=prompt_text(start.harness_input),
                                 route=replace(route, text=text, model=answer_binding.model),
+                                picks=start.picks,
                             )
                         finally:
                             # Answered without the agent: no turn runs on the gate's key.
@@ -1271,6 +1277,8 @@ class ResponsesHandler:
                         remote=TurnQueueSettings().is_remote,
                     ),
                     interactive=self.interactive,
+                    harness=self.harness_name,
+                    picks=start.picks,
                 )
 
                 def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
@@ -1493,6 +1501,14 @@ class ResponsesHandler:
                 conversation=conversation, model=request.model, reasoning_effort=request.reasoning_effort,
                 reset=request.reset_picks,
             )
+            # The harness runs on the send's own picks: one it leaves out runs on the default,
+            # whatever the conversation saved.
+            picks = TurnPicks(model=request.model, effort=request.reasoning_effort, carried=frozenset(
+                pick for pick, value in (("model", request.model), ("reasoning_effort", request.reasoning_effort))
+                if value is not None or pick in request.reset_picks
+            ))
+        else:
+            picks = TurnPicks(model=comparison_pin.model, effort=comparison_pin.reasoning_effort)
         # turn_id: prior message count. The current user message is NOT
         # persisted yet (deferred to the producer for the streaming path), so
         # this is a stable per-conversation index for the buffer file.
@@ -1539,6 +1555,7 @@ class ResponsesHandler:
             attached_files=attached_files,
             project_path=project_path,
             comparison_pin=comparison_pin,
+            picks=picks,
         )
 
     async def _settle_always_on(self, start: _TurnStart, *, read_history: bool) -> _TurnStart:
@@ -1978,11 +1995,13 @@ class ResponsesHandler:
         original_content,
         question: str,
         route: RouteDecision,
+        picks: TurnPicks | None = None,
     ) -> AsyncGenerator[str, None] | Response:
         """Return the router model's direct answer without initializing Anton.
 
         `question` is the text the turn was sent with (prompt_text), which a
-        figure in the answer may repeat."""
+        figure in the answer may repeat. `picks` goes to the turn's observers
+        (TurnLifecycle.picks)."""
         # One id for the turn, not one per consumer: both halves quote it on a
         # failure. The streaming half also carries it on the turn's identity,
         # which registry.start records in the turn index on the Redis backend,
@@ -2045,7 +2064,8 @@ class ResponsesHandler:
             )
 
         # turn_id comes from handle(): same numbering as the delegated path.
-        lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=corr), interactive=self.interactive)
+        lifecycle = TurnLifecycle(identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
+                                  harness=self.harness_name, picks=picks)
         handle = await registry.start(
             conversation_id=str(conversation_id),
             turn_id=turn_id,

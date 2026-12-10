@@ -1,26 +1,37 @@
-"""Bring a hosted Claude Code agent back in a new process: the list desktop
-main restores at its start, and the relaunch itself.
+"""Bring a hosted agent back in a new process: the list desktop main restores
+at its start, and the relaunch itself. A hosted agent runs Claude Code or
+Codex (``codex_tab``) in its tab.
 
 A relaunch starts the agent's process again on its recorded conversation
-(``claude --resume``), under the same Cowork session id, as a new launch: one
+(``claude --resume``, or ``codex resume``, which opens Codex's own picker in
+the tab's folder while no conversation id reached Cowork), under the same
+Cowork session id, as a new launch: one
 launcher ``session.launching`` that keeps the agent's stable name, its role,
 its start's picks, its attempt and the Library page an update agent may save
 (``cowork.factory.library_update``), and takes the agent's current model,
 effort and mode from its row. It joins no work item, claims no go and opens
 no hand-off, since the session already did all three at its first launch.
 
-Three intents reach it. ``restore`` is desktop main's start, for an agent
+Four intents reach it. ``restore`` is desktop main's start, for an agent
 whose process ended with Cowork: a quit, a crash or a power loss leaves its
 newest launch open. ``resume`` is the user's Resume after the process exited
 while Cowork ran, for a Stopped agent, whose process a quit, a crash or a
 power loss ended, and for a relaunch whose process never registered.
 ``reopen`` brings back an agent whose launch ended, End agent's included.
+``start_again`` is the user's Start again after a Codex tab's trust step,
+which opened Codex with Cowork's hook definitions and no start line: it starts
+the agent with its go's start line, as its first launch would have.
 
 Desktop main sends the session's newest launch in ``X-Cowork-Launch-Seq``,
 so two relaunches of one session never both write. A relaunch whose process
 then fails to start is ended by desktop main's sequenced exit for the new
 launch (``hosted_tabs.record_exit``), which appends ``failed`` and
-``session.ended``; a later ``resume`` brings it back.
+``session.ended``; a later ``resume`` brings it back. A Start again whose
+process never registered still owes the agent its start line
+(``session_launches.owes_start_line``): the next Start again sends it, and a
+restore, Resume or reopen opens the trust step again. The agent's row in the
+state snapshot says so (``SnapshotSessionRow.owes_start_line``), so desktop
+main can offer Start again on it after a restart.
 
 A relaunch whose answer desktop main lost leaves its new launch open with no
 process, as a crash leaves a launch. The next relaunch names the older
@@ -45,7 +56,12 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.contract import (
     GO_CHECK_BUDGET_SECONDS,
+    HOSTED_HARNESSES,
+    ClaudeRelaunchAnswer,
     ClaudeStartEffort,
+    CodexConversationIdText,
+    CodexEffort,
+    CodexRelaunchAnswer,
     ModelId,
     PermissionModeFlag,
     RelaunchAnswer,
@@ -59,6 +75,7 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
+from cowork.factory.go_records import GoPick
 from cowork.factory.launch_frame import agent_frame, part_label_of, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.launches import plugin_skills, reinstall_mcp_shim_if_missing, unique_launch_name
@@ -66,6 +83,7 @@ from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.otlp_store import sideload_locked
 from cowork.factory.records import (
     latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
 )
@@ -76,6 +94,8 @@ from cowork.factory.session_launches import (
     launch_for_sequence,
     launch_name_held_in_transaction,
     open_hosted_launches_in_transaction,
+    owes_start_line,
+    registered_on,
 )
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.work_item_contracts import WorkItem
@@ -86,14 +106,14 @@ from cowork.factory.write_path import read_transaction, write_transaction, write
 
 logger = logging.getLogger(__name__)
 
-#: The only harness a relaunch starts again.
-RELAUNCHED_HARNESS = "claude_code"
-
 _REFUSED_INTENT: dict[RelaunchIntent, RelaunchRefusal] = {
     "restore": "not_restorable", "resume": "not_resumable", "reopen": "not_reopenable",
+    "start_again": "not_startable_again",
 }
 
 _CLAUDE_EFFORT = TypeAdapter(ClaudeStartEffort)
+_CODEX_EFFORT = TypeAdapter(CodexEffort)
+_CODEX_CONVERSATION = TypeAdapter(CodexConversationIdText)
 _MODEL_ID = TypeAdapter(ModelId)
 _PERMISSION_FLAG = TypeAdapter(PermissionModeFlag)
 _SESSION_ID = TypeAdapter(SessionIdText)
@@ -147,7 +167,15 @@ class _NewestLaunch:
         """This launch is a relaunch whose process never registered a tab row
         on it: desktop main lost the relaunch's answer and started nothing, or
         Cowork closed before the process registered."""
-        return self.data.relaunch is not None and (self.tab is None or self.tab.launch_seq != self.launch.seq)
+        return self.data.relaunch is not None and not registered_on(launch=self.launch, tab=self.tab)
+
+    @property
+    def owes_start_line(self) -> bool:
+        """A Codex tab whose go's start line no process has received
+        (``session_launches.owes_start_line``): its trust step, or a Start
+        again that no process registered on. A relaunch of either opens the
+        trust step again, so the owed line carries over a chain of them."""
+        return owes_start_line(launch=self.launch, tab=self.tab)
 
 
 def _newest_launch(*, session: Session, launch: FactoryEventRow, active: bool) -> _NewestLaunch:
@@ -178,8 +206,10 @@ def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusa
     The intent's own refusal answers a session with no tab row or agent row,
     and one whose state the intent doesn't relaunch. A session the intent
     would relaunch still needs, for a writer a go approved, the branch folders
-    it holds (``branch_not_held``), and the conversation the tab row recorded
-    as a session id ``--resume`` takes (``conversation_unknown``)."""
+    it holds (``branch_not_held``), and a conversation the tab row recorded
+    that its harness's resume takes (``conversation_unknown``): a session id
+    for ``claude --resume``, and for a Codex tab either none or an id
+    ``codex resume`` takes."""
     if newest.tab is None or newest.projection is None:
         return _REFUSED_INTENT[intent]
     match intent:
@@ -201,11 +231,24 @@ def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusa
             # lost leaves its own launch open with no process on it, and the
             # retry naming that launch reopens it.
             allowed = not newest.active or (newest.unregistered_relaunch and newest.data.relaunch == "reopen")
+        case "start_again":
+            # Whatever ended the trust step's process: the user quitting
+            # Codex, desktop main stopping it, or a crash that left no receipt.
+            # A Start again that no process registered on may run again.
+            allowed = newest.owes_start_line and not newest.ended_by_user
     if not allowed:
         return _REFUSED_INTENT[intent]
     if not newest.holds_branch:
         return "branch_not_held"
-    if _known(adapter=_SESSION_ID, value=newest.tab.harness_session_id) is None:
+    if intent == "start_again":
+        # Start again opens a new conversation, so no recorded one need fit.
+        return None
+    conversation = newest.tab.harness_session_id
+    if newest.launch.harness == "codex_tab":
+        known = conversation is None or _known(adapter=_CODEX_CONVERSATION, value=conversation) is not None
+    else:
+        known = _known(adapter=_SESSION_ID, value=conversation) is not None
+    if not known:
         return "conversation_unknown"
     return None
 
@@ -262,7 +305,7 @@ def _model_picked_since_turn(
 
 
 def restorable_tabs(*, db_uri: str, owner: str) -> RestorableTabs:
-    """The owner's hosted Claude Code agents that a restore relaunches, oldest launch first.
+    """The owner's hosted agents, on Claude Code or Codex, that a restore relaunches, oldest launch first.
 
     A restore needs an open newest launch, so one query narrows the owner's
     agents to the open ones, and only those get the per-agent checks: the
@@ -272,7 +315,7 @@ def restorable_tabs(*, db_uri: str, owner: str) -> RestorableTabs:
     """
     listed: list[RestorableTab] = []
     with read_transaction(db_uri=db_uri) as db:
-        for launch in open_hosted_launches_in_transaction(session=db, user_id=owner, harness=RELAUNCHED_HARNESS):
+        for launch in open_hosted_launches_in_transaction(session=db, user_id=owner, harnesses=HOSTED_HARNESSES):
             if db.get(FactoryLaunchCancellation, launch.session_id) is not None:
                 continue
             try:
@@ -297,7 +340,7 @@ def restorable_tabs(*, db_uri: str, owner: str) -> RestorableTabs:
                     _project_label(session=db, project_id=launch.project_id) if flow_agent == "coordinator" else None
                 ),
                 state=projection.state, tab_open=tab.tab_open, pid=tab.pid,
-                harness_session_id=tab.harness_session_id,
+                harness_session_id=tab.harness_session_id, harness=launch.harness,
             ))
     return RestorableTabs(tabs=listed)
 
@@ -366,7 +409,7 @@ def _relaunch_in_transaction(
     launch, active = _owned_newest_launch(
         session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
     )
-    if launch.harness != RELAUNCHED_HARNESS:
+    if launch.harness not in HOSTED_HARNESSES:
         raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
     if session.get(FactoryLaunchCancellation, session_id) is not None:
         # Every hosted-tab write for the session refuses it (hosted_tabs._launch).
@@ -376,7 +419,20 @@ def _relaunch_in_transaction(
     if refusal is not None:
         raise RelaunchRefused(status_code=409, detail=refusal)
     tab, projection = newest.tab, newest.projection
-    assert tab is not None and tab.harness_session_id is not None and projection is not None
+    assert tab is not None and projection is not None
+    codex = launch.harness == "codex_tab"
+    # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
+    # keeps a Codex tab's flags.
+    go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first() if codex else None
+    ask_first = go is not None and go.go_pick is not None and GoPick.model_validate(go.go_pick).ask_first
+    start_line = None
+    if request.intent == "start_again":
+        if go is None or not go.go_start_line:
+            raise RelaunchRefused(status_code=409, detail="not_startable_again")
+        start_line = go.go_start_line
+    # A restore, Resume or reopen of the trust step, or of a Start again no process registered on, opens the
+    # trust step again; Start again leaves it.
+    trust_step = newest.owes_start_line and start_line is None
     item = _work_item(session=session, owner=owner, work_item_id=launch.work_item_id)
     started = newest.data
     pick = projection.pick
@@ -395,40 +451,60 @@ def _relaunch_in_transaction(
         work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
         data=SessionLaunchingData(
             name=name, flow_agent=started.flow_agent, launch_mode=pick.launch_mode, model=pick.model,
-            # The effort the user's shell exports overrides the pick, as at the go.
-            effort=request.shell_effort_override or pick.effort, ultracode=pick.ultracode, mode=pick.mode,
+            # The effort the user's shell exports overrides a Claude Code pick, as at the go.
+            effort=(None if codex else request.shell_effort_override) or pick.effort, ultracode=pick.ultracode,
+            mode=pick.mode,
             # An agent started to update a Library page keeps that page, as a run again of it does.
             launch=started.launch, started_by=started.started_by, update_page_id=started.update_page_id,
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
-            telemetry=request.telemetry, relaunch=request.intent,
+            telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
         ),
     )
     launched = append_in_transaction(session=session, event=event)
     withdrawn = withdraw_for_session_event(session=session, event=event)
     withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
-    answer = RelaunchAnswer(
+    common = dict(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
-        work_item_id=launch.work_item_id, harness_session_id=tab.harness_session_id, cwd=tab.cwd,
-        worktree=tab.worktree, extra_dirs=tab.extra_dirs, model=_known(adapter=_MODEL_ID, value=pick.model),
-        effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
-        resume_effort=_known(adapter=_CLAUDE_EFFORT, value=tab.resume_effort),
-        resume_model=_known(adapter=_MODEL_ID, value=_model_picked_since_turn(
-            session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
-        )),
-        permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
-        permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
+        work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
+        model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        memory_md=with_frame(agent_frame(
-            item=item, flow_agent=started.flow_agent, harness=RELAUNCHED_HARNESS,
+        # Only Claude Code reads memory.md today, so only its relaunch takes the frame.
+        memory_md=memory_md if codex else with_frame(agent_frame(
+            item=item, flow_agent=started.flow_agent, harness="claude_code",
             part_label=part_label_of(item=item, session_id=session_id),
         ), memory_md),
-        tab_open=tab.tab_open,
-        ports=session_ports(session=session, session_id=session_id),
-        plugin_skills=plugin_skills(
-            work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
-        ),
+        tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
+        sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
+    if codex:
+        conversation = None if start_line is not None else tab.harness_session_id
+        # ``codex resume`` with no id opens Codex's picker, which shows each conversation by its first message,
+        # so the go's start line tells the user which one is this agent's, or that its start line never ran.
+        opens_the_picker = conversation is None and start_line is None and not trust_step
+        pick_hint = (go.go_start_line or None) if opens_the_picker and go is not None else None
+        # Codex's resume keeps the conversation's own model and loads no plugin.
+        answer: RelaunchAnswer = CodexRelaunchAnswer(
+            **common, harness="codex_tab", harness_session_id=conversation,
+            effort=_known(adapter=_CODEX_EFFORT, value=pick.effort),
+            resume_effort=_known(adapter=_CODEX_EFFORT, value=tab.resume_effort), plugin_skills=[],
+            start_line=start_line, trust_step=trust_step, ask_first=ask_first, pick_hint=pick_hint,
+        )
+    else:
+        assert tab.harness_session_id is not None
+        answer = ClaudeRelaunchAnswer(
+            **common, harness="claude_code", harness_session_id=tab.harness_session_id,
+            effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
+            resume_effort=_known(adapter=_CLAUDE_EFFORT, value=tab.resume_effort),
+            resume_model=_known(adapter=_MODEL_ID, value=_model_picked_since_turn(
+                session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
+            )),
+            permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
+            permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
+            plugin_skills=plugin_skills(
+                work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
+            ),
+        )
     return answer, withdrawn
 
 

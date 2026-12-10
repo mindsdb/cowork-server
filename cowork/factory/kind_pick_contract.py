@@ -13,7 +13,11 @@ from cowork.factory.work_item_contracts import WorkKind
 FACTORY_KIND_OF_WORK_PATH = "/api/v1/factory/kind-of-work"
 FACTORY_START_PREFILL_PATH = FACTORY_KIND_OF_WORK_PATH + "/prefill"
 FACTORY_DEFAULT_PICKS_PATH = "/api/v1/factory/default-picks"
-DefaultFamily = Literal["claude_code", "codex", "anton"]
+#: One user default per family, in Settings' order. ``codex`` is the Codex
+#: engine's line, which takes MindsHub model ids and the efforts the model
+#: advertises. ``codex_tab`` is the user's own Codex's line, which takes
+#: Codex's own model ids and ``CodexEffort``.
+DefaultFamily = Literal["claude_code", "codex", "codex_tab", "anton"]
 CODEX_START_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 

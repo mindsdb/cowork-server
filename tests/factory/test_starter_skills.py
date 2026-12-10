@@ -164,24 +164,31 @@ def test_pr_reviews_only_agent_keeps_its_own_sign_off():
 
 
 @pytest.mark.parametrize("kind", tuple(KINDS))
-def test_the_launch_line_names_the_kind_and_agent_skills_on_both_harnesses(kind):
+def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(kind):
     from cowork.factory.first_start import first_agent
     from cowork.factory.starter_skills import approval_instruction, skills_instruction
 
     work_kind = kind.replace("-", "_")
     agent = first_agent(work_kind)
     names = tuple(dict.fromkeys((kind, KINDS[kind]["pr-review" if agent == "pr_review" else "start-work"])))
-    # Codex lists the skills by slug, and Claude Code under the inline plugin's prefix.
-    assert skills_instruction(work_kind, agent) == (
-        f"load your Factory skills {' and '.join(names)} "
-        f"(in Claude Code, {' and '.join('cowork-factory:' + name for name in names)}) and follow them"
-    )
+    # The Codex engine lists the skills by slug, and Claude Code under the inline plugin's prefix.
+    for harness in ("claude_code", "codex_engine"):
+        assert skills_instruction(work_kind, agent, harness=harness) == (
+            f"load your Factory skills {' and '.join(names)} "
+            f"(in Claude Code, {' and '.join('cowork-factory:' + name for name in names)}) and follow them"
+        )
+        # Start work's line names both tools it needs past its findings: the approval's, then the hand-off's.
+        assert approval_instruction(agent, harness=harness) == (
+            " Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
+            "After Approve, hand off with step_done." if agent == "start_work" else "")
     for name in names:
         # Claude Code's plugin and Codex's snapshot both carry the named skill.
         assert name in starter_skill_names(work_kind, agent)
-    # Start work's line names both tools it needs past its findings: the approval's, then the hand-off's.
-    assert approval_instruction(agent) == (
-        " Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
+    # No Factory skill reaches a Codex tab, and Codex stops a turn on a named skill it can't find, so its line
+    # names none, not even in the approval's sentence.
+    assert skills_instruction(work_kind, agent, harness="codex_tab") == ""
+    assert approval_instruction(agent, harness="codex_tab") == (
+        " Before any hand-off, open your Approve or Revise ask for the draft with ask_user. "
         "After Approve, hand off with step_done." if agent == "start_work" else "")
 
 

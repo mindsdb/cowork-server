@@ -44,7 +44,7 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import (
-    finish_in_transaction, get_ask_broker, record_opening_in_transaction, tab_only_in_transaction,
+    finish_in_transaction, get_ask_broker, record_opening_in_transaction, return_to_tab_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, HookMatch
 from cowork.factory.claude_hook_watch import open_window, policy_at
@@ -365,7 +365,7 @@ class _Step:
                 and row.sent_at is not None and row.decision in _ALLOWS and self.polled_at - row.sent_at >= ALLOW_SETTLE
                 and (self.hook is None or self.hook.last_received_at <= row.sent_at)):
             row.hook_match = mark.model_copy(update={"terminal_reason": "still_asks"}).model_dump(mode="json")
-            tab_only_in_transaction(session=self.db, row=row)
+            return_to_tab_in_transaction(session=self.db, row=row, at=self.polled_at)
             self.changes.released.append(row.ask_id)
             self.changes.state_changed = True
 

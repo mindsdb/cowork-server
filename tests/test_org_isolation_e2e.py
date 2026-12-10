@@ -20,6 +20,7 @@ tests/test_*_tenancy.py files for conversations, files, schedules and settings.
 """
 from __future__ import annotations
 
+import json
 import os
 from uuid import UUID, uuid4
 
@@ -621,24 +622,57 @@ B_ADMIN = {**B, "X-User-Roles": "manage-organization"}
 def test_settings_writes_are_org_isolated(client, isolated_settings_database):
     # Every org reads global rows by design, so a global key left by another
     # test in the shared database would read as B's own.
-    assert _setting(client, B, "openai_api_key")["is_set"] is False, "a global openai_api_key row is left in the database"
-    # org A's admin stores a provider credential
-    assert client.put("/api/v1/settings/openai_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is False, "a global decision_model_api_key row is left in the database"
+    # org A's admin stores an org credential (an own model provider's key is
+    # refused in org mode, so this uses the org's decision-model key)
+    assert client.put("/api/v1/settings/decision_model_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200
     # org B must NOT resolve it (reads fall back to global rows only, never A's org row)
-    assert _setting(client, B, "openai_api_key")["is_set"] is False
-    assert _setting(client, A, "openai_api_key")["is_set"] is True
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is False
+    assert _setting(client, A, "decision_model_api_key")["is_set"] is True
 
     # org B setting the same key writes its OWN row, doesn't touch A's
-    assert client.put("/api/v1/settings/openai_api_key", json={"value": "sk-B"}, headers=B_ADMIN).status_code == 200
-    assert _setting(client, A, "openai_api_key")["is_set"] is True
-    assert _setting(client, B, "openai_api_key")["is_set"] is True
+    assert client.put("/api/v1/settings/decision_model_api_key", json={"value": "sk-B"}, headers=B_ADMIN).status_code == 200
+    assert _setting(client, A, "decision_model_api_key")["is_set"] is True
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is True
 
     # logout is a no-op in org mode: one member signing out must not wipe the
     # keys the whole org runs on.
     res = client.post("/api/v1/settings/logout", headers=A)
     assert res.status_code == 200 and res.json()["deleted"] == []
-    assert _setting(client, A, "openai_api_key")["is_set"] is True
-    assert _setting(client, B, "openai_api_key")["is_set"] is True
+    assert _setting(client, A, "decision_model_api_key")["is_set"] is True
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is True
+
+
+def test_org_refuses_an_own_model_provider_and_allows_moving_back_to_mindshub(client, isolated_settings_database):
+    put = lambda key, value: client.put(f"/api/v1/settings/{key}", json={"value": value}, headers=A_ADMIN)
+    refused = put("planning_provider", "openai_compatible")
+    assert refused.status_code == 400
+    assert "runs on MindsHub" in refused.json()["detail"]
+    assert put("openai_base_url", "https://api.openai.com/v1").status_code == 400
+    bulk = client.put(
+        "/api/v1/settings/",
+        json={"values": {"greeting": "hi", "coding_provider": "anthropic"}},
+        headers=A_ADMIN,
+    )
+    assert bulk.status_code == 400
+    assert _setting(client, A, "greeting")["value"] != "hi"  # all-or-nothing
+    # The way back stays open.
+    assert put("planning_provider", "minds_cloud").status_code == 200
+    assert put("openai_base_url", "").status_code == 200
+    # The Settings save that moves a stuck org back: roles on MindsHub, the
+    # override map naming only MindsHub, models cleared.
+    recovered = client.put(
+        "/api/v1/settings/",
+        json={"values": {
+            "model_mode": "custom",
+            "planning_provider": "minds_cloud",
+            "planning_model": "sonnet",
+            "coding_provider": "minds_cloud",
+            "model_overrides": json.dumps({"planning": {"providerType": "minds-cloud", "model": "sonnet"}}),
+        }},
+        headers=A_ADMIN,
+    )
+    assert recovered.status_code == 200
 
 
 def test_org_settings_writes_require_admin_role(client):

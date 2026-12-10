@@ -1,8 +1,10 @@
 """Read the launch that currently owns a Factory session's identity."""
 
+import logging
 from collections.abc import Collection
 from typing import NamedTuple
 
+from pydantic import ValidationError
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
@@ -15,6 +17,8 @@ from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySess
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
+
+logger = logging.getLogger(__name__)
 
 
 def session_boundary(row: type[FactoryEventRow]) -> ColumnElement[bool]:
@@ -32,6 +36,62 @@ def session_boundary(row: type[FactoryEventRow]) -> ColumnElement[bool]:
             ),
         ),
     )
+
+
+def opened_the_trust_step(*, launch: FactoryEventRow) -> bool:
+    """Whether ``launch`` opened a Codex tab's trust step (``SessionLaunchingData.trust_step``)."""
+    # The harness first: an old Claude Code launch can hold a cut-short launch snapshot that fails a whole read,
+    # and every Codex tab launch was stored whole.
+    return launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).trust_step
+
+
+def registered_on(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+    """Whether a process registered on ``launch``: ``tab``, the session's one hosted-tab row, is on it
+    (``hosted_tabs.record_spawned``). Until a process registers, the row stays on an earlier launch, or there is
+    none."""
+    return tab is not None and tab.launch_seq == launch.seq
+
+
+def owes_start_line(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+    """Whether the Codex tab launch ``launch`` still owes the agent its go's start line, which Start again sends:
+    the launch opened the trust step (``opened_the_trust_step``), or it is a Start again that no process
+    registered on (``registered_on``, with ``tab`` the session's hosted-tab row), as when desktop main lost the
+    relaunch's answer or a step before its spawn failed. End agent doesn't change it; the relaunch reads End
+    agent on its own (``ended_by_user_in_transaction``)."""
+    if opened_the_trust_step(launch=launch):
+        return True
+    return (launch.harness == "codex_tab" and not registered_on(launch=launch, tab=tab)
+            and SessionLaunchingData.model_validate(launch.data).relaunch == "start_again")
+
+
+def start_lines_owed_in_transaction(*, session: Session, rows: Collection[SessionRow]) -> set[str]:
+    """The sessions among ``rows`` whose newest launch, the one each row names in ``launch_seq``, owes the agent
+    its go's start line (``owes_start_line``), read in the caller's transaction. Only a Codex tab's row can be
+    one. A launch whose data no longer reads is logged and left out, so the other rows still read."""
+    named = {row.launch_seq: row.session_id for row in rows
+             if row.harness == "codex_tab" and row.launch_seq is not None}
+    if not named:
+        return set()
+    launches = session.exec(select(FactoryEventRow).where(
+        col(FactoryEventRow.seq).in_(named.keys()), FactoryEventRow.kind == "session.launching",
+        FactoryEventRow.source == "launcher",
+    )).all()
+    tabs = {tab.tab_id: tab for tab in session.exec(select(FactoryHostedTab).where(
+        col(FactoryHostedTab.tab_id).in_(named.values()),
+    ))}
+    owed: set[str] = set()
+    for launch in launches:
+        if launch.session_id is None or named[launch.seq] != launch.session_id:
+            continue
+        try:
+            if owes_start_line(launch=launch, tab=tabs.get(launch.session_id)):
+                owed.add(launch.session_id)
+        except ValidationError:
+            logger.warning(
+                "factory agent row skipped a launch whose data does not read",
+                extra={"event": "agent_row_launch_unreadable", "session_id": launch.session_id, "seq": launch.seq},
+            )
+    return owed
 
 
 def _launch_is_active() -> ColumnElement[bool]:
@@ -106,17 +166,19 @@ def ended_by_user_in_transaction(*, session: Session, launch: FactoryEventRow) -
     ).limit(1)).first() is not None
 
 
-def open_hosted_launches_in_transaction(*, session: Session, user_id: str, harness: str) -> list[FactoryEventRow]:
-    """The user's open launcher launches of ``harness`` whose session has a
-    hosted-tab row of the same user and harness, oldest first, read in the
-    caller's transaction. Each is its session's newest launch, since a later
-    launch is a boundary that closes it."""
+def open_hosted_launches_in_transaction(
+    *, session: Session, user_id: str, harnesses: Collection[str],
+) -> list[FactoryEventRow]:
+    """The user's open launcher launches of one of ``harnesses`` whose session
+    has a hosted-tab row of the same user and harness, oldest first, read in
+    the caller's transaction. Each is its session's newest launch, since a
+    later launch is a boundary that closes it."""
     # An alias, so the closed-tab check in ``_launch_is_active`` keeps its own FROM.
     tab = aliased(FactoryHostedTab)
     return list(session.exec(select(FactoryEventRow).join(tab, and_(
-        tab.tab_id == FactoryEventRow.session_id, tab.user_id == user_id, tab.harness == harness,
+        tab.tab_id == FactoryEventRow.session_id, tab.user_id == user_id, tab.harness == FactoryEventRow.harness,
     )).where(
-        FactoryEventRow.user_id == user_id, FactoryEventRow.harness == harness,
+        FactoryEventRow.user_id == user_id, col(FactoryEventRow.harness).in_(tuple(harnesses)),
         FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
         _launch_is_active(),
     ).order_by(col(FactoryEventRow.seq))).all())

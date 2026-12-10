@@ -212,7 +212,7 @@ def _deletions_log(*, store) -> list[dict]:
 # --- The schema walk ---------------------------------------------------------
 
 
-def test_every_table_with_a_session_id_is_deleted_or_kept_for_a_reason(factory_home):
+def test_every_table_with_a_session_id_is_deleted_or_kept_for_a_reason(factory_home, empty_factory_database):
     """A new table with a column that holds a session id, under any name in
     ``SESSION_COLUMNS``, or with a foreign key to a work item member's row,
     fails here until it joins one list. The store is migrated as a start
@@ -958,19 +958,21 @@ def test_a_deleted_agents_open_ask_and_library_page_still_name_it(store, factory
             rules=[RuleItem(slot="rules", text="Run the tests first", scope="project").model_dump(mode="json")],
         ))
 
-    def names() -> tuple[list[str | None], list[str | None], list[str | None]]:
+    def names() -> tuple[list[str | None], list[str | None], list[tuple[str | None, str | None]]]:
         with read_transaction(db_uri=store.db_uri) as session:
             asks = [name for _, name in session.exec(snapshot._asks_with_agent_name().where(AskRow.ask_id == "rule-open"))]
         pages = list_pages(db_uri=store.db_uri, owner_user_id=OWNER, project_id=item.project_id)
         versions = list_page_versions(db_uri=store.db_uri, owner_user_id=OWNER, page_id=pages[0].page_id)
-        return asks, [page.writer_name for page in pages], [version.actor_name for version in versions]
+        return asks, [page.writer_name for page in pages], [
+            (version.actor_name, version.actor_flow_agent) for version in versions
+        ]
 
-    assert names() == (["build"], ["build"], ["build"])
+    assert names() == (["build"], ["build"], [("build", "build")])
 
     delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="build")
 
     assert "session.launching" not in _event_kinds(store=store, session_id="build")
-    assert names() == (["build"], ["build"], ["build"])
+    assert names() == (["build"], ["build"], [("build", "build")])
 
 
 async def test_a_deleted_agents_rule_cards_answer_list_and_undo_through_the_routes(
@@ -1739,7 +1741,7 @@ def _close_the_stores_connections(*, store: FactoryHome) -> None:
 @pytest.mark.parametrize("entry", ["server", "dev_setup"])
 @pytest.mark.parametrize("cut", ["before_the_rename", "after_the_rename"])
 def test_a_served_store_settles_what_a_cut_off_copy_left_before_anything_opens_its_database(
-    factory_home, cut, entry,
+    factory_home, empty_factory_database, cut, entry,
 ):
     """A start spawned without ``COWORK_PROCESS_QUARANTINE_BUCKET`` can apply the marker of the bucket its own
     process serves again on a migrated copy, and be cut off mid-swap, as when the updater stops a trial start.

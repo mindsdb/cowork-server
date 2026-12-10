@@ -11,10 +11,24 @@ turn is the prompt's turn: the turn it ran as on its own, the running turn a
 tool step folded it into, or the drained turn Claude Code ran it in after
 the turn end. It is answered when a turn end that ends the reading turn
 carries a reply, or when the recipient saves the send's page while the
-reading turn is open. A send read at a drain is also answered by the newest
-save of its page the recipient made between the prompt and the drain. A join
-that fails is logged and changes nothing, so it never fails the hook, the
-turn end or the save it runs in.
+reading turn is open. An edit of the page's file made outside Cowork, which
+the sidecar keeps as an ``external`` version, answers the send only when the
+reading turn ran when the sidecar kept it and holds the recipient's own
+Edit, Write or MultiEdit step on that file that made it. The step's
+PostToolUse can reach the sidecar before or after the edit, so the join runs
+at each (``answer_sends_with_outside_edit`` and
+``answer_sends_at_edit_step``). A step made the kept edit when it came
+after the sidecar kept the page's previous version and after the join that
+last answered the send, so a step an earlier answer used makes no later
+version. When the step's PostToolUse lands after the keep, the step made
+the newest edit kept in the reading turn only while the file still holds
+that edit, since the step wrote the file before its PostToolUse. A send
+read at a drain is also answered by the newest version of its page the
+recipient saved, or made with such a step, in the reading turn before the
+read: after the drain when Claude Code ran the prompt in a drained turn,
+and after the prompt when a tool step folded it into the running turn. A
+join that fails is logged and changes nothing, so it never fails the hook,
+the turn end or the save it runs in.
 
 A send the user took back is read again only by a prompt whose hook started
 at or after the take-back key: the user submitted the message again. With
@@ -44,12 +58,15 @@ or when the writer holds more than ``TRAY_REOPENABLE_KEPT`` of them, oldest
 first. A records delete of the writer closes each of its sends that may
 still change (``close_sends_at_records_delete``), since the turns they wait
 on go with it. A send the user's stopping hook returned closes at once: Claude Code
-keeps the stopped prompt in the writer's conversation. A return clears the
-send's reply, so a reply with the same text answers its next read. A closed
-send is never read again: its notes stay in the tray, and the writer may get
-them twice. A later prompt that holds a closed send's whole message only
-becomes the prompt whose turn desktop main's later reports of it end
-(``tray._end_closed_send_turn``). A prompt that holds only part of a
+keeps the stopped prompt in the writer's conversation. Back to tray
+(``tray.take_back_send``) keeps an answered send's reply, ``answered_at``
+and ``answered_version``, since that send never reads again and the
+writer's answer still stands. Every other return clears them
+(``return_send``), so a reply with the same text answers the send's next
+read. A closed send is never read again: its notes stay in the tray, and the
+writer may get them twice. A later prompt that holds a closed send's whole
+message only becomes the prompt whose turn desktop main's later reports of it
+end (``tray._end_closed_send_turn``). A prompt that holds only part of a
 message, as when the user's Enter cut Cowork's typing short, reads no send: a
 sending send goes back to the tray on desktop main's report, and a returned
 one keeps its notes there. The prompt still labels the page's text it holds.
@@ -61,14 +78,17 @@ itself is stored cut, as before.
 """
 
 import logging
+import os
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from operator import attrgetter
-from typing import NamedTuple
+from pathlib import Path
+from typing import Literal, NamedTuple, get_args
 
-from sqlalchemy import ColumnElement, and_, func, or_, true
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import ColumnElement, and_, or_, true
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
@@ -76,13 +96,21 @@ from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.events import (
     FactoryEvent,
     PromptSpan,
+    ToolUsed,
     TraySendChanged,
     TraySendChangedData,
     TurnEnded,
+    TurnEndedData,
     TurnStarted,
 )
 from cowork.factory.measurement_contracts import EventSource
-from cowork.factory.models import FactoryEventRow, LibraryPageRow, LibraryTraySendNoteRow, LibraryTraySendRow
+from cowork.factory.models import (
+    FactoryEventRow,
+    LibraryPageRow,
+    LibraryTraySendNoteRow,
+    LibraryTraySendRow,
+    PageVersionRow,
+)
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
     TRAY_REOPENABLE_KEPT,
@@ -104,7 +132,7 @@ from cowork.factory.tray_turns import (
     PendingEnd,
     PendingPrompt,
     Place,
-    PromptQueue,
+    launch_events,
     launch_of,
     placed_after,
     stored_prompt_digest,
@@ -130,6 +158,24 @@ DRAWN_EVIDENCE: frozenset[TrayTakeBackEvidence] = frozenset({"restored", "stoppe
 #: desktop main keeps reporting on after the sidecar closes them, so a later
 #: prompt that holds their message is the one those reports name.
 _ENTERED_RETURNS: frozenset[TrayReason] = frozenset({"taken_back", "taken_back_by_user", "stopped_by_hook"})
+#: The Claude Code tools whose step writes the file its input's ``file_path`` names.
+EditTool = Literal["Edit", "Write", "MultiEdit"]
+EDIT_TOOLS: tuple[EditTool, ...] = get_args(EditTool)
+
+
+class _EditInput(BaseModel):
+    """The file an Edit, Write or MultiEdit step's input names."""
+
+    file_path: str
+
+
+class _EditStep(BaseModel):
+    """A stored ``tool.used`` of a successful Edit, Write or MultiEdit step,
+    as far as it names the file the step wrote."""
+
+    tool_name: EditTool
+    success: Literal[True]
+    input: _EditInput
 
 
 def closed_for_good(*, send: LibraryTraySendRow, launch: FactoryEventRow | None, active: bool) -> bool:
@@ -151,12 +197,6 @@ def closed_for_good(*, send: LibraryTraySendRow, launch: FactoryEventRow | None,
     return launch is None or not active or send.taken_back_at is None or send.taken_back_at < launch.at
 
 
-def note_count(*, session: Session, send_id: str) -> int:
-    return session.exec(
-        select(func.count()).select_from(LibraryTraySendNoteRow).where(LibraryTraySendNoteRow.send_id == send_id)
-    ).one()
-
-
 def send_changed(
     *, session: Session, send: LibraryTraySendRow, source: EventSource, at: datetime | None = None,
 ) -> TraySendChanged:
@@ -167,7 +207,7 @@ def send_changed(
         harness=send.harness, work_item_id=send.work_item_id, source=source, at=at or send.updated_at,
         data=TraySendChangedData(
             send_id=send.send_id, page_id=send.page_id, state=send.state, reason=send.reason,
-            note_count=note_count(session=session, send_id=send.send_id),
+            note_count=send.note_count,
         ),
     )
 
@@ -262,20 +302,35 @@ def taken_back_before_relay(*, send: LibraryTraySendRow, key: datetime | None, b
     )
 
 
-def _prompt_queue(*, session: Session, started: TurnStarted, at: datetime) -> PromptQueue:
+class _PendingQueue(NamedTuple):
+    """``LaunchTurns.place`` of a prompt the stream is about to store, and
+    the turn end that drained it into a drained turn (``LaunchTurns.drain``)."""
+
+    queued: bool
+    drained_at: datetime | None
+    ended_at: datetime | None = None
+    drain: Place | None = None
+
+
+def _prompt_queue(*, session: Session, started: TurnStarted, at: datetime) -> _PendingQueue:
     """Whether Claude Code queued the prompt ``started`` holds, which isn't
     stored yet, under a running turn of the writer's newest launch, and when
     a turn end stored before it drained that queue."""
     assert started.session_id is not None
     launch = launch_of(session=session, session_id=started.session_id, seq=UNSTORED_SEQ)
     if launch is None:
-        return PromptQueue(queued=False, drained_at=None)
+        return _PendingQueue(queued=False, drained_at=None)
     stored = bounded_data(event=started)
     prompt = PendingPrompt(
         place=Place(at=at, seq=UNSTORED_SEQ), turn_index=started.data.turn_index, prompt_id=started.prompt_id,
-        digest=stored_prompt_digest(data=stored),
+        digest=stored_prompt_digest(data=stored), started_at=started.data.hook_started_at,
     )
-    return LaunchTurns(session=session, launch=launch, prompt=prompt).place(turn_index=started.data.turn_index)
+    turns = LaunchTurns(session=session, launch=launch, prompt=prompt)
+    queue = turns.place(turn_index=started.data.turn_index)
+    return _PendingQueue(
+        queued=queue.queued, drained_at=queue.drained_at, ended_at=queue.ended_at,
+        drain=turns.drain(turn_index=started.data.turn_index),
+    )
 
 
 def _named_sends(*, session: Session, started: TurnStarted, prompt: str) -> Sequence[LibraryTraySendRow]:
@@ -302,7 +357,7 @@ def _read(
     at = started.at or datetime.now(UTC)
     began = prompt_began(at=at, hook_started_at=started.data.hook_started_at)
     relay_began = None if started.data.hook_started_at is None else began
-    queue: PromptQueue | None = None
+    queue: _PendingQueue | None = None
     labels: list[PromptSpan] = []
     changes: list[FactoryEvent] = []
     restored: TurnEnded | None = None
@@ -383,8 +438,8 @@ def _read(
             changes.append(send_changed(session=session, send=send, source="sidecar"))
         if queue.drained_at is not None:
             changes.extend(_answer_with_save(
-                session=session, send=send, prompt=Place(at=at, seq=UNSTORED_SEQ), drained=queue.drained_at,
-                until=queue.ended_at,
+                session=session, send=send, after=queue.drain or Place(at=at, seq=UNSTORED_SEQ),
+                drained=queue.drained_at, until=queue.ended_at,
             ))
     if restored is not None:
         changes.append(restored)
@@ -420,12 +475,31 @@ def _replied_turns(*, session: Session, ended: TurnEnded) -> frozenset[int]:
     return turns.replied_at(place=place) | turns.list_closed(prompt_id=ended.prompt_id)
 
 
-def _reply(*, ended: TurnEnded) -> str | None:
-    """The reply ``ended`` carries, when the turn stopped with one."""
-    if ended.data.reason != "stop":
+def _stop_reply(*, data: object) -> str | None:
+    """The reply a turn end's ``data``, as the stream stores it, carries
+    when the turn stopped with one."""
+    try:
+        ended = TurnEndedData.model_validate(data)
+    except ValidationError:
         return None
-    reply = bounded_data(event=ended).get("reply")
-    return reply if isinstance(reply, str) and reply.strip() else None
+    if ended.reason != "stop" or ended.reply is None or not ended.reply.strip():
+        return None
+    return ended.reply
+
+
+def _reply(*, ended: TurnEnded) -> str | None:
+    """The reply ``ended`` carries, as the stream stores it, when the turn stopped with one."""
+    return None if ended.data.reason != "stop" else _stop_reply(data=bounded_data(event=ended))
+
+
+def _stored_reply(*, session: Session, end: Place) -> tuple[str, datetime] | None:
+    """The reply of the stored turn end at ``end``, and its time, when the
+    turn stopped with one. A ``stopped`` event carries none."""
+    row = session.get(FactoryEventRow, end.seq)
+    if row is None or row.kind != "turn.ended":
+        return None
+    reply = _stop_reply(data=row.data)
+    return None if reply is None else (reply, row.at)
 
 
 def answered_sends(*, session: Session, ended: TurnEnded) -> list[LibraryTraySendRow]:
@@ -440,45 +514,45 @@ def answered_sends(*, session: Session, ended: TurnEnded) -> list[LibraryTraySen
     return [send for send in sends if send.reading_turn_index in reading]
 
 
-def _answer(
-    *, session: Session, ended: TurnEnded, sends: Sequence[LibraryTraySendRow] | None = None,
-) -> list[TraySendChanged]:
-    """Answer with the reply of ``ended`` each of ``sends``, or by default
-    each read send whose reading turn ``ended`` ends."""
+def _answer(*, session: Session, ended: TurnEnded) -> list[TraySendChanged]:
+    """Answer with the reply of ``ended`` each read send whose reading turn ``ended`` ends."""
     reply = _reply(ended=ended)
     if reply is None:
         return []
-    if sends is None:
-        sends = answered_sends(session=session, ended=ended)
+    return _answer_with_reply(
+        session=session, sends=answered_sends(session=session, ended=ended), reply=reply,
+        at=ended.at or datetime.now(UTC),
+    )
+
+
+def _answer_with_reply(
+    *, session: Session, sends: Sequence[LibraryTraySendRow], reply: str, at: datetime,
+) -> list[TraySendChanged]:
+    """Answer each of ``sends`` with ``reply``, the reply of a turn end at ``at``."""
     changes = []
     for send in sends:
         if send.reply == reply:
             continue
         send.state = "answered"
         send.reply = reply
-        send.updated_at = ended.at or datetime.now(UTC)
-        send.answered_at = send.answered_at or send.updated_at
+        send.updated_at = at
+        send.answered_at = send.answered_at or at
         session.add(send)
         changes.append(send_changed(session=session, send=send, source="sidecar"))
     return changes
 
 
-def return_taken_back(
-    *, session: Session, send: LibraryTraySendRow, taken_at: datetime, evidence: TrayTakeBackEvidence | None,
-    reason: TrayReason = "taken_back",
-) -> None:
-    """Return ``send`` to the tray as taken back by the user's key at
-    ``taken_at``, with what the screen showed at the key, ``evidence``, for
-    ``reason``: ``taken_back``, or ``stopped_by_hook`` when the user's hook
-    stopped the prompt, which closes the send for good. A prompt that reads
-    it later is the user's own submit, not Cowork's Enter, so the send drops
-    its reply and the hooks row desktop main reported after Cowork's Enter.
-    A return that may still read closes the writer's oldest such sends past
-    ``TRAY_REOPENABLE_KEPT`` for good."""
+def return_send(*, send: LibraryTraySendRow, reason: TrayReason, at: datetime) -> None:
+    """Return ``send`` to the tray for ``reason`` at ``at``, so its notes come
+    back. A prompt that reads it later is the user's own submit, not Cowork's
+    Enter, so the send drops its delivery (``entered_at``), its reading turn
+    and read time, its reply and answer, and the hooks row desktop main
+    reported after Cowork's Enter. Back to tray (``tray.take_back_send``)
+    keeps its own code: it keeps the send's reading turn and an answered
+    send's reply."""
     send.state = "returned"
     send.reason = reason
-    send.taken_back_at = taken_at
-    send.taken_back_evidence = evidence
+    send.updated_at = at
     send.entered_at = None
     send.read_at = None
     send.reading_turn_index = None
@@ -488,6 +562,21 @@ def return_taken_back(
     send.answered_version = None
     send.hooks_running_at = None
     send.hooks_done_at = None
+
+
+def return_taken_back(
+    *, session: Session, send: LibraryTraySendRow, taken_at: datetime, evidence: TrayTakeBackEvidence | None,
+    reason: TrayReason = "taken_back",
+) -> None:
+    """Return ``send`` to the tray as taken back by the user's key at
+    ``taken_at``, with what the screen showed at the key, ``evidence``, for
+    ``reason``: ``taken_back``, or ``stopped_by_hook`` when the user's hook
+    stopped the prompt, which closes the send for good (``return_send``). A
+    return that may still read closes the writer's oldest such sends past
+    ``TRAY_REOPENABLE_KEPT`` for good."""
+    return_send(send=send, reason=reason, at=taken_at)
+    send.taken_back_at = taken_at
+    send.taken_back_evidence = evidence
     session.add(send)
     if reason in TRAY_REOPENABLE_REASONS:
         _close_surplus_returns(session=session, send=send)
@@ -641,6 +730,12 @@ class ReadingPrompt(NamedTuple):
     #: When Cowork's relay started the prompt's hook, never after ``place``;
     #: None when the relay sent no start.
     began: datetime | None = None
+    #: The turn end that drained the prompt into a drained turn, which
+    #: starts there (``LaunchTurns.drain``).
+    drain: Place | None = None
+    #: The turn end that ended the reading turn as its own
+    #: (``LaunchTurns.own_end``).
+    end: Place | None = None
 
 
 def reading_prompt(
@@ -659,49 +754,86 @@ def reading_prompt(
     launch = launch_of(session=session, session_id=send.session_id, seq=before)
     if launch is None or launch.seq > prompt.seq:
         return ReadingPrompt(place=place, queued=True, drained_at=None, began=began)
-    queue = LaunchTurns(session=session, launch=launch).place(turn_index=send.reading_turn_index)
+    turns = LaunchTurns(session=session, launch=launch)
+    queue = turns.place(turn_index=send.reading_turn_index)
     return ReadingPrompt(
         place=place, queued=queue.queued, drained_at=queue.drained_at if queue.queued else prompt.at,
-        ended_at=queue.ended_at, began=began,
+        ended_at=queue.ended_at, began=began, drain=turns.drain(turn_index=send.reading_turn_index),
+        end=turns.own_end(turn_index=send.reading_turn_index),
     )
 
 
 def _answer_with_save(
-    *, session: Session, send: LibraryTraySendRow, prompt: Place, drained: datetime, until: datetime | None,
+    *, session: Session, send: LibraryTraySendRow, after: Place, drained: datetime, until: datetime | None,
 ) -> list[TraySendChanged]:
     """Answer a send read at a drain with the newest version of its page the
-    recipient saved after the prompt and by the end of its reading turn,
-    ``until``, or since the prompt while that turn runs, as a save in the
-    reading turn answers a send read at its prompt. A save before the drain
-    came in the turn the prompt queued under."""
+    recipient saved in the reading turn, or made there with its own Edit,
+    Write or MultiEdit tool (``_edit_tool_version``), whichever is higher:
+    after ``after`` and by the end of that turn, ``until``, or since
+    ``after`` while it runs, as such a save or edit in the reading turn
+    answers a send read at its prompt. ``after`` is the drain when Claude
+    Code ran the prompt in a drained turn, which starts there: a save before
+    it came in the turn the prompt queued under, whose notes the writer did
+    not hold yet. It is the prompt when a tool step folded the prompt into
+    the running turn, which holds its notes from that step."""
     if send.state != "read":
         return []
     data = col(FactoryEventRow.data)
     saved = session.exec(select(data["version"].as_integer()).where(
         FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
         FactoryEventRow.project_id == send.project_id, FactoryEventRow.kind == "report.written",
-        data["page_id"].as_string() == send.page_id, placed_after(place=prompt),
+        data["page_id"].as_string() == send.page_id, placed_after(place=after),
         true() if until is None else col(FactoryEventRow.at) <= until,
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
-    if saved is None:
+    edited = _edit_tool_version(session=session, send=send, after=after, until=until)
+    version = max((found for found in (saved, edited) if found is not None), default=None)
+    if version is None:
         return []
     send.state = "answered"
-    send.answered_version = saved
+    send.answered_version = version
     send.answered_at = send.answered_at or drained
     send.updated_at = drained
     session.add(send)
     return [send_changed(session=session, send=send, source="sidecar")]
 
 
+def _edit_tool_version(
+    *, session: Session, send: LibraryTraySendRow, after: Place, until: datetime | None,
+) -> int | None:
+    """The newest ``external`` version of the send's page the sidecar kept
+    after ``after`` and by ``until`` that a step of the recipient's own
+    Edit, Write or MultiEdit tool on the page's file in that span made
+    (``_made_by_step``). The edit joins skip a send that is not read yet, so
+    a send read at a drain looks back at the edits they skipped then. The
+    file then shows nothing of what it held at a step, so a step whose
+    PostToolUse landed after the sidecar kept its edit counts too."""
+    kept = [
+        version for version, at in session.exec(select(PageVersionRow.version, PageVersionRow.created_at).where(
+            PageVersionRow.page_id == send.page_id, col(PageVersionRow.actor)["kind"].as_string() == "external",
+            col(PageVersionRow.created_at) >= after.at,
+            true() if until is None else col(PageVersionRow.created_at) <= until,
+        ).order_by(col(PageVersionRow.version).desc())).all()
+        if after < Place(at=at, seq=UNSTORED_SEQ)
+    ]
+    page = session.get(LibraryPageRow, send.page_id) if kept else None
+    if page is None:
+        return None
+    steps = _file_steps(session=session, file=_library_file(session=session, page=page), matching=(
+        FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
+        FactoryEventRow.project_id == send.project_id, placed_after(place=after),
+        true() if until is None else col(FactoryEventRow.at) <= until,
+    ))
+    return next((
+        version for version in kept
+        if _made_by_step(session=session, send=send, version=version, steps=steps)
+    ), None)
+
+
 def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
     """At a turn end of the recipient's, stored as ``row``, read each
     ``next_step`` send whose whole message a queued prompt holds, once that
-    prompt's queue drained, at the time it drained, and answer it with a save
-    of its page made since the prompt. When the end also ends the send's
-    reading turn, as when a tool step folded the prompt into the turn it ends,
-    the end's reply answers the send too. A prompt the end drained into a
-    drained turn is answered by that turn's own end. Runs in the transaction
-    that stores ``end``, after it is stored."""
+    prompt's queue drained, at the time it drained (``_read_drained``). Runs
+    in the transaction that stores ``end``, after it is stored."""
     with _join(session=session, join="drain"):
         pending = session.exec(select(LibraryTraySendRow).where(
             LibraryTraySendRow.session_id == end.session_id, LibraryTraySendRow.owner_user_id == end.user_id,
@@ -709,19 +841,11 @@ def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEvent
             col(LibraryTraySendRow.reading_turn_index).is_not(None), col(LibraryTraySendRow.read_at).is_(None),
         ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
         changes: list[TraySendChanged] = []
-        drained = []
         for send in pending:
             reading = reading_prompt(session=session, send=send)
             if reading is None or reading.drained_at is None:
                 continue
             changes.extend(_read_drained(session=session, send=send, reading=reading, drained=reading.drained_at))
-            drained.append(send)
-        launch = launch_of(session=session, session_id=row.session_id, seq=UNSTORED_SEQ) if drained else None
-        if isinstance(end, TurnEnded) and launch is not None:
-            ended = LaunchTurns(session=session, launch=launch).ended_at(place=Place(at=row.at, seq=row.seq))
-            replied = [send for send in drained if send.reading_turn_index in ended]
-            if replied:
-                changes.extend(_answer(session=session, ended=end, sends=replied))
         for change in changes:
             append_in_transaction(session=session, event=change)
 
@@ -729,13 +853,30 @@ def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEvent
 def _read_drained(
     *, session: Session, send: LibraryTraySendRow, reading: ReadingPrompt, drained: datetime,
 ) -> list[TraySendChanged]:
+    """Read ``send`` at ``drained``, the drain of its queued prompt, and
+    answer it with a save of its page in the reading turn, or an edit of
+    its file the recipient's Edit tool made there (``_answer_with_save``).
+    When a turn end already ended the reading turn as its own, as when a
+    tool step folded the prompt into the turn that end ended, that end's
+    reply answers the send too; a prompt drained into a drained turn is
+    answered by that turn's own end when it comes. The reply is read from
+    the end's stored row, since the event that runs the drain may carry
+    none: Cowork's confirmed Stop drains the send at a ``stopped`` event,
+    and a Stop hook that Cowork's Stop in flight held (``session_rows``) is
+    replayed with its turn's boundary facts alone when that stop resolves
+    without the writer's own Esc."""
     send.state = "read"
     send.read_at = send.updated_at = drained
     session.add(send)
-    read = send_changed(session=session, send=send, source="sidecar")
-    return [read, *_answer_with_save(
-        session=session, send=send, prompt=reading.place, drained=drained, until=reading.ended_at,
+    changes = [send_changed(session=session, send=send, source="sidecar"), *_answer_with_save(
+        session=session, send=send, after=reading.drain or reading.place, drained=drained,
+        until=reading.ended_at,
     )]
+    replied = None if reading.end is None else _stored_reply(session=session, end=reading.end)
+    if replied is not None:
+        reply, at = replied
+        changes.extend(_answer_with_reply(session=session, sends=[send], reply=reply, at=at))
+    return changes
 
 
 def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
@@ -799,16 +940,9 @@ def close_sends_at_records_delete(*, session: Session, session_id: str, user_id:
         if send.state == "answered":
             send.state = "resolved"
             send.resolved_at = now
+            send.updated_at = now
         else:
-            send.state = "returned"
-            send.reason = "not_delivered"
-            send.entered_at = None
-            send.read_at = None
-            send.reading_turn_index = None
-            send.reading_prompt_id = None
-            send.hooks_running_at = None
-            send.hooks_done_at = None
-        send.updated_at = now
+            return_send(send=send, reason="not_delivered", at=now)
         session.add(send)
     session.flush()
     for send in changed:
@@ -829,12 +963,7 @@ def _return_undrainable(
             if reading is not None and reading.drained_at is not None:
                 changes.extend(_read_drained(session=session, send=send, reading=reading, drained=reading.drained_at))
                 continue
-            send.state = "returned"
-            send.reason = "not_delivered"
-            send.entered_at = None
-            send.reading_turn_index = None
-            send.reading_prompt_id = None
-            send.updated_at = at
+            return_send(send=send, reason="not_delivered", at=at)
             session.add(send)
             changes.append(send_changed(session=session, send=send, source="sidecar"))
         for change in changes:
@@ -847,42 +976,215 @@ def _writer_turns(*, session: Session, session_id: str) -> LaunchTurns | None:
     return None if launch is None else LaunchTurns(session=session, launch=launch)
 
 
-def answer_sends_with_version(
-    *, session: Session, page: LibraryPageRow, session_id: str, version: int, edited_at: datetime | None = None,
-) -> None:
+def _page_sends(
+    *, session: Session, page: LibraryPageRow, matching: ColumnElement[bool],
+) -> Sequence[LibraryTraySendRow]:
+    """The read sends on ``page`` that match ``matching``, oldest first."""
+    return session.exec(select(LibraryTraySendRow).where(
+        LibraryTraySendRow.page_id == page.page_id, LibraryTraySendRow.owner_user_id == page.owner_user_id,
+        LibraryTraySendRow.project_id == page.project_id, col(LibraryTraySendRow.state).in_(READ_STATES),
+        col(LibraryTraySendRow.reading_turn_index).is_not(None), matching,
+    ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
+
+
+def _answer_with_version(*, session: Session, send: LibraryTraySendRow, version: int) -> None:
+    """Answer ``send`` with ``version`` of its page, unless it holds that
+    version or a newer one already, as when a save came before a late edit
+    step's join."""
+    if send.answered_version is not None and send.answered_version >= version:
+        return
+    send.state = "answered"
+    send.answered_version = version
+    send.updated_at = datetime.now(UTC)
+    send.answered_at = send.answered_at or send.updated_at
+    session.add(send)
+    append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+
+
+def answer_sends_with_version(*, session: Session, page: LibraryPageRow, session_id: str, version: int) -> None:
     """Mark each read send on ``page`` answered when its recipient saved
     ``version`` while the reading turn is open in the recipient's newest
     launch, by its own hooks' turn starts and ends (``tray_turns``).
     Versions record no turn, so the save's turn is the recipient's open
-    turn.
-
-    With ``edited_at``, the version is an edit of the page's file made
-    outside Cowork at that time, which the recipient may have made with its
-    Edit tool as the project's one working session (``library``). It
-    answers only a send whose reading turn ran at ``edited_at``: the
-    reading prompt came, and left any queue it waited in, before the edit.
-    A take-back whose screen shows Cowork's message back in the input still
-    returns the answered send (``tray._take_back``)."""
+    turn."""
     with _join(session=session, join="version"):
-        sends = session.exec(select(LibraryTraySendRow).where(
-            LibraryTraySendRow.page_id == page.page_id, LibraryTraySendRow.session_id == session_id,
-            LibraryTraySendRow.owner_user_id == page.owner_user_id, LibraryTraySendRow.project_id == page.project_id,
-            col(LibraryTraySendRow.state).in_(READ_STATES), col(LibraryTraySendRow.reading_turn_index).is_not(None),
-        )).all()
+        sends = _page_sends(session=session, page=page, matching=LibraryTraySendRow.session_id == session_id)
         turns = _writer_turns(session=session, session_id=session_id) if sends else None
         for send in sends:
             assert send.reading_turn_index is not None
-            if turns is None:
+            if turns is not None and turns.is_open(turn_index=send.reading_turn_index):
+                _answer_with_version(session=session, send=send, version=version)
+
+
+def _names_file(*, path: str, file: Path) -> bool:
+    """Whether ``path``, which a tool step named, is ``file``: an absolute
+    path that spells the file as the Library publishes it, or as that
+    resolves through links. An agent wrote ``path``, so it is only compared
+    as text and never looked up on disk."""
+    if not os.path.isabs(path):
+        return False
+    return os.path.normpath(path) in {os.path.normpath(file), os.path.realpath(file)}
+
+
+def _file_steps(*, session: Session, file: Path, matching: Sequence[ColumnElement[bool]]) -> list[Place]:
+    """Where the recipient's successful Edit, Write and MultiEdit steps that
+    match ``matching`` and wrote ``file`` sit, its agents' included, as their
+    PostToolUse reported them, oldest first."""
+    data = col(FactoryEventRow.data)
+    steps = session.exec(select(FactoryEventRow.at, FactoryEventRow.seq, data["input"]["file_path"].as_string()).where(
+        *matching, FactoryEventRow.kind == "tool.used", FactoryEventRow.source == "hook",
+        data["tool_name"].as_string().in_(EDIT_TOOLS), data["success"].as_boolean().is_(True),
+    ).order_by(col(FactoryEventRow.at), col(FactoryEventRow.seq))).all()
+    return [Place(at=at, seq=seq) for at, seq, path in steps if path is not None and _names_file(path=path, file=file)]
+
+
+def _last_answer(*, session: Session, send: LibraryTraySendRow) -> int | None:
+    """Where the join that last answered ``send`` sits in the stream: the
+    ``seq`` of its newest ``tray_send.changed`` from the sidecar with state
+    ``answered``, which each answer stores in its join's transaction, after
+    the step or the keep it used; None when no join answered it. The send's
+    ``answered_at`` keeps its first answer only, and its ``updated_at``
+    moves with any change, and holds the drain's time when a drain answered
+    it, so neither marks the join."""
+    data = col(FactoryEventRow.data)
+    return session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
+        FactoryEventRow.project_id == send.project_id, FactoryEventRow.kind == "tray_send.changed",
+        FactoryEventRow.source == "sidecar", data["send_id"].as_string() == send.send_id,
+        data["state"].as_string() == "answered",
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def _made_by_step(*, session: Session, send: LibraryTraySendRow, version: int, steps: Sequence[Place]) -> bool:
+    """Whether one of ``steps``, the recipient's steps on the page's file in
+    the reading turn, can have made ``version`` of the send's page: a step
+    placed after the sidecar kept the page's previous version, and stored
+    after the join that last answered the send (``_last_answer``). A step
+    placed before that keep wrote that version or an older one, and a step
+    an earlier answer of the send used made the version that answer gave,
+    as when the sidecar kept the step's edit before its PostToolUse landed.
+    The edit kept as ``version`` is then someone else's, as the person's own
+    edit after the writer's."""
+    previous = session.exec(select(PageVersionRow.created_at).where(
+        PageVersionRow.page_id == send.page_id, PageVersionRow.version == version - 1,
+    )).first()
+    answered = _last_answer(session=session, send=send)
+    return any(
+        (previous is None or Place(at=previous, seq=UNSTORED_SEQ) < step) and (answered is None or answered < step.seq)
+        for step in steps
+    )
+
+
+def _library_file(*, session: Session, page: LibraryPageRow) -> Path:
+    """Where the Library publishes ``page``'s file."""
+    # The library imports this module, so its import waits for the call.
+    from cowork.factory.library import page_file_path
+
+    return page_file_path(session=session, page=page)
+
+
+def answer_sends_with_outside_edit(
+    *, session: Session, page: LibraryPageRow, file: Path, version: int, edited_at: datetime,
+) -> None:
+    """Mark each read send on ``page`` answered with ``version``, an edit of
+    the page's ``file`` made outside Cowork that the sidecar kept at
+    ``edited_at``, when the recipient made it with its own Edit, Write or
+    MultiEdit tool, which saves no version of its own: the send's reading
+    turn ran at ``edited_at``, as its prompt came and left any queue it
+    waited in before the edit, and that turn holds the recipient's step on
+    ``file`` placed after the sidecar kept the page's previous version and
+    after the join that last answered the send (``_made_by_step``). An edit
+    the person, an editor or another program made answers no send,
+    whichever agents of the project work then, and so does one after the
+    edit the writer's step made. The step's PostToolUse can land after the
+    sidecar keeps the edit, and its own join answers the send then
+    (``answer_sends_at_edit_step``). A take-back whose screen shows Cowork's
+    message back in the input still returns the answered send
+    (``tray._take_back``)."""
+    with _join(session=session, join="outside_edit"):
+        edited = Place(at=edited_at, seq=UNSTORED_SEQ)
+        for send in _page_sends(session=session, page=page, matching=true()):
+            assert send.reading_turn_index is not None
+            launch = launch_of(session=session, session_id=send.session_id, seq=UNSTORED_SEQ)
+            if launch is None:
                 continue
-            if edited_at is None and not turns.is_open(turn_index=send.reading_turn_index):
+            turns = LaunchTurns(session=session, launch=launch)
+            if not turns.runs_turn_at(turn_index=send.reading_turn_index, place=edited):
                 continue
-            if edited_at is not None and not turns.runs_turn_at(
-                turn_index=send.reading_turn_index, place=Place(at=edited_at, seq=UNSTORED_SEQ),
-            ):
+            steps = [
+                step for step in _file_steps(session=session, file=file, matching=launch_events(launch=launch))
+                if turns.runs_turn_at(turn_index=send.reading_turn_index, place=step)
+            ]
+            if _made_by_step(session=session, send=send, version=version, steps=steps):
+                _answer_with_version(session=session, send=send, version=version)
+
+
+def _edited_path(*, step: ToolUsed, row: FactoryEventRow) -> str | None:
+    """The path of the file ``step``, stored as ``row``, wrote, as the
+    stream stores it, when it is a successful Edit, Write or MultiEdit step
+    of the recipient's; None for any other step."""
+    if step.source != "hook" or step.data.tool_name not in EDIT_TOOLS or not step.data.success:
+        return None
+    try:
+        return _EditStep.model_validate(row.data).input.file_path
+    except ValidationError:
+        return None
+
+
+def _kept_edit(
+    *, session: Session, page: LibraryPageRow, turns: LaunchTurns, turn_index: int, since: datetime,
+) -> PageVersionRow | None:
+    """The newest ``external`` version of ``page`` the sidecar kept while
+    ``turn_index`` ran, from ``since``, its prompt's time, on."""
+    kept = session.exec(select(PageVersionRow).where(
+        PageVersionRow.page_id == page.page_id, col(PageVersionRow.actor)["kind"].as_string() == "external",
+        col(PageVersionRow.created_at) >= since,
+    ).order_by(col(PageVersionRow.version).desc())).all()
+    return next((
+        version for version in kept
+        if turns.runs_turn_at(turn_index=turn_index, place=Place(at=version.created_at, seq=UNSTORED_SEQ))
+    ), None)
+
+
+def answer_sends_at_edit_step(*, session: Session, step: ToolUsed, row: FactoryEventRow) -> None:
+    """At the recipient's Edit, Write or MultiEdit step ``step``, stored as
+    ``row``, mark each of its read sends answered whose reading turn holds
+    the step and whose page's file is the file the step wrote, with the
+    newest edit of that file the sidecar kept as an ``external`` version
+    while the reading turn ran, when the file still holds that version.
+    Claude Code's PostToolUse for the step can land after the sidecar keeps
+    the step's edit (``answer_sends_with_outside_edit``). The step wrote the
+    file before its PostToolUse, so a file that holds something else holds
+    an edit the sidecar has yet to keep, the step's own, and that version is
+    the person's or another program's; the keep's join answers the send
+    then. Runs in the transaction that stores ``step``, after it is
+    stored."""
+    path = _edited_path(step=step, row=row)
+    if path is None or step.session_id is None:
+        return
+    with _join(session=session, join="edit_step"):
+        sends = [
+            send for send in _recipient_sends(session=session, event=step, states=READ_STATES)
+            if send.reading_turn_index is not None
+        ]
+        launch = launch_of(session=session, session_id=step.session_id, seq=row.seq) if sends else None
+        if launch is None:
+            return
+        # The library imports this module, so its import waits for the call.
+        from cowork.factory.library import page_file_sha256
+
+        turns = LaunchTurns(session=session, launch=launch)
+        placed = Place(at=row.at, seq=row.seq)
+        for send in sends:
+            assert send.reading_turn_index is not None
+            prompt = _reading_prompt(session=session, send=send)
+            page = session.get(LibraryPageRow, send.page_id)
+            if prompt is None or page is None or not turns.runs_turn_at(
+                turn_index=send.reading_turn_index, place=placed,
+            ) or not _names_file(path=path, file=_library_file(session=session, page=page)):
                 continue
-            send.state = "answered"
-            send.answered_version = version
-            send.updated_at = datetime.now(UTC)
-            send.answered_at = send.answered_at or send.updated_at
-            session.add(send)
-            append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+            kept = _kept_edit(
+                session=session, page=page, turns=turns, turn_index=send.reading_turn_index, since=prompt.at,
+            )
+            if kept is not None and kept.sha256 == page_file_sha256(session=session, page=page):
+                _answer_with_version(session=session, send=send, version=kept.version)

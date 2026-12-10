@@ -34,6 +34,7 @@ from cowork.factory.contract import (
     REPAIR_MCP_SHIM_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
+    SIDELOAD_PATH,
     GoCheckRequest,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
@@ -197,11 +198,12 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "session_id": session, "launch_seq": launch.seq, "name": "start-work-1", "flow_agent": "start_work",
             "work_item_id": store.work_item_id, "harness": "claude_code", "launch_mode": "own_login",
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
-            "permission_mode": None, "start_line": START_LINE, "memory_md": answer["memory_md"],
+            "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
             "plugin_skills": [{
                 "name": name,
                 "markdown": (launches.BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
             } for name in ("start-work", "findings-format")],
+            "sideload_locked": False,
         }
         memory = answer["memory_md"]
         # The agent's frame opens memory.md, before every memory slot.
@@ -404,7 +406,7 @@ async def test_no_recorded_go_answers_404_and_writes_nothing(store, case):
 @pytest.mark.parametrize(("pick", "go_by", "detail"), [
     (PICK, "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"launch_mode": None}), "auto", "go_auto_own_login"),
-    (PICK.model_copy(update={"harness": "codex_tab", "launch_mode": None}), "click", "go_unsupported"),
+    (PICK.model_copy(update={"harness": "codex_tab", "launch_mode": None, "ultracode": False}), "click", "go_unsupported"),
     (PICK.model_copy(update={"launch_mode": "mindshub"}), "click", "go_unsupported"),
     (PICK.model_copy(update={"launch_mode": "mindshub"}), "auto", "go_unsupported"),
 ], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab", "mindshub_click", "mindshub_auto"])
@@ -493,6 +495,7 @@ async def test_a_server_without_authentication_still_requires_the_bearer(store, 
             (HOSTED_TAB_EXIT_PATH.format(session_id=_session()), "POST"),
             (HOSTED_TABS_RESTORABLE_PATH, "GET"),
             (HOSTED_TAB_RELAUNCH_PATH.format(session_id=_session()), "POST"),
+            (SIDELOAD_PATH, "GET"),
         ):
             response = await client.request(method, path, headers=DESKTOP, json={})
             assert response.status_code == 401, path
@@ -525,7 +528,9 @@ async def test_two_racing_go_checks_give_one_yes(store):
     assert item.session_ids == [winner] and len(item.prompts) == 1
 
 
-@pytest.mark.parametrize("reason", ["go_check_unanswered", "spawn_failed", "config_unreadable", "port_name_reserved"])
+@pytest.mark.parametrize("reason", [
+    "go_check_unanswered", "spawn_failed", "config_unreadable", "port_name_reserved", "sideload_unconfirmed",
+])
 async def test_a_failed_launch_reopens_the_go_and_a_retry_answers_yes(store, reason):
     recorded_go(store)
     first, second = _session(), _session()
@@ -631,7 +636,7 @@ async def test_the_hosted_tab_row_follows_the_spawn_and_the_exit(store):
     session = _session()
     spawned = {
         "harness_session_id": session, "pid": 4242, "cwd": "/work/wt", "worktree": "wt-1",
-        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": "default",
+        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": "default", "cowork_tools": "flags",
     }
     async with _client() as client:
         missing = await client.put(HOSTED_TAB_PATH.format(session_id=session), headers=DESKTOP, json=spawned)
@@ -690,7 +695,7 @@ async def test_no_hosted_tab_row_for_a_launch_that_failed(store):
         await client.post(LAUNCH_FAILED_PATH.format(session_id=session), headers=DESKTOP, json={"reason": "spawn_failed"})
         put = await client.put(HOSTED_TAB_PATH.format(session_id=session), headers=DESKTOP, json={
             "harness_session_id": session, "pid": 1, "cwd": "/w", "worktree": None, "extra_dirs": [],
-            "resume_effort": None, "permission_pick": None,
+            "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
         })
     assert (put.status_code, put.json()) == (404, {"detail": "launch_not_found"})
     assert _hosted_tab(store, session) is None
@@ -705,7 +710,7 @@ async def test_a_spawn_after_end_agent_ended_its_launch_is_refused_as_ended(stor
     session = _session()
     spawned = {
         "harness_session_id": session, "pid": 4242, "cwd": "/work/wt", "worktree": None, "extra_dirs": [],
-        "resume_effort": None, "permission_pick": None,
+        "resume_effort": None, "permission_pick": None, "cowork_tools": "flags",
     }
     async with _client() as client:
         assert (await check(client, session_id=session)).status_code == 200
@@ -779,7 +784,7 @@ async def test_exit_before_spawn_registration_keeps_the_final_state(store):
     session = _session()
     recorded_go(store)
     spawned = {"harness_session_id": session, "pid": 42, "cwd": "/repo", "worktree": None,
-               "extra_dirs": [], "resume_effort": None, "permission_pick": None}
+               "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags"}
     async with _client() as client:
         assert (await check(client, session_id=session)).status_code == 200
         for _ in range(2):
@@ -804,7 +809,7 @@ async def test_relaunch_scopes_spawn_visibility_and_exit_even_if_the_pid_repeats
     visible_path = HOSTED_TAB_VISIBILITY_PATH.format(session_id=session)
     exit_path = HOSTED_TAB_EXIT_PATH.format(session_id=session)
     spawned = {"harness_session_id": _session(), "pid": 42, "cwd": "/repo", "worktree": None,
-               "extra_dirs": [], "resume_effort": None, "permission_pick": None}
+               "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags"}
     exited = {"quitting": False, "exit_code": 0, "pid": 42}
     async with _client() as client:
         first = (await check(client, session_id=session)).json()["launch_seq"]
@@ -858,7 +863,7 @@ async def test_confirm_a_pending_hook_end_once_and_discard_it_on_quit(store, qui
                 last_received_at=datetime.now(UTC),
             ))
         spawned = {"harness_session_id": _session(), "pid": 42, "cwd": "/repo", "worktree": None,
-                   "extra_dirs": [], "resume_effort": None, "permission_pick": None}
+                   "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags"}
         assert (await client.put(HOSTED_TAB_PATH.format(session_id=session), headers=headers, json=spawned)).status_code == 204
         assert _hosted_tab(store, session).harness_session_id == cleared_conversation
         for _ in range(2):
@@ -878,7 +883,7 @@ async def test_a_sequenced_quit_survives_same_generation_spawn_retries_with_diff
     recorded_go(store)
     spawn_path = HOSTED_TAB_PATH.format(session_id=session)
     spawn = {"harness_session_id": _session(), "pid": 42, "cwd": "/repo", "worktree": None,
-             "extra_dirs": [], "resume_effort": None, "permission_pick": None}
+             "extra_dirs": [], "resume_effort": None, "permission_pick": None, "cowork_tools": "flags"}
     async with _client() as client:
         seq = (await check(client, session_id=session)).json()["launch_seq"]
         headers = {**DESKTOP, LAUNCH_SEQ_HEADER: str(seq)}
@@ -984,7 +989,7 @@ async def test_a_stopped_hosted_tab_distinguishes_quit_from_exit(store, monkeypa
     async with _client() as client:
         assert (await check(client, session_id=session_id)).status_code == 200
         spawn = dict(harness_session_id=session_id, pid=42, cwd="/repo", worktree=None,
-                     extra_dirs=[], resume_effort=None, permission_pick=None)
+                     extra_dirs=[], resume_effort=None, permission_pick=None, cowork_tools="flags")
         assert (await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=DESKTOP, json=spawn)).status_code == 204
         append_event(db_uri=store.db_uri, event=TurnStarted(
             **scope, source="hook", data=TurnStartedData(turn_index=1, opened_by="user")))

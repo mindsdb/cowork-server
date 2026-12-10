@@ -38,6 +38,8 @@ EVENT_FIELDS = frozenset(
         # Generated identifiers for a Library backfill or pending file write.
         "work_item_id",
         "page_id",
+        # A Library page's version (cowork.factory.library).
+        "version",
         # Basename of a legacy Code project skipped by the desktop import.
         "project_file",
         "schedule_id",
@@ -137,6 +139,9 @@ EVENT_FIELDS = frozenset(
         # account root: "." or orgs/<organization id or bucket name>
         # (cowork.factory.records_delete._store_folder).
         "store_folder",
+        # A Factory ask whose stored deadline More time could not move
+        # (cowork.factory.ask_routes.more_time).
+        "ask_id",
     ]
 )
 HEALTH_PATHS = frozenset(
