@@ -28,7 +28,7 @@ from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     AskAnswered, AskAnsweredData, AskExpired, AskExpiredData, AskOpened, AskReturned, AskReturnedData, AskSent,
     AskSentData, AskWithdrawn, AskWithdrawnData,
-    ENGINE_INTERRUPTION_REASONS, EventSource, FactoryEvent, HarnessPick,
+    END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, EventSource, FactoryEvent, HarnessPick,
 )
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.notifier import notifier_for
@@ -415,6 +415,12 @@ def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: P
         reopen_launch_ask(session=session, row=routed, reason=reason, proposal=kept)
 
 
+def pending_start_draft(*, row: AskRow) -> bool:
+    """A submitted draft takes its answer from the person even when its submitting process is gone."""
+    return bool(row.state == "open" and row.kind == "sign_off" and row.summary and row.handoff
+                and row.handoff.get("kind") == "sign_off" and row.handoff.get("flow_agent") == "start_work")
+
+
 def withdrawable(*, row: AskRow) -> bool:
     """Whether an agent's end, relaunch or interruption withdraws this open ask. A rule card,
     a next-agent ask, a work item change and a Library page's question outlive the agent."""
@@ -476,12 +482,13 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent) -> list
     reason = SESSION_WITHDRAWALS.get(event.kind, AGENT_INTERRUPTED)
     if event.kind == "failed" or (event.kind == "turn.ended" and event.data.reason == "failed"):
         reason = AGENT_FAILED
+    explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
     closed = []
     for row in open_session_asks(
         session=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id,
         harness=event.harness,
     ):
-        if withdrawable(row=row):
+        if withdrawable(row=row) and (explicit_end or not pending_start_draft(row=row)):
             finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason, at=event.at)
             closed.append(row.ask_id)
     return closed

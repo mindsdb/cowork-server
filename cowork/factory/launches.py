@@ -355,7 +355,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
             raise GoRefused(status_code=404, detail="work_item_not_found")
 
     if row.handoff is not None:
-        from cowork.factory.handoffs import current_flow_session
+        from cowork.factory.handoffs import approved_start_draft, current_flow_session
 
         if work_item.state != "in_progress":
             raise GoRefused(status_code=409, detail="go_work_item_closed")
@@ -364,6 +364,11 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
                 or current_flow_session(session=session, item=work_item) != row.session_id
                 or row.proposal is None or row.proposal.get("work_kind") != work_item.work_kind
                 or row.proposal.get("flow_agent") != pick.flow_agent):
+            raise GoRefused(status_code=409, detail="go_changed")
+        # A stored but unused click from an older release may predate approval of the draft.
+        if work_item.flow_step == "start_work" and pick.flow_agent != "start_work" and not approved_start_draft(
+            session=session, item=work_item, subject_session_id=row.session_id,
+        ):
             raise GoRefused(status_code=409, detail="go_changed")
         proposal = Proposal.model_validate(row.proposal)
         if not _checkouts_ready(proposal, work_item):

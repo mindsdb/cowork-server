@@ -38,6 +38,7 @@ from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction, writer_lock
 from cowork.models.project import Project
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check
+from tests.factory.test_handoff_answers import _gate
 from tests.factory import test_start_box
 from tests.factory.test_start_box import START
 from tests.factory.test_worktrees import git, make_repository, snapshot
@@ -161,9 +162,7 @@ async def test_hosted_start_hands_a_general_item_to_an_engine_answer(api, body, 
         work = FACTORY_WORK_ITEMS_PATH + "/" + receipt["id"]
         started = await check(client, session_id=first, ask_id=receipt["proposal_ask_id"])
         assert started.status_code == 200, started.text
-        gate = await client.post(work + "/gate", headers=START, json={})
-        assert gate.status_code == 201, gate.text
-        ask_id = gate.json()["gate_ask_id"]
+        ask_id = await _gate(client, receipt["id"])
         [(seq,)] = factory_home.rows(sql="SELECT opened_seq FROM asks WHERE ask_id = ?", parameters=(ask_id,))
         line = "Answer the question. Read it with work_item_get."
         approved = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START, json={
@@ -215,8 +214,7 @@ async def test_an_agent_that_writes_no_code_runs_read_only_on_a_full_access_proj
             created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": kind})
             receipt = created.json()
             assert (await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])).status_code == 200
-            gate = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/gate", headers=START, json={})
-            ask_id = gate.json()["gate_ask_id"]
+            ask_id = await _gate(client, receipt["id"])
             [(seq,)] = factory_home.rows(sql="SELECT opened_seq FROM asks WHERE ask_id = ?", parameters=(ask_id,))
             approved = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START, json={
                 "decision": "start", "opened_seq": seq, "pick": pick,

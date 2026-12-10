@@ -2,7 +2,7 @@
 
 The scripted model makes each call a real Start work agent makes: it reads its
 work item, saves its findings page, tries three edits, asks the person to approve
-its plan, and hands off. A real model follows Codex's Plan mode instructions and
+its draft, and ends its turn. The person's sign-off opens the hand-off. A real model follows Codex's Plan mode instructions and
 calls none of Cowork's tools, so the turns must not carry them. The scripted model
 ignores instructions, so the rest is what Codex and Cowork let through: the tool
 calls must run, and the edits must not.
@@ -22,8 +22,8 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.factory.contract import GO_CHECK_PATH
 from tests.factory import test_engine_launch
 from tests.factory.test_engine_launch import _go, _prepare, _start
+from tests.factory.test_handoff_answers import _answer, _only_card
 from tests.factory.test_launch_go import DESKTOP
-from tests.factory.test_start_box import START
 from tests.factory.test_native_engine_launch import private_listener  # noqa: F401 - fixture
 from tests.factory.test_worktrees import make_repository
 from tests.support.coding.service_fakes import wait_for_status
@@ -88,17 +88,22 @@ async def test_codex_start_work_calls_cowork_tools_and_edits_nothing(
             [patch_new_file("patch")],
             [sandboxed_append("sandboxed")],
             [escalated_append("append")],
-            [cowork_call("gate", "ask_user", {"question": "Approve the plan?", "options": ["Approve", "Revise"]})],
-            [cowork_call("handoff", "step_done", {"summary": "The clock read is the cause.", "next": "answer"})],
+            [cowork_call("gate", "step_done", {"agent_step": "sign_off", "summary": "The clock read is the cause."})],
         ]
         requests: list[dict] = []
         with closing(ScriptedModel(script, requests=requests)) as model:
             monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
             response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
             assert response.status_code == 200, response.text
-            await _approve_the_plan(client=client, factory_home=factory_home, session_id=session_id)
             task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=300)
             outputs = list(model.tool_outputs)
+            draft = _only_card(factory_home)
+            assert (draft.kind, draft.summary, draft.expires_at) == ("sign_off", "The clock read is the cause.", None)
+            before_click = len(requests)
+            assert (await _answer(client, draft, "sign_off")).status_code == 200
+            successor = _only_card(factory_home)
+            assert (successor.proposal.flow_agent, successor.summary) == ("answer", draft.summary)
+            assert len(requests) == before_click
 
     pages = factory_home.rows(
         sql="SELECT kind, title FROM library_pages WHERE writer_session_id = ?", parameters=(session_id,),
@@ -113,27 +118,9 @@ async def test_codex_start_work_calls_cowork_tools_and_edits_nothing(
     assert (task.task_mode, task.permission_mode.value) == ("build", "read_only")
     assert requests and PLAN_MODE not in json.dumps(requests)
     assert pages == [("findings", "Login test flake")]
-    assert asks == [("question", "answered"), ("next_agent", "open")]
-    assert any("Approve" in output for output in outputs)
+    assert asks == [("sign_off", "answered"), ("next_agent", "open")]
+    assert any(draft.ask_id in output for output in outputs)
     # The patch and the escalated write ask first, and a Read only task declines both.
     assert declined == ["Declined: this task is Read only"] * 2
     assert any("not permitted" in output or "Read-only file system" in output for output in outputs), outputs
     assert (workspace / "README.md").read_bytes() == readme and status == ""
-
-
-async def _approve_the_plan(*, client, factory_home, session_id: str) -> None:
-    """Answer the agent's ask_user question the way the person does, from the work item."""
-    for _ in range(600):
-        rows = factory_home.rows(
-            sql="SELECT ask_id FROM asks WHERE session_id = ? AND kind = 'question' AND state = 'open'",
-            parameters=(session_id,),
-        )
-        if rows:
-            [(ask_id,)] = rows
-            answered = await client.post(
-                f"/api/v1/factory/asks/{ask_id}/answer", headers=START, json={"answers": [{"index": 0, "text": "Approve"}]},
-            )
-            assert answered.status_code == 200, answered.text
-            return
-        await asyncio.sleep(0.25)
-    raise AssertionError("The agent's ask_user question never opened")

@@ -139,10 +139,14 @@ def _check_subject(*, session: Session, row: AskRow, handoff: Handoff, item: Wor
         raise AskError(status_code=409, body={"reason": "go_changed"})
 
 
-def _start_proposal(*, row: AskRow, item: WorkItem, answer: HandoffStart, branch_recorded: bool = False) -> Proposal:
+def _start_proposal(*, session: Session, row: AskRow, item: WorkItem, answer: HandoffStart, branch_recorded: bool = False) -> Proposal:
     if answer.opened_seq != row.opened_seq:
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
     proposal = Proposal.model_validate(row.proposal)
+    if item.flow_step == "start_work" and proposal.flow_agent != "start_work" and not handoffs.approved_start_draft(
+        session=session, item=item, subject_session_id=row.session_id,
+    ):
+        raise AskError(status_code=409, body={"reason": "sign_off_required"})
     if answer.start_line is None:
         # A retry can keep the last prompt while selecting a different launcher.
         try:
@@ -191,7 +195,7 @@ def branch_start(
             or "inbox" not in row.answerable_in or row.source not in ("window", "sidecar") or row.proposal is None):
         raise AskError(status_code=409, body={"reason": "go_changed"})
     _check_subject(session=session, row=row, handoff=handoff, item=item)
-    proposal = _start_proposal(row=row, item=item, answer=answer, branch_recorded=recorded)
+    proposal = _start_proposal(session=session, row=row, item=item, answer=answer, branch_recorded=recorded)
     if proposal.flow_agent != flow_agent or proposal.work_item_id != item.id:
         raise AskError(status_code=409, body={"reason": "go_changed"})
     routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
@@ -234,6 +238,18 @@ def _record_start(
     return ask
 
 
+def _next_after_sign_off(*, row: AskRow, handoff: Handoff, item: WorkItem) -> FlowAgent | None:
+    from cowork.factory.mcp_tools import TOOLS
+
+    # Build and Debug must request their draft PR on its own go before handing off to Review.
+    draft_pr = TOOLS.get("pr_create_draft")
+    if handoff.flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
+        flow_agent=handoff.flow_agent, harness=row.harness, work_item_id=row.work_item_id,
+    ):
+        return None
+    return handoffs.following_agent(work_kind=item.work_kind, flow_agent=handoff.flow_agent)
+
+
 def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> Ask:
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
@@ -253,7 +269,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
 
     if handoff.kind == "next" and isinstance(body, dict) and body.get("decision") == "start":
         answer = HandoffStart.model_validate(body)
-        proposal = _start_proposal(row=row, item=item, answer=answer)
+        proposal = _start_proposal(session=session, row=row, item=item, answer=answer)
         if proposal.flow_agent in CODE_FIRST_AGENTS:
             raise AskError(status_code=409, body={"reason": "branch_required"})
         routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
@@ -268,8 +284,15 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     redo_of = None
     update_page_id = None
     match handoff.kind, choice.decision:
-        case ("next", "not_now") | ("sign_off", "sign_off"):
+        case "next", "not_now":
             pass
+        case "sign_off", "sign_off":
+            if handoff.flow_agent == "start_work" and not row.summary:
+                raise AskError(status_code=409, body={"reason": "draft_required"})
+            next_agent = _next_after_sign_off(row=row, handoff=handoff, item=item)
+        case "sign_off", "send_back" if handoff.flow_agent == "start_work":
+            next_agent = "start_work"
+            redo_of = row.session_id
         case "sign_off", "send_back" if handoff.flow_agent in ("build", "debug", "review"):
             next_agent = "debug" if item.work_kind == "debug" else "build"
             redo_of = _redo_predecessor(session=session, item=item, role=next_agent)
