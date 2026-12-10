@@ -49,6 +49,13 @@ A new presentation is a **web presentation** unless the user asks for a file:
   file with `mimeType` `application/vnd.google-apps.presentation`, so Drive
   converts it, and give the user the new file's link. If Drive isn't
   connected or the upload fails, deliver the .pptx and say what happened.
+  PowerPoint breaks lines differently from the browser, so a title that took
+  two lines in the deck can take three in the copy. Make every text box tall
+  enough for its text at a generous width (about 0.6 × the font size per
+  character for titles, 0.55 for other text), start the next shape below
+  that box, and set the box to shrink text on overflow (python-pptx
+  `MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE`), never to resize the shape
+  (`SHAPE_TO_FIT_TEXT`), which grows it over the text below.
 
 ## 2. Classify the request
 
@@ -158,7 +165,9 @@ only concrete defects, in one pass: text that overflows or is cut off, a
 slide taller than the screen (each slide must fit the window's height, so
 nobody scrolls up or down to read it; split a slide that doesn't fit rather
 than shrink its text), navigation or print that doesn't work, data that is
-wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds. Then tell the user
+wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds.
+For a .pptx, check each slide's text boxes the same way: at the widths above,
+no box's text reaches into the shape under it. Then tell the user
 what you assumed, any fact you couldn't confirm, and where you cut detail.
 
 ## Editing an existing deck
