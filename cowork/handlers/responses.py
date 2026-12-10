@@ -796,6 +796,10 @@ class _RemoteTurnArtifacts:
     # False when the pod's workspace is not this directory's project: its
     # staging folder lies in another project, so nothing is adopted from here.
     pod_in_project: bool = True
+    # The writable list the job carried, when it carried one (org mode, the
+    # pod in this project); None otherwise. With the controller's read-only
+    # root the pod can change only these and what is adopted.
+    writable: frozenset[str] | None = None
 
 
 def _save_remote_question(
@@ -3233,6 +3237,14 @@ class ResponsesHandler:
                     tracked = None
                 else:
                     tracked = set(touched) | adopted
+                tracked_edits = tracked
+                if tracked is None and turn_artifacts.writable is not None:
+                    # Without the pod's list (a Stop), diffing every folder would record
+                    # another member's concurrent edit as this conversation's revision.
+                    # cowork-server can't see the controller's setting, so this applies
+                    # to every turn that carried a writable list.
+                    doc_writes = doc_tools.writes.slugs() if doc_tools is not None else set()
+                    tracked_edits = set(turn_artifacts.writable) | adopted | doc_writes
                 try:
                     # It waits on each touched artifact's lock and parses its
                     # journal, so it runs off the event loop the server shares.
@@ -3254,7 +3266,7 @@ class ResponsesHandler:
                             # is its own.
                             attribute_by_provenance=True,
                             tracked_new=tracked,
-                            tracked_edits=tracked,
+                            tracked_edits=tracked_edits,
                             completed_cleanly=completed_cleanly,
                             repair_slugs=repairs.slugs if repairs is not None else None,
                             schedule_id=self.schedule_id,
@@ -3623,6 +3635,8 @@ class ResponsesHandler:
                             "[responses] could not list the artifacts this turn may write; the pod gets none",
                             exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+                    if scope.org_mode:
+                        turn_artifacts.writable = frozenset(writable_artifacts)
             if remote_docs and artifacts is not None:
                 # On the folder the pod writes, with this turn's owner and provenance.
                 doc_tools = start_remote_doc_tools(

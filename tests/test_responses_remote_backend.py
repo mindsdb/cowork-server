@@ -5136,6 +5136,58 @@ async def test_a_stop_still_adopts_and_saves_the_lines_before_the_stop(monkeypat
     assert types[-2:] == ["response.output_text.delta", "response.cancelled"]
 
 
+class _OrgScope(_FakeScope):
+    org_mode = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("org_mode", [True, False])
+async def test_a_stop_diffs_edits_only_of_the_writable_list_and_the_adopted_slugs(monkeypatch, tmp_path, org_mode):
+    """A Stop sends no pod list. With the writable list sent, another
+    member's concurrent edit must not become this conversation's revision."""
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    at_end = AdoptOutcome(results=(_adopted("fresh-1a2b3c4d", "Fresh"),))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=["mine-1"], at_end=at_end)
+    if org_mode:
+        monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: _OrgScope())
+
+        async def allowed(scope, permission):
+            return True
+
+        monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", allowed)
+    _fake_redis(monkeypatch, flag_set=True)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "partial"}), ("turn_failed", {"error": "cancelled"}),
+    ]))
+
+    await _run_staging_turn(handler, buffer=_RecBuffer())
+
+    assert calls["diff"][0]["tracked_new"] is None
+    if org_mode:
+        assert calls["diff"][0]["tracked_edits"] == {"mine-1", "fresh-1a2b3c4d"}
+    else:
+        assert calls["diff"][0]["tracked_edits"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_completed_turn_keeps_the_pods_list_for_edits(monkeypatch, tmp_path):
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=["mine-1"])
+    monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: _OrgScope())
+
+    async def allowed(scope, permission):
+        return True
+
+    monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", allowed)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_completed", {"artifacts_touched": ["other-1"]}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["diff"][0]["tracked_edits"] == {"other-1"}
+
+
 @pytest.mark.asyncio
 async def test_a_lost_worker_still_adopts(monkeypatch, tmp_path):
     from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult
