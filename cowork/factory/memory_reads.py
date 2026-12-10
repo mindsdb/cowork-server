@@ -1,8 +1,8 @@
 """Read a memory slot for an authenticated Factory session."""
 
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cowork.capability_tokens import SessionScope
 from cowork.common.settings.user_settings import get_user_settings
@@ -10,37 +10,76 @@ from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import MemorySlot
 from cowork.factory.memory_versions import read_slot
+from cowork.factory.repository_memory import matching_tier, work_item_repository_tiers
 from cowork.factory.rule_proposals import RuleRefusal
 from cowork.factory.watched_files import MANAGED_PROJECT_KEY
 from cowork.factory.write_path import read_transaction, writer_lock
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.harnesses.memory.store import PROJECT_SLOTS
 
+#: A repository read stops at whichever of these it reaches first, and says so with ``truncated``.
+REPOSITORY_READ_LINES = 200
+REPOSITORY_READ_BYTES = 25 * 1024
 
 class MemoryReadInput(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    scope: Literal["global", "project", "managed"] = Field(
-        description="Read your own memory, your Cowork project's memory, or your organization's managed memory."
-    )
-    slot: MemorySlot = Field(
-        description="Project memory has rules and lessons. Global and managed memory also have a profile."
-    )
+    scope: Literal["global", "project", "managed", "repository"] = Field(
+        description="global: yours. project: your Cowork project's. managed: your organization's. "
+                    "repository: the facts agents learned about one of your work item's repositories.")
+    slot: MemorySlot | None = Field(default=None, description="Required, except for repository, which reads lessons.")
+    repo: str | None = Field(default=None, min_length=1, max_length=512, description=(
+        "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path."))
+
+    @model_validator(mode="after")
+    def _scope_fields(self) -> Self:
+        if self.scope == "repository":
+            if self.repo is None or self.slot not in (None, "lessons"):
+                raise ValueError("A repository read names its repository and reads its lessons")
+        elif self.slot is None or self.repo is not None:
+            raise ValueError("Only a repository read names a repository, and every other read names its slot")
+        return self
+
+
+def _capped(markdown: str) -> tuple[str, bool]:
+    lines = markdown.splitlines(keepends=True)
+    kept: list[str] = []
+    size = 0
+    for line in lines[:REPOSITORY_READ_LINES]:
+        size += len(line.encode("utf-8"))
+        if size > REPOSITORY_READ_BYTES:
+            break
+        kept.append(line)
+    return "".join(kept), len(kept) < len(lines)
 
 
 def read_memory(*, scope: SessionScope, args: MemoryReadInput) -> dict:
+    """``{markdown, version}``: the slot's text and its newest recorded version, or null when Cowork recorded none.
+
+    Memory mode Off still reads; only memory switched off refuses.
+    """
     settings = get_user_settings(LOCAL_SCOPE)
-    if memory_reads_off(
-        memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode, read_in_off_mode=True,
-    ):
+    if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode, read_in_off_mode=True):
         raise RuleRefusal("memory_off")
     if args.scope == "project" and args.slot not in PROJECT_SLOTS:
         raise RuleRefusal("invalid_argument")
-    key = {"global": "", "project": scope.project_id, "managed": MANAGED_PROJECT_KEY}[args.scope]
+    slot = args.slot or "lessons"
     # AskBroker.answer holds this lock across staging the version and publishing the file.
     with writer_lock(db_uri=scope.db_uri), read_transaction(db_uri=scope.db_uri) as db:
+        if args.scope == "repository":
+            assert args.repo is not None
+            tier = matching_tier(repo=args.repo, tiers=work_item_repository_tiers(
+                session=db, owner_user_id=scope.user_id, project_id=scope.project_id, work_item_id=scope.work_item_id))
+            if tier is None:
+                raise RuleRefusal("invalid_argument")
+            key = tier.key
+        else:
+            key = {"global": "", "project": scope.project_id, "managed": MANAGED_PROJECT_KEY}[args.scope]
         try:
-            markdown, version = read_slot(session=db, key=key, slot=args.slot)
+            markdown, version = read_slot(session=db, key=key, slot=slot)
         except AskError as error:
             raise RuleRefusal(error.body["detail"]) from None
-    return {"markdown": markdown, "version": version}
+    if args.scope != "repository":
+        return {"markdown": markdown, "version": version}
+    capped, truncated = _capped(markdown)
+    return {"markdown": capped, "version": version, **({"truncated": True} if truncated else {})}

@@ -41,7 +41,7 @@ from cowork.factory.mail import (
     wait_for_mail,
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
-from cowork.factory.memory_reads import MemoryReadInput, read_memory
+from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
@@ -529,9 +529,9 @@ class Tool[Args: BaseModel]:
                 payload = await self.handler(caller, args)
             else:
                 payload = await asyncio.to_thread(self._run, capability, arguments)
-        except HandoffError as refusal:
+        except (HandoffError, RuleRefusal) as refusal:
             return {"content": [{"type": "text", "text": refusal.agent_text()}], "isError": True}
-        except (ToolRefusal, QuestionError, RuleRefusal) as refusal:
+        except (ToolRefusal, QuestionError) as refusal:
             return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -777,7 +777,14 @@ MEMORY_PROPOSE = Tool(
 )
 MEMORY_READ = Tool(
     name="memory_read",
-    description="Read a memory slot's Markdown and latest recorded version. Project scope uses your Cowork project.",
+    description=(
+        "Read a memory slot's Markdown and latest recorded version, or null when Cowork recorded none."
+        " global, project and managed take slot; project is your Cowork project's."
+        " repository reads the facts agents learned about one of your work item's repositories, named in repo as"
+        " owner/path or host/owner/path; a work item with one repository may leave repo out."
+        f" A repository read stops after {REPOSITORY_READ_LINES} lines or {REPOSITORY_READ_BYTES // 1000} KB and"
+        " then returns truncated true."
+    ),
     input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT,
     allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}), annotations={"readOnlyHint": True},
     handler=lambda caller, args: read_memory(scope=caller.scope, args=args),
