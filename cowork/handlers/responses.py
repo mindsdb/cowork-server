@@ -1904,7 +1904,8 @@ class ResponsesHandler:
         """The model that writes a direct answer the gate routed: the
         composer's pick, else the planning model, on the planning provider,
         which is the user's own keys when they brought them, at the reasoning
-        effort the composer picked. A MindsHub turn uses the key the gate
+        effort the composer picked, else the one saved for the planning model
+        while that model answers. A MindsHub turn uses the key the gate
         minted for it when there is one. None when no model resolves, which
         delegates. Without `web`, it has no web tools and delegates what
         needs them."""
@@ -1918,11 +1919,21 @@ class ResponsesHandler:
             if provider_kind is Provider.MINDS_CLOUD and block.get("base_url") and block.get("api_key"):
                 from anton.core.llm.openai import OpenAIProvider
 
+                from cowork.turnqueue.producer import _offered_effort, _saved_planning_effort
+
                 provider = OpenAIProvider(
                     api_key=block["api_key"],
                     base_url=block["base_url"],
                     flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
                 )
+                # The minted provider carries no effort of its own, unlike the
+                # stored-settings one below, so the saved planning effort is
+                # applied here under the turn's rule.
+                if not reasoning_effort:
+                    reasoning_effort = _offered_effort(
+                        answer_model, _saved_planning_effort(settings, answer_model),
+                        org_id=self.scope.org_id, user_id=self.scope.user_id,
+                    )
             else:
                 provider = build_llm_client(model_override=model, settings=settings).planning_provider
         except Exception:
