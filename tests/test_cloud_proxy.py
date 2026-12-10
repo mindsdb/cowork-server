@@ -91,6 +91,13 @@ def test_get_forwards_as_the_person_to_the_fixed_cloud(cloud):
     assert sent.headers["authorization"] == f"Bearer {SESSION}"
 
 
+def test_the_cloud_model_picker_is_reachable(cloud):
+    r = client.get("/api/v1/cloud/settings/recommended-models?role=planning")
+
+    assert r.status_code == 200
+    assert str(cloud.requests[-1].url) == f"{STAGING_CLOUD}/settings/recommended-models?role=planning"
+
+
 def test_post_body_streams_through(cloud):
     r = client.post("/api/v1/cloud/connectors/datasources/", json={"engine": "postgres"})
 
@@ -149,6 +156,8 @@ def test_event_stream_passes_through_unbuffered_with_the_ingress_accept(cloud):
     "path",
     [
         "settings/",
+        "settings/providers",
+        "settings/recommended-models-extra",
         "publish/",
         "cloud/schedules/",
         "connectors/oauth/start",

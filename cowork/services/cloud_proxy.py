@@ -65,6 +65,8 @@ ALLOWED_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("capabilities",),
     ("connectors", "datasources"),
     ("connectors", "specs"),
+    # The model picker of a cloud scheduled task; the rest of settings stays out.
+    ("settings", "recommended-models"),
 )
 
 _API_ORIGIN = re.compile(r"https://api([.-])((?:[a-z0-9-]+\.)*mindshub\.ai)")
