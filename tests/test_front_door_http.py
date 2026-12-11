@@ -57,12 +57,10 @@ def test_options_on_responses_is_open_in_org_mode(monkeypatch):
     401, under a comment saying it "carries its own OpenByDesign instead".
 
     A bare OPTIONS (no CORS preflight headers at all) under
-    identity_enforce=audit, not a real preflight: TrustedHeaderMiddleware's
-    own OPTIONS bypass requires Origin + Access-Control-Request-Method
-    together now, and asserting against that pair here would make this test
-    describe the middleware's bypass, not the route's own dependency, and
-    break the moment that pair is tightened further. Audit mode lets a
-    request with no identity through regardless of method, so what actually
+    identity_enforce=audit, not a real preflight: CORS would answer a real
+    one before the route runs, so this test would then describe CORS, not
+    the route's own dependency. Audit mode lets a request with no identity
+    through regardless of method, so what actually
     answers 200 here is the route's own OpenByDesign — the exact thing this
     test exists to prove.
     """
@@ -441,3 +439,36 @@ def test_the_desktop_reveals_a_stored_key_over_a_real_uvicorn_socket(stored_anth
 
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"value": stored_anthropic_key}
+
+
+# CORS sits outside the auth layers in create_app, so it answers a browser
+# preflight before either asks for identity or the token. Nothing else lets a
+# preflight through, so these pin that order on the real app.
+def test_a_browser_preflight_needs_no_identity_in_org_mode(org_client):
+    from cowork.common.settings.app_settings import get_app_settings
+
+    origin = get_app_settings().allowed_origins[0]
+    res = org_client.options(
+        "/api/v1/settings/",
+        headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+    )
+    assert res.status_code == 200
+    assert res.headers["access-control-allow-origin"] == origin
+
+
+def test_a_browser_preflight_needs_no_bearer_token_in_local_mode(monkeypatch):
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", "front-door-token")
+    from cowork.common.settings.app_settings import get_app_settings
+
+    get_app_settings.cache_clear()
+    client = _local_client()
+    origin = get_app_settings().allowed_origins[0]
+    res = client.options(
+        "/api/v1/settings/",
+        headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+    )
+    assert res.status_code == 200
+    assert res.headers["access-control-allow-origin"] == origin
+    # The token is still enforced on the request itself.
+    assert client.get("/api/v1/settings/", headers={"Origin": origin}).status_code == 401
