@@ -17,8 +17,7 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 
 from cowork.common.logger import get_logger
-from cowork.common.paths import cowork_home
-from cowork.common.private_stores import private_stores
+from cowork.common.private_stores import app_data_roots
 from cowork.common.settings.app_settings import TurnQueueSettings, get_app_settings
 from cowork.db.scoped import ScopedSession
 from cowork.models.conversation import Conversation
@@ -83,8 +82,7 @@ def _comparable_location(raw: str | Path) -> Path:
 
 
 def _store_roots() -> list[Path]:
-    raw = [cowork_home(), get_app_settings().coding.root_dir, Path.home() / ".anton", *private_stores()]
-    return [_comparable_location(item) for item in raw]
+    return [_comparable_location(item) for item in app_data_roots()]
 
 
 def _unavailable_reason() -> str | None:

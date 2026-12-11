@@ -982,6 +982,20 @@ class ProjectService:
                 continue
         return False
 
+    def _overlaps_a_library_folder(self, *, path: Path) -> bool:
+        """Whether `path` equals, sits inside or holds any project's own
+        Factory Library folder. A project's chats and agents write its whole
+        folder, and the Library's pages are written only through Cowork, so
+        the two never overlap; the Library folder's Save refuses the same
+        overlap from its side (`cowork.factory.library_folder`)."""
+        from cowork.factory.library_folder import overlaps_a_folder
+        from cowork.factory.models import FactoryProjectLibraryFolder
+
+        if not self.session.has_table(FactoryProjectLibraryFolder):
+            return False
+        rows = self.session.exec(self.session.select(FactoryProjectLibraryFolder)).all()
+        return overlaps_a_folder(folder=path, folders=(Path(row.folder) for row in rows))
+
     def _adopt_project_dir(self, base: str, path: Path) -> tuple[str, Path]:
         """Take a folder the user already has, creating nothing.
 
@@ -1009,6 +1023,11 @@ class ProjectService:
             raise ValueError("Choose a folder outside the Cowork projects directory")
         if self._path_in_use(resolved):
             raise ValueError("Another project already uses this folder")
+        if self._overlaps_a_library_folder(path=resolved):
+            raise ValueError(
+                "This folder is a project's Library folder, sits inside one, or holds one. "
+                "Choose another folder."
+            )
         # Refused rather than bumped to `<name>-2`. The allocated path can
         # safely bump because `mkdir` arbitrates a concurrent pair; adoption
         # creates nothing, so it has no such backstop and `projects` has no

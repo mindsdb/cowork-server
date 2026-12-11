@@ -1,0 +1,979 @@
+"""A project's own Library folder: the setting, the refusals a Save checks,
+the walk of the folder's Markdown files and the listing that adds a page for
+each file no page holds yet.
+
+A project names a folder the user already keeps, such as a git repository of
+notes, as its Library folder (``FactoryProjectLibraryFolder``). Each page's
+file then lives at its own path there (``cowork.factory.library.library_roots``).
+A Save copies the project's earlier pages into the folder and lists it; "Look
+for new files" and every sidecar start list it again. Cowork runs no git in
+the folder, and never deletes or moves a file there that it didn't create.
+"""
+
+import asyncio
+import errno
+import logging
+import os
+import re
+import stat
+import threading
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import NamedTuple
+from uuid import UUID, uuid4
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlmodel import Session, col, select
+
+from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_open, dir_scandir, dir_unlink, open_pinned_child
+from cowork.common.private_stores import app_data_roots
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import tenant_scope_required
+from cowork.db.session import sqlite_database_file
+from cowork.factory.contract import (
+    LIBRARY_FOLDER_FILE_LIMIT,
+    LIBRARY_FOLDER_WALK_ENTRY_LIMIT,
+    LIBRARY_MAX_TITLE_CHARS,
+    LibraryFolderLimit,
+    LibraryFolderRefusal,
+)
+from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.findings_section import _closes, _fence_marker, page_lines
+from cowork.factory.library import (
+    LibraryError,
+    PageLocationError,
+    _own_folder,
+    _page_folder,
+    _read_page_file,
+    copy_pages_into_folder_in_transaction,
+    folder_page_location,
+    list_folder_file_in_transaction,
+    store_library_folder,
+)
+from cowork.factory.library_contracts import PageKind, created_page_id, path_key
+from cowork.factory.library_watcher import refresh_watch_targets
+from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile
+from cowork.factory.notifier import notifier_for
+from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
+from cowork.factory.watched_files import _check_parts, is_link
+from cowork.factory.worktree_folder_settings import all_worktree_roots
+from cowork.factory.worktree_roots import FACTORY_FOLDER
+from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.project import Project
+from cowork.services.artifact_files import MAX_PATH_PARTS
+from cowork.services.projects import display_label
+
+logger = logging.getLogger(__name__)
+
+#: The most pages one write transaction of a listing adds, so a large folder
+#: lists in a few transactions and never holds the writer for long.
+LISTING_BATCH_PAGES = 500
+#: The most file bytes a listing holds in memory for one batch.
+_LISTING_BATCH_BYTES = 64 * 1024 * 1024
+
+#: A top-level file a listing lists as one of the project's own pages, by its
+#: ``path_key``, while the project has no page of that kind.
+_PROJECT_PAGE_FILES: dict[str, PageKind] = {
+    "readme.md": "readme", "context.md": "context", "state.md": "state", "log.md": "log",
+}
+
+#: A heading's closing run of ``#``, which CommonMark reads only after a space
+#: or tab, or as the whole heading.
+_CLOSING_HASHES = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
+#: A folder a walk never enters, by its exact name.
+_SKIPPED_FOLDER = "node_modules"
+#: The key of a folder named as the one Factory keeps worktrees in, which a
+#: walk never enters either and no Library folder may be or sit inside, in
+#: any case, as APFS opens it. Each organization's store chooses its own
+#: worktrees folder, so another store's can sit in a Library folder, and its
+#: repositories' Markdown files are no one's notes.
+_WORKTREES_FOLDER_KEY = path_key(path=FACTORY_FOLDER)
+
+
+# --- The answers and the refusals -------------------------------------------
+
+
+class ProjectLibraryFolder(BaseModel):
+    """A project's Library folder setting, as GET answers it. ``folder`` is
+    None while the project keeps its pages in Cowork's data folder."""
+
+    project_id: str
+    #: The absolute path as saved: the real path of the picked folder's parent, joined with the folder's own name.
+    folder: str | None
+    saved_at: AwareDatetime | None
+    #: When a listing of the folder last ended.
+    listed_at: AwareDatetime | None
+    #: When a listing last found the folder over a limit, and so listed nothing; None while under both.
+    over_limit_at: AwareDatetime | None
+    #: The limit that listing found the folder over: ``markdown_files`` for more than ``file_limit``
+    #: Markdown files, ``entries`` for more than ``entry_limit`` entries of any kind. None with ``over_limit_at``.
+    over_limit: LibraryFolderLimit | None
+    file_limit: int = LIBRARY_FOLDER_FILE_LIMIT
+    entry_limit: int = LIBRARY_FOLDER_WALK_ENTRY_LIMIT
+
+
+class ProjectLibraryFolderListing(ProjectLibraryFolder):
+    """A Save's or a listing's answer: the setting and how many files the listing added as pages."""
+
+    listed: int
+
+
+class ProjectLibraryFolderSave(BaseModel):
+    """A Save's body: the folder the user picked."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The picked folder's absolute path.
+    folder: str = Field(max_length=4096)
+
+
+class LibraryFolderRefused(BaseModel):
+    """A refused Save or listing, as a 409's ``detail``."""
+
+    error: LibraryFolderRefusal
+    #: The project whose folder overlaps the picked one, for ``library_folder_project_folder`` and ``library_folder_in_use``.
+    project_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: ``LIBRARY_FOLDER_FILE_LIMIT`` for ``library_folder_too_large``, and
+    #: ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` for ``library_folder_too_many_entries``.
+    limit: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The relative path of the file in the way, for ``library_folder_file_exists``,
+    #: and of the page whose file can't be kept, for ``library_folder_page_file_unkept``.
+    path: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class LibraryFolderError(Exception):
+    """Why a Save or a listing was refused. A refusal leaves the project's
+    Library folder setting as it was."""
+
+    def __init__(
+        self, *, code: LibraryFolderRefusal, project_name: str | None = None, limit: int | None = None,
+        path: str | None = None,
+    ) -> None:
+        super().__init__(code)
+        self.code = code
+        self.detail = LibraryFolderRefused(error=code, project_name=project_name, limit=limit, path=path)
+
+
+class LibraryFolderProjectNotFound(LookupError):
+    """No such project, or, for a listing, no Library folder of its own that
+    the signed-in owner saved."""
+
+
+# --- Comparing folders -------------------------------------------------------
+
+#: A folder's real path, each part as ``path_key`` folds it (``folder_key``).
+FolderKey = tuple[str, ...]
+
+
+def folder_key(*, folder: Path) -> FolderKey:
+    """The key two spellings of one folder share: its real path, each part
+    case-folded and in one Unicode normalization (``path_key``), since APFS
+    opens ``~/Notes`` and ``~/notes``, or a name in NFC and in NFD, as one
+    folder. A path that doesn't exist resolves as far as it does."""
+    return tuple(path_key(path=part) for part in Path(os.path.realpath(folder)).parts)
+
+
+def folders_overlap(*, left: FolderKey, right: FolderKey) -> bool:
+    """Whether two folders are one folder, or one holds the other."""
+    shared = min(len(left), len(right))
+    return left[:shared] == right[:shared]
+
+
+def _within(*, folder: FolderKey, root: FolderKey) -> bool:
+    """Whether ``folder`` is ``root`` or sits inside it."""
+    return folder[:len(root)] == root
+
+
+def overlaps_a_folder(*, folder: Path, folders: Iterable[Path]) -> bool:
+    """Whether ``folder`` equals, sits inside or holds any of ``folders``."""
+    key = folder_key(folder=folder)
+    return any(folders_overlap(left=key, right=folder_key(folder=other)) for other in folders)
+
+
+def _data_folders(*, db_uri: str) -> tuple[Path, ...]:
+    """Cowork's data folder, which no Library folder may equal, sit inside or
+    hold: the folder that holds the store's database, the store's Library
+    folder, and Cowork's own data everywhere else (``app_data_roots``): the
+    home under which every organization's store lives, the coding store,
+    Anton's folder and each private store. Desktop main moves an
+    organization's database and Library folder to ``orgs/<id>`` in the home
+    and leaves the home as it is. Factory's worktrees have a refusal of their
+    own (``_refuse_overlaps``)."""
+    library = store_library_folder(db_uri=db_uri)
+    # ``store_library_folder`` raises for a store with no database file.
+    database = sqlite_database_file(db_uri=db_uri) or library
+    return (database.expanduser().absolute().parent, library, *app_data_roots())
+
+
+# --- The walk ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FolderFile:
+    """A Markdown file a walk found, which a listing may add as a page."""
+
+    #: Its path in the folder, ``/``-separated, in the spelling it has on disk.
+    path: str
+    #: Its last change, as its modification time gives it.
+    changed_at: datetime
+
+
+@dataclass
+class FolderWalk:
+    """What a walk of a Library folder found."""
+
+    #: The Markdown files a page may hold (``folder_page_location``), sorted by path.
+    files: list[FolderFile] = field(default_factory=list)
+    #: The ``path_key`` of every Markdown file counted.
+    keys: set[str] = field(default_factory=set)
+    #: The Markdown files counted, up to ``LIBRARY_FOLDER_FILE_LIMIT`` + 1.
+    markdown_files: int = 0
+    #: The entries of any kind visited, up to ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` + 1.
+    entries: int = 0
+    #: Folders the walk could not open or read, whose files it left out.
+    unread_folders: int = 0
+
+    @property
+    def over_entry_limit(self) -> bool:
+        """Whether the walk stopped after more entries than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT``."""
+        return self.entries > LIBRARY_FOLDER_WALK_ENTRY_LIMIT
+
+    @property
+    def over_limit(self) -> LibraryFolderLimit | None:
+        """The limit the walk stopped at: ``entries`` for more entries than
+        ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT``, ``markdown_files`` for more than
+        ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files, None under both. A walk
+        stops at the first limit it passes, so only one trips. Were both over,
+        ``entries`` wins because ``_refuse_too_large`` checks it first, so a
+        listing names the limit a Save refuses the same walk for."""
+        if self.over_entry_limit:
+            return "entries"
+        if self.markdown_files > LIBRARY_FOLDER_FILE_LIMIT:
+            return "markdown_files"
+        return None
+
+
+#: What opening, reading or writing a folder the sidecar may not use answers.
+#: EPERM is macOS's privacy protection of a folder such as ~/Documents until
+#: the user grants Cowork access.
+_DENIED_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+#: What writing in a folder Cowork may not write answers: ``_DENIED_ERRNOS``,
+#: and EROFS for a folder on a read-only volume.
+_UNWRITABLE_ERRNOS = _DENIED_ERRNOS | {errno.EROFS}
+
+
+def _folder_refusal(*, error: OSError, writing: bool) -> "LibraryFolderError | None":
+    """The refusal an error opening, reading or (with ``writing``) writing
+    in a Library folder gives: ``library_folder_link`` for a link,
+    ``library_folder_not_found`` for a folder that isn't there or isn't a
+    folder, and ``library_folder_unreadable`` or
+    ``library_folder_unwritable`` for one the sidecar may not use. None for
+    any other error, which raises."""
+    if error.errno == errno.ELOOP:
+        return LibraryFolderError(code="library_folder_link")
+    if error.errno in (errno.ENOENT, errno.ENOTDIR):
+        return LibraryFolderError(code="library_folder_not_found")
+    if writing and error.errno in _UNWRITABLE_ERRNOS:
+        return LibraryFolderError(code="library_folder_unwritable")
+    if not writing and error.errno in _DENIED_ERRNOS:
+        return LibraryFolderError(code="library_folder_unreadable")
+    return None
+
+
+def _listable_name(*, name: str) -> bool:
+    """Whether a page's path may hold ``name`` as a part: valid Unicode, and a
+    plain name ``folder_page_location`` takes."""
+    try:
+        name.encode("utf-8")
+        _check_parts(parts=(name,), host_root=False)
+    except (UnicodeEncodeError, ValueError):
+        return False
+    return "\\" not in name
+
+
+class _Walker:
+    """One walk of a Library folder, which follows no link and opens no file."""
+
+    def __init__(self, *, folder: Path) -> None:
+        self.folder = folder
+        self.found = FolderWalk()
+
+    def walk(self, *, pinned: PinnedDir, parts: tuple[str, ...]) -> None:
+        folders: list[str] = []
+        try:
+            with dir_scandir(pinned) as scan:
+                for entry in scan:
+                    try:
+                        go_on = self._visit(entry=entry, parts=parts, folders=folders)
+                    except OSError:
+                        # An entry gone since the scan listed it.
+                        continue
+                    if not go_on:
+                        return
+        except OSError as error:
+            if not parts:
+                raise
+            # A folder the sidecar may not read keeps its files out of this listing.
+            self.found.unread_folders += 1
+            logger.debug("Skipped an unreadable folder in a Library folder", extra={"error_class": type(error).__name__})
+            return
+        for name in sorted(folders):
+            try:
+                child = open_pinned_child(pinned, name)
+            except OSError:
+                # Gone, swapped for a link, or unreadable since the scan.
+                self.found.unread_folders += 1
+                continue
+            try:
+                self.walk(pinned=child, parts=(*parts, name))
+            finally:
+                child.close()
+            if self.found.over_limit is not None:
+                return
+
+    def _visit(self, *, entry: os.DirEntry[str], parts: tuple[str, ...], folders: list[str]) -> bool:
+        """Count one entry, and keep a folder to enter or a Markdown file to
+        list. False once the walk is over a limit."""
+        found = self.found
+        found.entries += 1
+        if found.entries > LIBRARY_FOLDER_WALK_ENTRY_LIMIT:
+            return False
+        name = entry.name
+        if name.startswith(".") or entry.is_symlink() or entry.is_junction():
+            return True
+        if entry.is_dir(follow_symlinks=False):
+            skipped = name == _SKIPPED_FOLDER or path_key(path=name) == _WORKTREES_FOLDER_KEY
+            # A file below this folder needs one part more.
+            if not skipped and len(parts) + 2 <= MAX_PATH_PARTS and _listable_name(name=name):
+                folders.append(name)
+            return True
+        if not name.lower().endswith(".md") or not entry.is_file(follow_symlinks=False):
+            return True
+        found.markdown_files += 1
+        if found.markdown_files > LIBRARY_FOLDER_FILE_LIMIT:
+            return False
+        path = "/".join((*parts, name))
+        found.keys.add(path_key(path=path))
+        if not _listable_name(name=name):
+            return True
+        try:
+            folder_page_location(folder=self.folder, path=path)
+            changed = entry.stat(follow_symlinks=False).st_mtime
+        except (PageLocationError, OSError):
+            return True
+        found.files.append(FolderFile(path=path, changed_at=datetime.fromtimestamp(changed, UTC)))
+        return True
+
+
+def walk_library_folder(*, folder: Path) -> FolderWalk:
+    """Every Markdown file in ``folder`` that a page may hold, without
+    opening one.
+
+    The walk opens ``folder`` and each folder below it following no link
+    (``_page_folder``), and skips every link and junction, file or folder,
+    every name that starts with ``.``, each folder named exactly
+    ``node_modules``, each folder named ``_cowork-factory`` in any case,
+    where Factory keeps worktrees (``_WORKTREES_FOLDER_KEY``), every file
+    whose name doesn't end with ``.md`` in any case, and every path
+    ``folder_page_location`` refuses. It counts each
+    Markdown file it doesn't skip as a link or a hidden name, those under a
+    name a page can't hold included, and stops once it has counted
+    ``LIBRARY_FOLDER_FILE_LIMIT`` + 1 or visited more than
+    ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries (``FolderWalk.over_limit``).
+
+    Raises ``LibraryFolderError`` ``library_folder_not_found`` when the
+    folder isn't there or isn't a folder, ``library_folder_link`` when it is
+    a link, and ``library_folder_unreadable`` when the sidecar may not open
+    or read it (``_folder_refusal``). Any other error opening or reading the
+    folder itself raises; a folder below it that can't be read is left out
+    and counted.
+    """
+    walker = _Walker(folder=folder)
+    try:
+        with _page_folder(folder=_own_folder(folder=folder), create=False) as pinned:
+            walker.walk(pinned=pinned, parts=())
+    except PageLocationError as error:
+        raise LibraryFolderError(code="library_folder_not_found") from error
+    except OSError as error:
+        refusal = _folder_refusal(error=error, writing=False)
+        if refusal is None:
+            raise
+        raise refusal from error
+    walker.found.files.sort(key=lambda file: file.path)
+    return walker.found
+
+
+# --- Titles and kinds --------------------------------------------------------
+
+
+def _front_matter_end(*, lines: list[str]) -> int:
+    """The index of the first line after a leading YAML front matter block,
+    which opens with ``---`` on the first line and closes at the next ``---``
+    or ``...``. 0 when the file has none, or one that never closes."""
+    if not lines or lines[0].rstrip() != "---":
+        return 0
+    for index in range(1, len(lines)):
+        if lines[index].rstrip() in ("---", "..."):
+            return index + 1
+    return 0
+
+
+def _normalized_title(*, title: str) -> str | None:
+    try:
+        return normalize_source_title(title=title[:LIBRARY_MAX_TITLE_CHARS])
+    except (SourceTitleInvalid, UnicodeEncodeError):
+        return None
+
+
+def markdown_title(*, markdown: str, name: str) -> str:
+    """A listed file's title: its first line that starts with ``# ``, outside
+    a leading YAML front matter block and outside fenced code blocks, without
+    the heading's closing ``#`` run and the whitespace around it; else the
+    file's name without its ``.md``. The title is one line with no hidden
+    characters (``normalize_source_title``), cut to
+    ``LIBRARY_MAX_TITLE_CHARS``."""
+    lines = page_lines(markdown.removeprefix("﻿"))
+    fence: str | None = None
+    for line in lines[_front_matter_end(lines=lines):]:
+        if fence is not None:
+            if _closes(line, fence):
+                fence = None
+            continue
+        marker = _fence_marker(line)
+        if marker is not None:
+            fence = marker
+            continue
+        if line.startswith("# "):
+            heading = _normalized_title(title=_CLOSING_HASHES.sub("", line[2:].strip()))
+            if heading is not None:
+                return heading
+            break
+    return _normalized_title(title=name[:-len(".md")]) or _normalized_title(title=name) or name
+
+
+def _listed_kind(*, path: str, taken: set[str]) -> PageKind:
+    """The kind a listed file's page takes: one of the project's own kinds
+    for a top-level README.md, context.md, state.md or log.md, in any case
+    and normalization, while the project has no page of that kind; else
+    ``source``."""
+    kind = _PROJECT_PAGE_FILES.get(path_key(path=path))
+    return kind if kind is not None and kind not in taken else "source"
+
+
+# --- The setting -------------------------------------------------------------
+
+
+def _project(*, session: Session, project_id: UUID) -> Project:
+    project = session.get(Project, project_id)
+    if project is None:
+        raise LibraryFolderProjectNotFound(str(project_id))
+    return project
+
+
+def _answer(*, project_id: UUID, row: FactoryProjectLibraryFolder | None) -> ProjectLibraryFolder:
+    if row is None:
+        return ProjectLibraryFolder(
+            project_id=str(project_id), folder=None, saved_at=None, listed_at=None, over_limit_at=None,
+            over_limit=None,
+        )
+    return ProjectLibraryFolder(
+        project_id=str(project_id), folder=row.folder, saved_at=row.saved_at, listed_at=row.listed_at,
+        over_limit_at=row.over_limit_at, over_limit=row.over_limit,
+    )
+
+
+def read_library_folder(*, db_uri: str, project_id: UUID) -> ProjectLibraryFolder:
+    """The project's Library folder setting. Raises
+    ``LibraryFolderProjectNotFound`` for an unknown project."""
+    with read_transaction(db_uri=db_uri) as session:
+        _project(session=session, project_id=project_id)
+        return _answer(project_id=project_id, row=session.get(FactoryProjectLibraryFolder, project_id))
+
+
+def _picked_folder(*, picked: str) -> Path:
+    """The folder a Save keeps for the path the user picked: the real path of
+    its parent joined with its own name, so a parent that is a link, such as
+    ``/tmp``, is resolved and the folder itself never is.
+
+    Refuses ``library_folder_not_found`` for a path that isn't absolute or
+    names ``..``, isn't there or isn't a folder, ``library_folder_link``
+    for a folder that is itself a link, and ``library_folder_unreadable``
+    when a folder on the way may not be searched. Any other error reading
+    it raises."""
+    path = Path(picked)
+    if "\0" in picked or not path.is_absolute() or ".." in path.parts:
+        raise LibraryFolderError(code="library_folder_not_found")
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP):
+            raise LibraryFolderError(code="library_folder_not_found") from error
+        if error.errno in _DENIED_ERRNOS:
+            raise LibraryFolderError(code="library_folder_unreadable") from error
+        raise
+    if is_link(info=info):
+        raise LibraryFolderError(code="library_folder_link")
+    if not stat.S_ISDIR(info.st_mode):
+        raise LibraryFolderError(code="library_folder_not_found")
+    if not path.name:
+        return path
+    return Path(os.path.realpath(path.parent)) / path.name
+
+
+def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder: Path) -> None:
+    """Refuse, in this order, a project that already has a Library folder; a
+    folder that equals or sits inside a folder Factory keeps worktrees in
+    (``library_folder_worktrees_folder``); one that equals, sits inside or
+    holds Cowork's data folder; one that holds a folder Factory keeps
+    worktrees in (``library_folder_worktrees_folder`` again); and one that
+    equals, sits inside or holds any project's own folder (``Project.path``),
+    this project's included, or another project's Library folder in this
+    store.
+
+    An agent's worktree holds a repository's own Markdown files. This store's
+    worktrees folders are ``all_worktree_roots``; any folder named
+    ``_cowork-factory`` counts too, since another organization's store keeps
+    its own worktrees setting. The original root sits in Cowork's data
+    folder, so a folder in it hears of the worktrees, and a folder that holds
+    both hears of the data folder."""
+    if session.get(FactoryProjectLibraryFolder, project_id) is not None:
+        raise LibraryFolderError(code="library_folder_already_set")
+    key = folder_key(folder=folder)
+    worktrees = [folder_key(folder=root) for root in all_worktree_roots(session)]
+    if _WORKTREES_FOLDER_KEY in key or any(_within(folder=key, root=root) for root in worktrees):
+        raise LibraryFolderError(code="library_folder_worktrees_folder")
+    if any(folders_overlap(left=key, right=folder_key(folder=data)) for data in _data_folders(db_uri=db_uri)):
+        raise LibraryFolderError(code="library_folder_data_folder")
+    if any(folders_overlap(left=key, right=root) for root in worktrees):
+        raise LibraryFolderError(code="library_folder_worktrees_folder")
+    # Anton's chats get a project's whole folder, and Factory's agents work
+    # there in place when the project has no repository with a remote.
+    for project in session.exec(select(Project).order_by(Project.name)):
+        if folders_overlap(left=key, right=folder_key(folder=Path(project.path))):
+            raise LibraryFolderError(code="library_folder_project_folder", project_name=display_label(project))
+    for row in session.exec(select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)):
+        if folders_overlap(left=key, right=folder_key(folder=Path(row.folder))):
+            owner = session.get(Project, row.project_id)
+            raise LibraryFolderError(
+                code="library_folder_in_use", project_name=display_label(owner) if owner else str(row.project_id),
+            )
+
+
+def _refuse_too_large(*, walk: FolderWalk, page_keys: Iterable[str]) -> None:
+    """Refuse ``library_folder_too_many_entries`` for a folder whose walk
+    visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries, and
+    ``library_folder_too_large`` for one whose Markdown files, with the
+    earlier pages the Save copies into it, come to more than
+    ``LIBRARY_FOLDER_FILE_LIMIT``. A walk stops at whichever limit it passes
+    first, and the refusal names that one."""
+    if walk.over_entry_limit:
+        raise LibraryFolderError(code="library_folder_too_many_entries", limit=LIBRARY_FOLDER_WALK_ENTRY_LIMIT)
+    copies = sum(1 for key in set(page_keys) if key not in walk.keys)
+    if walk.markdown_files + copies > LIBRARY_FOLDER_FILE_LIMIT:
+        raise LibraryFolderError(code="library_folder_too_large", limit=LIBRARY_FOLDER_FILE_LIMIT)
+
+
+def _refuse_unwritable(*, folder: Path) -> None:
+    """Refuse ``library_folder_unwritable`` for a folder Cowork may not add a
+    file to, such as a read-only folder or one on a read-only volume, since
+    every page Cowork makes for the project is written there. The check
+    makes an empty file with a hidden name in the folder, opened following
+    no link, and removes it at once."""
+    name = f".cowork-write-check-{uuid4().hex}"
+    try:
+        with _page_folder(folder=_own_folder(folder=folder), create=False) as pinned:
+            os.close(dir_open(pinned, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
+            dir_unlink(pinned, name)
+    except OSError as error:
+        refusal = _folder_refusal(error=error, writing=True)
+        if refusal is None:
+            raise
+        raise refusal from error
+
+
+def _project_page_keys(*, session: Session, project_id: UUID) -> list[str]:
+    return list(session.exec(select(LibraryPageRow.path_key).where(LibraryPageRow.project_id == str(project_id))))
+
+
+def save_library_folder(
+    *, db_uri: str, owner_user_id: str, project_id: UUID, picked: str,
+) -> ProjectLibraryFolderListing:
+    """Save ``picked`` as the project's Library folder, copy the project's
+    earlier pages into it, and list it.
+
+    The refusals come in this order: ``library_folder_not_found``,
+    ``library_folder_link`` and ``library_folder_unreadable`` for the picked
+    folder, ``library_folder_already_set``,
+    ``library_folder_worktrees_folder`` for a folder in Factory's worktrees,
+    ``library_folder_data_folder``, ``library_folder_worktrees_folder``
+    again for a folder that holds them, ``library_folder_project_folder``,
+    ``library_folder_in_use``,
+    ``library_folder_unreadable`` again for its walk,
+    ``library_folder_too_many_entries``, ``library_folder_too_large``,
+    ``library_folder_unwritable``, ``library_folder_page_file_unkept`` and
+    ``library_folder_file_exists``. The walk runs before the write, with no
+    lock held; the write checks the setting, the overlaps and the folder's
+    own path again under the writer lock, checks that Cowork may add a file
+    to the folder (``_refuse_unwritable``), then saves the folder's row and
+    copies each earlier page's head into the folder
+    (``copy_pages_into_folder_in_transaction``), after it keeps any edit in
+    the page's file in the store as a version, in the same transaction, so a
+    refused copy saves nothing. A folder that went away before the copy
+    refuses ``library_folder_not_found``, and one the copy may not write in
+    ``library_folder_unwritable``. Raises ``LibraryFolderProjectNotFound``
+    for an unknown project.
+    """
+    with read_transaction(db_uri=db_uri) as session:
+        _project(session=session, project_id=project_id)
+    folder = _picked_folder(picked=picked)
+    with read_transaction(db_uri=db_uri) as session:
+        _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder)
+        page_keys = _project_page_keys(session=session, project_id=project_id)
+    _refuse_too_large(walk=walk_library_folder(folder=folder), page_keys=page_keys)
+    at = datetime.now(UTC)
+    with write_transaction(db_uri=db_uri) as session:
+        _project(session=session, project_id=project_id)
+        _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder)
+        # The folder, or a folder above it, may have become a link since the
+        # check: the write check and the copy then write nothing.
+        if _picked_folder(picked=str(folder)) != folder:
+            raise LibraryFolderError(code="library_folder_not_found")
+        _refuse_unwritable(folder=folder)
+        session.add(FactoryProjectLibraryFolder(
+            project_id=project_id, owner_user_id=owner_user_id, folder=str(folder), saved_at=at,
+        ))
+        session.flush()
+        try:
+            copied = copy_pages_into_folder_in_transaction(
+                session=session, project_id=str(project_id), folder=folder, store=store_library_folder(db_uri=db_uri),
+                at=at,
+            )
+        except LibraryError as error:
+            path = str(error.details.get("path"))
+            if error.code == "library_folder_file_exists":
+                raise LibraryFolderError(code="library_folder_file_exists", path=path) from error
+            if error.code == "library_folder_page_file_unkept":
+                raise LibraryFolderError(code="library_folder_page_file_unkept", path=path) from error
+            raise
+        except OSError as error:
+            refusal = _folder_refusal(error=error, writing=True)
+            if refusal is None:
+                raise
+            raise refusal from error
+    logger.info(
+        "Saved a project's Library folder",
+        extra={"event": "factory_library_folder_saved", "project_id": str(project_id), "count": copied},
+    )
+    # Every page of the project now has its file in the new folder.
+    refresh_watch_targets(db_uri=db_uri)
+    notifier_for(db_uri=db_uri).publish_state_change()
+    try:
+        listed = list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id)
+    except (LibraryFolderError, OSError) as error:
+        # The folder is saved, so the Save answers it; "Look for new files"
+        # lists it again. A refusal such as ``library_folder_unreadable``
+        # logs its code, and an error no refusal names, such as EIO, logs
+        # none.
+        logger.warning(
+            "Could not list a project's Library folder after its Save",
+            extra={
+                "event": "factory_library_folder_list_after_save", "project_id": str(project_id),
+                "reason": error.code if isinstance(error, LibraryFolderError) else None,
+                "error_class": type(error).__name__,
+            },
+        )
+        listed = 0
+    return _listing(db_uri=db_uri, project_id=project_id, listed=listed)
+
+
+def _listing(*, db_uri: str, project_id: UUID, listed: int) -> ProjectLibraryFolderListing:
+    return ProjectLibraryFolderListing(
+        **read_library_folder(db_uri=db_uri, project_id=project_id).model_dump(), listed=listed,
+    )
+
+
+# --- The listing -------------------------------------------------------------
+
+
+class _Known(NamedTuple):
+    """What the store already holds for a listing's files."""
+
+    #: The ``path_key`` of each page of the project, those in the Trash
+    #: included, and of each file a purge left unlisted.
+    project_keys: set[str]
+    #: The ``path_key`` of every page in the store, for the files the walk
+    #: found in Cowork's own file name pattern.
+    created_keys: set[str]
+
+
+#: SQLite's default bound on the parameters of one statement is 32,766; a
+#: lookup sends at most this many at once.
+_LOOKUP_CHUNK = 1000
+
+
+def _chunks[T](items: list[T], size: int) -> Iterator[list[T]]:
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def _cowork_named(*, key: str) -> bool:
+    """Whether a file's ``path_key`` is in Cowork's own file name pattern
+    (``created_page_id``). The pattern is matched on the key, since APFS
+    opens ``Findings/...-pg_<id>.md``, the spelling a walk reports in a
+    user's ``Findings/`` folder, as the ``findings/`` file Cowork wrote;
+    every part of the pattern is lowercase ASCII, which the key keeps."""
+    return created_page_id(path=key) is not None
+
+
+def _known(*, session: Session, project_id: UUID, walk: FolderWalk) -> _Known:
+    project = str(project_id)
+    project_keys = set(session.exec(select(LibraryPageRow.path_key).where(LibraryPageRow.project_id == project)))
+    project_keys.update(session.exec(
+        select(LibraryUnlistedFile.path_key).where(LibraryUnlistedFile.project_id == project)
+    ))
+    created = [key for key in (path_key(path=file.path) for file in walk.files) if _cowork_named(key=key)]
+    created_keys: set[str] = set()
+    for chunk in _chunks(created, _LOOKUP_CHUNK):
+        created_keys.update(session.exec(
+            select(LibraryPageRow.path_key).where(col(LibraryPageRow.path_key).in_(chunk))
+        ))
+    return _Known(project_keys=project_keys, created_keys=created_keys)
+
+
+def _new_files(*, walk: FolderWalk, known: _Known) -> list[FolderFile]:
+    """The files a listing adds pages for: each one no page of the project
+    holds, a purge didn't leave unlisted, and that isn't in Cowork's own file
+    name pattern with no page in this store, which another store or an older
+    database made and deletes at its own purge."""
+    new = []
+    for file in walk.files:
+        key = path_key(path=file.path)
+        if key in known.project_keys:
+            continue
+        if _cowork_named(key=key) and key not in known.created_keys:
+            continue
+        new.append(file)
+    return new
+
+
+class _ReadFile(NamedTuple):
+    file: FolderFile
+    body: bytes
+
+
+@dataclass
+class _ListingCount:
+    listed: int = 0
+    #: Files that were gone, were links or over the size limit when read, or couldn't be read.
+    unread: int = 0
+    #: Files no page keeps: not valid UTF-8, or a path or title a page can't hold.
+    refused: int = 0
+    #: Files another listing added first.
+    taken: int = 0
+
+
+def _read_batches(*, folder: Path, files: list[FolderFile], count: _ListingCount) -> Iterator[list[_ReadFile]]:
+    """The files' bytes, read following no link through the resolver's
+    pinned folders (``_read_page_file``), in batches of at most
+    ``LISTING_BATCH_PAGES`` files and ``_LISTING_BATCH_BYTES`` bytes."""
+    batch: list[_ReadFile] = []
+    size = 0
+    for file in files:
+        try:
+            read = _read_page_file(location=folder_page_location(folder=folder, path=file.path))
+        except (OSError, PageLocationError):
+            read = None
+        if not isinstance(read, bytes):
+            count.unread += 1
+            continue
+        if batch and (len(batch) == LISTING_BATCH_PAGES or size + len(read) > _LISTING_BATCH_BYTES):
+            yield batch
+            batch, size = [], 0
+        batch.append(_ReadFile(file=file, body=read))
+        size += len(read)
+    if batch:
+        yield batch
+
+
+#: The refusals of ``list_folder_file_in_transaction`` that leave a file
+#: unlisted rather than stop the listing. Each one writes nothing.
+_SKIPPED_REFUSALS = frozenset({"page_path_taken", "invalid_argument", "page_file_not_text", "page_file_too_large"})
+
+
+def _list_batch(
+    *, session: Session, row: FactoryProjectLibraryFolder, batch: list[_ReadFile], at: datetime,
+    count: _ListingCount,
+) -> None:
+    project_id = str(row.project_id)
+    taken = set(session.exec(select(LibraryPageRow.kind).where(
+        LibraryPageRow.project_id == project_id, col(LibraryPageRow.kind).in_(set(_PROJECT_PAGE_FILES.values())),
+    )))
+    for read in batch:
+        kind = _listed_kind(path=read.file.path, taken=taken)
+        name = read.file.path.rsplit("/", 1)[-1]
+        try:
+            list_folder_file_in_transaction(
+                session=session, owner_user_id=row.owner_user_id, project_id=project_id, path=read.file.path,
+                kind=kind, title=markdown_title(markdown=read.body.decode("utf-8", errors="replace"), name=name),
+                body=read.body, changed_at=read.file.changed_at, at=at,
+            )
+        except LibraryError as error:
+            if error.code not in _SKIPPED_REFUSALS:
+                raise
+            if error.code == "page_path_taken":
+                count.taken += 1
+            else:
+                count.refused += 1
+            continue
+        taken.add(kind)
+        count.listed += 1
+
+
+class _FolderRow(NamedTuple):
+    folder: Path
+    owner_user_id: str
+
+
+def _saved_folder(*, db_uri: str, project_id: UUID, owner_user_id: str) -> _FolderRow:
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(FactoryProjectLibraryFolder, project_id)
+        if row is None or row.owner_user_id != owner_user_id:
+            raise LibraryFolderProjectNotFound(str(project_id))
+        return _FolderRow(folder=Path(row.folder), owner_user_id=row.owner_user_id)
+
+
+def _still_saved(*, session: Session, project_id: UUID, saved: _FolderRow) -> FactoryProjectLibraryFolder | None:
+    """The folder's row, read in the caller's write, while it still names the folder the listing walked."""
+    row = session.get(FactoryProjectLibraryFolder, project_id)
+    if row is None or Path(row.folder) != saved.folder or row.owner_user_id != saved.owner_user_id:
+        return None
+    return row
+
+
+def list_library_folder(
+    *, db_uri: str, project_id: UUID, owner_user_id: str, stop: threading.Event | None = None,
+) -> int:
+    """Add a page for each Markdown file in the project's Library folder that
+    no page holds yet, and answer how many it added.
+
+    A folder over a limit lists nothing and sets ``over_limit_at``, with the
+    limit it passed as ``over_limit`` (``FolderWalk.over_limit``); a folder
+    under both limits clears the two. Otherwise each
+    file the walk found and ``_new_files`` keeps is read, a batch at a time
+    and before the batch's write, and listed in that write
+    (``list_folder_file_in_transaction``) as the folder row's owner's page.
+    A top-level README.md, context.md, state.md or log.md takes its kind
+    (``_listed_kind``), every other file is a ``source``, its title is
+    ``markdown_title``'s, and its date is the file's modification time. A
+    file another listing added first, or one no page keeps, is skipped. Every
+    listing that ends sets ``listed_at``. A set ``stop`` ends the listing
+    between batches.
+
+    Raises ``LibraryFolderProjectNotFound`` when the project has no Library
+    folder of its own, or another owner saved it, and ``LibraryFolderError``
+    ``library_folder_not_found``, ``library_folder_link`` or
+    ``library_folder_unreadable`` when the folder is gone, is now a link, or
+    is one the sidecar may no longer read (``walk_library_folder``).
+    """
+    saved = _saved_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id)
+    walk = walk_library_folder(folder=saved.folder)
+    count = _ListingCount()
+    if walk.over_limit is None:
+        with read_transaction(db_uri=db_uri) as session:
+            known = _known(session=session, project_id=project_id, walk=walk)
+        for batch in _read_batches(folder=saved.folder, files=_new_files(walk=walk, known=known), count=count):
+            if stop is not None and stop.is_set():
+                break
+            with write_transaction(db_uri=db_uri) as session:
+                row = _still_saved(session=session, project_id=project_id, saved=saved)
+                if row is None:
+                    break
+                _list_batch(session=session, row=row, batch=batch, at=datetime.now(UTC), count=count)
+    at = datetime.now(UTC)
+    with write_transaction(db_uri=db_uri) as session:
+        row = _still_saved(session=session, project_id=project_id, saved=saved)
+        if row is not None:
+            row.over_limit_at = None if walk.over_limit is None else at
+            row.over_limit = walk.over_limit
+            row.listed_at = at
+            session.add(row)
+    logger.info(
+        "Listed a project's Library folder",
+        extra={
+            "event": "factory_library_folder_listed", "project_id": str(project_id),
+            "outcome": "listed" if walk.over_limit is None else "over_limit", "over_limit": walk.over_limit,
+            "count": count.listed,
+            "markdown_files": walk.markdown_files, "unread_files": count.unread, "refused_files": count.refused,
+            "taken_files": count.taken, "unread_folders": walk.unread_folders,
+        },
+    )
+    if count.listed:
+        refresh_watch_targets(db_uri=db_uri)
+    notifier_for(db_uri=db_uri).publish_state_change()
+    return count.listed
+
+
+def list_project_library_folder(*, db_uri: str, project_id: UUID, owner_user_id: str) -> ProjectLibraryFolderListing:
+    """"Look for new files": list the project's Library folder and answer the
+    setting with the count listed. Raises as ``list_library_folder`` does,
+    and ``LibraryFolderProjectNotFound`` for an unknown project."""
+    with read_transaction(db_uri=db_uri) as session:
+        _project(session=session, project_id=project_id)
+    listed = list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id)
+    return _listing(db_uri=db_uri, project_id=project_id, listed=listed)
+
+
+# --- The start listing -------------------------------------------------------
+
+
+def list_library_folders_at_start(*, db_uri: str, stop: threading.Event | None = None) -> None:
+    """List each Library folder the sidecar's owner saved in this store. A
+    signed-out sidecar, a shared deployment and a store other than the
+    served one list nothing. Every error is logged and the next folder
+    lists, so a folder never stops the start."""
+    try:
+        owner = factory_owner_user_id()
+        if not owner or tenant_scope_required() or db_uri != get_app_settings().database.uri:
+            return
+        with read_transaction(db_uri=db_uri) as session:
+            project_ids = list(session.exec(
+                select(FactoryProjectLibraryFolder.project_id)
+                .where(FactoryProjectLibraryFolder.owner_user_id == owner)
+                .order_by(FactoryProjectLibraryFolder.project_id)
+            ))
+    except Exception as error:
+        logger.warning(
+            "Could not read the Library folders to list at start",
+            extra={"event": "factory_library_folder_start_failed", "error_class": type(error).__name__},
+        )
+        return
+    for project_id in project_ids:
+        if stop is not None and stop.is_set():
+            return
+        try:
+            list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner, stop=stop)
+        except Exception as error:
+            logger.warning(
+                "Could not list a project's Library folder at start",
+                extra={
+                    "event": "factory_library_folder_start_failed", "project_id": str(project_id),
+                    "error_class": type(error).__name__,
+                    "reason": error.code if isinstance(error, LibraryFolderError) else None,
+                },
+            )
+
+
+async def list_library_folders_after_start(*, db_uri: str) -> None:
+    """Run ``list_library_folders_at_start`` on a worker thread, beside the
+    served port. A cancel at shutdown ends it between batches and waits."""
+    stop = threading.Event()
+    listing = asyncio.create_task(asyncio.to_thread(list_library_folders_at_start, db_uri=db_uri, stop=stop))
+    try:
+        await asyncio.shield(listing)
+    except asyncio.CancelledError:
+        stop.set()
+        await asyncio.gather(listing, return_exceptions=True)
+        raise
+

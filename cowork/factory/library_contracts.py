@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, model_validator
 
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
+from cowork.factory.models import PageFileOrigin
 from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.work_item_contracts import FlowAgent
 
@@ -111,6 +112,10 @@ class LibraryPage(BaseModel):
     kind: PageKind
     title: str
     path: str
+    #: Whether Cowork wrote the page's file (``cowork``) or a listing found it
+    #: in the project's own Library folder (``folder``). The desktop shows a
+    #: page's path on its row only for ``folder``.
+    file_origin: PageFileOrigin
     writer_session_id: str | None
     writer_flow_agent: FlowAgent | None
     work_item_id: str | None

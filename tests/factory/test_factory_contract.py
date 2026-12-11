@@ -34,7 +34,9 @@ def test_the_mirrored_values():
     assert get_args(contract.LibraryFolderRefusal) == (
         "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
         "library_folder_project_folder", "library_folder_in_use", "library_folder_too_large",
-        "library_folder_file_exists", "library_folder_already_set",
+        "library_folder_file_exists", "library_folder_already_set", "library_folder_unreadable",
+        "library_folder_unwritable", "library_folder_too_many_entries", "library_folder_page_file_unkept",
+        "library_folder_worktrees_folder",
     )
     assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"

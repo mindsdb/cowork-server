@@ -1,0 +1,83 @@
+"""A project's own Library folder: read the setting, save it, and look for new files."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from cowork.api.v1.endpoints.guards import require_single_user
+from cowork.api.v1.permissions import WindowProof, require
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.contract import FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH, FACTORY_PROJECT_LIBRARY_FOLDER_PATH
+from cowork.factory.launch_routes import factory_route
+from cowork.factory.library_folder import (
+    LibraryFolderError,
+    LibraryFolderProjectNotFound,
+    ProjectLibraryFolder,
+    ProjectLibraryFolderListing,
+    ProjectLibraryFolderSave,
+    list_project_library_folder,
+    read_library_folder,
+    save_library_folder,
+)
+from cowork.factory.library_routes import library_owner
+from cowork.factory.start_routes import start_owner
+
+router = APIRouter(dependencies=[Depends(require_single_user)])
+#: The signed-in owner of the window that sent the proof (``start_owner``).
+WindowOwner = Annotated[str, Depends(start_owner)]
+
+
+def _project_id(*, project_id: str) -> UUID:
+    """A Project's id, a UUID; any other id names no project."""
+    try:
+        return UUID(project_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="not_found") from None
+
+
+@contextmanager
+def _folder_errors() -> Iterator[None]:
+    try:
+        yield
+    except LibraryFolderProjectNotFound:
+        raise HTTPException(status_code=404, detail="not_found") from None
+    except LibraryFolderError as error:
+        raise HTTPException(status_code=409, detail=error.detail.model_dump()) from None
+
+
+@router.get(factory_route(FACTORY_PROJECT_LIBRARY_FOLDER_PATH), response_model=ProjectLibraryFolder)
+def read_project_library_folder(*, project_id: str) -> ProjectLibraryFolder:
+    library_owner()
+    with _folder_errors():
+        return read_library_folder(db_uri=get_app_settings().database.uri, project_id=_project_id(project_id=project_id))
+
+
+@router.patch(
+    factory_route(FACTORY_PROJECT_LIBRARY_FOLDER_PATH), dependencies=[Depends(require(WindowProof))],
+    response_model=ProjectLibraryFolderListing,
+)
+def save_project_library_folder(
+    *, project_id: str, body: ProjectLibraryFolderSave, owner: WindowOwner,
+) -> ProjectLibraryFolderListing:
+    # Points the project's pages at a folder of the person's and lists its files as their source pages.
+    with _folder_errors():
+        return save_library_folder(
+            db_uri=get_app_settings().database.uri, owner_user_id=owner,
+            project_id=_project_id(project_id=project_id), picked=body.folder,
+        )
+
+
+@router.post(
+    factory_route(FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH), dependencies=[Depends(require(WindowProof))],
+    response_model=ProjectLibraryFolderListing,
+)
+def list_project_library_folder_files(*, project_id: str, owner: WindowOwner) -> ProjectLibraryFolderListing:
+    # Lists the folder's new files as the person's source pages, which every agent in the project reads.
+    with _folder_errors():
+        return list_project_library_folder(
+            db_uri=get_app_settings().database.uri, project_id=_project_id(project_id=project_id),
+            owner_user_id=owner,
+        )

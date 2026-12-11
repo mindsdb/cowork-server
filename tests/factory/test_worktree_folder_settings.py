@@ -2,7 +2,8 @@
 
 import json
 import os
-from uuid import uuid4
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,9 +12,11 @@ from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.models import FactoryProjectLibraryFolder
 from cowork.factory.worktree_folder_settings import effective_root
 from cowork.factory.worktree_roots import legacy_root
 from cowork.factory.worktrees import WorktreeRefused
+from cowork.factory.write_path import write_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
 
@@ -138,3 +141,44 @@ def test_saved_extra_folder_cannot_cover_worktrees(client, factory_home, tmp_pat
         assert refusal.json()["detail"]["code"] == "worktrees_folder_overlap"
         with pytest.raises(WorktreeRefused, match="worktrees_folder_default_unavailable"):
             effective_root(db_uri=factory_home.db_uri, owner="one", project_id=None)
+
+
+@pytest.mark.parametrize("per_project", [False, True])
+def test_a_projects_library_folder_cannot_cover_worktrees(
+    client, factory_home, factory_work_item_project, tmp_path, per_project,
+):
+    """A Project's own Library folder is listed and watched at any depth, so a pick whose worktrees
+    would equal, sit inside or hold one is refused with ``worktrees_folder_library``, and the setting
+    stays as it was. A saved folder whose worktrees came to overlap one is refused at a launch with
+    the setting's own ``unavailable`` code."""
+    project = factory_work_item_project
+    url = project_url(project) if per_project else DEFAULT
+    chosen, picked = tmp_path / "chosen", tmp_path / "picked"
+    (chosen / "notes").mkdir(parents=True)
+    picked.mkdir()
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(project), owner_user_id="one", folder=str(chosen / "notes"), saved_at=datetime.now(UTC),
+        ))
+
+    def move_library_folder(folder):
+        with factory_home.connect() as conn:
+            conn.execute("UPDATE factory_project_library_folders SET folder = ?", (str(folder),))
+
+    # A Library folder beside the worktrees leaves the pick as it is.
+    assert write(client, url, chosen).status_code == 200
+    for library in (picked, picked / "_cowork-factory", picked / "_cowork-factory" / "nested"):
+        move_library_folder(library)
+        refusal = write(client, url, picked)
+        assert (refusal.status_code, refusal.json()["detail"]) == (422, {
+            "code": "worktrees_folder_library",
+            "message": "Choose a worktrees folder outside each Project’s Library folder.",
+        })
+        assert client.get(url).json()["folder"] == str(chosen)
+    for library in (chosen, chosen / "_cowork-factory" / "nested"):
+        move_library_folder(library)
+        with pytest.raises(WorktreeRefused) as failure:
+            effective_root(db_uri=factory_home.db_uri, owner="one", project_id=project)
+        assert failure.value.code == (
+            "worktrees_folder_project_unavailable" if per_project else "worktrees_folder_default_unavailable"
+        )

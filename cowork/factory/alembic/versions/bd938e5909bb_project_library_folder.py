@@ -35,6 +35,7 @@ def upgrade() -> None:
         sa.Column("folder", sa.String(4096), nullable=False),
         sa.Column("saved_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("over_limit_at", sa.DateTime(timezone=True)),
+        sa.Column("over_limit", sa.String()),
         sa.Column("listed_at", sa.DateTime(timezone=True)),
     )
     op.add_column(

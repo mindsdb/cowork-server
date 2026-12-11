@@ -6,6 +6,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from cowork.common.encryption import key_file_path
+from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import OAuthSettings, get_app_settings
 
 
@@ -35,3 +36,12 @@ def private_stores() -> list[Path]:
     if database:
         stores.extend(Path(database + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
     return stores
+
+
+def app_data_roots() -> list[Path]:
+    """Every location that holds Cowork's own data: the Cowork home, under
+    which every organization's store lives, the coding store, Anton's folder
+    in the user's home, and each private store. A folder a person picks for
+    Cowork to use, a chat's working folder or a project's Library folder,
+    may not equal, sit inside or hold one."""
+    return [cowork_home(), Path(get_app_settings().coding.root_dir), Path.home() / ".anton", *private_stores()]

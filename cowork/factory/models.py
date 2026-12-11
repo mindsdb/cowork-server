@@ -22,6 +22,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
+from cowork.factory.contract import LibraryFolderLimit
 from cowork.factory.work_item_contracts import new_work_item_id
 
 FACTORY_REGISTRY = registry()
@@ -1112,8 +1113,10 @@ class FactoryProjectLibraryFolder(FactoryModel, table=True):
     #: The folder's absolute path.
     folder: str = Field(max_length=4096)
     saved_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
-    #: When a listing last found more Markdown files than ``LIBRARY_FOLDER_FILE_LIMIT``; None while under it.
+    #: When a listing last found the folder over a limit; None while under both.
     over_limit_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: The limit that listing found the folder over, set and cleared with ``over_limit_at``.
+    over_limit: LibraryFolderLimit | None = Field(default=None, sa_type=sa.String)  # type: ignore[call-overload]
     #: When a listing of the folder last ended.
     listed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 

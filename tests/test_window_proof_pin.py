@@ -207,6 +207,14 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/extra-folders", ("PUT",)): (
         "change which folders outside the Project every agent of the Project can read and write"
     ),
+    ("/api/v1/factory/projects/{project_id}/library-folder", ("PATCH",)): (
+        "point a Cowork project's Library at a folder on this computer, so Cowork writes every page's file there"
+        " and lists its Markdown files as source pages the person added, which every agent in the project reads"
+    ),
+    ("/api/v1/factory/projects/{project_id}/library-folder/listing", ("POST",)): (
+        "list a Library folder's new Markdown files as source pages the person added, so a file an agent dropped"
+        " there reaches every agent in the project as the person's own source material"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/first-start", ("GET",)): "read the signed-in window’s current first-agent approval and session",
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
@@ -1014,7 +1022,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
     # that a box took back a closed record's words, which drops them.
     # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
-    assert len(proof_routes) <= 225, (
+    # A project's Library folder adds two that act for the person: its Save (PATCH library-folder) and
+    # Look for new files (POST library-folder/listing).
+    assert len(proof_routes) <= 227, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

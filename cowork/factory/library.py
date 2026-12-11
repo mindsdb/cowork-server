@@ -266,6 +266,11 @@ def _library_directory(*, db_uri: str) -> Path:
     return get_app_settings().library_dir or database.parent / "library"
 
 
+def store_library_folder(*, db_uri: str) -> Path:
+    """The store's Library folder, expanded and absolute."""
+    return _library_directory(db_uri=db_uri).expanduser().absolute()
+
+
 class PageLocationError(ValueError):
     """A page's stored path that its Library folder can't hold, or a
     project's own Library folder that isn't an absolute path with a name."""
@@ -2008,16 +2013,42 @@ class _PageCopy(NamedTuple):
     write: bool
 
 
-def copy_pages_into_folder_in_transaction(*, session: Session, project_id: str, folder: Path) -> int:
+def _keep_store_file_edit(*, session: Session, store: Path, page: LibraryPageRow, at: datetime) -> None:
+    """Before a copy moves a page out of the store's Library folder, keep
+    what an editor wrote to its file there as an ``external`` version
+    (``_capture_outside_edit``), since nothing reads that file after the
+    move. A file that holds what Cowork can't keep (a link, a file over the
+    size limit or not valid UTF-8, or one that can't be read) refuses with
+    ``LibraryError("library_folder_page_file_unkept", path=...)``, naming
+    the page's path. A page whose stored path the store's folder can't hold
+    has no file there to keep."""
+    try:
+        location = _store_page_location(store=store, page=page)
+    except PageLocationError:
+        return
+    try:
+        outside = _capture_outside_edit(session=session, location=location, page=page, at=at)
+    except OSError as error:
+        raise LibraryError("library_folder_page_file_unkept", path=page.path) from error
+    if outside in ("link", "too_large", "not_text"):
+        raise LibraryError("library_folder_page_file_unkept", path=page.path)
+
+
+def copy_pages_into_folder_in_transaction(
+    *, session: Session, project_id: str, folder: Path, store: Path, at: datetime,
+) -> int:
     """Copy the head of each of the project's pages into ``folder``, the
     project's new Library folder, at the page's own path, in the caller's
-    write. Returns how many files it wrote.
+    write. Returns how many files it wrote. ``store`` is the store's Library
+    folder, where the project's pages' files are until the copy.
 
     Every page of the project counts: each kind, ``note`` and ``resume``
-    among them, and the pages in the Trash. Each target is checked before
-    anything is written (``_copy_target``). A regular file that already
-    holds the page's head counts as copied, which finishes a copy a crash
-    cut short. Anything else there refuses with
+    among them, and the pages in the Trash. First each page's file in the
+    store keeps an edit no check has kept yet as a version
+    (``_keep_store_file_edit``), so the copy writes it. Each target is then
+    checked before anything is written (``_copy_target``). A regular file
+    that already holds the page's head counts as copied, which finishes a
+    copy a crash cut short. Anything else there refuses with
     ``LibraryError("library_folder_file_exists", path=...)``, naming the
     page's path, and nothing is written. Each head is then written only
     where no name is (``dir_atomic_write`` with ``create_only``), and only
@@ -2030,6 +2061,8 @@ def copy_pages_into_folder_in_transaction(*, session: Session, project_id: str, 
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
     ).all()
+    for page in pages:
+        _keep_store_file_edit(session=session, store=store, page=page, at=at)
     copies = []
     for page in pages:
         location = folder_page_location(folder=folder, path=page.path)

@@ -461,9 +461,10 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
             "_vault_scratch_dir",
             "pod_local_only(cowork_home() / 'tmp', 'tmp')",
         ),
-        # A refusal root, not a store: no working folder may overlap any of
-        # Cowork's data, whichever organization's stores sit under it.
-        ("cowork/services/conversation_folders.py", "_store_roots.raw", "cowork_home()"),
+        # A refusal root, not a store: no working folder and no project's own
+        # Library folder may overlap any of Cowork's data, whichever
+        # organization's stores sit under it.
+        ("cowork/common/private_stores.py", "app_data_roots", "cowork_home()"),
         # The desktop sandbox denies the whole account root, every
         # organization's stores included, and keeps one person's temp files
         # and package caches in a folder under it.

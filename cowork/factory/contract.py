@@ -165,27 +165,68 @@ LIBRARY_FOLDER_FILE_LIMIT = 10_000
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 200_000
 
-#: Why a project's Library folder was not saved. A refusal leaves the
-#: project's Library as it was.
+#: The limit a listing found a project's own Library folder over, which it
+#: keeps beside ``over_limit_at`` and ``ProjectLibraryFolder`` answers as
+#: ``over_limit``. A listing over either limit lists no new file.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderLimit = Literal[
+    # More than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files.
+    "markdown_files",
+    # More than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries of any kind, however few Markdown files.
+    "entries",
+]
+
+#: Why a project's Library folder was not saved, or not listed. A refusal
+#: leaves the project's Library as it was. A route answers each with 409 and
+#: ``{"error": <code>, ...}`` as its detail (cowork/factory/library_folder_routes.py).
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LibraryFolderRefusal = Literal[
-    # The picked folder isn't there, or isn't a folder.
+    # The picked folder isn't there, isn't a folder or isn't an absolute path; or the saved folder is gone.
     "library_folder_not_found",
-    # The picked folder is a link.
+    # The picked folder is itself a link. A link among its parents, such as /tmp, is resolved.
     "library_folder_link",
     # The picked folder is Cowork's data folder, a folder inside it, or a folder that holds it.
     "library_folder_data_folder",
-    # The picked folder is the folder the project's chats run in, which a session may write.
+    # The picked folder is a project's own folder, which its chats and agents may write, a folder inside
+    # one, or a folder that holds one. The refusal names the project as ``project_name``.
     "library_folder_project_folder",
-    # Another project uses the picked folder, a folder inside it, or a folder that holds it.
+    # Another project's Library folder is the picked folder, sits inside it or holds it. The refusal names
+    # that project as ``project_name``.
     "library_folder_in_use",
-    # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files.
+    # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files, counting the earlier
+    # pages a Save copies into it. The refusal carries that limit as ``limit``.
     "library_folder_too_large",
-    # The picked folder already holds a different file at an earlier page's path, which the refusal names.
+    # The picked folder already holds a different file at an earlier page's path, which the refusal names
+    # as ``path``.
     "library_folder_file_exists",
     # The project already has a Library folder, which can't be changed or cleared.
     "library_folder_already_set",
+    # The sidecar may not open or read the folder, or a folder on the way to it: its permissions, or macOS's
+    # privacy protection of a folder such as ~/Documents until the user grants Cowork access. A Save or a
+    # listing.
+    "library_folder_unreadable",
+    # Cowork may not add a file to the picked folder: a read-only folder, or one on a read-only volume.
+    "library_folder_unwritable",
+    # A walk of the picked folder visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries of any kind,
+    # however few Markdown files it holds. The refusal carries that limit as ``limit``.
+    "library_folder_too_many_entries",
+    # An earlier page's file in Cowork's data folder holds what Cowork can't keep as a version (a link, a
+    # file over the size limit or not valid UTF-8, or one it can't read), so a Save would leave it behind.
+    # The refusal names the page's path as ``path``; Restore file on the page clears it.
+    "library_folder_page_file_unkept",
+    # The picked folder is a folder Factory keeps worktrees in, a folder inside one, or a folder that holds
+    # one: the original root, the ``_cowork-factory`` folder of each chosen worktrees folder, and each root a
+    # worktree recorded. A folder named ``_cowork-factory``, or one inside it, counts for any store.
+    "library_folder_worktrees_folder",
 ]
+
+#: A project's own Library folder: GET reads the setting and PATCH saves it.
+#: POST on the listing path lists the folder's new Markdown files ("Look for
+#: new files"). The PATCH and the POST need the window's proof and
+#: ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_LIBRARY_FOLDER_PATH = "/api/v1/factory/projects/{project_id}/library-folder"
+FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/listing"
 
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
