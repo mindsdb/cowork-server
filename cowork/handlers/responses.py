@@ -2056,7 +2056,7 @@ class ResponsesHandler:
                 or provider_api_key(settings, Provider.MINDS_CLOUD) is not None):
             return None, None
         from anton.core.llm.openai import OpenAIProvider
-        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model
+        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model, turn_zdr_blocked
 
         corr = str(uuid4())
         gate = await mint_turn_llm(
@@ -2066,6 +2066,7 @@ class ResponsesHandler:
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
             coding_model=turn_coding_model(settings, self.scope.org_id),
+            zdr_blocked=turn_zdr_blocked(settings, self.scope.org_id),
         )
         provider = OpenAIProvider(
             api_key=gate.block["api_key"],

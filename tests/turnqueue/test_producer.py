@@ -1846,6 +1846,49 @@ def test_the_orgs_zdr_answer_covers_a_saved_list_that_predates_it(provider, expe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zdr_blocked", "coding_model", "expected"),
+    [
+        # ZDR blocks the override: the caller's ZDR-allowed model, else the free model when ZDR allows it.
+        (frozenset({"sonnet"}), "kimi", "kimi"),
+        (frozenset({"sonnet"}), None, "mindshub_air"),
+        # The override is allowed, or ZDR blocks other models only: the override still wins.
+        (frozenset(), "kimi", "sonnet"),
+        (frozenset({"mindshub_air"}), "kimi", "sonnet"),
+    ],
+)
+async def test_the_deployment_override_yields_to_zdr(monkeypatch, zdr_blocked, coding_model, expected):
+    from cowork.common.settings.app_settings import TurnQueueSettings
+
+    monkeypatch.setattr(prod, "mint_turn_key_details", AsyncMock(
+        return_value=MintedTurnKey(key="k", prefix="p", ttl_seconds=60),
+    ))
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="sonnet")
+    llm = await prod.mint_turn_llm(
+        org_id="o", user_id="u", correlation_id="c", settings=settings,
+        coding_model=coding_model, zdr_blocked=zdr_blocked,
+    )
+    assert llm.block["coding_model"] == expected
+
+
+def test_turn_zdr_blocked_adds_the_free_model_when_the_orgs_zdr_is_on():
+    import time
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.services import mindshub_teams
+
+    user_settings = UserSettings(minds_model_zdr_blocked=json.dumps(["sonnet"]))
+    assert prod.turn_zdr_blocked(None, "org-zdr") == frozenset()
+    mindshub_teams._org_zdr_seen["org-zdr"] = (ZdrState.ON, time.monotonic())
+    try:
+        assert prod.turn_zdr_blocked(user_settings, "org-zdr") == {"sonnet", MINDS_FREE_MODEL}
+        assert prod.turn_zdr_blocked(user_settings, "org-other") == {"sonnet"}
+    finally:
+        mindshub_teams._org_zdr_seen.pop("org-zdr", None)
+
+
+@pytest.mark.asyncio
 async def test_mint_llm_block_uses_base_url_override():
     """An explicit minds_base_url (per-PR / non-standard env) overrides the
     env-slug derivation, so the pod calls the right environment's inference."""

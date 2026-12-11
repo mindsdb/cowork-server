@@ -1072,7 +1072,7 @@ async def test_router_binding_mints_per_turn_key_in_hosted_org_mode(monkeypatch)
         lambda **kwargs: real_client(**{**kwargs, "http_client": http_client, "max_retries": 0}),
     )
 
-    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None):
+    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None, zdr_blocked=frozenset()):
         minted["corr"] = correlation_id
         minted["workspace_id"] = workspace_id
         return producer.TurnLlm(block=block, turn_key_id=None, ttl_seconds=1200)
@@ -1136,7 +1136,7 @@ async def test_router_binding_omits_workspace_id_when_none_picked(monkeypatch):
     )
     minted = {}
 
-    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None):
+    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None, zdr_blocked=frozenset()):
         minted["workspace_id"] = workspace_id
         return producer.TurnLlm(
             block={"provider": "minds-cloud", "api_key": "mdb_test", "base_url": "http://gw/v1"},
@@ -1178,7 +1178,7 @@ async def test_router_binding_hands_the_key_prefix_to_the_turn_when_datasources_
     block = {"provider": "minds-cloud", "api_key": "mdb_gate.secret", "base_url": "http://gw/v1"}
     minted = {}
 
-    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None):
+    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None, zdr_blocked=frozenset()):
         minted["workspace_id"] = workspace_id
         return producer.TurnLlm(block=block, turn_key_id="mdb_gate", ttl_seconds=6000)
 
