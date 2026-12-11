@@ -137,9 +137,7 @@ def _require_factory_name(slug: str) -> None:
 def _package(*, service: SkillService, slug: str) -> _Package:
     """The packaged folder for ``slug``, read through the package reader the store's own
     checks use. Raises FactorySkillUnavailable when it can't be read."""
-    # Callers hold ``slug`` to the Factory set; basename keeps the join a path leaf that
-    # Snyk Code sees as sanitized.
-    folder = service.builtin_skills_dir / os.path.basename(slug)
+    folder = service.builtin_skills_dir / slug
     content, skill = _packaged_factory_skill(folder)
     fingerprint = builtin_fingerprint(folder)
     if fingerprint is None:
@@ -156,7 +154,7 @@ def _without_settings(skill: Skill) -> Skill:
 def _holds_only_skill_files(service: SkillService, slug: str) -> bool:
     """Whether the store's folder for ``slug`` holds nothing but a regular SKILL.md and
     anton's usage sidecar, as the packaged folder does."""
-    with opened_subdir_nofollow(service.root, os.path.basename(slug)) as folder:
+    with opened_subdir_nofollow(service.root, slug) as folder:
         return not _extra_entries(folder)
 
 
@@ -334,7 +332,7 @@ def _restore_package(*, service: SkillService, slug: str, package: _Package) -> 
     """The packaged folder's contents in the store's folder, exactly: every entry but a
     regular SKILL.md and anton's usage sidecar goes, then SKILL.md is replaced in one atomic
     write, as the seeding update writes it (SkillService._refresh_builtin_skill)."""
-    mode = stat.S_IMODE((service.builtin_skills_dir / os.path.basename(slug) / SKILL_FILE).stat().st_mode)
+    mode = stat.S_IMODE((service.builtin_skills_dir / slug / SKILL_FILE).stat().st_mode)
     with opened_subdir_nofollow(service.root, slug) as folder:
         for name, is_dir in _extra_entries(folder):
             if is_dir:

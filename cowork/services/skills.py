@@ -1033,11 +1033,8 @@ class SkillService:
         if self.has_stored_factory_identity(skill.name):
             return False
         try:
-            # The checks above hold the name to the Factory set; basename keeps each path built
-            # from it a leaf that Snyk Code sees as sanitized.
-            name = os.path.basename(skill.name)
-            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / name)
-            return skill == shipped and self._matches_factory_files(name, content)
+            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / skill.name)
+            return skill == shipped and self._matches_factory_files(skill.name, content)
         except OSError:
             if strict:
                 raise
