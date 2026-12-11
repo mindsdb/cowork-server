@@ -188,8 +188,10 @@ LibraryFolderRefusal = Literal[
     "library_folder_link",
     # The picked folder is Cowork's data folder, a folder inside it, or a folder that holds it.
     "library_folder_data_folder",
-    # The picked folder is a project's own folder, which its chats and agents may write, a folder inside
-    # one, or a folder that holds one. The refusal names the project as ``project_name``.
+    # The picked folder is a folder a project's agents work in in place, a folder inside one, or a folder that
+    # holds one: the project's own folder, which its chats and agents may write, each folder it lists, and each
+    # checkout with no remote. A checkout with a remote is saved. The refusal names the project as
+    # ``project_name``.
     "library_folder_project_folder",
     # Another project's Library folder is the picked folder, sits inside it or holds it. The refusal names
     # that project as ``project_name``.

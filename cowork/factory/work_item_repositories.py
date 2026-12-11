@@ -6,7 +6,7 @@ from uuid import UUID
 from sqlmodel import Session
 
 from cowork.coding.git_transport import is_local_git_source, is_valid_branch_name
-from cowork.coding.project_models import RepositoryResource
+from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.contract import RepositoryWithoutRemoteDetail
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemRepository
@@ -72,6 +72,15 @@ def has_remote_identity(*, resource: RepositoryResource) -> bool:
 def runs_as_folder(*, resource: RepositoryResource) -> bool:
     """A checkout with no remote: Factory works in it in place, as a plain folder, with no branch or PR."""
     return bool(resource.local_path) and not has_remote_identity(resource=resource)
+
+
+def in_place_folder(*, resource: ProjectResource) -> str | None:
+    """The folder a Factory agent works in in place for one of a Project's resources, as stored: a folder the
+    Project lists, or a checkout with no remote (``runs_as_folder``). None for a repository with a remote, whose
+    agents work in worktrees of it, and for a repository with no checkout on this computer."""
+    if isinstance(resource, LocalFolderResource):
+        return resource.path
+    return resource.local_path if runs_as_folder(resource=resource) else None
 
 
 def _snapshot(resource: RepositoryResource, branch: str | None) -> WorkItemRepository:

@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, col, delete, select
 
 from cowork import app_secret, server
+from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.common import paths
 from cowork.common.paths import BUILD_HOME_NAMES, electron_app_data
 from cowork.common.settings.app_settings import get_app_settings
@@ -40,7 +41,9 @@ from cowork.factory.library_folder import folder_key, folders_overlap, markdown_
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, PageVersionRow
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
+from cowork.schemas.project_repositories import ProjectResourcePatch
 from cowork.server import create_app
+from cowork.services.project_repositories import ProjectResourceConflictError, ProjectRepositoryService
 from cowork.services.projects import ProjectService
 from tests._launch_handoff import PROOF, TOKEN
 from tests.factory.conftest import FactoryHome
@@ -112,6 +115,27 @@ def _add_project(*, db_uri: str, name: str, path: Path) -> str:
         session.add(project)
         session.commit()
         return str(project.id)
+
+
+def _list_in(*, db_uri: str, project_id: str, resources: list[ProjectResource]) -> None:
+    """Add ``resources`` to the project, as its Code settings do."""
+    with Session(db_session.get_engine(db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        project = ProjectService(scoped).get_project(UUID(project_id))
+        for resource in resources:
+            ProjectRepositoryService(scoped).add_resource(project, resource)
+
+
+def _plain(*, id: str, path: Path) -> LocalFolderResource:
+    """A folder a project lists."""
+    return LocalFolderResource(id=id, name=id, path=str(path), computer_id="this-mac")
+
+
+def _checkout(*, id: str, path: Path, remote: str | None = None) -> RepositoryResource:
+    """A project's repository checked out at ``path``, with a remote when ``remote`` names one."""
+    if remote is None:
+        return RepositoryResource(id=id, name=id, local_path=str(path), computer_id="this-mac")
+    return RepositoryResource(id=id, name=id, source_url=remote, local_path=str(path))
 
 
 def _set_folder(*, db_uri: str, project_id: str, folder: Path, owner: str = OWNER) -> None:
@@ -320,15 +344,29 @@ def test_look_for_new_files_on_a_folder_another_owner_saved_answers_not_found(
 
 @pytest.fixture
 def other_project(factory_home, tmp_path) -> SimpleNamespace:
-    """A project the user made from a folder of their own, and one whose Library folder is their team's notes."""
+    """A project the user made from a folder of their own, and one whose Library folder is their team's notes.
+    The first lists a folder of drafts on a shelf, a checkout with no remote and a notes repository with its
+    remote. Factory's agents work in the first two in place, and in worktrees of the third."""
     work = tmp_path / "work"
     (work / "docs").mkdir(parents=True)
     team = tmp_path / "team notes"
     (team / "sub").mkdir(parents=True)
-    _add_project(db_uri=factory_home.db_uri, name="work", path=work)
+    drafts = tmp_path / "shelf" / "drafts"
+    (drafts / "inside").mkdir(parents=True)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    notes_repository = tmp_path / "notes repository"
+    notes_repository.mkdir()
+    worker = _add_project(db_uri=factory_home.db_uri, name="work", path=work)
+    _list_in(db_uri=factory_home.db_uri, project_id=worker, resources=[
+        _plain(id="drafts", path=drafts), _checkout(id="scratch", path=scratch),
+        _checkout(id="notes", path=notes_repository, remote="https://github.com/example/notes.git"),
+    ])
     library_owner = _add_project(db_uri=factory_home.db_uri, name="team", path=factory_home.home / "projects" / "team")
     _set_folder(db_uri=factory_home.db_uri, project_id=library_owner, folder=team)
-    return SimpleNamespace(work=work, team=team)
+    return SimpleNamespace(
+        work=work, team=team, drafts=drafts, shelf=drafts.parent, scratch=scratch, notes_repository=notes_repository,
+    )
 
 
 REFUSALS = [
@@ -353,6 +391,10 @@ REFUSALS = [
     ("inside-project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
     ("holds-project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
     ("this-projects-folder", {"error": "library_folder_project_folder", "project_name": "alpha"}),
+    ("listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
+    ("inside-listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
+    ("holds-listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
+    ("checkout-with-no-remote", {"error": "library_folder_project_folder", "project_name": "work"}),
     ("library-folder", {"error": "library_folder_in_use", "project_name": "team"}),
     ("inside-library-folder", {"error": "library_folder_in_use", "project_name": "team"}),
     ("holds-library-folder", {"error": "library_folder_in_use", "project_name": "team"}),
@@ -440,6 +482,14 @@ def _picked(
             session.add(project)
             session.commit()
         return str(mine)
+    if case == "listed-folder":
+        return str(other.drafts)
+    if case == "inside-listed-folder":
+        return str(other.drafts / "inside")
+    if case == "holds-listed-folder":
+        return str(other.shelf)
+    if case == "checkout-with-no-remote":
+        return str(other.scratch)
     if case == "library-folder":
         return str(other.team)
     if case == "inside-library-folder":
@@ -478,17 +528,26 @@ def test_each_refusal_names_itself_and_leaves_the_setting_as_it_was(
     assert {page.file_origin for page in _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project).values()} == {"cowork"}
 
 
-@pytest.mark.parametrize("case", ["beside-project-folder", "beside-library-folder", "repository-docs"])
+@pytest.mark.parametrize("case", [
+    "beside-project-folder", "beside-library-folder", "repository-docs", "beside-listed-folder",
+    "checkout-with-a-remote",
+])
 def test_a_folder_beside_each_refused_one_is_saved_and_listed(
     folder_api, factory_home, factory_work_item_project, other_project, tmp_path, case,
 ):
     """The accepted half of the refusal table: a sibling of another project's
-    folder, a sibling of another project's Library folder, and the ``docs``
-    folder of a git repository no project uses."""
+    folder, a sibling of another project's Library folder, the ``docs``
+    folder of a git repository no project uses, a sibling of a folder
+    another project lists, and a checkout another project names with its
+    remote, since Factory's agents work in worktrees of it."""
     if case == "beside-project-folder":
         picked = tmp_path / "work notes"
     elif case == "beside-library-folder":
         picked = tmp_path / "team notes 2"
+    elif case == "beside-listed-folder":
+        picked = other_project.shelf / "drafts 2026"
+    elif case == "checkout-with-a-remote":
+        picked = other_project.notes_repository
     else:
         (tmp_path / "repo" / ".git").mkdir(parents=True)
         _put(folder=tmp_path / "repo" / ".git", path="HEAD.md", body=b"# Not a note\n")
@@ -1672,7 +1731,8 @@ async def test_the_lifespan_lists_the_owners_folders_beside_the_port(boot, facto
 
 
 def _adopt(*, factory_home, project_id: str, tmp_path: Path, picked: str, refused: bool) -> None:
-    """Adopt ``picked`` beside a project's Library folder ``shared/notes``, and check the adoption is ``refused`` or made."""
+    """Adopt ``picked`` beside a project's Library folder ``shared/notes``, and check the adoption is ``refused``,
+    with the text that names the folder and the project ``alpha``, or made."""
     shared = tmp_path / "shared"
     (shared / "notes" / "inside").mkdir(parents=True)
     (shared / "beside").mkdir()
@@ -1680,8 +1740,12 @@ def _adopt(*, factory_home, project_id: str, tmp_path: Path, picked: str, refuse
     with Session(db_session.get_engine(factory_home.db_uri)) as session:
         service = ProjectService(ScopedSession(session, LOCAL_SCOPE))
         if refused:
-            with pytest.raises(ValueError, match="Library folder"):
+            with pytest.raises(ValueError) as refusal:
                 service.create_project("adopted", path=shared / picked)
+            assert str(refusal.value) == (
+                f"'{(shared / picked).resolve()}' is the Library folder of the project 'alpha', sits inside it, or"
+                " holds it. Choose another folder."
+            )
         else:
             assert Path(service.create_project("adopted", path=shared / picked).path) == (shared / picked).resolve()
     assert factory_home.rows(sql="SELECT COUNT(*) FROM projects WHERE name = 'adopted'") == [(0 if refused else 1,)]
@@ -1707,3 +1771,125 @@ def test_a_project_never_adopts_a_folder_inside_a_library_folder_spelled_in_anot
         factory_home=factory_home, project_id=factory_work_item_project, tmp_path=tmp_path, picked="NOTES/inside",
         refused=True,
     )
+
+
+# --- Listing a folder in a project ---------------------------------------------
+
+
+def _stored_resources(*, db_uri: str, project_id: str) -> list[ProjectResource]:
+    with Session(db_session.get_engine(db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        return ProjectRepositoryService(scoped).list_resources(ProjectService(scoped).get_project(UUID(project_id)))
+
+
+@pytest.mark.parametrize(("case", "refused"), [
+    pytest.param("the-library-folder", True, id="the-library-folder-listed"),
+    pytest.param("inside", True, id="a-folder-inside-it-listed"),
+    pytest.param("holder", True, id="the-folder-that-holds-it-listed"),
+    pytest.param("no-remote", True, id="the-library-folder-as-a-checkout-with-no-remote"),
+    pytest.param("remote", False, id="the-library-folder-as-a-checkout-with-its-remote"),
+    pytest.param("beside", False, id="a-sibling-listed"),
+])
+def test_a_project_never_lists_a_folder_agents_work_in_in_place_over_a_library_folder(
+    factory_home, factory_work_item_project, tmp_path, case, refused,
+):
+    """The reverse of a Save's ``library_folder_project_folder``: Factory's agents work in place in a folder a
+    project lists and in a checkout with no remote, so neither may equal, sit inside or hold a project's Library
+    folder. The refusal's text names the folder and the project whose Library folder it overlaps, and the routes
+    answer it, which the window shows. A checkout with its remote is added: agents work in worktrees of it."""
+    notes = tmp_path / "shared" / "notes"
+    (notes / "inside").mkdir(parents=True)
+    (tmp_path / "shared" / "beside").mkdir()
+    _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=notes)
+    resource = {
+        "the-library-folder": _plain(id="notes", path=notes),
+        "inside": _plain(id="notes", path=notes / "inside"),
+        "holder": _plain(id="notes", path=notes.parent),
+        "no-remote": _checkout(id="notes", path=notes),
+        "remote": _checkout(id="notes", path=notes, remote="https://github.com/example/notes.git"),
+        "beside": _plain(id="notes", path=tmp_path / "shared" / "beside"),
+    }[case]
+
+    if refused:
+        with pytest.raises(ProjectResourceConflictError) as refusal:
+            _list_in(db_uri=factory_home.db_uri, project_id=factory_work_item_project, resources=[resource])
+        folder = resource.path if isinstance(resource, LocalFolderResource) else resource.local_path
+        assert str(refusal.value) == (
+            f"'{folder}' is the Library folder of the project 'alpha', sits inside it, or holds it."
+            " Choose another folder."
+        )
+    else:
+        _list_in(db_uri=factory_home.db_uri, project_id=factory_work_item_project, resources=[resource])
+    stored = _stored_resources(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    assert stored == ([] if refused else [resource])
+
+
+def test_a_change_that_puts_agents_in_place_in_a_library_folder_is_refused_and_any_other_saves(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """A notes repository with its remote may be both a project's repository and a Library folder. Removing its
+    remote would put Factory's agents in it in place, so a change of the row and a save of the project's whole list
+    that does so are refused, and the row keeps its remote. Their text says that a checkout with no remote is where
+    agents work in place, so the remote must stay. A change that moves a listed folder into the Library folder hears
+    only to choose another folder. A save that leaves the row as it was saves, and an import keeps what it brings."""
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=notes)
+    with_remote = _checkout(id="notes", path=notes, remote="https://github.com/example/notes.git")
+    no_remote = _checkout(id="notes", path=notes)
+    beside = _plain(id="beside", path=tmp_path / "beside")
+    _list_in(db_uri=factory_home.db_uri, project_id=factory_work_item_project, resources=[with_remote])
+
+    def stored() -> list[ProjectResource]:
+        return _stored_resources(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+
+    remote_removed = (
+        f"'{notes}' is the Library folder of the project 'alpha', sits inside it, or holds it. A checkout with no"
+        " remote is where agents work in place, so keep its remote."
+    )
+    project_id = UUID(factory_work_item_project)
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        service = ProjectRepositoryService(scoped)
+        project = ProjectService(scoped).get_project(project_id)
+        with pytest.raises(ProjectResourceConflictError) as refusal:
+            service.update_resource(
+                project, resource_id="notes", patch=ProjectResourcePatch(source_url=None, computer_id="this-mac"),
+                from_this_machine=True,
+            )
+        assert str(refusal.value) == remote_removed
+        session.rollback()
+        with pytest.raises(ProjectResourceConflictError) as refusal:
+            service.stage_resources(project, [no_remote, beside])
+        assert str(refusal.value) == remote_removed
+        session.rollback()
+    assert stored() == [with_remote]
+
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        project = ProjectService(scoped).get_project(project_id)
+        ProjectRepositoryService(scoped).stage_resources(project, [with_remote, beside])
+        session.commit()
+    assert stored() == [with_remote, beside]
+
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        with pytest.raises(ProjectResourceConflictError) as refusal:
+            ProjectRepositoryService(scoped).update_resource(
+                ProjectService(scoped).get_project(project_id), resource_id="beside",
+                patch=ProjectResourcePatch(path=str(notes / "inside")), from_this_machine=True,
+            )
+        assert str(refusal.value) == (
+            f"'{notes / 'inside'}' is the Library folder of the project 'alpha', sits inside it, or holds it."
+            " Choose another folder."
+        )
+        session.rollback()
+    assert stored() == [with_remote, beside]
+
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        ProjectRepositoryService(scoped).stage_resources(
+            ProjectService(scoped).get_project(project_id), [no_remote], importing=True,
+        )
+        session.commit()
+    assert stored() == [no_remote]

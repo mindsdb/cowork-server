@@ -191,6 +191,42 @@ class ProjectPathNotAllowedError(ValueError):
     """A caller chose a project folder on a deployment that does not allow one."""
 
 
+def library_folder_overlap(*, folder: str | Path, project_name: str, removes_a_remote: bool = False) -> str:
+    """Why a project can't take `folder`, which equals, sits inside or holds
+    the own Library folder of the project `project_name`
+    (`overlapping_library_folder_project`). With `removes_a_remote`, the
+    change only removes a checkout's remote, so the text says why that
+    matters and what the person can do instead."""
+    overlap = f"'{folder}' is the Library folder of the project '{project_name}', sits inside it, or holds it."
+    if removes_a_remote:
+        return f"{overlap} A checkout with no remote is where agents work in place, so keep its remote."
+    return f"{overlap} Choose another folder."
+
+
+def overlapping_library_folder_project(session: ScopedSession, *, path: Path) -> str | None:
+    """The name of the project whose own Factory Library folder `path`
+    equals, sits inside or holds, or None when it overlaps none. A project's
+    chats and agents work in its own folder in place, and Factory's agents in
+    each folder it lists and each checkout with no remote, while the Library
+    lists each new file it finds in its folder as the person's own, so a
+    project refuses such a folder. The Library folder's Save refuses the same
+    overlap from its side (`cowork.factory.library_folder`)."""
+    from cowork.factory.library_folder import folder_key, folders_overlap
+    from cowork.factory.models import FactoryProjectLibraryFolder
+
+    if not session.has_table(FactoryProjectLibraryFolder):
+        return None
+    key = folder_key(folder=path)
+    rows = session.exec(
+        session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
+    ).all()
+    for row in rows:
+        if folders_overlap(left=key, right=folder_key(folder=Path(row.folder))):
+            owner = session.get(Project, row.project_id)
+            return display_label(owner) if owner else str(row.project_id)
+    return None
+
+
 class ProjectInUseError(Exception):
     """Another person still has conversations or schedules in a shared project.
 
@@ -982,20 +1018,6 @@ class ProjectService:
                 continue
         return False
 
-    def _overlaps_a_library_folder(self, *, path: Path) -> bool:
-        """Whether `path` equals, sits inside or holds any project's own
-        Factory Library folder. A project's chats and agents write its whole
-        folder, and the Library's pages are written only through Cowork, so
-        the two never overlap; the Library folder's Save refuses the same
-        overlap from its side (`cowork.factory.library_folder`)."""
-        from cowork.factory.library_folder import overlaps_a_folder
-        from cowork.factory.models import FactoryProjectLibraryFolder
-
-        if not self.session.has_table(FactoryProjectLibraryFolder):
-            return False
-        rows = self.session.exec(self.session.select(FactoryProjectLibraryFolder)).all()
-        return overlaps_a_folder(folder=path, folders=(Path(row.folder) for row in rows))
-
     def _republish_library_pages_in_the_store(self, project_id: UUID) -> None:
         """Mark each Factory Library page Cowork made in the project's own
         Library folder as waiting for its publish, before the delete's
@@ -1050,11 +1072,8 @@ class ProjectService:
             raise ValueError("Choose a folder outside the Cowork projects directory")
         if self._path_in_use(resolved):
             raise ValueError("Another project already uses this folder")
-        if self._overlaps_a_library_folder(path=resolved):
-            raise ValueError(
-                "This folder is a project's Library folder, sits inside one, or holds one. "
-                "Choose another folder."
-            )
+        if (owner := overlapping_library_folder_project(self.session, path=resolved)) is not None:
+            raise ValueError(library_folder_overlap(folder=resolved, project_name=owner))
         # Refused rather than bumped to `<name>-2`. The allocated path can
         # safely bump because `mkdir` arbitrates a concurrent pair; adoption
         # creates nothing, so it has no such backstop and `projects` has no

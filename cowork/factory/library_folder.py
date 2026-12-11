@@ -30,7 +30,7 @@ from sqlmodel import Session, col, select
 from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_open, dir_scandir, dir_unlink, open_pinned_child
 from cowork.common.private_stores import app_data_roots
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.db.scoped import tenant_scope_required
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.db.session import sqlite_database_file
 from cowork.factory.contract import (
     LIBRARY_FOLDER_FILE_LIMIT,
@@ -58,11 +58,13 @@ from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, L
 from cowork.factory.notifier import notifier_for
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
 from cowork.factory.watched_files import _check_parts, is_link
+from cowork.factory.work_item_repositories import in_place_folder
 from cowork.factory.worktree_folder_settings import all_worktree_roots
 from cowork.factory.worktree_roots import FACTORY_FOLDER
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
+from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import display_label
 
 logger = logging.getLogger(__name__)
@@ -539,14 +541,35 @@ def _saved_setting(*, session: Session, project_id: UUID, folder: Path) -> Proje
     return _answer(project_id=project_id, row=row)
 
 
+def _in_place_folders(*, session: Session) -> list[tuple[Project, list[Path]]]:
+    """Each project in the store, by name, with the folders its agents work
+    in in place: its own folder (``Project.path``), which Anton's chats get
+    whole, and each folder it lists and each checkout with no remote
+    (``in_place_folder``), as Factory reads them (``worktrees._ProjectFolders``).
+    A checkout with a remote is left out, since Factory's agents work in
+    worktrees of it, so a notes repository a project names may still be a
+    Library folder."""
+    projects = list(session.exec(select(Project).order_by(Project.name)))
+    codes = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_projects_for(projects)
+    return [
+        (project, [Path(project.path), *(
+            Path(folder) for resource in code.resources
+            if (folder := in_place_folder(resource=resource)) is not None
+        )])
+        for project, code in zip(projects, codes, strict=True)
+    ]
+
+
 def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder: Path) -> None:
     """Refuse, in this order, a folder that equals or sits inside a folder
     Factory keeps worktrees in (``library_folder_worktrees_folder``); one
     that equals, sits inside or holds Cowork's data folder; one that holds a
     folder Factory keeps worktrees in (``library_folder_worktrees_folder``
-    again); and one that equals, sits inside or holds any project's own
-    folder (``Project.path``), this project's included, or another project's
-    Library folder in this store.
+    again); one that equals, sits inside or holds a folder any project's
+    agents work in in place (``_in_place_folders``), this project's
+    included (``library_folder_project_folder``); and one that equals, sits
+    inside or holds another project's Library folder in this store
+    (``library_folder_in_use``).
 
     An agent's worktree holds a repository's own Markdown files. This store's
     worktrees folders are ``all_worktree_roots``; any folder named
@@ -562,10 +585,9 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
         raise LibraryFolderError(code="library_folder_data_folder")
     if any(folders_overlap(left=key, right=root) for root in worktrees):
         raise LibraryFolderError(code="library_folder_worktrees_folder")
-    # Anton's chats get a project's whole folder, and Factory's agents work
-    # there in place when the project has no repository with a remote.
-    for project in session.exec(select(Project).order_by(Project.name)):
-        if folders_overlap(left=key, right=folder_key(folder=Path(project.path))):
+    # A file an agent writes in such a folder would list as the person's own.
+    for project, folders in _in_place_folders(session=session):
+        if any(folders_overlap(left=key, right=folder_key(folder=other)) for other in folders):
             raise LibraryFolderError(code="library_folder_project_folder", project_name=display_label(project))
     for row in session.exec(select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)):
         if folders_overlap(left=key, right=folder_key(folder=Path(row.folder))):

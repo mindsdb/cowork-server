@@ -36,8 +36,10 @@ from fastapi.testclient import TestClient
 from httpx import Response
 from sqlmodel import Session
 
+from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.common import paths
 from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import library_folder, library_purge
 from cowork.factory.contract import (
     FACTORY_LIBRARY_PAGES_PATH,
@@ -51,6 +53,8 @@ from cowork.factory.library_contracts import TRASH_RETENTION, path_key
 from cowork.factory.library_folder import LibraryFolderRefused
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
+from cowork.services.project_repositories import ProjectRepositoryService
+from cowork.services.projects import ProjectService
 from tests.factory.conftest import FactoryHome
 from tests.factory.test_library_folder import (
     NFD_NAME,
@@ -481,6 +485,51 @@ def _a_sibling_of_another_projects_folder(scene: Scene) -> Pick:
 def _another_projects_folder_in_another_case(scene: Scene) -> Pick:
     _case_insensitive(scene)
     return Pick(folder=scene.projects / "WORK", project_name="work")
+
+
+def _named_by_work(scene: Scene, resource: ProjectResource) -> None:
+    """Add ``resource`` to the project ``work``, as its Code settings do."""
+    with Session(db_session.get_engine(scene.store.db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        project = ProjectService(scoped).get_project_by_name("work")
+        ProjectRepositoryService(scoped).add_resource(project, resource)
+
+
+def _a_folder_work_lists(scene: Scene) -> Path:
+    """~/Documents/Work drafts, a folder the project ``work`` lists, where Factory's agents work in place."""
+    drafts = scene.user / "Documents" / "Work drafts"
+    _put(folder=drafts, path="pitch/outline.md", body=b"# Outline\n")
+    _named_by_work(scene, LocalFolderResource(
+        id="drafts", name="Work drafts", path=str(drafts), computer_id="this-mac",
+    ))
+    return drafts
+
+
+def _a_sibling_of_a_folder_work_lists(scene: Scene) -> Pick:
+    sibling = _a_folder_work_lists(scene).parent / "Personal drafts"
+    _put(folder=sibling, path="letter.md", body=b"# Letter\n")
+    return Pick(folder=sibling, listed=("letter.md",))
+
+
+def _a_checkout_with_no_remote_work_names(scene: Scene) -> Pick:
+    """~/Projects/scratch, a repository with no remote the project ``work`` names: Factory's agents work in it in
+    place, with no branch or PR."""
+    scratch = scene.projects / "scratch"
+    _put(folder=scratch, path=".git/HEAD", body=b"ref: refs/heads/main\n")
+    _put(folder=scratch, path="plan.md", body=b"# Plan\n")
+    _named_by_work(scene, RepositoryResource(
+        id="scratch", name="scratch", local_path=str(scratch), computer_id="this-mac",
+    ))
+    return Pick(folder=scratch, project_name="work")
+
+
+def _the_notes_repository_work_names_with_its_remote(scene: Scene) -> Pick:
+    """The notes repository, which the project ``work`` names with its remote: Factory's agents work in worktrees
+    of it, so it may be a Library folder too."""
+    _named_by_work(scene, RepositoryResource(
+        id="notes", name="notes", source_url="https://github.com/pat/notes.git", local_path=str(scene.notes),
+    ))
+    return Pick(folder=scene.notes, listed=tuple(NOTES))
 
 
 def _docs_of_a_repository_with_a_remote(scene: Scene) -> Pick:
@@ -1056,6 +1105,19 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("docs-in-this-projects-own-repository", "library_folder_project_folder",
          _save_row(lambda scene: Pick(folder=scene.projects / "app" / "docs", project_name="alpha"))), ()),
     (Row("docs-of-a-repository-with-a-remote", "allow", _save_row(_docs_of_a_repository_with_a_remote)), ()),
+    # Folders another project lists, where its agents work in place, beside a folder next to them and the notes
+    # repository it names with its remote.
+    (Row("a-folder-another-project-lists", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=_a_folder_work_lists(scene), project_name="work"))), ()),
+    (Row("a-folder-inside-a-folder-another-project-lists", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=_a_folder_work_lists(scene) / "pitch", project_name="work"))), ()),
+    (Row("the-documents-folder-that-holds-it", "library_folder_project_folder",
+         _save_row(lambda scene: Pick(folder=_a_folder_work_lists(scene).parent, project_name="work"))), ()),
+    (Row("a-checkout-with-no-remote-another-project-names", "library_folder_project_folder",
+         _save_row(_a_checkout_with_no_remote_work_names)), ()),
+    (Row("a-sibling-of-a-folder-another-project-lists", "allow", _save_row(_a_sibling_of_a_folder_work_lists)), ()),
+    (Row("the-notes-repository-another-project-names-with-its-remote", "allow",
+         _save_row(_the_notes_repository_work_names_with_its_remote)), ()),
     # 10,001 Markdown files beside exactly 10,000.
     (Row("one-file-past-the-limit", "library_folder_too_large", _save_row(_one_file_past_the_limit)), ()),
     (Row("exactly-the-file-limit", "allow", _save_row(_exactly_the_file_limit)), ()),
