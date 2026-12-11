@@ -2644,7 +2644,7 @@ def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_
         raise PublishUrlMissing()
     if (
         get_app_settings().deployment_kind == "self-hosted"
-        and not is_mindshub_publish_url(entry.get("url"))
+        and not (isinstance(entry.get("url"), str) and is_mindshub_publish_url(entry["url"]))
         and _self_hosted_without_publisher(get_user_settings())
     ):
         raise PublishUrlMissing()

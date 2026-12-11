@@ -220,7 +220,14 @@ def test_self_hosted_publishes_where_the_operator_says_with_the_publish_token(
     lambda: publish.unpublish_identifier(
         "report", {"url": "https://publisher.internal/a/report"}, api_key="key", publish_url="https://view.mindshub.ai",
     ),
-], ids=["publish", "versions", "rollback", "take-down", "take-down-of-a-page-not-on-mindshub"])
+    lambda: publish.unpublish_identifier("report", {"url": 42}, api_key="key", publish_url="https://view.mindshub.ai"),
+    lambda: publish.unpublish_identifier(
+        "report", {"url": {"host": "view.mindshub.ai"}}, api_key="key", publish_url="https://view.mindshub.ai",
+    ),
+], ids=[
+    "publish", "versions", "rollback", "take-down", "take-down-of-a-page-not-on-mindshub",
+    "take-down-of-a-number-link", "take-down-of-an-object-link",
+])
 def test_self_hosted_without_a_publish_url_refuses_naming_the_setting(self_hosted, monkeypatch, call):
     monkeypatch.setattr(publish, "get_user_settings", lambda *a, **k: _settings())
     monkeypatch.setattr("anton.publisher.unpublish", lambda *a, **k: pytest.fail("reached the publisher"))
