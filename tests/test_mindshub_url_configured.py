@@ -15,6 +15,7 @@ import cowork.models.setting  # noqa: F401  (registers the settings table)
 from cowork.api.v1.endpoints import coding, coding_runtime
 from cowork.coding import runtime
 from cowork.coding.engines.base import EngineCredentials
+from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import Provider, UserSettings, mindshub_url_configured
 from cowork.handlers.jev_route import gate_mode
@@ -202,3 +203,9 @@ def test_self_hosted_code_mode_with_minds_url_on_mindshub_reads_zdr(self_hosted,
     monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
     runtime._zdr_known_on(coding._credentials(_mindshub_roles_and_nothing_else()))
     assert mindshub_asked == ["mdb_x"]
+
+
+def test_self_hosted_code_mode_refusal_without_minds_url_names_it(self_hosted):
+    # The renderer reads the prefix; the key is always set on a self-hosted server.
+    message = runtime_credential.missing_minds_key_message()
+    assert message.startswith("MindsHub is not connected") and "MINDS_URL" in message
