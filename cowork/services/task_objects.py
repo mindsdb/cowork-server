@@ -662,9 +662,9 @@ def record_new_artifacts(
         from cowork.services.artifact_locations import record_listed_folders
 
         # The diff listed the whole folder, so a copy no turn end claims,
-        # such as one a shell `cp -r` makes, is among these folders. Nothing
-        # else checks them unless the caller asks for the project's
-        # self-heal, so a failed check reaches it.
+        # such as one a shell `cp -r` makes, is among these folders and is
+        # logged as a duplicate. The check writes no row; a failed one asks
+        # for the project's self-heal, which lists the folders again.
         try:
             record_listed_folders(session, project_id=UUID(str(project_id)), listing=listed_ids)
         except Exception as exc:
