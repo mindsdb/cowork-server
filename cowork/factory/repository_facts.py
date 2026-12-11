@@ -165,7 +165,7 @@ def refresh_fact_date(*, session: Session, key: str, text: str, at: datetime) ->
 
 def save_fact_source(*, session: Session, key: str, item: RuleItem, saved_by: Literal["card", "automatically"],
                      session_id: str | None, work_item_id: str | None, harness: str | None, at: datetime) -> None:
-    """Keep where a saved fact, or a project lesson Autopilot saved, came from. A fact keeps a copy of its evidence
+    """Keep where a saved fact or project lesson came from, saved on a card or by Autopilot. A fact keeps a copy of its evidence
     event when that event remains."""
     event = session.get(FactoryEventRow, item.evidence_seq) if item.evidence_seq is not None else None
     if event is not None and (event.session_id != session_id or event.kind != "tool.used"):
@@ -217,7 +217,8 @@ class RepositoryFacts(BaseModel):
 
 
 class ProjectLessons(BaseModel):
-    """The lessons Autopilot saved in one project's ``lessons.md``, each in a fact's shape."""
+    """The lessons in one project's ``lessons.md`` that Cowork saved with a source, on a card or by Autopilot, each
+    in a fact's shape."""
 
     project_id: str
     #: The newest version Cowork recorded of the project's ``lessons.md``.
@@ -266,7 +267,7 @@ def _source(*, session: Session, owner: str, row: MemoryRepositoryFact | None) -
 
 def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
     """Every repository tier under the memory root with a ``lessons.md``, and each fact it holds once. Then each
-    project whose ``lessons.md`` still holds a lesson Autopilot saved, and those lessons once."""
+    project whose ``lessons.md`` still holds a lesson saved with a source, and those lessons once."""
     repositories = []
     projects = []
     with read_transaction(db_uri=db_uri) as db:
@@ -288,7 +289,6 @@ def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
                 ))
             repositories.append(RepositoryFacts(key=tier.path, name=tier.name, version=version, facts=list(facts.values())))
         saved = db.exec(select(MemoryRepositoryFact).where(
-            MemoryRepositoryFact.saved_by == "automatically",
             ~col(MemoryRepositoryFact.project_key).startswith(REPOSITORY_KEY_PREFIX, autoescape=True),
         ).order_by(MemoryRepositoryFact.project_key)).all()
         by_project: dict[str, dict[str, MemoryRepositoryFact]] = {}

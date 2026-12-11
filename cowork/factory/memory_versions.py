@@ -378,7 +378,8 @@ def _stage_selected(*, session: Session, ask: AskRow, head: MemorySlotVersion, b
             project_key=key, slot=slot, text_hash=sha256(text.encode()).hexdigest(), version=version.version,
             quote=item.quote, turn_id=item.quote_turn_id, session_id=ask.session_id, updated_at=at,
         ))
-        if item.scope == "repository":
+        # Memories shows where each repository fact and each project lesson came from.
+        if item.scope == "repository" or (item.scope == "project" and slot == "lessons"):
             from cowork.factory.repository_facts import save_fact_source
 
             save_fact_source(session=session, key=key, item=item, saved_by="card", session_id=ask.session_id,

@@ -309,6 +309,22 @@ async def test_memories_list_and_remove_automatic_lessons(agent, mode, factory_h
         assert db.get(MemoryRepositoryFact, (scope.project_id, fact_id(LESSON))) is None
 
 
+@pytest.mark.parametrize("mode", ["copilot"], indirect=True)
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_memories_lists_a_card_saved_lesson_with_its_source(agent, mode, factory_home, handoff_held):
+    scope, token, client = agent
+    boundary(scope, start=True)
+    pending = await _lesson(client, token)
+    boundary(scope, start=False)
+    assert (await _answer(pending["ask_id"], "save")).status_code == 200
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8769") as api:
+        project, = (await api.get("/api/v1/factory/memory/repositories", headers=WINDOW)).json()["projects"]
+    lesson, = project["lessons"]
+    assert lesson["text"] == LESSON
+    assert (lesson["source"]["agent"], lesson["source"]["work_item_id"], lesson["source"]["saved_by"]) == (
+        "build-caller", scope.work_item_id, "card")
+
+
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
 async def test_a_failed_write_reports_the_failure_and_recovery_finishes_it(agent, mode, monkeypatch, factory_home):
     from cowork.harnesses.memory.store import MemoryStore
