@@ -38,6 +38,8 @@ def _zdr_known_on(credentials: EngineCredentials) -> bool:
     """Codex runs on MindsHub, which drops web search under ZDR: asked only for a session that wants it."""
     from cowork.services.mindshub_zdr import zdr_known_on_blocking
 
+    if not credentials.reads_zdr:
+        return False
     return zdr_known_on_blocking(bearer_token=credentials.minds_api_key)
 
 

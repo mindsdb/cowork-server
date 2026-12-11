@@ -13,11 +13,14 @@ from starlette.requests import Request
 
 import cowork.models.setting  # noqa: F401  (registers the settings table)
 from cowork.api.v1.endpoints import coding, coding_runtime
+from cowork.coding import runtime
 from cowork.coding.engines.base import EngineCredentials
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import Provider, UserSettings, mindshub_url_configured
 from cowork.handlers.jev_route import gate_mode
 from cowork.harnesses.anton_harness.harness import anton_settings_for_user
+from cowork.services import mindshub_teams
+from cowork.services.mindshub_client import MindsHubAnswer, MindsHubReply
 from cowork.services.quick_edit import NO_DECISIONS, decisions_for
 from cowork.services.settings import SettingService
 from _self_hosted import enable_self_hosted
@@ -155,7 +158,7 @@ def test_self_hosted_with_no_minds_url_gives_code_mode_no_mindshub_key_or_url(se
 def test_self_hosted_with_minds_url_set_gives_code_mode_its_mindshub_key_and_url(self_hosted, monkeypatch):
     monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
     credentials = coding._credentials(_mindshub_roles_and_nothing_else())
-    assert credentials == EngineCredentials(minds_url="https://hub.example.com/v1", minds_api_key="mdb_x")
+    assert (credentials.minds_url, credentials.minds_api_key) == ("https://hub.example.com/v1", "mdb_x")
 
 
 def test_self_hosted_with_no_minds_url_gives_the_runtime_inference_proxy_no_mindshub_key(self_hosted, monkeypatch):
@@ -170,3 +173,32 @@ def test_self_hosted_with_no_minds_url_gives_the_runtime_inference_proxy_no_mind
     request = Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"authorization", b"Bearer run-token")]})
     asyncio.run(coding_runtime.runtime_inference_proxy("computer", "run", "responses", request, scope=None, session=None))
     assert sent == [EngineCredentials(minds_url="", minds_api_key="")]
+
+
+@pytest.fixture
+def mindshub_asked(monkeypatch):
+    for name in ("AUTH_SERVICE_BASE_URL", "COWORK_TURN_AUTH_INTERNAL_BASE_URL", "ENV", "COWORK_MINDS_AUTH_ORIGIN"):
+        monkeypatch.delenv(name, raising=False)
+    asked = []
+
+    async def reply(path, bearer):
+        asked.append(bearer)
+        return MindsHubReply(MindsHubAnswer.OK, payload={"permissions": []})
+
+    mindshub_teams.reset_caches_for_tests()
+    monkeypatch.setattr(mindshub_teams, "get_mindshub_reply", reply)
+    yield asked
+    mindshub_teams.reset_caches_for_tests()
+
+
+def test_self_hosted_code_mode_with_minds_url_elsewhere_never_reads_zdr(self_hosted, mindshub_asked, monkeypatch):
+    # The read goes to MindsHub's auth host whatever MINDS_URL says.
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    assert runtime._zdr_known_on(coding._credentials(_mindshub_roles_and_nothing_else())) is False
+    assert mindshub_asked == []
+
+
+def test_self_hosted_code_mode_with_minds_url_on_mindshub_reads_zdr(self_hosted, mindshub_asked, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
+    runtime._zdr_known_on(coding._credentials(_mindshub_roles_and_nothing_else()))
+    assert mindshub_asked == ["mdb_x"]

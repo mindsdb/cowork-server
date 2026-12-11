@@ -25,6 +25,8 @@ TerminalExitHandler = Callable[[int | None, str | None], None]
 class EngineCredentials:
     minds_url: str
     minds_api_key: str
+    # False where the key must not ask MindsHub for ZDR (a self-hosted server's unchosen auth host).
+    reads_zdr: bool = True
 
 
 @dataclass(frozen=True)
