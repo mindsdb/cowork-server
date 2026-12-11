@@ -81,6 +81,12 @@ def memory_on(monkeypatch, factory_home):
     return factory_home.home / "memory"
 
 
+@pytest.fixture(params=["copilot", "autopilot"])
+def either_mode(request, monkeypatch, memory_on):
+    """Each enabled Memory mode, for checks that refuse a proposal before it could be saved."""
+    monkeypatch.setattr(rule_proposals, "get_user_settings", lambda scope: UserSettings(memory_mode=request.param))
+
+
 @pytest.fixture
 def work(factory_home, factory_work_item_project, add_work_item_project_resources, monkeypatch, memory_on):
     monkeypatch.setattr(capability_tokens, "_records", {})
@@ -485,7 +491,7 @@ async def test_a_new_fact_past_what_memory_read_returns_is_refused(agent, memory
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_refusals_are_logged_and_save_nothing(agent, memory_on, monkeypatch):
+async def test_refusals_are_logged_and_save_nothing(agent, memory_on, either_mode, monkeypatch):
     scope, token, client = agent
     boundary(scope, start=True)
     bash(scope, "toolu_1")
@@ -508,7 +514,7 @@ async def test_refusals_are_logged_and_save_nothing(agent, memory_on, monkeypatc
                                   text="Use purple.", quote="purple") == "invalid_argument: Only a rule takes a kind"
     # A type mismatch is the bare code: only the model's own checks write a hint.
     assert await propose(client, token, evidence=7) == "invalid_argument"
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: False)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: None)
     assert await propose(client, token, evidence="toolu_1") == "memory_off"
     assert _outcomes(scope) == ["missing_evidence", "missing_evidence", "invalid_argument", "invalid_argument",
                                 "memory_off"]
@@ -591,7 +597,7 @@ CLAUDE_REFUSALS = {
 
 @pytest.mark.parametrize("case", CLAUDE_REFUSALS)
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_claude_evidence_refusals(agent, case, memory_on):
+async def test_claude_evidence_refusals(agent, case, memory_on, either_mode):
     scope, token, client = agent
     boundary(scope, start=True)
     evidence = "toolu_x"
@@ -1057,7 +1063,7 @@ async def test_a_codex_citation_whose_shell_escapes_its_script_finds_its_own_run
 
 @pytest.mark.parametrize("case", ENGINE_REFUSALS)
 @pytest.mark.parametrize("agent", ["codex_engine"], indirect=True)
-async def test_engine_evidence_refusals(agent, case, memory_on):
+async def test_engine_evidence_refusals(agent, case, memory_on, either_mode):
     scope, token, client = agent
     boundary(scope, start=True)
     evidence = "uv sync --locked"
