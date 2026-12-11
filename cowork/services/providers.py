@@ -406,6 +406,10 @@ class MindsModelListing(NamedTuple):
     # whether a model is usable; ``enabled`` and ``disabled_reasons`` do.
     # Required for the same reason as ``role_defaults``.
     covered_by_tier: dict[str, str]
+    # The enabled `kind: "router"` ids (MindsHub's `auto`), in the gateway's order.
+    # Also in ``ids``/``enabled`` for the planning role; never a coding/summary model.
+    # An immutable default, so the shared-default hazard above does not apply.
+    router_models: tuple[str, ...] = ()
 
 
 def _empty_listing() -> MindsModelListing:
@@ -422,6 +426,10 @@ def _empty_listing() -> MindsModelListing:
 
 # The `kind` a `/v1/models` row carries for an image-generation model.
 _IMAGE_KIND = "image"
+# The `kind` of a smart router (`auto`), which picks a model per request.
+ROUTER_KIND = "router"
+# The router fetch's own budget, inside the listing's, so a slow one costs only the routers.
+_ROUTER_MODELS_TIMEOUT_S = 4.0
 
 # The listing's ``disabled_reason`` for a model an admin's model rule restricts
 # for the caller. Unlike the billing reasons, it is true for the caller alone
@@ -748,9 +756,19 @@ async def fetch_minds_models(
         )
         return _remember(listing if listing is not None else _empty_listing())
 
+    async def _router_rows() -> list:
+        # Optional: any failure here lists no routers rather than failing the listing.
+        try:
+            r = await asyncio.wait_for(_fetch(f"?kind={ROUTER_KIND}"), _ROUTER_MODELS_TIMEOUT_S)
+        except Exception as exc:
+            logger.info("Router model listing failed: %s", type(exc).__name__)
+            return []
+        return (_rows(r) or []) if r.status_code < 400 else []
+
     # MindsHub lists image models only when asked for with `?kind=image`, so a
     # chat picker that predates `kind` never offers one. One listing: either half failing fails it.
     fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
+    router_fetch = asyncio.ensure_future(_router_rows()) if mindshub else None
     started = time.monotonic()
     try:
         # Hard TOTAL budget: httpx.Timeout is per-operation, so it alone does
@@ -759,6 +777,7 @@ async def fetch_minds_models(
         # through to the negative-cache path below.
         # return_exceptions: one request failing must not leave the other's error unretrieved.
         responses = await asyncio.wait_for(asyncio.gather(*fetches, return_exceptions=True), _MINDS_MODELS_TIMEOUT_S)
+        router_rows = await router_fetch if router_fetch is not None else []
         for response in responses:
             if isinstance(response, BaseException):
                 raise response
@@ -767,6 +786,8 @@ async def fetch_minds_models(
         rejected = next((r.status_code for r in responses if r.status_code >= 400), None)
         parsed = [] if rejected is not None else [_rows(r) for r in responses]
     except Exception as exc:
+        if router_fetch is not None:
+            router_fetch.cancel()
         return _failed(reason="request_error", error_type=type(exc).__name__)
     if rejected is not None:
         return _failed(reason="http_error", status_code=rejected)
@@ -780,6 +801,11 @@ async def fetch_minds_models(
             row for row in parsed[1]
             if isinstance(row, dict) and row.get("kind") == _IMAGE_KIND and str(row.get("id")).strip() not in listed
         ]
+        listed |= {str(row.get("id")).strip() for row in rows if isinstance(row, dict)}
+        rows = rows + [
+            row for row in router_rows
+            if isinstance(row, dict) and row.get("kind") == ROUTER_KIND and str(row.get("id")).strip() not in listed
+        ]
     ids: list[str] = []
     efforts: dict[str, dict] = {}
     enabled: dict[str, bool] = {}
@@ -790,6 +816,7 @@ async def fetch_minds_models(
     disabled_reasons: dict[str, str] = {}
     image_models: dict[str, bool] = {}
     covered_by_tier: dict[str, str] = {}
+    router_models: list[str] = []
 
     def _text(row: dict, key: str) -> Optional[str]:
         """A non-empty string field, or None. Anything else is treated as absent.
@@ -820,8 +847,14 @@ async def fetch_minds_models(
         # against them.
         kind = row.get("kind")
         is_image = kind == _IMAGE_KIND
-        if (kind and kind not in ("chat", _IMAGE_KIND)) or _is_embedding_row(row, model_id):
+        # A router is listed only when the caller may use it, so a locked one is never offered.
+        is_router = kind == ROUTER_KIND
+        if is_router and (row.get("enabled") is not True or model_id in ids):
             continue
+        if (kind and kind not in ("chat", _IMAGE_KIND, ROUTER_KIND)) or _is_embedding_row(row, model_id):
+            continue
+        if is_router:
+            router_models.append(model_id)
         # A model the org's wallet can't currently pay for (or whose free
         # allowance is spent, or that an admin restricted) is listed with
         # enabled=false so the picker can show it as locked. Missing → available.
@@ -846,7 +879,8 @@ async def fetch_minds_models(
         if is_one_of(tier := row.get("covered_by_tier"), PLAN_TIERS):
             covered_by_tier[model_id] = tier
         levels = row.get("reasoning_efforts")
-        if isinstance(levels, list) and levels:
+        # A router picks the model per request, so it takes no effort level.
+        if isinstance(levels, list) and levels and not is_router:
             entry: dict = {"efforts": [str(x) for x in levels]}
             default = row.get("default_reasoning_effort")
             if default:
@@ -886,14 +920,17 @@ async def fetch_minds_models(
         # claim no other: the policy gate enforces both, and a claim that slipped
         # past it would hand a chat role a model that cannot chat, or the
         # reverse.
-        for role in row.get("default_for") or ():
+        # A router is never a role's default: defaults must name a specific model.
+        for role in () if is_router else (row.get("default_for") or ()):
             if isinstance(role, str) and role in CATALOG_ROLE_NAMES and (role == IMAGE_ROLE) == is_image:
                 role_defaults.setdefault(role, model_id)
+    # A router alone is no chat model: it routes to chat models the listing must name.
+    has_chat = bool(set(ids) - set(router_models))
     listing = MindsModelListing(
-        (ids or None), efforts, enabled, labels, providers, families, role_defaults,
-        disabled_reasons, image_models, covered_by_tier,
+        (ids if has_chat else None), efforts, enabled, labels, providers, families, role_defaults,
+        disabled_reasons, image_models, covered_by_tier, tuple(router_models),
     )
-    if mindshub and not ids:
+    if mindshub and not has_chat:
         # A readable MindsHub answer with no chat model (`{"data": []}`, or only
         # embedding rows) is cached as a failure like the ones above, and the
         # picker falls back the same way, so it is logged as one.
