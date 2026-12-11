@@ -74,6 +74,29 @@ def cowork_home() -> Path:
     return Path(raw).expanduser() if raw else _DEFAULT_HOME
 
 
+def shared_cowork_home() -> Path | None:
+    """The desktop's shared home when this sidecar runs on one account's root
+    inside it, or None.
+
+    One OS user's desktop can sign in several accounts. The account that owns
+    the shared home (``~/.cowork``, or ``~/.cowork-<kind>`` for another build)
+    runs on it as before. Desktop main runs any other account's sidecar with
+    ``COWORK_HOME`` set to that account's root, ``accounts/<id>`` in the shared
+    home, and ``COWORK_SHARED_HOME`` set to the shared home's absolute path.
+    The shared home holds the first account's stores and its original
+    worktrees root, so it is Cowork's data for this sidecar too
+    (``cowork.common.private_stores.app_data_roots``).
+
+    None when the variable is unset or empty: the web, a self-hosted server,
+    the account that owns the shared home, and a desktop from before the
+    variable. It is never derived from the shape of ``cowork_home()``, since a
+    ``COWORK_HOME`` set by hand inside a folder named ``accounts`` would then
+    make the folder above it Cowork's data. Read like ``cowork_home``.
+    """
+    raw = launch_value("COWORK_SHARED_HOME")
+    return Path(raw).expanduser().absolute() if raw else None
+
+
 def desktop_coding_root() -> Path:
     """The desktop's Code store, shared by its runtime and pre-start readers."""
     from cowork.common.settings.app_settings import get_app_settings

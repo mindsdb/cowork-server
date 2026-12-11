@@ -199,6 +199,34 @@ def test_a_case_variant_of_a_store_root_is_refused_on_macos(stores):
     assert folder_refusal(str(variant), None) == "Choose a folder that does not hold Cowork's own data"
 
 
+@pytest.mark.parametrize("inside", ["factory", "accounts/other"])
+def test_a_second_accounts_chat_refuses_a_folder_in_the_desktops_shared_home(
+    stores, user_folders, tmp_path, monkeypatch, inside
+):
+    """Desktop main runs a second account's sidecar on ``accounts/<id>`` in its
+    shared home and names the shared home in COWORK_SHARED_HOME. The shared
+    home holds the first account's stores. Without the variable, the folder
+    above a home in a folder named ``accounts`` is the person's own."""
+    shared = tmp_path / "cowork"
+    account = shared / "accounts" / "me"
+    folder = shared / inside
+    account.mkdir(parents=True)
+    folder.mkdir(parents=True)
+    monkeypatch.setenv("COWORK_HOME", str(account))
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    get_app_settings.cache_clear()
+    docs, _reports = user_folders
+
+    assert folder_refusal(str(folder), None) is None
+
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+
+    reason = "Choose a folder that does not hold Cowork's own data"
+    assert folder_refusal(str(folder), None) == reason
+    assert folder_refusal(str(shared), None) == reason
+    assert folder_refusal(str(docs), None) is None
+
+
 @pytest.mark.parametrize(
     "env, value", [("COWORK_TENANCY_MODE", "org"), ("COWORK_TURN_BACKEND", "remote")]
 )

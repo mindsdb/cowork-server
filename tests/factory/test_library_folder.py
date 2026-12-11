@@ -499,6 +499,80 @@ def test_a_folder_beside_each_refused_one_is_saved_and_listed(
     assert {path: page.file_origin for path, page in pages.items()} == {"plan.md": "folder"}
 
 
+# A second account's sidecar. Desktop main runs it on that account's own root,
+# ``accounts/<id>`` in the shared home, and names the shared home, which holds
+# the first account's stores and its original worktrees root, in
+# ``COWORK_SHARED_HOME``.
+
+
+def _the_first_accounts_worktree(*, shared: Path) -> Path:
+    """An agent's worktree of a repository in the first account's original worktrees root."""
+    worktree = shared / "factory" / "worktrees" / "workspaces" / "s1" / "app"
+    _put(folder=worktree, path="README.md", body=b"# App\n")
+    _put(folder=worktree, path="docs/architecture.md", body=b"# Architecture\n")
+    _put(folder=worktree, path=".git", body=b"gitdir: /elsewhere/.git/worktrees/app\n")
+    return worktree
+
+
+def test_a_second_account_s_save_of_the_first_account_s_worktrees_root_lists_and_copies_nothing(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """Desktop main's layout: ``tmp_path`` stands for the shared home, ~/.cowork, and the store's home,
+    ``tmp_path / "home"``, for the second account's root, ~/.cowork/accounts/<id>."""
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(tmp_path))
+    _the_first_accounts_worktree(shared=tmp_path)
+    page_id = _store_page(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    before = _tree(folder=tmp_path / "factory")
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=tmp_path / "factory")
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_data_folder"}})
+    assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] is None
+    pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    assert [(page.page_id, page.file_origin) for page in pages.values()] == [(page_id, "cowork")]
+    assert _tree(folder=tmp_path / "factory") == before
+
+
+@pytest.mark.parametrize("case", ["the-shared-home", "its-factory-folder", "a-worktree-in-it", "another-accounts-root"])
+def test_a_second_account_s_save_of_a_folder_in_the_shared_home_is_refused_and_leaves_it_as_it_was(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, case,
+):
+    """``tmp_path / ".cowork"`` stands for the shared home, beside the store's home, so that only the shared
+    home's own refusal can refuse the shared home itself."""
+    shared = tmp_path / ".cowork"
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    worktree = _the_first_accounts_worktree(shared=shared)
+    _put(folder=shared / "accounts" / "other" / "library", path="plan.md", body=b"# Plan\n")
+    picked = {
+        "the-shared-home": shared,
+        "its-factory-folder": shared / "factory",
+        "a-worktree-in-it": worktree,
+        "another-accounts-root": shared / "accounts" / "other",
+    }[case]
+    _store_page(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    before = _tree(folder=tmp_path)
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=picked)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_data_folder"}})
+    assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] is None
+    assert _tree(folder=tmp_path) == before
+    assert {page.file_origin for page in _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project).values()} == {"cowork"}
+
+
+def test_a_second_account_s_save_of_a_folder_beside_the_shared_home_is_saved_and_listed(
+    folder_api, factory_home, factory_work_item_project, notes, tmp_path, monkeypatch,
+):
+    """~/notes next to ~/.cowork."""
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(tmp_path / ".cowork"))
+    _the_first_accounts_worktree(shared=tmp_path / ".cowork")
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=notes)
+
+    assert (response.status_code, response.json()["folder"], response.json()["listed"]) == (200, _real(notes), 1)
+
+
 @POSIX_ONLY
 def test_a_saved_folder_now_a_link_refuses_a_listing_and_lists_nothing_from_its_target(
     folder_api, factory_home, factory_work_item_project, notes, tmp_path,
@@ -729,6 +803,39 @@ def test_each_part_of_cowork_s_data_folder_refuses_on_its_own(tmp_path, monkeypa
         left=folder_key(folder=picked), right=folder_key(folder=folder),
     )]
     assert len(overlapping) == (1 if refused else 0), overlapping
+
+
+@pytest.mark.parametrize(("shared", "refused"), [
+    pytest.param(None, False, id="unset"),
+    pytest.param("", False, id="empty"),
+    pytest.param("Clients", True, id="named"),
+])
+def test_only_desktop_main_s_variable_makes_the_shared_home_cowork_s_data(tmp_path, monkeypatch, shared, refused):
+    """A ``COWORK_HOME`` set by hand inside a folder named ``accounts`` leaves
+    the folder above it the person's own until ``COWORK_SHARED_HOME`` names
+    it, so the shared home is never taken from the path's shape."""
+    clients = tmp_path / "Clients"
+    home = clients / "accounts" / "a1"
+    database = home / "cowork.db"
+    monkeypatch.setenv("COWORK_HOME", str(home))
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", str(home / "library"))
+    if shared is None:
+        monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    else:
+        monkeypatch.setenv("COWORK_SHARED_HOME", str(tmp_path / shared) if shared else "")
+    db_uri = f"sqlite:///{database}"
+    monkeypatch.setenv("DATABASE_URI", db_uri)
+    get_app_settings.cache_clear()
+    try:
+        data = library_folder._data_folders(db_uri=db_uri)
+    finally:
+        get_app_settings.cache_clear()
+
+    overlapping = [folder for folder in data if folders_overlap(
+        left=folder_key(folder=clients / "notes"), right=folder_key(folder=folder),
+    )]
+    assert overlapping == ([clients] if refused else []), overlapping
 
 
 @POSIX_ONLY

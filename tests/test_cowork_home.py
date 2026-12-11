@@ -11,7 +11,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from cowork.common.paths import cowork_home, pod_local_only
+from cowork.common.paths import cowork_home, pod_local_only, shared_cowork_home
 from cowork.common.settings.app_settings import (
     AppSettings,
     CodingSettings,
@@ -39,6 +39,23 @@ def test_cowork_home_honors_env_var(monkeypatch, tmp_path):
 def test_cowork_home_expands_user(monkeypatch):
     monkeypatch.setenv("COWORK_HOME", "~/.cowork-preview")
     assert cowork_home() == Path.home() / ".cowork-preview"
+
+
+def test_shared_cowork_home_is_none_unless_desktop_main_names_it(monkeypatch, tmp_path):
+    """Only a second account's sidecar gets COWORK_SHARED_HOME, never one whose
+    COWORK_HOME merely sits in a folder named ``accounts``."""
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "accounts" / "a1"))
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    assert shared_cowork_home() is None
+    monkeypatch.setenv("COWORK_SHARED_HOME", "")
+    assert shared_cowork_home() is None
+
+
+def test_shared_cowork_home_honors_env_var(monkeypatch, tmp_path):
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(tmp_path / "cowork-preview"))
+    assert shared_cowork_home() == tmp_path / "cowork-preview"
+    monkeypatch.setenv("COWORK_SHARED_HOME", "~/.cowork-preview")
+    assert shared_cowork_home() == Path.home() / ".cowork-preview"
 
 
 def test_isolated_build_does_not_inherit_legacy_anton_env(monkeypatch, tmp_path):

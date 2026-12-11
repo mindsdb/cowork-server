@@ -90,6 +90,12 @@ class TestRuntimeReaders:
         scrubbed(COWORK_HOME=str(tmp_path / "account"))
         assert cowork_home() == tmp_path / "account"
 
+    def test_shared_cowork_home(self, scrubbed, tmp_path):
+        from cowork.common.paths import shared_cowork_home
+
+        scrubbed(COWORK_SHARED_HOME=str(tmp_path / "shared"))
+        assert shared_cowork_home() == tmp_path / "shared"
+
     def test_settings_built_after_the_scrub(self, scrubbed, tmp_path):
         from cowork.common.settings.app_settings import (
             CodingSettings,

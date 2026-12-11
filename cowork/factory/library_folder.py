@@ -196,11 +196,14 @@ def _data_folders(*, db_uri: str) -> tuple[Path, ...]:
     """Cowork's data folder, which no Library folder may equal, sit inside or
     hold: the folder that holds the store's database, the store's Library
     folder, and Cowork's own data everywhere else (``app_data_roots``): the
-    home under which every organization's store lives, the coding store,
-    Anton's folder and each private store. Desktop main moves an
-    organization's database and Library folder to ``orgs/<id>`` in the home
-    and leaves the home as it is. Factory's worktrees have a refusal of their
-    own (``_refuse_overlaps``)."""
+    home under which every organization's store lives, the desktop's shared
+    home when this sidecar runs on a second account's root inside it, the
+    coding store, Anton's folder and each private store. Desktop main moves
+    an organization's database and Library folder to ``orgs/<id>`` in the
+    home and leaves the home as it is. The shared home holds the first
+    account's stores and its original worktrees root, ``factory/worktrees``,
+    so a folder there answers ``library_folder_data_folder``. Factory's
+    worktrees have a refusal of their own (``_refuse_overlaps``)."""
     library = store_library_folder(db_uri=db_uri)
     # ``store_library_folder`` raises for a store with no database file.
     database = sqlite_database_file(db_uri=db_uri) or library

@@ -389,6 +389,27 @@ def _the_data_folder_in_another_case(scene: Scene) -> Pick:
     return Pick(folder=scene.user / scene.store.home.name.upper())
 
 
+def _the_shared_home(scene: Scene) -> Path:
+    """A second account's sidecar. Desktop main runs it on that account's own root, ``accounts/<id>`` in the
+    shared home, and names the shared home in ``COWORK_SHARED_HOME``. The shared home holds the first account's
+    stores and its original worktrees root, with an agent's worktree of the app. Here ~/.cowork stands for the
+    shared home and the store for the second account's root."""
+    shared = scene.user / ".cowork"
+    worktree = shared / "factory" / "worktrees" / "workspaces" / "s1" / "app"
+    _put(folder=worktree, path=".git", body=b"gitdir: /elsewhere/.git/worktrees/app\n")
+    _put(folder=worktree, path="README.md", body=b"# App\n")
+    _put(folder=worktree, path="docs/architecture.md", body=b"# Architecture\n")
+    _put(folder=shared / "accounts" / "other" / "library", path="plan.md", body=b"# Plan\n")
+    scene.monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    return shared
+
+
+def _a_sibling_of_the_shared_home(scene: Scene) -> Pick:
+    notes = _the_shared_home(scene).parent / "notes"
+    _put(folder=notes, path="ideas.md", body=b"# Ideas\n")
+    return Pick(folder=notes, listed=("ideas.md",))
+
+
 def _a_sibling_of_another_projects_folder(scene: Scene) -> Pick:
     sibling = scene.projects / "work notes"
     _put(folder=sibling, path="retro.md", body=b"# Retro\n")
@@ -919,6 +940,19 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("a-notes-repository-in-projects", "allow",
          _save_row(lambda scene: Pick(folder=scene.notes, listed=tuple(NOTES)))), ()),
     (Row("a-folder-named-like-the-data-folder", "allow", _save_row(_a_folder_named_like_the_data_folder)), ()),
+    # A second account's sidecar: the shared home and folders in it beside the folder next to it.
+    (Row("the-shared-home-from-a-second-account", "library_folder_data_folder",
+         _save_row(lambda scene: Pick(folder=_the_shared_home(scene)))), ()),
+    (Row("the-first-accounts-factory-folder-from-a-second-account", "library_folder_data_folder",
+         _save_row(lambda scene: Pick(folder=_the_shared_home(scene) / "factory"))), ()),
+    (Row("the-first-accounts-worktree-from-a-second-account", "library_folder_data_folder",
+         _save_row(lambda scene: Pick(
+             folder=_the_shared_home(scene) / "factory" / "worktrees" / "workspaces" / "s1" / "app",
+         ))), ()),
+    (Row("another-accounts-root-from-a-second-account", "library_folder_data_folder",
+         _save_row(lambda scene: Pick(folder=_the_shared_home(scene) / "accounts" / "other"))), ()),
+    (Row("a-sibling-of-the-shared-home-from-a-second-account", "allow", _save_row(_a_sibling_of_the_shared_home)),
+     ()),
     # Folders Factory keeps worktrees in beside the person's folders next to them.
     (Row("an-agents-worktree", "library_folder_worktrees_folder", _save_row(_an_agents_worktree)), ()),
     (Row("docs-in-an-agents-worktree", "library_folder_worktrees_folder", _save_row(_docs_in_an_agents_worktree)),
