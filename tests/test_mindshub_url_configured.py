@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine
 import cowork.models.setting  # noqa: F401  (registers the settings table)
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import Provider, UserSettings, mindshub_url_configured
+from cowork.handlers.jev_route import gate_mode
 from cowork.services.settings import SettingService
 from _self_hosted import enable_self_hosted
 
@@ -80,3 +81,30 @@ def test_self_hosted_with_minds_url_set_falls_back_to_mindshub(self_hosted, monk
 
 def test_a_desktop_falls_back_to_mindshub():
     assert _own_endpoint_and_a_mindshub_key().resolved_router_provider is Provider.MINDS_CLOUD
+
+
+def _mindshub_roles_and_nothing_else() -> UserSettings:
+    return UserSettings(
+        minds_api_key="mdb_x",
+        planning_provider=Provider.MINDS_CLOUD,
+        coding_provider=Provider.MINDS_CLOUD,
+        router_provider=Provider.MINDS_CLOUD,
+    )
+
+
+def test_self_hosted_with_no_minds_url_never_resolves_a_mindshub_role_to_it(self_hosted):
+    settings = _mindshub_roles_and_nothing_else()
+    resolved = {settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider}
+    assert Provider.MINDS_CLOUD not in resolved
+    assert gate_mode(settings) == "llm"
+
+
+def test_self_hosted_with_no_minds_url_asks_for_it_not_for_a_key(self_hosted):
+    status = _mindshub_roles_and_nothing_else().config_status
+    assert status["config_ready"] is False
+    assert "MINDS_URL" in status["config_error"]
+
+
+def test_self_hosted_with_minds_url_set_keeps_mindshub_roles(self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    assert _mindshub_roles_and_nothing_else().resolved_router_provider is Provider.MINDS_CLOUD

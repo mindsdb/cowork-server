@@ -1542,6 +1542,9 @@ class UserSettings(Settings):
         ):
             if self._has_key(p):
                 return p
+        # Unkeyed, MindsHub would still run on the default host; the local default fails closed instead.
+        if preferred is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return _default_provider()
         return preferred
 
     @property
@@ -1732,7 +1735,9 @@ class UserSettings(Settings):
         needs_base = oc in (p, self.resolved_coding_provider)
         has_base = bool(self.openai_base_url) if needs_base else True
         label = p.label
-        if not has_key:
+        if not has_key and self.planning_provider is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            error = "Set MINDS_URL to use MindsHub, or configure another provider."
+        elif not has_key:
             error = f"Configure an API key for {label}."
         elif not planning_model:
             error = f"Select a model for {label}."
