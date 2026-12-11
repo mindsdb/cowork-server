@@ -45,7 +45,7 @@ from cowork.harnesses.memory.registry import SLOT_REGISTRY, MemorySlot
 from cowork.harnesses.memory.store import GlobalMemoryStore
 from cowork.principal import Principal
 from cowork.services.memory import apply_project_compaction, project_slots_to_compact
-from cowork.turnqueue.producer import mint_llm_block, revoke_turn_key_quietly
+from cowork.turnqueue.producer import mint_llm_block, revoke_turn_key_quietly, turn_coding_model, turn_zdr_blocked
 from cowork.turnqueue.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
@@ -329,6 +329,7 @@ async def _plan_files(
     # under the turn's own id is revoked with the turn. The plain turn TTL,
     # not a time-limited turn's hours: the deadline below is cut from it.
     compact_correlation_id = f"{turn_correlation_id}:compact-{uuid4().hex[:8]}"
+    zdr_blocked = turn_zdr_blocked(settings, scope.org_id)
     block = await mint_llm_block(
         org_id=scope.org_id,
         user_id=scope.user_id,
@@ -336,6 +337,8 @@ async def _plan_files(
         settings=turn_settings,
         workspace_id=settings.hub_workspace_id or None,
         ttl_seconds=turn_settings.turn_key_ttl_seconds,
+        coding_model=turn_coding_model(settings, scope.org_id, zdr_blocked),
+        zdr_blocked=zdr_blocked,
     )
     provider = OpenAIProvider(
         api_key=block["api_key"],

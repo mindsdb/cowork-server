@@ -1863,3 +1863,30 @@ def test_undo_republishes_the_published_page(client, fake_anton, fullstack, monk
     assert response.status_code == 200, response.text
     assert response.json()["published"] is True
     assert synced == [folder]
+
+
+async def test_a_zdr_orgs_minted_quick_edit_runs_on_a_model_zdr_allows(monkeypatch):
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+    from cowork.common.settings.user_settings import Provider, UserSettings
+    from cowork.turnqueue import producer
+
+    mints = []
+
+    async def mint(**kwargs):
+        mints.append(kwargs)
+        return {"provider": "minds-cloud", "api_key": "k", "base_url": "http://minds", "coding_model": "kimi"}
+
+    monkeypatch.setattr(producer, "mint_llm_block", mint)
+    settings = UserSettings(
+        coding_provider=Provider.ANTHROPIC, coding_model="claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: False, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL]),
+    )
+    scope = TenantScope(org_id="org-1", user_id="user-1")
+    backend = await quick_edit_service._minted_backend(
+        scope, settings, TurnQueueSettings(), SimpleNamespace(available=False),
+    )
+    await backend.close()
+
+    assert mints[0]["coding_model"] == "kimi"
+    assert mints[0]["zdr_blocked"] == {MINDS_FREE_MODEL}
