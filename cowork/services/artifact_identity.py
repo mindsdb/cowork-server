@@ -293,12 +293,28 @@ def _write_metadata(folder: PinnedDir, metadata: ArtifactMetadata) -> None:
     dir_atomic_write(folder, name, content=content, mode=_replaced_mode(folder, name))
 
 
+def restore_entry_times(folder: PinnedDir, name: str, before: os.stat_result | None) -> None:
+    """Put back the times *before* recorded for *name* in the pinned *folder*.
+
+    metadata.json's mtime orders the artifacts list, so a server-side rewrite
+    that changes no content restores it. Resolved against the pinned folder
+    and never through a link."""
+    if before is None:
+        return
+    try:
+        if folder.fd is not None:
+            os.utime(name, ns=(before.st_atime_ns, before.st_mtime_ns), dir_fd=folder.fd, follow_symlinks=False)
+        else:
+            os.utime(folder.path / name, ns=(before.st_atime_ns, before.st_mtime_ns), follow_symlinks=False)
+    except OSError:
+        pass
+
+
 def _ensure_full_id(
     folder: PinnedDir, metadata: ArtifactMetadata | None = None
 ) -> tuple[str, ArtifactMetadata]:
     """Descriptor-relative implementation for :func:`ensure_full_id`."""
     name = "metadata.json"
-    path = folder.path / name
     if metadata is None:
         metadata = _load_metadata(folder=folder, name=name)
     resolved = _resolved_id(metadata, folder.path)
@@ -343,26 +359,7 @@ def _ensure_full_id(
             exc_info=isinstance(exc, OSError),
         )
         return resolved, updated
-    if before is not None:
-        try:
-            # The name is resolved against the still-pinned folder.  Combined
-            # with `follow_symlinks=False`, neither a directory swap nor a
-            # planted metadata link can steer the timestamp restoration.
-            if folder.fd is not None:
-                os.utime(
-                    name,
-                    ns=(before.st_atime_ns, before.st_mtime_ns),
-                    dir_fd=folder.fd,
-                    follow_symlinks=False,
-                )
-            else:
-                os.utime(
-                    path,
-                    ns=(before.st_atime_ns, before.st_mtime_ns),
-                    follow_symlinks=False,
-                )
-        except OSError:
-            pass
+    restore_entry_times(folder, name, before)
     return resolved, updated
 
 
