@@ -43,7 +43,7 @@ REFUSAL_TEXT = {
 _EXISTS_TEXT = "an artifact with this name already exists"
 #: Only a pass of this conversation retries: a scheduled run's next run, or a
 #: conversation moved to another project, may never retry it.
-_RETRY_TEXT = "It is saved when this conversation gets its next message."
+_RETRY_TEXT = "It is saved when this conversation gets its next message in this project."
 _SKIPPED_SHOWN = 10
 #: scratchpad-controller holds this key while a worker runs one of the
 #: conversation's jobs, on the Redis this server shares with it.

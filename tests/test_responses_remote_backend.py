@@ -5287,7 +5287,8 @@ async def test_a_lost_worker_still_adopts(monkeypatch, tmp_path):
     assert buffer.frames[-1] == "CLOSE:error"
     assert calls["order"].count("turn_end") == 1
     assert (
-        "Fresh is not saved to the project yet. It is saved when this conversation gets its next message."
+        "Fresh is not saved to the project yet."
+        " It is saved when this conversation gets its next message in this project."
         in saved["assistant"]
     )
     assert saved["events"][-1]["type"] == "response.failed"

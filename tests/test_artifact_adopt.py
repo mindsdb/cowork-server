@@ -421,7 +421,8 @@ async def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, o
 
     assert outcome.results == (AdoptResult(SLUG, "failed", "Report"),)
     assert outcome.lines() == [
-        "Report is not saved to the project yet. It is saved when this conversation gets its next message.",
+        "Report is not saved to the project yet."
+        " It is saved when this conversation gets its next message in this project.",
     ]
     assert staged.exists() and not (shared_root(path) / SLUG).exists()
     # The row this pass wrote goes with the failure; the next pass writes it again.
@@ -552,7 +553,8 @@ async def test_a_pass_moves_at_most_its_slug_limit_and_defers_the_rest(tmp_path,
 
     assert [(r.slug, r.status) for r in outcome.results] == [("alpha-1a2b3c4d", "adopted"), ("beta-2b3c4d5e", "deferred")]
     assert outcome.lines() == [
-        "Beta is not saved to the project yet. It is saved when this conversation gets its next message.",
+        "Beta is not saved to the project yet."
+        " It is saved when this conversation gets its next message in this project.",
     ]
     assert (staging_root(path, conversation) / "beta-2b3c4d5e").exists()
     assert _owner(project, org_id, "beta-2b3c4d5e").state == "unknown"
