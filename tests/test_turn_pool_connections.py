@@ -356,6 +356,42 @@ async def test_a_turn_checks_out_off_the_event_loop_one_connection_per_thread(mo
         )).first() is not None
 
 
+async def test_a_turn_hands_the_agents_list_to_the_link_title_sync_after_its_cards(monkeypatch):
+    conversation_id = _conversation(turns=[("q1", "a1")])
+    with unit_session(scope=LOCAL_SCOPE) as session:
+        project_path = Path(ConversationService(session).get_conversation(conversation_id).project.path)
+    base = project_path / ".anton" / "artifacts"
+    slug = f"rename-test-{uuid4().hex[:8]}"
+    artifact = base / slug
+
+    async def rename_a_published_artifact(session):
+        artifact.mkdir(parents=True)
+        (artifact / "index.html").write_text("<html></html>")
+        (artifact / ".published.json").write_text("{}")
+        (artifact / "metadata.json").write_text(json.dumps({"slug": slug, "name": "Renamed", "type": "html-app"}))
+        session.artifacts_touched = {slug}
+
+    model = PausedModel(before_answer=rename_a_published_artifact)
+    model.release.set()
+    monkeypatch.setattr(harness_mod, "build_chat_session", model.build)
+    calls = []
+
+    async def record(artifacts_base, scope, *, project_id, tracked, **_kw):
+        calls.append({"base": artifacts_base, "project_id": project_id, "tracked": set(tracked or ())})
+
+    monkeypatch.setattr("cowork.services.artifact_rename.sync_turn_link_titles", record)
+    try:
+        async with _client() as client:
+            answered = await asyncio.wait_for(_ask(client, conversation_id, "q2"), timeout=10)
+    finally:
+        shutil.rmtree(artifact, ignore_errors=True)
+
+    assert answered.status_code == 200, answered.text
+    assert len(calls) == 1
+    assert calls[0]["base"] == base and calls[0]["tracked"] == {slug}
+    assert calls[0]["project_id"] is not None
+
+
 async def test_a_direct_answer_checks_out_off_the_event_loop_one_connection_per_thread(monkeypatch):
     """A turn the gate answers itself: every checkout runs off the loop, no
     thread holds two connections at once, and none is held while a frame is

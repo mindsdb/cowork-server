@@ -80,6 +80,8 @@ def write_artifact_name(source, folder: Path, name: str) -> None:
 
 LinkTitle = Literal["none", "updated", "failed", "unsupported"]
 SYNC_LINK_TITLE_BUDGET_S = 10.0
+# The turn end runs before the reply's last frame: keep its wait short.
+TURN_LINK_TITLE_BUDGET_S = 5.0
 
 
 def artifact_name(root: Path) -> str | None:
@@ -389,3 +391,83 @@ async def sync_link_title(
             await _release_lock(folder, scope)
         if owns_key and credential.key is not None and not handed_off:
             await credential.key.revoke()
+
+
+async def sync_turn_link_titles(
+    artifacts_base: Path,
+    scope,
+    *,
+    project_id: str | None,
+    tracked: set[str] | None,
+    budget_s: float = TURN_LINK_TITLE_BUDGET_S,
+) -> None:
+    """After a turn's cards are out: the links of the artifacts the agent's
+    tools named show their names. The agent's own list, not the turn's
+    content changes: a rename rewrites only metadata.json, which no content
+    clock sees. One credential for the pass; a held publish lock is skipped
+    at once (that publish sends the name itself), and what the budget leaves
+    out the next rename, turn end or publish catches up.
+
+    A channel turn's scope names no person, so nothing is owned and nothing
+    syncs; its next owner's turn or publish catches up."""
+    if not tracked:
+        return
+    from cowork.db.units import run_efs
+    from cowork.services.artifact_identity import artifact_folders_named
+
+    base = Path(artifacts_base)
+    try:
+        named = await run_efs(
+            partial(artifact_folders_named, base=base, slugs=set(tracked)),
+            scope=scope, deadline=False,
+        )
+        slugs = sorted(named.found)
+        if scope is not None and scope.org_mode:
+            if not project_id:
+                return
+            from cowork.services.artifact_autopublish import _owned_slugs
+
+            slugs = (await _owned_slugs(
+                artifacts_base=base, scope=scope, project_id=project_id, slugs=slugs,
+            )).owned
+        # Only published artifacts need a credential at all.
+        slugs = [
+            slug for slug in slugs
+            if await run_efs(partial(published_entry_exists, base / slug, base), scope=scope)
+        ]
+        if not slugs or not await title_route_offered(scope):
+            return
+        credential = await publish_credential(scope)
+        if credential is None:
+            return
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Could not prepare the turn's link titles", exc_info=True)
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget_s
+    try:
+        for slug in slugs:
+            left = deadline - loop.time()
+            if left <= 0:
+                break
+            try:
+                await sync_link_title(
+                    scope, base / slug, project_id=project_id,
+                    credential=credential, owns_key=False, budget_s=left, lock_wait_s=0.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Could not update the link title of %s", slug, exc_info=True)
+    finally:
+        # A thread past its deadline then gets 401 and writes nothing: it
+        # never writes a record, so revoking now loses nothing.
+        if credential.key is not None:
+            try:
+                await credential.key.revoke()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Could not revoke the turn's link title key", exc_info=True)

@@ -943,3 +943,16 @@ def with_and_without_key_file(request, monkeypatch):
     yield request.param
     sealing_keys.cache_clear()
     get_fernet.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_link_title_sync(request, monkeypatch):
+    """Turn-end tests don't reach the publisher for link titles; tests of the
+    sync itself opt out with the `link_title_sync` marker."""
+    if request.node.get_closest_marker("link_title_sync"):
+        return
+
+    async def _noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("cowork.services.artifact_rename.sync_turn_link_titles", _noop)

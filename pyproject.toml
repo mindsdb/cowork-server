@@ -290,4 +290,5 @@ markers = [
     "production_read_only: GET-only smoke selected by the production nightly",
     "redis_service: needs a Redis at COWORK_TEST_REDIS_URL; runs in make test/services",
     "postgres_service: needs a disposable PostgreSQL at COWORK_TEST_POSTGRES_URI; runs in make test/services",
+    "link_title_sync: runs the real turn-end link title sync instead of the autouse no-op",
 ]

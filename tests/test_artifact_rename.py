@@ -13,6 +13,8 @@ import pytest
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.services import artifact_rename as rename
 
+pytestmark = pytest.mark.link_title_sync
+
 
 def _artifact(tmp_path, *, name="Sample slide", extra=None):
     base = tmp_path / "proj" / ".anton" / "artifacts"
@@ -455,3 +457,124 @@ async def test_a_passed_credential_is_not_revoked_without_owns_key(tmp_path, mon
         LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=False,
     ) == "updated"
     assert revoked == []
+
+
+async def test_turn_sync_covers_a_metadata_only_rename_with_one_key(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    synced, credentials, revoked = [], [], []
+
+    class _Key:
+        async def revoke(self):
+            revoked.append(True)
+
+    async def fake_credential(scope):
+        credentials.append(scope)
+        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+
+    async def fake_sync(scope, live_folder, *, project_id, credential, owns_key, budget_s, lock_wait_s):
+        synced.append(live_folder)
+        assert owns_key is False and lock_wait_s == 0.0
+        return "updated"
+
+    async def offered(_scope):
+        return True
+
+    monkeypatch.setattr(rename, "publish_credential", fake_credential)
+    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "sync_link_title", fake_sync)
+
+    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name, "gone"})
+
+    assert synced == [folder]
+    assert len(credentials) == 1 and revoked == [True]
+
+
+async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch):
+    from cowork.services import artifact_locks
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    calls = _fake_set_title(monkeypatch)
+
+    async def credential(_scope):
+        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
+
+    monkeypatch.setattr(rename, "publish_credential", credential)
+    assert artifact_locks.acquire(base, folder.name, ttl_s=180)  # an abandoned autopublish holds it
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name})
+    assert loop.time() - started < 1.0
+    assert calls == []
+
+
+@pytest.mark.parametrize("tracked", [None, set()])
+async def test_turn_sync_without_the_agents_list_does_nothing(tmp_path, monkeypatch, tracked):
+    _folder, base = _artifact(tmp_path)
+
+    async def boom(scope):
+        raise AssertionError("no credential without a list")
+
+    monkeypatch.setattr(rename, "publish_credential", boom)
+    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked=tracked)
+
+
+async def test_turn_sync_in_org_mode_skips_another_members_artifact(tmp_path, monkeypatch):
+    from cowork.db.scoped import TenantScope
+    from cowork.services.artifact_autopublish import OwnedSlugs
+
+    folder, base = _artifact(tmp_path)
+    org = TenantScope(org_mode=True, org_id="org-1", user_id="user-1")
+    synced = []
+
+    async def not_mine(**_kw):
+        return OwnedSlugs(owned=[], not_owner=1, owner_unknown=0)
+
+    async def fake_sync(*_a, **_kw):
+        synced.append(True)
+        return "updated"
+
+    monkeypatch.setattr("cowork.services.artifact_autopublish._owned_slugs", not_mine)
+    monkeypatch.setattr(rename, "sync_link_title", fake_sync)
+    await rename.sync_turn_link_titles(base, org, project_id="project-1", tracked={folder.name})
+    assert synced == []
+
+
+async def test_turn_sync_goes_on_after_one_artifact_fails_and_revokes_once(tmp_path, monkeypatch):
+    first, base = _artifact(tmp_path)
+    second = base / "second-slide-1883d952"
+    second.mkdir()
+    (second / "index.html").write_text("<html></html>", encoding="utf-8")
+    (second / "metadata.json").write_text(json.dumps({
+        "id": "2883d9521883d9521883d9521883d952", "slug": second.name, "name": "Second",
+        "type": "html-app", "primary": "index.html",
+    }), encoding="utf-8")
+    _publish_entry(first)
+    _publish_entry(second)
+    synced, revoked = [], []
+
+    class _Key:
+        async def revoke(self):
+            revoked.append(True)
+
+    async def credential(_scope):
+        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+
+    async def offered(_scope):
+        return True
+
+    async def fake_sync(scope, live_folder, **_kw):
+        synced.append(live_folder.name)
+        if len(synced) == 1:
+            raise RuntimeError("boom")
+        return "updated"
+
+    monkeypatch.setattr(rename, "publish_credential", credential)
+    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "sync_link_title", fake_sync)
+
+    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={first.name, second.name})
+
+    assert sorted(synced) == sorted([first.name, second.name])
+    assert revoked == [True]
