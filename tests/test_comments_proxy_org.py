@@ -60,7 +60,7 @@ def test_org_resolves_to_the_operator_base_and_the_callers_bearer(monkeypatch):
         _request({"Authorization": f"Bearer {JWT}"})
     )
     assert base == ORG_BASE
-    # Bare token, no scheme: _forward_headers adds "Bearer " itself.
+    # Bare token, no scheme: upstream_proxy.bearer_headers adds "Bearer " itself.
     assert credential == JWT
 
 
@@ -135,7 +135,7 @@ class _FakeUpstream:
         self.status_code = status_code
         self.headers = httpx.Headers({"content-type": "text/event-stream"})
 
-    async def aiter_raw(self):
+    async def aiter_bytes(self):
         yield b"event: thread.created\ndata: {\"id\":\"t1\"}\n\n"
 
     async def aclose(self):

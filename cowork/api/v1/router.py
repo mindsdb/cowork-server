@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends
 from cowork.api.v1.endpoints import (
     artifact_checks,
     artifact_comment_images,
+    artifact_move,
     artifact_quick_edit,
     artifacts,
     artifact_workspace,
@@ -17,6 +18,7 @@ from cowork.api.v1.endpoints import (
     docs,
     capabilities,
     channels,
+    cloud,
     comments,
     comparisons,
     coding,
@@ -133,6 +135,7 @@ api_router.include_router(artifact_workspace.router, prefix="/artifacts", tags=[
 api_router.include_router(artifact_checks.router, prefix="/artifacts", tags=["artifact-checks"])
 api_router.include_router(artifact_quick_edit.router, prefix="/artifacts", tags=["artifact-workspace"])
 api_router.include_router(artifact_comment_images.router, prefix="/artifacts", tags=["artifact-workspace"])
+api_router.include_router(artifact_move.router, prefix="/artifacts", tags=["artifact-move"])
 api_router.include_router(comments.router, prefix="/artifact-comments", tags=["artifact-comments"])
 api_router.include_router(live_apps.router, prefix="/live-apps", tags=["live-apps"])
 api_router.include_router(docs.router, prefix="/docs", tags=["docs"])
@@ -146,6 +149,8 @@ api_router.include_router(security.router, prefix="/security", tags=["security"]
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])
+api_router.include_router(cloud.router, prefix="/cloud", tags=["cloud"])
+api_router.include_router(cloud.origin_router, prefix="/cloud-origin", tags=["cloud"])
 api_router.include_router(mindshub_workspaces.router, prefix="/hub/workspaces", tags=["mindshub-workspaces"])
 api_router.include_router(mindshub_usage.router, prefix="/hub/usage", tags=["mindshub-usage"])
 api_router.include_router(mindshub_teams.router, prefix="/hub/teams", tags=["mindshub-teams"])

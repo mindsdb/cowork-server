@@ -132,6 +132,21 @@ ROUTE_OUTSIDE_MESSAGES = (
 #: (path, methods) -> what an agent holding the bearer token could do with
 #: the route if it did not ask for the window proof.
 WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
+    # Moving an artifact to the person's Cowork Cloud (ENG-4938).
+    ("/api/v1/artifacts/move-to-cloud", ("POST",)): (
+        "send the person's artifact to their cloud as them and remove it from this computer"
+    ),
+    ("/api/v1/artifacts/move-to-cloud/preview", ("POST",)): (
+        "list an artifact's files and the connectors it names, which the move dialog shows the person"
+    ),
+    # The desktop's pass-through to the person's Cowork Cloud (ENG-4938).
+    ("/api/v1/cloud/{path:path}", ("DELETE", "GET", "PATCH", "POST", "PUT")): (
+        "read or change the person's Cowork Cloud artifacts, tasks, projects and connectors with their "
+        "session token, which the agent never holds; reads too, since they return the person's cloud data"
+    ),
+    ("/api/v1/cloud-origin/", ("GET",)): (
+        "tell the window where the person's Cowork Cloud opens, for a cloud project's Open in browser"
+    ),
     # Code mode: answer for the person, or widen a task's own sandbox.
     ("/api/v1/coding/sessions/{session_id}/approvals/{approval_id}", ("POST",)): (
         "decide the approval a Code task waits on, so the agent approves its own command or file change"
@@ -517,6 +532,8 @@ CALLER_WITHOUT_THE_PROOF = (
 #: it, or is open by design (tests/test_open_by_design_pin.py).
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Artifacts.
+    # The cloud's half of the desktop's move (ENG-4938); refused outside org mode.
+    ("/api/v1/artifacts/import", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comment-images", ("POST",)): (
         CHANGES_THE_PERSONS_OWN_WORK
