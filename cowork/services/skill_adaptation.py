@@ -156,7 +156,7 @@ def _without_settings(skill: Skill) -> Skill:
 def _holds_only_skill_files(service: SkillService, slug: str) -> bool:
     """Whether the store's folder for ``slug`` holds nothing but a regular SKILL.md and
     anton's usage sidecar, as the packaged folder does."""
-    with opened_subdir_nofollow(service.root, slug) as folder:
+    with opened_subdir_nofollow(service.root, os.path.basename(slug)) as folder:
         return not _extra_entries(folder)
 
 
