@@ -8,7 +8,13 @@ from pathlib import Path
 from pydantic import BaseModel, Field, ValidationError
 
 from cowork.coding.contracts import (
-    ANSWER_NEEDED, QUESTION_CANCELLED, STOPPING_TASK, YOUR_ANSWERS, ApprovalDecision, CodingEvent, EventType,
+    ANSWER_NEEDED,
+    QUESTION_CANCELLED,
+    STOPPING_TASK,
+    YOUR_ANSWERS,
+    ApprovalDecision,
+    CodingEvent,
+    EventType,
 )
 
 _STATE_TITLES = {
@@ -16,8 +22,10 @@ _STATE_TITLES = {
     "Task did not start", "Task settings changed", ANSWER_NEEDED, QUESTION_CANCELLED, YOUR_ANSWERS, "You",
     "Coding agent failed", "Follow-up not delivered",
 }
+#: The fields of Code's observations that engine_event_map reads. "factory_wrap_up_attempt" marks the "Agent started" of
+#: the turn Code ran on a Stop's wrap-up text, which the map opens with opened_by "wrap_up".
 _ITEM_FIELDS = ("status", "type", "name", "tool", "exitCode", "trigger", "factory_terminal_status",
-                "factory_initial_mode", "factory_initial_model", "willRetry")
+                "factory_initial_mode", "factory_initial_model", "factory_wrap_up_attempt", "willRetry")
 
 
 def is_confirmed_steer(raw: CodingEvent) -> bool:

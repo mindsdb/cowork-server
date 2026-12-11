@@ -12,6 +12,7 @@ from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.turns import RunningTurn, TurnExecutor
 from cowork.factory import engine_wrap_up, events
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_READY_PATH, WRAP_UP_TEXT
+from cowork.factory.engine_capture import compact_ranges
 from cowork.factory.engine_event_map import project_engine_event
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.input_contracts import EngineSubmission
@@ -130,11 +131,13 @@ class _Engine:
         self.mapped: list[events.FactoryEvent] = []
 
     def send(self, raw: CodingEvent) -> None:
+        """Map one of Code's observations as engine_events does, after engine_capture keeps only the fields the map reads."""
         self.seq += 1
-        raw = raw.model_copy(update={"seq": self.seq})
-        for event in project_engine_event(task=self.task, launch=self.launch, cursor=self.cursor, raw=raw, gap=False):
-            self.mapped.append(event)
-            append_event(db_uri=self.uri, event=event)
+        (_, kept), = compact_ranges([raw.model_copy(update={"seq": self.seq})])
+        for saved in kept:
+            for event in project_engine_event(task=self.task, launch=self.launch, cursor=self.cursor, raw=saved, gap=False):
+                self.mapped.append(event)
+                append_event(db_uri=self.uri, event=event)
 
     def end_turn(self, turn_id: str) -> None:
         self.send(CodingEvent(type=EventType.session, title="Turn finished", phase="completed", turn_id=turn_id,
