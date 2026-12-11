@@ -53,8 +53,8 @@ def self_hosted_skips_zdr(settings) -> bool:
         return True
     if OAuthSettings().auth_service_base_url:
         return False
-    api_host = (urlsplit(settings.minds_url).hostname or "").lower()
-    return re.sub(r"^api([.-])", r"auth\1", api_host) != (urlsplit(default_minds_auth_host()).hostname or "")
+    auth_host, swapped = re.subn(r"^api([.-])", r"auth\1", (urlsplit(settings.minds_url).hostname or "").lower())
+    return not swapped or auth_host != (urlsplit(default_minds_auth_host()).hostname or "")
 
 
 async def zdr_state_for(*, scope, settings, org_bearer: str = "", turn_key: str = "") -> ZdrState:

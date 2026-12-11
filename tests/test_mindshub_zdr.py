@@ -310,6 +310,14 @@ def test_self_hosted_with_minds_url_on_another_mindshub_never_reads_zdr(mindshub
     assert mindshub.asked == []
 
 
+def test_self_hosted_with_minds_url_on_mindshubs_auth_host_never_reads_zdr(mindshub, self_hosted, monkeypatch):
+    # Only MindsHub's API host pairs with its default auth host; the read never goes to MINDS_URL itself.
+    monkeypatch.setenv("MINDS_URL", "https://auth.mindshub.ai/v1")
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    assert _stored_key_read(settings) is ZdrState.UNKNOWN
+    assert mindshub.asked == []
+
+
 def test_a_self_hosted_turn_with_minds_url_elsewhere_never_reads_zdr(mindshub, self_hosted, monkeypatch):
     monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
     settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
