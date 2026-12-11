@@ -788,7 +788,9 @@ def _foreign_ping_url_field(settings: UserSettings, provider: ProviderProbeCard)
     sends working: ``ping_provider`` then sends a minds-cloud probe to the
     vendor host, and answers ``missing base URL`` for an openai-compatible one
     rather than reaching for the stored value. A URL that is present but names
-    no host is refused, since there is nothing to compare.
+    no host is refused, since there is nothing to compare. On a self-hosted
+    server a minds-cloud key has one host, the operator's ``minds_url``
+    (``_minds_fallback_url``): an omitted URL goes there, or is refused without it.
     """
     ptype = provider.type.replace("_", "-")
     field = _BODY_SUPPLIED_URL_FIELD.get(ptype)
