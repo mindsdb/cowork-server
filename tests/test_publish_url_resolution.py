@@ -348,6 +348,18 @@ def test_self_hosted_stop_sharing_without_a_publish_url(self_hosted, by_path, ta
     assert taken_down == []
 
 
+def test_self_hosted_stop_sharing_without_a_publish_url_of_a_page_its_record_doesnt_name(
+    self_hosted, by_path, taken_down, tmp_path
+):
+    source, folder = _artifact(tmp_path, published=False)
+    (folder / ".published.json").write_text(json.dumps({"other.html": {"report_id": "remote-id", "published": True}}))
+    by_path(source)
+    with pytest.raises(HTTPException) as missing:
+        publish_routes.unpublish_artifact(LOCAL_SCOPE, path=str(folder / "index.html"))
+    assert missing.value.status_code == 404 and missing.value.detail == "No published version on file"
+    assert taken_down == []
+
+
 def test_self_hosted_stop_sharing_without_a_publish_url_of_a_never_published_artifact(
     self_hosted, by_path, taken_down, tmp_path
 ):

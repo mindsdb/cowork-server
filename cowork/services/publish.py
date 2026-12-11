@@ -2691,9 +2691,17 @@ def unpublish_artifact(
     _publish_target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
         artifact, container_dirs=[artifacts_base]
     )
-    if not (published_dir / ".published.json").is_file():
+    published_json = published_dir / ".published.json"
+    if not published_json.is_file():
         raise FileNotFoundError("Artifact has no publish record")
     if not publish_url:
+        # Nothing on file for this page answers 404, as with a publisher; an unreadable record refuses.
+        try:
+            entry = json.loads(published_json.read_text(encoding="utf-8")).get(published_key)
+        except (OSError, ValueError, AttributeError):
+            raise PublishUrlMissing() from None
+        if not (isinstance(entry, dict) and (entry.get("report_id") or entry.get("last_md5"))):
+            raise FileNotFoundError("No published version on file")
         raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Unpublishing requires an API key")
