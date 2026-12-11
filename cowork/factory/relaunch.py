@@ -50,6 +50,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
+from cowork.coding.skill_layers import SkillUnavailable
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import (
     RELAUNCH_WITHDRAW_REASON, finish_in_transaction, get_ask_broker, withdraw_for_session_event,
@@ -78,7 +79,9 @@ from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
-from cowork.factory.launches import plugin_skills, reinstall_mcp_shim_if_missing, unique_launch_name
+from cowork.factory.launches import (
+    log_skill_unavailable, reinstall_mcp_shim_if_missing, relaunch_plugin_skills, unique_launch_name,
+)
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
@@ -492,6 +495,16 @@ def _relaunch_in_transaction(
         )
     else:
         assert tab.harness_session_id is not None
+        try:
+            # The files the agent launched with, though its skills changed since.
+            plugin_skills = relaunch_plugin_skills(
+                session=session, session_id=session_id, project_id=launch.project_id,
+                work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
+            )
+        except SkillUnavailable as error:
+            # Raised inside the write, so the relaunch records nothing.
+            log_skill_unavailable(error=error, session_id=session_id)
+            raise RelaunchRefused(status_code=409, detail="skill_unavailable") from error
         answer = ClaudeRelaunchAnswer(
             **common, harness="claude_code", harness_session_id=tab.harness_session_id,
             effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
@@ -501,9 +514,7 @@ def _relaunch_in_transaction(
             )),
             permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
-            plugin_skills=plugin_skills(
-                work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
-            ),
+            plugin_skills=plugin_skills,
         )
     return answer, withdrawn
 

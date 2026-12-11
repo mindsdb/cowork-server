@@ -456,7 +456,8 @@ class ResolvedSkill(BaseModel):
 
     @property
     def factory_snapshot(self) -> bool:
-        return self.origin == "built_in" and self.id == f"factory:{self.name}"
+        """A Factory bundle's winner, from whichever layer (``SkillRuntimeResolver._bundle_factory_skill``)."""
+        return self.id == f"factory:{self.name}"
 
 
 class TerminalTab(BaseModel):

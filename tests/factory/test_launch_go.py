@@ -17,7 +17,12 @@ import pytest
 
 from cowork import app_secret
 from cowork import capability_tokens as caps
+from cowork.coding.project_store import CodeProjectStore
+from cowork.coding.skill_layers import SkillLayers, read_bundle
+from cowork.coding.skill_library import SkillLibraryService
+from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import launches
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.ask_records import Ask, Grant, Proposal
@@ -36,6 +41,7 @@ from cowork.factory.contract import (
     SESSION_END_PATH,
     SIDELOAD_PATH,
     GoCheckRequest,
+    PluginSkill,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
@@ -55,10 +61,12 @@ from cowork.factory.records import (
     read_session_record,
 )
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.starter_skills import starter_skill_names
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
+from cowork.services.skills import BUILTIN_SKILLS_DIR, SkillService
 
 HANDOFF = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
 BEARER = {"Authorization": "Bearer " + HANDOFF.auth_token}
@@ -200,8 +208,8 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
             "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
             "plugin_skills": [{
-                "name": name,
-                "markdown": (launches.BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
+                "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
+                "files": [],
             } for name in ("start-work", "findings-format")],
             "sideload_locked": False,
         }
@@ -619,11 +627,118 @@ def test_a_failure_inside_the_write_leaves_the_go_unused_and_the_work_item_unjoi
 async def test_a_go_check_past_its_budget_answers_503_and_leaves_the_go_unused(store, monkeypatch):
     recorded_go(store)
     monkeypatch.setattr(launches, "GO_CHECK_BUDGET_SECONDS", -1.0)
+    session = _session()
     async with _client() as client:
-        response = await check(client, session_id=_session())
+        response = await check(client, session_id=session)
     assert (response.status_code, response.json()) == (503, {"detail": "go_check_late"})
     assert_nothing_used(store)
     assert get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id).state == "draft"
+    # The yes rolled back, and so did the skill snapshot it resolved.
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
+
+
+def _your_start_work(*, metadata: str = "") -> Path:
+    """The user's own Start work skill in Cowork's Skills library, which replaces the built-in."""
+    folder = SkillService(LOCAL_SCOPE).root / "start-work"
+    (folder / "references").mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        "---\nname: start-work\ndescription: My Start work.\ndisable-model-invocation: true\nmetadata:\n"
+        f'  cowork.builtin: "start-work"\n{metadata}---\nMy way to start.\n', encoding="utf-8",
+    )
+    (folder / "references" / "checklist.md").write_text("Check twice.\n", encoding="utf-8")
+    return folder
+
+
+async def test_a_yes_bundles_your_skill_in_place_of_the_built_in(store):
+    _your_start_work()
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        response = await check(client, session_id=session)
+    assert response.status_code == 200, response.text
+    start_work, findings = response.json()["plugin_skills"]
+    assert start_work == {
+        "name": "start-work",
+        # Without Claude Code's switch, and with the built-in's requirement the skill leaves out.
+        "markdown": "---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: start-work\n"
+                    "  cowork.requires: findings-format\n---\nMy way to start.\n",
+        "files": [
+            {"path": "references/checklist.md", "text": "Check twice.\n"},
+            {"path": "replaced/built-in.md",
+             "text": (BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md").read_text(encoding="utf-8")},
+        ],
+    }
+    assert findings["files"] == []
+    bundle = read_bundle(launches.hosted_skill_runtime().snapshots / session)
+    assert [(skill.name, skill.layer, skill.replaced) for skill in bundle.skills] == [
+        ("start-work", "yours", ["built_in"]), ("findings-format", "built_in", []),
+    ]
+
+
+@pytest.mark.parametrize(("projects", "org", "yours"), [
+    ("alpha", False, True), ("beta", False, False), (None, True, False),
+])
+async def test_your_skill_joins_only_in_desktop_mode_where_its_projects_reach(store, monkeypatch, projects, org, yours):
+    """The work item's Project is named alpha. Org mode holds no single user's Skills library."""
+    _your_start_work(metadata=f'  projects: "{projects}"\n' if projects else "")
+    monkeypatch.setattr(launches, "tenant_scope_required", lambda: org)
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    markdown = response.json()["plugin_skills"][0]["markdown"]
+    assert ("My way to start." in markdown) is yours
+
+
+def test_a_project_this_store_lacks_limits_the_layers_to_skills_for_every_project(store):
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert launches.factory_skill_layers(session=db, project_id=str(uuid4())).project_name is None
+        assert launches.factory_skill_layers(session=db, project_id=store.project_id).project_name == "alpha"
+
+
+@pytest.mark.parametrize(("work_kind", "flow_agent"), [("small_fix", "build"), ("pr_review", "pr_review")])
+def test_the_launch_resolves_an_agents_shipped_bundle_under_any_runtime(tmp_path, work_kind, flow_agent):
+    runtime = SkillRuntimeResolver(SkillLibraryService(tmp_path, CodeProjectStore(tmp_path)))
+    skills = launches.resolve_plugin_skills(
+        runtime=runtime, session_id="session", work_kind=work_kind, flow_agent=flow_agent, layers=SkillLayers(),
+    )
+    names = starter_skill_names(work_kind, flow_agent)
+    assert skills == [
+        PluginSkill(name=name, markdown=(BUILTIN_SKILLS_DIR / name / "SKILL.md").read_bytes().decode("utf-8"))
+        for name in names
+    ]
+    assert [skill.name for skill in read_bundle(runtime.snapshots / "session").skills] == list(names)
+
+
+async def test_your_skill_past_the_snapshot_limit_refuses_the_go_and_leaves_it_unused(store, caplog):
+    folder = _your_start_work()
+    with (folder / "data.bin").open("wb") as stream:
+        stream.truncate(8 * 1024 * 1024 + 1)
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        response = await check(client, session_id=session)
+    assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+    assert_nothing_used(store)
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
+    [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_skill_unavailable"]
+    assert (logged.skill, logged.layer, logged.error_class) == ("start-work", "yours", "SnapshotTooLarge")
+
+
+def test_a_failed_bundle_read_leaves_no_snapshot_and_the_go_unused(store, monkeypatch):
+    recorded_go(store)
+
+    def refuse(**kwargs):
+        raise OSError("the snapshot went away")
+
+    monkeypatch.setattr(launches, "bundle_plugin_skills", refuse)
+    session = _session()
+    with pytest.raises(OSError):
+        launches.use_go(db_uri=store.db_uri, request=GoCheckRequest(
+            ask_id=ASK, session_id=session, telemetry="cowork", harness_version=HARNESS_VERSION,
+        ))
+    assert_nothing_used(store)
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
 
 
 def _hosted_tab(store: Store, session_id: str) -> FactoryHostedTab | None:

@@ -50,9 +50,15 @@ def _skill_controls(config: dict) -> list[dict]:
 class NativeSkillPolicy:
     """Apply live exclusions to the task's config and keep its native rollout path stable."""
 
-    def __init__(self, home: Path, profile: Path, workspace: Path, allowed: frozenset[Path]) -> None:
+    def __init__(
+        self, home: Path, profile: Path, workspace: Path, allowed: frozenset[Path], *,
+        bundled_names: frozenset[str] = frozenset(),
+    ) -> None:
         self.workspace = workspace
         self.allowed = allowed
+        #: A Factory task's bundled skill names. Codex keeps two skills of one name side by side, so any other
+        #: skill it finds under one of these names, as in the user's own Codex skills folder, is hidden.
+        self.bundled_names = frozenset(name.casefold() for name in bundled_names)
         self.source_config = home / "config.toml"
         self.hidden: frozenset[Path] = frozenset()
         self._lock = threading.Lock()
@@ -111,10 +117,12 @@ class NativeSkillPolicy:
         except FileNotFoundError:
             return b""
 
-    def _hidden(self, path: Path) -> bool:
+    def _hidden(self, path: Path, name: str) -> bool:
         try:
             document = path.resolve(strict=True)
-            return document not in self.allowed and factory_document(document)
+            if document in self.allowed:
+                return False
+            return name.casefold() in self.bundled_names or factory_document(document)
         except (OSError, RuntimeError, UnicodeError):
             # Native discovery just observed this file. Keep it out of a
             # turn until it can be classified, including a concurrent save.
@@ -135,8 +143,8 @@ class NativeSkillPolicy:
                 original = self._controls
             params = {"cwds": [str(self.workspace)], "forceReload": True}
             result = client.request("skills/list", params, response_model=SkillsListResponse)
-            paths = {Path(skill.path.root) for group in result.data for skill in group.skills}
-            hidden = frozenset(path for path in paths if self._hidden(path))
+            found = {(Path(skill.path.root), skill.name) for group in result.data for skill in group.skills}
+            hidden = frozenset(path for path, name in found if self._hidden(path, name))
             if hidden == self.hidden and original == self._controls and not self._retry:
                 return result
             # Restoring an unmarked skill must keep the operator's own disabled entry.
