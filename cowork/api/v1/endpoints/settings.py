@@ -867,8 +867,8 @@ class _ValidateProviderBody(CamelRequest):
     model: Optional[str] = None
 
 
-# AuthenticatedInOrgMode, not OpenByDesign: it is true that this reads no
-# stored value, but that answers the wrong question. The route makes the
+# AuthenticatedInOrgMode, not OpenByDesign: it reads no stored value beyond a
+# self-hosted server's `minds_url`, but that answers the wrong question. The route makes the
 # server issue a request to a caller-supplied base_url with a caller-supplied
 # Authorization header and returns the upstream status, so from inside an org
 # pod an anonymous caller could use it to probe cluster-internal addresses

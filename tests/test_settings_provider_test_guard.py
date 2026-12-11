@@ -620,7 +620,7 @@ def test_self_hosted_typed_key_without_a_url_is_sent_only_to_a_set_minds_url(sel
         assert result["providerStatus"]["minds-cloud"] == "ok"
         assert sent and all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
     else:
-        assert result["providerStatusDetails"]["minds-cloud"] == "missing MindsHub URL"
+        assert result["providerStatusDetails"]["minds-cloud"] == "missing MindsHub URL: set MINDS_URL"
         assert sent == []
 
 
@@ -630,7 +630,7 @@ def test_self_hosted_validate_minds_without_a_url_is_sent_only_with_a_set_minds_
     if self_hosted:
         assert sent and all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
     else:
-        assert result == {"ok": False, "error": "missing MindsHub URL"}
+        assert result == {"ok": False, "error": "missing MindsHub URL: set MINDS_URL"}
         assert sent == []
 
 

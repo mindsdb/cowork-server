@@ -549,7 +549,7 @@ def test_ping_minds_cloud_without_a_url_can_refuse_the_default_host(monkeypatch)
     made = []
     monkeypatch.setattr(providers.httpx, "AsyncClient", lambda *a, **k: made.append(k))
     ping = asyncio.run(ping_provider({"type": "minds-cloud", "apiKey": "mdb_x"}, minds_fallback_url=""))
-    assert (ping.status, ping.detail) == ("fail", "missing MindsHub URL")
+    assert (ping.status, ping.detail) == ("fail", "missing MindsHub URL: set MINDS_URL")
     assert made == []
 
 
@@ -557,7 +557,7 @@ def test_validate_minds_without_a_url_can_refuse_the_default_host(monkeypatch):
     made = []
     monkeypatch.setattr(providers.httpx, "AsyncClient", lambda *a, **k: made.append(k))
     result = asyncio.run(validate_provider("minds", "mdb_x", None, None, minds_fallback_url=""))
-    assert result == {"ok": False, "error": "missing MindsHub URL"}
+    assert result == {"ok": False, "error": "missing MindsHub URL: set MINDS_URL"}
     assert made == []
 
 

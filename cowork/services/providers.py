@@ -1683,7 +1683,7 @@ async def ping_provider(p: dict[str, Any], *, minds_fallback_url: str | None = N
                 return ProviderPing(status="fail", detail="missing API key")
             fallback = default_minds_api_host() if minds_fallback_url is None else minds_fallback_url
             if not p.get("mindsUrl") and not fallback:
-                return ProviderPing(status="fail", detail="missing MindsHub URL")
+                return ProviderPing(status="fail", detail="missing MindsHub URL: set MINDS_URL")
             base = (p.get("mindsUrl") or fallback).rstrip("/")
             chat_url = minds_chat_base_url(base)
             # Probe with a UNIVERSALLY-CALLABLE model, never the configured/
@@ -1868,7 +1868,7 @@ async def validate_provider(provider: str, api_key: str,
     if provider == "minds":
         fallback = default_minds_api_host() if minds_fallback_url is None else minds_fallback_url
         if not base_url and not fallback:
-            return {"ok": False, "error": "missing MindsHub URL"}
+            return {"ok": False, "error": "missing MindsHub URL: set MINDS_URL"}
         return await validate_minds(api_key, base_url or fallback)
     if provider == "openai-compatible":
         resolved_base = base_url or "https://api.openai.com/v1"
