@@ -38,6 +38,9 @@ from tests.factory.test_rule_cards import RULE, boundary
 
 SERVER = "github.com/mindsdb/cowork-server"
 AUTH = "gitlab.example.com/platform/identity/auth"
+#: The refusal for a repository the work item doesn't hold, naming the ones it does as an agent cites them.
+WRONG_REPO = ("invalid_argument: name one of your work item's repositories as repo: mindsdb/cowork-server, "
+              "gitlab.example.com/platform/identity/auth")
 FACT = "Run uv sync --locked before pytest."
 WINDOW = {"Authorization": "Bearer " + TOKEN, "X-Cowork-Window-Proof": PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
 
@@ -184,6 +187,7 @@ async def test_an_accepted_fact_joins_its_turn_card_and_save_keeps_its_source(ag
     assert pending == {"state": "pending", "ask_id": pending["ask_id"]}
     assert not (memory_on / "repositories").exists()
     boundary(scope, start=False)
+    assert _card(scope).summary == "build-caller wants to remember 1 fact"
     item, = _card(scope).rules
     assert (item.scope, item.slot, item.repo, item.repo_name, item.command) == (
         "repository", "lessons", SERVER, "cowork-server", "uv sync --locked")
@@ -209,6 +213,23 @@ async def test_an_accepted_fact_joins_its_turn_card_and_save_keeps_its_source(ag
         refreshed = db.get_one(MemoryRepositoryFact, ("repo:" + SERVER, fact_id(FACT)))
     assert refreshed.at == datetime.fromisoformat(duplicate["date"]) > source.at
     assert refreshed.tool_use_id == "toolu_1"
+
+
+@pytest.mark.parametrize(("rules", "facts", "summary"), [
+    (1, 0, "Build wants to remember 1 rule"),
+    (2, 0, "Build wants to remember 2 rules"),
+    (0, 1, "Build wants to remember 1 fact"),
+    (0, 3, "Build wants to remember 3 facts"),
+    (2, 1, "Build wants to remember 2 rules and 1 fact"),
+    (1, 2, "Build wants to remember 1 rule and 2 facts"),
+])
+def test_the_card_summary_counts_facts_apart_from_rules(rules, facts, summary):
+    from cowork.factory.ask_records import RuleItem
+
+    items = [RuleItem(slot="rules", scope="project", text=f"Rule {n}.", rule_kind="always") for n in range(rules)]
+    items += [RuleItem(slot="lessons", scope="repository", text=f"Fact {n}.", repo=SERVER, repo_name="cowork-server",
+                       command="make test", evidence_seq=1) for n in range(facts)]
+    assert rule_proposals._card_summary(agent="Build", rules=items) == summary
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
@@ -252,7 +273,10 @@ async def test_refusals_are_logged_and_save_nothing(agent, memory_on, either_mod
     bash(scope, "toolu_1")
     assert await propose(client, token) == "missing_evidence"
     assert await propose(client, token, evidence=" ") == "missing_evidence"
-    assert await propose(client, token, evidence="toolu_1", repo="mindsdb/other") == "invalid_argument"
+    assert await propose(client, token, evidence="toolu_1", repo="mindsdb/other") == WRONG_REPO
+    # With two repositories, a fact must say which one it's about.
+    assert await mcp.library_call(client, token, "memory_propose", scope="repository", text=FACT,
+                                  evidence="toolu_1") == WRONG_REPO
     # A quote, a slot other than lessons, or a repository on another scope is refused before it's read.
     assert await propose(client, token, evidence="toolu_1", quote="typed") == "invalid_argument"
     assert await propose(client, token, evidence="toolu_1", slot="rules", kind="always") == "invalid_argument"
@@ -260,7 +284,8 @@ async def test_refusals_are_logged_and_save_nothing(agent, memory_on, either_mod
                                   text="Use purple.", quote="purple", repo="mindsdb/cowork-server") == "invalid_argument"
     monkeypatch.setattr(rule_proposals, "memory_mode", lambda: None)
     assert await propose(client, token, evidence="toolu_1") == "memory_off"
-    assert _outcomes(scope) == ["missing_evidence", "missing_evidence", "invalid_argument", "memory_off"]
+    assert _outcomes(scope) == ["missing_evidence", "missing_evidence", "invalid_argument", "invalid_argument",
+                                "memory_off"]
     assert not (memory_on / "repositories").exists()
     boundary(scope, start=False)
     assert read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks == []
@@ -275,15 +300,14 @@ async def test_a_repository_is_named_by_its_path_or_host_and_path(agent):
         assert (await propose(client, token, evidence="toolu_1", repo=repo))["state"] == "pending"
 
 
-#: Each Claude Code call that can't stand as evidence, with the hint its refusal carries.
+#: Each Claude Code call, cited by its tool use id, that can't stand as evidence, with the hint its refusal carries.
 CLAUDE_REFUSALS = {
-    "unknown_id": hints.TOOL_USE_ID_HINT,
-    "command_text": hints.TOOL_USE_ID_HINT,
-    "another_session": hints.TOOL_USE_ID_HINT,
-    "earlier_launch": hints.TOOL_USE_ID_HINT,
-    "otel_only": hints.TOOL_USE_ID_HINT,
-    "not_a_tool_call": hints.TOOL_USE_ID_HINT,
-    "file_read": hints.TOOL_USE_ID_HINT,
+    "unknown_id": hints.COMMAND_TEXT_HINT,
+    "another_session": hints.COMMAND_TEXT_HINT,
+    "earlier_launch": hints.COMMAND_TEXT_HINT,
+    "otel_only": hints.COMMAND_TEXT_HINT,
+    "not_a_tool_call": hints.COMMAND_TEXT_HINT,
+    "file_read": hints.COMMAND_TEXT_HINT,
     "failed": hints.FINISHED_CALL_HINT,
     "interrupted": hints.FINISHED_CALL_HINT,
     "after_turn_end": hints.LATE_CALL_HINT,
@@ -302,9 +326,6 @@ async def test_claude_evidence_refusals(agent, case, memory_on, either_mode):
     boundary(scope, start=True)
     evidence = "toolu_x"
     match case:
-        case "command_text":
-            bash(scope, "toolu_x")
-            evidence = "uv sync --locked"
         case "another_session":
             bash(scope, "toolu_x", session_id="another")
         case "earlier_launch":
@@ -345,6 +366,82 @@ async def test_claude_evidence_refusals(agent, case, memory_on, either_mode):
     assert read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks == []
 
 
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_claude_code_cites_the_command_its_newest_run_passed(agent, memory_on, handoff_held):
+    # Claude Code's model never sees a tool use id, so it cites the command it ran.
+    scope, token, client = agent
+    boundary(scope, start=True)
+    bash(scope, "toolu_1", success=False)
+    newest = bash(scope, "toolu_2", command="cd web && uv sync --locked")
+    bash(scope, "toolu_3")
+    pending = await propose(client, token, evidence="  cd web && uv sync --locked\n")
+    assert pending["state"] == "pending"
+    boundary(scope, start=False)
+    item, = _card(scope).rules
+    assert (item.command, item.evidence_seq) == ("cd web && uv sync --locked", newest.seq)
+    assert (await _answer(pending["ask_id"], "save")).status_code == 200
+    with read_transaction(db_uri=scope.db_uri) as db:
+        source = db.get_one(MemoryRepositoryFact, ("repo:" + SERVER, fact_id(FACT)))
+    assert (source.tool_use_id, source.source, source.command) == ("toolu_2", "hook", "cd web && uv sync --locked")
+
+
+#: Each Claude Code command, cited by its text, that can't stand as evidence, with the hint its refusal carries.
+CLAUDE_COMMAND_REFUSALS = {
+    "never_ran": hints.COMMAND_TEXT_HINT,
+    "without_its_cd_prefix": hints.COMMAND_TEXT_HINT,
+    "another_session": hints.COMMAND_TEXT_HINT,
+    "earlier_launch": hints.COMMAND_TEXT_HINT,
+    "otel_only": hints.COMMAND_TEXT_HINT,
+    "passed_then_failed": hints.LAST_RUN_FAILED_HINT,
+    "interrupted": hints.FINISHED_CALL_HINT,
+    "after_turn_end": hints.LATE_CALL_HINT,
+    "run_in_background": hints.FOREGROUND_HINT,
+    "redacted_evidence": hints.REDACTED_HINT,
+    "redacted_marker": hints.REDACTED_HINT,
+}
+
+
+@pytest.mark.parametrize("case", CLAUDE_COMMAND_REFUSALS)
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_claude_command_refusals(agent, case, memory_on):
+    scope, token, client = agent
+    boundary(scope, start=True)
+    evidence = "uv sync --locked"
+    match case:
+        case "never_ran":
+            bash(scope, "toolu_x", command="uv sync")
+        case "without_its_cd_prefix":
+            bash(scope, "toolu_x", command="cd web && uv sync --locked")
+        case "another_session":
+            bash(scope, "toolu_x", session_id="another")
+        case "earlier_launch":
+            bash(scope, "toolu_x")
+            scope, token = _agent(db_uri=scope.db_uri, project_id=scope.project_id, work_item_id=scope.work_item_id,
+                                  harness=scope.harness)
+            boundary(scope, start=True, index=2)
+        case "otel_only":
+            bash(scope, "toolu_x", source="otel")
+        case "passed_then_failed":
+            bash(scope, "toolu_x")
+            bash(scope, "toolu_y", success=False)
+        case "interrupted":
+            bash(scope, "toolu_x", interrupted=True)
+        case "after_turn_end":
+            bash(scope, "toolu_x", after_turn_end=True)
+        case "run_in_background":
+            bash(scope, "toolu_x")
+            bash(scope, "toolu_y", extra_input={"run_in_background": True})
+        case "redacted_evidence":
+            # The hook stored the call redacted; citing it in full is refused before any lookup.
+            evidence = "curl -u admin:hunter2 https://example.test"
+            bash(scope, "toolu_x", command=REDACTED)
+        case "redacted_marker":
+            evidence = REDACTED
+            bash(scope, "toolu_x", command=REDACTED)
+    assert await propose(client, token, evidence=evidence) == f"evidence_not_found: {CLAUDE_COMMAND_REFUSALS[case]}"
+    assert _outcomes(scope) == ["evidence_not_found"]
+
+
 #: Text shlex can't split: a heredoc with an apostrophe in a comment. It holds no credential.
 UNSPLITTABLE = "uv run python - <<'EOF'\n# Check the parser's output\nimport app\nEOF"
 
@@ -361,13 +458,16 @@ UNSPLITTABLE = "uv run python - <<'EOF'\n# Check the parser's output\nimport app
     ("uv sync --locked\ntrue", False),
     (UNSPLITTABLE, False),
 ])
+@pytest.mark.parametrize("cite", ["command", "tool_use_id"])
 @pytest.mark.parametrize("agent", ["claude_code", "codex_engine"], indirect=True)
-async def test_evidence_must_keep_its_own_exit_code(agent, command, passes, memory_on):
+async def test_evidence_must_keep_its_own_exit_code(agent, cite, command, passes, memory_on):
     scope, token, client = agent
+    if scope.harness == "codex_engine" and cite == "tool_use_id":
+        pytest.skip("Codex cites only the command")
     boundary(scope, start=True)
     if scope.harness == "claude_code":
         bash(scope, "toolu_x", command=command)
-        evidence = "toolu_x"
+        evidence = "toolu_x" if cite == "tool_use_id" else command
     else:
         engine_command(scope, "x", command=command)
         evidence = command
@@ -482,11 +582,14 @@ async def test_memory_read_reads_each_tier_without_recording_a_version(agent, me
     (tier / "lessons.md").write_text(f"- {FACT}\n")
     assert await read(scope="repository", repo="mindsdb/cowork-server") == {"markdown": f"- {FACT}\n", "version": None}
 
-    for refused in ({"scope": "project", "slot": "profile"}, {"scope": "repository", "repo": "mindsdb/other"},
+    for refused in ({"scope": "project", "slot": "profile"},
                     {"scope": "repository", "repo": "mindsdb/cowork-server", "slot": "rules"},
                     {"scope": "global"}, {"scope": "global", "slot": "rules", "repo": "mindsdb/cowork-server"},
-                    {"scope": "repository"}, {"scope": "repository", "repo": SERVER, "project": scope.project_id}):
+                    {"scope": "repository", "repo": SERVER, "project": scope.project_id}):
         assert await read(**refused) == "invalid_argument", refused
+    # A repository the work item doesn't hold, or none of its two, names the ones it holds.
+    for refused in ({"scope": "repository", "repo": "mindsdb/other"}, {"scope": "repository"}):
+        assert await read(**refused) == WRONG_REPO, refused
     with read_transaction(db_uri=scope.db_uri) as db:
         assert db.exec(select(MemorySlotVersion)).all() == []
 
@@ -519,6 +622,25 @@ async def test_an_outside_edit_to_a_repository_tier_opens_a_keep_or_revert_card(
             "decision": "revert", "external_version_id": card.memory_change.external_version_id})
     assert reverted.status_code == 200, reverted.text
     assert path.read_text() == f"- {FACT}\n"
+
+
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_the_running_watcher_sees_a_tier_its_first_saved_fact_created(agent, memory_on, factory_home,
+                                                                           handoff_held):
+    from tests.factory.test_library_watcher import _running, _until
+
+    scope, token, client = agent
+    memory_on.mkdir()
+    async with _running(home=factory_home):
+        boundary(scope, start=True)
+        bash(scope, "toolu_1")
+        pending = await propose(client, token, evidence="toolu_1")
+        boundary(scope, start=False)
+        assert (await _answer(pending["ask_id"], "save")).status_code == 200
+        path = memory_on / "repositories" / SERVER / "lessons.md"
+        path.write_text(f"- {FACT}\n- Added by hand.\n")
+        await _until(lambda: any(ask.kind == "memory_change" for ask in read_factory_state(
+            db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks))
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
@@ -586,12 +708,52 @@ def test_memory_md_names_the_work_items_repositories_and_their_fact_counts(work,
     with read_transaction(db_uri=factory_home.db_uri) as db:
         tiers = work_item_repository_tiers(session=db, owner_user_id="owner", project_id=factory_work_item_project,
                                            work_item_id=work)
-    line = ('Repository facts: cowork-server (3), auth (0). Read them with memory_read (scope "repository") '
-            "before you run checks.")
+    line = ('Repository facts: mindsdb/cowork-server (3), gitlab.example.com/platform/identity/auth (0). Read them '
+            'with memory_read (scope "repository", repo as listed here) before you run checks.')
     assert FactoryLaunchMemory().compose(project_path=None, repositories=tiers) == line
     assert FactoryLaunchMemory().compose(project_path=None) == ""
     monkeypatch.setattr(launch_memory, "get_user_settings", lambda scope: UserSettings(memory_enabled=False))
     assert FactoryLaunchMemory().compose(project_path=None, repositories=tiers) == ""
+
+
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_each_repository_the_memory_line_names_reads_as_named(agent, memory_on):
+    # Agents copy the name from memory.md, so every name there must be one memory_read accepts.
+    scope, token, client = agent
+    with read_transaction(db_uri=scope.db_uri) as db:
+        tiers = work_item_repository_tiers(session=db, owner_user_id="owner", project_id=scope.project_id,
+                                           work_item_id=scope.work_item_id)
+    line = FactoryLaunchMemory().compose(project_path=None, repositories=tiers)
+    named = line.removeprefix("Repository facts: ").split(". Read them")[0].split(", ")
+    repos = [name.rsplit(" (", 1)[0] for name in named]
+    assert repos == ["mindsdb/cowork-server", AUTH]
+    for repo in repos:
+        result = await mcp.library_call(client, token, "memory_read", scope="repository", repo=repo)
+        assert result == {"markdown": "", "version": None}, repo
+
+
+async def test_a_work_item_with_one_repository_may_leave_repo_out(work, factory_home, factory_work_item_project,
+                                                                memory_on, handoff_held):
+    only = create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="One repository",
+                                                repositories=[RepositorySelection(resource_id="server")])).id
+    scope, token = _agent(db_uri=factory_home.db_uri, project_id=factory_work_item_project, work_item_id=only,
+                          harness="claude_code")
+    tier = memory_on / "repositories" / SERVER
+    tier.mkdir(parents=True)
+    (tier / "lessons.md").write_text("- One.\n")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_hook_app(db_uri=scope.db_uri)),
+                                 base_url="http://cowork") as client:
+        assert await mcp.library_call(client, token, "memory_read", scope="repository") == {
+            "markdown": "- One.\n", "version": None}
+        boundary(scope, start=True)
+        bash(scope, "toolu_1")
+        pending = await mcp.library_call(client, token, "memory_propose", scope="repository", text=FACT,
+                                         evidence="uv sync --locked")
+        assert pending["state"] == "pending"
+    boundary(scope, start=False)
+    item, = _card(scope).rules
+    assert item.repo == SERVER
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)

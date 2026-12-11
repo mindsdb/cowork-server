@@ -746,7 +746,8 @@ MEMORY_READ = Tool(
     description=(
         "Read one memory slot as its file holds it, with its version, or null when Cowork recorded none."
         " global, project and managed take slot; project is your Cowork project's."
-        " repository takes repo, one of your work item's repositories, and reads the facts agents learned about it."
+        " repository reads the facts agents learned about one of your work item's repositories, named in repo as"
+        " owner/path or host/owner/path; a work item with one repository may leave repo out."
         f" A repository read stops after {REPOSITORY_READ_LINES} lines or {REPOSITORY_READ_BYTES // 1024} KB and"
         " then returns truncated true."
     ),

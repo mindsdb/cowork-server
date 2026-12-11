@@ -35,6 +35,13 @@ class RepositoryTier(NamedTuple):
         """The key without its prefix: the host, then the repository path."""
         return self.key.removeprefix(REPOSITORY_KEY_PREFIX)
 
+    @property
+    def repo(self) -> str:
+        """How an agent names the tier to ``memory_read`` and ``memory_propose``: ``owner/path`` on GitHub, and
+        ``host/owner/path`` elsewhere."""
+        host, _, path = self.path.partition("/")
+        return path if host == "github.com" else self.path
+
 
 def repository_parts(*, path: str) -> tuple[str, ...] | None:
     """The host and path segments of ``host/owner/.../name``, lowercased, or None when one can't name a folder."""
@@ -147,14 +154,25 @@ def repository_facts_line(*, tiers: list[RepositoryTier]) -> str:
     """The ``memory.md`` line that names the work item's repositories and how many facts each holds."""
     if not tiers:
         return ""
-    counts = ", ".join(f"{tier.name} ({fact_count(tier=tier)})" for tier in tiers)
-    return f'Repository facts: {counts}. Read them with memory_read (scope "repository") before you run checks.'
+    counts = ", ".join(f"{tier.repo} ({fact_count(tier=tier)})" for tier in tiers)
+    return (f'Repository facts: {counts}. Read them with memory_read (scope "repository", repo as listed here) before '
+            "you run checks.")
 
 
-def matching_tier(*, tiers: list[RepositoryTier], repo: str) -> RepositoryTier | None:
-    """The tier ``repo`` names, as ``owner/path`` or ``host/owner/path``, case-insensitively."""
+def matching_tier(*, tiers: list[RepositoryTier], repo: str | None) -> RepositoryTier | None:
+    """The tier ``repo`` names, as ``owner/path`` or ``host/owner/path``, case-insensitively. With no ``repo``,
+    the work item's only tier."""
+    if repo is None:
+        return tiers[0] if len(tiers) == 1 else None
     wanted = repo.strip().strip("/").removesuffix(".git").lower()
     for tier in tiers:
         if wanted in (tier.path, tier.path.split("/", 1)[1]):
             return tier
     return None
+
+
+def repository_hint(*, tiers: list[RepositoryTier]) -> str:
+    """What an agent can name as ``repo`` instead, for an ``invalid_argument`` refusal."""
+    if not tiers:
+        return "your work item has no repository with a remote, so it has no repository facts"
+    return "name one of your work item's repositories as repo: " + ", ".join(tier.repo for tier in tiers)

@@ -58,10 +58,11 @@ class RuleProposalInput(BaseModel):
     quote: str | None = Field(default=None, max_length=2048, description="The user's exact typed words. Never for a repository fact.")
     replaces: str | None = Field(default=None, min_length=1, max_length=2048, description="Exact existing rule or fact to replace in the same scope.")
     repo: str | None = Field(default=None, min_length=1, max_length=512, description=(
-        "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path."))
+        "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path. Optional "
+        "when the work item has one repository."))
     evidence: str | None = Field(default=None, max_length=8192, description=(
         "Repository scope only: the foreground call that established the fact, a simple command or one chained only "
-        "with &&. Claude Code: the Bash tool use id. Codex: the exact command you ran, including any cd prefix."))
+        "with &&: the exact command you ran, including any cd prefix."))
 
     @field_validator("text", "replaces")
     @classmethod
@@ -78,8 +79,8 @@ class RuleProposalInput(BaseModel):
     @model_validator(mode="after")
     def _slot_kind(self) -> Self:
         if self.scope == "repository":
-            if self.slot not in (None, "lessons") or self.quote is not None or self.repo is None:
-                raise ValueError("A repository fact is a lesson that names its repository and cites evidence, not a quote")
+            if self.slot not in (None, "lessons") or self.quote is not None:
+                raise ValueError("A repository fact is a lesson that cites evidence, not a quote")
             self.slot = "lessons"
         elif self.slot is None or self.repo is not None or self.evidence is not None:
             raise ValueError("Only a repository fact names a repository and evidence")
@@ -246,15 +247,15 @@ def _collect_fact(*, db: Session, scope: SessionScope, session_id: str, args: Ru
     from cowork.factory.repository_facts import (
         OPEN_TURN_HINT, EvidenceMissing, find_evidence, normalized_fact, refresh_fact_date,
     )
-    from cowork.factory.repository_memory import matching_tier, work_item_repository_tiers
+    from cowork.factory.repository_memory import matching_tier, repository_hint, work_item_repository_tiers
 
     if args.evidence is None or not args.evidence.strip():
         return {"error": "missing_evidence"}
-    assert args.repo is not None
-    tier = matching_tier(repo=args.repo, tiers=work_item_repository_tiers(
-        session=db, owner_user_id=scope.user_id, project_id=scope.project_id, work_item_id=scope.work_item_id))
+    tiers = work_item_repository_tiers(session=db, owner_user_id=scope.user_id, project_id=scope.project_id,
+                                       work_item_id=scope.work_item_id)
+    tier = matching_tier(repo=args.repo, tiers=tiers)
     if tier is None:
-        return {"error": "invalid_argument"}
+        return {"error": "invalid_argument", "hint": repository_hint(tiers=tiers)}
     turn = _open_turn(db=db, scope=scope, session_id=session_id)
     if turn is None:
         return {"error": "evidence_not_found", "hint": OPEN_TURN_HINT}
@@ -453,12 +454,23 @@ def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None
         _open_draft(session=session, draft=draft, launch=launch, at=end.at)
 
 
+def _counted(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _card_summary(*, agent: str, rules: list[RuleItem]) -> str:
+    """The card's heading, counting repository facts apart from rules, as the desktop's rule card heading does."""
+    facts = sum(rule.scope == "repository" for rule in rules)
+    others = len(rules) - facts
+    counted = " and ".join(_counted(count, noun) for count, noun in ((others, "rule"), (facts, "fact")) if count)
+    return f"{agent} wants to remember {counted}"
+
+
 def _card(*, draft: FactoryRuleTurn, launch: FactoryEventRow, items: list[dict], at: datetime) -> Ask:
     rules = [RuleItem.model_validate(item) for item in items]
     return Ask(ask_id=draft.ask_id, kind="rule_proposal", session_id=launch.session_id, work_item_id=launch.work_item_id,
-               harness=launch.harness, summary=f"{launch.data['name']} wants to remember {len(rules)} "
-               f"{'rule' if len(rules) == 1 else 'rules'}", rules=rules, messages_unchecked=launch.harness == "claude_code",
-               answerable_in=["inbox"], opened_at=at)
+               harness=launch.harness, summary=_card_summary(agent=launch.data["name"], rules=rules), rules=rules,
+               messages_unchecked=launch.harness == "claude_code", answerable_in=["inbox"], opened_at=at)
 
 
 def _fits_opening(*, card: Ask, launch: FactoryEventRow) -> bool:
