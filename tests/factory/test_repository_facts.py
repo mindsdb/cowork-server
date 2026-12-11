@@ -272,10 +272,18 @@ async def test_refusals_are_logged_and_save_nothing(agent, memory_on, monkeypatc
     assert await mcp.library_call(client, token, "memory_propose", scope="repository", text=FACT,
                                   evidence="toolu_1") == WRONG_REPO
     # A quote, a slot other than lessons, or a repository on another scope is refused before it's read.
-    assert await propose(client, token, evidence="toolu_1", quote="typed") == "invalid_argument"
-    assert await propose(client, token, evidence="toolu_1", slot="rules", kind="always") == "invalid_argument"
+    # Each says why, in the model's own words.
+    assert await propose(client, token, evidence="toolu_1", quote="typed") == (
+        "invalid_argument: A repository fact is a lesson that cites evidence, not a quote")
+    assert await propose(client, token, evidence="toolu_1", slot="rules", kind="always") == (
+        "invalid_argument: A repository fact is a lesson that cites evidence, not a quote")
     assert await mcp.library_call(client, token, "memory_propose", scope="project", slot="rules", kind="always",
-                                  text="Use purple.", quote="purple", repo="mindsdb/cowork-server") == "invalid_argument"
+                                  text="Use purple.", quote="purple", repo="mindsdb/cowork-server") == (
+        "invalid_argument: Only a repository fact names a repository and evidence")
+    assert await mcp.library_call(client, token, "memory_propose", scope="project", slot="lessons", kind="always",
+                                  text="Use purple.", quote="purple") == "invalid_argument: Only a rule takes a kind"
+    # A type mismatch is the bare code: only the model's own checks write a hint.
+    assert await propose(client, token, evidence=7) == "invalid_argument"
     monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: False)
     assert await propose(client, token, evidence="toolu_1") == "memory_off"
     assert _outcomes(scope) == ["missing_evidence", "missing_evidence", "invalid_argument", "invalid_argument",

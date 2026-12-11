@@ -36,7 +36,10 @@ REDACTED_HINT = (
 FINISHED_CALL_HINT = "cite a command that ran to the end and passed"
 LATE_CALL_HINT = "rerun the command and cite it"
 ITEM_ID_HINT = "cite the exact command you ran"
-COMMAND_TEXT_HINT = "cite the command exactly as it ran, including any cd prefix"
+COMMAND_TEXT_HINT = (
+    "cite the command exactly as one call ran it, including any cd prefix; if that call chained it with ;, | or "
+    "||, run the command on its own first"
+)
 LAST_RUN_FAILED_HINT = "the last run of this command failed; cite it after a run that passes"
 ON_ITS_OWN_HINT = "run the command on its own and cite that run"
 OPEN_TURN_HINT = "propose the fact before your turn ends"

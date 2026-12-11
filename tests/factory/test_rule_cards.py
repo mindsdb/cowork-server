@@ -414,7 +414,7 @@ async def test_validates_rule_text_and_scope_on_proposal_and_edit(caller, enable
     assert await call(private, token, slot="lessons", kind=None) == "read_only_scope"
     invalid = ["Use purple. <!-- note -->", "Use\u202epurple.", "Use\u200b purple.", "Use\x07purple."]
     for text in invalid:
-        assert await call(private, token, text=text) == "invalid_argument"
+        assert await call(private, token, text=text) == "invalid_argument: A memory item must be safe to display in full"
     proposal = await call(private, token)
     boundary(scope, start=False)
     path = f"/api/v1/factory/asks/{proposal['ask_id']}/answer"
