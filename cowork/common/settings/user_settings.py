@@ -1493,6 +1493,9 @@ class UserSettings(Settings):
         # stored; else a fresh org resolves to the pod's ambient ANTHROPIC key.
         if p is Provider.MINDS_CLOUD and get_app_settings().tenancy_mode == "org":
             return True
+        # A self-hosted server always holds a MindsHub key, so the key alone is no opt-in.
+        if p is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return False
         # An openai-compatible endpoint's credential is its base URL — a local
         # model server usually wants no key at all, and the Settings UI lets one
         # be saved that way. Judged keyless, the resolver below walks straight

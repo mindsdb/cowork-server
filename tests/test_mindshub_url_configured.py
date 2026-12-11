@@ -8,7 +8,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 import cowork.models.setting  # noqa: F401  (registers the settings table)
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import UserSettings, mindshub_url_configured
+from cowork.common.settings.user_settings import Provider, UserSettings, mindshub_url_configured
 from cowork.services.settings import SettingService
 from _self_hosted import enable_self_hosted
 
@@ -56,3 +56,27 @@ def test_self_hosted_with_a_stored_minds_url_is_configured(self_hosted):
 
 def test_a_server_that_is_not_self_hosted_is_always_configured():
     assert mindshub_url_configured(UserSettings()) is True
+
+
+def _own_endpoint_and_a_mindshub_key() -> UserSettings:
+    # The router role has no key of its own, so it resolves to the first keyed provider.
+    return UserSettings(
+        minds_api_key="mdb_x",
+        openai_base_url="http://llm.internal/v1",
+        planning_provider=Provider.OPENAI_COMPATIBLE,
+        coding_provider=Provider.OPENAI_COMPATIBLE,
+        router_provider=Provider.ANTHROPIC,
+    )
+
+
+def test_self_hosted_with_no_minds_url_never_falls_back_to_mindshub(self_hosted):
+    assert _own_endpoint_and_a_mindshub_key().resolved_router_provider is Provider.OPENAI_COMPATIBLE
+
+
+def test_self_hosted_with_minds_url_set_falls_back_to_mindshub(self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    assert _own_endpoint_and_a_mindshub_key().resolved_router_provider is Provider.MINDS_CLOUD
+
+
+def test_a_desktop_falls_back_to_mindshub():
+    assert _own_endpoint_and_a_mindshub_key().resolved_router_provider is Provider.MINDS_CLOUD
