@@ -49,7 +49,7 @@ from cowork.common.settings import get_app_settings
 from cowork.creators import changer_for, turn_changer_for
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import TenantScope, scope_for_identity, scoped_storage_root
-from cowork.factory.starter_skills import FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
+from cowork.factory.starter_skills import FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS, factory_skill_name
 from cowork.managed import (
     ManagedFolder,
     SharedSkill,
@@ -1028,13 +1028,14 @@ class SkillService:
         """
         if skill.name not in self.packaged_builtin_slugs:
             return False
-        if skill.name not in FACTORY_SKILL_SLUGS:
+        slug = factory_skill_name(skill.name)
+        if slug is None:
             return True
-        if self.has_stored_factory_identity(skill.name):
+        if self.has_stored_factory_identity(slug):
             return False
         try:
-            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / skill.name)
-            return skill == shipped and self._matches_factory_files(skill.name, content)
+            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / slug)
+            return skill == shipped and self._matches_factory_files(slug, content)
         except OSError:
             if strict:
                 raise

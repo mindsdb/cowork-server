@@ -44,7 +44,7 @@ from cowork.common.paths import (
     pinned_dir,
 )
 from cowork.db.scoped import scoped_storage_root
-from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
+from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, factory_skill_name
 from cowork.models.skill import (
     META_CREATED_AT,
     META_CREATED_BY,
@@ -129,14 +129,9 @@ class _Package(NamedTuple):
     source: str
 
 
-# Each Factory built-in's name, keyed by itself. A lookup hands back the set's own string, so
-# every path here is built from a name the package ships, never from a caller's text.
-_FACTORY_NAMES = {slug: slug for slug in FACTORY_SKILL_SLUGS}
-
-
 def _require_factory_name(slug: str) -> str:
     """``slug`` as the Factory set's own string; SkillNotFoundError for any other name."""
-    name = _FACTORY_NAMES.get(slug)
+    name = factory_skill_name(slug)
     if name is None:
         raise SkillNotFoundError(f"{slug!r} isn't a Factory built-in skill.")
     return name
@@ -182,7 +177,7 @@ def is_builtin_as_shipped(service: SkillService, skill: Skill) -> bool:
     person's own settings (_SETTINGS_KEYS): the packaged copy itself, or that copy turned
     off or linked into projects, which rewrites its SKILL.md but changes none of its text.
     A read error of the package or the store raises."""
-    slug = _FACTORY_NAMES.get(skill.name)
+    slug = factory_skill_name(skill.name)
     if slug is None:
         return False
     if service.is_packaged_skill(skill, strict=True):
@@ -200,7 +195,7 @@ def adaptation_of(service: SkillService, skill: Skill) -> Adaptation | None:
 
     A copy with no form, an unknown form or no ``adapted_from`` was edited before Adapt
     existed: it reads as a copy whose built-in may have changed since."""
-    slug = _FACTORY_NAMES.get(skill.name)
+    slug = factory_skill_name(skill.name)
     if (
         slug is None
         or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != slug
