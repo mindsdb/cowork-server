@@ -12,7 +12,7 @@ import inspect
 import logging
 import os
 import urllib.error
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -302,11 +302,29 @@ async def _release_lock(folder: Path, scope) -> None:
 _after_abandoned: set[asyncio.Task] = set()
 
 
+def _when_all_done(works: list[asyncio.Future], then: Callable[[], Awaitable[None]]) -> None:
+    """Run *then* in a task of its own once every one of *works* is done,
+    whether it returned or raised."""
+    loop = asyncio.get_running_loop()
+    left = len(works)
+
+    def _on_done(_future) -> None:
+        nonlocal left
+        left -= 1
+        if left:
+            return
+        task = loop.create_task(then())
+        _after_abandoned.add(task)
+        task.add_done_callback(_after_abandoned.discard)
+
+    for work in works:
+        work.add_done_callback(_on_done)
+
+
 def _free_when_done(work: asyncio.Future, folder: Path, scope, key) -> None:
     """Once the abandoned thread *work* returns, release *folder*'s lock and
     revoke *key* (None: the caller's to revoke). The thread writes no record,
     so neither has to outlive it."""
-    loop = asyncio.get_running_loop()
 
     async def _free() -> None:
         try:
@@ -315,12 +333,7 @@ def _free_when_done(work: asyncio.Future, folder: Path, scope, key) -> None:
             if key is not None:
                 await key.revoke()
 
-    def _on_done(_future) -> None:
-        task = loop.create_task(_free())
-        _after_abandoned.add(task)
-        task.add_done_callback(_after_abandoned.discard)
-
-    work.add_done_callback(_on_done)
+    _when_all_done([work], _free)
 
 
 async def sync_link_title(
@@ -331,6 +344,7 @@ async def sync_link_title(
     credential: PublishCredential | None = None,
     budget_s: float = SYNC_LINK_TITLE_BUDGET_S,
     lock_wait_s: float | None = None,
+    abandoned: list[asyncio.Future] | None = None,
 ) -> LinkTitle:
     """sync_published_title under the artifact lock, within *budget_s*.
 
@@ -339,7 +353,9 @@ async def sync_link_title(
     held lock means a publish runs, and that publish sends the name itself.
     A passed *credential* stays the caller's, who checked title_route_offered
     before fetching it; one fetched here is revoked here. A thread still
-    running at the deadline keeps the lock and that key until it returns."""
+    running at the deadline keeps the lock and that key until it returns, and
+    goes into *abandoned* so the caller can keep a passed credential alive
+    for it too."""
     from cowork.db.units import run_efs
     from cowork.services.artifact_autopublish import acquire_live_publish_lock
 
@@ -378,6 +394,8 @@ async def sync_link_title(
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             handed_off = True
             _free_when_done(work, folder, scope, owned_key)
+            if abandoned is not None:
+                abandoned.append(work)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.warning("Could not set the link title of %s: timed out", folder)
@@ -410,30 +428,37 @@ async def sync_turn_link_titles(
     if not tracked:
         return
     held: list[PublishCredential] = []
+    abandoned: list[asyncio.Future] = []
     deadline = asyncio.get_running_loop().time() + budget_s
     try:
         # One deadline for preparation and the loop: this runs before the
         # reply's last frame.
         async with asyncio.timeout(budget_s):
-            await _sync_turn(artifacts_base, scope, project_id, tracked, held, deadline)
+            await _sync_turn(artifacts_base, scope, project_id, tracked, held, abandoned, deadline)
     except TimeoutError:
         logger.warning("The turn's link titles did not finish within %.1f s", budget_s)
     except Exception:
         logger.warning("Could not update the turn's link titles", exc_info=True)
     finally:
-        # A thread past its deadline then gets 401 and writes nothing: it
-        # never writes a record, so revoking now loses nothing.
-        for credential in held:
-            if credential.key is not None:
-                try:
-                    await credential.key.revoke()
-                except Exception:
-                    logger.warning("Could not revoke the turn's link title key", exc_info=True)
+        if abandoned:
+            # A thread left running still sends with the shared key.
+            _when_all_done(abandoned, partial(_revoke_held, held))
+        else:
+            await _revoke_held(held)
+
+
+async def _revoke_held(held: list[PublishCredential]) -> None:
+    for credential in held:
+        if credential.key is not None:
+            try:
+                await credential.key.revoke()
+            except Exception:
+                logger.warning("Could not revoke the turn's link title key", exc_info=True)
 
 
 async def _sync_turn(
     artifacts_base: Path, scope, project_id: str | None, tracked: set[str],
-    held: list[PublishCredential], deadline: float,
+    held: list[PublishCredential], abandoned: list[asyncio.Future], deadline: float,
 ) -> None:
     from cowork.db.units import run_efs
     from cowork.services.artifact_identity import artifact_folders_named
@@ -471,7 +496,7 @@ async def _sync_turn(
                 break
             await sync_link_title(
                 scope, base / slug, project_id=project_id,
-                credential=credential, budget_s=left, lock_wait_s=0.0,
+                credential=credential, budget_s=left, lock_wait_s=0.0, abandoned=abandoned,
             )
         except Exception:
             logger.warning("Could not update the link title of %s", slug, exc_info=True)

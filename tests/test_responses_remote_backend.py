@@ -3183,12 +3183,22 @@ async def test_produce_remote_syncs_link_titles_after_its_cards(monkeypatch, tmp
             "cowork.services.artifact_autopublish.autopublish_project_artifacts", fake_autopublish,
         )
     conv_id = uuid4()
-    calls = []
+    happened: list[tuple] = []
 
     async def record(base, scope, *, project_id, tracked, **_kw):
-        calls.append({"base": base, "project_id": project_id, "tracked": set(tracked or ())})
+        happened.append(("sync", base, project_id, set(tracked or ())))
+
+    async def drop(*, conversation_id, repairs, checked, scope):
+        happened.append(("drop",))
 
     monkeypatch.setattr("cowork.services.artifact_rename.sync_turn_link_titles", record)
+    monkeypatch.setattr("cowork.services.queued_repairs.forget_checked_repairs", drop)
+
+    class _RecordingBuffer(_FakeBuffer):
+        async def append(self, type_, data):
+            frame = data.get("sse", "")
+            if "response.artifact_created" in frame:
+                happened.append(("card", _payload(frame)["artifact"]["slug"]))
 
     async def fake_replies(**kwargs):
         yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
@@ -3200,13 +3210,14 @@ async def test_produce_remote_syncs_link_titles_after_its_cards(monkeypatch, tmp
 
     await handler._produce_remote(
         conv_id=conv_id, input_text="hi", original_content="hi",
-        model="anton", harness_id="anton", buffer=_FakeBuffer(),
+        model="anton", harness_id="anton", buffer=_RecordingBuffer(),
     )
 
-    assert len(calls) == 1
-    assert calls[0]["base"] == artifacts_base
-    assert calls[0]["project_id"] == str(conversation.project_id)
-    assert calls[0]["tracked"] == {"renamed"}
+    assert happened == [
+        ("card", "renamed"),
+        ("sync", artifacts_base, str(conversation.project_id), {"renamed"}),
+        ("drop",),
+    ]
 
 
 @pytest.mark.asyncio

@@ -84,8 +84,11 @@ _MIN_START_BUDGET_S = 5.0
 #   - from the refresh: job_budget + PUBLISH_THREAD_SLACK_S + LOCK_HEADROOM_S
 #     == lock_ttl.
 # PUBLISH_THREAD_SLACK_S covers writing .published.json and the last poll
-# request running past the budget. Live sync holds its lock for the same
-# factor of its own timeout and uses these helpers too.
+# request running past the budget. The link title request that follows
+# .published.json when a rename landed during the upload
+# (publish._send_link_title, a 10 s timeout) is rare and not counted there:
+# it comes out of LOCK_HEADROOM_S, which still leaves 20 s. Live sync holds its
+# lock for the same factor of its own timeout and uses these helpers too.
 # Enforced by tests/test_autopublish_budgets.py. Defaults: 135 + 15 + 30 = 180.
 PUBLISH_THREAD_SLACK_S = 15.0
 LOCK_HEADROOM_S = 30.0
@@ -464,13 +467,14 @@ async def acquire_live_publish_lock(
     folder: Path, scope, *, timeout_s: float = LIVE_PUBLISH_TIMEOUT_S
 ) -> bool:
     """Take *folder*'s publish lock, waiting up to *timeout_s* for its holder.
-    True when taken."""
+    True when taken. A cancel during a take frees the lock it took, as in
+    _acquire."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     while True:
         try:
-            if await run_efs(
-                partial(acquire, folder.parent, folder.name, ttl_s=LIVE_PUBLISH_LOCK_TTL_S), scope=scope
+            if await _acquire(
+                folder.parent, folder.name, ttl_s=LIVE_PUBLISH_LOCK_TTL_S, scope=scope, deadline=True
             ):
                 return True
         except FilesystemBusy:
@@ -480,9 +484,9 @@ async def acquire_live_publish_lock(
         await asyncio.sleep(0.1)
 
 
-async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope) -> bool:
+async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope, deadline: bool = False) -> bool:
     """Take a slug's publish lock. True when taken. It waits for a file store
-    slot rather than failing.
+    slot rather than failing, unless *deadline* (run_efs's) is set.
 
     A cancel that lands while it waits for a slot leaves at once, and the
     lock is never taken. One that lands once the take runs waits for it, as
@@ -496,7 +500,7 @@ async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope) -> b
         return taken
 
     try:
-        return await run_efs(take, scope=scope, deadline=False)
+        return await run_efs(take, scope=scope, deadline=deadline)
     except asyncio.CancelledError:
         if taken:
             await _release(artifacts_base, slug, scope=scope)

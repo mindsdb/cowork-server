@@ -415,6 +415,123 @@ async def test_turn_sync_revokes_its_key_when_the_budget_runs_out_in_the_loop(tm
     assert key.revoked == 1
 
 
+def _slow_lock_take(monkeypatch, wait):
+    """The publish lock's take blocks in its file store thread after taking
+    the lock, until *wait* returns."""
+    import threading
+
+    from cowork.services import artifact_autopublish, artifact_locks
+
+    taken = threading.Event()
+
+    def slow_acquire(*args, **kwargs):
+        took = artifact_locks.acquire(*args, **kwargs)
+        taken.set()
+        wait()
+        return took
+
+    monkeypatch.setattr(artifact_autopublish, "acquire", slow_acquire)
+    return taken
+
+
+async def test_a_cancel_during_the_live_lock_take_frees_the_lock_it_took(tmp_path, monkeypatch):
+    import threading
+
+    from cowork.services import artifact_locks
+    from cowork.services.artifact_autopublish import acquire_live_publish_lock
+
+    folder, base = _artifact(tmp_path)
+    may_return = threading.Event()
+    taken = _slow_lock_take(monkeypatch, lambda: may_return.wait(5))
+    task = asyncio.ensure_future(acquire_live_publish_lock(folder, LOCAL_SCOPE, timeout_s=5.0))
+    try:
+        assert await asyncio.to_thread(taken.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.1)
+        assert not task.done(), "the cancel did not wait for the lock take"
+    finally:
+        may_return.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert artifact_locks.acquire(base, folder.name, ttl_s=5) is True
+
+
+async def test_turn_sync_deadline_during_the_lock_take_leaves_no_lock(tmp_path, monkeypatch):
+    from cowork.services import artifact_locks
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    calls = _fake_set_title(monkeypatch)
+    _slow_lock_take(monkeypatch, lambda: time.sleep(0.4))
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(RecordingKey())))
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+
+    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.2)
+
+    assert calls == []
+    assert artifact_locks.acquire(base, folder.name, ttl_s=5) is True
+
+
+@pytest.mark.parametrize("ends_by", ["deadline", "cancel"])
+async def test_turn_sync_keeps_its_key_for_an_abandoned_thread(tmp_path, monkeypatch, ends_by):
+    from cowork.services import artifact_locks
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    started, release = _blocking_set_title(monkeypatch)
+    key = RecordingKey()
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    try:
+        sync = asyncio.ensure_future(rename.sync_turn_link_titles(
+            base, LOCAL_SCOPE, project_id=None, tracked={folder.name},
+            budget_s=1.0 if ends_by == "deadline" else 60.0,
+        ))
+        assert await _wait_until(started.is_set)
+        if ends_by == "cancel":
+            sync.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sync
+        else:
+            await sync
+        # The thread still sends with the turn's key.
+        await asyncio.sleep(0.1)
+        assert key.revoked == 0
+        assert artifact_locks.acquire(base, folder.name, ttl_s=5) is False
+    finally:
+        release.set()
+    assert await _wait_until(lambda: key.revoked)
+    await asyncio.sleep(0.1)
+    assert key.revoked == 1
+    assert await _wait_until(lambda: artifact_locks.acquire(base, folder.name, ttl_s=5)), "the lock was not released"
+
+
+async def test_turn_sync_revokes_its_key_after_an_abandoned_thread_that_raised(tmp_path, monkeypatch):
+    import threading
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    started, release = threading.Event(), threading.Event()
+
+    def failing(*_a, **_kw):
+        started.set()
+        assert release.wait(10)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(rename, "sync_published_title", failing)
+    key = RecordingKey()
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    try:
+        await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.5)
+        assert started.is_set()
+        assert key.revoked == 0
+    finally:
+        release.set()
+    assert await _wait_until(lambda: key.revoked)
+    assert key.revoked == 1
+
+
 def test_sync_never_sends_a_report_id_the_service_could_not_have_issued(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path)
     _publish_entry(folder, report_id="../instance?x=")
@@ -548,7 +665,7 @@ async def test_turn_sync_covers_a_metadata_only_rename_with_one_key(tmp_path, mo
         credentials.append(_credential(key))
         return credentials[-1]
 
-    async def fake_sync(scope, live_folder, *, project_id, credential, budget_s, lock_wait_s):
+    async def fake_sync(scope, live_folder, *, project_id, credential, budget_s, lock_wait_s, abandoned):
         synced.append(live_folder)
         assert credential is credentials[0] and lock_wait_s == 0.0
         return "updated"
