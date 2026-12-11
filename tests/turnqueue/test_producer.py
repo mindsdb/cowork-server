@@ -2205,6 +2205,26 @@ async def test_worker_cannot_change_an_acknowledged_mount_policy(monkeypatch):
     assert items[1][1]["code"] == "permission_unavailable"
 
 
+@pytest.mark.parametrize(("mount", "passed"), [("ro", "ro"), ("rw", "rw"), (None, None), ("other", None)])
+async def test_the_acknowledgement_passes_on_the_artifacts_mount(monkeypatch, mount, passed):
+    authorized = {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+    if mount is not None:
+        authorized["artifacts_mount"] = mount
+    fake = FakeRedis([
+        ("scratchpad:reply:conv-1", _reply("progress", authorized)),
+        ("scratchpad:reply:conv-1", _reply("turn_completed", {})),
+    ], workspace_mode=None)
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    items = await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"
+    ), include_policy=True)
+    expected = {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+    if passed is not None:
+        expected["artifacts_mount"] = passed
+    assert items[0] == ("progress", expected)
+
+
 async def test_artifact_authority_outage_stops_before_queue_side_effects(monkeypatch):
     from unittest.mock import Mock
 

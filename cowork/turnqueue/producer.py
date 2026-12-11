@@ -1971,7 +1971,12 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                             yield "turn_failed", _workspace_permission_failure()
                             return
                         authorized_workspace_mode = resolved_mode
-                        yield "progress", {"phase": "workspace_authorized", "workspace_mode": resolved_mode}
+                        authorized = {"phase": "workspace_authorized", "workspace_mode": resolved_mode}
+                        # An older controller sends no mount; the caller then
+                        # assumes the root may have been writable.
+                        if data.get("artifacts_mount") in ("ro", "rw"):
+                            authorized["artifacts_mount"] = data["artifacts_mount"]
+                        yield "progress", authorized
                         continue
                     if kind == "progress" and data.get("phase") == WORKER_ALIVE_PHASE:
                         # The caller decides whether the turn has been quiet long

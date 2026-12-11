@@ -791,6 +791,9 @@ class _RemoteTurnArtifacts:
     # repair is queued before its turn starts. None when they couldn't be read.
     repairs: QueuedRepairs | None = None
     writes_allowed: bool = False
+    # The controller mounted the project's artifacts root read-only for this
+    # turn's pod; False when it said "rw" or (an older controller) nothing.
+    root_read_only: bool = False
     recorded: bool = False
     # What the adoption before the turn moved into the shared root: this
     # turn's end records it as new (index row, card, publish).
@@ -3380,11 +3383,11 @@ class ResponsesHandler:
                 else:
                     tracked = set(touched) | adopted
                 tracked_edits = tracked
-                if tracked is None and turn_artifacts.writable is not None:
+                if tracked is None and turn_artifacts.root_read_only and turn_artifacts.writable is not None:
                     # Without the pod's list (a Stop), diffing every folder would record
                     # another member's concurrent edit as this conversation's revision.
-                    # cowork-server can't see the controller's setting, so this applies
-                    # to every turn that carried a writable list.
+                    # Only a read-only root limits the pod to the list; a writable root
+                    # keeps the full diff, so a member's own edit outside it still counts.
                     doc_writes = doc_tools.writes.slugs() if doc_tools is not None else set()
                     tracked_edits = set(turn_artifacts.writable) | adopted | doc_writes
                 try:
@@ -3896,6 +3899,7 @@ class ResponsesHandler:
                 if kind == "progress" and data.get("phase") == "workspace_authorized":
                     if turn_artifacts is not None:
                         turn_artifacts.writes_allowed = data.get("workspace_mode") == "persistent"
+                        turn_artifacts.root_read_only = data.get("artifacts_mount") == "ro"
                 elif kind == "turn_delta":
                     # The pod writes nothing while a question waits, so text
                     # means it's answered, even if that reply was lost.

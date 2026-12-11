@@ -5221,14 +5221,24 @@ class _OrgScope(_FakeScope):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("org_mode", [True, False])
-async def test_a_stop_diffs_edits_only_of_the_writable_list_and_the_adopted_slugs(monkeypatch, tmp_path, org_mode):
-    """A Stop sends no pod list. With the writable list sent, another
-    member's concurrent edit must not become this conversation's revision."""
+@pytest.mark.parametrize(("org_mode", "mount", "writable", "narrowed"), [
+    (True, "ro", ["mine-1"], {"mine-1", "fresh-1a2b3c4d"}),
+    # A failed list read gave the pod no writable folder under a read-only root.
+    (True, "ro", RuntimeError("list"), {"fresh-1a2b3c4d"}),
+    (True, "rw", ["mine-1"], None),
+    (True, None, ["mine-1"], None),
+    (False, "ro", ["mine-1"], None),
+])
+async def test_a_stop_diffs_edits_only_of_the_writable_list_when_the_root_was_read_only(
+    monkeypatch, tmp_path, org_mode, mount, writable, narrowed,
+):
+    """A Stop sends no pod list. Under a read-only root another member's
+    concurrent edit must not become this conversation's revision; a writable
+    root, or an older controller that names no mount, keeps the full diff."""
     from cowork.services.artifact_adopt import AdoptOutcome
 
     at_end = AdoptOutcome(results=(_adopted("fresh-1a2b3c4d", "Fresh"),))
-    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=["mine-1"], at_end=at_end)
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=writable, at_end=at_end)
     if org_mode:
         monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: _OrgScope())
 
@@ -5237,17 +5247,15 @@ async def test_a_stop_diffs_edits_only_of_the_writable_list_and_the_adopted_slug
 
         monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", allowed)
     _fake_redis(monkeypatch, flag_set=True)
+    authorized = {**_PERSISTENT[1], **({"artifacts_mount": mount} if mount else {})}
     monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
-        _PERSISTENT, ("turn_delta", {"text": "partial"}), ("turn_failed", {"error": "cancelled"}),
+        ("progress", authorized), ("turn_delta", {"text": "partial"}), ("turn_failed", {"error": "cancelled"}),
     ]))
 
     await _run_staging_turn(handler, buffer=_RecBuffer())
 
     assert calls["diff"][0]["tracked_new"] is None
-    if org_mode:
-        assert calls["diff"][0]["tracked_edits"] == {"mine-1", "fresh-1a2b3c4d"}
-    else:
-        assert calls["diff"][0]["tracked_edits"] is None
+    assert calls["diff"][0]["tracked_edits"] == narrowed
 
 
 @pytest.mark.asyncio
