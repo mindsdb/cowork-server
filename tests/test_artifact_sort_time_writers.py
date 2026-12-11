@@ -407,8 +407,10 @@ async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the
     """The heal's three writes (_record_listing) each run on their own: a
     hold, a reconcile of the sort times or a check of the locations that
     raises, or whose statement the database refuses, is rolled back and
-    logged, and the other two still write. The heal then asks for the
-    project's next location check, which writes the failed one again."""
+    logged, and the other two still run. The heal then asks for the
+    project's next location check, which runs the failed one again. The
+    check of the locations logs the copy as a duplicate and leaves the row
+    as it was."""
     org_id, project, artifact_id = _copied_brief(tmp_path)
     refused = _a_write_that_raises if refusal == "raises" else _a_write_the_database_refuses
     module, name = {
@@ -419,6 +421,10 @@ async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the
     real = getattr(module, name)
     monkeypatch.setattr(module, name, refused)
     heal = _location_check(project, org_id)
+    caplog.set_level(logging.WARNING, logger=artifact_locations.logger.name)
+
+    def duplicates() -> list[tuple[str, ...]]:
+        return [tuple(record.artifact_slugs) for record in caplog.records if hasattr(record, "artifact_slugs")]
 
     with caplog.at_level(logging.WARNING, logger=ap.logger.name):
         await ap._record_listed_locations(heal)
@@ -436,7 +442,7 @@ async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the
     assert ap._self_heal_publishes_requested == set()
     held = {HeldRoot(project.id, None)}
     times = {(project.id, None, "brief"): 1_000_100.0, (project.id, None, "brief-copy"): 1_000_200.0}
-    conflicted = LocationRow(Location(project.id, None, "brief"), conflicted=True)
+    kept = LocationRow(Location(project.id, None, "brief"), conflicted=False)
     with scoped(org_id) as session:
         location = find_location(session, artifact_id)
     assert held_roots_of(org_id) == (set() if failing == "hold" else held)
@@ -445,16 +451,17 @@ async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the
         if failing == "sort_times"
         else times
     )
-    assert location == (
-        LocationRow(Location(project.id, None, "brief"), conflicted=False) if failing == "locations" else conflicted
-    )
+    assert location == kept
+    assert duplicates() == ([] if failing == "locations" else [("brief", "brief-copy")])
+    caplog.clear()
 
     monkeypatch.setattr(module, name, real)
     monkeypatch.setattr(ap, "SELF_HEAL_INTERVAL_S", 0.0)
     await asyncio.gather(*ap.start_due_self_heals())
 
     with scoped(org_id) as session:
-        assert find_location(session, artifact_id) == conflicted
+        assert find_location(session, artifact_id) == kept
+    assert duplicates() == [("brief", "brief-copy")]
     assert (held_roots_of(org_id), sort_times_of(org_id)) == (held, times)
 
 

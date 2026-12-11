@@ -6,9 +6,12 @@ opens that folder inside a root the caller may already read, and serves it
 only when the folder's metadata names the requested id. Without a row that
 answers, it lists the project's roots as before, reads every folder of the
 project holding the id, and records what it found: the folder when one holds
-it, the id marked conflicted when two do. Two folders in the roots that
-decide the lookup answer 409, as before rows existed. A turn end, which sees
-only its own folders, writes no row.
+it, the id marked conflicted when two do and no row names one of them. Two
+folders in the roots that decide the lookup answer 409, as before rows
+existed, unless a row that is not conflicted names one of them. Another
+folder holding the id of a row whose folder still holds it is a duplicate:
+it is logged and never marks the id. A turn end, which sees only its own
+folders, writes no row.
 """
 from __future__ import annotations
 
@@ -100,6 +103,35 @@ def _row(org_id: str, artifact_id: str) -> Location | None:
 def _conflicted(org_id: str, artifact_id: str) -> bool:
     row = _stored(org_id, artifact_id)
     return row is not None and row.conflicted
+
+
+def _mark_conflicted(org_id: str, artifact_id: str) -> None:
+    """Mark the id's row conflicted, as a count that found two folders
+    before any row named one of them leaves it."""
+    with Session(get_engine(get_app_settings().database.uri)) as raw:
+        row = raw.exec(
+            select(ArtifactLocation).where(
+                ArtifactLocation.org_id == org_id, ArtifactLocation.artifact_id == artifact_id
+            )
+        ).one()
+        row.conflicted = True
+        raw.add(row)
+        raw.commit()
+
+
+@pytest.fixture
+def duplicates(caplog) -> Callable[[], list[tuple[str, ...]]]:
+    """The duplicates artifact_locations logged, each as the name of the
+    folder the row names and the name of the other folder holding its id."""
+    caplog.set_level(logging.WARNING, logger=artifact_locations.logger.name)
+
+    def logged() -> list[tuple[str, ...]]:
+        return [
+            tuple(record.artifact_slugs) for record in caplog.records
+            if record.name == artifact_locations.logger.name and hasattr(record, "artifact_slugs")
+        ]
+
+    return logged
 
 
 def _no_lock(_engine, _key):
@@ -315,31 +347,143 @@ async def test_an_owners_lookup_by_its_row_never_stats_a_co_members_workspace(
     assert not reviewed.is_own and reviewed.folder == plant.granted
 
 
-def test_a_turns_folder_for_a_recorded_id_marks_it_conflicted_and_keeps_the_row(tmp_path, caplog):
+def test_a_turns_folder_for_a_recorded_id_is_only_logged_as_a_duplicate(tmp_path, caplog, duplicates):
     org_id = str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id = uuid4().hex
     first = Location(project.id, None, "brief")
     with scoped(org_id) as session:
         record_checked_folders(session, artifact_id=artifact_id, folders=[first])
-        # The folder the row names: no conflict.
+        # The folder the row names: no duplicate.
         artifact_locations.record_made_folder(session, artifact_id=artifact_id, location=first)
-        assert not _conflicted(org_id, artifact_id)
-        with caplog.at_level(logging.WARNING, logger=artifact_locations.logger.name):
-            artifact_locations.record_made_folder(
-                session, artifact_id=artifact_id, location=Location(project.id, None, "brief-copy"),
-            )
+        assert duplicates() == []
+        artifact_locations.record_made_folder(
+            session, artifact_id=artifact_id, location=Location(project.id, None, "brief-copy"),
+        )
 
+    # The row's folder keeps the id, so its lookups still open only that folder.
     assert _row(org_id, artifact_id) == first
-    # Two folders of one project claim the id, so its lookups scan again.
+    assert not _conflicted(org_id, artifact_id)
+    assert duplicates() == [("brief", "brief-copy")]
+    [logged] = [record for record in caplog.records if hasattr(record, "artifact_slugs")]
+    assert (logged.levelno, logged.project_id) == (logging.WARNING, str(project.id))
+
+
+def test_a_turns_folder_for_a_conflicted_id_logs_nothing_and_keeps_the_mark(tmp_path, duplicates):
+    org_id = str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id = uuid4().hex
+    brief, copy = Location(project.id, None, "brief"), Location(project.id, None, "brief-copy")
+    with scoped(org_id) as session:
+        record_checked_folders(session, artifact_id=artifact_id, folders=[brief, copy])
+        artifact_locations.record_made_folder(
+            session, artifact_id=artifact_id, location=Location(project.id, None, "brief-third"),
+        )
+
+    assert _row(org_id, artifact_id) == brief
     assert _conflicted(org_id, artifact_id)
-    [logged] = [
-        record for record in caplog.records
-        if record.name == artifact_locations.logger.name and record.levelno == logging.WARNING
-    ]
-    assert (logged.project_id, logged.artifact_slug) == (str(project.id), "brief")
+    assert duplicates() == []
 
 
+def _listing(ids: dict[str, str], *, unreadable: frozenset[str] = frozenset()) -> artifact_identity.ListedIds:
+    return artifact_identity.ListedIds(ids=ids, unreadable=unreadable)
+
+
+@pytest.mark.parametrize(
+    "rows_folder",
+    ["holds_the_id", "unreadable", "legacy_root"],
+)
+def test_a_listed_copy_of_a_recorded_id_is_only_logged_as_a_duplicate(tmp_path, duplicates, rows_folder):
+    """A full listing of the shared root finds `brief-copy` holding an id
+    whose row names another folder: `brief`, which the listing read holding
+    the id or could not read, or a folder of a legacy conversation root,
+    which it cannot see. The row keeps its folder unmarked, and the copy is
+    logged."""
+    org_id = str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id = uuid4().hex
+    conversation = make_conversation(project, None) if rows_folder == "legacy_root" else None
+    recorded = Location(project.id, conversation, "brief")
+    with scoped(org_id) as session:
+        record_checked_folders(session, artifact_id=artifact_id, folders=[recorded])
+        if rows_folder == "holds_the_id":
+            listing = _listing({"brief": artifact_id, "brief-copy": artifact_id})
+        elif rows_folder == "unreadable":
+            listing = _listing({"brief-copy": artifact_id}, unreadable=frozenset({"brief"}))
+        else:
+            listing = _listing({"brief-copy": artifact_id})
+        artifact_locations.record_listed_folders(session, project_id=project.id, listing=listing)
+
+    assert _row(org_id, artifact_id) == recorded
+    assert not _conflicted(org_id, artifact_id)
+    assert duplicates() == [("brief", "brief-copy")]
+
+
+@pytest.mark.parametrize("rows_folder", ["gone", "holds_another_id"])
+def test_a_listing_that_shows_the_rows_folder_stale_logs_no_duplicate(tmp_path, duplicates, rows_folder):
+    """After a rename the listing reads the row's folder gone or holding
+    another id: the row is stale, not one of two folders, so it is neither
+    marked nor logged, and the id's next lookup moves it."""
+    org_id = str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id = uuid4().hex
+    ids = {"brief-renamed": artifact_id}
+    if rows_folder == "holds_another_id":
+        ids["brief"] = uuid4().hex
+    with scoped(org_id) as session:
+        record_checked_folders(session, artifact_id=artifact_id, folders=[Location(project.id, None, "brief")])
+        artifact_locations.record_listed_folders(session, project_id=project.id, listing=_listing(ids))
+
+    assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
+    assert not _conflicted(org_id, artifact_id)
+    assert duplicates() == []
+
+
+def test_a_checked_copy_of_a_recorded_id_keeps_the_row_and_is_logged(tmp_path, duplicates):
+    """A count of every root (a lookup's scan, the backfill's walk) finds the
+    row's folder and a copy: the row keeps its folder unmarked."""
+    org_id = str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id = uuid4().hex
+    brief, copy = Location(project.id, None, "brief"), Location(project.id, None, "brief-copy")
+    with scoped(org_id) as session:
+        record_checked_folders(session, artifact_id=artifact_id, folders=[brief])
+
+        outcome = record_checked_folders(session, artifact_id=artifact_id, folders=[copy, brief])
+
+    assert outcome is artifact_locations.RecordOutcome.DUPLICATED
+    assert _row(org_id, artifact_id) == brief
+    assert not _conflicted(org_id, artifact_id)
+    assert duplicates() == [("brief", "brief-copy")]
+
+
+@pytest.mark.parametrize("row", ["none", "stale", "elsewhere", "conflicted"])
+def test_a_checked_copy_marks_the_id_conflicted_where_no_row_names_a_found_folder(tmp_path, duplicates, row):
+    """Two folders found mark the id conflicted as before when no row can
+    say which one keeps it: there is no row yet, the row's folder was just
+    found no longer holding the id (`replaces`), the row names a folder of
+    the project that was not found, or the id is conflicted already."""
+    org_id = str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id = uuid4().hex
+    brief, copy = Location(project.id, None, "brief"), Location(project.id, None, "brief-copy")
+    old = Location(project.id, None, "brief-old")
+    replaces = None
+    with scoped(org_id) as session:
+        if row in ("stale", "elsewhere"):
+            record_checked_folders(session, artifact_id=artifact_id, folders=[old])
+            replaces = old if row == "stale" else None
+        elif row == "conflicted":
+            record_checked_folders(session, artifact_id=artifact_id, folders=[brief, old])
+
+        outcome = record_checked_folders(
+            session, artifact_id=artifact_id, folders=[brief, copy], replaces=replaces,
+        )
+
+    assert outcome is artifact_locations.RecordOutcome.CONFLICTED
+    assert _conflicted(org_id, artifact_id)
+    assert _row(org_id, artifact_id) == (old if row == "elsewhere" else brief)
+    assert duplicates() == []
 def test_rows_are_per_organization(tmp_path):
     artifact_id = uuid4().hex
     for org_id in (str(uuid4()), str(uuid4())):
@@ -585,9 +729,12 @@ async def test_a_co_members_lookup_records_no_row_for_an_id_two_folders_hold(
         assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
 
 
-async def test_a_folder_planted_after_the_owners_row_marks_the_id_conflicted(
-    tmp_path, org_deployment, entry_point,
+async def test_a_folder_planted_after_the_owners_row_leaves_the_owner_their_folder(
+    tmp_path, org_deployment, entry_point, duplicates,
 ):
+    """A co-member's folder holding the id of the owner's recorded artifact
+    is a duplicate: the co-member's lookup serves them their own folder and
+    logs it, the id is not marked, and the owner is still served theirs."""
     plant = _owners_artifact(tmp_path)
     first = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert first.folder == plant.owners_folder and not _conflicted(plant.org_id, plant.artifact_id)
@@ -596,10 +743,70 @@ async def test_a_folder_planted_after_the_owners_row_marks_the_id_conflicted(
     seen = await _review(plant.org_id, plant.member, plant.project, plant.artifact_id, entry=entry_point)
 
     assert seen.folder == plant.planted
-    assert _conflicted(plant.org_id, plant.artifact_id)
-    assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
+    assert not _conflicted(plant.org_id, plant.artifact_id)
+    assert duplicates() == [(plant.owners_folder.name, plant.planted.name)]
+    owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
+    assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
+    assert _row(plant.org_id, plant.artifact_id).slug == plant.owners_folder.name
 
 
+def _unopened(monkeypatch, check: FolderCheck = FolderCheck.UNREADABLE) -> None:
+    """Make the lookup's open of the row's folder find `check`, as a read
+    that fails once does, so the lookup scans the roots."""
+    real = artifact_scope.resolve_recorded_folder
+
+    def resolve(source, slug, artifact_id):
+        found = real(source, slug, artifact_id)
+        return found._replace(check=check)
+
+    monkeypatch.setattr(artifact_scope, "resolve_recorded_folder", resolve)
+
+
+async def test_a_scan_that_finds_the_rows_folder_and_a_copy_answers_with_the_rows_folder(
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates,
+):
+    """The open of the row's folder fails, so the lookup scans the shared
+    root, every member's own, and finds `brief` and a copy. Without a row
+    that is a 409; the row is not conflicted and names `brief`, so `brief`
+    answers, and the copy is logged."""
+    org_id, owner, member = str(uuid4()), str(uuid4()), str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id, brief = _write(project_root(project), "brief")
+    assert (await _review(org_id, owner, project, artifact_id, entry=entry_point)).folder == brief
+    shutil.copytree(brief, brief.with_name("brief-copy"))
+    artifact_identity._clear_identity_indexes()
+    _unopened(monkeypatch)
+
+    for caller in (owner, member):
+        seen = await _review(org_id, caller, project, artifact_id, entry=entry_point)
+        assert (seen.folder, seen.is_own) == (brief, True)
+
+    assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
+    assert not _conflicted(org_id, artifact_id)
+    assert set(duplicates()) == {("brief", "brief-copy")}
+
+
+@pytest.mark.parametrize("row", ["conflicted", "stale"])
+async def test_a_scan_that_finds_two_folders_answers_409_when_the_row_cannot_say_which(
+    tmp_path, org_deployment, monkeypatch, entry_point, row,
+):
+    """The row cannot be trusted to name the id's folder: the id is
+    conflicted, or the row's folder no longer holds the id (a rename) while
+    two folders do. Two folders in the shared root answer 409, as before."""
+    org_id, owner = str(uuid4()), str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id, brief = _write(project_root(project), "brief")
+    assert (await _review(org_id, owner, project, artifact_id, entry=entry_point)).folder == brief
+    if row == "conflicted":
+        shutil.copytree(brief, brief.with_name("brief-copy"))
+        _mark_conflicted(org_id, artifact_id)
+    else:
+        shutil.copytree(brief, brief.with_name("brief-copy"))
+        brief.rename(brief.with_name("brief-renamed"))
+    artifact_identity._clear_identity_indexes()
+
+    assert await _refused(org_id, owner, project, artifact_id, entry=entry_point) == 409
+    assert _conflicted(org_id, artifact_id)
 def _unreadable(monkeypatch, folder_name: str, *, strict_too: bool, error: int = errno.EIO) -> threading.Event:
     """Make the folder named ``folder_name`` fail to read with ``error`` in
     the lookup's cached identity index and, with ``strict_too``, in strict
@@ -782,8 +989,7 @@ async def test_a_conflicted_id_with_one_folder_left_clears_its_mark(
     plant = _owners_artifact(tmp_path)
     await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     _plant(plant)
-    await _review(plant.org_id, plant.member, plant.project, plant.artifact_id, entry=entry_point)
-    assert _conflicted(plant.org_id, plant.artifact_id)
+    _mark_conflicted(plant.org_id, plant.artifact_id)
     assert _row(plant.org_id, plant.artifact_id).slug == plant.owners_folder.name
     strict_counts = _strict_counts(monkeypatch)
     assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
@@ -815,8 +1021,7 @@ async def test_a_strict_count_that_cannot_read_every_folder_keeps_the_mark(
     plant = _owners_artifact(tmp_path)
     await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id)
     _plant(plant)
-    await _review(plant.org_id, plant.member, plant.project, plant.artifact_id)
-    assert _conflicted(plant.org_id, plant.artifact_id)
+    _mark_conflicted(plant.org_id, plant.artifact_id)
     _unreadable(monkeypatch, plant.planted.name, strict_too=True)
     artifact_identity._clear_identity_indexes()
 
@@ -831,7 +1036,7 @@ async def test_a_conflicted_mark_clears_where_no_caller_reads_every_root_as_thei
 ):
     """The owner and a member each have a legacy root, so neither reads every
     root of the project as their own. The row names the shared root's
-    folder, and a turn's copy beside it marks the id conflicted, so lookups
+    folder, a copy sits beside it, and the id is conflicted, so lookups
     answer 409. Once the copy is gone, the next lookup finds the row's folder
     alone among the caller's own roots, a strict count of every root agrees,
     and the mark clears; the lookup after it opens only the row's folder."""
@@ -844,13 +1049,8 @@ async def test_a_conflicted_mark_clears_where_no_caller_reads_every_root_as_thei
     assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
     copy = brief.with_name("brief-copy")
     shutil.copytree(brief, copy)
-    with scoped(org_id) as session:
-        record_new_artifacts(
-            session, conversation_id=make_conversation(project, member), project_id=project.id,
-            slugs=[copy.name], creator=member, artifact_ids={copy.name: artifact_id},
-        )
+    _mark_conflicted(org_id, artifact_id)
     artifact_identity._clear_identity_indexes()
-    assert _conflicted(org_id, artifact_id)
     strict_counts = _strict_counts(monkeypatch)
     for user in (owner, member):
         assert await _refused(org_id, user, project, artifact_id, entry=entry_point) == 409
@@ -876,7 +1076,7 @@ async def test_a_lookup_counts_a_conflicted_id_strictly_at_most_once_per_window(
     tmp_path, org_deployment, monkeypatch,
 ):
     """The row names the owner's legacy folder, and a copy in a co-member's
-    workspace marks the id conflicted. The owner's own roots hold only the
+    workspace, and the id is conflicted. The owner's own roots hold only the
     row's folder, so the owner's lookup counts every root strictly, finds the
     copy, and the mark stays. Once the copy is gone, a lookup inside the
     window counts nothing and the mark stays; the first lookup after the
@@ -893,9 +1093,8 @@ async def test_a_lookup_counts_a_conflicted_id_strictly_at_most_once_per_window(
     await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id)
     members_root = legacy_root(plant.project, str(make_conversation(plant.project, plant.member)))
     _, copy = _write(members_root, "copy", plant.artifact_id)
+    _mark_conflicted(plant.org_id, plant.artifact_id)
     artifact_identity._clear_identity_indexes()
-    await _review(plant.org_id, plant.member, plant.project, plant.artifact_id)
-    assert _conflicted(plant.org_id, plant.artifact_id)
     strict_counts = _strict_counts(monkeypatch)
 
     async def owners_lookup() -> None:
@@ -972,9 +1171,12 @@ async def test_a_turn_end_records_no_row_for_a_planted_folder(
     assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
 
 
-async def test_a_turn_end_after_the_backfill_marks_a_recorded_id_conflicted(
-    tmp_path, org_deployment, backfill_pending, entry_point,
+async def test_a_turn_end_after_the_backfill_only_logs_a_folder_holding_a_recorded_id(
+    tmp_path, org_deployment, backfill_pending, entry_point, duplicates,
 ):
+    """A co-member's turn makes a folder holding the id of the owner's
+    recorded artifact. The turn end logs it, and the owner is still served
+    their folder."""
     plant = _owners_artifact(tmp_path)
     artifact_location_backfill.run_artifact_location_backfill(try_lock=_no_lock, project_ids=[plant.project.id])
     assert _row(plant.org_id, plant.artifact_id) is not None
@@ -985,10 +1187,10 @@ async def test_a_turn_end_after_the_backfill_marks_a_recorded_id_conflicted(
         conversation=make_conversation(plant.project, plant.member), creator=plant.member,
     )
 
-    assert _conflicted(plant.org_id, plant.artifact_id)
-    assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
-
-
+    assert not _conflicted(plant.org_id, plant.artifact_id)
+    assert duplicates() == [(plant.owners_folder.name, plant.planted.name)]
+    owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
+    assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
 async def test_a_copy_of_a_folder_without_a_row_answers_409(
     tmp_path, org_deployment, backfill_pending, entry_point,
 ):
@@ -1116,22 +1318,25 @@ async def test_the_backfill_keeps_an_id_two_folders_hold_conflicted(
     assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
 
 
-async def test_the_backfill_marks_a_row_left_at_one_of_two_folders_conflicted(
-    tmp_path, org_deployment, backfill_pending, entry_point,
+async def test_the_backfill_keeps_a_row_at_one_of_two_folders(
+    tmp_path, org_deployment, backfill_pending, entry_point, duplicates,
 ):
-    """A row written at the plant before the backfill, by a writer that saw
-    only the plant, stops naming a folder the owner is served."""
+    """A row that is not conflicted and names one of the two folders the
+    backfill finds keeps that folder, whichever it is: the other is logged
+    as a duplicate. Here a writer that saw only the plant wrote the row."""
     plant = _owners_artifact(tmp_path)
     _plant(plant)
     with scoped(plant.org_id) as session:
         record_checked_folders(session, artifact_id=plant.artifact_id, folders=[Location(plant.project.id, None, plant.planted.name)])
 
-    artifact_location_backfill.run_artifact_location_backfill(try_lock=_no_lock, project_ids=[plant.project.id])
+    summary = artifact_location_backfill.run_artifact_location_backfill(
+        try_lock=_no_lock, project_ids=[plant.project.id],
+    )
 
-    assert _conflicted(plant.org_id, plant.artifact_id)
-    assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
-
-
+    assert summary is not None and summary.duplicated == [plant.artifact_id]
+    assert _row(plant.org_id, plant.artifact_id) == Location(plant.project.id, None, plant.planted.name)
+    assert not _conflicted(plant.org_id, plant.artifact_id)
+    assert duplicates() == [(plant.planted.name, plant.owners_folder.name)]
 class _Brief(NamedTuple):
     """The owner's artifact `brief` in the project's shared root, with the
     row its first lookup recorded."""
@@ -1142,6 +1347,18 @@ class _Brief(NamedTuple):
     project: Project
     artifact_id: str
     folder: Path
+
+
+async def _only_a_duplicate(brief: _Brief, duplicates, *, entry) -> None:
+    """The copy `brief-copy` was logged as a duplicate of `brief`, whose row
+    still names it unmarked, so the owner's and a co-member's lookups are
+    served `brief`."""
+    assert ("brief", "brief-copy") in duplicates()
+    assert _row(brief.org_id, brief.artifact_id) == Location(brief.project.id, None, "brief")
+    assert not _conflicted(brief.org_id, brief.artifact_id)
+    for caller in (brief.owner, brief.member):
+        seen = await _review(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry)
+        assert seen.folder == brief.folder
 
 
 async def _owners_brief(tmp_path, *, entry) -> _Brief:
@@ -1164,13 +1381,14 @@ async def _copy_no_turn_end_claims(brief: _Brief, *, entry) -> None:
     assert not _conflicted(brief.org_id, brief.artifact_id)
 
 
-async def test_the_self_heal_marks_the_id_of_a_copy_no_turn_end_claimed_conflicted(
-    tmp_path, org_deployment, monkeypatch, entry_point,
+async def test_the_self_heal_logs_a_copy_no_turn_end_claimed(
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates,
 ):
     """A turn end with the pod's list opens only the turn's own folders, so
     it never sees the copy. The project's scheduled self-heal lists the
-    shared root, reads each folder's id, and marks the id conflicted, so the
-    owner's and a co-member's lookups answer 409."""
+    shared root, reads each folder's id, and logs the copy as a duplicate;
+    the row keeps `brief`, which the owner's and a co-member's lookups are
+    served."""
     from cowork.services import artifact_autopublish
 
     brief = await _owners_brief(tmp_path, entry=entry_point)
@@ -1187,9 +1405,7 @@ async def test_the_self_heal_marks_the_id_of_a_copy_no_turn_end_claimed_conflict
     ))
 
     assert _row(brief.org_id, brief.artifact_id) == Location(brief.project.id, None, "brief")
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
 
 
 def _autopublish_off(org_id: str) -> None:
@@ -1326,15 +1542,15 @@ def _autopublish_skips(caplog) -> list[str]:
 
 
 @pytest.mark.parametrize("copy_in", [_browser_turn_copying, _channel_turn_copying], ids=["browser", "channel"])
-async def test_with_autopublish_off_a_pod_list_turns_self_heal_marks_its_unclaimed_copy_conflicted(
-    tmp_path, org_deployment, monkeypatch, entry_point, copy_in, caplog,
+async def test_with_autopublish_off_a_pod_list_turns_self_heal_logs_its_unclaimed_copy(
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates, copy_in, caplog,
 ):
     """The organization turns autopublish off. A turn's agent copies the
     owner's `brief` with a shell `cp -r`, and its pod's list names nothing,
     so the turn end opens no folder and leaves the id unmarked. The turn
     end still asks for the project's self-heal, and one poll runs its
-    location check: the id is marked conflicted, and the owner's and a
-    co-member's lookups answer 409. Nothing is published, and the poll logs
+    location check: the copy is logged as a duplicate, and the owner's and
+    a co-member's lookups are served `brief`. Nothing is published, and the poll logs
     no refused publish: a channel's self-heal, whose scope names no user,
     runs no publish half at all."""
     from cowork.services import artifact_autopublish
@@ -1349,7 +1565,7 @@ async def test_with_autopublish_off_a_pod_list_turns_self_heal_marks_its_unclaim
 
     assert not artifact_autopublish._is_enabled(turn.scope)
     assert brief.folder.with_name("brief-copy").is_dir()
-    assert not _conflicted(brief.org_id, brief.artifact_id)
+    assert duplicates() == []
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger=artifact_autopublish.logger.name):
         started = artifact_autopublish.start_due_self_heals()
@@ -1358,24 +1574,22 @@ async def test_with_autopublish_off_a_pod_list_turns_self_heal_marks_its_unclaim
     assert len(started) == 1
     assert _autopublish_skips(caplog) == []
     assert _row(brief.org_id, brief.artifact_id) == Location(brief.project.id, None, "brief")
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
     assert published == []
 
 
 @pytest.mark.parametrize("ending", ["stopped", "diff_failed"])
 @pytest.mark.parametrize("copy_in", [_browser_turn_copying, _channel_turn_copying], ids=["browser", "channel"])
 async def test_a_pod_list_turn_end_that_never_reaches_its_publish_still_asks_for_the_self_heal(
-    tmp_path, org_deployment, monkeypatch, entry_point, copy_in, ending,
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates, copy_in, ending,
 ):
     """A turn's agent copies the owner's `brief` with a shell `cp -r`, and
     its pod's list names nothing. Its turn end never reaches the publish: a
     Stop lands while the diff is held on its file store thread, or the diff
     raises. The turn end asked for the project's self-heal as its record
     started, so exactly one waits, for the turn's scope and project, and one
-    poll marks the id conflicted: the owner's and a co-member's lookups
-    answer 409. Nothing is published."""
+    poll logs the copy as a duplicate of `brief`, which the owner's and a
+    co-member's lookups are served. Nothing is published."""
     from cowork.services import artifact_autopublish
 
     published = _no_self_heals_yet(monkeypatch)
@@ -1409,14 +1623,12 @@ async def test_a_pod_list_turn_end_that_never_reaches_its_publish_still_asks_for
     assert [(heal.scope, heal.project_id) for heal in artifact_autopublish._self_heals_requested] == [
         (turn.scope, str(brief.project.id)),
     ]
-    assert not _conflicted(brief.org_id, brief.artifact_id)
+    assert duplicates() == []
     started = artifact_autopublish.start_due_self_heals()
     await asyncio.gather(*started)
 
     assert len(started) == 1
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
     assert published == []
 
 
@@ -1471,7 +1683,7 @@ def _failing_location_check(monkeypatch, *, failure: str, copy_in, failing: thre
 @pytest.mark.parametrize("failure", ["diff_raises", "record_refused", "listed_check_fails"])
 @pytest.mark.parametrize("copy_in", [_browser_turn_copying, _channel_turn_copying], ids=["browser", "channel"])
 async def test_a_no_list_turn_end_whose_location_check_fails_asks_for_the_self_heal(
-    tmp_path, org_deployment, monkeypatch, entry_point, copy_in, failure,
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates, copy_in, failure,
 ):
     """A turn's agent copies the owner's `brief` with a shell `cp -r`, and
     its pod sends no list, so its turn end's own listing is the project's
@@ -1479,9 +1691,9 @@ async def test_a_no_list_turn_end_whose_location_check_fails_asks_for_the_self_h
     refuses the record's unit, or the check of the listed folders fails
     inside that unit. The turn still finishes and asks for the project's
     whole self-heal, its publish included, for the turn's scope and project.
-    Once the database and the file store recover, one poll marks the id
-    conflicted: the owner's and a co-member's lookups answer 409. Nothing is
-    published, since autopublish is off."""
+    Once the database and the file store recover, one poll logs the copy
+    as a duplicate of `brief`, which the owner's and a co-member's lookups
+    are served. Nothing is published, since autopublish is off."""
     from cowork.services import artifact_autopublish
 
     published = _no_self_heals_yet(monkeypatch)
@@ -1499,7 +1711,7 @@ async def test_a_no_list_turn_end_whose_location_check_fails_asks_for_the_self_h
     artifact_identity._clear_identity_indexes()
 
     assert brief.folder.with_name("brief-copy").is_dir()
-    assert not _conflicted(brief.org_id, brief.artifact_id)
+    assert duplicates() == []
     assert [(heal.scope, heal.project_id) for heal in artifact_autopublish._self_heals_requested] == [
         (turn.scope, str(brief.project.id)),
     ]
@@ -1508,22 +1720,20 @@ async def test_a_no_list_turn_end_whose_location_check_fails_asks_for_the_self_h
     await asyncio.gather(*started)
 
     assert len(started) == 1
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
     assert published == []
 
 
 @pytest.mark.parametrize("copy_in", [_browser_turn_copying, _channel_turn_copying], ids=["browser", "channel"])
 async def test_a_stop_during_a_no_list_turn_ends_diff_still_checks_the_listed_folders(
-    tmp_path, org_deployment, monkeypatch, entry_point, copy_in,
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates, copy_in,
 ):
     """A turn's agent copies the owner's `brief` with a shell `cp -r`, and
     its pod sends no list. A Stop lands while the turn end's diff is held on
     its file store thread. The Stop waits for the diff and the record of
     what it found (run_turn_end_record), so the turn end's own location
-    check marks the id conflicted, with no self-heal asked for: the owner's
-    and a co-member's lookups answer 409."""
+    check logs the copy, with no self-heal asked for: the owner's and a
+    co-member's lookups are served `brief`."""
     from cowork.services import artifact_autopublish
 
     _no_self_heals_yet(monkeypatch)
@@ -1550,9 +1760,7 @@ async def test_a_stop_during_a_no_list_turn_ends_diff_still_checks_the_listed_fo
     artifact_identity._clear_identity_indexes()
 
     assert artifact_autopublish._self_heals_requested == set()
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
 
 
 async def _full_listing(
@@ -1591,13 +1799,13 @@ async def _full_listing(
 
 @pytest.mark.parametrize("listing", ["self_heal", "no_list_turn_end"])
 async def test_a_full_listing_after_a_rename_marks_no_conflict(
-    tmp_path, org_deployment, monkeypatch, entry_point, caplog, listing,
+    tmp_path, org_deployment, monkeypatch, entry_point, caplog, duplicates, listing,
 ):
     """A shell `mv brief brief-renamed`: one folder holds the id, under a
     name its row no longer names. A full listing of the shared root, the
     self-heal's or a turn end's with no pod list, shows the row's folder
     gone, so the row is stale, not one of two folders: the id is not
-    conflicted and no conflict is logged. The owner's and a co-member's
+    conflicted and no conflict or duplicate is logged. The owner's and a co-member's
     lookups answer with the renamed folder."""
     from cowork.services.task_objects import snapshot_artifact_state
 
@@ -1622,20 +1830,21 @@ async def test_a_full_listing_after_a_rename_marks_no_conflict(
         and record.getMessage().startswith("an artifact id is held by two folders")
     ]
     assert conflicts == []
+    assert duplicates() == []
     for caller in (brief.owner, brief.member):
         found = await _review(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point)
         assert found.folder == renamed
     assert _row(brief.org_id, brief.artifact_id) == Location(brief.project.id, None, "brief-renamed")
 
 
-async def test_a_turn_end_with_no_pod_list_marks_the_id_of_a_copy_no_turn_end_claimed_conflicted(
-    tmp_path, org_deployment, entry_point, caplog, owned_logger,
+async def test_a_turn_end_with_no_pod_list_logs_a_copy_no_turn_end_claimed(
+    tmp_path, org_deployment, entry_point, duplicates, caplog, owned_logger,
 ):
     """A channel turn copies the folder, and its pod sends no list. The
     runtime's conversation has no creator, and the turn runs in the
     organization's scope with no user. Provenance keeps the copy out of what
     the turn created, but the turn end lists the shared root and reads every
-    folder's id, so it marks the id conflicted though the turn made nothing.
+    folder's id, so it logs the copy though the turn made nothing.
     It made no folder that needs an owner, so it logs no missing owner."""
     from cowork.db.scoped import TenantScope
     from cowork.handlers.responses import _RemoteArtifactsDir
@@ -1658,9 +1867,7 @@ async def test_a_turn_end_with_no_pod_list_marks_the_id_of_a_copy_no_turn_end_cl
     )
 
     assert changes.created == []
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
     missing_owner = [
         record.getMessage() for record in caplog.records
         if record.name == task_objects.logger.name and record.levelno == logging.WARNING
@@ -1718,16 +1925,16 @@ def _unstattable(monkeypatch, path: Path, *, error: int = errno.EIO) -> threadin
 
 @pytest.mark.parametrize("failure", ["open", "id_read", "stat"])
 @pytest.mark.parametrize("listing", ["self_heal", "no_list_turn_end"])
-async def test_a_full_listing_that_cannot_read_the_rows_folder_still_marks_a_copy_conflicted(
-    tmp_path, org_deployment, monkeypatch, entry_point, listing, failure,
+async def test_a_full_listing_that_cannot_read_the_rows_folder_logs_the_copy_and_keeps_the_row(
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates, listing, failure,
 ):
     """A shell `cp -r brief brief-copy`, then a full listing of the shared
     root, the self-heal's or a turn end's with no pod list, during which
     `brief`, the folder the id's row names, fails with EIO to open, to give
     its id, or to the listing's stat of it. A folder the listing could not
-    read is not one it shows gone, so the row is not stale and the copy
-    marks the id conflicted. Once the reads recover, the owner's and a
-    co-member's lookups answer 409."""
+    read is not one it shows gone, so the row is not stale and the copy is
+    logged. The row keeps `brief` unmarked: once the reads recover, the
+    owner's and a co-member's lookups are served it."""
     from cowork.services.task_objects import snapshot_artifact_state
 
     brief = await _owners_brief(tmp_path, entry=entry_point)
@@ -1746,9 +1953,7 @@ async def test_a_full_listing_that_cannot_read_the_rows_folder_still_marks_a_cop
     failing.clear()
 
     assert _row(brief.org_id, brief.artifact_id) == Location(brief.project.id, None, "brief")
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
     if changes is not None:
         assert changes.created == []
         assert changes.listed_ids == artifact_identity.ListedIds(
@@ -1830,19 +2035,19 @@ async def _first_listing_of_the_copy(brief: _Brief, *, listing: str, monkeypatch
 @pytest.mark.parametrize("failure", ["copy_open", "copy_stat", "root_listing"])
 @pytest.mark.parametrize("listing", ["self_heal", "browser_turn_end", "channel_turn_end"])
 async def test_a_full_listing_that_could_not_read_the_copy_asks_for_the_self_heal_again(
-    tmp_path, org_deployment, monkeypatch, entry_point, caplog, owned_logger, listing, failure, error,
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates, caplog, owned_logger, listing, failure, error,
 ):
     """A shell `cp -r brief brief-copy`, then the first full listing of the
     shared root, the self-heal's or a turn end's with no pod list (browser
     or channel), during which the copy fails to open, the listing's stat of
     the copy fails, or the listing of the shared root itself fails, with EIO
-    or EMFILE. That listing cannot mark the id, but it does not end
+    or EMFILE. That listing cannot log the copy, but it does not end
     silently: it logs one WARNING with the project and a reason, with the
     number of folders it could not read when it read the shared root, and
     asks for the project's location check again, which the poll starts once
     SELF_HEAL_INTERVAL_S has passed since the last self-heal. Once the reads
-    recover, that check lists the copy, marks the id conflicted, and asks
-    for nothing more: the owner's and a co-member's lookups answer 409.
+    recover, that check lists the copy, logs it, and asks for nothing
+    more: the owner's and a co-member's lookups are served `brief`.
     Nothing is published."""
     from _logging_assertions import assert_log_fields
 
@@ -1858,7 +2063,7 @@ async def test_a_full_listing_that_could_not_read_the_copy_asks_for_the_self_hea
     scope = await _first_listing_of_the_copy(brief, listing=listing, monkeypatch=monkeypatch, failing=failing)
     artifact_identity._clear_identity_indexes()
 
-    assert not _conflicted(brief.org_id, brief.artifact_id)
+    assert duplicates() == []
     [warning] = _unread_listing_warnings(caplog)
     assert warning.getMessage() == (
         "a full listing of a project's artifacts could not read every folder, so the project is listed again"
@@ -1892,9 +2097,7 @@ async def test_a_full_listing_that_could_not_read_the_copy_asks_for_the_self_hea
     assert artifact_autopublish._self_heals_requested == set()
     assert len(_unread_listing_warnings(caplog)) == 1
     assert _row(brief.org_id, brief.artifact_id) == Location(brief.project.id, None, "brief")
-    assert _conflicted(brief.org_id, brief.artifact_id)
-    for caller in (brief.owner, brief.member):
-        assert await _refused(brief.org_id, caller, brief.project, brief.artifact_id, entry=entry_point) == 409
+    await _only_a_duplicate(brief, duplicates, entry=entry_point)
     assert published == []
 
 
@@ -2165,14 +2368,14 @@ def test_a_turn_start_that_cannot_list_the_artifacts_folder_raises(tmp_path, mon
 
 
 async def test_a_no_list_turn_end_reads_a_row_naming_a_folder_it_created_as_one_holding_the_id(
-    tmp_path, org_deployment, entry_point,
+    tmp_path, org_deployment, entry_point, duplicates,
 ):
     """The turn made `brief`, whose provenance names its conversation, and a
     lookup during the turn recorded its row. A copy without provenance is
     not the turn's, so only `brief` is created. The turn end's listing of
     the whole folder reads the created folder's id too, so the row is not
-    taken for one whose folder is gone, and the copy marks the id
-    conflicted: both lookups answer 409."""
+    taken for one whose folder is gone, and the copy is logged as a
+    duplicate: both lookups are served `brief`."""
     from cowork.db.scoped import TenantScope
     from cowork.handlers.responses import _RemoteArtifactsDir
     from cowork.services.task_objects import snapshot_artifact_state
@@ -2205,9 +2408,10 @@ async def test_a_no_list_turn_end_reads_a_row_naming_a_folder_it_created_as_one_
 
     assert changes.created == ["brief"]
     assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
-    assert _conflicted(org_id, artifact_id)
+    assert not _conflicted(org_id, artifact_id)
+    assert duplicates() == [("brief", "brief-copy")]
     for caller in (owner, member):
-        assert await _refused(org_id, caller, project, artifact_id, entry=entry_point) == 409
+        assert (await _review(org_id, caller, project, artifact_id, entry=entry_point)).folder == folder
     assert changes.listed_ids.ids == {"brief": artifact_id, "brief-copy": artifact_id}
 
 
@@ -2231,15 +2435,15 @@ async def test_a_granted_copy_in_a_co_members_workspace_never_replaces_the_owner
     assert _conflicted(plant.org_id, plant.artifact_id)
 
 
-async def test_the_recorded_folder_counts_toward_a_conflict_when_the_scan_misses_it(
-    tmp_path, org_deployment, monkeypatch, entry_point,
+async def test_the_recorded_folder_counts_when_the_scan_misses_it(
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates,
 ):
     """The owner's row names their legacy folder, which the co-member opens
     but may not be served. When listing the conversation workspaces fails
     during that lookup, its scan sees only the shared root and the plant
-    there. The folder the row's open found still counts, so the id is marked
-    conflicted, and the owner gets the 409 rather than a row that ignores the
-    plant."""
+    there. The folder the row's open found still counts, so the plant is
+    logged as a duplicate of the row's folder, which the owner is still
+    served."""
     plant = _owners_artifact(tmp_path)
     first = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert first.folder == plant.owners_folder
@@ -2257,8 +2461,10 @@ async def test_the_recorded_folder_counts_toward_a_conflict_when_the_scan_misses
         seen = await _review(plant.org_id, plant.member, plant.project, plant.artifact_id, entry=entry_point)
 
     assert (seen.folder, seen.is_own) == (plant.planted, True)
-    assert _conflicted(plant.org_id, plant.artifact_id)
-    assert await _refused(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point) == 409
+    assert not _conflicted(plant.org_id, plant.artifact_id)
+    assert duplicates() == [(plant.owners_folder.name, plant.planted.name)]
+    owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
+    assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
 
 
 def _failing_reads(monkeypatch, *, folder_name: str) -> dict[str, bool]:
@@ -2791,8 +2997,8 @@ async def test_an_owners_lookup_of_a_conflicted_id_reads_only_the_owners_roots(
     tmp_path, org_deployment, monkeypatch,
 ):
     """The owner's legacy artifact has a row. A co-member's agent writes a
-    folder holding its id into the co-member's own workspace, and the
-    co-member's lookup marks the id conflicted. The owner's lookups, which
+    folder holding its id into the co-member's own workspace, and the id
+    is conflicted. The owner's lookups, which
     answer from the owner's own roots first, find and read only those once
     the first has counted every root strictly and found the copy: inside that
     count's window, 20 more co-member workspaces cost them nothing, not even
@@ -2808,7 +3014,7 @@ async def test_an_owners_lookup_of_a_conflicted_id_reads_only_the_owners_roots(
     artifact_identity._clear_identity_indexes()
     seen = await _review(plant.org_id, plant.member, plant.project, plant.artifact_id)
     assert (seen.folder.name, seen.is_own) == ("copy", True)
-    assert _conflicted(plant.org_id, plant.artifact_id)
+    _mark_conflicted(plant.org_id, plant.artifact_id)
     # Warm the owner's cached indexes.
     assert (await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id)).folder == plant.owners_folder
 

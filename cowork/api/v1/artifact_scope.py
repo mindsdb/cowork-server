@@ -279,22 +279,40 @@ def _duplicated() -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Artifact identity is duplicated")
 
 
+def _one_of(held: list[HeldFolder], *, recorded: Location | None) -> HeldFolder:
+    """The one folder of `held`, two or more holding the id, that answers: the
+    one the id's location row names, or none, a 409."""
+    named = [
+        item for item in held
+        if recorded is not None and recorded_location(item.source, item.folder) == recorded
+    ]
+    if len(named) != 1:
+        raise _duplicated()
+    return named[0]
+
+
 def _reviewable_among(
-    matches: list[HeldFolder], *, own: list[ProjectArtifacts], org_id: str | None,
+    matches: list[HeldFolder],
+    *,
+    own: list[ProjectArtifacts],
+    org_id: str | None,
+    recorded: Location | None = None,
 ) -> ResolvedArtifact:
     """What a scan answers from `matches`, every folder of the plan's roots
     that holds the id: the one in the caller's own roots; else, in org mode,
     a co-member's behind the owner's review grant. Two folders in the roots
-    that decide are a 409, and none the caller may read a 404."""
+    that decide are a 409, unless one is `recorded`, the folder a trusted
+    location row names, which then answers; none the caller may read is a
+    404."""
     mine = [match for match in matches if match.source in own]
     if len(mine) > 1:
-        raise _duplicated()
+        mine = [_one_of(mine, recorded=recorded)]
     if mine:
         return ResolvedArtifact(mine[0].source, mine[0].folder, mine[0].metadata, True)
     if not _org_mode() or not matches:
         raise _not_found()
     if len(matches) > 1:
-        raise _duplicated()
+        matches = [_one_of(matches, recorded=recorded)]
 
     from cowork.services.artifact_draft_review import draft_review_allows
 
@@ -311,6 +329,7 @@ def _scan_found(
     org_id: str | None,
     read: Callable[[ResolvedArtifact], T],
     own_first: bool = False,
+    recorded: Location | None = None,
 ) -> _Scanned:
     """A scan of the plan's roots: every folder there that holds the id, a
     co-member's legacy roots included, the caller's answer from those, then
@@ -328,7 +347,10 @@ def _scan_found(
     name before any stat), and every root only when those hold no folder.
     The answer is the same, since _reviewable_among answers from the
     caller's own folders first, but the folders found are then only the
-    caller's own, so they may not change the row (_open_or_scan)."""
+    caller's own, so they may not change the row (_open_or_scan).
+
+    `recorded` is the folder a trusted location row names: among two or more
+    folders that would answer 409, it answers (_reviewable_among)."""
     found = discover_roots(plan, own_only=own_first)
     matches = artifact_folders_holding(found.sources(), artifact_id=artifact_id) if own_first else []
     if not matches:
@@ -337,7 +359,7 @@ def _scan_found(
         matches = artifact_folders_holding(found.unfiltered(), artifact_id=artifact_id)
     folders = _locations(matches)
     try:
-        artifact = _reviewable_among(matches, own=found.sources(), org_id=org_id)
+        artifact = _reviewable_among(matches, own=found.sources(), org_id=org_id, recorded=recorded)
     except HTTPException as refusal:
         return _Scanned(folders, refusal=refusal)
     return _Scanned(folders, reviewed=ReviewedRead(artifact, read(artifact)))
@@ -408,6 +430,15 @@ class _RecountTimes:
 _recount_times = _RecountTimes(seconds=_RECOUNT_SECONDS, limit=_RECOUNT_IDS)
 
 
+def _trusted_row(lookup: _Lookup, opened: _Opened | None) -> Location | None:
+    """The folder of a row that owns the id even when another folder holds
+    it too: a row of the request's project that is not conflicted, and whose
+    folder was not found stale."""
+    if opened is None or opened.check is FolderCheck.STALE or not lookup.serves:
+        return None
+    return lookup.row.location
+
+
 def _replaced_row(lookup: _Lookup, opened: _Opened | None) -> Location | None:
     """The row a scan may move or drop: one whose folder is stale, and only
     for a caller who reads the row's root as their own."""
@@ -458,6 +489,11 @@ def _open_or_scan(
     folders are counted again strictly (_strictly_held). Runs on a file store
     thread (run_efs), so the lookup waits for a file store slot once.
 
+    A scan run while a row that is not conflicted names a folder of the
+    request's project answers with that folder when it finds it among two or
+    more (_trusted_row): another folder holding the id is a duplicate, not a
+    conflict.
+
     When the row's folder holds the id but the row cannot answer, because
     the id is conflicted or the row names another project, the scan reads the
     caller's own roots first and records nothing: no row moves while its
@@ -478,7 +514,12 @@ def _open_or_scan(
                 return _Found(opened)
     settled = opened is not None and opened.check is FolderCheck.HOLDS and not lookup.serves
     scanned = _scan_found(
-        lookup.plan, artifact_id=artifact_id, org_id=org_id, read=read, own_first=settled,
+        lookup.plan,
+        artifact_id=artifact_id,
+        org_id=org_id,
+        read=read,
+        own_first=settled,
+        recorded=_trusted_row(lookup, opened),
     )
     if settled:
         row = lookup.row
@@ -600,15 +641,16 @@ async def review_artifact_for_request(
     owner's review grant. Without a row that answers, or when its folder no
     longer holds the artifact, the lookup lists the project's roots: the
     caller's own folder answers, else a co-member's behind the grant, and two
-    folders in the roots that decide are a 409. That scan reads every folder
-    of the project holding the id and records them
+    folders in the roots that decide are a 409, unless a row that is not
+    conflicted names one of them, which then answers. That scan reads every
+    folder of the project holding the id and records them
     (cowork.services.artifact_locations.record_checked_folders): a row names
     the id's folder only when one folder holds it, and an id two folders hold
-    is marked conflicted, so its lookups keep listing the roots. While the
-    row's folder holds the id but the row cannot answer (a conflicted id, or
-    a row naming another project), the lookup reads the caller's own roots
-    first and records nothing, except a conflicted mark it clears
-    (_open_or_scan).
+    before any row names one of them is marked conflicted, so its lookups
+    keep listing the roots. While the row's folder holds the id but the row
+    cannot answer (a conflicted id, or a row naming another project), the
+    lookup reads the caller's own roots first and records nothing, except a
+    conflicted mark it clears (_open_or_scan).
 
     One database unit reads the project row, the conversations the caller
     owns and the location row (run_db), then one file store call opens the
