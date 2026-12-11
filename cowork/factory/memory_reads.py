@@ -10,7 +10,7 @@ from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import MemorySlot
 from cowork.factory.memory_versions import read_slot
-from cowork.factory.repository_memory import matching_tier, work_item_repository_tiers
+from cowork.factory.repository_memory import matching_tier, repository_hint, work_item_repository_tiers
 from cowork.factory.rule_proposals import RuleRefusal
 from cowork.factory.watched_files import memory_slot_key
 from cowork.factory.write_path import read_transaction
@@ -37,13 +37,14 @@ class MemoryReadInput(BaseModel):
                     "repository: the facts agents learned about one of your work item's repositories.")
     slot: MemorySlot | None = Field(default=None, description="Required, except for repository, which reads lessons.")
     repo: str | None = Field(default=None, min_length=1, max_length=512, description=(
-        "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path."))
+        "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path. Optional "
+        "when the work item has one repository."))
 
     @model_validator(mode="after")
     def _scope_fields(self) -> Self:
         if self.scope == "repository":
-            if self.repo is None or self.slot not in (None, "lessons"):
-                raise ValueError("A repository read names its repository and reads its lessons")
+            if self.slot not in (None, "lessons"):
+                raise ValueError("A repository read reads its lessons")
         elif self.slot is None or self.repo is not None:
             raise ValueError("Only a repository read names a repository, and every other read names its slot")
         return self
@@ -74,11 +75,11 @@ def read_memory(*, scope: SessionScope, args: MemoryReadInput) -> dict:
         raise RuleRefusal("invalid_argument")
     with read_transaction(db_uri=scope.db_uri) as db:
         if args.scope == "repository":
-            assert args.repo is not None
-            tier = matching_tier(repo=args.repo, tiers=work_item_repository_tiers(
-                session=db, owner_user_id=scope.user_id, project_id=scope.project_id, work_item_id=scope.work_item_id))
+            tiers = work_item_repository_tiers(session=db, owner_user_id=scope.user_id, project_id=scope.project_id,
+                                               work_item_id=scope.work_item_id)
+            tier = matching_tier(repo=args.repo, tiers=tiers)
             if tier is None:
-                raise RuleRefusal("invalid_argument")
+                raise RuleRefusal("invalid_argument", hint=repository_hint(tiers=tiers))
             key = tier.key
         else:
             key = memory_slot_key(scope=args.scope, project_id=scope.project_id)
