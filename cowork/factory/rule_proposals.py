@@ -59,8 +59,8 @@ class RuleProposalInput(BaseModel):
     repo: str | None = Field(default=None, min_length=1, max_length=512, description=(
         "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path."))
     evidence: str | None = Field(default=None, max_length=8192, description=(
-        "Repository scope only: the foreground call that established the fact. Claude Code: the Bash tool use id. "
-        "Codex: the exact command you ran."))
+        "Repository scope only: the foreground call that established the fact, a simple command or one chained only "
+        "with &&. Claude Code: the Bash tool use id. Codex: the exact command you ran, including any cd prefix."))
 
     @field_validator("text", "replaces")
     @classmethod
@@ -228,7 +228,9 @@ def _collect_fact(*, db: Session, scope: SessionScope, session_id: str, args: Ru
                   at: datetime, launch: FactoryEventRow) -> dict:
     """Check a repository fact's repository and evidence, then add it to its turn's card like a lesson."""
     from cowork.factory.memory_versions import slot_entry_texts
-    from cowork.factory.repository_facts import EvidenceMissing, find_evidence, normalized_fact, refresh_fact_date
+    from cowork.factory.repository_facts import (
+        OPEN_TURN_HINT, EvidenceMissing, find_evidence, normalized_fact, refresh_fact_date,
+    )
     from cowork.factory.repository_memory import matching_tier, work_item_repository_tiers
 
     if args.evidence is None or not args.evidence.strip():
@@ -239,10 +241,12 @@ def _collect_fact(*, db: Session, scope: SessionScope, session_id: str, args: Ru
     if tier is None:
         return {"error": "invalid_argument"}
     turn = _open_turn(db=db, scope=scope, session_id=session_id)
+    if turn is None:
+        return {"error": "evidence_not_found", "hint": OPEN_TURN_HINT}
     found = find_evidence(db=db, harness=scope.harness, session_events=_session_events(scope=scope, session_id=session_id),
                           evidence=args.evidence)
-    if turn is None or isinstance(found, EvidenceMissing):
-        return {"error": "evidence_not_found", "hint": found.hint if isinstance(found, EvidenceMissing) else None}
+    if isinstance(found, EvidenceMissing):
+        return {"error": "evidence_not_found", "hint": found.hint}
     if db.get(FactoryDroppedRule, (scope.user_id, rule_text_hash(text=args.text))) is not None:
         return {"error": "dropped_before"}
     try:
@@ -263,21 +267,30 @@ def _collect_fact(*, db: Session, scope: SessionScope, session_id: str, args: Ru
     return _join_card(db=db, scope=scope, session_id=session_id, turn=turn, launch=launch, item=item, at=at)
 
 
+def _holds(items: list[dict], *, facts: bool) -> bool:
+    """Whether a card's items hold a repository fact, or with ``facts`` false a quoted item: a rule, profile line
+    or lesson."""
+    return any((RuleItem.model_validate(item).scope == "repository") == facts for item in items)
+
+
 def _join_card(*, db: Session, scope: SessionScope, session_id: str, turn: FactoryEventRow, launch: FactoryEventRow,
                item: RuleItem, at: datetime) -> dict:
     """Add the item to its turn's card, which opens when the turn ends."""
     draft = db.get(FactoryRuleTurn, turn.seq)
     if draft is None:
-        open_cards = db.exec(select(func.count()).select_from(AskRow).where(
+        open_cards = db.exec(select(AskRow.rules).where(
             AskRow.user_id == scope.user_id, AskRow.session_id == session_id, AskRow.kind == "rule_proposal",
             AskRow.state == "open",
-        )).one()
+        )).all()
         # A later turn can start before the previous end is delivered. Its
         # predecessor already has a promised card and uses one of the slots.
-        pending_cards = db.exec(select(func.count()).select_from(FactoryRuleTurn).where(
+        pending_cards = db.exec(select(FactoryRuleTurn.items).where(
             FactoryRuleTurn.launch_seq == scope.launch_seq, func.json_array_length(FactoryRuleTurn.items) > 0,
-        )).one()
-        if open_cards + pending_cards >= 3:
+        )).all()
+        # Quoted items and facts each have three slots, so facts never use up a rule's. A card holding both
+        # counts for both.
+        facts = item.scope == "repository"
+        if sum(_holds(items, facts=facts) for items in [*open_cards, *pending_cards]) >= 3:
             return {"error": "too_many_proposals"}
         draft = FactoryRuleTurn(turn_seq=turn.seq, ask_id=f"rule-{turn.event_id}", user_id=scope.user_id,
                                 session_id=session_id, launch_seq=scope.launch_seq, items=[])
