@@ -126,6 +126,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("e3005ebe55c5", set()),
     ("9a05bc126d3a", set()),
     ("9983229dba77", set()),
+    ("275d68f0a48c", set()),
     ("b4e7d2a91c06", set()),
 ]
 
@@ -291,8 +292,8 @@ def test_a_store_at_each_published_head_reaches_head_applying_only_what_it_lacks
         "ac8d2a9f704b",
         "INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, project_id) "
         "VALUES ('owner', 'coord-1', 0, 'project_folder', '/tmp/project', '2026-12-06 00:00:00', 'project')",
-        "SELECT session_id, kind, project_id, work_item_id FROM factory_worktrees",
-        ("coord-1", "project_folder", "project", None),
+        "SELECT session_id, kind, project_id, work_item_id, root_path FROM factory_worktrees",
+        ("coord-1", "project_folder", "project", None, None),
     ),
 ])
 def test_upgrades_preserve_published_data(factory_home, tip, insert, read, expected):
@@ -503,7 +504,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
             command.downgrade(config, "b4e7d2a91c06@-1")
-            assert lineage.factory_heads(connection=connection) == ("9983229dba77",)
+            assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert set(inspect(connection).get_table_names()) == head_tables - {"factory_send_records"}
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
@@ -767,6 +768,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members", "factory_work_item_counters",
         "factory_work_item_repositories", "factory_work_item_prompts", "factory_pull_requests", "asks", "factory_project_linear_teams",
+        "factory_project_worktree_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
@@ -1226,7 +1228,9 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             command.downgrade(config, "3f6c2a9d8e14@-1")
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
-            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_mindshub_reads"} - tray_tables
+            assert set(inspect(connection).get_table_names()) == head_tables - {
+                "factory_mindshub_reads", "factory_project_worktree_folders",
+            } - tray_tables
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1269,7 +1273,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
 
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
-            assert set(inspect(connection).get_table_names()) == head_tables - tray_tables
+            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_project_worktree_folders"} - tray_tables
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1334,8 +1338,39 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
                 "library_tray_sends",
             )}
-            # The send records' revision sits above the note count's.
-            assert set(inspect(connection).get_table_names()) == tables - {"factory_send_records"}
+            # The worktree folders' and the send records' revisions sit above the note count's.
+            assert set(inspect(connection).get_table_names()) == tables - {
+                "factory_project_worktree_folders", "factory_send_records",
+            }
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
+    """The chosen root must stay even after removal, since a restart can restore that folder."""
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    root = "/chosen/_cowork-factory"
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            connection.exec_driver_sql(
+                "INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, "
+                "project_id, root_path, removed_at) VALUES ('owner', 'coord', 0, 'private_folder', ?, "
+                "CURRENT_TIMESTAMP, 'project', ?, ?)",
+                (root + "/workspaces/coord", root, "2026-12-10" if removed else None),
+            )
+            with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
+                command.downgrade(config, "9983229dba77")
+            # The send records' revision above it goes down first, and the refused step stays.
+            assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
+            assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
     finally:
         engine.dispose()

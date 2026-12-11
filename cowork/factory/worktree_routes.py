@@ -195,7 +195,7 @@ async def preview(body: PreviewRequest, db_uri: RegistrationStore):
         return _held(error)
     except WorktreeRefused as error:
         return _refusal(error)
-    except WorkspaceError as error:
+    except (WorkspaceError, OSError) as error:
         return _refusal(WorktreeRefused("checkout_failed", str(error)))
 
 
@@ -227,7 +227,7 @@ async def reacquire(body: ReacquireRequest, db_uri: RegistrationStore):
         return _records_deleted(error)
     except WorktreeRefused as error:
         return _refusal(error)
-    except WorkspaceError as error:
+    except (WorkspaceError, OSError) as error:
         return _refusal(WorktreeRefused("checkout_failed", str(error)))
     except branch_worktrees.WorktreeHeld as error:
         return _held(error)
@@ -251,7 +251,7 @@ async def prepare(body: PrepareRequest, db_uri: RegistrationStore) -> PreparedFo
         return _missing("session_not_found")
     except WorktreeRefused as error:
         return _refusal(error)
-    except WorkspaceError as error:
+    except (WorkspaceError, OSError) as error:
         return _refusal(WorktreeRefused("checkout_failed", str(error)))
     except branch_worktrees.WorktreeHeld as error:
         return _held(error)
@@ -268,14 +268,14 @@ async def restore(body: RestoreRequest, db_uri: RegistrationStore) -> PreparedFo
         return _held(error)
     except (SessionNotFound, WorkItemNotFound):
         return _missing("session_not_found")
-    except WorkspaceError as error:
+    except (WorkspaceError, OSError) as error:
         return _refusal(WorktreeRefused("checkout_failed", str(error)))
     except WorktreeRefused as error:
         return _refusal(error)
 
 
 @router.post("/worktrees/release", response_model=Released, responses={
-    404: {"model": WorktreeMissing}, 412: {"description": "Obsolete launch"}, 428: {"description": "Launch sequence required"},
+    404: {"model": WorktreeMissing}, 422: {"model": WorktreeRefusal}, 412: {"description": "Obsolete launch"}, 428: {"description": "Launch sequence required"},
 })
 def release(body: ReleaseRequest, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> Released | JSONResponse:
     """Release the agent's ports and branch holds, or remove its private detached folders."""
@@ -288,9 +288,13 @@ def release(body: ReleaseRequest, db_uri: RegistrationStore, launch_seq: LaunchS
         raise HTTPException(status_code=error.status_code, detail=str(error)) from None
     except SessionNotFound:
         return _missing("session_not_found")
+    except WorktreeRefused as error:
+        return _refusal(error)
+    except (WorkspaceError, OSError) as error:
+        return _refusal(WorktreeRefused("checkout_failed", str(error)))
 
 
-@router.delete("/worktrees/{worktree_id}", response_model=Removed, responses={404: {"model": WorktreeMissing}, 409: {"model": Held}})
+@router.delete("/worktrees/{worktree_id}", response_model=Removed, responses=_REFUSALS)
 def remove(worktree_id: str, db_uri: RegistrationStore) -> Removed | JSONResponse:
     # A worktree id is a database key (``wt_`` and a uuid hex), never a path or
     # an argument to git. The key is rebuilt from its number, so no request
@@ -305,3 +309,7 @@ def remove(worktree_id: str, db_uri: RegistrationStore) -> Removed | JSONRespons
         return _held(error)
     except WorktreeNotFound:
         return _missing("worktree_not_found")
+    except WorktreeRefused as error:
+        return _refusal(error)
+    except (WorkspaceError, OSError) as error:
+        return _refusal(WorktreeRefused("checkout_failed", str(error)))
