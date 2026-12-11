@@ -601,6 +601,25 @@ async def test_an_outside_edit_to_a_repository_tier_opens_a_keep_or_revert_card(
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_the_running_watcher_sees_a_tier_its_first_saved_fact_created(agent, memory_on, factory_home,
+                                                                           handoff_held):
+    from tests.factory.test_library_watcher import _running, _until
+
+    scope, token, client = agent
+    memory_on.mkdir()
+    async with _running(home=factory_home):
+        boundary(scope, start=True)
+        bash(scope, "toolu_1")
+        pending = await propose(client, token, evidence="toolu_1")
+        boundary(scope, start=False)
+        assert (await _answer(pending["ask_id"], "save")).status_code == 200
+        path = memory_on / "repositories" / SERVER / "lessons.md"
+        path.write_text(f"- {FACT}\n- Added by hand.\n")
+        await _until(lambda: any(ask.kind == "memory_change" for ask in read_factory_state(
+            db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks))
+
+
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
 async def test_memories_list_and_remove_repository_facts(agent, memory_on, handoff_held):
     scope, token, client = agent
     boundary(scope, start=True)
