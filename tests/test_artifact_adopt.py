@@ -403,6 +403,26 @@ async def test_links_and_special_files_are_named_in_the_answer(tmp_path, org_id,
     assert outcome.lines() == ["Not saved in Report: latest.csv, pipe — links and special files are not saved"]
 
 
+async def test_an_id_swapped_after_the_location_check_fails_and_stays_staged(tmp_path, org_id, creator, monkeypatch):
+    project, path, conversation = _setup(tmp_path, org_id)
+    staged = stage(path, conversation, SLUG, {"index.html": b"new"})
+    checked = artifact_adopt._id_located_elsewhere
+
+    def swap(session, **kwargs):
+        located = checked(session, **kwargs)
+        swapped = {**metadata(SLUG), "id": kwargs["artifact_id"][:8] + "f" * 24}
+        (staged / "metadata.json").write_text(json.dumps(swapped))
+        return located
+
+    monkeypatch.setattr(artifact_adopt, "_id_located_elsewhere", swap)
+
+    outcome = await _adopt(project, org_id, creator, conversation)
+
+    assert outcome.results == (AdoptResult(SLUG, "failed", "Report"),)
+    assert staged.exists() and not (shared_root(path) / SLUG).exists()
+    assert _owner(project, org_id, SLUG).state == "unknown"
+
+
 async def test_a_file_changed_during_the_copy_fails_and_stays_staged(tmp_path, org_id, creator, monkeypatch, caplog):
     project, path, conversation = _setup(tmp_path, org_id)
     staged = stage(path, conversation, SLUG, {"index.html": b"half"})
@@ -691,9 +711,9 @@ async def test_a_pass_clears_stale_hidden_folders_once_and_refreshes_its_lock_on
     drops: list[bool] = []
     refreshes: list[object] = []
 
-    def watch(project_path, conversation_id, slug, *, drop_stale):
+    def watch(project_path, conversation_id, slug, *, drop_stale, **kwargs):
         drops.append(drop_stale)
-        return move(project_path, conversation_id, slug, drop_stale=drop_stale)
+        return move(project_path, conversation_id, slug, drop_stale=drop_stale, **kwargs)
 
     monkeypatch.setattr(files, "move_staged", watch)
     monkeypatch.setattr(files, "refresh_adopt_lock", lambda *args: refreshes.append(args))

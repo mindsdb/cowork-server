@@ -245,7 +245,9 @@ async def _adopt_all(run: _Pass) -> list[AdoptResult]:
         moved_slugs += 1
         moved_bytes += inspection.total_bytes
         # The pass's first move also clears what stopped servers left in the shared root.
-        results.append(await _move(run, slug, inspection.name, drop_stale=moved_slugs == 1))
+        results.append(await _move(
+            run, slug, inspection.name, artifact_id=inspection.artifact_id, drop_stale=moved_slugs == 1,
+        ))
     return results
 
 
@@ -258,7 +260,7 @@ def _id_located_elsewhere(session, *, artifact_id: str, project_id: str, slug: s
     return row is not None and row.location != Location(UUID(project_id), None, slug)
 
 
-async def _move(run: _Pass, slug: str, name: str, *, drop_stale: bool) -> AdoptResult:
+async def _move(run: _Pass, slug: str, name: str, *, artifact_id: str, drop_stale: bool) -> AdoptResult:
     try:
         owner, created = await run_db(
             partial(_claim_owner, project_id=run.project_id, slug=slug, owner_user_id=run.creator), scope=run.scope,
@@ -270,7 +272,8 @@ async def _move(run: _Pass, slug: str, name: str, *, drop_stale: bool) -> AdoptR
     if owner != str(run.creator):
         return await _refuse(run, slug, name, "owner_conflict", forget=False)
     try:
-        skipped = await run.efs(files.move_staged, slug, drop_stale=drop_stale)
+        # The id _id_located_elsewhere checked: one swapped in since then is refused.
+        skipped = await run.efs(files.move_staged, slug, artifact_id=artifact_id, drop_stale=drop_stale)
     except files.SlugTaken:
         if created:
             # Kept, the row would make the conversation's creator the owner

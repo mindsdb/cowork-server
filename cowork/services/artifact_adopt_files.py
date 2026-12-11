@@ -647,13 +647,17 @@ def _build_and_place(
     return tuple(sorted(set(skipped)))
 
 
-def move_staged(project_path: Path, conversation_id: UUID, slug: str, *, drop_stale: bool = True) -> tuple[str, ...]:
+def move_staged(
+    project_path: Path, conversation_id: UUID, slug: str, *, artifact_id: str, drop_stale: bool = True,
+) -> tuple[str, ...]:
     """Adopt the staged folder ``slug`` into the shared root and remove it
     from staging; with ``drop_stale``, first remove hidden folders stopped
-    servers left there. Returns the staged paths that were skipped: links,
+    servers left there. ``artifact_id`` is the id the checks before the move
+    passed. Returns the staged paths that were skipped: links,
     special and unreadable files, paths past the depth limit. Raises StagingTooLarge
     or StagingRefused for a refusal, SlugTaken when an artifact took the
-    slug, StagedChanged when the pod changed the staged folder during the copy, and
+    slug, StagedChanged when the pod changed the staged folder (its id
+    included) since the checks or during the copy, and
     TimeoutError or OSError for a failure; the staged folder then stays."""
     with opened_staging(project_path, conversation_id) as staging:
         if staging is None:
@@ -664,6 +668,8 @@ def move_staged(project_path: Path, conversation_id: UUID, slug: str, *, drop_st
         try:
             meta = read_json_object(staged, METADATA, METADATA_MAX_BYTES)
             _check_new_id(slug, meta)
+            if meta["id"] != artifact_id:
+                raise StagedChanged("the staged id changed after the checks")
             content = _encoded_metadata(new_artifact_metadata(meta))
             listing = walk_staged(staged)
             with opened_artifacts_root(project_path) as root:
