@@ -262,6 +262,31 @@ def test_self_hosted_with_no_role_on_mindshub_never_reads_zdr(mindshub, self_hos
     assert mindshub.asked == []
 
 
+@pytest.mark.parametrize("auth_base", ["", "https://auth.hub.example.com"])
+@pytest.mark.parametrize("read", ["stored key", "turn"])
+def test_self_hosted_with_no_minds_url_never_reads_zdr_for_a_role_stored_as_mindshub(
+    mindshub, self_hosted, monkeypatch, auth_base, read
+):
+    if auth_base:
+        monkeypatch.setenv("AUTH_SERVICE_BASE_URL", auth_base)
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    if read == "turn":
+        state = asyncio.run(ResponsesHandler().zdr_state(None, settings))
+    else:
+        state = _stored_key_read(settings)
+    assert state is ZdrState.UNKNOWN
+    assert mindshub.asked == []
+
+
+def test_the_self_hosted_zdr_gate_needs_minds_url_whatever_the_roles_resolve_to(self_hosted, monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_BASE_URL", "https://auth.hub.example.com")
+    on_mindshub = SimpleNamespace(
+        model_fields_set=set(), minds_url="https://api.mindshub.ai/v1", resolved_planning_provider=Provider.MINDS_CLOUD,
+        resolved_coding_provider=Provider.MINDS_CLOUD, resolved_router_provider=Provider.MINDS_CLOUD,
+    )
+    assert mindshub_zdr.self_hosted_skips_zdr(on_mindshub) is True
+
+
 def test_self_hosted_with_a_role_on_mindshub_reads_zdr(mindshub, self_hosted, monkeypatch):
     monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
     settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
