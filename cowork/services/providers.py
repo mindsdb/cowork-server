@@ -760,21 +760,13 @@ async def fetch_minds_models(
         )
         return _remember(listing if listing is not None else _empty_listing())
 
+    # Why the router fetch failed, logged only once the listing itself succeeded,
+    # so a failed listing still logs one line.
+    router_failure: dict | None = None
+
     def _router_failed(*, reason: str, status_code: int | None = None, error_type: str | None = None) -> None:
-        # Routers become unknown, not absent: the stored ones are carried forward.
-        logger.warning(
-            "Router model listing fetch failed",
-            extra={
-                "event": "model_listing_fetch_failed",
-                "operation": "fetch_minds_models",
-                "kind": ROUTER_KIND,
-                "reason": reason,
-                "status_code": status_code,
-                "error_type": error_type,
-                "duration_ms": round((time.monotonic() - started) * 1000),
-                "host": _url_host(base),
-            },
-        )
+        nonlocal router_failure
+        router_failure = {"reason": reason, "status_code": status_code, "error_type": error_type}
 
     async def _router_rows() -> list | None:
         # Optional: a failure leaves routers unknown (None) rather than failing the listing.
@@ -804,13 +796,6 @@ async def fetch_minds_models(
         # through to the negative-cache path below.
         # return_exceptions: one request failing must not leave the other's error unretrieved.
         responses = await asyncio.wait_for(asyncio.gather(*fetches, return_exceptions=True), _MINDS_MODELS_TIMEOUT_S)
-        if router_fetch is not None:
-            # A short grace only, so a slow router fetch barely delays the listing.
-            await asyncio.wait({router_fetch}, timeout=_ROUTER_MODELS_GRACE_S)
-            if router_fetch.done():
-                router_rows = router_fetch.result()
-            else:
-                _router_failed(reason="timeout", error_type="TimeoutError")
         for response in responses:
             if isinstance(response, BaseException):
                 raise response
@@ -818,6 +803,16 @@ async def fetch_minds_models(
         # the status rather than the unreadable body of a non-JSON error page.
         rejected = next((r.status_code for r in responses if r.status_code >= 400), None)
         parsed = [] if rejected is not None else [_rows(r) for r in responses]
+        if router_fetch is not None and rejected is None and all(part is not None for part in parsed):
+            # Wait as long again as the chat fetch took (at least the grace), within
+            # the router fetch's own budget, so a router endpoint slower than chat still lands.
+            elapsed = time.monotonic() - started
+            grace = min(max(_ROUTER_MODELS_GRACE_S, elapsed), max(0.0, _ROUTER_MODELS_TIMEOUT_S - elapsed))
+            await asyncio.wait({router_fetch}, timeout=grace)
+            if router_fetch.done():
+                router_rows = router_fetch.result()
+            else:
+                _router_failed(reason="timeout", error_type="TimeoutError")
     except Exception as exc:
         return _failed(reason="request_error", error_type=type(exc).__name__)
     finally:
@@ -971,6 +966,18 @@ async def fetch_minds_models(
         # embedding rows) is cached as a failure like the ones above, and the
         # picker falls back the same way, so it is logged as one.
         return _failed(reason="no_chat_models", listing=listing)
+    if router_failure is not None:
+        # Routers become unknown, not absent: the stored ones are carried forward.
+        logger.warning(
+            "Router model listing fetch failed",
+            extra={
+                "event": "router_listing_fetch_failed",
+                "operation": "fetch_minds_models",
+                **router_failure,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "host": _url_host(base),
+            },
+        )
     return _remember(listing)
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -108,12 +109,24 @@ def test_a_failed_router_request_leaves_routers_unknown_but_keeps_the_listing(mo
     assert listing.ids == [AIR]
     assert listing.router_models == ()
     assert listing.routers_known is False
-    logged = [r for r in caplog.records if getattr(r, "event", None) == "model_listing_fetch_failed"]
-    assert [(r.levelname, r.kind) for r in logged] == [("WARNING", "router")]
+    logged = [r for r in caplog.records if getattr(r, "event", None) in ("model_listing_fetch_failed", "router_listing_fetch_failed")]
+    assert [(r.levelname, r.event) for r in logged] == [("WARNING", "router_listing_fetch_failed")]
 
 
-def _slow_router_client(monkeypatch, cancelled: list, *, chat_waits: bool = False):
-    """A MindsHub whose router fetch never answers; ``chat_waits`` makes the chat fetch hang too."""
+def test_a_failed_listing_logs_only_its_own_failure_even_when_routers_fail_too(monkeypatch, caplog):
+    with caplog.at_level("WARNING", logger=providers.logger.name):
+        listing, _ = _fetch(monkeypatch, {"": (503, []), "?kind=router": (503, [])})
+
+    assert listing.ids is None
+    events = [getattr(r, "event", None) for r in caplog.records]
+    assert events == ["model_listing_fetch_failed"]
+
+
+def _slow_router_client(
+    monkeypatch, cancelled: list, *, chat_waits: bool = False, chat_status: int = 200,
+    chat_delay: float = 0.0, router_delay: float = 60.0,
+):
+    """A MindsHub whose router fetch answers after ``router_delay``; ``chat_waits`` makes the chat fetch hang too."""
     class _Client:
         def __init__(self, *a, **kw):
             pass
@@ -128,21 +141,20 @@ def _slow_router_client(monkeypatch, cancelled: list, *, chat_waits: bool = Fals
             query = url.partition("/models/")[2]
             if query == "?kind=router" or chat_waits:
                 try:
-                    await asyncio.sleep(60)
+                    await asyncio.sleep(router_delay if query == "?kind=router" else 60)
                 except asyncio.CancelledError:
                     cancelled.append(query)
                     raise
-            rows = [{"id": AIR, "enabled": True}] if query == "" else []
-            return type("R", (), {"status_code": 200, "json": staticmethod(lambda: {"data": rows})})()
+            elif query == "" and chat_delay:
+                await asyncio.sleep(chat_delay)
+            rows = {"": [{"id": AIR, "enabled": True}], "?kind=router": [AUTO_ROW]}.get(query, [])
+            status = chat_status if query == "" else 200
+            return type("R", (), {"status_code": status, "json": staticmethod(lambda: {"data": rows})})()
 
     monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
 
 
-def test_a_slow_router_fetch_barely_delays_the_listing(monkeypatch):
-    cancelled: list = []
-    _slow_router_client(monkeypatch, cancelled)
-    monkeypatch.setattr(providers, "_ROUTER_MODELS_GRACE_S", 0.05)
-
+def _run_listing() -> providers.MindsModelListing:
     async def run():
         listing = await asyncio.wait_for(
             providers.fetch_minds_models("https://api.mindshub.ai", "mdb_test", mindshub=True), 2
@@ -150,11 +162,48 @@ def test_a_slow_router_fetch_barely_delays_the_listing(monkeypatch):
         await asyncio.sleep(0)
         return listing
 
-    listing = asyncio.run(run())
+    return asyncio.run(run())
+
+
+def test_a_slow_router_fetch_barely_delays_the_listing(monkeypatch, caplog):
+    cancelled: list = []
+    _slow_router_client(monkeypatch, cancelled)
+    monkeypatch.setattr(providers, "_ROUTER_MODELS_GRACE_S", 0.05)
+
+    with caplog.at_level("WARNING", logger=providers.logger.name):
+        listing = _run_listing()
 
     assert listing.ids == [AIR]
     assert listing.routers_known is False
     assert cancelled == ["?kind=router"]
+    (logged,) = [r for r in caplog.records if getattr(r, "event", None) == "router_listing_fetch_failed"]
+    assert (logged.reason, logged.error_type) == ("timeout", "TimeoutError")
+
+
+def test_the_grace_scales_with_how_long_the_chat_fetch_took(monkeypatch):
+    # Router answers 0.15s after chat; a fixed 0.05s grace would miss it.
+    _slow_router_client(monkeypatch, [], chat_delay=0.2, router_delay=0.35)
+    monkeypatch.setattr(providers, "_ROUTER_MODELS_GRACE_S", 0.05)
+
+    listing = _run_listing()
+
+    assert listing.router_models == (AUTO,)
+    assert listing.routers_known is True
+
+
+def test_a_failed_listing_does_not_wait_for_the_router_fetch(monkeypatch, caplog):
+    cancelled: list = []
+    _slow_router_client(monkeypatch, cancelled, chat_status=503)
+    monkeypatch.setattr(providers, "_ROUTER_MODELS_GRACE_S", 1.5)
+
+    started = time.monotonic()
+    with caplog.at_level("WARNING", logger=providers.logger.name):
+        listing = _run_listing()
+
+    assert time.monotonic() - started < 1.0
+    assert listing.ids is None
+    assert cancelled == ["?kind=router"]
+    assert [getattr(r, "event", None) for r in caplog.records] == ["model_listing_fetch_failed"]
 
 
 def test_a_cancelled_listing_cancels_the_router_fetch(monkeypatch):
