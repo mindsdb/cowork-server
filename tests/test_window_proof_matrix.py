@@ -84,8 +84,9 @@ ATTACHMENT_AVAILABILITY = Call("/api/v1/factory/library/pages/attachment/availab
 #: Routes that also take desktop main's bearer token on a server started with
 #: authentication off (cowork/factory/credentials.py), so a call without the
 #: hand-off's token stops there. Worktree setup runs the Project's commands,
-#: branch routes run Git with the caller's environment, and Settings writes
-#: persist the signed-in user's kind rows and default picks for future starts.
+#: branch routes run Git with the caller's environment, Settings writes
+#: persist the signed-in user's kind rows and default picks for future starts,
+#: and a Project's extra folders widen what every agent of the Project can write.
 FAIL_CLOSED_WITHOUT_AUTHENTICATION = {
     Call("/api/v1/factory/worktrees/preview", "POST"),
     Call("/api/v1/factory/worktrees/authority/{session_id}", "GET"),
@@ -101,6 +102,7 @@ FAIL_CLOSED_WITHOUT_AUTHENTICATION = {
     Call("/api/v1/factory/kind-of-work/{work_kind}/reset", "POST"),
     Call("/api/v1/factory/default-picks/{harness}", "PUT"),
     Call("/api/v1/factory/default-picks/{harness}", "DELETE"),
+    Call("/api/v1/factory/projects/{project_id}/extra-folders", "PUT"),
 }
 
 

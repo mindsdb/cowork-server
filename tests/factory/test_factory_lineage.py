@@ -127,6 +127,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("9a05bc126d3a", set()),
     ("9983229dba77", set()),
     ("275d68f0a48c", set()),
+    ("af65798f277f", set()),
     ("b4e7d2a91c06", set()),
 ]
 
@@ -504,7 +505,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
             command.downgrade(config, "b4e7d2a91c06@-1")
-            assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
+            assert lineage.factory_heads(connection=connection) == ("af65798f277f",)
             assert set(inspect(connection).get_table_names()) == head_tables - {"factory_send_records"}
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
@@ -768,7 +769,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members", "factory_work_item_counters",
         "factory_work_item_repositories", "factory_work_item_prompts", "factory_pull_requests", "asks", "factory_project_linear_teams",
-        "factory_project_worktree_folders",
+        "factory_project_worktree_folders", "factory_project_extra_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
@@ -1204,15 +1205,19 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     """FACTORY.md's rollback: downgrading the lineage to ``3f6c2a9d8e14`` and then to
     ``3f6c2a9d8e14@-1`` leaves ``825d18dd80a9`` as the one head, drops
     ``factory_mindshub_reads`` and keeps every other table. The Library tray's revision
-    ``e3005ebe55c5`` and the send records' ``b4e7d2a91c06`` come after ``3f6c2a9d8e14`` in the
-    chain, so the first downgrade also drops the tray's three tables and ``factory_send_records``.
-    The next upgrade creates each of them again with no row."""
+    ``e3005ebe55c5``, the Project extra folders' revision ``af65798f277f`` and the send records'
+    ``b4e7d2a91c06`` come after ``3f6c2a9d8e14`` in the chain, so the first downgrade also drops the
+    tray's three tables, ``factory_project_extra_folders`` and ``factory_send_records``. The next
+    upgrade creates each of them again with no row."""
     from alembic import command
     from sqlalchemy import inspect
 
     from cowork.factory.connection_rules import migration_engine
 
-    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records"}
+    later_tables = {
+        "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
+        "factory_send_records",
+    }
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1221,7 +1226,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             config.attributes["connection"] = connection
             head_tables = set(inspect(connection).get_table_names())
             assert "factory_mindshub_reads" in head_tables
-            assert tray_tables <= head_tables
+            assert later_tables <= head_tables
 
             command.downgrade(config, "3f6c2a9d8e14")
             assert lineage.factory_heads(connection=connection) == ("3f6c2a9d8e14",)
@@ -1230,14 +1235,14 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
                 "factory_mindshub_reads", "factory_project_worktree_folders",
-            } - tray_tables
+            } - later_tables
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
             assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
             assert set(inspect(connection).get_table_names()) == head_tables
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_mindshub_reads").scalar() == 0
-            for table in sorted(tray_tables):
+            for table in sorted(later_tables):
                 assert connection.exec_driver_sql(f"SELECT COUNT(*) FROM {table}").scalar() == 0
     finally:
         engine.dispose()
@@ -1246,15 +1251,18 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables(factory_home):
     """FACTORY.md's rollback of the cost lines: downgrading the lineage to ``91ce472d89ce``, the
     revision below them, leaves it as the one head and drops ``factory_work_item_rollups.cost_line``.
-    The Library tray's revisions and the send records' sit above the cost lines, so the same downgrade
-    drops the tray's three tables and ``factory_send_records``. The next upgrade adds the column and
-    creates each table again with no row."""
+    The Library tray's revisions, the Project extra folders' revision and the send records' sit above the
+    cost lines, so the same downgrade drops the tray's three tables, ``factory_project_extra_folders`` and
+    ``factory_send_records``. The next upgrade adds the column and creates each table again with no row."""
     from alembic import command
     from sqlalchemy import inspect
 
     from cowork.factory.connection_rules import migration_engine
 
-    tray_tables = {"library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records"}
+    tray_tables = {
+        "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
+        "factory_send_records",
+    }
     engine = migration_engine(db_uri=factory_home.db_uri)
 
     def rollup_columns(connection) -> set[str]:
@@ -1338,9 +1346,10 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
                 "library_tray_sends",
             )}
-            # The worktree folders' and the send records' revisions sit above the note count's.
+            # The worktree folders', Project extra folders' and send records' revisions sit above the tray's,
+            # so the same downgrade drops their tables.
             assert set(inspect(connection).get_table_names()) == tables - {
-                "factory_project_worktree_folders", "factory_send_records",
+                "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
             }
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
@@ -1369,7 +1378,8 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
             )
             with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
                 command.downgrade(config, "9983229dba77")
-            # The send records' revision above it goes down first, and the refused step stays.
+            # The send records' and Project extra folders' revisions sit above the worktree folders', so they
+            # downgrade before the refusal, and the refused step stays.
             assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
     finally:

@@ -84,6 +84,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.records import (
     latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
 )
@@ -403,7 +404,7 @@ def _withdraw_ended_recovery(*, session: Session, launch: FactoryEventRow) -> li
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    memory_md: str,
+    memory_md: str, extra_folders: list[str],
 ) -> tuple[RelaunchAnswer, list[str]]:
     """The relaunch's write, and the asks it withdrew."""
     launch, active = _owned_newest_launch(
@@ -474,7 +475,7 @@ def _relaunch_in_transaction(
             item=item, flow_agent=started.flow_agent, harness="claude_code",
             part_label=launch_part_label(session=session, session_id=session_id),
         ), memory_md),
-        tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
+        extra_folders=extra_folders, tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
         sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
     if codex:
@@ -515,9 +516,12 @@ def relaunch(
     what desktop main needs to start it. A refusal raises ``RelaunchRefused``
     or ``LaunchSequenceError`` and writes nothing.
 
-    The shim and the memory are prepared before the write, as the go check
-    prepares them. The memory comes from the launch's project, since End
-    agent can clear the go's ``launch_session_id``. A write that ends past
+    The shim, the memory and the Project's extra folders are prepared before
+    the write, as the go check prepares them. The memory and the folders come
+    from the launch's project, since End agent can clear the go's
+    ``launch_session_id``. The folders are the list as it stands now, minus
+    the tab's own folders, and one that fails its check raises
+    ``ExtraFolderUnavailable`` before any write. A write that ends past
     ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503, as the go check's.
     """
     started = time.monotonic()
@@ -526,6 +530,8 @@ def relaunch(
             session=db, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
         )
         project_path = memory_project_path(session=db, project_id=launch.project_id)
+        tab = db.get(FactoryHostedTab, session_id)
+        own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
         reinstall_mcp_shim_if_missing()
     except OSError:
@@ -533,11 +539,12 @@ def relaunch(
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
     memory_md = FactoryLaunchMemory().compose(project_path=project_path)
+    extra_folders = launch_extra_folders(db_uri=db_uri, project_id=launch.project_id, besides=own_folders)
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
             answer, withdrawn = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                memory_md=memory_md,
+                memory_md=memory_md, extra_folders=extra_folders,
             )
             # Raised inside the write, so it rolls back.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
