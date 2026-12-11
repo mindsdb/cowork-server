@@ -136,7 +136,8 @@ async def test_autopilot_still_sends_rules_profile_lines_and_replacements_to_the
     replacing = await propose(client, token, evidence="toolu_1", replaces="Run make test.")
     assert profile == replacing == rule
     # A lesson can't name one it replaces, and a global lesson stays refused.
-    assert await _lesson(client, token, replaces="Prefer green.") == "invalid_argument"
+    assert await _lesson(client, token, replaces="Prefer green.") == (
+        "invalid_argument: Only a changed rule or repository fact can replace another")
     assert await _lesson(client, token, scope="global") == "read_only_scope"
     boundary(scope, start=False)
     assert [item.text for item in _card(scope).rules] == ["Use purple.", "Likes purple.", FACT]
