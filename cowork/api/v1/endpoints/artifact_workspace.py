@@ -576,6 +576,7 @@ async def _sync_live_artifact(
         PageNotPublishable,
         PublishOwnedByOtherUser,
         PublishTooLarge,
+        PublishUrlMissing,
         ShareOrgRequired,
         WebsiteRefused,
         desktop_publish_credential,
@@ -655,6 +656,10 @@ async def _sync_live_artifact(
     except PublishTooLarge:
         # Repeats on every save until the artifact shrinks, so no traceback.
         logger.warning("Could not synchronize live artifact %s: it is too large to publish", folder)
+        return False
+    except PublishUrlMissing:
+        # A self-hosted server with no publisher: repeats on every save until one is set, so no traceback.
+        logger.warning("Could not synchronize live artifact %s: no publish URL is set", folder)
         return False
     except PageNotPublishable:
         # Repeats on every save until the file changes, so no traceback.
