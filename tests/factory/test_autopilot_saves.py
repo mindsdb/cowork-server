@@ -3,6 +3,7 @@ their source and no card. Every rule, profile line and replacement still waits f
 
 import json
 from datetime import datetime
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -264,6 +265,42 @@ async def test_an_automatic_save_blocks_undo_of_an_earlier_card(agent, mode, mon
         undone = await api.post(f"/api/v1/factory/asks/{pending['ask_id']}/undo", headers=WINDOW)
     assert undone.status_code == 409
     assert _project_lessons(factory_home).read_text() == f"- {LESSON}\n- Prefer owls.\n"
+
+
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_memories_list_and_remove_automatic_lessons(agent, mode, factory_home, handoff_held):
+    scope, token, client = agent
+    boundary(scope, start=True)
+    assert await _lesson(client, token) == {"state": "saved"}
+    path = _project_lessons(factory_home)
+    path.write_text(f"- {LESSON}\n- Added by hand.\n")
+    route = "/api/v1/factory/memory/repositories"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8769") as api:
+        body = (await api.get(route, headers=WINDOW)).json()
+        assert body["repositories"] == []
+        project, = body["projects"]
+        assert (project["project_id"], project["version"]) == (scope.project_id, 2)
+        lesson, = project["lessons"]
+        assert lesson["id"] == fact_id(LESSON) and lesson["text"] == LESSON
+        assert {key: value for key, value in lesson["source"].items() if key != "at"} == {
+            "agent": "build-caller", "work_item_id": scope.work_item_id, "work_item_title": "Teach the facts",
+            "session_id": "caller", "command": None, "saved_by": "automatically",
+        }
+
+        for refused in ({"fact_id": fact_id(LESSON)},
+                        {"key": SERVER, "project_id": scope.project_id, "fact_id": fact_id(LESSON)},
+                        {"project_id": "General", "fact_id": fact_id(LESSON)}):
+            assert (await api.post(route + "/remove", headers=WINDOW, json=refused)).status_code == 422, refused
+        for unknown in ({"project_id": str(uuid4()), "fact_id": fact_id(LESSON)},
+                        {"project_id": scope.project_id, "fact_id": fact_id("Never saved.")}):
+            assert (await api.post(route + "/remove", headers=WINDOW, json=unknown)).status_code == 404, unknown
+        removed = await api.post(route + "/remove", headers=WINDOW,
+                                 json={"project_id": scope.project_id, "fact_id": fact_id(LESSON)})
+        assert removed.status_code == 200 and removed.json() == {"version": 4}
+        assert path.read_text() == "- Added by hand.\n"
+        assert (await api.get(route, headers=WINDOW)).json() == {"repositories": [], "projects": []}
+    with read_transaction(db_uri=scope.db_uri) as db:
+        assert db.get(MemoryRepositoryFact, (scope.project_id, fact_id(LESSON))) is None
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
