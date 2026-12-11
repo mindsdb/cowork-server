@@ -63,7 +63,7 @@ def test_the_version_answers_with_the_token(auth_on, checkout):
     assert response.status_code == 200
     assert response.json() == {"factory_api_version": FACTORY_API_VERSION, "rule_cards": True, "branch": "factory-m0", "commit": COMMIT}
     assert FactoryVersion.model_validate(response.json()) == FactoryVersion(
-        factory_api_version=39, branch="factory-m0", commit=COMMIT
+        factory_api_version=42, branch="factory-m0", commit=COMMIT
     )
 
 
