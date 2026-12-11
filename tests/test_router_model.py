@@ -62,8 +62,10 @@ def _fetch(monkeypatch, by_query) -> tuple[providers.MindsModelListing, list[str
 @pytest.fixture(autouse=True)
 def empty_listing_cache():
     providers._minds_models_cache.clear()
+    providers._router_display.clear()
     yield
     providers._minds_models_cache.clear()
+    providers._router_display.clear()
 
 
 # ── The listing ───────────────────────────────────────────────────────
@@ -496,6 +498,8 @@ def test_a_failed_router_fetch_keeps_the_stored_routers(session, monkeypatch, fa
     assert payload["recommendedModels"]["minds-cloud"] == [AIR, AUTO]
     assert payload["routerModels"] == [AUTO]
     assert payload["modelEnabled"][AUTO] is True
+    # Shown as the last router fetch named it.
+    assert (payload["modelLabels"][AUTO], payload["modelProviders"][AUTO]) == ("Auto", "mindshub")
     stored = SettingService(session, LOCAL_SCOPE).load()
     assert json.loads(stored.minds_model_enabled) == {AIR: True, AUTO: True}
     assert json.loads(stored.minds_router_models) == [AUTO]

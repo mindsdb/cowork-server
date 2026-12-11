@@ -434,6 +434,13 @@ ROUTER_KIND = "router"
 _ROUTER_MODELS_TIMEOUT_S = 4.0
 # How long the listing waits for the router fetch once the chat and image fetches are done.
 _ROUTER_MODELS_GRACE_S = 0.5
+# Label and provider of each router a router fetch last named, so a carried one still shows "Auto".
+_router_display: dict[str, dict[str, str]] = {}
+
+
+def router_display(model_id: str) -> dict[str, str]:
+    """The ``label`` and ``provider`` a router fetch last gave ``model_id``, or {}."""
+    return _router_display.get(model_id, {})
 
 # The listing's ``disabled_reason`` for a model an admin's model rule restricts
 # for the caller. Unlike the billing reasons, it is true for the caller alone
@@ -966,6 +973,10 @@ async def fetch_minds_models(
         # embedding rows) is cached as a failure like the ones above, and the
         # picker falls back the same way, so it is logged as one.
         return _failed(reason="no_chat_models", listing=listing)
+    if router_rows is not None:
+        for mid in router_models:
+            shown = {"label": labels.get(mid), "provider": providers.get(mid)}
+            _router_display[mid] = {k: v for k, v in shown.items() if v}
     if router_failure is not None:
         # Routers become unknown, not absent: the stored ones are carried forward.
         logger.warning(

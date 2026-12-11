@@ -57,6 +57,7 @@ from cowork.services.providers import (
     model_value_rejection,
     ping_providers,
     resolve_stored_key,
+    router_display,
     validate_provider as validate_provider_svc,
     warm_enabled_model_map,
     zdr_blocked_ids,
@@ -1103,6 +1104,13 @@ async def recommended_models(
         if live:
             router_models = [r for r in listing.router_models if r not in hidden_routers] + carried_routers
             model_enabled.update(dict.fromkeys(carried_routers, True))
+            # A carried router keeps the label the last router fetch gave it ("Auto").
+            for r in carried_routers:
+                shown = router_display(r)
+                if "label" in shown:
+                    model_labels.setdefault(r, shown["label"])
+                if "provider" in shown:
+                    model_providers.setdefault(r, shown["provider"])
         if not live:
             # The listing failed: it timed out, answered an error, or listed no
             # chat model, which fetch_minds_models caches as a failure. Show the
