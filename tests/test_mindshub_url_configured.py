@@ -2,14 +2,18 @@
 the default MindsHub host never counts there."""
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 from anton.config.settings import AntonSettings
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
+from starlette.requests import Request
 
 import cowork.models.setting  # noqa: F401  (registers the settings table)
+from cowork.api.v1.endpoints import coding, coding_runtime
+from cowork.coding.engines.base import EngineCredentials
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import Provider, UserSettings, mindshub_url_configured
 from cowork.handlers.jev_route import gate_mode
@@ -142,3 +146,27 @@ def test_self_hosted_with_no_minds_url_asks_for_decisions_without_a_mindshub_key
     )
     assert decisions_for(anton, _mindshub_roles_and_nothing_else()) is NO_DECISIONS
     assert seen == [("", "")]
+
+
+def test_self_hosted_with_no_minds_url_gives_code_mode_no_mindshub_key_or_url(self_hosted):
+    assert coding._credentials(_mindshub_roles_and_nothing_else()) == EngineCredentials(minds_url="", minds_api_key="")
+
+
+def test_self_hosted_with_minds_url_set_gives_code_mode_its_mindshub_key_and_url(self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    credentials = coding._credentials(_mindshub_roles_and_nothing_else())
+    assert credentials == EngineCredentials(minds_url="https://hub.example.com/v1", minds_api_key="mdb_x")
+
+
+def test_self_hosted_with_no_minds_url_gives_the_runtime_inference_proxy_no_mindshub_key(self_hosted, monkeypatch):
+    sent = []
+
+    async def proxy_inference(request, path, credentials):
+        sent.append(credentials)
+
+    monkeypatch.setattr(coding_runtime, "_control", lambda: SimpleNamespace(authenticate_run_token=lambda *_args: None))
+    monkeypatch.setattr(coding_runtime, "SettingService", lambda *_args: SimpleNamespace(load=_mindshub_roles_and_nothing_else))
+    monkeypatch.setattr(coding_runtime, "proxy_inference", proxy_inference)
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"authorization", b"Bearer run-token")]})
+    asyncio.run(coding_runtime.runtime_inference_proxy("computer", "run", "responses", request, scope=None, session=None))
+    assert sent == [EngineCredentials(minds_url="", minds_api_key="")]
