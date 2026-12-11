@@ -7,6 +7,7 @@ cloud, through a real ``httpx.AsyncClient`` on a mock transport.
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 
 import httpx
@@ -48,6 +49,8 @@ class _Cloud:
 
     def __init__(self):
         self.response = httpx.Response(200, json={"items": []})
+        # Bytes sent as they are, for a body the cloud compressed.
+        self.raw_body: bytes | None = None
         self.requests: list[httpx.Request] = []
         self.bodies: list[bytes] = []
 
@@ -56,7 +59,8 @@ class _Cloud:
         self.requests.append(request)
         template = self.response
         headers = {k: v for k, v in template.headers.items() if k.lower() != "content-length"}
-        return httpx.Response(template.status_code, headers=headers, content=_streamed(template.content))
+        content = template.content if self.raw_body is None else self.raw_body
+        return httpx.Response(template.status_code, headers=headers, content=_streamed(content))
 
 
 @pytest.fixture
@@ -98,6 +102,18 @@ def test_get_forwards_as_the_person_to_the_fixed_cloud(cloud):
     assert sent.headers["authorization"] == f"Bearer {SESSION}"
     # The cloud fences a session's requests by the org they expect (426 without one).
     assert sent.headers["x-cowork-expected-organization-id"] == ORG_ID
+
+
+def test_a_compressed_cloud_answer_reaches_the_app_readable(cloud):
+    body = json.dumps({"schedules": [{"id": "s1"}]}).encode()
+    cloud.response = httpx.Response(200, headers={"Content-Type": "application/json", "Content-Encoding": "gzip"})
+    cloud.raw_body = gzip.compress(body)
+
+    r = client.get("/api/v1/cloud/schedules/")
+
+    assert r.status_code == 200
+    assert "content-encoding" not in r.headers
+    assert r.json() == {"schedules": [{"id": "s1"}]}
 
 
 def test_a_token_naming_no_org_sends_no_expected_org(cloud, monkeypatch):

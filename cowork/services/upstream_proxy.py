@@ -139,7 +139,10 @@ async def forward_stream(
 
     async def body_iter() -> AsyncIterator[bytes]:
         try:
-            async for chunk in upstream.aiter_raw():
+            # Decoded, because Content-Encoding is a hop header here and never
+            # passes through: raw gzip bytes under the upstream's other headers
+            # would reach the app as an unreadable body. Still chunk by chunk.
+            async for chunk in upstream.aiter_bytes():
                 yield chunk
         finally:
             await upstream.aclose()

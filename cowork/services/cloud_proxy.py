@@ -43,13 +43,14 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from cowork.app_secret import desktop_minds_api_origin
-from cowork.build_info import session_organization_id
+from cowork.build_info import session_claims, session_organization_id
 from cowork.common.http_client import get_proxy_client
 from cowork.common.settings import runtime_credential
 from cowork.principal import HEADER_EXPECTED_ORG_ID, HEADER_ORG_RELOAD, is_session_jwt
@@ -210,8 +211,27 @@ def _refuse_cloud_401(upstream: httpx.Response) -> Response | None:
     it becomes the same 409 a missing sign-in gets.
     """
     if upstream.status_code == 401:
+        _log_refused_session(upstream)
         return _signed_out("Sign in to MindsHub again to reach your cloud.").response()
     return None
+
+
+def _log_refused_session(upstream: httpx.Response) -> None:
+    """Why the cloud may have refused the session, in what the token says about
+    itself: its issuer, client and expiry. Never the token or the person."""
+    claims = session_claims(held_session_token())
+    exp = claims.get("exp")
+    logger.warning(
+        "The cloud refused the session",
+        extra={
+            "event": "cloud_session_refused",
+            "status_code": upstream.status_code,
+            "token_issuer": claims.get("iss"),
+            "token_client": claims.get("azp"),
+            "token_expired": (exp < time.time()) if isinstance(exp, (int, float)) else None,
+            "upstream_www_authenticate": upstream.headers.get("www-authenticate"),
+        },
+    )
 
 
 async def forward_to_cloud(request: Request, path: str) -> Response:
@@ -255,5 +275,6 @@ async def call_cloud(method: str, path: str, **kwargs) -> httpx.Response:
         logger.warning("%s call failed: %s", _LABEL, exc)
         raise CloudRefused(502, "cloud_unreachable", "Can't reach MindsHub cloud right now.") from None
     if response.status_code == 401:
+        _log_refused_session(response)
         raise _signed_out("Sign in to MindsHub again to reach your cloud.")
     return response

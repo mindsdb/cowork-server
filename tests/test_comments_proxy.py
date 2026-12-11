@@ -47,7 +47,7 @@ class _FakeUpstream:
         self.status_code = status_code
         self.headers = httpx.Headers(headers or {"content-type": "text/event-stream"})
 
-    async def aiter_raw(self):
+    async def aiter_bytes(self):
         for c in [b"event: thread.created\ndata: {\"id\":\"t1\",\"version\":1}\n\n",
                   b": keepalive\n\n"]:
             yield c
