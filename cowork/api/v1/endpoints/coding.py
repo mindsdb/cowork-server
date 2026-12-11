@@ -178,10 +178,12 @@ def _settings(session: Session, scope: TenantScope):
     return SettingService(session, scope).load()
 
 
-def _credentials(settings) -> EngineCredentials:
+def _credentials(settings, scope: TenantScope | None = None) -> EngineCredentials:
     return EngineCredentials(
         minds_url=settings.minds_url,
         minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        org_id=(scope.org_id or "") if scope else "",
+        user_id=(scope.user_id or "") if scope else "",
     )
 
 
@@ -319,7 +321,7 @@ def workspace_modes(
 @router.get("/models")
 def models(session: SessionDep, scope: ScopeDep, engine_id: str = Query(default="codex", alias="engineId")):
     settings = _settings(session, scope)
-    return {"items": _call(_service().discover_models, engine_id, _credentials(settings))}
+    return {"items": _call(_service().discover_models, engine_id, _credentials(settings, scope))}
 
 
 @router.post("/runtime/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
@@ -380,7 +382,7 @@ def issue_connector_capability(run_id: str, body: ConnectorCapabilityIssueReques
 @router.api_route("/inference/{path:path}", methods=["GET", "POST"])
 async def inference_proxy(path: str, request: Request, session: SessionDep, scope: ScopeDep):
     _require_inference_client(request)
-    credentials = _credentials(_settings(session, scope))
+    credentials = _credentials(_settings(session, scope), scope)
     return await proxy_inference(request, path, credentials)
 
 
@@ -638,7 +640,7 @@ def create_session(body: SessionCreateRequest, session: SessionDep, scope: Scope
     return _call(
         _service().create_session,
         body,
-        _credentials(settings),
+        _credentials(settings, scope),
         default_engine=settings.coding_agent_engine,
         default_model=settings.coding_agent_model,
         code_skills=CodeSkillService(scope),
@@ -719,7 +721,7 @@ def extensions(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().extension_inventory,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -728,7 +730,7 @@ def platform_status(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().platform_status,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -737,7 +739,7 @@ def setup_windows_sandbox(session_id: str, session: SessionDep, scope: ScopeDep)
     return _call(
         _service().setup_windows_sandbox,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -800,7 +802,7 @@ def fork_session(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().fork_session,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -863,7 +865,7 @@ def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: 
         _service().submit_turn,
         session_id,
         body.prompt,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.attachments,
     )
 
@@ -875,7 +877,7 @@ def steer(session_id: str, body: TurnRequest):
 
 @router.post("/sessions/{session_id}/mode-turns", dependencies=[Depends(require(WindowProof))])
 def submit_mode_turn(session_id: str, body: ModeTurnRequest, session: SessionDep, scope: ScopeDep):
-    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope)))
+    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope), scope))
 
 
 @router.post("/sessions/{session_id}/queue", dependencies=[Depends(require(WindowProof))])
@@ -903,7 +905,7 @@ def run_next_queued(
     return _call(
         _service().run_next_queued,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         instruction_id=body.instruction_id if body is not None else None,
     )
 
@@ -954,7 +956,7 @@ def run_project_action(
         _service().run_project_action,
         session_id,
         body,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -1016,7 +1018,7 @@ def start_terminal_tab(
         _service().start_terminal_tab,
         session_id,
         terminal_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,
@@ -1075,7 +1077,7 @@ def start_terminal(
     return _call(
         _service().start_terminal,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,

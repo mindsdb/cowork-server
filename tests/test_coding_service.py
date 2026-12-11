@@ -1241,7 +1241,7 @@ def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatc
     runtime_event(service, run, lease_id, 3, "turn_completed", {"status": "cancelled"})
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda _session, _scope: None)
-    monkeypatch.setattr(coding, "_credentials", lambda _settings: CREDS)
+    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope=None: CREDS)
     app = FastAPI()
     app.include_router(coding.router, prefix="/api/v1/coding")
     app.dependency_overrides[require_local] = lambda: None
@@ -1272,7 +1272,7 @@ def test_queue_run_with_an_instruction_id_is_idempotent(tmp_path: Path, monkeypa
     assert [item.id for item in service.get_session(created.id).queued_instructions] == [instruction_id]
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda _session, _scope: None)
-    monkeypatch.setattr(coding, "_credentials", lambda _settings: CREDS)
+    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope=None: CREDS)
 
     def run_queued(body: QueueRunRequest | None) -> CodingSession:
         return coding.run_next_queued(created.id, session=None, scope=None, body=body)
@@ -2368,6 +2368,95 @@ def test_zdr_turns_off_codex_web_search_only_when_known_on(
 
     assert engine.configs[-1].web_search is web_search
     assert asked == [CREDS.minds_api_key]
+
+
+def _reopening_engine() -> FakeEngine:
+    """A FakeEngine whose reopened runtime is live again after a restart closed the last one."""
+    engine = FakeEngine()
+    open_session = engine.open_session
+
+    def reopen(**kwargs):
+        engine.is_closed = False
+        return open_session(**kwargs)
+
+    engine.open_session = reopen
+    return engine
+
+
+@pytest.mark.parametrize(("later", "restarted"), [("on", True), ("off", False), ("unknown", False)])
+def test_reused_codex_runtime_drops_web_search_once_zdr_is_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: str, restarted: bool,
+) -> None:
+    # A runtime opened before ZDR came on restarts without web search at the next turn, resuming its thread.
+    from dataclasses import replace
+
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    state = {"zdr": "off"}
+    asked: list[tuple[str, str, str]] = []
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        asked.append((bearer_token, org_id, user_id))
+        return ZdrState(state["zdr"])
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
+    creds = replace(CREDS, org_id="org-1", user_id="user-1")
+    repo = repository(tmp_path)
+    engine = _reopening_engine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), creds, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.update_session_config(created.id, SessionUpdateRequest(web_search=True))
+    service.submit_turn(created.id, "Second turn", creds)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].web_search is True
+    opens, closes = len(engine.configs), engine.closed
+
+    state["zdr"] = later
+    service.submit_turn(created.id, "Third turn", creds)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert asked[-1] == (CREDS.minds_api_key, "org-1", "user-1")
+    assert engine.prompts[-1] == "Third turn"
+    if restarted:
+        assert engine.closed == closes + 1
+        assert len(engine.configs) == opens + 1
+        assert engine.configs[-1].web_search is False
+        assert engine.existing_ids[-1] == "engine-session-1"
+    else:
+        assert engine.closed == closes
+        assert len(engine.configs) == opens
+
+
+def test_reused_codex_runtime_without_web_search_skips_the_zdr_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    asked: list[str] = []
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        asked.append(bearer_token)
+        return ZdrState.ON
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.submit_turn(created.id, "Second turn", CREDS)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert asked == []
+    assert engine.closed == 0
+    assert len(engine.configs) == 1
 
 
 def test_task_controls_clear_the_effort_only_on_an_explicit_null(tmp_path: Path) -> None:
