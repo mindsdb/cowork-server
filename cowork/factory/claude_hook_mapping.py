@@ -9,7 +9,7 @@ from pydantic import JsonValue
 
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.measurement_contracts import TurnOpener
 from cowork.factory.resume_effort import stop_effort_level
 
@@ -83,7 +83,7 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
         output_lengths = _response_lengths(response=response) if success else []
         tool_input = {"answer_chars": input_lengths}
         output = json.dumps({"answer_chars": output_lengths or input_lengths})
-    elif isinstance(command := payload.tool_input.get("command"), str) and displayable_command(command) is None:
+    elif isinstance(command := payload.tool_input.get("command"), str) and displayable_tool_command(command) is None:
         # A tool result or error can echo the same credential as its arguments.
         tool_input = {"command": REDACTED}
         output = REDACTED if response is not None else None
@@ -94,12 +94,14 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
             output = response
         else:
             output = json.dumps(sanitize(response), ensure_ascii=False)
-    # The stored output keeps only its first 8 KiB, so the background mark is read from the whole response here.
+    # The stored output keeps only its first 8 KiB, so the background and interrupted marks are read from the
+    # whole response here.
     background = payload.tool_input.get("run_in_background") is True or (
         isinstance(response, dict) and bool(response.get("backgroundTaskId")))
+    interrupted = isinstance(response, dict) and response.get("interrupted") is True
     return events.ToolUsedData(
         tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=payload.agent_id is not None, background=background,
+        from_agent=payload.agent_id is not None, background=background, interrupted=interrupted,
     )
 
 
