@@ -520,25 +520,79 @@ async def test_turn_sync_without_the_agents_list_does_nothing(tmp_path, monkeypa
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked=tracked)
 
 
-async def test_turn_sync_in_org_mode_skips_another_members_artifact(tmp_path, monkeypatch):
+def _org_turn(monkeypatch, tmp_path, *, owned):
     from cowork.db.scoped import TenantScope
     from cowork.services.artifact_autopublish import OwnedSlugs
 
     folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
     org = TenantScope(org_mode=True, org_id="org-1", user_id="user-1")
-    synced = []
+    asked, synced = [], []
 
-    async def not_mine(**_kw):
-        return OwnedSlugs(owned=[], not_owner=1, owner_unknown=0)
+    async def owned_slugs(**kw):
+        asked.append(kw["slugs"])
+        return OwnedSlugs(owned=list(kw["slugs"]) if owned else [], not_owner=0 if owned else 1, owner_unknown=0)
 
-    async def fake_sync(*_a, **_kw):
-        synced.append(True)
+    async def offered(_scope):
+        return True
+
+    async def credential(_scope):
+        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
+
+    async def fake_sync(scope, live_folder, **_kw):
+        synced.append(live_folder)
         return "updated"
 
-    monkeypatch.setattr("cowork.services.artifact_autopublish._owned_slugs", not_mine)
+    monkeypatch.setattr("cowork.services.artifact_autopublish._owned_slugs", owned_slugs)
+    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "publish_credential", credential)
     monkeypatch.setattr(rename, "sync_link_title", fake_sync)
+    return folder, base, org, asked, synced
+
+
+async def test_turn_sync_in_org_mode_skips_another_members_artifact(tmp_path, monkeypatch):
+    folder, base, org, asked, synced = _org_turn(monkeypatch, tmp_path, owned=False)
     await rename.sync_turn_link_titles(base, org, project_id="project-1", tracked={folder.name})
+    assert asked == [[folder.name]]
     assert synced == []
+
+
+async def test_turn_sync_in_org_mode_syncs_the_members_own_artifact(tmp_path, monkeypatch):
+    folder, base, org, asked, synced = _org_turn(monkeypatch, tmp_path, owned=True)
+    await rename.sync_turn_link_titles(base, org, project_id="project-1", tracked={folder.name})
+    assert asked == [[folder.name]]
+    assert synced == [folder]
+
+
+async def test_turn_sync_in_org_mode_without_a_project_does_nothing(tmp_path, monkeypatch):
+    folder, base, org, asked, synced = _org_turn(monkeypatch, tmp_path, owned=True)
+    await rename.sync_turn_link_titles(base, org, project_id=None, tracked={folder.name})
+    assert asked == [] and synced == []
+
+
+async def test_turn_sync_of_only_drafts_fetches_no_credential(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)  # no publish entry
+
+    async def boom(_scope):
+        raise AssertionError("a draft needs no credential")
+
+    monkeypatch.setattr(rename, "publish_credential", boom)
+    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name})
+
+
+async def test_turn_sync_without_a_title_route_fetches_no_credential(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+
+    async def not_offered(_scope):
+        return False
+
+    async def boom(_scope):
+        raise AssertionError("no credential without a title route")
+
+    monkeypatch.setattr(rename, "title_route_offered", not_offered)
+    monkeypatch.setattr(rename, "publish_credential", boom)
+    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name})
 
 
 async def test_turn_sync_goes_on_after_one_artifact_fails_and_revokes_once(tmp_path, monkeypatch):
