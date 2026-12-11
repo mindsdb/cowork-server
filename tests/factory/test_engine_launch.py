@@ -21,6 +21,7 @@ from cowork.coding import service_turns, skill_runtime
 from cowork.coding.workspace import WorkspaceManager
 from cowork.common.settings import runtime_credential, user_settings
 from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import engine_launch
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
@@ -37,6 +38,7 @@ from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction, writer_lock
 from cowork.models.project import Project
+from cowork.services.skills import SkillService
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check
 from tests.factory.test_handoff_answers import _gate
 from tests.factory import test_start_box
@@ -105,9 +107,10 @@ def test_code_writing_agent_snapshot_pins_only_its_starter_bundle(agent, own_ski
     names = starter_skill_names("small_fix", agent)
     resolution = resolver.resolve(session_id, None, factory_skill_names=names)
     [root] = map(Path, resolution.roots)
-    assert {folder.name for folder in root.iterdir()} == expected
+    assert {folder.name for folder in root.iterdir()} == expected | {"bundle.json"}
     assert {item.name for item in resolution.items} == expected
     assert all(item.version and item.content_hash and item.origin == "built_in" for item in resolution.items)
+    assert [skill.layer for skill in resolver.factory_bundle(session_id).skills] == ["built_in"] * len(names)
     packaged_file = packaged / own_skill / "SKILL.md"
     pinned = packaged_file.read_bytes()
     packaged_file.unlink()
@@ -485,6 +488,76 @@ async def test_missing_engine_starter_reopens_approval_and_allows_a_fresh_launch
         task = await asyncio.to_thread(wait_for_status, service, fresh_id, SessionStatus.completed)
         assert {item.name for item in task.resolved_skills} == {"small-fix", "start-work", "findings-format"}
         assert engine.prompts == [retried.json()["start_line"]]
+
+
+async def test_an_engine_agent_resolves_its_skills_through_the_layers(api, body, local_engine, factory_home):
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    folder = SkillService(LOCAL_SCOPE).root / "start-work"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        '---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: "start-work"\n---\n'
+        "My way to start.\n", encoding="utf-8",
+    )
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert response.status_code == 200, response.text
+        assert response.json()["plugin_skills"] == []
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    [start_work] = [item for item in task.resolved_skills if item.name == "start-work"]
+    assert (start_work.id, start_work.origin, start_work.source_name) == ("factory:start-work", "personal", "Yours")
+    copied = service.skill_runtime.snapshots / session_id / "start-work"
+    assert "My way to start." in (copied / "SKILL.md").read_text(encoding="utf-8")
+    assert (copied / "replaced" / "built-in.md").read_bytes() == (
+        skill_runtime.BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md"
+    ).read_bytes()
+    # The engine loads the user's skill as the bundle's own, and hides any other of its name.
+    assert "start-work" in engine.configs[0].factory_skill_names
+
+
+async def test_an_engine_agents_skill_that_cant_go_in_fails_its_start_and_reopens_the_go(
+    api, body, local_engine, factory_home, monkeypatch,
+):
+    """The engine resolves its bundle while it prepares the task, after the yes, so a skill of the user's that
+    can't go in fails that start as any preparation failure does: the launch fails as ``spawn_failed``, the go's
+    card opens again, and neither the task nor its snapshot stays."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    folder = SkillService(LOCAL_SCOPE).root / "start-work"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        '---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: "start-work"\n---\n'
+        "My way to start.\n", encoding="utf-8",
+    )
+    with (folder / "data.bin").open("wb") as stream:
+        stream.truncate(8 * 1024 * 1024 + 1)
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        prepared = threading.Event()
+        prepare_and_start = service._prepare_and_start
+
+        def observe_preparation(*args, **kwargs):
+            try:
+                return prepare_and_start(*args, **kwargs)
+            finally:
+                prepared.set()
+
+        monkeypatch.setattr(service, "_prepare_and_start", observe_preparation)
+        started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert started.status_code == 200, started.text
+        assert await asyncio.to_thread(prepared.wait, 60), "The launch's preparation worker did not finish"
+        opening = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+    assert opening["state"] == "open" and opening["session_id"] is None
+    assert not service.list_sessions().items and not engine.configs
+    assert not (service.skill_runtime.snapshots / session_id).exists()
+    failed = [event for event in events_after(db_uri=factory_home.db_uri, after=0)
+              if event.session_id == session_id and event.kind == "session.ended"]
+    assert [event.data.get("reason") for event in failed] == ["spawn_failed"]
 
 
 async def test_failed_launch_commit_cannot_run_unbound_and_same_go_can_retry(api, body, local_engine, factory_home, monkeypatch):

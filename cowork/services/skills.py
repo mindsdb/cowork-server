@@ -407,6 +407,12 @@ def _used_in(skill: Skill, *, project_name: str | None) -> bool:
     ``metadata.projects`` empty or naming this project."""
     if not skill.enabled or is_factory_skill(skill.metadata):
         return False
+    return reaches_project(skill, project_name=project_name)
+
+
+def reaches_project(skill: Skill, *, project_name: str | None) -> bool:
+    """Whether a skill's ``metadata.projects`` is empty or names the project
+    ``project_name``; with no project, only an empty list reaches it."""
     if not skill.projects or project_name is None:
         return not skill.projects
     if project_name in skill.projects:

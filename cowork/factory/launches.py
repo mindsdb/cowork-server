@@ -24,6 +24,7 @@ launch id. A failed coordinator launch withdraws its ask instead, since the
 coordinator's start card opens a fresh one on each Start.
 """
 
+import logging
 import sys
 import time
 from collections.abc import Collection
@@ -32,7 +33,12 @@ from typing import Literal, NamedTuple
 
 from sqlmodel import Session, col, select
 
-from cowork.common.paths import cowork_home
+from cowork.coding.project_store import CodeProjectStore
+from cowork.coding.skill_layers import SkillLayers, SkillUnavailable, bundle_plugin_skills, read_bundle
+from cowork.coding.skill_library import SkillLibraryService
+from cowork.coding.skill_runtime import SkillRuntimeResolver
+from cowork.common.paths import cowork_home, desktop_coding_root
+from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal, proposal_of
 from cowork.factory.contract import (
@@ -83,7 +89,7 @@ from cowork.factory.start_box import (
 )
 from cowork.factory.starter_skills import starter_skill_names
 from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind
-from cowork.factory.work_item_repositories import WorkItemProjectNotFound
+from cowork.factory.work_item_repositories import WorkItemProjectNotFound, local_project_in_transaction
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
     WorkItemNotFound,
@@ -93,7 +99,11 @@ from cowork.factory.work_items import (
     restore_failed_handoff,
 )
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
-from cowork.services.skills import BUILTIN_SKILLS_DIR
+from cowork.managed import managed_folder
+from cowork.services.skills import SkillService
+
+logger = logging.getLogger(__name__)
+
 
 class GoRefused(Exception):
     """The go check's no. ``detail`` is the contract's ``GoRefusal``, or
@@ -124,12 +134,78 @@ def launch_memory(*, db_uri: str, ask_id: str) -> str:
     return FactoryLaunchMemory().compose(project_path=project_path)
 
 
-def plugin_skills(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> list[PluginSkill]:
-    """Read the shipped Markdown for this agent's namespaced Claude plugin."""
-    return [
-        PluginSkill(name=name, markdown=(BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"))
-        for name in starter_skill_names(work_kind, flow_agent)
-    ]
+def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
+    """The layers above the built-in for an agent in the Cowork Project ``project_id``: the operator's managed
+    skills and, where the server serves one desktop user, that user's own skills in Cowork's Skills library, which a
+    skill's ``projects`` limits by the Project's name, as in chat. Org mode reserves the packaged slugs, so no store
+    of a user's joins there. A Project this store doesn't hold has no name, so a skill limited to Projects stays
+    out."""
+    try:
+        project_name: str | None = local_project_in_transaction(session=session, project_id=project_id).name
+    except WorkItemProjectNotFound:
+        project_name = None
+    folder = managed_folder()
+    return SkillLayers(
+        managed=folder.skill_dirs() if folder is not None else {},
+        own=None if tenant_scope_required() else SkillService(LOCAL_SCOPE),
+        project_name=project_name,
+    )
+
+
+def log_skill_unavailable(*, error: SkillUnavailable, session_id: str) -> None:
+    """Name the skill a refused launch couldn't bundle, which the refusal's code alone doesn't."""
+    logger.warning(
+        "A Factory launch was refused: a skill above the built-in can't go in its bundle",
+        extra={"event": "factory_skill_unavailable", "session_id": session_id, "skill": error.name,
+               "layer": error.layer, "error_class": type(error.__cause__).__name__},
+    )
+
+
+def hosted_skill_runtime() -> SkillRuntimeResolver:
+    """The resolver over the desktop Code store's skill snapshots, where an engine agent's bundle goes too. It is
+    built on the store's folder rather than taken from ``get_coding_service``, which would start Code mode's
+    runtimes for a Claude Code launch."""
+    root = desktop_coding_root()
+    return SkillRuntimeResolver(SkillLibraryService(root, CodeProjectStore(root)))
+
+
+def resolve_plugin_skills(
+    *, runtime: SkillRuntimeResolver, session_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
+    layers: SkillLayers,
+) -> list[PluginSkill]:
+    """Resolve the agent's skills through ``layers`` into the session's snapshot under ``runtime``, and answer its
+    Claude Code plugin skills from that snapshot. Leaves no snapshot when it raises."""
+    runtime.resolve(session_id, None, factory_skill_names=starter_skill_names(work_kind, flow_agent), factory_layers=layers)
+    try:
+        return bundle_plugin_skills(snapshot=runtime.snapshots / session_id, bundle=runtime.factory_bundle(session_id))
+    except BaseException:
+        runtime.cleanup(session_id)
+        raise
+
+
+def launch_plugin_skills(
+    *, session: Session, session_id: str, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
+) -> list[PluginSkill]:
+    """The hosted launch's plugin skills, resolved through the layers the work item's Project reads."""
+    return resolve_plugin_skills(
+        runtime=hosted_skill_runtime(), session_id=session_id, work_kind=work_kind, flow_agent=flow_agent,
+        layers=factory_skill_layers(session=session, project_id=project_id),
+    )
+
+
+def relaunch_plugin_skills(
+    *, session: Session, session_id: str, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
+) -> list[PluginSkill]:
+    """The plugin skills the agent launched with, from the session's snapshot, whatever changed in its layers since.
+    A session that launched before bundles has none, and resolves its layers now."""
+    snapshot = hosted_skill_runtime().snapshots / session_id
+    try:
+        bundle = read_bundle(snapshot)
+    except FileNotFoundError:
+        return launch_plugin_skills(
+            session=session, session_id=session_id, project_id=project_id, work_kind=work_kind, flow_agent=flow_agent,
+        )
+    return bundle_plugin_skills(snapshot=snapshot, bundle=bundle)
 
 
 def reinstall_mcp_shim_if_missing() -> None:
@@ -472,18 +548,26 @@ def use_go_in_transaction(
             item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
             part_label=proposal.part_label if proposal is not None else None,
         ), memory_md)
+    locked = sideload_locked(session=session, user_id=row.user_id)
+    # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here. They resolve last, so a yes
+    # holds their snapshot by the time ``use_go`` can roll the write back.
+    plugin_skills: list[PluginSkill] = []
+    if pick.harness == "claude_code":
+        try:
+            plugin_skills = launch_plugin_skills(
+                session=session, session_id=request.session_id, project_id=row.project_id,
+                work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
+            )
+        except SkillUnavailable as error:
+            # Raised inside the write, so the go stays unused for a click once the skill is fixed.
+            log_skill_unavailable(error=error, session_id=request.session_id)
+            raise GoRefused(status_code=409, detail="skill_unavailable") from error
     return GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
-        memory_md=memory_md,
-        # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here.
-        plugin_skills=(
-            plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)
-            if pick.harness == "claude_code" else []
-        ),
-        sideload_locked=sideload_locked(session=session, user_id=row.user_id),
+        memory_md=memory_md, plugin_skills=plugin_skills, sideload_locked=locked,
     )
 
 
@@ -523,12 +607,19 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
-    with writer_lock(db_uri=db_uri):
-        with write_transaction(db_uri=db_uri) as db:
-            answer = use_go_in_transaction(session=db, request=request, memory_md=memory_md)
-            # Raised inside the write, so it rolls back.
-            if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
-                raise GoRefused(status_code=503, detail="go_check_late")
+    answer: GoCheckAnswer | CommittedRefusal | None = None
+    try:
+        with writer_lock(db_uri=db_uri):
+            with write_transaction(db_uri=db_uri) as db:
+                answer = use_go_in_transaction(session=db, request=request, memory_md=memory_md)
+                # Raised inside the write, so it rolls back.
+                if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
+                    raise GoRefused(status_code=503, detail="go_check_late")
+    except BaseException:
+        # The yes rolled back, so no launch holds the skill snapshot it resolved.
+        if isinstance(answer, GoCheckAnswer):
+            hosted_skill_runtime().cleanup(request.session_id)
+        raise
     notifier_for(db_uri=db_uri).publish()
     if not isinstance(answer, GoCheckAnswer):
         raise GoRefused(status_code=409, detail=answer)

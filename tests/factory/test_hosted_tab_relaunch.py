@@ -7,7 +7,9 @@ Each refusal is checked on the store: a refused relaunch records no launch.
 
 import json
 import logging
+import shutil
 from dataclasses import dataclass
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -15,7 +17,9 @@ import pytest
 from sqlmodel import select
 
 from cowork import capability_tokens as caps
+from cowork.coding.skill_layers import read_bundle
 from cowork.factory import events as ev
+from cowork.factory import records_delete as records_delete_module
 from cowork.factory import relaunch as relaunch_module
 from cowork.factory.ask_broker import RELAUNCH_WITHDRAW_REASON, get_ask_broker
 from cowork.factory.ask_records import Ask, Grant
@@ -35,7 +39,7 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.hooks import create_hook_app
-from cowork.factory.launches import BUILTIN_SKILLS_DIR, plugin_skills
+from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.library import write_page
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.records import LibraryUpdateSessionRecord, launch_pick, read_session_record
@@ -43,12 +47,14 @@ from cowork.factory.records_delete import delete_agent_records, delete_all_recor
 from cowork.factory.session_launches import active_launch_named
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.starter_skills import starter_skill_names
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory.test_factory_mcp import kept_versions, library_call
 from tests.factory.test_launch_go import (  # noqa: F401
-    DESKTOP, HARNESS_VERSION, OWNER, PICK, START_HEADERS, WINDOW, Store, _client, _start_request, check, launches_of,
-    plant_memory, recorded_go, start_work_frame, store,
+    DESKTOP, HARNESS_VERSION, OWNER, PICK, START_HEADERS, WINDOW, Store, _client, _start_request, _your_start_work,
+    check, launches_of, plant_memory, recorded_go, start_work_frame, store,
 )
 
 PID = 4242
@@ -190,6 +196,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "permission_pick": "default", "permission_mode": None, "conversation_empty": False, "memory_md": answer["memory_md"],
             "plugin_skills": [{
                 "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
+                "files": [],
             } for name in ("start-work", "findings-format")],
             "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
             "pick_hint": None,
@@ -611,8 +618,46 @@ async def test_a_relaunch_copies_the_attempt_so_a_later_redo_counts_on(store):
     # The skills follow the work item's kind and the agent's role, as at the go.
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
     assert response.json()["plugin_skills"] == [
-        skill.model_dump() for skill in plugin_skills(work_kind=item.work_kind, flow_agent="build")
+        {"name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"), "files": []}
+        for name in starter_skill_names(item.work_kind, "build")
     ]
+
+
+@pytest.mark.parametrize("snapshot_kept", [True, False])
+async def test_a_relaunch_brings_back_the_skills_the_agent_launched_with(store, snapshot_kept):
+    """The agent's skills stay as they were at its go, though the user edits theirs. A session that launched before
+    bundles has no snapshot, so its relaunch resolves the layers then."""
+    folder = _your_start_work()
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        document = folder / "SKILL.md"
+        document.write_text(document.read_text(encoding="utf-8").replace("My way", "My newer way"), encoding="utf-8")
+        snapshot = hosted_skill_runtime().snapshots / agent.session_id
+        if not snapshot_kept:
+            shutil.rmtree(snapshot)
+        await exited(client=client, agent=agent, quitting=True)
+        response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert response.status_code == 200, response.text
+    start_work = response.json()["plugin_skills"][0]
+    assert ("My way to start." if snapshot_kept else "My newer way to start.") in start_work["markdown"]
+    assert [file["path"] for file in start_work["files"]] == ["references/checklist.md", "replaced/built-in.md"]
+    assert read_bundle(snapshot).skills[0].layer == "yours"
+
+
+async def test_a_relaunch_that_resolves_afresh_refuses_a_skill_that_cant_go_in_and_records_nothing(store):
+    folder = _your_start_work()
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        snapshot = hosted_skill_runtime().snapshots / agent.session_id
+        shutil.rmtree(snapshot)
+        with (folder / "data.bin").open("wb") as stream:
+            stream.truncate(8 * 1024 * 1024 + 1)
+        await exited(client=client, agent=agent, quitting=True)
+        before = launches_of(store)
+        response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+    assert launches_of(store) == before
+    assert not snapshot.exists()
 
 
 @pytest.mark.parametrize(("intent", "quitting"), [("restore", True), ("resume", False)])
@@ -988,6 +1033,8 @@ async def test_a_resume_after_a_stopped_agents_row_delete_resumes_its_conversati
         await stop_now(client=client, agent=agent)
         await exited(client=client, agent=agent, quitting=True)
         delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id=agent.session_id)
+        # The open launch keeps the skills the agent resumes with.
+        assert read_bundle(hosted_skill_runtime().snapshots / agent.session_id).skills
         response = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
     assert response.status_code == 200, response.text
     assert (response.json()["conversation_empty"], response.json()["harness_session_id"]) == (
@@ -1023,7 +1070,7 @@ async def test_a_model_picked_before_delete_all_is_resumed_until_a_turn_runs_on_
     )
 
 
-async def test_a_row_delete_of_a_crashed_agent_takes_its_resume_with_its_launch(store):
+async def test_a_row_delete_of_a_crashed_agent_takes_its_resume_with_its_launch(store, monkeypatch, tmp_path):
     """A process that exits alone closes its launch, so the row's Delete
     records removes the launch a Resume relaunches. The row then offers no
     Resume, and a Resume names the intent's own refusal."""
@@ -1031,9 +1078,16 @@ async def test_a_row_delete_of_a_crashed_agent_takes_its_resume_with_its_launch(
         agent = await launched(client=client, store=store, turns=2)
         await exited(client=client, agent=agent, quitting=False, exit_code=137)
         assert projection(store=store, session_id=agent.session_id).action_code == "resume"
+        snapshot = hosted_skill_runtime().snapshots / agent.session_id
+        assert snapshot.is_dir()
+        # A coding service on another folder runs too, and the snapshot still goes from the go's own folder.
+        other_service = SimpleNamespace(store=SimpleNamespace(root=tmp_path / "another-code-store"))
+        monkeypatch.setattr(records_delete_module, "running_coding_service", lambda: other_service)
         delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id=agent.session_id)
         row = projection(store=store, session_id=agent.session_id)
         assert (row.state, row.records_deleted, row.action_code) == ("failed", True, None)
+        # No relaunch can use the agent's skills now.
+        assert not snapshot.exists()
         for intent, refusal in (("resume", "not_resumable"), ("reopen", "not_reopenable")):
             refused = await relaunch(client=client, session_id=agent.session_id, intent=intent, seq=agent.launch_seq)
             assert (refused.status_code, refused.json()) == (409, {"detail": refusal})

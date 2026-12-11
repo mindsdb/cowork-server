@@ -750,6 +750,29 @@ def test_personal_skill_discovery_follows_visible_directory_aliases_once(tmp_pat
     assert policy.hidden == set(paths)
 
 
+@pytest.mark.parametrize("bundled", [True, False])
+def test_a_factory_task_hides_each_other_skill_that_shares_a_bundled_name(tmp_path: Path, bundled: bool) -> None:
+    snapshot = tmp_path / "snapshot" / "review-own-pr" / "SKILL.md"
+    user_root = tmp_path / "codex" / "skills"
+    same_name = user_root / "my-review" / "SKILL.md"
+    other = user_root / "my-notes" / "SKILL.md"
+    for path, name in ((snapshot, "review-own-pr"), (same_name, "Review-Own-PR"), (other, "my-notes")):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: {name}\ndescription: A skill.\n---\nInstructions.", encoding="utf-8")
+    # A Code New task has no bundle, so a skill of a Factory name is the user's to load.
+    policy = codex_skills.NativeSkillPolicy(
+        user_root.parent, tmp_path / "task", tmp_path, frozenset({snapshot.resolve()}),
+        bundled_names=frozenset({"review-own-pr"} if bundled else ()),
+    )
+    client = Mock()
+    client.request.return_value = SimpleNamespace(data=[SimpleNamespace(skills=[
+        _codex_skill("review-own-pr", snapshot, "user"), _codex_skill("Review-Own-PR", same_name, "user"),
+        _codex_skill("my-notes", other, "user"),
+    ])])
+    policy.refresh(client)
+    assert policy.hidden == ({same_name} if bundled else set())
+
+
 def test_nested_codex_error_maps_to_safe_text() -> None:
     event = codex_events.map_codex_notification(
         "error",

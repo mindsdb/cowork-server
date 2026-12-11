@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.factory.work_item_contracts import FlowAgent
@@ -666,6 +666,9 @@ GoRefusal = Literal[
     # 409: the user's coordinator for the project is open. Two coordinator
     # starts recorded before the first one launched reach it at the second go.
     "coordinator_running",
+    # 409: a skill above the built-in that holds one of the agent's names
+    # can't go in the bundle: it is over the snapshot limit or can't be read.
+    "skill_unavailable",
 ]
 
 #: The ``detail`` of a Start's 422 refusals for the Library page it names as
@@ -812,15 +815,65 @@ PluginSkillName = Annotated[str, StringConstraints(pattern=PLUGIN_SKILL_NAME_PAT
 #: src/shared/factory-contract.ts.
 PLUGIN_SKILLS_MAX = 32
 
+#: The most files one plugin skill carries beside its ``SKILL.md``. Desktop
+#: main refuses an answer with more. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+PLUGIN_SKILL_FILES_MAX = 256
+
+#: The longest path of one plugin skill file, in characters. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+PLUGIN_SKILL_FILE_PATH_MAX = 512
+
+
+def plugin_skill_file_path_key(path: str) -> str:
+    """The one key two plugin skill file paths share when a case-insensitive
+    disk would write them to one file. Mirrored by cowork's
+    ``pluginSkillFilePathKey`` in src/shared/factory-contract.ts; unlike
+    ``str.casefold``, it folds the dotless ``ı`` to ``i`` as that key does."""
+    return path.lower().upper().lower()
+
+
+class PluginSkillFile(BaseModel):
+    """One file of a plugin skill's folder other than its ``SKILL.md``:
+    desktop main writes ``text`` to ``plugin/skills/<name>/<path>``. Mirrored
+    in cowork's src/shared/factory-contract.ts, whose desktop main refuses the
+    same paths again before it writes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: A relative POSIX path inside the skill's folder.
+    path: str = Field(min_length=1, max_length=PLUGIN_SKILL_FILE_PATH_MAX)
+    text: str
+
+    @field_validator("path")
+    @classmethod
+    def _relative_path_inside_the_folder(cls, path: str) -> str:
+        if path.startswith("/") or "\\" in path or "\0" in path:
+            raise ValueError("a plugin skill file's path is relative, with forward slashes and no NUL")
+        if any(segment in ("", ".", "..") for segment in path.split("/")):
+            raise ValueError("a plugin skill file's path has no empty, '.' or '..' segment")
+        if plugin_skill_file_path_key(path) == "skill.md":
+            raise ValueError("a plugin skill's SKILL.md travels as its markdown")
+        return path
+
 
 class PluginSkill(BaseModel):
     """One skill the sidecar packages for every hosted session's ``plugin/``:
-    desktop main writes ``markdown`` to ``plugin/skills/<name>/SKILL.md``."""
+    desktop main writes ``markdown`` to ``plugin/skills/<name>/SKILL.md`` and
+    each of ``files`` beside it."""
 
     model_config = ConfigDict(frozen=True)
 
     name: PluginSkillName
     markdown: str
+    files: list[PluginSkillFile] = Field(default_factory=list, max_length=PLUGIN_SKILL_FILES_MAX)
+
+    @model_validator(mode="after")
+    def _one_file_per_path(self) -> Self:
+        paths = [plugin_skill_file_path_key(file.path) for file in self.files]
+        if len(set(paths)) != len(paths):
+            raise ValueError("two plugin skill files share a path, ignoring case")
+        return self
 
 
 class GoCheckAnswer(BaseModel):
@@ -854,7 +907,9 @@ class GoCheckAnswer(BaseModel):
     start_line: str
     #: ``memory.md``'s text, composed by the sidecar.
     memory_md: str
-    #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
+    #: The skills the session's ``plugin/`` holds: for each of the agent's
+    #: skill names, the winner of its layers, with the built-in it replaced
+    #: as ``replaced/built-in.md`` (``cowork.coding.skill_layers``).
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     #: True when the last managed settings the user received whole turn on
     #: Claude Code's ``disableSideloadFlags``, which makes it exit on
@@ -1026,6 +1081,10 @@ RelaunchRefusal = Literal[
     "conversation_unknown",
     # 503: the shim the session's ``mcp.json`` starts can't be repaired.
     "mcp_shim_unavailable",
+    # 409: the session launched with no bundle, and a skill above the built-in
+    # that holds one of the agent's names can't go in the one the relaunch
+    # resolves: it is over the snapshot limit or can't be read.
+    "skill_unavailable",
 ]
 
 

@@ -93,6 +93,7 @@ from cowork.coding.service import (
     desktop_coding_root,
     running_coding_service,
 )
+from cowork.coding.skill_runtime import remove_skill_snapshot
 from cowork.coding.store import CodingStore
 from cowork.common.paths import (
     O_NOFOLLOW,
@@ -451,6 +452,12 @@ class SessionDeletion(BaseModel):
     @property
     def deleted_anything(self) -> bool:
         return bool(self.deleted_rows or self.deleted_events)
+
+    def skill_snapshot_now(self, *, other_store: OtherStore | None) -> bool:
+        """A Claude Code agent's skill snapshot goes after the commit once no relaunch can use it: when the
+        delete took its closed launch, so the agent keeps none, or in a store no process serves again."""
+        never_served = other_store is not None and other_store.never_served
+        return self.harness == "claude_code" and (not self.live or never_served)
 
     def engine_files_now(self, *, other_store: OtherStore | None) -> bool:
         """A Codex · MindsHub agent loses its Code task after the commit when nothing uses it: when it is
@@ -1368,8 +1375,8 @@ def _after_delete(
     other_store: OtherStore | None,
 ) -> None:
     """The steps after a delete's commit: the WARNING lines, the closed
-    launches' tokens, the engine files, the copies of the database and the
-    clients.
+    launches' tokens, the skill snapshots no relaunch can use, the engine
+    files, the copies of the database and the clients.
 
     The copies are the served store's backups after a delete it served
     (``_remove_backup_copies``), and another store's copies that still hold
@@ -1394,6 +1401,15 @@ def _after_delete(
         ))
         for deletion in deletions if deletion.closed_launch_seq is not None
     ]
+    # A hosted launch resolves its skills under the desktop Code store's folder
+    # (``cowork.factory.launches.hosted_skill_runtime``), whatever coding service runs.
+    hosted_root = other_store.coding_root if other_store is not None else desktop_coding_root()
+    steps.extend(
+        _Step(session_id=deletion.session_id, run=partial(
+            remove_skill_snapshot, coding_root=hosted_root, session_id=deletion.session_id,
+        ))
+        for deletion in deletions if deletion.skill_snapshot_now(other_store=other_store)
+    )
     if engine_agents:
         # One step for every engine agent of the store, so Codex starts once for all their threads and its
         # stores are scrubbed once. It logs each agent's failure with its session id.
@@ -1671,7 +1687,7 @@ def _remove_engine_files(
     *, session_id: str, code_root: CodeRoot, threads: Sequence[str], kept: frozenset[str],
 ) -> None:
     """Remove an engine agent's Code task once Codex deleted its threads: their rollout files, its
-    control-plane records and its folder.
+    control-plane records, its folder and its skill snapshot.
 
     Raises ``CodexThreadsKept`` before anything goes when Codex can't be
     shown to have deleted one of its threads (``kept``), so the folder, whose
@@ -1688,6 +1704,8 @@ def _remove_engine_files(
     if control is not None:
         control.delete_task(session_id)
     store.delete_session(session_id, missing_ok=True)
+    # The task's skill snapshot sits beside its folder, outside what the store removes.
+    remove_skill_snapshot(coding_root=code_root.root, session_id=session_id)
 
 
 def _engine_files_due(*, stored: FactorySessionRow, other_store: OtherStore | None) -> bool:

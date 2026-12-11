@@ -243,7 +243,9 @@ class CodexEngineSession:
             profile = Path(resources.enter_context(TemporaryDirectory(dir=cowork_root, prefix=".worker-codex-")))
         else:
             profile = cowork_root / "sessions" / (config.session_id or "local") / codex_home.name
-        self._skill_policy = codex_skills.NativeSkillPolicy(codex_home, profile, workspace, allowed)
+        self._skill_policy = codex_skills.NativeSkillPolicy(
+            codex_home, profile, workspace, allowed, bundled_names=frozenset(config.factory_skill_names),
+        )
         client_config = CodexConfig(
             cwd=str(workspace),
             # Codex talks only to Cowork's loopback inference proxy, with the

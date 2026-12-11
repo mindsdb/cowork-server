@@ -390,7 +390,7 @@ def test_the_launch_routes_and_codes():
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_unsupported", "go_invalid_origin",
         "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
-        "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running",
+        "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "skill_unavailable",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     assert get_args(contract.LaunchFailedReason) == (
@@ -411,6 +411,7 @@ def test_the_launch_routes_and_codes():
     assert (contract.GO_CHECK_BUDGET_SECONDS, contract.GO_CHECK_TIMEOUT_SECONDS) == (10, 15)
     assert contract.PLUGIN_SKILL_NAME_PATTERN == r"^[a-z0-9][a-z0-9-]{0,63}$"
     assert contract.PLUGIN_SKILLS_MAX == 32
+    assert (contract.PLUGIN_SKILL_FILES_MAX, contract.PLUGIN_SKILL_FILE_PATH_MAX) == (256, 512)
     assert (contract.SESSION_TOKENS_FILE, contract.MCP_TOKEN_KEY) == ("tokens.json", "mcp")
     assert contract.COWORK_MCP_SERVER == "cowork"
     assert contract.SESSION_FOLDER_ENV == "COWORK_SESSION_FOLDER"
@@ -457,7 +458,8 @@ def test_the_launch_bodies():
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md", "plugin_skills",
         "sideload_locked",
     ]
-    assert list(contract.PluginSkill.model_fields) == ["name", "markdown"]
+    assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
+    assert list(contract.PluginSkillFile.model_fields) == ["path", "text"]
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
@@ -504,6 +506,7 @@ def test_the_relaunch_routes_and_values():
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
+        "skill_unavailable",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -807,10 +810,45 @@ def test_a_go_check_ends_before_desktop_main_stops_waiting():
     assert contract.GO_CHECK_BUDGET_SECONDS < contract.GO_CHECK_TIMEOUT_SECONDS
 
 
-def test_the_packaged_skills_fit_one_answer():
-    from cowork.factory.launches import plugin_skills
+@pytest.mark.parametrize("path", [
+    "/etc/passwd", "../outside.md", "references/../../outside.md", "references\\lint.md", "nul\0.md", "a//b.md",
+    "./a.md", "a/./b.md", "a/", "SKILL.md", "skill.md", "Skill.MD", "sk\u0131ll.md", "",
+    "p" * (contract.PLUGIN_SKILL_FILE_PATH_MAX + 1),
+])
+def test_a_plugin_skill_file_stays_inside_its_folder_beside_skill_md(path):
+    with pytest.raises(ValidationError):
+        contract.PluginSkillFile(path=path, text="")
 
-    skills = plugin_skills(work_kind="small_fix", flow_agent="review")
+
+def test_a_plugin_skill_carries_its_folder_files_at_distinct_paths():
+    kept = ["references/lint.md", "references/SKILL.md", "replaced/built-in.md", ".hidden", "p" * 512]
+    skill = contract.PluginSkill(
+        name="kickoff-ticket", markdown="", files=[{"path": path, "text": ""} for path in kept],
+    )
+    assert [file.path for file in skill.files] == kept
+    # Desktop's pluginSkillFilePathKey folds the dotless \u0131 to i, which str.casefold leaves.
+    for pair in (("references/Lint.md", "references/lint.md"), ("\u0131.md", "i.md"), ("\u0130.md", "i\u0307.md")):
+        with pytest.raises(ValidationError, match="ignoring case"):
+            contract.PluginSkill(name="kickoff-ticket", markdown="", files=[{"path": path, "text": ""} for path in pair])
+    with pytest.raises(ValidationError):
+        contract.PluginSkill(name="kickoff-ticket", markdown="", files=[
+            {"path": f"f{index}.md", "text": ""} for index in range(contract.PLUGIN_SKILL_FILES_MAX + 1)
+        ])
+    assert len(contract.PluginSkill(name="kickoff-ticket", markdown="", files=[
+        {"path": f"f{index}.md", "text": ""} for index in range(contract.PLUGIN_SKILL_FILES_MAX)
+    ]).files) == contract.PLUGIN_SKILL_FILES_MAX
+
+
+def test_the_packaged_skills_fit_one_answer(tmp_path):
+    from unittest.mock import Mock
+
+    from cowork.coding.skill_layers import bundle_plugin_skills
+    from cowork.coding.skill_runtime import SkillRuntimeResolver
+    from cowork.factory.starter_skills import starter_skill_names
+
+    resolver = SkillRuntimeResolver(Mock(root=tmp_path))
+    resolver.resolve("session", None, factory_skill_names=starter_skill_names("small_fix", "review"))
+    skills = bundle_plugin_skills(snapshot=resolver.snapshots / "session", bundle=resolver.factory_bundle("session"))
     assert 0 < len(skills) <= contract.PLUGIN_SKILLS_MAX
     with pytest.raises(ValidationError):
         contract.GoCheckAnswer.model_validate({

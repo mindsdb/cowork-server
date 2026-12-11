@@ -2554,12 +2554,18 @@ def test_an_ended_engine_agent_loses_its_task_folder_and_rollout(store, factory_
     other = _engine_task(root=coding_root, session_id="other-task", thread_id="thread-2")
     control, other_control = (_control_task(root=coding_root, task_id=name) for name in ("engine-task", "other-task"))
     assert MARKED_PROMPT in control.read_text()
+    snapshots = coding_root / "skill-library" / "snapshots"
+    for name in ("engine-task", "other-task"):
+        (snapshots / name / "start-work").mkdir(parents=True)
+        (snapshots / name / "start-work" / "SKILL.md").write_text("The agent's skill.\n", encoding="utf-8")
 
     delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="engine-task")
 
     assert not (coding_root / "sessions" / "engine-task").exists()
     assert [path for path in rollouts if path.exists()] == []
     assert not control.exists()
+    # Its skill snapshot goes with its task.
+    assert not (snapshots / "engine-task").exists() and (snapshots / "other-task").exists()
     assert all(path.exists() for path in other) and (coding_root / "sessions" / "other-task").exists()
     assert other_control.exists()
     # Codex deleted the thread while the task's folder, which holds its profile, was still there.

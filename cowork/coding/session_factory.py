@@ -33,6 +33,7 @@ from cowork.coding.project_service import CodeProjectService
 from cowork.coding.project_workspaces import CommandResult, ProjectWorkspaceManager
 from cowork.coding.repository_setup import task_project
 from cowork.coding.reasoning import ModelLevels, resolve_reasoning_effort
+from cowork.coding.skill_layers import SkillLayers
 from cowork.coding.skill_models import SkillResolution
 from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.coding.store import CodingStore
@@ -102,6 +103,8 @@ class FactoryTaskWorkspace:
     #: The agent writes code, so it starts only in the Factory's prepared worktrees, in Read only too.
     #: One that writes none reads in build mode and keeps its Read only setting.
     writes_code: bool = False
+    #: What each of ``skill_names`` resolves through above its built-in; the built-in alone by default.
+    skill_layers: SkillLayers = SkillLayers()
 
     def uses_managed_folders(self) -> bool:
         from cowork.factory.worktrees import managed_engine_workspace_paths
@@ -554,6 +557,7 @@ class CodingSessionFactory:
                 preparation = pending.factory_workspace.preparation(project=pending.project)
                 skill_resolution = self.skills.resolve(
                     session_id, preparation.project, factory_skill_names=pending.factory_workspace.skill_names,
+                    factory_layers=pending.factory_workspace.skill_layers,
                 )
             else:
                 preparation = self._prepare_local_session(

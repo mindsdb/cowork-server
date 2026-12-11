@@ -2,20 +2,58 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
-from anton.core.tools.skill_format import normalize_name, parse_skill_dir
+from anton.core.tools.skill_format import normalize_name
 
 from cowork.coding.contracts import CodingSession, ResolvedSkill
 from cowork.coding.guidance_items import discover_guidance_items, factory_document, is_factory_guidance, read_guidance_text
 from cowork.coding.project_models import CodeProject
-from cowork.coding.skill_library import SkillLibraryService
+from cowork.coding.skill_layers import (
+    BUNDLE_FILE,
+    LAYER_SOURCE_NAMES,
+    REPLACED_BUILT_IN,
+    BundledSkill,
+    LayerCandidate,
+    SkillBundle,
+    SkillFrontmatterError,
+    SkillLayer,
+    SkillLayers,
+    SkillUnavailable,
+    adapt_skill_markdown,
+    inherited_metadata,
+    layer_candidates,
+    plugin_files,
+    read_bundle,
+    shipped_candidate,
+)
+from cowork.coding.skill_library import SKILL_LIBRARY_FOLDER, SkillLibraryService
 from cowork.coding.skill_models import SkillResolution
 from cowork.models.skill import is_factory_skill
-from cowork.services.skills import BUILTIN_SKILLS_DIR, CodeSkillService
+from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, CodeSkillService
 
+#: A Code store's session snapshots, under its skill library's folder (``SkillLibraryService.root``).
+SNAPSHOTS_FOLDER = "snapshots"
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 _MAX_INSTRUCTION_BYTES = 120_000
+
+#: The origin a Code task's skill list shows for each layer's winner. That list has no managed origin, and the
+#: operator's managed skills are the organization's, as a team's are.
+_RESOLVED_ORIGINS: dict[SkillLayer, Literal["team", "personal", "built_in"]] = {
+    "managed": "team", "yours": "personal", "built_in": "built_in",
+}
+
+
+class SnapshotTooLarge(ValueError):
+    """A skill past ``_MAX_SNAPSHOT_BYTES``, which no task's snapshot holds."""
+
+
+def remove_skill_snapshot(*, coding_root: Path, session_id: str) -> None:
+    """Remove a session's skill snapshot from the Code store at ``coding_root``, as
+    ``SkillRuntimeResolver.cleanup`` does, without making the store's folders."""
+    shutil.rmtree(coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / session_id, ignore_errors=True)
 
 
 def _snapshot_name(preferred_name: str, identity: str, used_names: set[str]) -> str:
@@ -54,7 +92,7 @@ class SkillRuntimeResolver:
 
     def __init__(self, library: SkillLibraryService) -> None:
         self.library = library
-        self.snapshots = library.root / "snapshots"
+        self.snapshots = library.root / SNAPSHOTS_FOLDER
         self.snapshots.mkdir(parents=True, exist_ok=True)
 
     def resolve(
@@ -64,7 +102,10 @@ class SkillRuntimeResolver:
         code_skills: CodeSkillService | None = None,
         *,
         factory_skill_names: tuple[str, ...] = (),
+        factory_layers: SkillLayers = SkillLayers(),
     ) -> SkillResolution:
+        """Write the session's snapshot and answer what it holds. Each of ``factory_skill_names`` resolves through
+        ``factory_layers`` (``cowork.coding.skill_layers``), and the snapshot then also holds the bundle's list."""
         target = self.snapshots / session_id
         staging = self.snapshots / f".{session_id}.next"
         shutil.rmtree(staging, ignore_errors=True)
@@ -76,17 +117,15 @@ class SkillRuntimeResolver:
         instruction_bytes = 0
         used_names: set[str] = set()
         try:
+            bundled: list[BundledSkill] = []
             for slug in factory_skill_names:
-                identity = f"factory:{slug}"
-                snapshot = self._copy_skill(BUILTIN_SKILLS_DIR / slug, staging, slug, identity, used_names)
-                skill = parse_skill_dir(snapshot)
-                if skill is None or skill.name != slug or not skill.metadata.get("version"):
-                    raise ValueError(f"Invalid packaged Factory skill: {slug}")
-                items.append(ResolvedSkill(
-                    id=identity, kind="skill", name=slug, description=skill.description, origin="built_in",
-                    source_name="MindsHub", source_path=slug, version=skill.metadata["version"],
-                    content_hash=self._content_hash(snapshot),
-                ))
+                skill, item = self._bundle_factory_skill(
+                    slug=slug, staging=staging, used_names=used_names, layers=factory_layers,
+                )
+                bundled.append(skill)
+                items.append(item)
+            if factory_skill_names:
+                (staging / BUNDLE_FILE).write_text(SkillBundle(skills=bundled).model_dump_json(), encoding="utf-8")
 
             if project:
                 for binding in project.skill_sources:
@@ -212,6 +251,66 @@ class SkillRuntimeResolver:
     def cleanup(self, session_id: str) -> None:
         shutil.rmtree(self.snapshots / session_id, ignore_errors=True)
 
+    def factory_bundle(self, session_id: str) -> SkillBundle:
+        """The bundle's list in the session's snapshot. Raises ``FileNotFoundError`` when it holds none
+        (``read_bundle``)."""
+        return read_bundle(self.snapshots / session_id)
+
+    def _bundle_factory_skill(
+        self, *, slug: str, staging: Path, used_names: set[str], layers: SkillLayers,
+    ) -> tuple[BundledSkill, ResolvedSkill]:
+        """Copy the winner of ``slug``'s layers into ``staging``, with the built-in it replaced beside it, and adapt
+        the copy's ``SKILL.md``. The winner's own folder is only read. Raises ``SkillUnavailable`` for a winner above
+        the built-in that is past the snapshot limit or can't be read or adapted."""
+        built_in, shipped = shipped_candidate(name=slug, folder=BUILTIN_SKILLS_DIR / slug)
+        winner, *below = layer_candidates(name=slug, layers=layers, built_in=built_in)
+        try:
+            return self._bundle_winner(
+                slug=slug, staging=staging, used_names=used_names, winner=winner, below=below, shipped=shipped,
+            )
+        except (SnapshotTooLarge, SkillFrontmatterError, OSError, UnicodeError) as error:
+            # The shipped package is ours, so its failure stays the server's error.
+            if winner.layer == "built_in":
+                raise
+            raise SkillUnavailable(name=slug, layer=winner.layer) from error
+
+    def _bundle_winner(
+        self, *, slug: str, staging: Path, used_names: set[str], winner: LayerCandidate,
+        below: Sequence[LayerCandidate], shipped: bytes,
+    ) -> tuple[BundledSkill, ResolvedSkill]:
+        identity = f"factory:{slug}"
+        snapshot = self._copy_skill(winner.folder, staging, slug, identity, used_names)
+        if winner.layer == "yours":
+            # Anton's usage counters, which the store writes beside the skill, are no file of the skill's.
+            (snapshot / BUILTIN_RUNTIME_SIDECAR).unlink(missing_ok=True)
+        if winner.layer != "built_in":
+            replaced = snapshot / REPLACED_BUILT_IN
+            if replaced.parent.exists() and not replaced.parent.is_dir():
+                # The bundle's file wins at its path, over a file of the winner's that holds the folder's name.
+                replaced.parent.unlink()
+            replaced.parent.mkdir(exist_ok=True)
+            replaced.write_bytes(shipped)
+        document = snapshot / "SKILL.md"
+        text = document.read_bytes().decode("utf-8")
+        adapted = adapt_skill_markdown(
+            text, inherit=inherited_metadata(winner=winner.metadata, below=[layer.metadata for layer in below]),
+        )
+        if adapted != text:
+            document.write_bytes(adapted.encode("utf-8"))
+        digest = self._content_hash(snapshot)
+        source_name = LAYER_SOURCE_NAMES[winner.layer]
+        bundled = BundledSkill(
+            name=slug, layer=winner.layer, source_name=source_name, version=winner.version or digest,
+            replaced=[layer.layer for layer in below], skipped_files=plugin_files(snapshot).skipped,
+            content_hash=digest,
+        )
+        item = ResolvedSkill(
+            id=identity, kind="skill", name=slug, description=winner.description,
+            origin=_RESOLVED_ORIGINS[winner.layer], source_name=source_name, source_path=slug,
+            version=bundled.version, content_hash=digest,
+        )
+        return bundled, item
+
     def _copy_skill(
         self,
         source: Path,
@@ -234,7 +333,7 @@ class SkillRuntimeResolver:
                     continue
                 total += child.stat().st_size
                 if total > _MAX_SNAPSHOT_BYTES:
-                    raise ValueError(f"Skill {preferred_name!r} is too large to include in a coding task")
+                    raise SnapshotTooLarge(f"Skill {preferred_name!r} is too large to include in a coding task")
                 output = destination / child.relative_to(source)
                 output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(child, output)
@@ -249,7 +348,7 @@ class SkillRuntimeResolver:
                 for chunk in iter(lambda: stream.read(64 * 1024), b""):
                     total += len(chunk)
                     if total > _MAX_SNAPSHOT_BYTES:
-                        raise ValueError(f"Skill {path.name!r} is too large to include in a coding task")
+                        raise SnapshotTooLarge(f"Skill {path.name!r} is too large to include in a coding task")
                     digest.update(chunk)
             return digest.hexdigest()
         root = path.resolve()
@@ -264,6 +363,6 @@ class SkillRuntimeResolver:
                 for chunk in iter(lambda: stream.read(64 * 1024), b""):
                     total += len(chunk)
                     if total > _MAX_SNAPSHOT_BYTES:
-                        raise ValueError(f"Skill {path.name!r} is too large to include in a coding task")
+                        raise SnapshotTooLarge(f"Skill {path.name!r} is too large to include in a coding task")
                     digest.update(chunk)
         return digest.hexdigest()

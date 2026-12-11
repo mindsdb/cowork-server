@@ -24,6 +24,8 @@ from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.models.skill import Skill
 from cowork.services.skills import CodeSkillService
 
+#: The skill library's folder under a Code store's root.
+SKILL_LIBRARY_FOLDER = "skill-library"
 _MAX_DOCUMENT_BYTES = 512_000
 _MAX_DOCUMENT_FILES = 100
 
@@ -38,7 +40,7 @@ class SkillLibraryService:
         git: GitRunner | None = None,
         store: SkillSourceStore | None = None,
     ) -> None:
-        self.root = root / "skill-library"
+        self.root = root / SKILL_LIBRARY_FOLDER
         self.caches = self.root / "sources"
         self.caches.mkdir(parents=True, exist_ok=True)
         self.projects = projects
