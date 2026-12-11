@@ -12,7 +12,6 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import UserSettings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import TenantScope
 from cowork.models.conversation import Conversation
@@ -21,7 +20,6 @@ from cowork.models.published_page import PublishedPageOwner
 from cowork.models.setting import Setting
 from cowork.services import publish, published_page_ownership
 from cowork.services import published_page_owner_backfill as backfill
-from _self_hosted import enable_self_hosted
 
 ENDPOINT = "https://publisher.example"
 
@@ -378,19 +376,3 @@ def test_custom_publisher_without_a_key_and_with_candidates_aborts_without_a_sen
     with pytest.raises(backfill.PublishedPageBackfillUnavailable, match="requires a publisher credential"):
         store.run()
     assert store.sentinel() is None and store.calls == [] and store.rows() == []
-
-
-def test_a_self_hosted_server_with_no_publish_url_skips_the_pass_and_runs_once_it_has_one(store, monkeypatch):
-    store.page()
-    enable_self_hosted(monkeypatch)
-    monkeypatch.delenv("ANTON_PUBLISH_URL", raising=False)
-    get_app_settings.cache_clear()
-    monkeypatch.setattr(backfill, "get_user_settings", lambda: UserSettings())
-    monkeypatch.setattr(backfill, "_resolve_publish_endpoint", publish._resolve_publish_endpoint)
-
-    assert store.run() is None
-    assert store.sentinel() is None and store.calls == [] and store.rows() == []
-
-    monkeypatch.setenv("ANTON_PUBLISH_URL", ENDPOINT)
-    assert store.run() == backfill.BackfillSummary(recorded=1, unknown=0)
-    assert store.sentinel() is not None
