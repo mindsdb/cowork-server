@@ -191,6 +191,11 @@ async def test_a_web_share_waits_on_the_card_and_saves_with_the_share_dialogs_sa
         return {"url": "https://x/r/1"}
 
     monkeypatch.setattr(aw, "save_artifact_access", save_artifact_access)
+
+    async def artifact_id(self, artifact):
+        return "ef" * 16
+
+    monkeypatch.setattr(web.WebShareBackend, "_artifact_id", artifact_id)
     scope = TenantScope(org_mode=True, org_id="org-1", user_id=ME_ID)
     tools = web.start_remote_share_tools(
         scope=scope, correlation_id=CORR, conversation_id=CONV, project_id="proj-1",
@@ -216,7 +221,7 @@ async def test_a_web_share_waits_on_the_card_and_saves_with_the_share_dialogs_sa
     assert lines[-1]["kind"] == "host_tool_result"
     assert lines[-1]["text"].startswith("Shared “Q3 report” with adam@mindsdb.com.")
     (project_ref, artifact_id, access, bearer), = saved
-    assert (project_ref, artifact_id, bearer) == ("proj-1", "q3", "tok")
+    assert (project_ref, artifact_id, bearer) == ("proj-1", "ef" * 16, "tok")
     assert access.allowed_user_ids == [BOB_ID, ADAM_ID]
 
 
@@ -233,9 +238,50 @@ async def test_a_web_save_refusal_is_the_share_dialogs_sentence(monkeypatch):
     monkeypatch.setattr(aw, "save_artifact_access", refuse)
     backend = WebShareBackend(scope=TenantScope(org_mode=True, org_id="o", user_id=ME_ID), project_id="p",
                               principal=None, bearer_token="tok")
+    backend._ids["q3"] = "ab" * 16
     plan = plan_share(_restricted(), [ADAM], {ADAM: ADAM_ID}, everyone_in_org=False, notify=True, org_mode=True)
     with pytest.raises(ShareRefused, match="You can only share with teams you belong to"):
         await backend.save("q3", _restricted(), plan)
+
+
+async def test_a_slug_is_resolved_to_the_artifacts_id_through_its_folder(monkeypatch):
+    """The Share dialog's code takes a canonical id; the agent knows slugs."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from cowork.api.v1.endpoints import artifacts as artifacts_ep
+    from cowork.db.scoped import TenantScope
+    from cowork.services import artifacts as artifacts_svc
+    from cowork.turnqueue.share_tools import WebShareBackend
+
+    project = "0" * 31 + "1"
+    source = SimpleNamespace(base="/roots/p")
+    asked: list = []
+
+    async def resolve(scope, ref, *, project_id):
+        asked.append((ref.legacy_slug, project_id))
+        return source, Path("/roots/p/q3-report-1234abcd")
+
+    monkeypatch.setattr(artifacts_ep, "resolve_artifact_for_request", resolve)
+    monkeypatch.setattr(artifacts_svc, "artifact_id_for_folder", lambda src, name: "12" * 16 if name == "q3-report-1234abcd" else "")
+    backend = WebShareBackend(scope=TenantScope(org_mode=True, org_id="o", user_id=ME_ID), project_id=project,
+                              principal=None, bearer_token="tok")
+    assert await backend._artifact_id("q3-report-1234abcd") == "12" * 16
+    assert asked == [("q3-report-1234abcd", UUID(project))]
+    # An id is used as it is, canonicalized, with no lookup.
+    assert await backend._artifact_id(str(UUID("34" * 16))) == "34" * 16
+    assert len(asked) == 1
+
+
+async def test_a_path_is_never_taken_for_an_artifact():
+    from cowork.db.scoped import TenantScope
+    from cowork.turnqueue.share_tools import WebShareBackend
+
+    backend = WebShareBackend(scope=TenantScope(org_mode=True, org_id="o", user_id=ME_ID), project_id="0" * 32,
+                              principal=None, bearer_token="tok")
+    out = await run_share_tool({"artifact": "../other/q3", "people": [ADAM]}, backend, _asker("confirmed", []))
+    assert out.startswith("Nothing was shared: no artifact '../other/q3' in this project.")
 
 
 # --- desktop ------------------------------------------------------------------

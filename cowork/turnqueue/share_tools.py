@@ -64,6 +64,40 @@ class WebShareBackend:
         self.project_id = project_id
         self.principal = principal
         self.bearer_token = bearer_token
+        self._ids: dict[str, str] = {}
+
+    async def _artifact_id(self, artifact: str) -> str:
+        """The artifact's canonical id, from the slug or id the agent passed.
+
+        The Share dialog's code takes only a canonical id (its routes parse a
+        UUID before anything else runs). A slug is resolved the way the
+        artifact delete route resolves an older client's folder name: checked
+        as one path segment, found through the review lookup in this project,
+        and its id read through the pinned folder, never by joining the slug
+        into a path."""
+        if artifact in self._ids:
+            return self._ids[artifact]
+        from functools import partial
+        from uuid import UUID
+
+        from cowork.api.v1.endpoints.artifacts import (
+            _artifact_delete_ref,
+            _artifact_folder_name,
+            resolve_artifact_for_request,
+        )
+        from cowork.db.units import run_efs
+        from cowork.services.artifacts import artifact_id_for_folder
+
+        ref = _artifact_delete_ref(artifact)
+        if ref.artifact_id is not None:
+            artifact_id = ref.artifact_id
+        else:
+            source, folder = await resolve_artifact_for_request(self.scope, ref, project_id=UUID(self.project_id))
+            artifact_id = await run_efs(
+                partial(artifact_id_for_folder, source, _artifact_folder_name(source, folder)), scope=self.scope
+            )
+        self._ids[artifact] = artifact_id
+        return artifact_id
 
     async def current(self, artifact: str) -> CurrentAccess:
         from functools import partial
@@ -75,10 +109,11 @@ class WebShareBackend:
         from cowork.services.publish import published_state
 
         try:
-            source, folder, metadata, _capabilities = await _owner_workspace(self.scope, self.project_id, artifact)
+            artifact_id = await self._artifact_id(artifact)
+            source, folder, metadata, _capabilities = await _owner_workspace(self.scope, self.project_id, artifact_id)
             state = await _read_access_state(self.scope, folder, metadata, project_id=source.project_id)
         except HTTPException as exc:
-            if exc.status_code == 404:
+            if exc.status_code in (400, 404):
                 raise ShareRefused(
                     f"no artifact {artifact!r} in this project. Use the slug list_artifacts shows."
                 ) from exc
@@ -129,7 +164,7 @@ class WebShareBackend:
 
         try:
             result = await save_artifact_access(
-                self.scope, self.project_id, artifact, plan.access,
+                self.scope, self.project_id, await self._artifact_id(artifact), plan.access,
                 principal=self.principal, bearer_token=self.bearer_token,
             )
         except ShareOrgRequired as exc:
