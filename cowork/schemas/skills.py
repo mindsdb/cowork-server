@@ -21,6 +21,27 @@ class SkillSection(StrEnum):
     ORG = "org"
 
 
+class AdaptedForm(StrEnum):
+    """How the caller's own version of a Factory built-in relates to it
+    (cowork.services.skill_adaptation)."""
+
+    # Starts from the shipped text and lists changes, so it gets the built-in's updates.
+    THIN = "thin"
+    # A full copy: a later change to the built-in reaches it only when the person takes it.
+    COPY = "copy"
+
+
+class AdaptationState(StrEnum):
+    """How the shipped text an adapted skill started from compares with the
+    one shipped now (skill_adaptation.adaptation_of)."""
+
+    UP_TO_DATE = "up_to_date"
+    # A copy whose built-in changed: the person decides whether to take the change.
+    UPDATE_AVAILABLE = "update_available"
+    # A thin version whose built-in changed: it follows the new text already.
+    SOURCE_CHANGED = "source_changed"
+
+
 class SkillCreateRequest(CamelRequest):
     label: str
     name: str | None = None
@@ -88,6 +109,29 @@ class SkillUpdateRequest(CamelRequest):
     projects: list[str] | None = None
 
 
+class SkillAdaptRequest(CamelRequest):
+    """POST /skills/{slug}/adapt: the caller's own version of the Factory
+    built-in ``slug``, under its name (cowork.services.skill_adaptation).
+    ``declarative`` is the whole body; a thin one starts with
+    skill_adaptation.THIN_HEADER."""
+
+    form: AdaptedForm
+    instructions: str = Field(alias="declarative")
+
+
+class SkillAdaptationView(CamelResponse):
+    """The caller's own version of a Factory built-in: its form, and how the
+    shipped text it started from compares with the one shipped now
+    (skill_adaptation.adaptation_of). ``adapted_from`` and ``current`` are
+    ``built-in@<fingerprint>``; ``adapted_from`` is None for a copy edited
+    before Adapt recorded one."""
+
+    form: AdaptedForm
+    state: AdaptationState
+    adapted_from: str | None
+    current: str
+
+
 class SkillEnabledForMeRequest(CamelRequest):
     """PUT /skills/{slug}/me: the caller's own on/off for one skill they
     see. Off leaves it out of their turns only; on is the default."""
@@ -139,6 +183,12 @@ class SkillResponse(CamelResponse):
     section: SkillSection = SkillSection.MINE
     can_edit: bool = False
     owner: SkillOwner = Field(default_factory=SkillOwner)
+    # The caller's own skill that replaces the Factory built-in of its name,
+    # where adapting is available.
+    adaptation: SkillAdaptationView | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Whether the caller may make their own version of this packaged Factory
+    # built-in (POST /skills/{slug}/adapt).
+    can_adapt: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class SkillListResponse(CamelResponse):

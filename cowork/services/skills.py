@@ -1016,13 +1016,15 @@ class SkillService:
             return True
         return self.viewer.sees(self.access_rule(skill, packaged=packaged))
 
-    def is_packaged_skill(self, skill: Skill) -> bool:
+    def is_packaged_skill(self, skill: Skill, *, strict: bool = False) -> bool:
         """A new Factory name may already belong to a private skill.
 
         Only the shipped file and its parsed response can take the built-in
         audience. Ignore Anton's private usage counters, as the turn payload
         does. Extra resources, links, or an unreadable package keep the
         original audience. Mutations still use the immutable slug manifest.
+        ``strict`` raises a read error of the package or the store instead,
+        for a caller that changes the skill on the answer.
         """
         if skill.name not in self.packaged_builtin_slugs:
             return False
@@ -1031,9 +1033,15 @@ class SkillService:
         if self.has_stored_factory_identity(skill.name):
             return False
         try:
-            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / skill.name)
+            # The checks above hold the name to the Factory set; basename keeps the join a path
+            # leaf that Snyk Code sees as sanitized.
+            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / os.path.basename(skill.name))
             return skill == shipped and self._matches_factory_files(skill.name, content)
-        except (OSError, ValueError):
+        except OSError:
+            if strict:
+                raise
+            return False
+        except ValueError:
             return False
 
     def has_stored_factory_identity(self, slug: str) -> bool:
