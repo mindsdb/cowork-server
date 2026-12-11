@@ -69,6 +69,7 @@ from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_pat
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.records import launch_pick
 from cowork.factory.session_launches import (
     active_agent_launch_in_transaction,
@@ -390,7 +391,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 
 def use_go_in_transaction(
-    *, session: Session, request: GoCheckRequest, memory_md: str,
+    *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits."""
@@ -477,7 +478,7 @@ def use_go_in_transaction(
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
-        memory_md=memory_md,
+        memory_md=memory_md, extra_folders=extra_folders,
         # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here.
         plugin_skills=(
             plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)
@@ -512,8 +513,10 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     (``go_changed``), closes the go's ask and leaves a coordinator proposer its
     notice.
 
-    Prepare the shim and memory first. Reading the approved bundle inside the
-    transaction keeps a failed plugin read from consuming the go.
+    Prepare the shim, the memory and the Project's extra folders first. A
+    listed folder that fails its check raises ``ExtraFolderUnavailable``
+    before any write. Reading the approved bundle inside the transaction keeps
+    a failed plugin read from consuming the go.
     """
     if request.harness not in HOSTED_HARNESSES:
         raise GoRefused(status_code=409, detail="go_unsupported")
@@ -523,9 +526,12 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
+    extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
-            answer = use_go_in_transaction(session=db, request=request, memory_md=memory_md)
+            answer = use_go_in_transaction(
+                session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
+            )
             # Raised inside the write, so it rolls back.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                 raise GoRefused(status_code=503, detail="go_check_late")
