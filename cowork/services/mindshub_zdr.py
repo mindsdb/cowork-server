@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.mindshub_teams import ZdrState, fetch_mindshub_permissions, recent_org_zdr_state
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,11 @@ async def zdr_state_for(*, scope, settings, org_bearer: str = "", turn_key: str 
     """``zdr_state`` asked as the caller: their bearer on the web, else the turn's key or the stored MindsHub key."""
     from cowork.common.settings.user_settings import Provider, provider_api_key_str
 
+    # A self-hosted server asks MindsHub only for a role that runs there; UNKNOWN only keeps Jev off.
+    if get_app_settings().deployment_kind == "self-hosted" and Provider.MINDS_CLOUD not in (
+        settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider,
+    ):
+        return ZdrState.UNKNOWN
     if scope.org_mode and org_bearer:
         bearer = org_bearer
     else:

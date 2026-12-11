@@ -7,9 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.user_settings import Provider, UserSettings
 from cowork.services import mindshub_teams, mindshub_zdr
 from cowork.services.mindshub_client import MindsHubAnswer, MindsHubReply
-from cowork.services.mindshub_zdr import ZdrState, zdr_on, zdr_on_for, zdr_state
+from cowork.services.mindshub_zdr import ZdrState, zdr_on, zdr_on_for, zdr_state, zdr_state_for
+from _self_hosted import enable_self_hosted
 
 _BROWSER = {"permitted": True, "enabled": True, "daily_bytes": 1073741824, "disabled_reason": None}
 
@@ -225,3 +228,37 @@ async def test_a_blocking_read_never_runs_on_the_event_loop(monkeypatch):
 
     monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
     assert mindshub_zdr.zdr_known_on_blocking(bearer_token="k") is False
+
+
+@pytest.fixture
+def self_hosted(monkeypatch):
+    monkeypatch.delenv("MINDS_URL", raising=False)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    enable_self_hosted(monkeypatch)
+    get_app_settings.cache_clear()
+    yield
+    get_app_settings.cache_clear()
+
+
+def _stored_key_read(settings: UserSettings) -> ZdrState:
+    scope = SimpleNamespace(org_mode=False, org_id="o", user_id="u")
+    return asyncio.run(zdr_state_for(scope=scope, settings=settings))
+
+
+def test_self_hosted_with_no_role_on_mindshub_never_reads_zdr(mindshub, self_hosted):
+    settings = UserSettings(
+        minds_api_key="mdb_x",
+        openai_base_url="http://llm.internal/v1",
+        planning_provider=Provider.OPENAI_COMPATIBLE,
+        coding_provider=Provider.OPENAI_COMPATIBLE,
+        router_provider=Provider.OPENAI_COMPATIBLE,
+    )
+    assert _stored_key_read(settings) is ZdrState.UNKNOWN
+    assert mindshub.asked == []
+
+
+def test_self_hosted_with_a_role_on_a_configured_mindshub_reads_zdr(mindshub, self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    assert _stored_key_read(settings) is ZdrState.OFF
+    assert [bearer for _path, bearer in mindshub.asked] == ["mdb_x"]
