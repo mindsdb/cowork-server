@@ -100,18 +100,37 @@ class WebShareBackend:
         return artifact_id
 
     async def current(self, artifact: str) -> CurrentAccess:
+        """Who can open it, read as its owner: the Share dialog's read, which
+        refuses anyone else."""
+        from cowork.api.v1.endpoints.artifact_workspace import _owner_workspace, _read_access_state
+
+        async def read(artifact_id: str):
+            source, folder, metadata, _capabilities = await _owner_workspace(self.scope, self.project_id, artifact_id)
+            state = await _read_access_state(self.scope, folder, metadata, project_id=source.project_id)
+            return folder, metadata, state
+
+        return await self._read(artifact, read)
+
+    async def audience(self, artifact: str) -> CurrentAccess:
+        """Who can open it, for anyone who may preview it: GET .../audience's read."""
+        from cowork.api.v1.endpoints.artifact_workspace import artifact_audience_state
+
+        async def read(artifact_id: str):
+            _source, folder, metadata, state = await artifact_audience_state(self.scope, self.project_id, artifact_id)
+            return folder, metadata, state
+
+        return await self._read(artifact, read)
+
+    async def _read(self, artifact: str, read) -> CurrentAccess:
         from functools import partial
 
         from fastapi import HTTPException
 
-        from cowork.api.v1.endpoints.artifact_workspace import _owner_workspace, _read_access_state
         from cowork.db.units import run_efs
         from cowork.services.publish import published_state
 
         try:
-            artifact_id = await self._artifact_id(artifact)
-            source, folder, metadata, _capabilities = await _owner_workspace(self.scope, self.project_id, artifact_id)
-            state = await _read_access_state(self.scope, folder, metadata, project_id=source.project_id)
+            folder, metadata, state = await read(await self._artifact_id(artifact))
         except HTTPException as exc:
             if exc.status_code in (400, 404):
                 raise ShareRefused(

@@ -96,6 +96,9 @@ class FakeBackend:
             raise ShareRefused("no artifact 'missing' in this project.")
         return self._current
 
+    async def audience(self, artifact):
+        return await self.current(artifact)
+
     async def members(self, emails):
         return {ADAM: ADAM_ID} if ADAM in emails else {}
 
@@ -146,7 +149,7 @@ async def test_notify_false_is_honoured():
 async def test_show_says_who_can_open_it_without_a_card():
     backend, shown = FakeBackend(), []
     out = await run_share_tool({"artifact": "q3", "action": "show"}, backend, _asker("confirmed", shown))
-    assert out == ("“Q3 report” can be opened by the user and bob@mindsdb.com and old@client.example. "
+    assert out == ("“Q3 report” can be opened by its owner and bob@mindsdb.com and old@client.example. "
                    "Link: https://x/r/1")
     assert shown == []
 
@@ -284,6 +287,41 @@ async def test_a_path_is_never_taken_for_an_artifact():
     assert out.startswith("Nothing was shared: no artifact '../other/q3' in this project.")
 
 
+async def test_anyone_who_may_preview_it_can_ask_who_can_see_it(monkeypatch):
+    """"Who can see this?" isn't the owner's alone: it reads the audience the
+    viewer's "Shared with" panel reads, never the Share dialog's owner read."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from cowork.api.v1.endpoints import artifact_workspace as aw
+    from cowork.db.scoped import TenantScope
+    from cowork.schemas.artifact_access import ArtifactAccessView
+    from cowork.turnqueue.share_tools import WebShareBackend
+
+    async def owner_only(*_a, **_k):
+        raise AssertionError("show must not use the owner's read")
+
+    async def audience_state(scope, project_ref, artifact_id):
+        state = ArtifactAccessView(access_mode=AccessMode.RESTRICTED, report_id="r1", org_allowed=True,
+                                   access_emails=[OUTSIDER], access_password="hunter2")
+        return None, Path("/nowhere"), SimpleNamespace(title="Q3 report"), state
+
+    monkeypatch.setattr(aw, "_owner_workspace", owner_only)
+    monkeypatch.setattr(aw, "artifact_audience_state", audience_state)
+    backend = WebShareBackend(scope=TenantScope(org_mode=True, org_id="o", user_id=BOB_ID), project_id="p",
+                              principal=None, bearer_token="tok")
+    backend._ids["q3"] = "ab" * 16
+    out = await run_share_tool({"artifact": "q3", "action": "show"}, backend, _asker("confirmed", []))
+    assert out == "“Q3 report” can be opened by its owner and pat@client.example and everyone in the organization."
+    assert "hunter2" not in out
+
+
+async def test_show_on_a_draft_says_it_isnt_shared_yet():
+    backend = FakeBackend(CurrentAccess(title="Plan", mode=None))
+    out = await run_share_tool({"artifact": "plan", "action": "show"}, backend, _asker("confirmed", []))
+    assert out == "“Plan” isn't shared yet: only its owner can open it."
+
+
 # --- desktop ------------------------------------------------------------------
 
 
@@ -320,8 +358,8 @@ async def test_desktop_hands_the_merged_list_to_the_publish_tool(monkeypatch, tm
                                _asker("confirmed", []))
     assert sent[0]["access_mode"] == "restricted"
     assert sent[0]["emails"] == ["old@client.example", ADAM]
-    assert out == ("Shared “Q3 report” with adam@mindsdb.com. Nobody was emailed: give the user the link "
-                   "to send. Link: https://x/r/1")
+    assert out.startswith("Shared “Q3 report” with adam@mindsdb.com. Nobody was emailed: this app can't email")
+    assert "if a mail app is connected, offer to email it to them" in out and out.endswith("Link: https://x/r/1")
 
 
 # --- which web turns are offered it --------------------------------------------

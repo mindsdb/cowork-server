@@ -78,7 +78,8 @@ instead unless they ask for a copy.
 address first (for example in a connected mailbox) or ask.
 - It only adds people. To remove someone, make it public, or protect it with a password, tell \
 the user to use the artifact's Share dialog.
-- To answer "who can see this?", call it with action='show'.
+- To answer "who can see this?", call it with action='show'. Anyone who can open the artifact \
+in Cowork may ask; only its owner can share it.
 - Scheduled tasks are also managed from chat, with their own tools, when those tools are \
 available: use them rather than sending the user to the Scheduled Tasks page."""
 
@@ -139,7 +140,13 @@ class ShareBackend(Protocol):
     #: Desktop publishes can't email people yet.
     can_notify: bool
 
-    async def current(self, artifact: str) -> CurrentAccess: ...
+    async def current(self, artifact: str) -> CurrentAccess:
+        """Who can open it, read as its owner; ShareRefused for anyone else."""
+        ...
+
+    async def audience(self, artifact: str) -> CurrentAccess:
+        """Who can open it, for anyone who may preview it ("who can see this?")."""
+        ...
 
     async def members(self, emails: list[str]) -> dict[str, str]:
         """The addresses among ``emails`` that belong to org members, with their
@@ -250,7 +257,7 @@ def card_prompt(current: CurrentAccess, plan: SharePlan, *, can_notify: bool, or
     if plan.notify:
         lines.append("They'll get an email with the link.")
     elif (plan.members or plan.outside) and not can_notify:
-        lines.append("Nobody is emailed: send them the link.")
+        lines.append("Nobody is emailed from here: send them the link, or have me email it.")
     lines.append("Everyone who can open it now still can.")
     return "\n".join(lines)
 
@@ -258,7 +265,7 @@ def card_prompt(current: CurrentAccess, plan: SharePlan, *, can_notify: bool, or
 def describe(current: CurrentAccess, people: list[str]) -> str:
     """Who can open the artifact, for action='show'."""
     if current.mode is None:
-        return f"“{current.title}” isn't shared yet: only the user can open it."
+        return f"“{current.title}” isn't shared yet: only its owner can open it."
     link = f" Link: {current.url}" if current.url else ""
     if current.mode is AccessMode.PUBLIC:
         return f"“{current.title}” is open to anyone with its link.{link}"
@@ -272,8 +279,8 @@ def describe(current: CurrentAccess, people: list[str]) -> str:
     if current.org_allowed:
         who.append("everyone in the organization")
     if not who:
-        return f"“{current.title}” is published, and only the user can open it.{link}"
-    return f"“{current.title}” can be opened by the user and {_listed(who)}.{link}"
+        return f"“{current.title}” is published, and only its owner can open it.{link}"
+    return f"“{current.title}” can be opened by its owner and {_listed(who)}.{link}"
 
 
 async def run_share_tool(tc_input: dict, backend: ShareBackend, ask: AskCard,
@@ -297,10 +304,11 @@ async def _run(tc_input: dict, backend: ShareBackend, ask: AskCard, *, own_email
     action = tc_input.get("action") or "share"
     if action not in ("share", "show"):
         return "`action` is 'share' or 'show'."
-    current = await backend.current(artifact)
     if action == "show":
-        names = await backend.names(current.user_ids) if current.user_ids else []
-        return describe(current, names)
+        seen = await backend.audience(artifact)
+        names = await backend.names(seen.user_ids) if seen.user_ids else []
+        return describe(seen, names)
+    current = await backend.current(artifact)
     people, invalid = _clean_people(tc_input.get("people"))
     if invalid:
         return (
@@ -326,12 +334,21 @@ async def _run(tc_input: dict, backend: ShareBackend, ask: AskCard, *, own_email
     return await backend.save(artifact, current, plan)
 
 
-def shared_answer(current: CurrentAccess, plan: SharePlan, url: str) -> str:
+def shared_answer(current: CurrentAccess, plan: SharePlan, url: str, *, can_notify: bool = True) -> str:
     """What the agent reads after a save."""
     who = [*plan.members, *plan.outside]
     if plan.org_added:
         who.append("everyone in the organization")
-    told = " They were emailed the link." if plan.notify else " Nobody was emailed: give the user the link to send."
+    if plan.notify:
+        told = " They were emailed the link."
+    elif can_notify:
+        told = " Nobody was emailed, as the user asked."
+    else:
+        # Desktop: MindsHub emails people only for an organization's share.
+        told = (
+            " Nobody was emailed: this app can't email them from here. Give the user the link, and if "
+            "a mail app is connected, offer to email it to them."
+        )
     link = f" Link: {url}" if url else ""
     return f"Shared “{current.title}” with {_listed(who)}.{told}{link}"
 

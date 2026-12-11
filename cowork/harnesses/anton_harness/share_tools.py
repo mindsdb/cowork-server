@@ -5,8 +5,9 @@ The current access is the one the publish tool keeps on re-publish
 (`.published.json`), and the save is the publish tool itself
 (tools._cowork_publish_or_preview) with that access plus the new people, so
 every refusal a publish can meet is answered as the publish tool answers it.
-Desktop has no organization directory: everyone is added by address, and
-nobody is emailed.
+Desktop has no organization directory: everyone is added by address. Nobody
+is emailed (MindsHub emails people only for an organization's share), so the
+answer tells the agent to offer to send the link from a connected mail app.
 """
 from __future__ import annotations
 
@@ -72,6 +73,10 @@ class DesktopShareBackend:
             emails=list(access.allowed_emails or []), org_allowed=bool(access.org_allowed),
         )
 
+    async def audience(self, artifact: str) -> CurrentAccess:
+        # One person behind the desktop: the owner reads what the owner reads.
+        return await self.current(artifact)
+
     async def members(self, emails: list[str]) -> dict[str, str]:
         return {}
 
@@ -95,7 +100,7 @@ class DesktopShareBackend:
         if isinstance(outcome, str) or getattr(outcome, "ok", True) is False:
             return outcome
         url = str((await asyncio.to_thread(_published_state, str(path))).get("url") or "")
-        return agent_share.shared_answer(current, plan, url)
+        return agent_share.shared_answer(current, plan, url, can_notify=False)
 
 
 async def _confirm(session: Any, prompt: str) -> str:

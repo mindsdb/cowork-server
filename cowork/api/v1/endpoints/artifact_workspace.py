@@ -1496,6 +1496,19 @@ async def artifact_audience(
     artifact's organization gets how it is shared and no names
     (`_member_of_artifact_org`).
     """
+    _source, _folder, _metadata, state = await artifact_audience_state(scope, project_ref, artifact_id)
+    return ArtifactSharedAudienceView.of_access(
+        state, names=_member_of_artifact_org(scope, principal)
+    )
+
+
+async def artifact_audience_state(scope: TenantScope, project_ref: str, artifact_id: str):
+    """(source, folder, metadata, access state) of an artifact, for anyone who
+    may preview it: GET .../audience's read, and the agent's share_artifact
+    "who can see this?" (cowork.services.agent_share). Resolved the way the
+    review route resolves it; in org mode the rule is read as the artifact's
+    recorded owner, since MindsHub binds it to them. The state carries the
+    owner's password too: callers answer from it without it."""
     from dataclasses import replace
 
     from cowork.services.artifact_ownership import resolve_artifact_owner
@@ -1514,9 +1527,7 @@ async def artifact_audience(
     state = await _read_access_state(
         scope, folder, metadata, project_id=source.project_id, rule_scope=rule_scope
     )
-    return ArtifactSharedAudienceView.of_access(
-        state, names=_member_of_artifact_org(scope, principal)
-    )
+    return source, folder, metadata, state
 
 
 def _push_share(
