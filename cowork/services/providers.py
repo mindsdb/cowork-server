@@ -406,6 +406,12 @@ class MindsModelListing(NamedTuple):
     # whether a model is usable; ``enabled`` and ``disabled_reasons`` do.
     # Required for the same reason as ``role_defaults``.
     covered_by_tier: dict[str, str]
+    # The `kind: "router"` ids (MindsHub's `auto`), enabled or not, in the gateway's order.
+    # Also in ``ids``/``enabled`` for the planning role; never a coding/summary model.
+    # An immutable default, so the shared-default hazard above does not apply.
+    router_models: tuple[str, ...] = ()
+    # False when the `?kind=router` fetch failed: the listing then says nothing about routers.
+    routers_known: bool = True
 
 
 def _empty_listing() -> MindsModelListing:
@@ -422,6 +428,19 @@ def _empty_listing() -> MindsModelListing:
 
 # The `kind` a `/v1/models` row carries for an image-generation model.
 _IMAGE_KIND = "image"
+# The `kind` of a smart router (`auto`), which picks a model per request.
+ROUTER_KIND = "router"
+# The router fetch's own budget, inside the listing's, so a slow one costs only the routers.
+_ROUTER_MODELS_TIMEOUT_S = 4.0
+# How long the listing waits for the router fetch once the chat and image fetches are done.
+_ROUTER_MODELS_GRACE_S = 0.5
+# Label and provider of each router a router fetch last named, so a carried one still shows "Auto".
+_router_display: dict[str, dict[str, str]] = {}
+
+
+def router_display(model_id: str) -> dict[str, str]:
+    """The ``label`` and ``provider`` a router fetch last gave ``model_id``, or {}."""
+    return _router_display.get(model_id, {})
 
 # The listing's ``disabled_reason`` for a model an admin's model rule restricts
 # for the caller. Unlike the billing reasons, it is true for the caller alone
@@ -748,10 +767,35 @@ async def fetch_minds_models(
         )
         return _remember(listing if listing is not None else _empty_listing())
 
+    # Why the router fetch failed, logged only once the listing itself succeeded,
+    # so a failed listing still logs one line.
+    router_failure: dict | None = None
+
+    def _router_failed(*, reason: str, status_code: int | None = None, error_type: str | None = None) -> None:
+        nonlocal router_failure
+        router_failure = {"reason": reason, "status_code": status_code, "error_type": error_type}
+
+    async def _router_rows() -> list | None:
+        # Optional: a failure leaves routers unknown (None) rather than failing the listing.
+        try:
+            r = await asyncio.wait_for(_fetch(f"?kind={ROUTER_KIND}"), _ROUTER_MODELS_TIMEOUT_S)
+        except Exception as exc:
+            _router_failed(reason="request_error", error_type=type(exc).__name__)
+            return None
+        if r.status_code >= 400:
+            _router_failed(reason="http_error", status_code=r.status_code)
+            return None
+        rows = _rows(r)
+        if rows is None:
+            _router_failed(reason="unexpected_body")
+        return rows
+
     # MindsHub lists image models only when asked for with `?kind=image`, so a
     # chat picker that predates `kind` never offers one. One listing: either half failing fails it.
-    fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
     started = time.monotonic()
+    fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
+    router_fetch = asyncio.ensure_future(_router_rows()) if mindshub else None
+    router_rows: list | None = None
     try:
         # Hard TOTAL budget: httpx.Timeout is per-operation, so it alone does
         # not bound a redirect chain or a trickled response. asyncio.wait_for
@@ -766,8 +810,22 @@ async def fetch_minds_models(
         # the status rather than the unreadable body of a non-JSON error page.
         rejected = next((r.status_code for r in responses if r.status_code >= 400), None)
         parsed = [] if rejected is not None else [_rows(r) for r in responses]
+        if router_fetch is not None and rejected is None and all(part is not None for part in parsed):
+            # Wait as long again as the chat fetch took (at least the grace), within
+            # the router fetch's own budget, so a router endpoint slower than chat still lands.
+            elapsed = time.monotonic() - started
+            grace = min(max(_ROUTER_MODELS_GRACE_S, elapsed), max(0.0, _ROUTER_MODELS_TIMEOUT_S - elapsed))
+            await asyncio.wait({router_fetch}, timeout=grace)
+            if router_fetch.done():
+                router_rows = router_fetch.result()
+            else:
+                _router_failed(reason="timeout", error_type="TimeoutError")
     except Exception as exc:
         return _failed(reason="request_error", error_type=type(exc).__name__)
+    finally:
+        # Also on CancelledError, so the router fetch never outlives the request.
+        if router_fetch is not None and not router_fetch.done():
+            router_fetch.cancel()
     if rejected is not None:
         return _failed(reason="http_error", status_code=rejected)
     if any(part is None for part in parsed):
@@ -780,6 +838,11 @@ async def fetch_minds_models(
             row for row in parsed[1]
             if isinstance(row, dict) and row.get("kind") == _IMAGE_KIND and str(row.get("id")).strip() not in listed
         ]
+        listed |= {str(row.get("id")).strip() for row in rows if isinstance(row, dict)}
+        rows = rows + [
+            row for row in router_rows or ()
+            if isinstance(row, dict) and row.get("kind") == ROUTER_KIND and str(row.get("id")).strip() not in listed
+        ]
     ids: list[str] = []
     efforts: dict[str, dict] = {}
     enabled: dict[str, bool] = {}
@@ -790,6 +853,7 @@ async def fetch_minds_models(
     disabled_reasons: dict[str, str] = {}
     image_models: dict[str, bool] = {}
     covered_by_tier: dict[str, str] = {}
+    router_models: list[str] = []
 
     def _text(row: dict, key: str) -> Optional[str]:
         """A non-empty string field, or None. Anything else is treated as absent.
@@ -820,8 +884,14 @@ async def fetch_minds_models(
         # against them.
         kind = row.get("kind")
         is_image = kind == _IMAGE_KIND
-        if (kind and kind not in ("chat", _IMAGE_KIND)) or _is_embedding_row(row, model_id):
+        # A locked router is parsed like any locked row; the picker hides it (recommended_models).
+        is_router = kind == ROUTER_KIND
+        if is_router and model_id in ids:
             continue
+        if (kind and kind not in ("chat", _IMAGE_KIND, ROUTER_KIND)) or _is_embedding_row(row, model_id):
+            continue
+        if is_router:
+            router_models.append(model_id)
         # A model the org's wallet can't currently pay for (or whose free
         # allowance is spent, or that an admin restricted) is listed with
         # enabled=false so the picker can show it as locked. Missing → available.
@@ -846,7 +916,8 @@ async def fetch_minds_models(
         if is_one_of(tier := row.get("covered_by_tier"), PLAN_TIERS):
             covered_by_tier[model_id] = tier
         levels = row.get("reasoning_efforts")
-        if isinstance(levels, list) and levels:
+        # A router picks the model per request, so it takes no effort level.
+        if isinstance(levels, list) and levels and not is_router:
             entry: dict = {"efforts": [str(x) for x in levels]}
             default = row.get("default_reasoning_effort")
             if default:
@@ -886,18 +957,38 @@ async def fetch_minds_models(
         # claim no other: the policy gate enforces both, and a claim that slipped
         # past it would hand a chat role a model that cannot chat, or the
         # reverse.
-        for role in row.get("default_for") or ():
+        # A router is never a role's default: defaults must name a specific model.
+        for role in () if is_router else (row.get("default_for") or ()):
             if isinstance(role, str) and role in CATALOG_ROLE_NAMES and (role == IMAGE_ROLE) == is_image:
                 role_defaults.setdefault(role, model_id)
+    # A router alone is no chat model: it routes to chat models the listing must name.
+    has_chat = bool(set(ids) - set(router_models))
     listing = MindsModelListing(
-        (ids or None), efforts, enabled, labels, providers, families, role_defaults,
-        disabled_reasons, image_models, covered_by_tier,
+        (ids if has_chat else None), efforts, enabled, labels, providers, families, role_defaults,
+        disabled_reasons, image_models, covered_by_tier, tuple(router_models),
+        routers_known=router_fetch is None or router_rows is not None,
     )
-    if mindshub and not ids:
+    if mindshub and not has_chat:
         # A readable MindsHub answer with no chat model (`{"data": []}`, or only
         # embedding rows) is cached as a failure like the ones above, and the
         # picker falls back the same way, so it is logged as one.
         return _failed(reason="no_chat_models", listing=listing)
+    if router_rows is not None:
+        for mid in router_models:
+            shown = {"label": labels.get(mid), "provider": providers.get(mid)}
+            _router_display[mid] = {k: v for k, v in shown.items() if v}
+    if router_failure is not None:
+        # Routers become unknown, not absent: the stored ones are carried forward.
+        logger.warning(
+            "Router model listing fetch failed",
+            extra={
+                "event": "router_listing_fetch_failed",
+                "operation": "fetch_minds_models",
+                **router_failure,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "host": _url_host(base),
+            },
+        )
     return _remember(listing)
 
 
@@ -913,6 +1004,31 @@ def _org_catalog_url() -> str:
 def cached_org_model_catalog(*, org_id: str, user_id: str) -> MindsModelListing | None:
     """The org catalog ``fetch_org_model_catalog`` last cached for this member, or None."""
     return cached_minds_models(_org_catalog_url(), tenant_key=org_id, user_id=user_id)
+
+
+def router_model_ids(settings: UserSettings, *, org_id: str | None = None, user_id: str | None = None) -> frozenset[str]:
+    """The router ids (``auto``): the stored list plus the cached listing's ``kind: "router"`` rows.
+
+    The cached listing is the org member's with ``org_id`` and ``user_id``, else the
+    desktop's, fetched with the key turns bill with. Never raises.
+    """
+    try:
+        routers = settings._minds_router_ids()
+    except Exception:
+        logger.debug("router ids: stored list unreadable", exc_info=True)
+        routers = frozenset()
+    try:
+        if org_id and user_id:
+            listing = cached_org_model_catalog(org_id=org_id, user_id=user_id)
+        else:
+            from cowork.common.settings.user_settings import Provider, inference_api_key_str
+
+            key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
+            listing = cached_minds_models(settings.minds_url, api_key=key) if key else None
+    except Exception:
+        logger.debug("router ids: cached listing unreadable", exc_info=True)
+        listing = None
+    return routers | frozenset(listing.router_models) if listing is not None else routers
 
 
 async def fetch_org_model_catalog(
@@ -1084,6 +1200,20 @@ async def model_value_rejection(
         logger.debug("model validation: could not resolve provider for %s", key, exc_info=True)
         return None
 
+    bare = value[len(_LEGACY_MODEL_PREFIX):] if value.startswith(_LEGACY_MODEL_PREFIX) else value
+
+    def _router_rejection() -> str:
+        role = "coding" if key == "coding_model" else "summarization"
+        return (
+            f"'{value}' picks a model per request, so it can't be the {role} model. "
+            "Pick a specific model from the model list in Settings."
+        )
+
+    # Checked before the fetch too: the stored routers refuse it even when the listing fails.
+    router_role = key in ("coding_model", "router_model")
+    if router_role and bare in router_model_ids(settings, org_id=org_id, user_id=user_id):
+        return _router_rejection()
+
     try:
         if org_id and user_id and bearer_token:
             listing = await fetch_org_model_catalog(
@@ -1103,6 +1233,18 @@ async def model_value_rejection(
     # no chat models; in both cases we hold no evidence, so we allow. An image
     # model is refused by any good catalog that lacks it, even one listing none.
     served = list(listing.image_models) if image else listing.ids
+    if router_role and bare in listing.router_models:
+        return _router_rejection()
+    if (
+        not image
+        and not router_role
+        and not listing.routers_known
+        and bare in settings._minds_router_ids()
+        and settings._minds_enabled_map().get(bare)
+    ):
+        # The router fetch failed, so the live ids lack a router the picker still
+        # offers from the stored list; a planning pick of it is allowed.
+        return None
     if image and not served and (listing.ids or listing.enabled):
         return (
             f"'{value}' is not an image model this provider offers. "
@@ -1136,6 +1278,7 @@ def persist_enabled_model_map(
     *,
     member_restricted: Collection[str] = (),
     key: str = "minds_model_enabled",
+    carried: Collection[str] = (),
 ) -> bool:
     """Guarded write of an availability map, `minds_model_enabled` unless ``key``
     names the image models' `minds_image_model_enabled` (persist_image_model_map).
@@ -1184,6 +1327,8 @@ def persist_enabled_model_map(
       caller's own model rules restrict (``persist_org_model_availability``),
       and the org-mode map is read by every member, so each keeps the flag the
       map already held for it, or ``True`` when it held none.
+    - Keep the stored entry of each ``carried`` id the listing left out: the
+      routers, when the router fetch failed (``carried_router_ids``).
 
     Returns True iff the stored map was updated.
     """
@@ -1218,6 +1363,9 @@ def persist_enabled_model_map(
         # No flags AND no catalogue — no evidence at all (a fetch failure), so
         # hold the known-good map rather than clobber it with an empty one.
         return False
+    for mid in carried:
+        if mid not in live_enabled and mid in prior:
+            live_enabled[mid] = prior[mid]
 
     desired = json.dumps(live_enabled)
     if desired == json.dumps(prior):
@@ -1254,7 +1402,7 @@ def persist_org_model_availability(
     restricted = _restricted_ids(listing)
     changed = persist_enabled_model_map(
         session, scope, prior.minds_model_enabled, listing.enabled, listing.ids,
-        member_restricted=restricted,
+        member_restricted=restricted, carried=carried_router_ids(prior, listing),
     )
     changed = persist_image_model_map(
         session, scope, prior.minds_image_model_enabled, listing, member_restricted=restricted,
@@ -1263,6 +1411,15 @@ def persist_org_model_availability(
     if not scope.user_id:
         return changed
     return persist_member_restrictions(session, scope, prior=prior, listing=listing) or changed
+
+
+def carried_router_ids(prior: UserSettings, listing: MindsModelListing) -> frozenset[str]:
+    """The stored router ids to keep when the listing's router fetch failed, else none.
+
+    Carrying assumes the router endpoint is as reliable as the chat one: both are
+    the same inference ``/models`` route, so a router fetch fails only briefly.
+    """
+    return frozenset() if listing.routers_known else prior._minds_router_ids()
 
 
 def _restricted_ids(listing: MindsModelListing) -> list[str]:
@@ -1291,7 +1448,9 @@ def persist_member_restrictions(session, scope, *, prior: UserSettings, listing:
 
     if not listing.enabled:
         return False
-    restricted = _restricted_ids(listing)
+    # A failed router fetch keeps the stored routers' restrictions.
+    kept = prior._minds_restricted_ids() & carried_router_ids(prior, listing)
+    restricted = sorted(set(_restricted_ids(listing)) | kept)
     if restricted == sorted(prior._minds_restricted_ids()):
         return False
     SettingService(session, scope).upsert_setting("minds_model_restricted", json.dumps(restricted))
@@ -1303,21 +1462,25 @@ def zdr_blocked_ids(listing: MindsModelListing) -> frozenset[str]:
     return frozenset(mid for mid, reason in listing.disabled_reasons.items() if reason == ZDR_RESTRICTED_REASON)
 
 
-def persist_zdr_blocked(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
+def persist_zdr_blocked(
+    session, scope, prior_json: str | None, listing: MindsModelListing, *, carried: Collection[str] = (),
+) -> bool:
     """Cache the ids MindsHub refuses under zero data retention (``minds_model_zdr_blocked``).
 
     Same evidence rule as the restriction list: a listing with no ``enabled`` flags
     says nothing, so the stored list stays. Written sorted, only on a change.
+    A ``carried`` id (a router the listing could not fetch) keeps its stored entry.
     """
+    from cowork.common.settings.user_settings import _id_set
     from cowork.services.settings import SettingService
 
     if not (listing.enabled or listing.image_models):
         return False
-    blocked = sorted(zdr_blocked_ids(listing))
     try:
         prior = json.loads(prior_json or "[]")
     except (ValueError, TypeError):
         prior = None
+    blocked = sorted(set(zdr_blocked_ids(listing)) | (_id_set(prior_json) & set(carried)))
     if prior == blocked:
         return False
     SettingService(session, scope).upsert_setting("minds_model_zdr_blocked", json.dumps(blocked))
@@ -1352,6 +1515,29 @@ def persist_image_model_map(
         session, scope, prior_json, listing.image_models, list(listing.image_models),
         member_restricted=member_restricted, key="minds_image_model_enabled",
     )
+
+
+def persist_router_models(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
+    """Cache the listing's router ids (``minds_router_models``), so fallbacks skip them offline.
+
+    A listing whose router fetch answered replaces the list; one whose router fetch
+    failed adds to it, keeping the stored routers. Either way an id the chat listing
+    names as a chat model leaves it. Written only from a listing that named chat
+    models, sorted, and only on a change.
+    """
+    from cowork.common.settings.user_settings import _id_set
+    from cowork.services.settings import SettingService
+
+    if not listing.ids:
+        return False
+    stored = _id_set(prior_json)
+    live = set(listing.router_models)
+    chat = set(listing.ids) - live
+    routers = sorted((live if listing.routers_known else stored | live) - chat)
+    if routers == sorted(stored):
+        return False
+    SettingService(session, scope).upsert_setting("minds_router_models", json.dumps(routers))
+    return True
 
 
 def persist_role_defaults_map(session, scope, prior_json: str | None, live_role_defaults: dict) -> bool:
@@ -1439,11 +1625,18 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
     if not minds_key or not s.minds_url:
         return False
     listing = await fetch_minds_models(s.minds_url, minds_key, mindshub=True)
+    if not listing.routers_known:
+        # Carry the routers' current entries, not ones read before the fetch.
+        s = SettingService(session, scope).load()
     changed = persist_enabled_model_map(
-        session, scope, s.minds_model_enabled, listing.enabled, listing.ids
+        session, scope, s.minds_model_enabled, listing.enabled, listing.ids,
+        carried=carried_router_ids(s, listing),
     )
     changed = persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
-    changed = persist_zdr_blocked(session, scope, s.minds_model_zdr_blocked, listing) or changed
+    changed = persist_zdr_blocked(
+        session, scope, s.minds_model_zdr_blocked, listing, carried=carried_router_ids(s, listing)
+    ) or changed
+    changed = persist_router_models(session, scope, s.minds_router_models, listing) or changed
     return persist_member_restrictions(session, scope, prior=s, listing=listing) or changed
 
 
@@ -2028,15 +2221,18 @@ def build_llm_client(
     if settings is None:
         settings = get_user_settings()
     same_coding_provider = settings.resolved_coding_provider == settings.resolved_planning_provider
+    routers = router_model_ids(settings)
     planning_model = model_override or settings.resolved_planning_model
+    # A router override (`auto`) is for planning only; coding and summaries keep their own models.
+    spread_override = model_override if model_override not in routers else None
     coding_model = (
-        model_override
-        if model_override and same_coding_provider
+        spread_override
+        if spread_override and same_coding_provider
         else settings.resolved_coding_model
     )
     router_model = (
-        model_override
-        if model_override and settings.resolved_router_provider == settings.resolved_planning_provider
+        spread_override
+        if spread_override and settings.resolved_router_provider == settings.resolved_planning_provider
         else settings.resolved_router_model
     )
 
@@ -2247,8 +2443,11 @@ def build_llm_client(
         planning_model,
         settings.planning_reasoning_effort,
     )
+    if planning_model in routers:
+        # A router advertises no effort levels, so none is sent for it.
+        planning_effort = None
     coding_effort = (
-        effort_override if not model_override or same_coding_provider else None
+        effort_override if not model_override or (spread_override and same_coding_provider) else None
     ) or _effort_for(
         settings.coding_model,
         coding_model,

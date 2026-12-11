@@ -23,12 +23,14 @@ from uuid import uuid4
 from cowork.db.scoped import ScopedSession, TenantScope, unsafe_unscoped_session
 from cowork.services.providers import (
     MindsModelListing,
+    carried_router_ids,
     fetch_minds_models,
     persist_enabled_model_map,
     persist_image_model_map,
     persist_member_restrictions,
     persist_org_model_availability,
     persist_role_defaults_map,
+    persist_router_models,
     persist_zdr_blocked,
 )
 
@@ -69,16 +71,27 @@ def persist_catalog_maps(
     """
     raw = unsafe_unscoped_session(session)
     scope = session.scope
+    if not listing.routers_known:
+        # Routers are carried from what is stored now: ``prior`` was read before the
+        # fetch, and may predate a newer write, such as another member's picker load.
+        # This narrows the race rather than closing it (no row lock); the next load fixes it.
+        from cowork.services.settings import unit_setting_service
+
+        prior = unit_setting_service(session).load()
     if write_availability:
         if scope.org_mode:
             persist_org_model_availability(raw, scope, prior=prior, listing=listing)
         else:
             persist_enabled_model_map(
-                raw, scope, prior.minds_model_enabled, listing.enabled, listing.ids
+                raw, scope, prior.minds_model_enabled, listing.enabled, listing.ids,
+                carried=carried_router_ids(prior, listing),
             )
             persist_image_model_map(raw, scope, prior.minds_image_model_enabled, listing)
             persist_member_restrictions(raw, scope, prior=prior, listing=listing)
-        persist_zdr_blocked(raw, scope, prior.minds_model_zdr_blocked, listing)
+        persist_zdr_blocked(
+            raw, scope, prior.minds_model_zdr_blocked, listing, carried=carried_router_ids(prior, listing)
+        )
+        persist_router_models(raw, scope, prior.minds_router_models, listing)
     persist_role_defaults_map(raw, scope, prior.minds_role_defaults, listing.role_defaults)
 
 

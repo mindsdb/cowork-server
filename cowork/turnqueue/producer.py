@@ -42,7 +42,7 @@ from cowork.handlers.turn_errors import (
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
 from cowork.services.user_progress import user_progress
-from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url
+from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url, router_model_ids
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
 from cowork.services import decisions_proxy, product_permissions
@@ -289,7 +289,7 @@ def turn_coding_model(user_settings, org_id: str | None = None) -> str | None:
     if getattr(user_settings, "resolved_coding_provider", None) is Provider.MINDS_CLOUD:
         return user_settings.resolved_coding_model
     skip = blocked | {MINDS_FREE_MODEL}
-    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in skip}
+    enabled = {m: en for m, en in user_settings._minds_fallback_map().items() if m not in skip}
     return _first_available_model(enabled, skip)
 
 
@@ -1330,7 +1330,9 @@ def _turn_effort(model: str, picked: str | None, user_settings, *, org_id: str |
     saved planning effort (``_saved_planning_effort``) when the model offers
     that, else None for the model's default. The order the composer's pill
     names (resolveEffort), so a stale pick left on a task falls to the saved
-    effort, not past it."""
+    effort, not past it. A router (``auto``) takes no effort."""
+    if model in router_model_ids(user_settings, org_id=org_id, user_id=user_id):
+        return None
     return (
         _offered_effort(model, picked, org_id=org_id, user_id=user_id)
         or _offered_effort(model, _saved_planning_effort(user_settings, model), org_id=org_id, user_id=user_id)

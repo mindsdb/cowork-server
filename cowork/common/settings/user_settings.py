@@ -302,8 +302,11 @@ def _resolved_model(
     *,
     wallet_aware: bool = False,
     blocked: Collection[str] = frozenset(),
+    routers: Collection[str] = frozenset(),
 ) -> str | None:
     """Resolve a role's model given the readiness resolver's provider switch.
+
+    ``routers`` may be kept as a stored pin but are never a fallback or default.
 
     The single load-bearing rule, shared by every resolved_*_model property so
     it can't drift between the roles:
@@ -347,6 +350,7 @@ def _resolved_model(
     "Needs credits" lane is unaffected — it's a separate, still-visible
     per-model tag (``modelEnabled``) on the picker, not this resolution path.
     """
+    walk = {k: v for k, v in (enabled_map or {}).items() if k not in routers}
     if resolved_provider == preferred_provider and user_model:
         enabled = enabled_map or {}
         if wallet_aware and resolved_provider == Provider.MINDS_CLOUD and enabled:
@@ -375,7 +379,7 @@ def _resolved_model(
                 # by construction. Embedding rows never
                 # reach this map — filtered at construction in
                 # fetch_minds_models (_is_embedding_row).
-                fallback = next((mid for mid, en in enabled.items() if en), None)
+                fallback = next((mid for mid, en in walk.items() if en), None)
                 if fallback:
                     return fallback
                 # Nothing affordable. A still-served (locked) pin is kept below. But
@@ -383,12 +387,12 @@ def _resolved_model(
                 # 404s every turn with no recovery, so hand out a served model
                 # instead of a dead id. A blocked pin is refused for good too.
                 if bare not in enabled or bare in blocked:
-                    return _first_available_model(enabled, blocked) or user_model
+                    return _first_available_model(walk, blocked) or user_model
         return user_model
     # No explicit choice (or provider switched): the resolved provider's default,
     # availability-adjusted. openai-compatible has no default -> None, so the
     # "select a model" gate still fires for it.
-    return _enabled_aware_default(resolved_provider.value, defaults, enabled_map or {}, blocked)
+    return _enabled_aware_default(resolved_provider.value, defaults, walk, blocked)
 
 # Provider types as exposed to the UI (uses dashes, not underscores)
 UI_PROVIDER_TYPES = ("minds-cloud", "anthropic", "openai", "gemini", "openai-compatible")
@@ -1237,6 +1241,18 @@ class UserSettings(Settings):
         ),
     )
 
+    # Org-wide, like the availability map that also lists them.
+    minds_router_models: Annotated[str, ORG, PINNED] = Field(
+        default="[]",
+        title="MindsHub Router Models",
+        description=(
+            "JSON-encoded list of the MindsHub router model ids (such as auto), "
+            "which pick a model per request, cached from /v1/models whenever "
+            "recommended-models fetches it live. Only the planning role may use "
+            "one, so defaults and fallbacks skip them."
+        ),
+    )
+
     minds_role_defaults: Annotated[str, ORG, PINNED] = Field(
         default="{}",
         title="MindsHub Role Defaults",
@@ -1370,6 +1386,16 @@ class UserSettings(Settings):
         """The model ids zero data retention rules out, or an empty set."""
         return _id_set(self.minds_model_zdr_blocked)
 
+    def _minds_router_ids(self) -> frozenset[str]:
+        """The router model ids (``auto``) the last listing named, or an empty set."""
+        return _id_set(self.minds_router_models)
+
+    def _minds_fallback_map(self) -> dict[str, bool]:
+        """``_minds_enabled_map`` without routers: what defaults, fallbacks and non-planning roles use."""
+        routers = self._minds_router_ids()
+        enabled = self._minds_enabled_map()
+        return {k: v for k, v in enabled.items() if k not in routers} if routers else enabled
+
     def _minds_role_default_map(self) -> dict[str, str]:
         """The cached agent-role -> model-id map MindsHub's catalog declares, or {}.
 
@@ -1437,7 +1463,8 @@ class UserSettings(Settings):
         # against router_provider — split-provider configs disagree between
         # the two. Tracked on ENG-1632 as a follow-up; changing it here would
         # alter resolution for existing split configs.
-        enabled_map = self._minds_enabled_map()
+        # Routers never start a role: a default names a specific model.
+        enabled_map = self._minds_fallback_map()
         blocked = self._minds_zdr_blocked_ids()
         if self.planning_model is None:
             self.planning_model = _enabled_aware_default(
@@ -1564,6 +1591,7 @@ class UserSettings(Settings):
             self._minds_enabled_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
+            routers=self._minds_router_ids(),
         )
 
     @property
@@ -1576,7 +1604,8 @@ class UserSettings(Settings):
             self.coding_provider,
             self.coding_model,
             self._defaults_for_role("coding", CODING_MODEL_DEFAULTS),
-            self._minds_enabled_map(),
+            # Without routers, so a stored router pin falls back like a retired id.
+            self._minds_fallback_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
         )
@@ -1595,7 +1624,7 @@ class UserSettings(Settings):
             self.router_provider,
             self.router_model,
             self._defaults_for_role("router", ROUTER_MODEL_DEFAULTS),
-            self._minds_enabled_map(),
+            self._minds_fallback_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
         )
@@ -1688,7 +1717,7 @@ class UserSettings(Settings):
         return _enabled_aware_default(
             provider.value,
             self._defaults_for_role("router", ROUTER_MODEL_DEFAULTS),
-            self._minds_enabled_map(),
+            self._minds_fallback_map(),
             self._minds_zdr_blocked_ids(),
         )
 
