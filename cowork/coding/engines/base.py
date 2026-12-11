@@ -47,6 +47,9 @@ class EngineSessionConfig:
     network_access: bool = False
     web_search: bool = False
     additional_dirs: tuple[str, ...] = ()
+    # The Project's extra folders, which are in additional_dirs too. Each one's
+    # .claude and .git stay read-only inside it.
+    extra_folders: tuple[str, ...] = ()
     # Server-owned paths recorded when the task workspaces were prepared.
     managed_workspaces: tuple[str, ...] = ()
     backing_repositories: tuple[str, ...] = ()

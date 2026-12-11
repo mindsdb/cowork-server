@@ -188,6 +188,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "cwd": "/work/wt", "worktree": "wt-1", "extra_dirs": ["/work/other"], "model": "claude-opus-5-5",
             "effort": "xhigh", "ultracode": True, "resume_effort": "xhigh", "resume_model": None,
             "permission_pick": "default", "permission_mode": None, "conversation_empty": False, "memory_md": answer["memory_md"],
+            "extra_folders": [],
             "plugin_skills": [{
                 "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
             } for name in ("start-work", "findings-format")],
