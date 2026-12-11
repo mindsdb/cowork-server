@@ -655,6 +655,8 @@ async def test_memories_list_and_remove_repository_facts(agent, memory_on, hando
     assert (await _answer(pending["ask_id"], "save")).status_code == 200
     path = memory_on / "repositories" / SERVER / "lessons.md"
     path.write_text(f"- {FACT}\n- Added by hand.\n")
+    # The watcher records the outside edit as a version, as it does within seconds in the app.
+    check_memory_slot(db_uri=scope.db_uri, project_key="repo:" + SERVER, slot="lessons")
     auth = memory_on / "repositories" / AUTH
     auth.mkdir(parents=True)
     (auth / "lessons.md").write_text("")
@@ -668,7 +670,7 @@ async def test_memories_list_and_remove_repository_facts(agent, memory_on, hando
         assert listed.status_code == 200 and listed.headers["Cache-Control"] == "no-store"
         body = listed.json()
         assert [(repo["key"], repo["name"], repo["version"]) for repo in body["repositories"]] == [
-            (SERVER, "cowork-server", 2), (AUTH, "auth", None),
+            (SERVER, "cowork-server", 3), (AUTH, "auth", None),
         ]
         saved, outside = body["repositories"][0]["facts"]
         assert saved["id"] == fact_id(FACT) and saved["text"] == FACT
@@ -676,8 +678,10 @@ async def test_memories_list_and_remove_repository_facts(agent, memory_on, hando
             "agent": "build-caller", "work_item_id": scope.work_item_id, "work_item_title": "Teach the facts",
             "session_id": "caller", "command": "uv sync --locked", "saved_by": "card",
         }
+        # An outside line takes the time of the first recorded version that held it.
+        added_at = outside["source"].pop("at")
         assert outside == {"id": fact_id("Added by hand."), "text": "Added by hand.", "source": {
-            "agent": None, "work_item_id": None, "work_item_title": None, "session_id": None, "at": None,
+            "agent": None, "work_item_id": None, "work_item_title": None, "session_id": None,
             "command": None, "saved_by": "outside"}}
 
         removal = {"key": SERVER, "fact_id": fact_id(FACT)}
@@ -698,6 +702,7 @@ async def test_memories_list_and_remove_repository_facts(agent, memory_on, hando
                            .order_by(MemorySlotVersion.version)).all()
     assert [(v.version, v.actor["kind"], v.publish_from) for v in versions] == [
         (1, "external", None), (2, "user", None), (3, "external", None), (4, "user", None)]
+    assert datetime.fromisoformat(added_at) == versions[2].created_at
 
 
 def test_memory_md_names_the_work_items_repositories_and_their_fact_counts(work, factory_home, memory_on,

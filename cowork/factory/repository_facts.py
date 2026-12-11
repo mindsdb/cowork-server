@@ -16,7 +16,8 @@ from cowork.factory.ask_records import RuleItem
 from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.memory_versions import _head, entry_texts, publish_rule_slots, read_slot, stage_removal
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactorySessionRow, FactoryWorkItemRow, MemoryRepositoryFact,
+    AskRow, FactoryEventRow, FactorySessionRow, FactoryWorkItemRow, MemoryRepositoryFact, MemorySlotVersion,
+    PageBlobRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.repository_memory import repository_tier_keys, tier_of
@@ -179,7 +180,8 @@ def save_fact_source(*, session: Session, ask: AskRow, key: str, item: RuleItem,
 
 
 class RepositoryFactSource(BaseModel):
-    """Where a fact came from. A fact added outside Cowork has only ``saved_by`` ``outside``."""
+    """Where a fact came from. A fact added outside Cowork has ``saved_by`` ``outside`` and, once Cowork has
+    recorded the edit, the time of the first version that held it."""
 
     agent: str | None = None
     work_item_id: str | None = None
@@ -222,9 +224,23 @@ class RepositoryFactRemoved(BaseModel):
     version: int
 
 
-def _source(*, session: Session, owner: str, row: MemoryRepositoryFact | None) -> RepositoryFactSource:
+def _first_held(*, session: Session, key: str) -> dict[str, datetime]:
+    """When the earliest recorded version of a tier's facts that holds each fact was made, by ``fact_id``. An
+    outside edit is recorded as a version too, so a line added outside Cowork has a time."""
+    first: dict[str, datetime] = {}
+    for version in session.exec(select(MemorySlotVersion).where(
+            MemorySlotVersion.project_key == key, MemorySlotVersion.slot == "lessons",
+    ).order_by(col(MemorySlotVersion.version))):
+        body = session.get_one(PageBlobRow, version.sha256).body.decode("utf-8", errors="replace")
+        for text in entry_texts(markdown=body, slot="lessons"):
+            first.setdefault(fact_id(text), version.created_at)
+    return first
+
+
+def _source(*, session: Session, owner: str, row: MemoryRepositoryFact | None,
+            added_at: datetime | None) -> RepositoryFactSource:
     if row is None:
-        return RepositoryFactSource(saved_by="outside")
+        return RepositoryFactSource(saved_by="outside", at=added_at)
     title = None
     if row.work_item_id and (row_id := work_item_row_id(work_item_id=row.work_item_id)) is not None:
         item = session.get(FactoryWorkItemRow, row_id)
@@ -249,12 +265,12 @@ def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
                 continue
             sources = {row.text_hash: row for row in db.exec(
                 select(MemoryRepositoryFact).where(MemoryRepositoryFact.project_key == key))}
+            first_held = _first_held(session=db, key=key)
             facts = {}
             for text in entry_texts(markdown=markdown, slot="lessons"):
                 identity = fact_id(text)
-                facts.setdefault(identity, RepositoryFact(
-                    id=identity, text=text, source=_source(session=db, owner=owner, row=sources.get(identity)),
-                ))
+                facts.setdefault(identity, RepositoryFact(id=identity, text=text, source=_source(
+                    session=db, owner=owner, row=sources.get(identity), added_at=first_held.get(identity))))
             repositories.append(RepositoryFacts(key=tier.path, name=tier.name, version=version, facts=list(facts.values())))
     return RepositoryFactList(repositories=repositories)
 
