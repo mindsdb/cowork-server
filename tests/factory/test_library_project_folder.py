@@ -172,7 +172,7 @@ def test_a_listed_file_is_never_rewritten_by_a_list_a_start_or_a_check(factory_h
     assert (page.head_version, page.pending_version, page.writer_session_id, page.work_item_id) == (1, None, None, None)
     assert page.read_at is not None
     assert page.created_at == page.updated_at == changed_at
-    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "user", OWNER)]
+    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "external", None)]
     listed = library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
     assert [(item.page_id, item.path, item.file_missing, item.file_link) for item in listed] == [
         (page_id, LISTED, False, False),
@@ -181,7 +181,7 @@ def test_a_listed_file_is_never_rewritten_by_a_list_a_start_or_a_check(factory_h
     library.capture_outside_edits(db_uri=factory_home.db_uri)
     assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "unchanged"
     assert _identity(file=file) == before
-    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "user", OWNER)]
+    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "external", None)]
 
 
 def test_a_listed_page_that_kept_its_pending_marker_would_have_its_file_rewritten(factory_home, own_folder):
@@ -729,7 +729,7 @@ def test_a_page_whose_folder_row_is_gone_refuses_a_save_a_file_restore_an_answer
         _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     assert refused_send.value.code == "page_check_failed"
 
-    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "user", OWNER)]
+    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "external", None)]
     assert factory_home.rows(sql="SELECT state FROM asks WHERE ask_id = ?", parameters=(ask_id,)) == [("open",)]
     assert file.read_bytes() == body
 
@@ -765,7 +765,7 @@ def test_a_running_watch_goes_on_past_an_edit_of_a_page_whose_folder_row_went(wa
     assert watcher.refresh.is_set()
     watcher._configure()
     assert watcher.pages == {}
-    assert _versions(factory_home=watched_home, page_id=page_id) == [(1, "user", OWNER)]
+    assert _versions(factory_home=watched_home, page_id=page_id) == [(1, "external", None)]
     assert file.read_bytes() == b"edited after the project went"
 
 

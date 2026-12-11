@@ -97,7 +97,7 @@ async def test_an_outside_edit_to_a_nested_listed_file_adds_one_external_version
         # The watcher's audit passes over the file again and finds nothing new.
         await asyncio.sleep(2)
 
-    assert _versions(home=home, page_id=page_id) == [(1, "user"), (2, "external")]
+    assert _versions(home=home, page_id=page_id) == [(1, "external"), (2, "external")]
     assert library.get_page(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id).body_markdown == (
         "# Notes\n\nA line from the user's editor.\n"
     )
@@ -146,7 +146,7 @@ def test_an_event_that_spells_a_watched_folder_or_name_another_way_still_matches
     opened.clear()
     watcher._process(changes={(Change.modified, os.fspath(reported))})
     assert _versions(home=home, page_id=menu_id) == (
-        [(1, "user"), (2, "external")] if normalization_insensitive else [(1, "user")]
+        [(1, "external"), (2, "external")] if normalization_insensitive else [(1, "external")]
     )
 
     opened.clear()
@@ -157,7 +157,7 @@ def test_an_event_that_spells_a_watched_folder_or_name_another_way_still_matches
         (Change.modified, os.fspath(folder / "drafts" / "old.md")),
     })
     assert opened == []
-    assert _versions(home=home, page_id=old_id) == [(1, "user")]
+    assert _versions(home=home, page_id=old_id) == [(1, "external")]
     # Each stored spelling is a watched folder of its own, which on APFS is one folder on disk.
     assert {folder / "Findings", folder / "findings"} <= watcher.roots
     assert (folder / "findings").samefile(folder / "Findings") == case_insensitive
@@ -198,9 +198,9 @@ def test_a_stop_past_the_entry_limit_in_one_subfolder_leaves_the_projects_other_
     watcher._process(changes={
         (Change.modified, os.fspath(big_file)), (Change.modified, os.fspath(small_file)),
     })
-    assert _versions(home=home, page_id=big_id) == [(1, "user")]
-    assert _versions(home=home, page_id=small_id) == [(1, "user"), (2, "external")]
-    assert _versions(home=home, page_id=root_id) == [(1, "user")]
+    assert _versions(home=home, page_id=big_id) == [(1, "external")]
+    assert _versions(home=home, page_id=small_id) == [(1, "external"), (2, "external")]
+    assert _versions(home=home, page_id=root_id) == [(1, "external")]
     # A page published into the stopped folder leaves the watch as it is; one beside it wakes the watch.
     library_watcher.refresh_watch_targets(db_uri=home.db_uri, path=big / "new.md")
     assert not watcher.refresh.is_set()
@@ -364,7 +364,7 @@ def test_a_missing_listed_file_reads_as_missing_and_restore_file_writes_the_head
 
     assert file.read_bytes() == b"# Kept\n"
     assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).file_state == "ok"
-    assert _versions(home=factory_home, page_id=page_id) == [(1, "user")]
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external")]
 
 
 def test_restore_file_never_replaces_a_file_that_lands_after_the_check(
@@ -439,7 +439,7 @@ def test_a_pending_publish_never_replaces_a_file_that_lands_or_changes_after_its
     assert file.read_bytes() == words
     assert _row(db_uri=db_uri, page_id=page_id).pending_version is not None
     assert library.check_page_file(db_uri=db_uri, page_id=page_id) == "kept"
-    assert _versions(home=factory_home, page_id=page_id) == [(1, "user"), (2, "user"), (3, "external")]
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external"), (2, "user"), (3, "external")]
     assert file.read_bytes() == words
     assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
 
@@ -538,7 +538,7 @@ def test_a_save_from_the_window_refuses_a_read_only_folder_at_depth_in_the_proje
         file.parent.chmod(0o755)
 
     assert refused.value.code == "page_file_read_only"
-    assert _versions(home=factory_home, page_id=page_id) == [(1, "user")]
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external")]
     assert file.read_bytes() == b"# First\n"
 
 
@@ -601,7 +601,7 @@ async def test_a_save_while_the_projects_own_folder_is_unplugged_waits_and_publi
 
     assert file.read_bytes() == b"# Second\n"
     assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
-    assert _versions(home=watched_home, page_id=page_id) == [(1, "user"), (2, "user")]
+    assert _versions(home=watched_home, page_id=page_id) == [(1, "external"), (2, "user")]
 
 
 @POSIX_ONLY

@@ -207,10 +207,10 @@ def overlapping_library_folder_project(session: ScopedSession, *, path: Path) ->
     """The name of the project whose own Factory Library folder `path`
     equals, sits inside or holds, or None when it overlaps none. A project's
     chats and agents work in its own folder in place, and Factory's agents in
-    each folder it lists and each checkout with no remote, while the Library
-    lists each new file it finds in its folder as the person's own, so a
-    project refuses such a folder. The Library folder's Save refuses the same
-    overlap from its side (`cowork.factory.library_folder`)."""
+    each folder it lists and each checkout with no remote, so the files they
+    work on would list as the project's pages, as a worktree's would. A
+    project refuses such a folder, and the Library folder's Save refuses the
+    same overlap from its side (`cowork.factory.library_folder`)."""
     from cowork.factory.library_folder import folder_key, folders_overlap
     from cowork.factory.models import FactoryProjectLibraryFolder
 

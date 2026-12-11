@@ -2002,8 +2002,12 @@ def list_folder_file_in_transaction(
     at ``path`` in the project's own Library folder.
 
     The page has no writer, ``file_origin`` ``folder``, and ``path`` as its
-    path. Its version 1 holds ``body``, the file's bytes, by the actor
-    ``user``, dated ``changed_at``, the file's last change, which the page's
+    path. Its version 1 holds ``body``, the file's bytes, by an outside
+    writer no session is named for (``external`` with no id): a listing
+    can't know who wrote a file it finds on disk, the person, their editor,
+    a sync or an agent, only that Cowork didn't. Only what the person does
+    through Cowork's window, such as a save or a restore, is ``user``. The
+    version is dated ``changed_at``, the file's last change, which the page's
     own dates take too, and the page starts read at ``at``. Nothing waits to
     be published, so no publish ever writes over a listed file.
 
@@ -2049,7 +2053,7 @@ def list_folder_file_in_transaction(
         path=path, file_origin="folder",
     )
     _save_version(
-        session=session, page=page, body=body, actor=PageActor(kind="user", id=owner_user_id), base_version=None,
+        session=session, page=page, body=body, actor=PageActor(kind="external", id=None), base_version=None,
         at=changed_at,
     )
     page.read_at = at

@@ -1893,3 +1893,43 @@ def test_a_change_that_puts_agents_in_place_in_a_library_folder_is_refused_and_a
         )
         session.commit()
     assert stored() == [no_remote]
+
+
+# --- Who a listed file names -------------------------------------------------
+
+
+def test_a_listed_file_s_first_version_is_an_outside_writer_s_at_every_listing_and_cowork_s_window_is_the_person(
+    folder_api, factory_home, factory_work_item_project, tmp_path,
+):
+    """A listing can't know who wrote a file it finds on disk, the person, their editor, a sync or an agent; it
+    knows only that Cowork didn't. So a Save, Look for new files and the sidecar's start each list a file with an
+    outside writer no session is named for as its version 1. A save and a restore of the page through Cowork's
+    window are the person's."""
+    notes = tmp_path / "notes"
+    _put(folder=notes, path="saved.md", body=b"# Saved\n")
+    project_id = factory_work_item_project
+    assert _save(folder_api, project_id=project_id, folder=notes).json()["listed"] == 1
+    _put(folder=notes, path="looked.md", body=b"# Looked\n")
+    assert _look(folder_api, project_id=project_id).json()["listed"] == 1
+    _put(folder=notes, path="started.md", body=b"# Started\n")
+    library_folder.list_library_folders_at_start(db_uri=factory_home.db_uri)
+
+    pages = _pages(db_uri=factory_home.db_uri, project_id=project_id)
+    assert {path: _versions(factory_home=factory_home, page_id=page.page_id) for path, page in pages.items()} == {
+        "saved.md": [(1, "external", None)], "looked.md": [(1, "external", None)],
+        "started.md": [(1, "external", None)],
+    }
+
+    page_id = pages["saved.md"].page_id
+    saved = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions", json={
+        "base_version": 1, "body_markdown": "# Saved\n\nA line from Cowork's editor.\n", "save_id": str(uuid4()),
+    })
+    assert saved.status_code == 201, saved.text
+    restored = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions/1/restore", json={
+        "base_version": 2, "restore_id": str(uuid4()),
+    })
+    assert restored.status_code == 201, restored.text
+    assert _versions(factory_home=factory_home, page_id=page_id) == [
+        (1, "external", None), (2, "user", OWNER), (3, "user", OWNER),
+    ]
+    assert (notes / "saved.md").read_bytes() == b"# Saved\n"

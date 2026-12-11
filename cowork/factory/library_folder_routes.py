@@ -62,7 +62,8 @@ def read_project_library_folder(*, project_id: str) -> ProjectLibraryFolder:
 def save_project_library_folder(
     *, project_id: str, body: ProjectLibraryFolderSave, owner: WindowOwner,
 ) -> ProjectLibraryFolderListing:
-    # Points the project's pages at a folder of the person's and lists its files as their source pages.
+    # Points the project's pages at a folder of the person's and lists its files as source pages, each version 1
+    # recorded as changed outside Cowork, since the listing can't know who wrote a file it finds there.
     with _folder_errors():
         return save_library_folder(
             db_uri=get_app_settings().database.uri, owner_user_id=owner,
@@ -75,7 +76,8 @@ def save_project_library_folder(
     response_model=ProjectLibraryFolderListing,
 )
 def list_project_library_folder_files(*, project_id: str, owner: WindowOwner) -> ProjectLibraryFolderListing:
-    # Lists the folder's new files as the person's source pages, which every agent in the project reads.
+    # Lists the folder's new files as source pages, which every agent in the project reads, each version 1 recorded
+    # as changed outside Cowork rather than as the person's.
     with _folder_errors():
         return list_project_library_folder(
             db_uri=get_app_settings().database.uri, project_id=_project_id(project_id=project_id),

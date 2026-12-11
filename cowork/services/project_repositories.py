@@ -421,13 +421,13 @@ class ProjectRepositoryService:
         """Refuse a folder the project lists, or a checkout with no remote,
         that equals, sits inside or holds a project's own Library folder
         (``overlapping_library_folder_project``): Factory's agents work in it
-        in place, and the Library would list a file one wrote there as the
-        person's own. The refusal names the folder and that project
-        (``library_folder_overlap``). When ``before``, the row as stored, was
-        a checkout of the same folder with its remote, the change only
-        removes the remote, and the refusal says so. A checkout with a remote
-        is taken, since Factory's agents work in worktrees of it, so a notes
-        repository can be both."""
+        in place, so the files they work on would list as the project's
+        pages, as a worktree's would. The refusal names the folder and that
+        project (``library_folder_overlap``). When ``before``, the row as
+        stored, was a checkout of the same folder with its remote, the change
+        only removes the remote, and the refusal says so. A checkout with a
+        remote is taken, since Factory's agents work in worktrees of it, so a
+        notes repository can be both."""
         from cowork.factory.work_item_repositories import in_place_folder
 
         folder = in_place_folder(resource=resource)

@@ -585,7 +585,7 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
         raise LibraryFolderError(code="library_folder_data_folder")
     if any(folders_overlap(left=key, right=root) for root in worktrees):
         raise LibraryFolderError(code="library_folder_worktrees_folder")
-    # A file an agent writes in such a folder would list as the person's own.
+    # The files an agent works on there would list as pages, as a worktree's would.
     for project, folders in _in_place_folders(session=session):
         if any(folders_overlap(left=key, right=folder_key(folder=other)) for other in folders):
             raise LibraryFolderError(code="library_folder_project_folder", project_name=display_label(project))
@@ -913,7 +913,9 @@ def list_library_folder(
     under both limits clears the two. Otherwise each
     file the walk found and ``_new_files`` keeps is read, a batch at a time
     and before the batch's write, and listed in that write
-    (``list_folder_file_in_transaction``) as the folder row's owner's page.
+    (``list_folder_file_in_transaction``) as the folder row's owner's page,
+    its version 1 by an outside writer (``external``), since the listing
+    can't know who wrote a file it finds.
     A top-level README.md, context.md, state.md or log.md takes its kind
     (``_listed_kind``), every other file is a ``source``, its title is
     ``markdown_title``'s, and its date is the file's modification time. A
