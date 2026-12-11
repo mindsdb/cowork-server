@@ -62,6 +62,7 @@ from cowork.services.artifact_revisions import INLINE_PAGE_FILES
 
 if TYPE_CHECKING:
     from cowork.db.scoped import ScopedSession, TenantScope
+    from cowork.services.adopted_preview import PreviewSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +147,28 @@ class ExecutionRefused(RuntimeError):
 # Used for both static (HTML asset) and proxy (fullstack backend) mounts;
 # `kind` field on the preview-mount response payload discriminates.
 _PREVIEW_MOUNTS: dict[str, Path] = {}
+_ADOPTED_SNAPSHOTS: dict[str, PreviewSnapshot] = {}
+
+
+def adopted_backend_port(token: str, folder: Path) -> int | None:
+    snapshot = _ADOPTED_SNAPSHOTS[token]
+    project = snapshot.selection.source.trusted_anchor
+    entry = _LAUNCHED_BACKENDS.get(str(project), {}).get(folder.name, {})
+    process = LaunchedBackend.from_entry(entry)
+    original = entry.get("preview_snapshot")
+    if (original is not None and process.live and original.matches(snapshot)):
+        return process.port
+    return None
+
+
+def _register_preview(token: str, folder: Path, snapshot: PreviewSnapshot | None) -> None:
+    if snapshot is not None:
+        if len(_ADOPTED_SNAPSHOTS) >= 16:
+            oldest = next(iter(_ADOPTED_SNAPSHOTS))
+            _PREVIEW_MOUNTS.pop(oldest, None)
+            del _ADOPTED_SNAPSHOTS[oldest]
+        _ADOPTED_SNAPSHOTS[token] = snapshot
+    _PREVIEW_MOUNTS[token] = folder
 
 # Launched-by-cowork-server backend tracking, keyed by project root, then by
 # artifact slug inside it: anton's launcher keys the dict it is handed by slug
@@ -1009,7 +1032,7 @@ def resolve_artifact_path(
     raise FileNotFoundError("Artifact is not in a known artifacts directory")
 
 
-def _artifact_root_for(path: Path, *, scope: TenantScope | None) -> Path:
+def _artifact_root_for(path: Path, *, scope: TenantScope | None, container: Path | None = None) -> Path:
     """Climb from an artifact file to the folder that holds its
     `metadata.json` — the artifact root.
 
@@ -1023,14 +1046,14 @@ def _artifact_root_for(path: Path, *, scope: TenantScope | None) -> Path:
     (`<base>/.anton/artifacts/`) so a metadata-less tree can't send us
     climbing into the rest of the disk. Falls back to `path.parent`.
     """
-    containers = {str(d.resolve()) for d in _scan_artifact_dirs(scope=scope)}
+    containers = {container.resolve()} if container else {d.resolve() for d in _scan_artifact_dirs(scope=scope)}
     current = path.parent.resolve()
     while True:
         if (current / "metadata.json").is_file():
             return current
         # Stop at a container root (its direct children are the artifact
         # roots — it has no metadata.json of its own) or the fs root.
-        if str(current) in containers or current.parent == current:
+        if current in containers or current.parent == current:
             return path.parent.resolve()
         current = current.parent
 
@@ -2150,7 +2173,9 @@ def preview_artifact(path: Path) -> dict:
     return preview
 
 
-async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
+async def mount_preview(
+    path: Path, *, scope: TenantScope | None, snapshot: PreviewSnapshot | None = None
+) -> dict:
     """Register an artifact for iframe preview.
 
     ``path`` is already resolved inside ``scope``'s artifacts roots; ``scope``
@@ -2169,7 +2194,7 @@ async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
     # primary file's parent — fullstack apps keep their frontend in a
     # `static/` subdir. Resolve it explicitly for all backend lookups so
     # we read the `port` from the root, not from `static/`.
-    root = _artifact_root_for(path, scope=scope)
+    root = _artifact_root_for(path, scope=scope, container=snapshot.root if snapshot else None)
 
     # Backend+frontend artifacts: detect them by a `port` field in the
     # root's metadata.json. The iframe will load through our proxy
@@ -2209,12 +2234,24 @@ async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
         # absolute URL matches whatever host/scheme the client used to
         # reach us.
         root_token = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
-        _PREVIEW_MOUNTS[root_token] = root
-        backend = await _ensure_backend_running(root, backend_port, scope=scope)
+        if snapshot is None:
+            backend = await _ensure_backend_running(root, backend_port, scope=scope)
+        else:
+            backend = await _ensure_backend_running(
+                root, backend_port, scope=scope, project_root=snapshot.selection.source.trusted_anchor,
+                snapshot=snapshot,
+            )
+        if snapshot is not None and not snapshot.selection.current():
+            raise FileNotFoundError("Preview directory changed")
+        _register_preview(root_token, root, snapshot)
+        display_root = root
+        if snapshot is not None:
+            display_root = (snapshot.selection.source.base / snapshot.selection.slug
+                            / root.relative_to(snapshot.root))
         return {
             "kind": "proxy",
             "token": root_token,
-            "artifactDir": str(root),
+            "artifactDir": str(display_root),
             "port": backend.port if backend.running else backend_port,
             "backendRunning": backend.running,
             "launchError": "" if backend.running else backend.detail,
@@ -2229,15 +2266,18 @@ async def mount_preview(path: Path, *, scope: TenantScope | None) -> dict:
     # `kind` discriminator so the client doesn't have to infer.
     if path.suffix.lower() != ".html":
         raise ValueError("Preview mount is only available for HTML artifacts")
+    if snapshot is not None and not snapshot.selection.current():
+        raise FileNotFoundError("Preview directory changed")
     token = hashlib.sha256(str(parent).encode("utf-8")).hexdigest()[:16]
-    _PREVIEW_MOUNTS[token] = parent
+    _register_preview(token, parent, snapshot)
 
     return {
         "kind": "static",
         "token": token,
         "entry": path.name,
         "relUrl": f"/artifacts/preview-asset/{token}/{path.name}",
-        "serveUrl": serve_url_for(path, scope=scope),
+        "serveUrl": (f"/api/v1/artifacts/preview-asset/{token}/{quote(path.name)}"
+                     if snapshot else serve_url_for(path, scope=scope)),
         # Route through _published_url_for so a soft-deleted (published=False)
         # record reports an empty URL — matching the artifact grid and the
         # fullstack branch, instead of surfacing a dead 4nton.ai link.
@@ -2257,6 +2297,9 @@ def preview_mount_for(token: str, *, scope: TenantScope | None) -> Path | None:
     """
     mounted = _PREVIEW_MOUNTS.get(token)
     if mounted is None:
+        return None
+    snapshot = _ADOPTED_SNAPSHOTS.get(token)
+    if snapshot is not None and not snapshot.selection.current():
         return None
     # Desktop has one user and org mode has no mounts, so the per-asset scan
     # guards nobody there; skipping it keeps a 30-asset preview from rescanning
@@ -2529,7 +2572,8 @@ def _resolve_project_root(artifact_dir: Path, *, scope: TenantScope | None) -> P
 
 
 async def _ensure_backend_running(
-    artifact_dir: Path, port: int, *, scope: TenantScope | None
+    artifact_dir: Path, port: int, *, scope: TenantScope | None, project_root: Path | None = None,
+    snapshot: PreviewSnapshot | None = None,
 ) -> BackendStatus:
     """Bring up the artifact's backend if it isn't already listening.
 
@@ -2550,9 +2594,22 @@ async def _ensure_backend_running(
     slug = artifact_dir.name
     # The project root first, so nothing about the port is reported for an
     # artifact outside the caller's own projects.
-    project_root = _resolve_project_root(artifact_dir, scope=scope)
+    if project_root is None:
+        project_root = _resolve_project_root(artifact_dir, scope=scope)
     if project_root is None:
         return BackendStatus(running=False, detail="Artifact is not in a registered project.", port=0)
+    if snapshot is not None:
+        async with _launch_lock(project_root=project_root, slug=slug):
+            entry = _LAUNCHED_BACKENDS.get(str(project_root), {}).get(slug, {})
+            previous = entry.get("preview_snapshot")
+            process = LaunchedBackend.from_entry(entry)
+            if (previous is not None and process.live and process.port
+                    and previous.matches(snapshot)):
+                _record_backend_port(artifact_dir, process.port)
+                return BackendStatus(True, "already_running", process.port)
+            return await _launch_backend_locked(
+                artifact_dir, project_root=project_root, scope=scope, snapshot=snapshot
+            )
     if _backend_answers(project_root=project_root, slug=slug, port=port, scope=scope):
         return BackendStatus(running=True, detail="already_running", port=port)
 
@@ -2562,9 +2619,7 @@ async def _ensure_backend_running(
     async with _launch_lock(project_root=project_root, slug=slug):
         if _backend_answers(project_root=project_root, slug=slug, port=port, scope=scope):
             return BackendStatus(running=True, detail="already_running", port=port)
-        return await _launch_backend_locked(
-            artifact_dir, project_root=project_root, scope=scope
-        )
+        return await _launch_backend_locked(artifact_dir, project_root=project_root, scope=scope)
 
 
 def _record_backend_port(artifact_dir: Path, port: int) -> None:
@@ -2579,7 +2634,8 @@ def _record_backend_port(artifact_dir: Path, port: int) -> None:
 
 
 async def _launch_backend_locked(
-    artifact_dir: Path, *, project_root: Path, scope: TenantScope | None
+    artifact_dir: Path, *, project_root: Path, scope: TenantScope | None,
+    snapshot: PreviewSnapshot | None = None,
 ) -> BackendStatus:
     """Spawn the artifact's backend via anton's shared launcher.
 
@@ -2669,12 +2725,16 @@ async def _launch_backend_locked(
 
     launcher_params = inspect.signature(launch_artifact_backend).parameters
     launch_kwargs: dict = {"ds_env": extra_env} if "ds_env" in launcher_params else {"extra_env": extra_env}
+    if snapshot is not None:
+        if "preview_directory" not in launcher_params:
+            return BackendStatus(running=False, port=0, detail="Update Anton to start this existing-folder preview.")
+        launch_kwargs["preview_directory"] = snapshot.temporary
     # The preview only needs the backend up. Without reuse, a preview that
     # waited on anton's folder lock behind the agent's launch would stop the
     # backend the agent has just started and returned. Where projects are
     # partitioned the proxy trusts only backends this server launched, so
     # those keep starting their own. Absent on an older anton pin.
-    if "reuse_running" in launcher_params and (
+    if snapshot is None and "reuse_running" in launcher_params and (
         scope is None or not scope.partitioned_for(PersonalResource.PROJECTS)
     ):
         launch_kwargs["reuse_running"] = True
@@ -2694,6 +2754,9 @@ async def _launch_backend_locked(
         return BackendStatus(running=False, detail=detail, port=0)
 
     new_port = int(result["port"])
+    if snapshot is not None:
+        # The process can outlive its first mount token and uses this directory as its cwd.
+        _LAUNCHED_BACKENDS[str(project_root)][slug]["preview_snapshot"] = snapshot
     # Persist the new port directly to metadata.json. The proxy reads
     # metadata.json on every request — without this write it would keep
     # dialing the stale port even though the backend is healthy on a
