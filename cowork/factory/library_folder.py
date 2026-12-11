@@ -298,6 +298,15 @@ def _listable_name(*, name: str) -> bool:
     return "\\" not in name
 
 
+def walk_skips_folder(*, name: str) -> bool:
+    """Whether a walk of a Library folder leaves out a folder named ``name``
+    and everything below it: a name that starts with ``.``, such as ``.git``
+    and a volume's ``.Trashes``, ``node_modules`` (``_SKIPPED_FOLDER``), and
+    the folder Factory keeps worktrees in, in any case
+    (``_WORKTREES_FOLDER_KEY``)."""
+    return name.startswith(".") or name == _SKIPPED_FOLDER or path_key(path=name) == _WORKTREES_FOLDER_KEY
+
+
 class _Walker:
     """One walk of a Library folder, which follows no link and opens no file."""
 
@@ -349,9 +358,8 @@ class _Walker:
         if name.startswith(".") or entry.is_symlink() or entry.is_junction():
             return True
         if entry.is_dir(follow_symlinks=False):
-            skipped = name == _SKIPPED_FOLDER or path_key(path=name) == _WORKTREES_FOLDER_KEY
             # A file below this folder needs one part more.
-            if not skipped and len(parts) + 2 <= MAX_PATH_PARTS and _listable_name(name=name):
+            if not walk_skips_folder(name=name) and len(parts) + 2 <= MAX_PATH_PARTS and _listable_name(name=name):
                 folders.append(name)
             return True
         if not name.lower().endswith(".md") or not entry.is_file(follow_symlinks=False):
@@ -380,7 +388,7 @@ def walk_library_folder(*, folder: Path) -> FolderWalk:
     (``_page_folder``), and skips every link and junction, file or folder,
     every name that starts with ``.``, each folder named exactly
     ``node_modules``, each folder named ``_cowork-factory`` in any case,
-    where Factory keeps worktrees (``_WORKTREES_FOLDER_KEY``), every file
+    where Factory keeps worktrees (``walk_skips_folder``), every file
     whose name doesn't end with ``.md`` in any case, and every path
     ``folder_page_location`` refuses. It counts each
     Markdown file it doesn't skip as a link or a hidden name, those under a

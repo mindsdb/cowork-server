@@ -1168,6 +1168,16 @@ class LibraryPageRow(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=UTCDateTime)
     #: When the user moved the page to the Trash; None while it is listed.
     trashed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Where the purge moves the page's file while it checks it
+    #: (``cowork.factory.library_purge``): the project's own Library folder
+    #: the purge moves it in, absolute, as the project's folder row gave it.
+    #: Set with ``set_aside_path`` in a write committed before the move and
+    #: cleared with it in the write that settles the file, so a file left
+    #: there always has a row that records it; None otherwise.
+    set_aside_root: str | None = None
+    #: The hidden file's path in ``set_aside_root``, ``/``-separated, ending
+    #: in the hidden name; None with ``set_aside_root``.
+    set_aside_path: str | None = None
 
 
 class LibraryUnlistedFile(FactoryModel, table=True):

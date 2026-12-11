@@ -1,11 +1,22 @@
 """Let a Project name its own Library folder, mark where each page's file came
-from, key each page's path as APFS compares names, and remember the files
-whose listed page was purged."""
+from, key each page's path as APFS compares names, name the hidden file a
+purge moves a page's file to, and remember the files whose listed page was
+purged."""
 
+import errno
+import os
+import re
+import secrets
+import shlex
+import stat
+import sys
 import unicodedata
+from contextlib import suppress
+from pathlib import Path
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
+from alembic.util import CommandError
 
 revision = "bd938e5909bb"
 down_revision = "3c7a9e1d5b20"
@@ -55,6 +66,8 @@ def upgrade() -> None:
     op.create_index(
         "ux_library_pages_project_path_key", "library_pages", ["project_id", "path_key"], unique=True,
     )
+    op.add_column("library_pages", sa.Column("set_aside_root", sa.String()))
+    op.add_column("library_pages", sa.Column("set_aside_path", sa.String()))
     op.create_table(
         "library_unlisted_files",
         sa.Column("project_id", sa.String(), primary_key=True),
@@ -111,10 +124,370 @@ def _republish_pages_in_own_folders() -> None:
     )
 
 
+#: The hidden name this revision's purge gives a page's file while it
+#: checks it (``cowork.factory.library_purge``): ``.cowork-purge-``, 12 hex
+#: digits, ``-``, 16 hex digits and ``.purge``.
+_SET_ASIDE_NAME = re.compile(r"\.cowork-purge-[0-9a-f]{12}-[0-9a-f]{16}\.purge")
+
+#: Each page whose row records a file a purge left under its hidden name:
+#: the project's own Library folder the purge moved it in and the hidden
+#: file's path there, as the purge wrote them, whether or not the project
+#: or its folder row is still there.
+_SET_ASIDE_PAGES = (
+    "SELECT page_id, path, set_aside_root, set_aside_path FROM library_pages "
+    "WHERE set_aside_root IS NOT NULL ORDER BY page_id"
+)
+
+def _stem_and_suffix(name: str) -> tuple[str, str]:
+    """``name`` without its last ``.`` part, and that part with its ``.``."""
+    stem, dot, suffix = name.rpartition(".")
+    return (stem, dot + suffix) if stem else (name, "")
+
+
+def _kept_name(name: str) -> str:
+    """``cowork.factory.library_purge._kept_name`` as this revision ships it:
+    ``<name without .md> (kept <6 hex>).md``."""
+    stem, suffix = _stem_and_suffix(name)
+    return f"{stem} (kept {secrets.token_hex(3)}){suffix}"
+
+
+def _is_kept_name(entry: str, *, of: str) -> bool:
+    """Whether ``entry`` is a name ``_kept_name`` makes for ``of``."""
+    stem, suffix = _stem_and_suffix(of)
+    return re.fullmatch(f"{re.escape(stem)} \\(kept [0-9a-f]{{6}}\\){re.escape(suffix)}", entry) is not None
+
+
+#: ``os.O_NOFOLLOW`` where the platform has it.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+#: ``os.O_BINARY`` where the platform has it, so a copy keeps its bytes on
+#: Windows, where a descriptor opened without it writes each LF as CRLF.
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+#: How many bytes of a file ``_copy_exclusively`` reads and writes at a time.
+_COPY_CHUNK_BYTES = 1 << 16
+
+
+def _copy_exclusively(*, source: Path, target: Path) -> None:
+    """Copy ``source`` to a new file at ``target``, created only where no
+    entry is before a byte is read, a chunk at a time, so the copy holds one
+    chunk in memory whatever the file's size, and sync it. The copy counts
+    only while ``source``, opened following no link (``_no_link``), is still
+    the file its name held, unchanged, once copied (``_identity``). A copy
+    that fails part-way, or whose source changed meanwhile, raises, and
+    ``source`` stays as it is. It removes the file it made while ``target``
+    still holds it, unchanged from what the file it keeps open reports then,
+    so a file that took the name since stays: a new file on exFAT and FAT32
+    on macOS takes another inode number once its first bytes are written."""
+    with open(source, "rb", opener=_no_link) as reader:
+        read = os.fstat(reader.fileno())
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, stat.S_IMODE(read.st_mode))
+        with os.fdopen(fd, "wb") as writer:
+            try:
+                remaining = read.st_size
+                while remaining > 0 and (chunk := reader.read(min(remaining, _COPY_CHUNK_BYTES))):
+                    writer.write(chunk)
+                    remaining -= len(chunk)
+                writer.flush()
+                os.fsync(writer.fileno())
+                if not _identity(read) == _identity(os.fstat(reader.fileno())) == _identity(os.lstat(source)):
+                    raise OSError(errno.EAGAIN, "The file changed while it was copied", str(source))
+            except BaseException:
+                with suppress(OSError):
+                    if _identity(os.lstat(target)) == _identity(os.fstat(writer.fileno())):
+                        os.unlink(target)
+                raise
+
+
+def _publish(*, folder: Path, aside: str, name: str) -> None:
+    """Give the file at ``aside`` in ``folder`` the name ``name`` only while
+    no entry has it: a hard link, or on a volume with no hard link, such as
+    exFAT and FAT32 on macOS, a copy to a file created only where no entry
+    is (``_copy_exclusively``). Only then does ``aside`` go, so a crash
+    mid-copy leaves the whole file under its hidden name. A name that an
+    entry has raises ``FileExistsError`` and leaves ``aside`` as it is."""
+    source, target = folder / aside, folder / name
+    follow = {"follow_symlinks": False} if os.link in os.supports_follow_symlinks else {}
+    try:
+        os.link(source, target, **follow)
+    except (FileExistsError, FileNotFoundError):
+        raise
+    except OSError:
+        _copy_exclusively(source=source, target=target)
+    os.unlink(source)
+
+
+def _a_folder(path: Path) -> bool:
+    """Whether ``path`` is a folder and not a link to one."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _there(path: Path) -> bool:
+    """Whether an entry is at ``path``, a link included. Only a missing entry
+    answers False; any other error of the lstat raises."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+#: What reading a folder answers when the person running the downgrade may
+#: not read it, as a volume's ``.Trashes`` (mode 01333) answers even its
+#: owner.
+_UNREADABLE = frozenset({errno.EACCES, errno.EPERM})
+
+
+def _walk_skips(name: str) -> bool:
+    """``cowork.factory.library_folder.walk_skips_folder`` as this revision
+    ships it, kept here so the downgrade walks as the purge walks when a
+    later build changes the module: the Library's own walk leaves out a
+    folder whose name starts with ``.``, such as ``.git`` and a volume's
+    ``.Trashes``, one named ``node_modules``, and one named
+    ``_cowork-factory`` in any case, where Factory keeps worktrees."""
+    return name.startswith(".") or name == "node_modules" or _path_key(path=name) == _path_key(path="_cowork-factory")
+
+
+def _holder(*, root: Path, folder: tuple[str, ...], aside: str) -> Path | None:
+    """The folder that holds the hidden name ``aside``, as this revision's
+    purge looks for it (``_find_set_aside`` in
+    ``cowork.factory.library_purge``): ``folder`` below ``root`` when each
+    folder on the way is a folder, not a link, and holds the name there;
+    otherwise the first folder below ``root`` that a walk finds the name in,
+    in name order and depth first, as the purge's walk goes. The walk enters
+    no link and leaves out each folder ``_walk_skips`` names, and a folder
+    below ``root`` that it may not read, as the Library's own walk does. It
+    lists each folder before it looks for the name there, so it leaves out a
+    folder that can be entered but not listed, as with mode 0333, as the
+    purge's walk leaves out a folder it can't open to read. None when no
+    folder the walk reads holds the name. A root that isn't there or isn't a
+    folder, a folder on ``folder``'s path that can't be read, and any other
+    error of the walk raise."""
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "The Library folder is not a folder", str(root))
+    if all(_a_folder(root.joinpath(*folder[:depth])) for depth in range(1, len(folder) + 1)):
+        if _there(root.joinpath(*folder, aside)):
+            return root.joinpath(*folder)
+    unread: list[tuple[str, ...]] = [()]
+    while unread:
+        parts = unread.pop()
+        current = root.joinpath(*parts)
+        try:
+            with os.scandir(current) as entries:
+                below = sorted(
+                    entry.name for entry in entries
+                    if entry.is_dir(follow_symlinks=False) and not _walk_skips(entry.name)
+                )
+            if _there(current / aside):
+                return current
+        except OSError as error:
+            # The root and the folders on the marker's own path raise, as the purge's walk does.
+            if parts == folder[:len(parts)] or error.errno not in _UNREADABLE:
+                raise
+            continue
+        unread.extend((*parts, name) for name in reversed(below))
+    return None
+
+
+#: ``os.O_NONBLOCK`` where the platform has it, so an open never waits on a
+#: FIFO's writer.
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _no_link(path: str, flags: int) -> int:
+    """An ``open`` opener that follows no link at ``path`` and never waits on
+    a FIFO's writer."""
+    return os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK)
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """``cowork.common.paths.file_identity`` as this revision ships it: what
+    changes when a file is replaced or written, its device and inode number,
+    size, and change and modification times."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+#: How many bytes of each file ``_same_bytes`` compares at a time.
+_COMPARE_CHUNK_BYTES = 1 << 16
+
+
+def _same_bytes(*, aside: Path, other: Path) -> bool:
+    """Whether ``other`` and ``aside`` are regular files of one size that
+    hold the very same bytes, as a crash between a give-back's copy and its
+    unlink leaves them on a volume with no hard link (``_publish``). As this
+    revision's purge compares them (``_same_bytes`` in
+    ``cowork.factory.library_purge``), the bytes are compared a chunk at a
+    time whatever their size, and each file is opened following no link
+    (``_no_link``) and is still the file its name held, unchanged, once
+    read. A link, a folder, a file that changed while it was read, and a
+    file that can't be read hold other bytes."""
+    try:
+        held, found = os.lstat(aside), os.lstat(other)
+        if not (stat.S_ISREG(held.st_mode) and stat.S_ISREG(found.st_mode)) or held.st_size != found.st_size:
+            return False
+        with open(aside, "rb", opener=_no_link) as first, open(other, "rb", opener=_no_link) as second:
+            before = os.fstat(first.fileno()), os.fstat(second.fileno())
+            remaining = held.st_size
+            while remaining > 0:
+                chunk = first.read(min(remaining, _COMPARE_CHUNK_BYTES))
+                if not chunk or chunk != second.read(len(chunk)):
+                    return False
+                remaining -= len(chunk)
+            after = os.fstat(first.fileno()), os.fstat(second.fileno())
+    except OSError:
+        return False
+    return all(
+        _identity(named) == _identity(read) == _identity(then)
+        for named, read, then in zip((held, found), before, after, strict=True)
+    )
+
+
+def _give_back(*, holder: Path, aside: str, name: str) -> None:
+    """Give the file at ``aside`` in ``holder`` back at ``name``, or beside a
+    file that has ``name`` as ``<name without .md> (kept <6 hex>).md``, only
+    while no entry has that name (``_publish``). When ``name`` or a kept name
+    already holds the file, as the very file or as a regular file with the
+    very same bytes (``_same_bytes``), as a crash between a give-back's hard
+    link or copy and its unlink leaves it, only ``aside`` goes, and no byte
+    is lost. The very file counts only while the file at ``aside`` and the
+    other file each have a second link, as one file under both names has,
+    as the purge's twin check counts it: on a volume that reports one inode
+    number for every file, as some network drives on Windows do,
+    ``os.path.samestat`` reads any two files as one. Files at both names
+    raise ``FileExistsError`` and leave ``aside`` as it is."""
+    held = os.lstat(holder / aside)
+    with os.scandir(holder) as entries:
+        twins = [
+            entry for entry in entries
+            if (entry.name == name or _is_kept_name(entry.name, of=name)) and (
+                (held.st_nlink > 1 and entry.stat(follow_symlinks=False).st_nlink > 1
+                 and os.path.samestat(held, entry.stat(follow_symlinks=False)))
+                or _same_bytes(aside=holder / aside, other=Path(entry.path))
+            )
+        ]
+    if twins:
+        os.unlink(holder / aside)
+        return
+    for target in (name, _kept_name(name)):
+        try:
+            _publish(folder=holder, aside=aside, name=target)
+        except FileExistsError:
+            continue
+        return
+    raise FileExistsError(errno.EEXIST, "Another file has the name and the kept name", str(holder / name))
+
+
+def _what_to_do(error: Exception) -> str:
+    """The step that lets the downgrade give a file back after ``error``."""
+    code = getattr(error, "errno", None)
+    if code in _UNREADABLE:
+        return "a folder on its path is there but can't be read or written: make it readable and writable"
+    if code in (errno.ENOENT, errno.ENOTDIR):
+        return "its Library folder isn't there: bring it back where it was"
+    if code == errno.EAGAIN:
+        return "it changed while the downgrade copied it: run the downgrade again"
+    return "fix that error"
+
+
+def _leave_command() -> str:
+    """The command that runs this downgrade again with the override, ``-x``
+    before ``downgrade``: on the database ``DATABASE_URI`` names, when the
+    environment names one, and to the revision the person gave."""
+    revision = context.get_context().opts.get("destination_rev") or "<revision>"
+    command = shlex.join(
+        ["uv", "run", "alembic", "-c", "cowork/factory/alembic.ini", "-x", "set_aside=leave", "downgrade", revision],
+    )
+    database_uri = os.environ.get("DATABASE_URI")
+    return f"DATABASE_URI={shlex.quote(database_uri)} {command}" if database_uri else command
+
+
+def _give_back_set_aside_files() -> None:
+    """Give back each file this revision's purge moved to its hidden name and
+    left there, which the page's row records (``set_aside_root`` and
+    ``set_aside_path``): a crash, or a folder that went away after the move,
+    leaves one before any start of this revision's build gives it back. The
+    preceding build knows no such name, so the person's edit would stay
+    hidden for good. The rows alone find each file, so a page whose project
+    was deleted counts too.
+
+    Each file is looked for where its row records it, and when that folder
+    lacks the name or isn't there, by a walk of the row's Library folder
+    that enters no link and leaves out each folder the Library's own walk
+    leaves out, dot folders such as ``.git`` and ``.Trashes`` among them,
+    and a folder it may not read (``_holder``). A walk that finds it nowhere
+    leaves nothing to give back: the person moved or removed it, or moved it
+    into a folder the walk leaves out. A file found goes back in the folder
+    it is in, at its page's name, or beside a file that has the name as
+    ``<name without .md> (kept <6 hex>).md`` (``_give_back``). The give-back
+    makes a name only where no entry is. It removes the hidden file once a
+    visible name holds it, or when the page's name or a kept name already
+    holds it, as the very file or with the very same bytes, and it removes
+    the file of a copy that fails part-way, which it made itself. Nothing
+    else is removed.
+
+    When a file can't be given back, as when its Library folder isn't there
+    or a folder on its path can't be read or written, the downgrade prints
+    to stderr each such file's absolute path, the name it should take and
+    what to do (``_what_to_do``), and the command that runs the downgrade
+    again with the override, ``-x`` before ``downgrade``
+    (``_leave_command``), and it raises ``CommandError`` with the same text
+    before it changes the schema. Files given back before it raises stay
+    given back. With ``-x set_aside=leave``, the downgrade prints the list
+    and goes on, and each listed file stays under its hidden name, which no
+    row records once the downgrade drops the columns."""
+    connection = op.get_bind()
+    stranded = []
+    for page_id, path, root, hidden in connection.exec_driver_sql(_SET_ASIDE_PAGES).all():
+        *folder, aside = hidden.split("/")
+        name = path.split("/")[-1]
+        where = Path(root).joinpath(*folder)
+        try:
+            if (not Path(root).is_absolute() or not _SET_ASIDE_NAME.fullmatch(aside)
+                    or any(part in ("", ".", "..") for part in (*folder, name))):
+                raise ValueError("Not a name or a path a purge of this revision makes")
+            holder = _holder(root=Path(root), folder=tuple(folder), aside=aside)
+            if holder is not None:
+                where = holder
+                _give_back(holder=holder, aside=aside, name=name)
+        except (OSError, ValueError) as error:
+            reason = errno.errorcode.get(getattr(error, "errno", None) or 0, type(error).__name__)
+            stranded.append(
+                f"  {where / aside}\n    should be {where / name} (page {page_id}, {reason}: {_what_to_do(error)})"
+            )
+    if not stranded:
+        return
+    files = "\n".join(stranded)
+    if context.get_x_argument(as_dictionary=True).get("set_aside") == "leave":
+        # Printed rather than logged: the alembic command line configures no logging.
+        print(
+            "The downgrade could not give back these files a purge left under hidden names, and leaves each one "
+            f"under its hidden name, which no row records once the downgrade ends:\n{files}",
+            file=sys.stderr,
+        )
+        return
+    refusal = (
+        "The downgrade could not give back these files a purge left under hidden names, and the preceding build "
+        f"knows no such name:\n{files}\nDo what each file's line says, and run the downgrade again. To downgrade now "
+        "and leave each of these files under its hidden name, run it with -x set_aside=leave before downgrade:\n"
+        f"  {_leave_command()}"
+    )
+    # Printed as well as raised: the alembic command line wraps a failure's message to the terminal's width.
+    print(refusal, file=sys.stderr)
+    raise CommandError(refusal)
+
+
 def downgrade() -> None:
+    _give_back_set_aside_files()
     _delete_listed_pages()
     _republish_pages_in_own_folders()
     op.drop_table("library_unlisted_files")
+    op.drop_column("library_pages", "set_aside_path")
+    op.drop_column("library_pages", "set_aside_root")
     op.drop_index("ux_library_pages_project_path_key", table_name="library_pages")
     op.drop_column("library_pages", "path_key")
     op.drop_column("library_pages", "file_origin")

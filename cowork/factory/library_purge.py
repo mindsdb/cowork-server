@@ -1,24 +1,56 @@
 """Remove the Library pages that have spent longer than ``TRASH_RETENTION`` in the Trash."""
 
 import asyncio
+import errno
+import hashlib
 import logging
-from contextlib import AbstractContextManager
+import os
+import re
+import secrets
+import stat
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select
 
-from cowork.common.paths import PinnedDir, dir_fsync, dir_scandir, dir_unlink, is_staged_copy
+from cowork.common.paths import (
+    NO_EXCLUSIVE_PUBLISH_ERRNOS,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    PinnedDir,
+    dir_create_exclusively,
+    dir_exists,
+    dir_fsync,
+    dir_lstat,
+    dir_open,
+    dir_publish_exclusively,
+    dir_rename,
+    dir_scandir,
+    dir_unlink,
+    file_identity,
+    is_child_name,
+    is_staged_copy,
+    open_pinned_child,
+    read_bounded,
+)
+from cowork.db.migration_backup import failure_reason
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library import (
     PageLocation,
     PageLocationError,
     _location,
+    _own_folder,
     _page_folder,
     _sqlite_busy,
     _warn_and_go_on,
     record_unlisted_file_in_transaction,
 )
 from cowork.factory.library_contracts import TRASH_RETENTION
+from cowork.factory.library_folder import walk_skips_folder
 from cowork.factory.models import LibraryPageRow, MemorySlotVersion, PageBlobRow, PageVersionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
@@ -35,6 +67,11 @@ def _due_page_ids(*, session: Session, now: datetime) -> list[str]:
     return list(session.exec(
         select(LibraryPageRow.page_id).where(col(LibraryPageRow.trashed_at) < now - TRASH_RETENTION)
     ).all())
+
+
+def _stored_versions(*, session: Session, page_id: str) -> frozenset[str]:
+    """The sha256 of each of the page's stored versions."""
+    return frozenset(session.exec(select(PageVersionRow.sha256).where(PageVersionRow.page_id == page_id)).all())
 
 
 def _unlink_unless_gone(*, folder: PinnedDir, name: str) -> None:
@@ -58,25 +95,600 @@ def _sync_folder(*, folder: PinnedDir, page_id: str) -> None:
         )
 
 
-def _remove_page_file(*, location: PageLocation, page_id: str, keep_file: bool) -> None:
+def _set_aside_name(name: str) -> str:
+    """A new hidden name for the page's file ``name`` while the purge checks
+    it (``_remove_if_stored``): ``.cowork-purge-``, the first 12 hex digits
+    of the SHA-256 of the file's name, ``-``, 16 random hex digits and
+    ``.purge``. A listing skips a name that starts with ``.``, and no
+    clean-up removes one."""
+    return f".cowork-purge-{hashlib.sha256(os.fsencode(name)).hexdigest()[:12]}-{secrets.token_hex(8)}.purge"
+
+
+#: A name ``_set_aside_name`` makes.
+_SET_ASIDE_NAME = re.compile(r"\.cowork-purge-[0-9a-f]{12}-[0-9a-f]{16}\.purge")
+
+
+class SetAsideMarker(NamedTuple):
+    """Where the purge moved a page's file to check it, as the page's row
+    records it from the purge's mark (``_mark_the_move``) until the write
+    that settles the file: ``set_aside_root`` and ``set_aside_path``.
+    Whatever settles the file finds it from these alone, never from the
+    folder rows or from where the page's file lives now."""
+
+    #: The project's own Library folder the purge moved the file in,
+    #: absolute, as the project's folder row gave it.
+    root: Path
+    #: The folders from ``root`` down to the one the purge moved the file in.
+    folder: tuple[str, ...]
+    #: The hidden name the file took there (``_set_aside_name``).
+    name: str
+
+    def path(self) -> str:
+        """The hidden file's absolute path as the marker records it."""
+        return str(self.root.joinpath(*self.folder, self.name))
+
+
+def _marker(page: LibraryPageRow) -> SetAsideMarker | None:
+    """The page's marker, or None while its row records none. A marker no
+    mark writes, such as one whose path isn't a hidden name under plain
+    folder names, raises ``PageLocationError``, so the page keeps it."""
+    if page.set_aside_root is None or page.set_aside_path is None:
+        return None
+    *folder, name = page.set_aside_path.split("/")
+    root = Path(page.set_aside_root)
+    if not root.is_absolute() or not all(is_child_name(part) for part in folder) or not _SET_ASIDE_NAME.fullmatch(name):
+        raise PageLocationError("a purge's marker that no mark writes")
+    return SetAsideMarker(root=root, folder=tuple(folder), name=name)
+
+
+def _clear_marker(page: LibraryPageRow) -> None:
+    page.set_aside_root = None
+    page.set_aside_path = None
+
+
+def _page_name(page: LibraryPageRow) -> str:
+    """The name of the page's file: the last part of its stored path."""
+    name = PurePosixPath(page.path).name
+    if not is_child_name(name):
+        raise PageLocationError("invalid Library file name")
+    return name
+
+
+def _in_the_markers_folder(*, location: PageLocation | None, marker: SetAsideMarker) -> bool:
+    """Whether the page's file still lives in the folder the marker names,
+    in the project's own Library folder the purge moved it in. False once no
+    project's own Library folder places the page there, as after its
+    project's delete, which places it in the store's Library folder, and for
+    a page no Library folder places."""
+    if location is None or not location.folder.picked:
+        return False
+    folder = location.folder
+    return folder.picked_folder() == marker.root and folder.names[folder.fixed:] == marker.folder
+
+
+def _stem_and_suffix(name: str) -> tuple[str, str]:
+    """``name`` without its last ``.`` part, and that part with its ``.``."""
+    stem, dot, suffix = name.rpartition(".")
+    return (stem, dot + suffix) if stem else (name, "")
+
+
+def _kept_name(name: str) -> str:
+    """A visible name beside ``name`` for a file the purge puts back when
+    another file took ``name`` meanwhile, such as ``plan (kept 3fa9c2).md``.
+    A page Cowork made has a name of at most 130 ASCII characters
+    (``initial_path``), so the longer name still fits every volume."""
+    stem, suffix = _stem_and_suffix(name)
+    return f"{stem} (kept {secrets.token_hex(3)}){suffix}"
+
+
+def _is_kept_name(entry: str, *, of: str) -> bool:
+    """Whether ``entry`` is a name ``_kept_name`` makes for ``of``."""
+    stem, suffix = _stem_and_suffix(of)
+    return re.fullmatch(f"{re.escape(stem)} \\(kept [0-9a-f]{{6}}\\){re.escape(suffix)}", entry) is not None
+
+
+def _whole_file(*, folder: PinnedDir, name: str) -> bytes | None:
+    """The bytes of the regular file ``name`` in the pinned folder, read
+    through the folder's descriptor following no link, while it is still
+    that file, unchanged, once read. None for a link, a folder, a file over
+    the size limit and a file that changed while it was read. Any other
+    error raises, as a missing file does."""
+    try:
+        fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return None
+        raise
+    try:
+        read = os.fstat(fd)
+        if not stat.S_ISREG(read.st_mode) or read.st_size > LIBRARY_MAX_BODY_BYTES:
+            return None
+        body = b"".join(read_bounded(fd, read.st_size))
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    same = file_identity(read) == file_identity(after) == file_identity(dir_lstat(folder, name))
+    return body if same else None
+
+
+def _holds_a_stored_version(*, folder: PinnedDir, name: str, stored: frozenset[str]) -> bool:
+    """Whether ``name`` in the pinned folder is a regular file that holds one
+    of the page's stored versions byte for byte (``stored``), read whole and
+    unchanged (``_whole_file``). A link, a folder or a file over the size
+    limit holds none. Any other error raises, as a missing file does."""
+    body = _whole_file(folder=folder, name=name)
+    return body is not None and hashlib.sha256(body).hexdigest() in stored
+
+
+def _unchanged_since(*, folder: PinnedDir, name: str, fd: int, read: os.stat_result) -> None:
+    """Raise unless the open file ``fd`` and ``name`` in the pinned folder
+    are still the file ``read`` describes, unchanged."""
+    if not file_identity(read) == file_identity(os.fstat(fd)) == file_identity(dir_lstat(folder, name)):
+        raise OSError(errno.EAGAIN, "The file changed while it was copied", name)
+
+
+def _publish_set_aside(*, folder: PinnedDir, aside: str, name: str) -> None:
+    """Give the file at ``aside`` the name ``name`` only while no entry has
+    it: by a hard link or an exclusive rename (``dir_publish_exclusively``),
+    or, on a volume with neither, such as exFAT and FAT32 on macOS, by a copy
+    to a file created under ``name`` with ``O_EXCL`` before a byte is read
+    (``dir_create_exclusively``). The copy goes a chunk at a time, so it
+    holds one chunk in memory whatever the file's size, and it counts only
+    once it is synced and the file at ``aside`` is still the file it read,
+    unchanged (``_unchanged_since``). Only then does ``aside`` go, so a
+    crash mid-copy leaves the whole file under its hidden name. A copy that
+    fails part-way, or whose source changed meanwhile, removes the file it
+    made and raises, and ``aside`` stays. A name taken meanwhile raises
+    ``FileExistsError`` and leaves ``aside`` as it is. A crash between a
+    hard link and the unlink leaves both names on one file, and a crash
+    between the copy and the unlink leaves two files with the same bytes,
+    which the next settle finds (``_given_back_already``)."""
+    try:
+        dir_publish_exclusively(root=folder, stage=aside, name=name)
+    except OSError as error:
+        if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS:
+            raise
+        fd = dir_open(folder, aside, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        try:
+            read = os.fstat(fd)
+            if not stat.S_ISREG(read.st_mode):
+                raise error
+            dir_create_exclusively(
+                folder, name, chunks=read_bounded(fd, read.st_size), mode=stat.S_IMODE(read.st_mode),
+                check=lambda: _unchanged_since(folder=folder, name=aside, fd=fd, read=read),
+            )
+        finally:
+            os.close(fd)
+    _unlink_unless_gone(folder=folder, name=aside)
+
+
+def _put_back(*, folder: PinnedDir, place: Path, aside: str, name: str, page_id: str) -> None:
+    """Put the file at ``aside`` back at ``name``, or at a visible name beside
+    it (``_kept_name``) when another file took ``name`` meanwhile, so both
+    stay, and then the warning ``factory_library_purge_kept_beside`` names
+    the kept file's absolute path (``kept_file``). When files hold both
+    names, the file stays at ``aside``: the warning
+    ``factory_library_purge_set_aside`` names its absolute path
+    (``set_aside_file``), and ``FileExistsError`` raises, so the write that
+    settles it rolls back and the page's marker still records the file. A
+    purge then leaves the page in the Trash, and the sidecar's next start, a
+    Restore of the page or its next purge puts the file back. ``place`` is
+    the pinned folder's absolute path, which only the warnings name."""
+    for target in (name, _kept_name(name)):
+        try:
+            _publish_set_aside(folder=folder, aside=aside, name=target)
+        except FileExistsError:
+            continue
+        if target != name:
+            logger.warning(
+                "Kept a file the purge checked under a name of its own, since another file took its name meanwhile",
+                extra={
+                    "event": "factory_library_purge_kept_beside", "page_id": page_id, "kept_file": str(place / target),
+                },
+            )
+        return
+    logger.warning(
+        "Could not put back a file the purge checked, so it stays under the purge's name",
+        extra={"event": "factory_library_purge_set_aside", "page_id": page_id, "set_aside_file": str(place / aside)},
+    )
+    raise FileExistsError(errno.EEXIST, "Another file took the name and the kept name", name)
+
+
+def _settle_set_aside(
+    *, folder: PinnedDir, place: Path, aside: str, name: str, stored: frozenset[str], page_id: str,
+) -> bool:
+    """Unlink the file at ``aside`` when it holds one of the page's stored
+    versions (``_holds_a_stored_version``), and otherwise put it back
+    (``_put_back``). Returns whether it went. A file gone from ``aside``
+    meanwhile was settled already, or the person moved it, which makes it
+    theirs, and a file that can't be read is put back before the error
+    raises."""
+    try:
+        holds = _holds_a_stored_version(folder=folder, name=aside, stored=stored)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        _put_back(folder=folder, place=place, aside=aside, name=name, page_id=page_id)
+        raise
+    if holds:
+        dir_unlink(folder, aside)
+        return True
+    _put_back(folder=folder, place=place, aside=aside, name=name, page_id=page_id)
+    return False
+
+
+def _remove_if_stored(
+    *, folder: PinnedDir, place: Path, name: str, aside: str | None, stored: frozenset[str], page_id: str,
+) -> bool:
+    """Remove the page's file ``name`` only while it holds one of the page's
+    stored versions, and only that file: move whatever has the name to
+    ``aside``, the hidden name the page's marker records from a write
+    already committed (``_mark_the_move``), by one rename in the pinned
+    folder, check the moved file there, and unlink it or put it back
+    (``_settle_set_aside``). Returns whether the file went or was gone.
+
+    What the check reads is what the unlink removes, since both act on the
+    moved file under a name only the purge knows. An editor's save, a sync
+    or a rename of the page's folder that lands before the move moves along
+    with it, or makes the name a new file that the check reads. One that
+    lands after the move writes a new file at ``name``, which the purge never
+    touches, and a put-back then takes a visible name beside it. A crash
+    leaves the moved file under its hidden name, and the page's marker
+    records it, so the sidecar's next start gives it back
+    (``return_set_aside_files_at_start``), and so do a Restore of the page
+    (``return_set_aside_files_in_transaction``) and the next purge of the
+    page, which settles it first (``_settle_marked_file``). A missing name,
+    a link and anything else but a regular file stay as they are, and so
+    does a regular file with no marker to move it under (``aside`` None),
+    one that took the name after the purge's mark found none."""
+    try:
+        if not stat.S_ISREG(dir_lstat(folder, name).st_mode) or aside is None:
+            return False
+        dir_rename(folder, name, folder, aside)
+    except FileNotFoundError:
+        return True
+    return _settle_set_aside(folder=folder, place=place, aside=aside, name=name, stored=stored, page_id=page_id)
+
+
+def _return_set_aside(
+    *, folder: PinnedDir, place: Path, aside: str, name: str, stored: frozenset[str], page_id: str,
+) -> None:
+    """Give the file at ``aside``, which an earlier purge of a page that
+    stays left aside, its name back while no entry has it, as the purge
+    puts a file back (``_publish_set_aside``), so the page reads its file
+    again. When a file took the name, settle it as the purge does
+    (``_settle_set_aside``): it goes while it holds one of the page's
+    stored versions byte for byte, and else it goes back beside the file
+    under a kept name. A file gone from ``aside`` meanwhile stays gone."""
+    try:
+        _publish_set_aside(folder=folder, aside=aside, name=name)
+    except FileExistsError:
+        _settle_set_aside(folder=folder, place=place, aside=aside, name=name, stored=stored, page_id=page_id)
+    except FileNotFoundError:
+        pass
+
+
+#: How many bytes of each file the twin check (``_same_bytes``) compares at a time.
+_COMPARE_CHUNK_BYTES = 1 << 16
+
+
+def _same_bytes(*, folder: PinnedDir, aside: str, other: str) -> bool:
+    """Whether ``other`` and the file at ``aside`` in the pinned folder are
+    regular files of one size that hold the very same bytes, compared a
+    chunk at a time whatever their size, each read through the folder's
+    descriptor following no link while it is still that file, unchanged,
+    once read. A link, a folder, a file that changed while it was read, and
+    a file that can't be read or is gone hold other bytes, so the hidden
+    name stays."""
+    flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+    try:
+        with ExitStack() as stack:
+            held = stack.enter_context(os.fdopen(dir_open(folder, aside, flags), "rb"))
+            found = stack.enter_context(os.fdopen(dir_open(folder, other, flags), "rb"))
+            before = os.fstat(held.fileno()), os.fstat(found.fileno())
+            if not all(stat.S_ISREG(info.st_mode) for info in before) or before[0].st_size != before[1].st_size:
+                return False
+            remaining = before[0].st_size
+            while remaining > 0:
+                chunk = held.read(min(remaining, _COMPARE_CHUNK_BYTES))
+                if not chunk or chunk != found.read(len(chunk)):
+                    return False
+                remaining -= len(chunk)
+            after = os.fstat(held.fileno()), os.fstat(found.fileno())
+            named = dir_lstat(folder, aside), dir_lstat(folder, other)
+    except OSError:
+        return False
+    return all(
+        file_identity(read) == file_identity(then) == file_identity(now)
+        for read, then, now in zip(before, after, named, strict=True)
+    )
+
+
+def _given_back_already(*, folder: PinnedDir, aside: str, name: str) -> bool:
+    """Whether ``name``, or a kept name beside it (``_is_kept_name``),
+    already holds the file at ``aside``: it is the very file, as a crash
+    between a put-back's hard link and its unlink leaves it, or a regular
+    file with the very same bytes (``_same_bytes``), as a crash between a
+    put-back's copy and its unlink leaves it on a volume with no hard link,
+    such as exFAT and FAT32 on macOS (``_publish_set_aside``). Either way
+    only the hidden name goes, and no byte is lost. The very file counts
+    only while the file at ``aside`` and the other file each have a second
+    link, as one file under both names has, since on a volume that reports
+    one inode number for every file, as some network drives on Windows do,
+    ``os.path.samestat`` reads any two files as one."""
+    try:
+        held = dir_lstat(folder, aside)
+    except FileNotFoundError:
+        return False
+    with dir_scandir(folder) as entries:
+        names = [entry.name for entry in entries if entry.name == name or _is_kept_name(entry.name, of=name)]
+    for other in names:
+        try:
+            found = dir_lstat(folder, other)
+        except FileNotFoundError:
+            continue
+        if held.st_nlink > 1 and found.st_nlink > 1 and os.path.samestat(held, found):
+            return True
+        if found.st_size == held.st_size and _same_bytes(folder=folder, aside=aside, other=other):
+            return True
+    return False
+
+
+#: What opening the folder a marker names answers when no folder is there
+#: under that name: nothing there, a file, or a link the open never follows.
+_NO_FOLDER_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+#: What opening or reading a folder answers when the sidecar may not read
+#: it, as a volume's ``.Trashes`` (mode 01333) answers even its owner.
+_UNREADABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+
+
+class _Holder(NamedTuple):
+    """The folder that holds a marker's hidden name, opened."""
+
+    folder: PinnedDir
+    #: The folders from the marker's root down to it.
+    parts: tuple[str, ...]
+    #: Whether it is the folder the marker names, found there before any walk.
+    in_its_place: bool
+
+
+def _left_out(*, error: OSError, parts: tuple[str, ...], kept: tuple[str, ...]) -> bool:
+    """Whether a walk leaves out the folder at ``parts`` below a marker's
+    root after ``error``: only a folder the sidecar may not open or read
+    (``_UNREADABLE_ERRNOS``), as the Library's own walk leaves it out, and
+    never the root or a folder on ``kept``, the marker's own path."""
+    return parts != kept[:len(parts)] and error.errno in _UNREADABLE_ERRNOS
+
+
+def _holders_below(*, folder: PinnedDir, parts: tuple[str, ...], name: str, kept: tuple[str, ...]) -> Iterator[_Holder]:
+    """Each folder that holds ``name``, from ``folder``, at ``parts`` below a
+    marker's root, down: the folder, then each folder below it, in name
+    order and depth first, each opened through the folder above it following
+    no link (``open_pinned_child``) and held open while the caller looks in
+    it. The walk leaves out what the Library's own walk
+    (``walk_library_folder``) leaves out: a link, a junction, each folder
+    ``walk_skips_folder`` names, such as ``.git``, a volume's ``.Trashes``
+    and ``node_modules``, and a folder below the root that the sidecar may
+    not open or read (``_left_out``). Any error of the root or of a folder on
+    ``kept``, the marker's own path, raises, and so does any other error."""
+    try:
+        holds = dir_exists(folder, name)
+        with dir_scandir(folder) as entries:
+            below = sorted(
+                entry.name for entry in entries
+                if entry.is_dir(follow_symlinks=False) and not entry.is_junction()
+                and not walk_skips_folder(name=entry.name)
+            )
+    except OSError as error:
+        if not _left_out(error=error, parts=parts, kept=kept):
+            raise
+        return
+    if holds:
+        yield _Holder(folder=folder, parts=parts, in_its_place=False)
+    for child_name in below:
+        try:
+            child = open_pinned_child(folder, child_name)
+        except OSError as error:
+            if not _left_out(error=error, parts=(*parts, child_name), kept=kept):
+                raise
+            continue
+        try:
+            yield from _holders_below(folder=child, parts=(*parts, child_name), name=name, kept=kept)
+        finally:
+            child.close()
+
+
+def _find_set_aside(*, stack: ExitStack, marker: SetAsideMarker, walk: bool) -> _Holder | None:
+    """The folder that holds the marker's hidden name, opened in ``stack``:
+    the folder the marker names, when the name is there. Otherwise, when
+    that folder isn't there, and with ``walk`` when it is there and lacks
+    the name, the first folder below the marker's root that a walk finds
+    the name in (``_holders_below``): its 16 random hex digits make a match
+    the purge's own file. None when the walk ends and no folder holds the
+    name, as when the move never happened or the person moved or removed
+    the file, or moved it into a folder the walk leaves out. A root that
+    isn't there or can't be opened or read, as on a drive that is away, a
+    link at the root, a folder on the marker's path that can't be read, and
+    any other error of the walk raise, so the page keeps its marker. Without
+    ``walk``, for the marker the purge's own mark wrote just before, a
+    folder that is there and lacks the name answers None: the purge's own
+    move hasn't happened yet."""
+    try:
+        place = stack.enter_context(
+            _page_folder(folder=_own_folder(folder=marker.root).below(*marker.folder), create=False),
+        )
+    except OSError as error:
+        if error.errno not in _NO_FOLDER_ERRNOS:
+            raise
+    else:
+        if dir_exists(place, marker.name):
+            return _Holder(folder=place, parts=marker.folder, in_its_place=True)
+        if not walk:
+            return None
+    root = stack.enter_context(_page_folder(folder=_own_folder(folder=marker.root), create=False))
+    holders = stack.enter_context(closing(_holders_below(folder=root, parts=(), name=marker.name, kept=marker.folder)))
+    return next(holders, None)
+
+
+@contextmanager
+def _set_aside_folder(*, marker: SetAsideMarker, page_id: str, walk: bool) -> Iterator[_Holder | None]:
+    """``_find_set_aside``, with the folders it opened held open while the
+    caller settles the file. When it raises, a warning names the marker's
+    root (``library_folder``) and the hidden file's recorded path
+    (``set_aside_file``) first, and the error raises, so the page keeps its
+    marker."""
+    with ExitStack() as stack:
+        try:
+            found = _find_set_aside(stack=stack, marker=marker, walk=walk)
+        except OSError as error:
+            logger.warning(
+                "Could not look for a file a purge set aside, so the page keeps its marker",
+                extra={
+                    "event": "factory_library_set_aside_unreachable", "page_id": page_id,
+                    "library_folder": str(marker.root), "set_aside_file": marker.path(),
+                    "reason": failure_reason(error=error),
+                },
+            )
+            raise
+        yield found
+
+
+def _settle_marked_file(
+    *, marker: SetAsideMarker, name: str, stored: frozenset[str] | None, page_id: str, purge: bool,
+    walk: bool = True,
+) -> None:
+    """Settle the file the page's marker records, wherever it is below the
+    marker's root (``_set_aside_folder``), so the caller's write can clear
+    the marker. ``name`` is the name of the page's file. ``stored`` holds
+    the page's stored versions' digests while the page's file still lives
+    in the folder the marker names (``_in_the_markers_folder``), and is
+    None once it doesn't, as after the project's delete. Without ``walk``,
+    as for the marker the purge's own mark just wrote, a folder the marker
+    names that is there and lacks the hidden name ends the look.
+
+    No folder below the root holds the hidden name: nothing is left to
+    settle. A crash between the put-back's hard link or copy and its unlink
+    left the file under ``name`` or a kept name too (``_given_back_already``):
+    only the hidden name goes. In the folder the marker names, with
+    ``stored``, the folder is still Cowork's: the purge unlinks the file
+    while it holds a stored version and else puts it back
+    (``_settle_set_aside``), and a give-back puts it back at ``name`` first
+    and settles it so only when a file took the name (``_return_set_aside``).
+    Anywhere else, as in a kind folder the person renamed, or without
+    ``stored``, the file goes back beside where it was found, at ``name`` or
+    under a kept name (``_put_back``), and nothing unlinks it. A root that
+    isn't there or can't be read, an error of the walk, and files at both
+    ``name`` and the kept name raise, so the caller's write rolls back and
+    the marker stays.
+    """
+    with _set_aside_folder(marker=marker, page_id=page_id, walk=walk) as found:
+        if found is None:
+            return
+        folder, aside = found.folder, marker.name
+        place = marker.root.joinpath(*found.parts)
+        if _given_back_already(folder=folder, aside=aside, name=name):
+            _unlink_unless_gone(folder=folder, name=aside)
+        elif not found.in_its_place or stored is None:
+            _put_back(folder=folder, place=place, aside=aside, name=name, page_id=page_id)
+        elif purge:
+            _settle_set_aside(folder=folder, place=place, aside=aside, name=name, stored=stored, page_id=page_id)
+        else:
+            _return_set_aside(folder=folder, place=place, aside=aside, name=name, stored=stored, page_id=page_id)
+
+
+def return_set_aside_files_in_transaction(*, session: Session, db_uri: str, page: LibraryPageRow) -> None:
+    """Give back the file an earlier purge of the page left under the hidden
+    name the page's marker records (``_settle_marked_file``), in the
+    caller's write, which holds the writer lock as the purge's own write
+    does, and clear the marker. A Restore of the page and an Undo of its
+    move to the Trash run it first, so a file that a crash, or an error
+    after the move, left under the purge's hidden name is a visible file
+    again: the page's file while it sits where the page's file lives, or a
+    file of the person's in the folder they moved it to. The marker's root
+    and path alone find the file. A root that isn't there or can't be read,
+    an error of the walk, files at both the page's name and the kept name
+    (``FileExistsError``) and any other file error raise and leave the
+    marker, so the sidecar's next start tries again."""
+    marker = _marker(page)
+    if marker is None:
+        return
+    try:
+        location = _location(session=session, db_uri=db_uri, page=page)
+    except PageLocationError:
+        location = None
+    stored = (
+        _stored_versions(session=session, page_id=page.page_id)
+        if _in_the_markers_folder(location=location, marker=marker) else None
+    )
+    _settle_marked_file(marker=marker, name=_page_name(page), stored=stored, page_id=page.page_id, purge=False)
+    _clear_marker(page)
+    session.add(page)
+
+
+def return_set_aside_files_at_start(*, db_uri: str) -> None:
+    """At start, before a pending write's publish (``recover_pending_pages``
+    runs it first): give back the file a purge left under its hidden name,
+    which a crash, or a folder that went away after the move, leaves there,
+    for each page whose marker records one, in the Trash or not, each in a
+    write of its own (``return_set_aside_files_in_transaction``). So a page
+    restored from the Trash before its next purge reads the person's bytes
+    at its file's name, and a pending write never takes a name whose file
+    sits aside. Only pages with a marker are read. A root that isn't there
+    or can't be read, a file error, or a writer another process holds is
+    logged, and the marker stays for the next start, the page's Restore or
+    its next purge."""
+    with startup_sessions(db_uri=db_uri) as (reader, writer):
+        with reader.begin():
+            marked = reader.exec(
+                select(LibraryPageRow.page_id).where(col(LibraryPageRow.set_aside_root).is_not(None))
+            ).all()
+        for page_id in marked:
+            with _warn_and_go_on(
+                message="Could not give back a file a purge left aside", event="factory_library_start_set_aside",
+                page_id=page_id,
+            ), writer.begin():
+                page = writer.get(LibraryPageRow, page_id)
+                if page is not None:
+                    return_set_aside_files_in_transaction(session=writer, db_uri=db_uri, page=page)
+
+
+def _remove_page_file(
+    *, location: PageLocation, page_id: str, keep_file: bool, stored: frozenset[str] | None = None,
+    aside: str | None = None,
+) -> bool:
     """Unlink the page's file, unless ``keep_file``, and any temporary copy a
     crashed publish left beside it (``is_staged_copy``), through the pinned
-    folder and following no link. Then sync the folder, so the unlinks are durable before the rows
-    go.
+    folder and following no link. With ``stored``, the page's stored
+    versions' digests, the file goes only while it holds one of them: it
+    moves to ``aside``, the hidden name the page's marker records, to be
+    checked (``_remove_if_stored``). Then sync the folder, so the unlinks
+    are durable before the rows go. Returns whether the file was kept.
 
-    Only ENOENT reads as already gone, for a name or for a folder on the way.
-    Any other error raises, so the page stays in the Trash for the next
-    purge: a link on the way to the file is refused, not read as gone. With
-    ``keep_file``, nothing of the user's is removed, so a folder the purge
-    can't open or read, such as one now behind a link or one it may not
-    read, holds no temporary copy it can reach: it is logged, and the purge
-    goes on.
+    Only ENOENT reads as already gone, for a name or for a folder on the
+    way: a folder on the way that isn't there holds nothing of the page, so
+    a kind folder the person deleted never keeps its pages in the Trash. The
+    purge settles a file an earlier purge left aside before this runs
+    (``_settle_marked_file``). Any other error raises, so the page stays in
+    the Trash for the next purge: a link on the way to the file is refused,
+    not read as gone. With ``keep_file``, nothing of the user's is removed,
+    so a folder the purge can't open or read, such as one now behind a link
+    or one it may not read, holds no temporary copy it can reach: it is
+    logged, and the purge goes on.
     """
+    kept = keep_file
     try:
         with _page_folder(folder=location.folder, create=False) as folder:
             with dir_scandir(folder) as entries:
                 copies = [entry.name for entry in entries if is_staged_copy(entry.name, of=location.name)]
-            for name in copies if keep_file else [location.name, *copies]:
+            if stored is not None:
+                if not kept:
+                    kept = not _remove_if_stored(
+                        folder=folder, place=location.folder.path(), name=location.name, aside=aside, stored=stored,
+                        page_id=page_id,
+                    )
+            elif not kept:
+                _unlink_unless_gone(folder=folder, name=location.name)
+            for name in copies:
                 _unlink_unless_gone(folder=folder, name=name)
             # A file already gone may be an earlier purge's unlink that wasn't durable yet.
             _sync_folder(folder=folder, page_id=page_id)
@@ -90,39 +702,131 @@ def _remove_page_file(*, location: PageLocation, page_id: str, keep_file: bool) 
             "Purging a listed Library page whose folder can't be read, so a temporary copy beside its file may stay",
             extra={"event": "factory_library_purge_copies_unreachable", "page_id": page_id, "error_class": type(error).__name__},
         )
+    return kept
 
 
-def _purge_page(*, session: Session, db_uri: str, page_id: str, now: datetime) -> bool:
+def _due(*, page: LibraryPageRow | None, now: datetime) -> bool:
+    """Whether the page is in the Trash and its ``TRASH_RETENTION`` has passed at ``now``."""
+    return page is not None and page.trashed_at is not None and page.trashed_at < now - TRASH_RETENTION
+
+
+def _mark_the_move(*, session: Session, db_uri: str, page_id: str, now: datetime) -> SetAsideMarker | None:
+    """In a write of its own, before the purge's write: record in the row of
+    a page due where the purge moves its file, the project's own Library
+    folder as its folder row gives it (``set_aside_root``) and the hidden
+    file's path there (``set_aside_path``, ending in ``_set_aside_name``),
+    so a file the purge sets aside always has a committed row that records
+    it. A crash, or a folder that goes away during the purge, then leaves
+    the marker for the next purge, the sidecar's next start or a Restore to
+    settle (``_settle_marked_file``). Only a page whose file the purge
+    checks, one Cowork made in a project's own Library folder, gets a
+    marker, only while a regular file has its name, and only when it has
+    none yet: the purge settles the file an earlier marker records before it
+    reuses the hidden name. A folder or a name that isn't there, a link and
+    a folder at the name get none, so the purge goes on as for a page with
+    nothing to check. Any other file error raises, and the page stays for
+    the next purge. Returns the marker it wrote, or None."""
+    page = session.get(LibraryPageRow, page_id)
+    if not _due(page=page, now=now) or page.set_aside_root is not None or page.file_origin != "cowork":
+        return None
+    try:
+        location = _location(session=session, db_uri=db_uri, page=page)
+    except PageLocationError:
+        return None
+    if not location.folder.picked:
+        return None
+    try:
+        with _page_folder(folder=location.folder, create=False) as folder:
+            if not stat.S_ISREG(dir_lstat(folder, location.name).st_mode):
+                return None
+    except FileNotFoundError:
+        return None
+    below = location.folder.names[location.folder.fixed:]
+    page.set_aside_root = str(location.folder.picked_folder())
+    page.set_aside_path = "/".join((*below, _set_aside_name(location.name)))
+    session.add(page)
+    return _marker(page)
+
+
+def _purge_page(
+    *, session: Session, db_uri: str, page_id: str, now: datetime, marked: SetAsideMarker | None = None,
+) -> bool:
     """Purge one page under the writer lock: its file first, then its versions,
     its row and each of its blobs that no other version names. A crash before
     the commit leaves the page in the Trash with its file gone, and the next
     purge finishes it. Returns whether the page was purged.
 
+    A page whose marker records a file an earlier purge left aside has that
+    file settled first, wherever the page's file lives now
+    (``_settle_marked_file``): while the page's file still lives in the
+    folder the marker names, as Cowork's, and otherwise, as after the
+    project's delete, by a put-back only. While the file can't be settled,
+    as when the marker's root isn't there, the page stays in the Trash with
+    its marker. The page goes only once the file is settled. ``marked`` is
+    the marker this purge's own mark wrote just before
+    (``_mark_the_move``): while the page's marker is still that one and the
+    folder it names is there and lacks the hidden name, this purge's own
+    move hasn't happened yet, so the look ends there with no walk of the
+    Library folder. A folder it names that isn't there still starts a walk,
+    since another sidecar on the same store may have moved the file under
+    that name before the person renamed the folder.
+
     The page's file is placed by the Library folders read under the same lock,
     so a project's own folder saved since the purge listed its pages counts.
-    A page listed from a project's own Library folder (``file_origin``
-    ``folder``) keeps its file byte for byte: only the temporary copies a
-    crashed publish left beside it go, when the purge can reach its folder
-    (``_remove_page_file``), and the same write records its path
+    In the store's Library folder, the page's file goes. In a project's own
+    Library folder, which the person picked, a page Cowork made (``file_origin``
+    ``cowork``) has its file go only while the file holds a stored version of
+    the page, byte for byte, checked on the very file the unlink removes
+    (``_remove_if_stored``): nothing watches a page in the Trash, so an edit
+    made there meanwhile, by an editor, a git pull or a sync, is in no
+    version. The check moves the file only under the hidden name that the
+    page's marker records from an earlier write (``_mark_the_move``) for the
+    folder the file lives in. Any other file there stays byte for byte, as a
+    listed page's does. A page listed from that folder (``file_origin``
+    ``folder``) keeps its file byte for byte. Only the temporary copies a
+    crashed publish left beside a kept file go, when the purge can reach its
+    folder (``_remove_page_file``), and the same write records its path
     (``record_unlisted_file_in_transaction``), so no listing lists the file
     again. A page whose stored path no Library folder holds, such as a page
     listed from the own folder of a project since deleted, goes with its file
     left where it is: Cowork can't reach that file, and it never deletes a
     file it can't place."""
     page = session.get(LibraryPageRow, page_id)
-    if page is None or page.trashed_at is None or page.trashed_at >= now - TRASH_RETENTION:
+    if not _due(page=page, now=now):
         return False
-    digests = set(session.exec(select(PageVersionRow.sha256).where(PageVersionRow.page_id == page_id)).all())
+    digests = _stored_versions(session=session, page_id=page_id)
+    listed = page.file_origin == "folder"
+    unlisted = listed
     try:
         location = _location(session=session, db_uri=db_uri, page=page)
     except PageLocationError:
+        location = None
+    marker = _marker(page)
+    in_its_folder = marker is not None and _in_the_markers_folder(location=location, marker=marker)
+    if marker is not None:
+        _settle_marked_file(
+            marker=marker, name=_page_name(page), stored=digests if in_its_folder else None, page_id=page_id,
+            purge=True, walk=marker != marked,
+        )
+    if location is None:
         logger.warning(
             "Purging a Library page whose file no Library folder holds, so its file stays",
             extra={"event": "factory_library_purge_unplaced", "page_id": page_id},
         )
     else:
-        _remove_page_file(location=location, page_id=page_id, keep_file=page.file_origin == "folder")
-    if page.file_origin == "folder":
+        checked = location.folder.picked and not listed
+        kept = _remove_page_file(
+            location=location, page_id=page_id, keep_file=listed, stored=digests if checked else None,
+            aside=marker.name if marker is not None and in_its_folder else None,
+        )
+        if checked and kept:
+            logger.info(
+                "Purged a Library page Cowork made in a project's own Library folder and kept its file, "
+                "which holds no version of the page",
+                extra={"event": "factory_library_purge_kept_file", "page_id": page_id},
+            )
+            unlisted = True
+    if unlisted:
         record_unlisted_file_in_transaction(session=session, page=page, at=now)
     session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == page_id))
     session.delete(page)
@@ -144,7 +848,8 @@ def _leave_for_the_next_purge(*, page_id: str) -> AbstractContextManager[None]:
 
 
 def purge_trash_at_start(*, db_uri: str) -> None:
-    """At start, after the Library's own recovery: purge every page due.
+    """At start, after the Library's own recovery: purge every page due,
+    each in two writes, the marker's (``_mark_the_move``) and the purge's.
 
     A file error leaves its page for the next purge and goes on. When
     another process holds the writer, the purge logs once with the count of
@@ -159,7 +864,9 @@ def purge_trash_at_start(*, db_uri: str) -> None:
             with _leave_for_the_next_purge(page_id=page_id):
                 try:
                     with writer.begin():
-                        _purge_page(session=writer, db_uri=db_uri, page_id=page_id, now=now)
+                        marked = _mark_the_move(session=writer, db_uri=db_uri, page_id=page_id, now=now)
+                    with writer.begin():
+                        _purge_page(session=writer, db_uri=db_uri, page_id=page_id, now=now, marked=marked)
                 except OperationalError as error:
                     if not _sqlite_busy(error=error):
                         raise
@@ -171,7 +878,8 @@ def purge_trash_at_start(*, db_uri: str) -> None:
 
 
 def purge_trash(*, db_uri: str, now: datetime | None = None) -> int:
-    """Purge every page due while the sidecar runs, and tell an open Library,
+    """Purge every page due while the sidecar runs, each in two writes, the
+    marker's (``_mark_the_move``) and the purge's, and tell an open Library,
     even when a later page's purge raises. Returns how many pages went."""
     now = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as session:
@@ -181,7 +889,9 @@ def purge_trash(*, db_uri: str, now: datetime | None = None) -> int:
         for page_id in due:
             with _leave_for_the_next_purge(page_id=page_id):
                 with write_transaction(db_uri=db_uri) as session:
-                    removed = _purge_page(session=session, db_uri=db_uri, page_id=page_id, now=now)
+                    marked = _mark_the_move(session=session, db_uri=db_uri, page_id=page_id, now=now)
+                with write_transaction(db_uri=db_uri) as session:
+                    removed = _purge_page(session=session, db_uri=db_uri, page_id=page_id, now=now, marked=marked)
                 if removed:
                     purged += 1
     finally:

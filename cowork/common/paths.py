@@ -21,7 +21,7 @@ import shutil
 import stat
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -507,10 +507,11 @@ def dir_fsync(d: PinnedDir) -> None:
         os.fsync(d.fd)
 
 
-def _write_synced(*, d: PinnedDir, fd: int, content: bytes, mode: int | None) -> None:
-    """Write *content* to the new file *fd*, which this closes, give it *mode*
-    where the volume keeps modes, and sync it."""
-    with os.fdopen(fd, "wb") as stream:
+def _write_synced(*, d: PinnedDir, fd: int, chunks: Iterable[bytes], mode: int | None) -> None:
+    """Write *chunks* in order to the new file *fd*, which stays open for the
+    caller to close, give it *mode* where the volume keeps modes, and sync
+    it."""
+    with os.fdopen(fd, "wb", closefd=False) as stream:
         # Windows keeps no permission bits beyond read-only.
         if mode is not None and d.fd is not None:
             try:
@@ -519,33 +520,57 @@ def _write_synced(*, d: PinnedDir, fd: int, content: bytes, mode: int | None) ->
                 # A volume that keeps no modes, such as vfat, refuses the
                 # change; the file is written all the same.
                 pass
-        stream.write(content)
+        for chunk in chunks:
+            stream.write(chunk)
         stream.flush()
         os.fsync(stream.fileno())
 
 
-def dir_create_exclusively(d: PinnedDir, name: str, *, content: bytes, mode: int | None = None) -> None:
-    """Write *content* to a new child *name* of *d*, opened with ``O_CREAT |
-    O_EXCL | O_NOFOLLOW``, so any entry already there, a link included,
-    raises FileExistsError and is never written through.
+def dir_create_exclusively(
+    d: PinnedDir, name: str, *, chunks: Iterable[bytes], mode: int | None = None,
+    check: Callable[[], None] | None = None,
+) -> None:
+    """Write *chunks* in order to a new child *name* of *d*, opened with
+    ``O_CREAT | O_EXCL | O_NOFOLLOW`` before the first chunk is taken, so
+    any entry already there, a link included, raises FileExistsError before
+    a byte is read or written, and is never written through. A copy that
+    gives its source a chunk at a time holds one chunk in memory whatever
+    the file's size.
 
     For a volume that can't publish a staged file exclusively
     (``dir_publish_exclusively``), such as exFAT on macOS. A reader can see
-    the file part-written until the write ends. A failed write removes the
-    file it made, unless another entry has taken the name since."""
+    the file part-written until the write ends. *check* runs once the bytes
+    are synced, and an exception it raises fails the write. A failed write
+    removes the file it made while *name* still holds it, unchanged from
+    what the file it keeps open reports then (``file_identity``), so another
+    entry that took the name since stays. A new file on exFAT and FAT32 on
+    macOS takes another inode number once its first bytes are written, so
+    the file is compared as it is when the write fails, not as it was
+    made."""
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
     fd = dir_open(d, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
-    made = os.fstat(fd)
     try:
-        _write_synced(d=d, fd=fd, content=content, mode=mode)
+        _write_synced(d=d, fd=fd, chunks=chunks, mode=mode)
+        if check is not None:
+            check()
     except BaseException:
         try:
-            if os.path.samestat(dir_lstat(d, name), made):
+            if file_identity(dir_lstat(d, name)) == file_identity(os.fstat(fd)):
                 dir_unlink(d, name)
         except OSError:
             pass
         raise
+    finally:
+        os.close(fd)
+
+
+def file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """What changes when a file is replaced or written: its device and inode
+    number, size, and change and modification times. A volume that reports
+    one inode number for every file still tells two files apart by the
+    rest."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _staged_copy_prefix(name: str) -> str:
@@ -595,7 +620,10 @@ def dir_atomic_write(
     tmp = f"{_staged_copy_prefix(name)}{secrets.token_hex(8)}.tmp"
     try:
         fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
-        _write_synced(d=d, fd=fd, content=content, mode=mode)
+        try:
+            _write_synced(d=d, fd=fd, chunks=(content,), mode=mode)
+        finally:
+            os.close(fd)
         if before_replace is not None:
             before_replace()
         if create_only:
@@ -604,7 +632,7 @@ def dir_atomic_write(
             except OSError as error:
                 if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS:
                     raise
-                dir_create_exclusively(d, name, content=content, mode=mode)
+                dir_create_exclusively(d, name, chunks=(content,), mode=mode)
         else:
             dir_replace(d, tmp, name)
         try:

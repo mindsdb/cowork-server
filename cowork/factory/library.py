@@ -867,6 +867,12 @@ def publish_pending_page(*, db_uri: str, page_id: str, notify: bool = True) -> O
 
 
 def recover_pending_pages(*, db_uri: str) -> None:
+    """At start: give back first each file a purge left under the hidden
+    name a page's marker records (``return_set_aside_files_at_start``), then
+    publish each listed page's pending write."""
+    from cowork.factory.library_purge import return_set_aside_files_at_start
+
+    return_set_aside_files_at_start(db_uri=db_uri)
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
             ids = reader.exec(select(LibraryPageRow.page_id).where(
@@ -1900,8 +1906,22 @@ def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bo
     return True
 
 
-def take_out_of_trash(*, session: Session, page: LibraryPageRow) -> None:
-    """List the page again and open asks for its head's open questions, in the caller's write."""
+def take_out_of_trash(*, session: Session, db_uri: str, page: LibraryPageRow) -> None:
+    """List the page again and open asks for its head's open questions, in
+    the caller's write. First, the file an earlier purge of the page left
+    under the hidden name the page's marker records gets a visible name back
+    (``return_set_aside_files_in_transaction``), so the page reads its file
+    again while the file sits where the page's file lives. One that can't,
+    as when the marker's Library folder isn't there, is logged, the marker
+    stays, the page still leaves the Trash, and the sidecar's next start
+    tries again."""
+    from cowork.factory.library_purge import return_set_aside_files_in_transaction
+
+    with _warn_and_go_on(
+        message="Could not give back a file a purge left aside", event="factory_library_restore_set_aside",
+        page_id=page.page_id,
+    ):
+        return_set_aside_files_in_transaction(session=session, db_uri=db_uri, page=page)
     page.trashed_at = None
     session.add(page)
     sync_page_asks_in_transaction(
@@ -1931,7 +1951,7 @@ def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> No
     publish the pending write it held while in the Trash, if any."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
-        take_out_of_trash(session=session, page=page)
+        take_out_of_trash(session=session, db_uri=db_uri, page=page)
         pending = page.pending_version is not None
     from cowork.factory.library_watcher import refresh_watch_targets
 
