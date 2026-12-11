@@ -1093,7 +1093,10 @@ async def _execute_schedule(
                 # The default resolves from the saved list the refusal is refreshing; wait for it.
                 from cowork.services import model_list_refresh
 
-                await model_list_refresh.await_refresh_in_flight(scope_from_principal(scheduled.principal))
+                refreshing = model_list_refresh.await_refresh_in_flight(scope_from_principal(scheduled.principal))
+                if await _drain_unless_lost(refreshing, lease_lost):
+                    # Reaped while waiting: no turn is running, and the reaper recorded the run.
+                    raise _LeaseLost()
             remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
             fallback_ran = True
             try:

@@ -114,15 +114,16 @@ async def refresh_saved_model_list_after_zdr_refusal(scope: TenantScope) -> None
     """Refresh *scope*'s saved model list whatever its age, at most once per
     ZDR_REFUSAL_REFRESH_DEBOUNCE_S. Never raises.
 
-    Only a successful refresh resets the staleness clock, so a failed one leaves
-    the next channel or scheduled turn free to try again."""
+    Only a successful refresh resets the staleness clock, and a failed one clears
+    the debounce too, so the next refusal or unattended turn tries again."""
     key = _key(scope)
     now = time.monotonic()
     last = _refusal_refreshed_at.get(key)
     if last is not None and now - last < ZDR_REFUSAL_REFRESH_DEBOUNCE_S:
         return
     _refusal_refreshed_at[key] = now
-    await _refresh_quietly(scope)
+    if not await _refresh_quietly(scope) and _refusal_refreshed_at.get(key) == now:
+        del _refusal_refreshed_at[key]
 
 
 def schedule_refresh_after_zdr_refusal(scope: TenantScope) -> None:
@@ -164,22 +165,24 @@ async def cancel_background_refreshes(*, timeout: float = 3.0) -> None:
         await asyncio.wait(tasks, timeout=timeout)
 
 
-async def _refresh_quietly(scope: TenantScope) -> None:
+async def _refresh_quietly(scope: TenantScope) -> bool:
+    """Whether the refresh saved a fresh list. Never raises."""
     try:
         async with asyncio.timeout(_REFRESH_TIMEOUT_S):
-            await _refresh(scope)
+            return await _refresh(scope)
     except Exception as exc:
         # Message only: the frames hold a MindsHub key.
         logger.warning("Could not refresh the saved model list; using the saved copy: %s", type(exc).__name__)
+        return False
 
 
-async def _refresh(scope: TenantScope) -> None:
+async def _refresh(scope: TenantScope) -> bool:
     from cowork.db.units import run_db
     from cowork.services.settings import unit_setting_service
 
     if scope.org_mode and not scope.org_id:
         logger.debug("Not refreshing the saved model list: an org-mode scope with no org")
-        return
+        return False
     prior = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
     # Org mode always runs on MindsHub (UserSettings._resolve_provider).
     if scope.org_mode:
@@ -190,16 +193,17 @@ async def _refresh(scope: TenantScope) -> None:
         )
     else:
         logger.debug("Not refreshing the saved model list: no stored MindsHub key")
-        return
+        return False
     if listing.ids is None and not listing.enabled:
         # Nothing came back: keep the saved copy.
         logger.debug("Not refreshing the saved model list: MindsHub listed no models")
-        return
+        return False
     await run_db(
         partial(persist_catalog_maps, prior=prior, listing=listing, write_availability=bool(listing.ids)),
         scope=scope,
     )
     note_saved_model_list_refreshed(scope)
+    return True
 
 
 async def _org_listing(scope: TenantScope, *, workspace_id: str | None) -> MindsModelListing:

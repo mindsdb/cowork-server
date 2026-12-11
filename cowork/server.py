@@ -278,6 +278,10 @@ async def _end_remote_turns() -> None:
     stopping = [task for task in (poll_loop, heal_sweep, *self_heals) if task is not None]
     if stopping:
         await asyncio.wait(stopping, timeout=remaining())
+    # A run waiting on a ZDR refusal's model list refresh stops waiting; its fallback would be refused anyway.
+    from cowork.services.model_list_refresh import cancel_background_refreshes
+
+    await cancel_background_refreshes(timeout=min(remaining(), 3.0))
     unfinished = await wait_for_scheduled_runs(timeout_seconds=remaining())
     if unfinished:
         logger.warning(

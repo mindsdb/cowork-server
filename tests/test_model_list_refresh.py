@@ -290,3 +290,53 @@ def test_waiting_for_a_refresh_is_bounded(session, org, monkeypatch):
 
 def test_nothing_in_flight_returns_at_once(session):
     asyncio.run(refresh.await_refresh_in_flight(TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)))
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("MindsHub down"), "empty"])
+def test_a_failed_zdr_refusal_refresh_lets_the_next_refusal_try_again(session, org, failure):
+    # A refused scheduled run right after must not fall back on the stale list.
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+    org.listing = MindsModelListing(None, {}, {}, {}, {}, {}, {}, {}, {}, {}) if failure == "empty" else failure
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+
+    org.listing = _listing(zdr=True)
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+    assert len(org.fetched) == 2
+    assert _blocked(session, scope) == [MINDS_FREE_MODEL]
+
+
+def test_a_shutdown_ends_a_scheduled_runs_wait_on_the_refresh(session, org, monkeypatch):
+    # The wait would otherwise outlast the shutdown grace that wait_for_scheduled_runs has.
+    from cowork import server
+
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+
+    async def hang(*args, **kw):
+        await asyncio.Event().wait()
+
+    class _Registry:
+        def close(self):
+            pass
+
+        async def shutdown(self, *, timeout_seconds):
+            return 0
+
+    monkeypatch.setattr(refresh, "fetch_minds_models", hang)
+    monkeypatch.setattr(server, "registry", _Registry())
+    monkeypatch.setattr(server, "stop_scheduler", lambda: None)
+    monkeypatch.setattr(server, "cancel_self_heals", lambda: [])
+
+    async def refused_run_then_shutdown():
+        refresh.schedule_refresh_after_zdr_refusal(scope)
+        waiting = asyncio.ensure_future(refresh.await_refresh_in_flight(scope))
+        await asyncio.sleep(0)
+
+        async def wait_for_runs(*, timeout_seconds):
+            await asyncio.wait_for(waiting, timeout=0.5)
+            return 0
+
+        monkeypatch.setattr(server, "wait_for_scheduled_runs", wait_for_runs)
+        await server._end_remote_turns()
+        assert waiting.done()
+
+    asyncio.run(refused_run_then_shutdown())

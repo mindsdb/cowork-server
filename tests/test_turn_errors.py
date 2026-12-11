@@ -3447,6 +3447,59 @@ async def test_an_in_process_channel_zdr_refusal_refreshes_the_saved_model_list(
     assert scheduled == ([LOCAL_SCOPE] if refreshes else [])
 
 
+async def test_an_in_process_channel_turn_refused_for_zdr_refreshes_and_keeps_its_error(monkeypatch):
+    # The turn's own exception propagates unchanged, and the question is still saved.
+    from types import SimpleNamespace
+
+    from cowork.channels import runtime as runtime_mod
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.db.scoped import LOCAL_SCOPE
+    from _fakes import inline_run_db
+
+    refusal = _zdr_failure(url=_minds_gateway_url())
+    scheduled, saved = [], []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    runtime = object.__new__(runtime_mod.AntonChannelRuntime)
+
+    class _Refused:
+        def stream_response(self, **_kwargs):
+            return None
+
+        async def formatter(self, stream, model, event_sink, **_kwargs):
+            raise refusal
+            yield  # pragma: no cover
+
+    class _Service:
+        def __init__(self, session):
+            pass
+
+        def save_user_message(self, conversation_id, content, created_at=None):
+            saved.append(content)
+
+    async def text_only(scoped, adapter, event, text):
+        return [{"type": "text", "text": text}]
+
+    monkeypatch.setattr(
+        runtime, "_read_turn_setup",
+        lambda scoped, conversation: runtime_mod._TurnSetup(harness_id="anton", settings=UserSettings()),
+        raising=False,
+    )
+    monkeypatch.setattr(runtime, "build_input_blocks", text_only, raising=False)
+    monkeypatch.setattr(runtime_mod, "get_harness", lambda harness_id: _Refused())
+    monkeypatch.setattr(runtime_mod, "ConversationService", _Service)
+    monkeypatch.setattr(runtime_mod, "run_db", inline_run_db(None))
+    event = SimpleNamespace(message=SimpleNamespace(content="hi", is_group=False, sender_name=None, attachments=[]))
+
+    with pytest.raises(type(refusal)) as raised:
+        await runtime._run_anton(LOCAL_SCOPE, SimpleNamespace(id=uuid4()), event)
+
+    assert raised.value is refusal
+    assert saved == ["hi"]
+    assert scheduled == [LOCAL_SCOPE]
+
+
 def test_remote_zdr_restricted_error_keeps_its_own_code():
     code, message = te.remote_turn_error("ZdrRestrictedError: no 'sonnet' under ZDR")
     assert (code, message) == (te.ZDR_RESTRICTED_CODE, "no 'sonnet' under ZDR")
