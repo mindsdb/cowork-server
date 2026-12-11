@@ -29,6 +29,7 @@ from cowork.services.providers import (
     persist_member_restrictions,
     persist_org_model_availability,
     persist_role_defaults_map,
+    persist_router_models,
     persist_zdr_blocked,
 )
 
@@ -79,6 +80,7 @@ def persist_catalog_maps(
             persist_image_model_map(raw, scope, prior.minds_image_model_enabled, listing)
             persist_member_restrictions(raw, scope, prior=prior, listing=listing)
         persist_zdr_blocked(raw, scope, prior.minds_model_zdr_blocked, listing)
+        persist_router_models(raw, scope, prior.minds_router_models, listing)
     persist_role_defaults_map(raw, scope, prior.minds_role_defaults, listing.role_defaults)
 
 

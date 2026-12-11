@@ -1140,6 +1140,12 @@ async def model_value_rejection(
     # no chat models; in both cases we hold no evidence, so we allow. An image
     # model is refused by any good catalog that lacks it, even one listing none.
     served = list(listing.image_models) if image else listing.ids
+    if key in ("coding_model", "router_model") and value in listing.router_models:
+        role = "coding" if key == "coding_model" else "summarization"
+        return (
+            f"'{value}' picks a model per request, so it can't be the {role} model. "
+            "Pick a specific model from the model list in Settings."
+        )
     if image and not served and (listing.ids or listing.enabled):
         return (
             f"'{value}' is not an image model this provider offers. "
@@ -1391,6 +1397,26 @@ def persist_image_model_map(
     )
 
 
+def persist_router_models(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
+    """Cache the listing's router ids (``minds_router_models``), so fallbacks skip them offline.
+
+    Written only from a listing that named chat models, sorted, and only on a change.
+    """
+    from cowork.services.settings import SettingService
+
+    if not listing.ids:
+        return False
+    routers = sorted(listing.router_models)
+    try:
+        prior = json.loads(prior_json or "[]")
+    except (ValueError, TypeError):
+        prior = None
+    if prior == routers:
+        return False
+    SettingService(session, scope).upsert_setting("minds_router_models", json.dumps(routers))
+    return True
+
+
 def persist_role_defaults_map(session, scope, prior_json: str | None, live_role_defaults: dict) -> bool:
     """Guarded write of the `minds_role_defaults` map the catalogue declares.
 
@@ -1481,6 +1507,7 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
     )
     changed = persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
     changed = persist_zdr_blocked(session, scope, s.minds_model_zdr_blocked, listing) or changed
+    changed = persist_router_models(session, scope, s.minds_router_models, listing) or changed
     return persist_member_restrictions(session, scope, prior=s, listing=listing) or changed
 
 
@@ -2065,15 +2092,18 @@ def build_llm_client(
     if settings is None:
         settings = get_user_settings()
     same_coding_provider = settings.resolved_coding_provider == settings.resolved_planning_provider
+    routers = settings._minds_router_ids()
     planning_model = model_override or settings.resolved_planning_model
+    # A router override (`auto`) is for planning only; coding and summaries keep their own models.
+    spread_override = model_override if model_override not in routers else None
     coding_model = (
-        model_override
-        if model_override and same_coding_provider
+        spread_override
+        if spread_override and same_coding_provider
         else settings.resolved_coding_model
     )
     router_model = (
-        model_override
-        if model_override and settings.resolved_router_provider == settings.resolved_planning_provider
+        spread_override
+        if spread_override and settings.resolved_router_provider == settings.resolved_planning_provider
         else settings.resolved_router_model
     )
 
@@ -2284,8 +2314,11 @@ def build_llm_client(
         planning_model,
         settings.planning_reasoning_effort,
     )
+    if planning_model in routers:
+        # A router advertises no effort levels, so none is sent for it.
+        planning_effort = None
     coding_effort = (
-        effort_override if not model_override or same_coding_provider else None
+        effort_override if not model_override or (spread_override and same_coding_provider) else None
     ) or _effort_for(
         settings.coding_model,
         coding_model,

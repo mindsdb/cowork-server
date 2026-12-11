@@ -289,7 +289,7 @@ def turn_coding_model(user_settings, org_id: str | None = None) -> str | None:
     if getattr(user_settings, "resolved_coding_provider", None) is Provider.MINDS_CLOUD:
         return user_settings.resolved_coding_model
     skip = blocked | {MINDS_FREE_MODEL}
-    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in skip}
+    enabled = {m: en for m, en in user_settings._minds_fallback_map().items() if m not in skip}
     return _first_available_model(enabled, skip)
 
 
@@ -1330,7 +1330,10 @@ def _turn_effort(model: str, picked: str | None, user_settings, *, org_id: str |
     saved planning effort (``_saved_planning_effort``) when the model offers
     that, else None for the model's default. The order the composer's pill
     names (resolveEffort), so a stale pick left on a task falls to the saved
-    effort, not past it."""
+    effort, not past it. A router (``auto``) takes no effort."""
+    routers = getattr(user_settings, "_minds_router_ids", None)
+    if callable(routers) and model in routers():
+        return None
     return (
         _offered_effort(model, picked, org_id=org_id, user_id=user_id)
         or _offered_effort(model, _saved_planning_effort(user_settings, model), org_id=org_id, user_id=user_id)
