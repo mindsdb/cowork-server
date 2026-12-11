@@ -13,8 +13,8 @@ from cowork.coding.guidance_items import discover_guidance_items, factory_docume
 from cowork.coding.project_models import CodeProject
 from cowork.coding.skill_layers import (
     BUNDLE_FILE,
-    LAYER_SOURCE_NAMES,
     REPLACED_BUILT_IN,
+    REPLACED_TEAM,
     BundledSkill,
     LayerCandidate,
     SkillBundle,
@@ -42,7 +42,7 @@ _MAX_INSTRUCTION_BYTES = 120_000
 #: The origin a Code task's skill list shows for each layer's winner. That list has no managed origin, and the
 #: operator's managed skills are the organization's, as a team's are.
 _RESOLVED_ORIGINS: dict[SkillLayer, Literal["team", "personal", "built_in"]] = {
-    "managed": "team", "yours": "personal", "built_in": "built_in",
+    "managed": "team", "yours": "personal", "team": "team", "built_in": "built_in",
 }
 
 
@@ -259,9 +259,10 @@ class SkillRuntimeResolver:
     def _bundle_factory_skill(
         self, *, slug: str, staging: Path, used_names: set[str], layers: SkillLayers,
     ) -> tuple[BundledSkill, ResolvedSkill]:
-        """Copy the winner of ``slug``'s layers into ``staging``, with the built-in it replaced beside it, and adapt
-        the copy's ``SKILL.md``. The winner's own folder is only read. Raises ``SkillUnavailable`` for a winner above
-        the built-in that is past the snapshot limit or can't be read or adapted."""
+        """Copy the winner of ``slug``'s layers into ``staging``, with the team skill and the built-in it replaced
+        beside it, and adapt the copy's ``SKILL.md``. The winner's own folder is only read. Raises
+        ``SkillUnavailable`` for a winner above the built-in that is past the snapshot limit or can't be read or
+        adapted."""
         built_in, shipped = shipped_candidate(name=slug, folder=BUILTIN_SKILLS_DIR / slug)
         winner, *below = layer_candidates(name=slug, layers=layers, built_in=built_in)
         try:
@@ -284,12 +285,17 @@ class SkillRuntimeResolver:
             # Anton's usage counters, which the store writes beside the skill, are no file of the skill's.
             (snapshot / BUILTIN_RUNTIME_SIDECAR).unlink(missing_ok=True)
         if winner.layer != "built_in":
-            replaced = snapshot / REPLACED_BUILT_IN
-            if replaced.parent.exists() and not replaced.parent.is_dir():
-                # The bundle's file wins at its path, over a file of the winner's that holds the folder's name.
-                replaced.parent.unlink()
-            replaced.parent.mkdir(exist_ok=True)
-            replaced.write_bytes(shipped)
+            replaced = {REPLACED_BUILT_IN: shipped}
+            team = next((layer for layer in below if layer.layer == "team"), None)
+            if team is not None:
+                replaced[REPLACED_TEAM] = (team.folder / "SKILL.md").read_bytes()
+            folder = snapshot / "replaced"
+            if folder.exists() and not folder.is_dir():
+                # The bundle's files win at their paths, over a file of the winner's that holds the folder's name.
+                folder.unlink()
+            folder.mkdir(exist_ok=True)
+            for relative, content in replaced.items():
+                (snapshot / relative).write_bytes(content)
         document = snapshot / "SKILL.md"
         text = document.read_bytes().decode("utf-8")
         adapted = adapt_skill_markdown(
@@ -298,7 +304,7 @@ class SkillRuntimeResolver:
         if adapted != text:
             document.write_bytes(adapted.encode("utf-8"))
         digest = self._content_hash(snapshot)
-        source_name = LAYER_SOURCE_NAMES[winner.layer]
+        source_name = winner.source_name
         bundled = BundledSkill(
             name=slug, layer=winner.layer, source_name=source_name, version=winner.version or digest,
             replaced=[layer.layer for layer in below], skipped_files=plugin_files(snapshot).skipped,
@@ -306,8 +312,9 @@ class SkillRuntimeResolver:
         )
         item = ResolvedSkill(
             id=identity, kind="skill", name=slug, description=winner.description,
-            origin=_RESOLVED_ORIGINS[winner.layer], source_name=source_name, source_path=slug,
-            version=bundled.version, content_hash=digest,
+            origin=_RESOLVED_ORIGINS[winner.layer],
+            source_id=winner.team_source.source_id if winner.team_source is not None else None,
+            source_name=source_name, source_path=slug, version=bundled.version, content_hash=digest,
         )
         return bundled, item
 

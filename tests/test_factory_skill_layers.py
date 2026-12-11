@@ -1,10 +1,10 @@
-"""A Factory agent's skills resolve through the managed, yours and built-in layers into the session's bundle."""
+"""A Factory agent's skills resolve through the managed, yours, team and built-in layers into the session's bundle."""
 
 import json
 import os
 import shutil
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple, get_args
 from unittest.mock import Mock
 
@@ -15,10 +15,12 @@ from cowork.coding.skill_layers import (
     BUNDLE_FILE,
     LAYER_SOURCE_NAMES,
     REPLACED_BUILT_IN,
+    REPLACED_TEAM,
     SkillBundle,
     SkillFrontmatterError,
     SkillLayers,
     SkillUnavailable,
+    TeamLayerSource,
     adapt_skill_markdown,
     bundle_plugin_skills,
     inherited_metadata,
@@ -42,6 +44,9 @@ SHIPPED = (BUILTIN_SKILLS_DIR / NAME / "SKILL.md").read_bytes()
 #: The built-in's own cascaded key, which a winner above it without one takes.
 SHIPPED_REQUIRES = "cowork-review, findings-format"
 ORIGINS = {"managed": "team", "yours": "personal", "built_in": "built_in"}
+#: A team source's applied revision, and where its clone holds the skill.
+REVISION = "a" * 40
+TEAM_PATH = f"skills/{NAME}/SKILL.md"
 
 
 @pytest.fixture(autouse=True)
@@ -84,8 +89,25 @@ def write(folder: Path, text: str) -> Path:
     return path
 
 
-def layers_of(*, managed: ManagedFolder, own: SkillService, project_name: str | None = "alpha") -> SkillLayers:
-    return SkillLayers(managed=managed.skill_dirs(), own=own, project_name=project_name)
+@pytest.fixture
+def team_cache(tmp_path) -> Path:
+    return tmp_path / "team"
+
+
+def team_of(cache: Path, *enabled_paths: str) -> TeamLayerSource:
+    return TeamLayerSource(
+        source_id="team-source", name="Team standards", applied_revision=REVISION, cache=cache,
+        enabled_paths=frozenset(enabled_paths),
+    )
+
+
+def layers_of(
+    *, managed: ManagedFolder, own: SkillService, project_name: str | None = "alpha",
+    team: TeamLayerSource | None = None,
+) -> SkillLayers:
+    return SkillLayers(
+        managed=managed.skill_dirs(), own=own, project_name=project_name, team=(team,) if team is not None else (),
+    )
 
 
 class Resolved(NamedTuple):
@@ -457,3 +479,140 @@ def test_a_bundle_file_of_another_shape_is_refused(resolver):
             read_bundle(resolver.snapshots / "session")
     finally:
         os.chmod(path, 0o600)
+
+
+@pytest.mark.parametrize(("present", "winner", "replaced"), [
+    (("managed", "yours", "team"), "managed", ["yours", "team", "built_in"]),
+    (("managed", "team"), "managed", ["team", "built_in"]),
+    (("yours", "team"), "yours", ["team", "built_in"]),
+    (("team",), "team", ["built_in"]),
+])
+def test_the_team_layer_sits_between_yours_and_the_built_in(
+    resolver, own, managed, team_cache, present, winner, replaced,
+):
+    folders = {"managed": managed.skills_dir / NAME, "yours": own.root / NAME, "team": team_cache / "skills" / NAME}
+    for layer in present:
+        write(folders[layer], skill_md(name=NAME, body=f"The {layer} take."))
+    _, bundle, snapshot = resolve(resolver, layers_of(managed=managed, own=own, team=team_of(team_cache, TEAM_PATH)))
+
+    [bundled] = bundle.skills
+    assert (bundled.layer, bundled.replaced) == (winner, replaced)
+    copied = snapshot / NAME
+    assert f"The {winner} take." in (copied / "SKILL.md").read_text(encoding="utf-8")
+    assert (copied / REPLACED_BUILT_IN).read_bytes() == SHIPPED
+    if winner == "team":
+        assert not (copied / REPLACED_TEAM).exists()
+    else:
+        assert (copied / REPLACED_TEAM).read_bytes() == (folders["team"] / "SKILL.md").read_bytes()
+
+
+def test_a_team_winner_names_its_source_and_applied_revision(resolver, team_cache):
+    """The team's skill is bundled whole from the source's clone, under the source's name and the revision the
+    Project applied, and takes the built-in's requirements it leaves out."""
+    folder = team_cache / "skills" / NAME
+    write(folder, skill_md(name=NAME, metadata={"version": "9"}, body="The team's way."))
+    (folder / "references").mkdir()
+    (folder / "references" / "lint.md").write_text("Lint first.\n", encoding="utf-8")
+    before = files_of(folder)
+
+    resolution, bundle, snapshot = resolve(resolver, SkillLayers(team=(team_of(team_cache, TEAM_PATH),)))
+
+    assert files_of(folder) == before
+    [bundled] = bundle.skills
+    assert (bundled.layer, bundled.source_name, bundled.version, bundled.replaced) == (
+        "team", "Team standards", REVISION, ["built_in"],
+    )
+    assert read_bundle(snapshot) == bundle
+    [item] = resolution.items
+    assert (item.id, item.origin, item.source_id, item.source_name, item.source_path, item.version) == (
+        f"factory:{NAME}", "team", "team-source", "Team standards", NAME, REVISION,
+    )
+    assert item.factory_snapshot
+    copied = snapshot / NAME
+    assert set(files_of(copied)) == {"SKILL.md", "references/lint.md", REPLACED_BUILT_IN}
+    assert parse_skill_dir(copied).metadata["cowork.requires"] == SHIPPED_REQUIRES
+
+
+def test_your_skill_above_the_team_takes_the_teams_cascaded_keys(resolver, own, managed, team_cache):
+    write(team_cache / "skills" / NAME, skill_md(
+        name=NAME, metadata={"cowork.agents": "build: kickoff-ticket", "cowork.requires": "cowork-review"},
+    ))
+    write(own.root / NAME, skill_md(name=NAME))
+    _, bundle, snapshot = resolve(resolver, layers_of(managed=managed, own=own, team=team_of(team_cache, TEAM_PATH)))
+    assert bundle.skills[0].layer == "yours"
+    copied = parse_skill_dir(snapshot / NAME)
+    assert {key: copied.metadata[key] for key in ("cowork.agents", "cowork.requires")} == {
+        "cowork.agents": "build: kickoff-ticket", "cowork.requires": "cowork-review",
+    }
+
+
+def test_your_skill_for_another_project_falls_to_the_teams(resolver, own, managed, team_cache):
+    write(team_cache / "skills" / NAME, skill_md(name=NAME, body="The team's way."))
+    write(own.root / NAME, skill_md(name=NAME, metadata={"projects": "beta"}))
+    _, bundle, _ = resolve(resolver, layers_of(managed=managed, own=own, team=team_of(team_cache, TEAM_PATH)))
+    assert (bundle.skills[0].layer, bundle.skills[0].replaced) == ("team", ["built_in"])
+
+
+@pytest.mark.parametrize(("path", "claims", "enabled"), [
+    # A renamed copy of the built-in never joins under the built-in's name.
+    ("skills/their-review/SKILL.md", NAME, True),
+    # A team skill that only shares the name.
+    (TEAM_PATH, None, True),
+    (TEAM_PATH, "small-fix", True),
+    # A skill the Project didn't switch on.
+    (TEAM_PATH, NAME, False),
+])
+def test_a_team_skill_joins_only_switched_on_in_a_folder_of_the_name_that_claims_it(
+    resolver, team_cache, path, claims, enabled,
+):
+    folder = team_cache / PurePosixPath(path).parent
+    write(folder, skill_md(name=folder.name, claims=claims))
+    team = team_of(team_cache, *([path] if enabled else ["skills/other/SKILL.md"]))
+    _, bundle, snapshot = resolve(resolver, SkillLayers(team=(team,)))
+    assert [skill.layer for skill in bundle.skills] == ["built_in"]
+    assert files_of(snapshot / NAME) == {"SKILL.md": SHIPPED}
+
+
+@pytest.mark.parametrize("work_kind", [None, *get_args(WorkKind)])
+@pytest.mark.parametrize("flow_agent", get_args(FlowAgent))
+def test_a_team_docs_skill_without_a_claim_stays_out_of_every_bundle(resolver, team_cache, work_kind, flow_agent):
+    write(team_cache / "docs", skill_md(name="docs", claims=None, body="The team's docs."))
+    names = starter_skill_names(work_kind, flow_agent)
+    _, bundle, snapshot = resolve(resolver, SkillLayers(team=(team_of(team_cache, "docs/SKILL.md"),)), names=names)
+    assert [(skill.name, skill.layer) for skill in bundle.skills] == [(name, "built_in") for name in names]
+    if "docs" in names:
+        assert files_of(snapshot / "docs") == {"SKILL.md": (BUILTIN_SKILLS_DIR / "docs" / "SKILL.md").read_bytes()}
+
+
+@pytest.mark.parametrize("linked", ["folder", "file"])
+def test_a_symlinked_team_skill_stays_out(resolver, team_cache, tmp_path, linked):
+    elsewhere = tmp_path / "elsewhere" / NAME
+    write(elsewhere, skill_md(name=NAME))
+    folder = team_cache / "skills" / NAME
+    if linked == "folder":
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(elsewhere, target_is_directory=True)
+    else:
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").symlink_to(elsewhere / "SKILL.md")
+    _, bundle, _ = resolve(resolver, SkillLayers(team=(team_of(team_cache, TEAM_PATH),)))
+    assert bundle.skills[0].layer == "built_in"
+
+
+def test_a_team_folder_that_resolves_outside_the_clone_stays_out(resolver, team_cache, tmp_path):
+    outside = tmp_path / "outside"
+    write(outside / NAME, skill_md(name=NAME))
+    team_cache.mkdir()
+    (team_cache / "skills").symlink_to(outside, target_is_directory=True)
+    _, bundle, _ = resolve(resolver, SkillLayers(team=(team_of(team_cache, TEAM_PATH),)))
+    assert bundle.skills[0].layer == "built_in"
+
+
+def test_a_team_skill_that_cant_go_in_is_unavailable_and_leaves_no_snapshot(resolver, team_cache):
+    folder = team_cache / "skills" / NAME
+    write(folder, skill_md(name=NAME))
+    _past_the_snapshot_limit(folder)
+    with pytest.raises(SkillUnavailable) as raised:
+        resolve(resolver, SkillLayers(team=(team_of(team_cache, TEAM_PATH),)))
+    assert (raised.value.name, raised.value.layer) == (NAME, "team")
+    assert list(resolver.snapshots.iterdir()) == []
