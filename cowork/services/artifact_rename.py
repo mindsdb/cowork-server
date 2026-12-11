@@ -8,22 +8,21 @@ title route without republishing the files.
 from __future__ import annotations
 
 import asyncio
-import json
+import inspect
 import logging
 import os
-import re
 import urllib.error
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
 #: Longest name a rename accepts. A longer existing name is cut, not refused,
 #: when it becomes a link title.
 ARTIFACT_NAME_MAX_CHARS = 200
-_WHITESPACE_RUN = re.compile(r"\s+")
 
 
 class ArtifactNameError(ValueError):
@@ -35,13 +34,13 @@ class DocRenameRefused(Exception):
 
 
 def _one_line(value: str) -> str:
-    return _WHITESPACE_RUN.sub(" ", value).strip()
+    return " ".join(value.split())
 
 
 def normalize_artifact_name(value: object) -> str:
-    if not isinstance(value, str) or not _one_line(value):
+    name = _one_line(value) if isinstance(value, str) else ""
+    if not name:
         raise ArtifactNameError("The name can't be empty.")
-    name = _one_line(value)
     if len(name) > ARTIFACT_NAME_MAX_CHARS:
         raise ArtifactNameError(f"The name can be at most {ARTIFACT_NAME_MAX_CHARS} characters.")
     return name
@@ -60,9 +59,8 @@ def write_artifact_name(source, folder: Path, name: str) -> None:
 
     Other keys and their order stay; `updatedAt` and the file's mtime stay
     too, so a rename does not move the artifact up the list."""
-    from cowork.common.paths import dir_stat
     from cowork.docs.store import is_doc_folder, read_metadata
-    from cowork.services.artifact_identity import _write_metadata, opened_artifact_folder, restore_entry_times
+    from cowork.services.artifact_identity import _write_metadata, kept_entry_times, opened_artifact_folder
 
     if is_doc_folder(folder):
         raise DocRenameRefused()
@@ -70,18 +68,39 @@ def write_artifact_name(source, folder: Path, name: str) -> None:
         current = read_metadata(d)
         if current.name == name:
             return
-        try:
-            before = dir_stat(d, "metadata.json", follow_symlinks=False)
-        except OSError:
-            before = None
-        _write_metadata(d, current.with_value("name", name))
-        restore_entry_times(d, "metadata.json", before)
+        with kept_entry_times(d, "metadata.json"):
+            _write_metadata(d, current.with_value("name", name))
 
 
 LinkTitle = Literal["none", "updated", "failed", "unsupported"]
 SYNC_LINK_TITLE_BUDGET_S = 10.0
 # The turn end runs before the reply's last frame: keep its wait short.
 TURN_LINK_TITLE_BUDGET_S = 5.0
+
+
+@dataclass(frozen=True)
+class AntonTitles:
+    """What the installed anton offers for link titles: an older one has no
+    `title` on publish, or no set_title, or a set_title without a timeout."""
+
+    publish_takes_title: bool
+    set_title: Callable[..., Any] | None
+
+    def send(self, report_id: str, title: str, *, timeout: int, **kwargs) -> None:
+        """set_title, bounded by *timeout* when it takes one."""
+        if "timeout" in inspect.signature(self.set_title).parameters:
+            kwargs["timeout"] = timeout
+        self.set_title(report_id, title, **kwargs)
+
+
+def anton_titles() -> AntonTitles:
+    """Probed on every call, never cached."""
+    import anton.publisher as publisher
+
+    return AntonTitles(
+        publish_takes_title="title" in inspect.signature(publisher.publish).parameters,
+        set_title=getattr(publisher, "set_title", None),
+    )
 
 
 def artifact_name(root: Path) -> str | None:
@@ -104,12 +123,13 @@ def artifact_link_title(root: Path, published_dir: Path, published_key: str, art
     another page in it or a loose file, which keep their page title."""
     from cowork.services.publish import _resolve_publish_target
 
-    if not (root / "metadata.json").is_file():
+    title = link_title(artifact_name(root))
+    if title is None:
         return None
     _target, own_dir, own_key, _fullstack = _resolve_publish_target(root, container_dirs=[artifacts_base])
     if own_key != published_key or os.path.realpath(own_dir) != os.path.realpath(published_dir):
         return None
-    return link_title(artifact_name(root))
+    return title
 
 
 def artifact_root(artifact: Path, artifacts_base: Path) -> Path | None:
@@ -128,36 +148,39 @@ def artifact_root(artifact: Path, artifacts_base: Path) -> Path | None:
     return None
 
 
-def _issued_report_id(entry) -> str | None:
-    """The entry's report id when it has the shape the service issues. The pod
-    can write .published.json, and the id goes into a URL path."""
+def _live_entry(published_dir: Path, published_key: str) -> tuple[str, dict] | None:
+    """(report id, entry) of a live published entry whose report id has the
+    shape the service issues. The pod can write .published.json, and the id
+    goes into a URL path."""
+    from cowork.services.artifacts import _load_published_map
     from cowork.services.sharing_contract import REPORT_ID_PATTERN
 
-    report_id = entry.get("report_id") if isinstance(entry, dict) else None
-    return report_id if isinstance(report_id, str) and REPORT_ID_PATTERN.fullmatch(report_id) else None
+    entry = _load_published_map(published_dir).get(published_key)
+    if not isinstance(entry, dict) or entry.get("published") is False:
+        return None
+    report_id = entry.get("report_id")
+    if not isinstance(report_id, str) or not REPORT_ID_PATTERN.fullmatch(report_id):
+        return None
+    return report_id, entry
 
 
 def published_entry_exists(folder: Path, artifacts_base: Path) -> bool:
     """Whether *folder* has a live published entry: a cheap check before any
     credential is fetched. sync_published_title reads the entry again under
     the publish lock."""
-    from cowork.services.artifacts import _load_published_map
     from cowork.services.publish import _resolve_publish_target
 
     try:
         _t, published_dir, key, _f = _resolve_publish_target(folder, container_dirs=[artifacts_base])
     except (OSError, ValueError):
         return False
-    entry = _load_published_map(published_dir).get(key)
-    return isinstance(entry, dict) and entry.get("published") is not False and _issued_report_id(entry) is not None
+    return _live_entry(published_dir, key) is not None
 
 
 def _route_answer(exc: urllib.error.HTTPError) -> LinkTitle:
-    try:
-        body = json.loads(exc.read() or b"{}")
-    except Exception:
-        body = {}
-    code = body.get("code") if isinstance(body, dict) else None
+    from cowork.services.publish import _read_http_error_body
+
+    _body, code, _error = _read_http_error_body(exc)
     if exc.code == 404 and code == "report_not_found":
         return "none"
     if exc.code in (404, 405) and code is None:
@@ -175,26 +198,24 @@ def sync_published_title(
     """Make the published link of *folder* show the artifact's name. Runs in a
     worker thread; the caller holds the artifact lock and owns the key."""
     from cowork.common.minds_tls import publisher_request_ssl_verify
-    from cowork.services.artifacts import _load_published_map
     from cowork.services.providers import is_mindshub_publish_url
     from cowork.services.publish import _authorization_key, _resolve_publish_target
     from cowork.services.published_page_ownership import publication_owner
 
     if not is_mindshub_publish_url(publish_url):
         return "unsupported"
-    try:
-        from anton.publisher import set_title
-    except ImportError:
+    titles = anton_titles()
+    if titles.set_title is None:
         return "unsupported"
     try:
         target, published_dir, published_key, _fullstack = _resolve_publish_target(
             folder, container_dirs=[artifacts_base]
         )
         with publication_owner(target, published_dir=published_dir, publish_url=publish_url, scope=scope):
-            entry = _load_published_map(published_dir).get(published_key)
-            report_id = _issued_report_id(entry)
-            if report_id is None or entry.get("published") is False:
+            live = _live_entry(published_dir, published_key)
+            if live is None:
                 return "none"
+            report_id, entry = live
             origin = entry.get("publisher_origin")
             if origin and origin != publish_url:
                 return "unsupported"
@@ -203,10 +224,9 @@ def sync_published_title(
                 return "none"
             # Never the entry's own key: the pod can write .published.json.
             artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
-            set_title(
-                report_id, title, artifact_key=artifact_key, api_key=api_key,
-                publish_url=publish_url, ssl_verify=publisher_request_ssl_verify(),
-                timeout=max(1, int(timeout_s)),
+            titles.send(
+                report_id, title, timeout=max(1, int(timeout_s)), artifact_key=artifact_key,
+                api_key=api_key, publish_url=publish_url, ssl_verify=publisher_request_ssl_verify(),
             )
             return "updated"
     except urllib.error.HTTPError as exc:
@@ -229,9 +249,7 @@ class PublishCredential:
 async def title_route_offered(scope) -> bool:
     """Whether a title sync can do anything here, decided before a credential
     is fetched: no key is minted for an answer of "unsupported"."""
-    import anton.publisher as publisher
-
-    if not hasattr(publisher, "set_title"):
+    if anton_titles().set_title is None:
         return False
     if scope is not None and scope.org_mode:
         from cowork.db.units import run_on_unit_threads
@@ -248,14 +266,10 @@ async def publish_credential(scope) -> PublishCredential | None:
     from cowork.db.units import run_on_unit_threads
 
     if scope is not None and scope.org_mode:
-        from cowork.services.artifact_autopublish import _active_workspace_id, _publish_url, lock_ttl_for
-        from cowork.services.artifact_publish_key import PublishKey
+        from cowork.services.artifact_autopublish import lock_ttl_for, org_publish_context
 
-        publish_url = await run_on_unit_threads(partial(_publish_url, scope))
-        workspace_id = await run_on_unit_threads(partial(_active_workspace_id, scope))
-        key = PublishKey(
-            str(scope.user_id), str(scope.org_id),
-            min_ttl_s=lock_ttl_for(SYNC_LINK_TITLE_BUDGET_S) + 60.0, workspace_id=workspace_id,
+        publish_url, key = await run_on_unit_threads(
+            partial(org_publish_context, scope, lock_ttl_s=lock_ttl_for(SYNC_LINK_TITLE_BUDGET_S))
         )
         try:
             api_key = await key.get()
@@ -278,42 +292,35 @@ async def publish_credential(scope) -> PublishCredential | None:
     return PublishCredential(api_key=api_key, publish_url=publish_url)
 
 
-def _publish_lock_steal_s() -> float:
-    # `acquire`'s ttl_s is the age past which ANOTHER holder's lock counts as
-    # abandoned, not this hold's lifetime: the same threshold live sync uses,
-    # so a slow fullstack publish keeps its lock.
-    from cowork.services.artifact_autopublish import lock_ttl_for
-
-    return lock_ttl_for(60.0)
-
-
-async def _acquire_artifact_lock(folder: Path, scope, *, timeout_s: float) -> bool:
-    from cowork.db.units import FilesystemBusy, run_efs
-    from cowork.services.artifact_locks import acquire
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    steal_s = _publish_lock_steal_s()
-    while True:
-        try:
-            if await run_efs(partial(acquire, folder.parent, folder.name, ttl_s=steal_s), scope=scope):
-                return True
-        except FilesystemBusy:
-            pass  # a busy file store is a busy lock: wait and try again
-        if loop.time() >= deadline:
-            return False
-        await asyncio.sleep(0.1)
-
-
 async def _release_lock(folder: Path, scope) -> None:
-    from cowork.db.units import run_efs
-    from cowork.services.artifact_locks import release
+    from cowork.services.artifact_autopublish import _release
 
-    await run_efs(partial(release, folder.parent, folder.name), scope=scope, deadline=False)
+    await _release(folder.parent, folder.name, scope=scope)
 
 
 # Strong references to the tasks that tidy up after an abandoned thread.
 _after_abandoned: set[asyncio.Task] = set()
+
+
+def _free_when_done(work: asyncio.Future, folder: Path, scope, key) -> None:
+    """Once the abandoned thread *work* returns, release *folder*'s lock and
+    revoke *key* (None: the caller's to revoke). The thread writes no record,
+    so neither has to outlive it."""
+    loop = asyncio.get_running_loop()
+
+    async def _free() -> None:
+        try:
+            await _release_lock(folder, scope)
+        finally:
+            if key is not None:
+                await key.revoke()
+
+    def _on_done(_future) -> None:
+        task = loop.create_task(_free())
+        _after_abandoned.add(task)
+        task.add_done_callback(_after_abandoned.discard)
+
+    work.add_done_callback(_on_done)
 
 
 async def sync_link_title(
@@ -322,7 +329,6 @@ async def sync_link_title(
     *,
     project_id: str | None,
     credential: PublishCredential | None = None,
-    owns_key: bool | None = None,
     budget_s: float = SYNC_LINK_TITLE_BUDGET_S,
     lock_wait_s: float | None = None,
 ) -> LinkTitle:
@@ -331,9 +337,11 @@ async def sync_link_title(
     The lock is taken before publication_owner, as every publish takes them.
     *lock_wait_s* bounds the wait for a held lock (None: the whole budget); a
     held lock means a publish runs, and that publish sends the name itself.
-    A thread still running at the deadline keeps the lock and an owned key
-    until it returns: it writes no record, so both go as soon as it is done."""
+    A passed *credential* stays the caller's, who checked title_route_offered
+    before fetching it; one fetched here is revoked here. A thread still
+    running at the deadline keeps the lock and that key until it returns."""
     from cowork.db.units import run_efs
+    from cowork.services.artifact_autopublish import acquire_live_publish_lock
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + budget_s
@@ -341,18 +349,19 @@ async def sync_link_title(
     # org mode without minting a key, a rename of a draft is simply "none".
     if not await run_efs(partial(published_entry_exists, folder, folder.parent), scope=scope):
         return "none"
-    if not await title_route_offered(scope):
-        return "unsupported"
+    owned_key = None
     if credential is None:
+        if not await title_route_offered(scope):
+            return "unsupported"
         credential = await publish_credential(scope)
-        owns_key = True
         if credential is None:
             return "failed"
+        owned_key = credential.key
     handed_off = False
     locked = False
     try:
         wait = deadline - loop.time() if lock_wait_s is None else min(lock_wait_s, deadline - loop.time())
-        if not await _acquire_artifact_lock(folder, scope, timeout_s=max(0.0, wait)):
+        if not await acquire_live_publish_lock(folder, scope, timeout_s=max(0.0, wait)):
             logger.warning("Could not set the link title of %s: publish lock busy", folder)
             return "failed"
         locked = True
@@ -367,22 +376,8 @@ async def sync_link_title(
         try:
             result = await asyncio.wait_for(asyncio.shield(work), timeout=remaining)
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            # The thread runs on; it frees the lock and an owned key when done.
             handed_off = True
-
-            async def _after() -> None:
-                try:
-                    await _release_lock(folder, scope)
-                finally:
-                    if owns_key and credential.key is not None:
-                        await credential.key.revoke()
-
-            def _on_done(_future) -> None:
-                task = loop.create_task(_after())
-                _after_abandoned.add(task)
-                task.add_done_callback(_after_abandoned.discard)
-
-            work.add_done_callback(_on_done)
+            _free_when_done(work, folder, scope, owned_key)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.warning("Could not set the link title of %s: timed out", folder)
@@ -391,8 +386,8 @@ async def sync_link_title(
     finally:
         if locked and not handed_off:
             await _release_lock(folder, scope)
-        if owns_key and credential.key is not None and not handed_off:
-            await credential.key.revoke()
+        if owned_key is not None and not handed_off:
+            await owned_key.revoke()
 
 
 async def sync_turn_link_titles(
@@ -423,8 +418,6 @@ async def sync_turn_link_titles(
             await _sync_turn(artifacts_base, scope, project_id, tracked, held, deadline)
     except TimeoutError:
         logger.warning("The turn's link titles did not finish within %.1f s", budget_s)
-    except asyncio.CancelledError:
-        raise
     except Exception:
         logger.warning("Could not update the turn's link titles", exc_info=True)
     finally:
@@ -434,8 +427,6 @@ async def sync_turn_link_titles(
             if credential.key is not None:
                 try:
                     await credential.key.revoke()
-                except asyncio.CancelledError:
-                    raise
                 except Exception:
                     logger.warning("Could not revoke the turn's link title key", exc_info=True)
 
@@ -480,9 +471,7 @@ async def _sync_turn(
                 break
             await sync_link_title(
                 scope, base / slug, project_id=project_id,
-                credential=credential, owns_key=False, budget_s=left, lock_wait_s=0.0,
+                credential=credential, budget_s=left, lock_wait_s=0.0,
             )
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.warning("Could not update the link title of %s", slug, exc_info=True)

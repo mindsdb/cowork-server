@@ -148,6 +148,42 @@ def _sync(folder, base, url=MINDSHUB):
     )
 
 
+class RecordingKey:
+    """A PublishKey stand-in that counts its revokes."""
+
+    def __init__(self):
+        self.revoked = 0
+
+    async def revoke(self):
+        self.revoked += 1
+
+
+def _credential(key=None):
+    return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=key)
+
+
+def _returns(value):
+    async def fake(*_a, **_kw):
+        return value
+
+    return fake
+
+
+def _refuses(why):
+    async def fake(*_a, **_kw):
+        raise AssertionError(why)
+
+    return fake
+
+
+async def _wait_until(check):
+    for _ in range(500):
+        if check():
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
 def test_sync_sets_the_title_with_the_artifacts_own_key(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path, name="  November\n usage ")
     _publish_entry(folder)
@@ -245,11 +281,7 @@ def test_link_title_never_reads_a_linked_metadata_file(tmp_path, monkeypatch):
 
 async def test_a_draft_needs_no_credential(tmp_path, monkeypatch):
     folder, _base = _artifact(tmp_path)
-
-    async def no_credential(scope):
-        raise AssertionError("a draft must not fetch a credential")
-
-    monkeypatch.setattr(rename, "publish_credential", no_credential)
+    monkeypatch.setattr(rename, "publish_credential", _refuses("a draft must not fetch a credential"))
     assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None) == "none"
 
 
@@ -260,9 +292,8 @@ async def test_sync_never_steals_a_fresh_publish_lock(tmp_path, monkeypatch):
     _publish_entry(folder)
     calls = _fake_set_title(monkeypatch)
     assert artifact_locks.acquire(base, folder.name, ttl_s=180)  # a running publish holds it
-    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
     result = await rename.sync_link_title(
-        LOCAL_SCOPE, folder, project_id=None, credential=credential, budget_s=0.3,
+        LOCAL_SCOPE, folder, project_id=None, credential=_credential(), budget_s=0.3,
     )
     assert result == "failed"
     assert calls == []
@@ -270,31 +301,23 @@ async def test_sync_never_steals_a_fresh_publish_lock(tmp_path, monkeypatch):
 
 
 async def test_sync_link_title_releases_its_lock_and_revokes_its_key(tmp_path, monkeypatch):
+    from cowork.services import artifact_locks
+
     folder, base = _artifact(tmp_path)
     _publish_entry(folder)
     _fake_set_title(monkeypatch)
-    revoked = []
+    key = RecordingKey()
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
 
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
-
-    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
-    result = await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=True)
-
-    assert result == "updated"
-    assert revoked == [True]
-    from cowork.services import artifact_locks
+    assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None) == "updated"
+    assert key.revoked == 1
     assert artifact_locks.acquire(base, folder.name, ttl_s=5) is True
 
 
-async def test_an_abandoned_sync_frees_its_lock_and_key_once_the_thread_is_done(tmp_path, monkeypatch):
+def _blocking_set_title(monkeypatch):
     import threading
 
-    folder, base = _artifact(tmp_path)
-    _publish_entry(folder)
     started, release = threading.Event(), threading.Event()
-    revoked = []
 
     def blocking(*_a, **_kw):
         started.set()
@@ -302,140 +325,86 @@ async def test_an_abandoned_sync_frees_its_lock_and_key_once_the_thread_is_done(
         return {}
 
     monkeypatch.setattr("anton.publisher.set_title", blocking, raising=False)
+    return started, release
 
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
 
-    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+async def _abandon_running_sync(folder, started):
     # A generous budget keeps preparation from consuming it; the caller
     # abandons the thread once it is known to run (the deadline path hands off
     # the same way).
-    task = asyncio.ensure_future(rename.sync_link_title(
-        LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=True, budget_s=60.0,
-    ))
-    try:
-        for _ in range(500):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.01)
-        assert started.is_set()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+    task = asyncio.ensure_future(rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, budget_s=60.0))
+    assert await _wait_until(started.is_set)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
-        from cowork.services import artifact_locks
+
+async def test_an_abandoned_sync_frees_its_lock_and_key_once_the_thread_is_done(tmp_path, monkeypatch):
+    from cowork.services import artifact_locks
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    started, release = _blocking_set_title(monkeypatch)
+    key = RecordingKey()
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
+    try:
+        await _abandon_running_sync(folder, started)
         # The thread still runs: its lock and key stay.
-        assert revoked == []
+        assert key.revoked == 0
         assert artifact_locks.acquire(base, folder.name, ttl_s=5) is False
     finally:
         release.set()
     # Once it is done, both go (not only at the lock's TTL).
-    for _ in range(500):
-        if revoked:
-            break
-        await asyncio.sleep(0.01)
-    assert revoked == [True]
-    for _ in range(500):
-        if artifact_locks.acquire(base, folder.name, ttl_s=5):
-            break
-        await asyncio.sleep(0.01)
-    else:
-        raise AssertionError("the lock was not released")
+    assert await _wait_until(lambda: key.revoked)
+    assert key.revoked == 1
+    assert await _wait_until(lambda: artifact_locks.acquire(base, folder.name, ttl_s=5)), "the lock was not released"
 
 
 async def test_a_failing_lock_release_still_revokes_the_key_of_an_abandoned_sync(tmp_path, monkeypatch):
-    import threading
-
     folder, _base = _artifact(tmp_path)
     _publish_entry(folder)
-    started, release = threading.Event(), threading.Event()
-    revoked = []
-
-    def blocking(*_a, **_kw):
-        started.set()
-        assert release.wait(10)
-        return {}
-
-    async def failing_release(*_a, **_kw):
-        raise RuntimeError("release failed")
-
-    monkeypatch.setattr("anton.publisher.set_title", blocking, raising=False)
-
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
-
-    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
-    task = asyncio.ensure_future(rename.sync_link_title(
-        LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=True, budget_s=60.0,
-    ))
+    started, release = _blocking_set_title(monkeypatch)
+    key = RecordingKey()
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
+    monkeypatch.setattr(rename, "_release_lock", _refuses("release failed"))
     try:
-        for _ in range(500):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.01)
-        assert started.is_set()
-        monkeypatch.setattr(rename, "_release_lock", failing_release)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        await _abandon_running_sync(folder, started)
     finally:
         release.set()
-    for _ in range(500):
-        if revoked:
-            break
-        await asyncio.sleep(0.01)
-    assert revoked == [True]
+    assert await _wait_until(lambda: key.revoked)
+    assert key.revoked == 1
 
 
 async def test_turn_sync_keeps_preparation_inside_the_budget(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path)
     _publish_entry(folder)
-    revoked = []
-
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
+    key = RecordingKey()
 
     async def slow_credential(_scope):
         await asyncio.sleep(5)
-        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
-
-    async def offered(_scope):
-        return True
+        return _credential(key)
 
     monkeypatch.setattr(rename, "publish_credential", slow_credential)
-    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
     loop = asyncio.get_running_loop()
     started = loop.time()
     await rename.sync_turn_link_titles(
         base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.2,
     )
     assert loop.time() - started < 2.0
-    assert revoked == []  # no credential was handed out yet
+    assert key.revoked == 0  # no credential was handed out yet
 
 
 async def test_turn_sync_revokes_its_key_when_the_budget_runs_out_in_the_loop(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path)
     _publish_entry(folder)
-    revoked = []
-
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
-
-    async def credential(_scope):
-        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
-
-    async def offered(_scope):
-        return True
+    key = RecordingKey()
 
     async def slow_sync(*_a, **_kw):
         await asyncio.sleep(5)
 
-    monkeypatch.setattr(rename, "publish_credential", credential)
-    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
     monkeypatch.setattr(rename, "sync_link_title", slow_sync)
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -443,7 +412,7 @@ async def test_turn_sync_revokes_its_key_when_the_budget_runs_out_in_the_loop(tm
         base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.2,
     )
     assert loop.time() - started < 2.0
-    assert revoked == [True]
+    assert key.revoked == 1
 
 
 def test_sync_never_sends_a_report_id_the_service_could_not_have_issued(tmp_path, monkeypatch):
@@ -462,11 +431,7 @@ async def test_org_mode_off_mindshub_fetches_no_credential(tmp_path, monkeypatch
     _publish_entry(folder)
     _fake_set_title(monkeypatch)
     org = TenantScope(org_mode=True, org_id="org-1", user_id="user-1")
-
-    async def no_credential(scope):
-        raise AssertionError("no key for an answer of unsupported")
-
-    monkeypatch.setattr(rename, "publish_credential", no_credential)
+    monkeypatch.setattr(rename, "publish_credential", _refuses("no key for an answer of unsupported"))
     monkeypatch.setattr("cowork.services.artifact_autopublish._publish_url", lambda _scope: "https://publisher.example.com")
     assert await rename.sync_link_title(org, folder, project_id="project-1") == "unsupported"
 
@@ -490,8 +455,7 @@ async def test_the_artifact_lock_is_held_before_publication_owner(tmp_path, monk
             yield owner
 
     monkeypatch.setattr("cowork.services.published_page_ownership.publication_owner", spying)
-    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
-    assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=credential) == "updated"
+    assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=_credential()) == "updated"
     assert seen == [True]
 
 
@@ -524,17 +488,13 @@ async def test_a_first_publish_running_alongside_keeps_its_report_id(tmp_path, m
     ))
     await asyncio.to_thread(started.wait, 5)
     # The draft has no entry yet: the sync answers without waiting.
-    assert await rename.sync_link_title(
-        LOCAL_SCOPE, folder, project_id=None, credential=rename.PublishCredential(api_key="k", publish_url=MINDSHUB),
-    ) == "none"
+    assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=_credential()) == "none"
     release.set()
     await publishing
     entry = json.loads((folder / ".published.json").read_text())["index.html"]
     assert entry["report_id"] == "rid1"
     # A sync after the publish sends the name for the publish's own report.
-    assert await rename.sync_link_title(
-        LOCAL_SCOPE, folder, project_id=None, credential=rename.PublishCredential(api_key="k", publish_url=MINDSHUB),
-    ) == "updated"
+    assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=_credential()) == "updated"
     assert titles[-1] == "rid1"
 
 
@@ -562,58 +522,45 @@ async def test_an_exception_from_the_thread_propagates_and_frees_the_lock(tmp_pa
 
     _fake_set_title(monkeypatch)
     monkeypatch.setattr(rename, "sync_published_title", boom)
-    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
     with pytest.raises(RuntimeError):
-        await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=credential)
+        await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=_credential())
     assert artifact_locks.acquire(base, folder.name, ttl_s=5) is True
 
 
-async def test_a_passed_credential_is_not_revoked_without_owns_key(tmp_path, monkeypatch):
+async def test_a_passed_credential_is_not_revoked(tmp_path, monkeypatch):
     folder, _base = _artifact(tmp_path)
     _publish_entry(folder)
     _fake_set_title(monkeypatch)
-    revoked = []
-
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
-
-    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+    key = RecordingKey()
     assert await rename.sync_link_title(
-        LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=False,
+        LOCAL_SCOPE, folder, project_id=None, credential=_credential(key),
     ) == "updated"
-    assert revoked == []
+    assert key.revoked == 0
 
 
 async def test_turn_sync_covers_a_metadata_only_rename_with_one_key(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path)
     _publish_entry(folder)
-    synced, credentials, revoked = [], [], []
-
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
+    synced, credentials = [], []
+    key = RecordingKey()
 
     async def fake_credential(scope):
-        credentials.append(scope)
-        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+        credentials.append(_credential(key))
+        return credentials[-1]
 
-    async def fake_sync(scope, live_folder, *, project_id, credential, owns_key, budget_s, lock_wait_s):
+    async def fake_sync(scope, live_folder, *, project_id, credential, budget_s, lock_wait_s):
         synced.append(live_folder)
-        assert owns_key is False and lock_wait_s == 0.0
+        assert credential is credentials[0] and lock_wait_s == 0.0
         return "updated"
 
-    async def offered(_scope):
-        return True
-
     monkeypatch.setattr(rename, "publish_credential", fake_credential)
-    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
     monkeypatch.setattr(rename, "sync_link_title", fake_sync)
 
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name, "gone"})
 
     assert synced == [folder]
-    assert len(credentials) == 1 and revoked == [True]
+    assert len(credentials) == 1 and key.revoked == 1
 
 
 async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch):
@@ -622,11 +569,7 @@ async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch
     folder, base = _artifact(tmp_path)
     _publish_entry(folder)
     calls = _fake_set_title(monkeypatch)
-
-    async def credential(_scope):
-        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
-
-    monkeypatch.setattr(rename, "publish_credential", credential)
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential()))
     assert artifact_locks.acquire(base, folder.name, ttl_s=180)  # an abandoned autopublish holds it
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -635,18 +578,28 @@ async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch
     assert calls == []
 
 
-@pytest.mark.parametrize("tracked", [None, set()])
-async def test_turn_sync_without_the_agents_list_does_nothing(tmp_path, monkeypatch, tracked):
-    _folder, base = _artifact(tmp_path)
-
-    async def boom(scope):
-        raise AssertionError("no credential without a list")
-
-    monkeypatch.setattr(rename, "publish_credential", boom)
+@pytest.mark.parametrize("tracked, published, offered", [
+    pytest.param(None, True, True, id="no-list"),
+    pytest.param(set(), True, True, id="empty-list"),
+    pytest.param("artifact", False, True, id="only-drafts"),
+    pytest.param("artifact", True, False, id="no-title-route"),
+])
+async def test_turn_sync_fetches_no_credential(tmp_path, monkeypatch, tracked, published, offered):
+    folder, base = _artifact(tmp_path)
+    if published:
+        _publish_entry(folder)
+    monkeypatch.setattr(rename, "title_route_offered", _returns(offered))
+    monkeypatch.setattr(rename, "publish_credential", _refuses("no credential is needed"))
+    tracked = {folder.name} if tracked == "artifact" else tracked
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked=tracked)
 
 
-def _org_turn(monkeypatch, tmp_path, *, owned):
+@pytest.mark.parametrize("owned, project_id, asks, syncs", [
+    pytest.param(False, "project-1", True, False, id="another-members-artifact"),
+    pytest.param(True, "project-1", True, True, id="the-members-own-artifact"),
+    pytest.param(True, None, False, False, id="without-a-project"),
+])
+async def test_turn_sync_in_org_mode(tmp_path, monkeypatch, owned, project_id, asks, syncs):
     from cowork.db.scoped import TenantScope
     from cowork.services.artifact_autopublish import OwnedSlugs
 
@@ -659,66 +612,19 @@ def _org_turn(monkeypatch, tmp_path, *, owned):
         asked.append(kw["slugs"])
         return OwnedSlugs(owned=list(kw["slugs"]) if owned else [], not_owner=0 if owned else 1, owner_unknown=0)
 
-    async def offered(_scope):
-        return True
-
-    async def credential(_scope):
-        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
-
     async def fake_sync(scope, live_folder, **_kw):
         synced.append(live_folder)
         return "updated"
 
     monkeypatch.setattr("cowork.services.artifact_autopublish._owned_slugs", owned_slugs)
-    monkeypatch.setattr(rename, "title_route_offered", offered)
-    monkeypatch.setattr(rename, "publish_credential", credential)
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential()))
     monkeypatch.setattr(rename, "sync_link_title", fake_sync)
-    return folder, base, org, asked, synced
 
+    await rename.sync_turn_link_titles(base, org, project_id=project_id, tracked={folder.name})
 
-async def test_turn_sync_in_org_mode_skips_another_members_artifact(tmp_path, monkeypatch):
-    folder, base, org, asked, synced = _org_turn(monkeypatch, tmp_path, owned=False)
-    await rename.sync_turn_link_titles(base, org, project_id="project-1", tracked={folder.name})
-    assert asked == [[folder.name]]
-    assert synced == []
-
-
-async def test_turn_sync_in_org_mode_syncs_the_members_own_artifact(tmp_path, monkeypatch):
-    folder, base, org, asked, synced = _org_turn(monkeypatch, tmp_path, owned=True)
-    await rename.sync_turn_link_titles(base, org, project_id="project-1", tracked={folder.name})
-    assert asked == [[folder.name]]
-    assert synced == [folder]
-
-
-async def test_turn_sync_in_org_mode_without_a_project_does_nothing(tmp_path, monkeypatch):
-    folder, base, org, asked, synced = _org_turn(monkeypatch, tmp_path, owned=True)
-    await rename.sync_turn_link_titles(base, org, project_id=None, tracked={folder.name})
-    assert asked == [] and synced == []
-
-
-async def test_turn_sync_of_only_drafts_fetches_no_credential(tmp_path, monkeypatch):
-    folder, base = _artifact(tmp_path)  # no publish entry
-
-    async def boom(_scope):
-        raise AssertionError("a draft needs no credential")
-
-    monkeypatch.setattr(rename, "publish_credential", boom)
-    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name})
-
-
-async def test_turn_sync_without_a_title_route_fetches_no_credential(tmp_path, monkeypatch):
-    folder, base = _artifact(tmp_path)
-    _publish_entry(folder)
-
-    async def not_offered(_scope):
-        return False
-
-    async def boom(_scope):
-        raise AssertionError("no credential without a title route")
-
-    monkeypatch.setattr(rename, "title_route_offered", not_offered)
-    monkeypatch.setattr(rename, "publish_credential", boom)
-    await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name})
+    assert asked == ([[folder.name]] if asks else [])
+    assert synced == ([folder] if syncs else [])
 
 
 async def test_turn_sync_goes_on_after_one_artifact_fails_and_revokes_once(tmp_path, monkeypatch):
@@ -732,17 +638,8 @@ async def test_turn_sync_goes_on_after_one_artifact_fails_and_revokes_once(tmp_p
     }), encoding="utf-8")
     _publish_entry(first)
     _publish_entry(second)
-    synced, revoked = [], []
-
-    class _Key:
-        async def revoke(self):
-            revoked.append(True)
-
-    async def credential(_scope):
-        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
-
-    async def offered(_scope):
-        return True
+    synced = []
+    key = RecordingKey()
 
     async def fake_sync(scope, live_folder, **_kw):
         synced.append(live_folder.name)
@@ -750,11 +647,11 @@ async def test_turn_sync_goes_on_after_one_artifact_fails_and_revokes_once(tmp_p
             raise RuntimeError("boom")
         return "updated"
 
-    monkeypatch.setattr(rename, "publish_credential", credential)
-    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
+    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
     monkeypatch.setattr(rename, "sync_link_title", fake_sync)
 
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={first.name, second.name})
 
     assert sorted(synced) == sorted([first.name, second.name])
-    assert revoked == [True]
+    assert key.revoked == 1

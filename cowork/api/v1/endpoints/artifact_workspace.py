@@ -52,7 +52,13 @@ from cowork.services.artifact_permissions import (
 )
 from cowork.services import artifact_files
 from cowork.services import pdf_viewer
-from cowork.services.artifact_autopublish import job_budget_for, lock_ttl_for
+from cowork.services.artifact_autopublish import (
+    LIVE_PUBLISH_LOCK_TTL_S,
+    LIVE_PUBLISH_TIMEOUT_S,
+    acquire_live_publish_lock,
+    job_budget_for,
+    org_publish_context,
+)
 from cowork.services.preview_html import prepare_preview_html
 from cowork.services.quick_edit import direct_edit_available, edits_in_place, quick_edit_available
 from cowork.services.artifact_identity import opened_artifact_folder
@@ -151,8 +157,8 @@ def _pdf_viewer_page(rel_path: str, *, cors: bool) -> HTMLResponse:
     return HTMLResponse(page, headers={**_DRAFT_RESPONSE_HEADERS, **_pdf_headers(cors)})
 
 
-_LIVE_PUBLISH_TIMEOUT_S = 60.0
-_LIVE_PUBLISH_LOCK_TTL_S = lock_ttl_for(_LIVE_PUBLISH_TIMEOUT_S)
+_LIVE_PUBLISH_TIMEOUT_S = LIVE_PUBLISH_TIMEOUT_S
+_LIVE_PUBLISH_LOCK_TTL_S = LIVE_PUBLISH_LOCK_TTL_S
 # The stats tracking toggle waits only briefly for an in-flight publish:
 # the full publish wait would freeze the switch for a minute.
 _STATS_TRACKING_LOCK_TIMEOUT_S = 5.0
@@ -700,24 +706,9 @@ async def _sync_live_artifact(
 async def _acquire_live_publish_lock(
     folder: Path, scope: TenantScope, *, timeout_s: float | None = None
 ) -> bool:
-    from cowork.services.artifact_locks import acquire
-
-    if timeout_s is None:
-        timeout_s = _LIVE_PUBLISH_TIMEOUT_S
-    loop = asyncio.get_running_loop()
-    lock_deadline = loop.time() + timeout_s
-    while True:
-        try:
-            if await run_efs(
-                partial(acquire, folder.parent, folder.name, ttl_s=_LIVE_PUBLISH_LOCK_TTL_S),
-                scope=scope,
-            ):
-                return True
-        except FilesystemBusy:
-            pass  # a busy file store is a busy lock: wait and try again
-        if loop.time() >= lock_deadline:
-            return False
-        await asyncio.sleep(0.1)
+    return await acquire_live_publish_lock(
+        folder, scope, timeout_s=_LIVE_PUBLISH_TIMEOUT_S if timeout_s is None else timeout_s
+    )
 
 
 async def _current_capabilities(
@@ -974,8 +965,6 @@ async def rename_artifact(
         ) from exc
     try:
         link = await artifact_rename.sync_link_title(scope, folder, project_id=source.project_id)
-    except asyncio.CancelledError:
-        raise
     except Exception:
         # The name is saved; only the link lags, and a retry catches it up.
         logger.warning("Link title sync failed after a rename", exc_info=True)
@@ -1364,18 +1353,7 @@ def _owner_publish_context(scope: TenantScope, folder: Path):
     which exists on an org deployment — which is why the whole `/publish` router
     is local-only.
     """
-    from cowork.services.artifact_autopublish import _active_workspace_id, _publish_url
-    from cowork.services.artifact_publish_key import PublishKey
-
-    return (
-        folder.parent,
-        _publish_url(scope),
-        PublishKey(
-            str(scope.user_id), str(scope.org_id),
-            min_ttl_s=_LIVE_PUBLISH_LOCK_TTL_S + 60.0,
-            workspace_id=_active_workspace_id(scope),
-        ),
-    )
+    return (folder.parent, *org_publish_context(scope, lock_ttl_s=_LIVE_PUBLISH_LOCK_TTL_S))
 
 
 def _refuse_widget(metadata: ArtifactMetadata | None) -> None:

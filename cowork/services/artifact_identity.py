@@ -293,19 +293,27 @@ def _write_metadata(folder: PinnedDir, metadata: ArtifactMetadata) -> None:
     dir_atomic_write(folder, name, content=content, mode=_replaced_mode(folder, name))
 
 
-def restore_entry_times(folder: PinnedDir, name: str, before: os.stat_result | None) -> None:
-    """Put back the times *before* recorded for *name* in the pinned *folder*.
+@contextmanager
+def kept_entry_times(folder: PinnedDir, name: str) -> Iterator[None]:
+    """Rewrite *name* in the pinned *folder* inside this block and keep its
+    times; a block that raises leaves them as they are.
 
     metadata.json's mtime orders the artifacts list, so a server-side rewrite
-    that changes no content restores it. Resolved against the pinned folder
-    and never through a link."""
+    that changes no content keeps it. Resolved against the pinned folder and
+    never through a link."""
+    try:
+        before = dir_stat(folder, name, follow_symlinks=False)
+    except OSError:
+        before = None
+    yield
     if before is None:
         return
+    times = (before.st_atime_ns, before.st_mtime_ns)
     try:
         if folder.fd is not None:
-            os.utime(name, ns=(before.st_atime_ns, before.st_mtime_ns), dir_fd=folder.fd, follow_symlinks=False)
+            os.utime(name, ns=times, dir_fd=folder.fd, follow_symlinks=False)
         else:
-            os.utime(folder.path / name, ns=(before.st_atime_ns, before.st_mtime_ns), follow_symlinks=False)
+            os.utime(folder.path / name, ns=times, follow_symlinks=False)
     except OSError:
         pass
 
@@ -334,15 +342,12 @@ def _ensure_full_id(
     updated = latest.with_id(resolved)
     # metadata.json's mtime is a recency signal: the artifacts list
     # (cowork.services.artifacts.list_artifacts) orders folders by it, newest
-    # first. Widening an id changes no user-visible content, so restore the
+    # first. Widening an id changes no user-visible content, so keep the
     # original timestamps or the first card/index build after an upgrade
     # would move every legacy artifact to the top as just updated.
     try:
-        before = dir_stat(folder, name, follow_symlinks=False)
-    except OSError:
-        before = None
-    try:
-        _write_metadata(folder, updated)
+        with kept_entry_times(folder, name):
+            _write_metadata(folder, updated)
     except (OSError, ValueError) as exc:
         # Persisting is an optimization, not the contract: the id is derived
         # deterministically, so a read-only or full artifacts root, or a
@@ -358,8 +363,6 @@ def _ensure_full_id(
             exc,
             exc_info=isinstance(exc, OSError),
         )
-        return resolved, updated
-    restore_entry_times(folder, name, before)
     return resolved, updated
 
 
