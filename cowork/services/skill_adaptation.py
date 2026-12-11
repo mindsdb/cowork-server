@@ -129,9 +129,17 @@ class _Package(NamedTuple):
     source: str
 
 
-def _require_factory_name(slug: str) -> None:
-    if slug not in FACTORY_SKILL_SLUGS:
+# Each Factory built-in's name, keyed by itself. A lookup hands back the set's own string, so
+# every path here is built from a name the package ships, never from a caller's text.
+_FACTORY_NAMES = {slug: slug for slug in FACTORY_SKILL_SLUGS}
+
+
+def _require_factory_name(slug: str) -> str:
+    """``slug`` as the Factory set's own string; SkillNotFoundError for any other name."""
+    name = _FACTORY_NAMES.get(slug)
+    if name is None:
         raise SkillNotFoundError(f"{slug!r} isn't a Factory built-in skill.")
+    return name
 
 
 def _package(*, service: SkillService, slug: str) -> _Package:
@@ -174,12 +182,13 @@ def is_builtin_as_shipped(service: SkillService, skill: Skill) -> bool:
     person's own settings (_SETTINGS_KEYS): the packaged copy itself, or that copy turned
     off or linked into projects, which rewrites its SKILL.md but changes none of its text.
     A read error of the package or the store raises."""
-    if skill.name not in FACTORY_SKILL_SLUGS:
+    slug = _FACTORY_NAMES.get(skill.name)
+    if slug is None:
         return False
     if service.is_packaged_skill(skill, strict=True):
         return True
-    shipped = _package(service=service, slug=skill.name).skill
-    return _without_settings(skill) == _without_settings(shipped) and _holds_only_skill_files(service, skill.name)
+    shipped = _package(service=service, slug=slug).skill
+    return _without_settings(skill) == _without_settings(shipped) and _holds_only_skill_files(service, slug)
 
 
 def adaptation_of(service: SkillService, skill: Skill) -> Adaptation | None:
@@ -191,18 +200,19 @@ def adaptation_of(service: SkillService, skill: Skill) -> Adaptation | None:
 
     A copy with no form, an unknown form or no ``adapted_from`` was edited before Adapt
     existed: it reads as a copy whose built-in may have changed since."""
+    slug = _FACTORY_NAMES.get(skill.name)
     if (
-        skill.name not in FACTORY_SKILL_SLUGS
-        or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != skill.name
+        slug is None
+        or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != slug
         or is_builtin_as_shipped(service, skill)
     ):
         return None
-    current = _package(service=service, slug=skill.name).source
+    current = _package(service=service, slug=slug).source
     adapted_from = skill.metadata.get(ADAPTED_FROM)
     form = skill.metadata.get(ADAPTED_FORM)
     if not adapted_from or form not in tuple(AdaptedForm):
         return Adaptation(
-            slug=skill.name, form=AdaptedForm.COPY, adapted_from=None, current=current,
+            slug=slug, form=AdaptedForm.COPY, adapted_from=None, current=current,
             state=AdaptationState.UPDATE_AVAILABLE,
         )
     if adapted_from == current:
@@ -211,7 +221,7 @@ def adaptation_of(service: SkillService, skill: Skill) -> Adaptation | None:
         state = AdaptationState.SOURCE_CHANGED
     else:
         state = AdaptationState.UPDATE_AVAILABLE
-    return Adaptation(slug=skill.name, form=AdaptedForm(form), adapted_from=adapted_from, current=current, state=state)
+    return Adaptation(slug=slug, form=AdaptedForm(form), adapted_from=adapted_from, current=current, state=state)
 
 
 def _adapted(*, service: SkillService, slug: str) -> tuple[Skill, Adaptation]:
@@ -239,7 +249,7 @@ def adapt(*, service: SkillService, slug: str, form: AdaptedForm, body: str) -> 
     Refused when that folder already holds a skill that isn't the built-in as shipped
     (is_builtin_as_shipped). Keeps the shipped text as the starting text first, so a
     failure there leaves the skill as it was."""
-    _require_factory_name(slug)
+    slug = _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     if form == AdaptedForm.THIN and not starts_with_thin_header(body):
         raise ThinHeaderMissing(THIN_HEADER_MISSING)
@@ -273,7 +283,7 @@ def keep_mine(*, service: SkillService, slug: str) -> Skill:
     """Record that the person's version of ``slug`` answers the built-in shipped now:
     ``adapted_from`` moves to the current fingerprint, and a copy edited before Adapt gets
     its form. The body is written back as it reads."""
-    _require_factory_name(slug)
+    slug = _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     skill, adaptation = _adapted(service=service, slug=slug)
     service._refuse_unless_changeable(skill)
@@ -289,7 +299,7 @@ def reset(*, service: SkillService, slug: str) -> Skill:
     skill there, which may be one the person wrote before the name was a built-in, and drop
     the starting text. Refused when the folder is absent or already the built-in as shipped
     (is_builtin_as_shipped)."""
-    _require_factory_name(slug)
+    slug = _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     if not os.path.lexists(service._skill_entry(slug)):
         raise AdaptationConflict(NOT_ADAPTED)
@@ -313,7 +323,7 @@ def reset(*, service: SkillService, slug: str) -> Skill:
 
 def builtin_update(*, service: SkillService, slug: str) -> BuiltinUpdate:
     """The built-in's change since the person's version of ``slug`` started from it."""
-    _require_factory_name(slug)
+    slug = _require_factory_name(slug)
     _skill, adaptation = _adapted(service=service, slug=slug)
     current = _package(service=service, slug=slug).content.decode("utf-8")
     start = (
