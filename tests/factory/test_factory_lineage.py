@@ -411,6 +411,50 @@ def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_p
         engine.dispose()
 
 
+def test_the_library_folder_rollback_marks_each_page_cowork_made_in_an_own_folder_for_its_publish(
+    factory_home, factory_work_item_project,
+):
+    """The preceding build places every page's file in the store's Library
+    folder. The rollback marks each page Cowork made in a project with its
+    own Library folder as waiting for its publish, at its head, so that
+    build's start writes the head there rather than keep an older copy as an
+    outside edit. A page in a project with no folder of its own is left as
+    it is."""
+    from uuid import UUID
+
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+
+    def page(page_id: str, project_id: str) -> tuple:
+        path = f"findings/2026-12-04-f-{page_id}.md"
+        return (page_id, "owner", project_id, "findings", "F", path, path, 3)
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            run = connection.exec_driver_sql
+            run(
+                "INSERT INTO factory_project_library_folders (project_id, owner_user_id, folder, saved_at) "
+                "VALUES (?, 'owner', '/notes', '2026-12-04')", (UUID(factory_work_item_project).hex,),
+            )
+            for row in (page("pg_moved", factory_work_item_project), page("pg_store", "another-project")):
+                run(
+                    "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, path_key, "
+                    "head_version, open_asks, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, "
+                    "'2026-12-04', '2026-12-04')", row,
+                )
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "3c7a9e1d5b20")
+            assert [tuple(row) for row in run("SELECT page_id, pending_version FROM library_pages ORDER BY page_id")] == [
+                ("pg_moved", 3), ("pg_store", None),
+            ]
+    finally:
+        engine.dispose()
+
+
 def test_upgrade_removes_only_overrides_for_deleted_projects(factory_home, factory_work_item_project):
     from uuid import uuid4
 

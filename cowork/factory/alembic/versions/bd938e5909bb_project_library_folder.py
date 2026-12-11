@@ -94,8 +94,26 @@ def _delete_listed_pages() -> None:
     op.execute("DELETE FROM library_pages WHERE file_origin = 'folder'")
 
 
+def _republish_pages_in_own_folders() -> None:
+    """Mark each page Cowork made in a project that has its own Library
+    folder as waiting for its publish. The preceding build places those
+    pages' files in the store's Library folder, where a page copied at the
+    Save still has its file from before the Save and a page made since has
+    none. Without the mark, that build's start check would keep the older
+    file as an ``external`` version on top of the head. With it, the start's
+    recovery writes the head there, as a crashed publish's would. A folder
+    row's id is the project's UUID as 32 hex digits, and a page's is its
+    hyphenated text."""
+    op.execute(
+        "UPDATE library_pages SET pending_version = head_version "
+        "WHERE file_origin = 'cowork' AND head_version > 0 "
+        "AND lower(replace(project_id, '-', '')) IN (SELECT lower(project_id) FROM factory_project_library_folders)"
+    )
+
+
 def downgrade() -> None:
     _delete_listed_pages()
+    _republish_pages_in_own_folders()
     op.drop_table("library_unlisted_files")
     op.drop_index("ux_library_pages_project_path_key", table_name="library_pages")
     op.drop_column("library_pages", "path_key")
