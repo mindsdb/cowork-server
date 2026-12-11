@@ -980,6 +980,11 @@ async def recommended_models(
     # key, or from a MindsHub that predates `kind`.
     image_models: list[str] = []
 
+    # `routerModels` is the `minds-cloud` ids that are routers (`kind: "router"`,
+    # such as `auto`): offered for planning and the composer, never for the
+    # coding or summarization roles. Empty with no MindsHub key or no router.
+    router_models: list[str] = []
+
     # `mindsCatalog` says where the `minds-cloud` list came from, so the app can
     # keep retrying a stored one: "live" when the MindsHub listing listed chat
     # models, "stored" when it failed and the stored map filled the list. Left
@@ -1066,9 +1071,12 @@ async def recommended_models(
         # the compiled table would then contradict every turn.
         declared_roles = live_role_defaults or s._minds_role_default_map()
         if declared_roles:
+            # Routers never start a role, so they leave the walk.
+            routers = set(listing.router_models) if live_enabled else s._minds_router_ids()
+            start_map = live_enabled or s._minds_enabled_map()
             pair["minds-cloud"] = minds_role_start_models(
                 declared=declared_roles,
-                enabled_map=live_enabled or s._minds_enabled_map(),
+                enabled_map={k: v for k, v in start_map.items() if k not in routers},
                 blocked=zdr_blocked_ids(listing) if live_enabled else s._minds_zdr_blocked_ids(),
             )
         model_efforts.update(live_efforts)
@@ -1082,6 +1090,7 @@ async def recommended_models(
         minds_ids.update(live or ())
         minds_ids.update(listing.image_models)
         image_models = list(listing.image_models)
+        router_models = list(listing.router_models) if live else []
         if not live:
             # The listing failed: it timed out, answered an error, or listed no
             # chat model, which fetch_minds_models caches as a failure. Show the
@@ -1096,6 +1105,8 @@ async def recommended_models(
                 minds_catalog = "stored"
                 model_enabled.update(stored_chat)
                 minds_ids.update(stored_chat)
+                stored_routers = s._minds_router_ids()
+                router_models = [mid for mid in stored_chat if mid in stored_routers]
             if not image_models:
                 stored_images = s._minds_image_enabled_map()
                 image_models = list(stored_images)
@@ -1256,6 +1267,7 @@ async def recommended_models(
         "recommendedModels": recommended,
         "recommendedPair": pair,
         "imageModels": image_models,
+        "routerModels": router_models,
         # What an unset `image_model` resolves to, from the same reload as the
         # gate below, so the picker's default is the model a turn would use.
         # Left out while MindsHub lists no image model (a gateway that has not
