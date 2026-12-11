@@ -34,11 +34,12 @@ from typing import Literal, NamedTuple
 from sqlmodel import Session, col, select
 
 from cowork.coding.project_store import CodeProjectStore
-from cowork.coding.skill_layers import SkillLayers, SkillUnavailable, bundle_plugin_skills, read_bundle
+from cowork.coding.skill_layers import SkillLayers, SkillUnavailable, TeamLayerSource, bundle_plugin_skills, read_bundle
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_runtime import SkillRuntimeResolver
+from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import cowork_home, desktop_coding_root
-from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal, proposal_of
 from cowork.factory.contract import (
@@ -100,6 +101,8 @@ from cowork.factory.work_items import (
 )
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 from cowork.managed import managed_folder
+from cowork.models.project import Project
+from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.skills import SkillService
 
 logger = logging.getLogger(__name__)
@@ -137,19 +140,48 @@ def launch_memory(*, db_uri: str, ask_id: str) -> str:
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
     """The layers above the built-in for an agent in the Cowork Project ``project_id``: the operator's managed
     skills and, where the server serves one desktop user, that user's own skills in Cowork's Skills library, which a
-    skill's ``projects`` limits by the Project's name, as in chat. Org mode reserves the packaged slugs, so no store
-    of a user's joins there. A Project this store doesn't hold has no name, so a skill limited to Projects stays
-    out."""
+    skill's ``projects`` limits by the Project's name, as in chat, and the team's Git skill sources switched on for
+    the Project (``team_layer_sources``). Org mode reserves the packaged slugs, so no store of a user's joins there.
+    A Project this store doesn't hold has no name and no team sources, so a skill limited to Projects stays out."""
     try:
-        project_name: str | None = local_project_in_transaction(session=session, project_id=project_id).name
+        project: Project | None = local_project_in_transaction(session=session, project_id=project_id)
     except WorkItemProjectNotFound:
-        project_name = None
+        project = None
+    local = not tenant_scope_required()
     folder = managed_folder()
     return SkillLayers(
         managed=folder.skill_dirs() if folder is not None else {},
-        own=None if tenant_scope_required() else SkillService(LOCAL_SCOPE),
-        project_name=project_name,
+        own=SkillService(LOCAL_SCOPE) if local else None,
+        project_name=project.name if project is not None else None,
+        team=team_layer_sources(session=session, project=project) if local and project is not None else (),
     )
+
+
+def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayerSource, ...]:
+    """The team's Git skill sources switched on for ``project`` in the desktop Code store, each at the revision
+    its clone's working tree holds, which Apply moves and a fetch doesn't. A source whose record or clone is gone
+    is left out with a warning, so its skills fall to the built-in until the user reconnects it."""
+    bindings = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_project_for(project).skill_sources
+    if not bindings:
+        return ()
+    root = desktop_coding_root()
+    library = SkillLibraryService(root, CodeProjectStore(root))
+    sources: list[TeamLayerSource] = []
+    for binding in bindings:
+        try:
+            source, cache = library.cache_for(binding.source_id)
+        except (KeyError, WorkspaceError) as error:
+            logger.warning(
+                "A team skill source switched on for the Project is unavailable, so its skills stay out of the bundle",
+                extra={"event": "factory_team_source_unavailable", "project_id": str(project.id),
+                       "source_id": binding.source_id, "error_class": type(error).__name__},
+            )
+            continue
+        sources.append(TeamLayerSource(
+            source_id=source.id, name=source.name, applied_revision=source.applied_revision, cache=cache,
+            enabled_paths=frozenset(binding.enabled_paths),
+        ))
+    return tuple(sources)
 
 
 def log_skill_unavailable(*, error: SkillUnavailable, session_id: str) -> None:

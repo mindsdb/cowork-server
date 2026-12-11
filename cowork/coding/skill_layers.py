@@ -1,11 +1,13 @@
 """The layers a Factory agent's skill comes from, and the bundle its launch holds.
 
 For each of an agent's skill names, the highest layer that holds the name wins, in ``SKILL_LAYERS``'s order: the
-operator's managed skills, the user's own skills in Cowork's Skills library, and the shipped built-in. A skill joins a
-layer above the built-in only from a folder named for the name whose ``cowork.builtin`` names it too, so a chat skill
-that merely shares the name stays out. ``SkillRuntimeResolver`` (``cowork.coding.skill_runtime``) copies each winner's
-whole folder into the session's snapshot, puts the built-in it replaced beside it as ``replaced/built-in.md``, adapts
-the copy's ``SKILL.md`` (``adapt_skill_markdown``) and writes the bundle's list (``SkillBundle``) as ``bundle.json``.
+operator's managed skills, the user's own skills in Cowork's Skills library, the team's Git skill sources switched on
+for the Project, at each source's applied revision, and the shipped built-in. A skill joins a layer above the built-in
+only from a folder named for the name whose ``cowork.builtin`` names it too, so a chat skill that merely shares the
+name stays out. ``SkillRuntimeResolver`` (``cowork.coding.skill_runtime``) copies each winner's whole folder into the
+session's snapshot, puts the built-in it replaced beside it as ``replaced/built-in.md`` and the team's skill it
+replaced as ``replaced/team.md``, adapts the copy's ``SKILL.md`` (``adapt_skill_markdown``) and writes the bundle's
+list (``SkillBundle``) as ``bundle.json``.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, get_args
 
 import yaml
@@ -28,19 +30,35 @@ from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN
 from cowork.services.skills import SkillNotFoundError, SkillService, reaches_project
 
 #: Where a Factory skill's name can come from, highest first. The first layer here that holds a name wins.
-SkillLayer = Literal["managed", "yours", "built_in"]
+SkillLayer = Literal["managed", "yours", "team", "built_in"]
 SKILL_LAYERS: tuple[SkillLayer, ...] = get_args(SkillLayer)
-#: The source each layer names in the bundle's list.
+#: The source each layer names in the bundle's list. A team skill names its Git skill source instead.
 LAYER_SOURCE_NAMES: Mapping[SkillLayer, str] = {"managed": "Managed", "yours": "Yours", "built_in": "MindsHub"}
 
 #: The bundle's list, beside the skill folders in the session's snapshot.
 BUNDLE_FILE = "bundle.json"
 #: The shipped ``SKILL.md`` a winner above the built-in replaced, in the winner's bundled folder.
 REPLACED_BUILT_IN = "replaced/built-in.md"
+#: The team's ``SKILL.md`` a winner above the team layer replaced, in the winner's bundled folder.
+REPLACED_TEAM = "replaced/team.md"
 #: The metadata keys a winner that leaves one out takes from the next layer below that has it.
 CASCADED_KEYS = ("cowork.agents", "cowork.requires")
 #: Claude Code keeps a skill with this key set out of the agent's own reach, so the bundle's copy drops it.
 DISABLE_MODEL_INVOCATION = "disable-model-invocation"
+
+
+class TeamLayerSource(BaseModel):
+    """One team Git skill source switched on for the Project, read at its applied revision."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_id: str
+    name: str
+    applied_revision: str
+    #: The source's clone, whose working tree sits at ``applied_revision`` (``SkillLibraryService.cache_for``).
+    cache: Path
+    #: The Project's switched-on paths in the source, such as ``skills/kickoff-ticket/SKILL.md``.
+    enabled_paths: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -53,6 +71,9 @@ class SkillLayers:
     own: SkillService | None = None
     #: The Project's name, which a skill's ``projects`` names to limit it to that Project (``reaches_project``).
     project_name: str | None = None
+    #: The team's Git skill sources switched on for the Project. One Project switches on at most one team skill of
+    #: a name across its sources (``SkillLibraryService``), so at most one of them holds a name.
+    team: tuple[TeamLayerSource, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -63,8 +84,16 @@ class LayerCandidate:
     folder: Path
     metadata: Mapping[str, str]
     description: str
-    #: The skill's ``metadata.version``, or for the user's own skill its last save; None when it has neither.
+    #: The skill's ``metadata.version``, the team source's applied revision, or for the user's own skill its last
+    #: save; None when it has none.
     version: str | None
+    #: The team source a team skill comes from; None in every other layer.
+    team_source: TeamLayerSource | None = None
+
+    @property
+    def source_name(self) -> str:
+        """The source the bundle's list names for the skill."""
+        return self.team_source.name if self.team_source is not None else LAYER_SOURCE_NAMES[self.layer]
 
 
 class BundledSkill(BaseModel):
@@ -149,11 +178,35 @@ def _own_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
     )
 
 
+def _team_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
+    for source in layers.team:
+        for path in sorted(source.enabled_paths):
+            relative = PurePosixPath(path)
+            if relative.name != SKILL_FILE or relative.parent.name != name:
+                continue
+            folder = source.cache / relative.parent
+            # The repository's own symlinks stay out, as Code mode's discovery (``discover_guidance_items``) leaves
+            # them.
+            if folder.is_symlink() or (folder / SKILL_FILE).is_symlink():
+                continue
+            if not folder.resolve().is_relative_to(source.cache.resolve()):
+                continue
+            skill = parse_skill_dir(folder)
+            if skill is None or not _claims(skill.metadata, name):
+                continue
+            return LayerCandidate(
+                layer="team", folder=folder, metadata=skill.metadata, description=skill.description,
+                version=source.applied_revision, team_source=source,
+            )
+    return None
+
+
 def layer_candidates(*, name: str, layers: SkillLayers, built_in: LayerCandidate) -> list[LayerCandidate]:
     """Every layer that holds ``name``, highest first. The built-in is always last."""
     found: dict[SkillLayer, LayerCandidate | None] = {
         "managed": _managed_candidate(name=name, layers=layers),
         "yours": _own_candidate(name=name, layers=layers),
+        "team": _team_candidate(name=name, layers=layers),
         "built_in": built_in,
     }
     return [candidate for layer in SKILL_LAYERS if (candidate := found[layer]) is not None]

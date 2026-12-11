@@ -22,7 +22,7 @@ from cowork.coding.workspace import WorkspaceManager
 from cowork.common.settings import runtime_credential, user_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory import engine_launch
+from cowork.factory import engine_launch, launches
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
@@ -43,6 +43,8 @@ from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check
 from tests.factory.test_handoff_answers import _gate
 from tests.factory import test_start_box
 from tests.factory.test_start_box import START
+from tests.factory.test_team_skill_layer import NOTES, START_WORK, commit_start_work
+from tests.test_coding_skill_library import repository
 from tests.factory.test_worktrees import git, make_repository, snapshot
 from tests.support.coding.service_fakes import CREDS, FakeEngine, FakeSession, service_with, wait_for_status, wait_for_steerable_turn
 
@@ -515,6 +517,44 @@ async def test_an_engine_agent_resolves_its_skills_through_the_layers(api, body,
         skill_runtime.BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md"
     ).read_bytes()
     # The engine loads the user's skill as the bundle's own, and hides any other of its name.
+    assert "start-work" in engine.configs[0].factory_skill_names
+
+
+async def test_an_engine_agent_bundles_the_teams_claiming_skill_and_still_skips_its_others(
+    api, body, local_engine, factory_home, tmp_path, monkeypatch,
+):
+    """A team skill that claims one of the agent's names wins through the team layer, at the source's applied
+    revision. The Project's other team skills stay out of a Factory task, as before."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    # The engine's Code store is the desktop's, where the go reads the team's sources.
+    monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.skill_library.root.parent)
+    repo = repository(tmp_path, "team-skills")
+    commit_start_work(repo, "The team's way, one.")
+    (repo / "skills" / "notes").mkdir()
+    (repo / "skills" / "notes" / "SKILL.md").write_text(
+        "---\nname: notes\ndescription: Notes.\n---\nTake notes.\n", encoding="utf-8",
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "notes")
+    source = service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), "Team standards")
+    service.skill_library.set_project_items(body["project_id"], source.id, [START_WORK, NOTES])
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert response.status_code == 200, response.text
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    [start_work] = [item for item in task.resolved_skills if item.name == "start-work"]
+    assert (start_work.id, start_work.origin, start_work.source_id, start_work.source_name, start_work.version) == (
+        "factory:start-work", "team", source.id, "Team standards", git(repo, "rev-parse", "HEAD"),
+    )
+    assert "notes" not in {item.name for item in task.resolved_skills}
+    snapshot = service.skill_runtime.snapshots / session_id
+    assert "The team's way, one." in (snapshot / "start-work" / "SKILL.md").read_text(encoding="utf-8")
+    assert (snapshot / "start-work" / "replaced" / "built-in.md").is_file()
+    assert not (snapshot / "notes").exists()
     assert "start-work" in engine.configs[0].factory_skill_names
 
 

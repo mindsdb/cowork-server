@@ -18,7 +18,7 @@ Each Factory work item saves a cost line once its outcome is set, and `uv run py
 
 Start work leaves one draft in the Inbox until the person signs off or sends it back. Signing off opens the next agent’s prompt. Sending it back offers a new Start work attempt with the saved draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
 
-On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). Each agent's launch text opens with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
+On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md), unless a higher layer holds the same name: the operator's managed skills, the user's own skills, or a team's Git skill source switched on for the work item's Project, in that order. A skill replaces a built-in only from a folder of its name whose `cowork.builtin` names it. Each agent's launch text opens with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
 
 Factory agents report progress and hand off in separate `step_done` calls. If an agent combines them, the MCP error explains the two calls. When the step requires Your sign-off, the hint tells the agent how to open the approval before handing off.
 
