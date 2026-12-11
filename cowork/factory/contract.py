@@ -222,6 +222,30 @@ LibraryFolderRefusal = Literal[
     "library_folder_worktrees_folder",
 ]
 
+#: Why a picked worktrees folder was not saved, for the default in Settings ›
+#: Factory › Work or for one Project in its Project settings. A refusal
+#: leaves the setting as it was. The routes answer each with 422 and
+#: ``{"code": <code>, "message": <text>}`` as its detail
+#: (cowork/factory/worktree_folder_routes.py). A launch that finds the saved
+#: folder failing one of these answers a ``*_unavailable`` reason of
+#: ``LaunchFailedReason`` instead.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+WorktreesFolderRefusal = Literal[
+    # The picked folder is in Cowork's private storage, or in a ``_cowork-factory`` folder.
+    "worktrees_folder_private",
+    # The picked folder, or its ``_cowork-factory`` folder, is in a Git checkout.
+    "worktrees_folder_git",
+    # The picked folder isn't an absolute path, isn't the user's or isn't writable, or its
+    # ``_cowork-factory`` folder is a link or isn't a writable folder of theirs.
+    "worktrees_folder_unwritable",
+    # The picked folder's ``_cowork-factory`` folder overlaps one of a Project's extra folders, or one
+    # Cowork can't check.
+    "worktrees_folder_overlap",
+    # The picked folder's ``_cowork-factory`` folder equals, sits inside or holds a Project's own Library
+    # folder.
+    "worktrees_folder_library",
+]
+
 #: A project's own Library folder: GET reads the setting and PATCH saves it.
 #: POST on the listing path lists the folder's new Markdown files ("Look for
 #: new files"). The PATCH and the POST need the window's proof and

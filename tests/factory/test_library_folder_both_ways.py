@@ -44,6 +44,7 @@ from cowork.factory.contract import (
     LIBRARY_MAX_BODY_BYTES,
     LIBRARY_WATCH_ENTRY_LIMIT,
     LibraryFolderRefusal,
+    WorktreesFolderRefusal,
 )
 from cowork.factory.library_contracts import TRASH_RETENTION, path_key
 from cowork.factory.library_folder import LibraryFolderRefused
@@ -67,8 +68,9 @@ from tests.factory.test_library_folder import (
 from tests.factory.test_library_project_folder import _put, _row
 from tests.factory.test_library_watcher import _configured
 
-#: What a row may end in: a refusal's code, or what the head did instead.
-Outcome = LibraryFolderRefusal | Literal[
+#: What a row may end in: a Library folder refusal's code, a worktrees folder pick refusal's code, or what the
+#: head did instead.
+Outcome = LibraryFolderRefusal | WorktreesFolderRefusal | Literal[
     # A Save or a listing that took the folder.
     "allow",
     # A listing that found the folder over a limit and listed nothing.
@@ -79,8 +81,6 @@ Outcome = LibraryFolderRefusal | Literal[
     "keep", "remove",
     # A watcher that watches every page folder, or stopped exactly the one past its limit.
     "watched", "stop_one_folder", "stop_more",
-    # A worktrees folder pick refused for a project's Library folder.
-    "worktrees_folder_library",
 ]
 
 DROPBOX = Path("Library", "CloudStorage", "Dropbox")

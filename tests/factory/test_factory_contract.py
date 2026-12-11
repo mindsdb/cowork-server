@@ -2,8 +2,9 @@
 and the lines the sidecar writes for it. A change to a mirrored value needs
 the same change there."""
 
+import ast
 from datetime import timedelta
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import get_args
 
 import pytest
@@ -39,6 +40,10 @@ def test_the_mirrored_values():
         "library_folder_unwritable", "library_folder_too_many_entries", "library_folder_page_file_unkept",
         "library_folder_worktrees_folder",
     )
+    assert get_args(contract.WorktreesFolderRefusal) == (
+        "worktrees_folder_private", "worktrees_folder_git", "worktrees_folder_unwritable", "worktrees_folder_overlap",
+        "worktrees_folder_library",
+    )
     assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH == "/api/v1/factory/projects/{project_id}/library-folder"
     assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH == (
         "/api/v1/factory/projects/{project_id}/library-folder/listing"
@@ -65,6 +70,19 @@ def test_the_mirrored_values():
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
         "too_large", "store_busy", "disk_full",
     )
+
+
+def test_every_worktrees_folder_pick_refusal_is_raised_and_no_other_code_is():
+    """No type checker runs on the sidecar, so this reads each ``WorktreeFolderError`` that Factory's code
+    raises: each names one of ``WorktreesFolderRefusal`` as a literal, and each of them is raised."""
+    raised = set()
+    for path in Path(contract.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "WorktreeFolderError":
+                code = node.args[0] if node.args else next(word.value for word in node.keywords if word.arg == "code")
+                assert isinstance(code, ast.Constant), f"{path}:{node.lineno} names its code by an expression"
+                raised.add(code.value)
+    assert raised == set(get_args(contract.WorktreesFolderRefusal))
 
 
 def test_every_save_refusal_has_its_status():
