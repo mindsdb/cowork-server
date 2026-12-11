@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 from dataclasses import dataclass
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -18,6 +19,7 @@ from sqlmodel import select
 from cowork import capability_tokens as caps
 from cowork.coding.skill_layers import read_bundle
 from cowork.factory import events as ev
+from cowork.factory import records_delete as records_delete_module
 from cowork.factory import relaunch as relaunch_module
 from cowork.factory.ask_broker import RELAUNCH_WITHDRAW_REASON, get_ask_broker
 from cowork.factory.ask_records import Ask, Grant
@@ -1068,7 +1070,7 @@ async def test_a_model_picked_before_delete_all_is_resumed_until_a_turn_runs_on_
     )
 
 
-async def test_a_row_delete_of_a_crashed_agent_takes_its_resume_with_its_launch(store):
+async def test_a_row_delete_of_a_crashed_agent_takes_its_resume_with_its_launch(store, monkeypatch, tmp_path):
     """A process that exits alone closes its launch, so the row's Delete
     records removes the launch a Resume relaunches. The row then offers no
     Resume, and a Resume names the intent's own refusal."""
@@ -1078,6 +1080,9 @@ async def test_a_row_delete_of_a_crashed_agent_takes_its_resume_with_its_launch(
         assert projection(store=store, session_id=agent.session_id).action_code == "resume"
         snapshot = hosted_skill_runtime().snapshots / agent.session_id
         assert snapshot.is_dir()
+        # A coding service on another folder runs too, and the snapshot still goes from the go's own folder.
+        other_service = SimpleNamespace(store=SimpleNamespace(root=tmp_path / "another-code-store"))
+        monkeypatch.setattr(records_delete_module, "running_coding_service", lambda: other_service)
         delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id=agent.session_id)
         row = projection(store=store, session_id=agent.session_id)
         assert (row.state, row.records_deleted, row.action_code) == ("failed", True, None)

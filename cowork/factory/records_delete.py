@@ -1401,10 +1401,12 @@ def _after_delete(
         ))
         for deletion in deletions if deletion.closed_launch_seq is not None
     ]
+    # A hosted launch resolves its skills under the desktop Code store's folder
+    # (``cowork.factory.launches.hosted_skill_runtime``), whatever coding service runs.
+    hosted_root = other_store.coding_root if other_store is not None else desktop_coding_root()
     steps.extend(
         _Step(session_id=deletion.session_id, run=partial(
-            remove_skill_snapshot, coding_root=_code_root(other_store=other_store).root,
-            session_id=deletion.session_id,
+            remove_skill_snapshot, coding_root=hosted_root, session_id=deletion.session_id,
         ))
         for deletion in deletions if deletion.skill_snapshot_now(other_store=other_store)
     )
