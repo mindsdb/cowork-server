@@ -108,6 +108,7 @@ from cowork.services.artifact_adopt import adopt_before_turn, adopt_staged_artif
 from cowork.services.artifact_writable import writable_artifacts_for_turn
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
+from cowork.turnqueue.share_tools import RemoteShareTools, start_remote_share_tools
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
 from cowork.schemas.responses import (
     Content,
@@ -2059,7 +2060,8 @@ class ResponsesHandler:
         """The model that writes a direct answer the gate routed: the
         composer's pick, else the planning model, on the planning provider,
         which is the user's own keys when they brought them, at the reasoning
-        effort the composer picked. A MindsHub turn uses the key the gate
+        effort the composer picked when the model offers it, else the one saved
+        for the planning model while that model answers. A MindsHub turn uses the key the gate
         minted for it when there is one. None when no model resolves, which
         delegates. Without `web`, it has no web tools and delegates what
         needs them."""
@@ -2073,10 +2075,19 @@ class ResponsesHandler:
             if provider_kind is Provider.MINDS_CLOUD and block.get("base_url") and block.get("api_key"):
                 from anton.core.llm.openai import OpenAIProvider
 
+                from cowork.turnqueue.producer import _turn_effort
+
                 provider = OpenAIProvider(
                     api_key=block["api_key"],
                     base_url=block["base_url"],
                     flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
+                )
+                # The minted provider carries no effort of its own, unlike the
+                # stored-settings one below, so the effort is chosen here as a
+                # web turn chooses it.
+                reasoning_effort = _turn_effort(
+                    answer_model, reasoning_effort, settings,
+                    org_id=self.scope.org_id, user_id=self.scope.user_id,
                 )
             else:
                 provider = build_llm_client(model_override=model, settings=settings).planning_provider
@@ -3235,6 +3246,14 @@ class ResponsesHandler:
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
         schedule_tools: RemoteScheduleTools | None = None
+        share_tools: RemoteShareTools | None = None
+
+        def close_card_tools() -> None:
+            # An open confirmation card stops waiting: nothing unconfirmed is saved.
+            for card_tools in (schedule_tools, share_tools):
+                if card_tools is not None:
+                    card_tools.close()
+
         # Resolved once, up front — not left for stream_remote_replies to mint
         # internally on a None — so every failure branch below (classified or
         # not) can attach the SAME id a support/log lookup would use. Each of
@@ -3663,7 +3682,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools, schedule_tools
+            nonlocal turn_artifacts, doc_tools, schedule_tools, share_tools
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -3822,9 +3841,22 @@ class ResponsesHandler:
                     conversation_id=str(conv_id),
                     project_id=UUID(seed.workspace.project_id) if seed.workspace is not None else None,
                 )
+                # Sharing an artifact (ENG-5386) waits on a card too. It is the
+                # Share dialog's save, as this member, with the MindsHub token
+                # their request carried, on the chat's own project.
+                if scope.org_mode and artifacts is not None:
+                    share_tools = start_remote_share_tools(
+                        scope=scope,
+                        correlation_id=corr,
+                        conversation_id=str(conv_id),
+                        project_id=str(artifacts.project_id),
+                        principal=self.principal,
+                        bearer_token=getattr(self, "mindshub_bearer", "") or "",
+                    )
             host_tools = [
                 *(doc_tools.specs if doc_tools is not None else ()),
                 *(schedule_tools.specs if schedule_tools is not None else ()),
+                *(share_tools.specs if share_tools is not None else ()),
             ]
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
@@ -3937,6 +3969,8 @@ class ResponsesHandler:
                         # Runs as a task of its own, so this loop goes on reading Stop and liveness.
                         if schedule_tools is not None and data.get("tool") in schedule_tools.names:
                             schedule_tools.runner.start(data)
+                        elif share_tools is not None and data.get("tool") in share_tools.names:
+                            share_tools.runner.start(data)
                         elif doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
@@ -4020,14 +4054,12 @@ class ResponsesHandler:
                 elif kind == "turn_completed":
                     # `break`, not `return`: the record/publish/card block
                     # below must still run on a clean finish.
-                    if schedule_tools is not None:
-                        schedule_tools.close()
+                    close_card_tools()
                     completed_cleanly = True
                     pod_touched = tracked_artifacts_from_reply(data)
                     break
                 elif kind == "turn_failed":
-                    if schedule_tools is not None:
-                        schedule_tools.close()
+                    close_card_tools()
                     if await _remote_cancel_confirmed(data.get("error"), corr):
                         cause = await _remote_cancel_cause(corr)
                         if cause == STALLED_CANCEL_REASON:
@@ -4188,8 +4220,7 @@ class ResponsesHandler:
 
             await run_to_completion(fail())
         except asyncio.CancelledError:
-            if schedule_tools is not None:
-                schedule_tools.close()
+            close_card_tools()
             if lifecycle.discarded:
                 # Same reasoning as _run_turn's discarded branch — see there.
                 # The artifacts the pod wrote are still recorded, as the
@@ -4249,9 +4280,7 @@ class ResponsesHandler:
             if doc_tools is not None:
                 # Whichever way the turn ended, nothing more goes to its pod.
                 doc_tools.runner.close()
-            if schedule_tools is not None:
-                # An open confirmation card stops waiting: nothing unconfirmed is saved.
-                schedule_tools.close()
+            close_card_tools()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )

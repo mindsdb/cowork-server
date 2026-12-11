@@ -794,6 +794,88 @@ async def test_stream_remote_replies_forwards_reasoning_effort_only_when_selecte
     assert "reasoning_effort" not in without
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_model", "saved_effort", "selected", "queued"), [
+    ("m", "low", None, "low"),
+    ("m", "low", "high", "high"),
+    ("other", "low", None, "absent"),
+    ("m", None, None, "absent"),
+])
+async def test_a_turn_that_names_no_effort_takes_the_one_saved_for_its_model(
+    monkeypatch, org_settings, saved_model, saved_effort, selected, queued,
+):
+    """As on desktop: the saved planning effort applies only while the saved
+    planning model is the one the turn runs, and the composer's pick wins."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    scope = TenantScope(org_mode=True, org_id="effort-saved", user_id="u1")
+    snapshot = UserSettings(planning_model=saved_model, planning_reasoning_effort=saved_effort)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "effort-saved", reasoning_effort=selected)
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved", "queued"), [("low", "low"), (None, "absent")])
+async def test_a_stale_pick_the_model_no_longer_offers_falls_to_the_saved_effort(
+    monkeypatch, org_settings, saved, queued,
+):
+    """A task can still carry Max after its model dropped it. The pill then
+    names the saved effort, so the turn runs at it, not at the model's default."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort=saved)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1", reasoning_effort="max")
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
+async def test_a_model_swapped_in_for_the_saved_one_does_not_take_its_effort(monkeypatch, org_settings):
+    """When the balance can't pay for the saved planning model, resolution
+    answers with another one; the effort chosen for the saved model stays behind."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    class _Swapped(UserSettings):
+        @property
+        def resolved_planning_model(self):
+            return "mindshub_air"
+
+    scope = TenantScope(org_mode=True, org_id="effort-swap", user_id="u1")
+    snapshot = _Swapped(planning_model="astra", planning_reasoning_effort="low")
+    with use_turn_settings(scope, snapshot):
+        fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+        monkeypatch.setattr(prod, "get_redis", lambda: fake)
+        monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+        monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
+        await _drain(prod.stream_remote_replies(
+            conversation_id="conv-1", org_id="effort-swap", user_id="u1", input_text="hi", model=None,
+        ))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params["model"] == "mindshub_air"
+    assert "reasoning_effort" not in params
+
+
+@pytest.mark.asyncio
+async def test_a_saved_effort_the_model_no_longer_offers_is_left_out_of_the_job(
+    monkeypatch, org_settings,
+):
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort="max")
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1")
+    assert "reasoning_effort" not in params
+
+
 def _seed_org_catalog(monkeypatch, rows):
     """Fill the real org catalog cache for o1/u1 from a faked gateway answer."""
 
