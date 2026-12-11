@@ -183,8 +183,9 @@ def test_a_slow_router_fetch_barely_delays_the_listing(monkeypatch, caplog):
 
 
 def test_the_grace_scales_with_how_long_the_chat_fetch_took(monkeypatch):
-    # Router answers 0.15s after chat; a fixed 0.05s grace would miss it.
-    _slow_router_client(monkeypatch, [], chat_delay=0.2, router_delay=0.35)
+    # Router answers 0.2s after chat; a fixed 0.05s grace would miss it, the scaled one
+    # (as long again as chat took) catches it with 0.2s to spare.
+    _slow_router_client(monkeypatch, [], chat_delay=0.4, router_delay=0.6)
     monkeypatch.setattr(providers, "_ROUTER_MODELS_GRACE_S", 0.05)
 
     listing = _run_listing()
@@ -299,6 +300,25 @@ def test_a_stored_router_is_rejected_when_the_listing_fails(monkeypatch, key, re
     reason = asyncio.run(providers.model_value_rejection(settings, key, AUTO))
 
     assert (reason is not None) is rejected
+
+
+@pytest.mark.parametrize("stored_enabled, allowed", [(True, True), (False, False)])
+def test_a_carried_router_can_be_picked_for_planning_while_its_fetch_fails(monkeypatch, stored_enabled, allowed):
+    # The picker offers the stored router, so saving it must not be refused as unknown.
+    listing = providers.MindsModelListing(
+        [AIR], {}, {AIR: True}, {}, {}, {}, {}, {}, {}, {}, ()
+    )._replace(routers_known=False)
+    monkeypatch.setattr(providers, "fetch_minds_models", AsyncMock(return_value=listing))
+    settings = UserSettings.model_validate(dict(
+        minds_api_key="sk-test", minds_url="https://api.mindshub.ai",
+        planning_provider=Provider.MINDS_CLOUD, coding_provider=Provider.MINDS_CLOUD,
+        router_provider=Provider.MINDS_CLOUD, minds_router_models=json.dumps([AUTO]),
+        minds_model_enabled=json.dumps({AIR: True, AUTO: stored_enabled}),
+    ))
+
+    reason = asyncio.run(providers.model_value_rejection(settings, "planning_model", AUTO))
+
+    assert (reason is None) is allowed
 
 
 # ── Resolution ───────────────────────────────────────────────────────

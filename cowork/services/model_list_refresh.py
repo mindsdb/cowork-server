@@ -74,6 +74,7 @@ def persist_catalog_maps(
     if not listing.routers_known:
         # Routers are carried from what is stored now: ``prior`` was read before the
         # fetch, and may predate a newer write, such as another member's picker load.
+        # This narrows the race rather than closing it (no row lock); the next load fixes it.
         from cowork.services.settings import unit_setting_service
 
         prior = unit_setting_service(session).load()

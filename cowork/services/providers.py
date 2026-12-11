@@ -1235,6 +1235,16 @@ async def model_value_rejection(
     served = list(listing.image_models) if image else listing.ids
     if router_role and bare in listing.router_models:
         return _router_rejection()
+    if (
+        not image
+        and not router_role
+        and not listing.routers_known
+        and bare in settings._minds_router_ids()
+        and settings._minds_enabled_map().get(bare)
+    ):
+        # The router fetch failed, so the live ids lack a router the picker still
+        # offers from the stored list; a planning pick of it is allowed.
+        return None
     if image and not served and (listing.ids or listing.enabled):
         return (
             f"'{value}' is not an image model this provider offers. "
