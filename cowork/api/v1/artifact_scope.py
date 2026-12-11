@@ -282,13 +282,10 @@ def _duplicated() -> HTTPException:
 def _one_of(held: list[HeldFolder], *, recorded: Location | None) -> HeldFolder:
     """The one folder of `held`, two or more holding the id, that answers: the
     one the id's location row names, or none, a 409."""
-    named = [
-        item for item in held
-        if recorded is not None and recorded_location(item.source, item.folder) == recorded
-    ]
-    if len(named) != 1:
-        raise _duplicated()
-    return named[0]
+    for item in held:
+        if recorded is not None and recorded_location(item.source, item.folder) == recorded:
+            return item
+    raise _duplicated()
 
 
 def _reviewable_among(
@@ -296,7 +293,7 @@ def _reviewable_among(
     *,
     own: list[ProjectArtifacts],
     org_id: str | None,
-    recorded: Location | None = None,
+    recorded: Location | None,
 ) -> ResolvedArtifact:
     """What a scan answers from `matches`, every folder of the plan's roots
     that holds the id: the one in the caller's own roots; else, in org mode,
@@ -328,8 +325,8 @@ def _scan_found(
     artifact_id: str,
     org_id: str | None,
     read: Callable[[ResolvedArtifact], T],
-    own_first: bool = False,
-    recorded: Location | None = None,
+    own_first: bool,
+    recorded: Location | None,
 ) -> _Scanned:
     """A scan of the plan's roots: every folder there that holds the id, a
     co-member's legacy roots included, the caller's answer from those, then
@@ -494,11 +491,12 @@ def _open_or_scan(
     more (_trusted_row): another folder holding the id is a duplicate, not a
     conflict.
 
-    When the row's folder holds the id but the row cannot answer, because
-    the id is conflicted or the row names another project, the scan reads the
-    caller's own roots first and records nothing: no row moves while its
-    folder holds the id, and a co-member's legacy roots are neither statted
-    nor indexed on every lookup. One exception clears a conflicted mark: when that scan
+    When the row's folder holds the id but does not answer, because the id
+    is conflicted, the row names another project, or the caller may not be
+    served that folder, the scan reads the caller's own roots first and
+    records nothing: no row moves while its folder holds the id, a duplicate
+    beside it changes nothing, and a co-member's legacy roots are neither
+    statted nor indexed on every lookup. One exception clears a conflicted mark: when that scan
     found the row's folder alone and a strict count of every root of the
     project (_strictly_held) finds it alone too. That count reads each
     co-member's legacy roots as well, so it runs at most once per id every
@@ -512,7 +510,7 @@ def _open_or_scan(
             opened = _open_recorded(lookup, artifact_id=artifact_id, org_id=org_id, read=read)
             if opened.reviewed is not None:
                 return _Found(opened)
-    settled = opened is not None and opened.check is FolderCheck.HOLDS and not lookup.serves
+    settled = opened is not None and opened.check is FolderCheck.HOLDS
     scanned = _scan_found(
         lookup.plan,
         artifact_id=artifact_id,
@@ -599,13 +597,8 @@ async def _review(
     opened, scanned, records, clears = found
     if scanned is None:
         return opened.reviewed
-    seen: tuple[Location, ...] = ()
-    if opened is not None and opened.check is FolderCheck.HOLDS and lookup.in_plan:
-        # A folder of this project holds the id, whether or not the caller
-        # may be served it, so the scan's count includes it.
-        seen = (lookup.row.location,)
     replaces = _replaced_row(lookup, opened)
-    folders = tuple(dict.fromkeys(seen + (scanned.folders or ())))
+    folders = scanned.folders or ()
     # With no stale row to replace, a scan that found no folder, or only the
     # one the row names, leaves the row as it is. So does a scan that could
     # not read every folder, and one from a project the row does not name:

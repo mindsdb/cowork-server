@@ -83,13 +83,15 @@ def _write(source, slug: str, artifact_id: str | None = None) -> tuple[str, Path
     return artifact_id, folder
 
 
+def _row_of(org_id: str, artifact_id: str):
+    return select(ArtifactLocation).where(
+        ArtifactLocation.org_id == org_id, ArtifactLocation.artifact_id == artifact_id
+    )
+
+
 def _stored(org_id: str, artifact_id: str) -> ArtifactLocation | None:
     with Session(get_engine(get_app_settings().database.uri)) as raw:
-        row = raw.exec(
-            select(ArtifactLocation).where(
-                ArtifactLocation.org_id == org_id, ArtifactLocation.artifact_id == artifact_id
-            )
-        ).first()
+        row = raw.exec(_row_of(org_id, artifact_id)).first()
         if row is not None:
             raw.expunge(row)
         return row
@@ -109,29 +111,10 @@ def _mark_conflicted(org_id: str, artifact_id: str) -> None:
     """Mark the id's row conflicted, as a count that found two folders
     before any row named one of them leaves it."""
     with Session(get_engine(get_app_settings().database.uri)) as raw:
-        row = raw.exec(
-            select(ArtifactLocation).where(
-                ArtifactLocation.org_id == org_id, ArtifactLocation.artifact_id == artifact_id
-            )
-        ).one()
+        row = raw.exec(_row_of(org_id, artifact_id)).one()
         row.conflicted = True
         raw.add(row)
         raw.commit()
-
-
-@pytest.fixture
-def duplicates(caplog) -> Callable[[], list[tuple[str, ...]]]:
-    """The duplicates artifact_locations logged, each as the name of the
-    folder the row names and the name of the other folder holding its id."""
-    caplog.set_level(logging.WARNING, logger=artifact_locations.logger.name)
-
-    def logged() -> list[tuple[str, ...]]:
-        return [
-            tuple(record.artifact_slugs) for record in caplog.records
-            if record.name == artifact_locations.logger.name and hasattr(record, "artifact_slugs")
-        ]
-
-    return logged
 
 
 def _no_lock(_engine, _key):
@@ -389,10 +372,7 @@ def _listing(ids: dict[str, str], *, unreadable: frozenset[str] = frozenset()) -
     return artifact_identity.ListedIds(ids=ids, unreadable=unreadable)
 
 
-@pytest.mark.parametrize(
-    "rows_folder",
-    ["holds_the_id", "unreadable", "legacy_root"],
-)
+@pytest.mark.parametrize("rows_folder", ["holds_the_id", "unreadable", "legacy_root"])
 def test_a_listed_copy_of_a_recorded_id_is_only_logged_as_a_duplicate(tmp_path, duplicates, rows_folder):
     """A full listing of the shared root finds `brief-copy` holding an id
     whose row names another folder: `brief`, which the listing read holding
@@ -451,7 +431,7 @@ def test_a_checked_copy_of_a_recorded_id_keeps_the_row_and_is_logged(tmp_path, d
 
         outcome = record_checked_folders(session, artifact_id=artifact_id, folders=[copy, brief])
 
-    assert outcome is artifact_locations.RecordOutcome.DUPLICATED
+    assert outcome is artifact_locations.RecordOutcome.KEPT
     assert _row(org_id, artifact_id) == brief
     assert not _conflicted(org_id, artifact_id)
     assert duplicates() == [("brief", "brief-copy")]
@@ -484,6 +464,8 @@ def test_a_checked_copy_marks_the_id_conflicted_where_no_row_names_a_found_folde
     assert _conflicted(org_id, artifact_id)
     assert _row(org_id, artifact_id) == (old if row == "elsewhere" else brief)
     assert duplicates() == []
+
+
 def test_rows_are_per_organization(tmp_path):
     artifact_id = uuid4().hex
     for org_id in (str(uuid4()), str(uuid4())):
@@ -730,11 +712,12 @@ async def test_a_co_members_lookup_records_no_row_for_an_id_two_folders_hold(
 
 
 async def test_a_folder_planted_after_the_owners_row_leaves_the_owner_their_folder(
-    tmp_path, org_deployment, entry_point, duplicates,
+    tmp_path, org_deployment, entry_point,
 ):
     """A co-member's folder holding the id of the owner's recorded artifact
     is a duplicate: the co-member's lookup serves them their own folder and
-    logs it, the id is not marked, and the owner is still served theirs."""
+    records nothing, since the row's folder still holds the id, and the
+    owner is still served theirs."""
     plant = _owners_artifact(tmp_path)
     first = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert first.folder == plant.owners_folder and not _conflicted(plant.org_id, plant.artifact_id)
@@ -744,7 +727,6 @@ async def test_a_folder_planted_after_the_owners_row_leaves_the_owner_their_fold
 
     assert seen.folder == plant.planted
     assert not _conflicted(plant.org_id, plant.artifact_id)
-    assert duplicates() == [(plant.owners_folder.name, plant.planted.name)]
     owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
     assert _row(plant.org_id, plant.artifact_id).slug == plant.owners_folder.name
@@ -797,16 +779,17 @@ async def test_a_scan_that_finds_two_folders_answers_409_when_the_row_cannot_say
     project = make_project(tmp_path, org_id)
     artifact_id, brief = _write(project_root(project), "brief")
     assert (await _review(org_id, owner, project, artifact_id, entry=entry_point)).folder == brief
+    shutil.copytree(brief, brief.with_name("brief-copy"))
     if row == "conflicted":
-        shutil.copytree(brief, brief.with_name("brief-copy"))
         _mark_conflicted(org_id, artifact_id)
     else:
-        shutil.copytree(brief, brief.with_name("brief-copy"))
         brief.rename(brief.with_name("brief-renamed"))
     artifact_identity._clear_identity_indexes()
 
     assert await _refused(org_id, owner, project, artifact_id, entry=entry_point) == 409
     assert _conflicted(org_id, artifact_id)
+
+
 def _unreadable(monkeypatch, folder_name: str, *, strict_too: bool, error: int = errno.EIO) -> threading.Event:
     """Make the folder named ``folder_name`` fail to read with ``error`` in
     the lookup's cached identity index and, with ``strict_too``, in strict
@@ -1191,6 +1174,8 @@ async def test_a_turn_end_after_the_backfill_only_logs_a_folder_holding_a_record
     assert duplicates() == [(plant.owners_folder.name, plant.planted.name)]
     owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
+
+
 async def test_a_copy_of_a_folder_without_a_row_answers_409(
     tmp_path, org_deployment, backfill_pending, entry_point,
 ):
@@ -1337,6 +1322,8 @@ async def test_the_backfill_keeps_a_row_at_one_of_two_folders(
     assert _row(plant.org_id, plant.artifact_id) == Location(plant.project.id, None, plant.planted.name)
     assert not _conflicted(plant.org_id, plant.artifact_id)
     assert duplicates() == [(plant.planted.name, plant.owners_folder.name)]
+
+
 class _Brief(NamedTuple):
     """The owner's artifact `brief` in the project's shared root, with the
     row its first lookup recorded."""
@@ -2435,15 +2422,14 @@ async def test_a_granted_copy_in_a_co_members_workspace_never_replaces_the_owner
     assert _conflicted(plant.org_id, plant.artifact_id)
 
 
-async def test_the_recorded_folder_counts_when_the_scan_misses_it(
-    tmp_path, org_deployment, monkeypatch, entry_point, duplicates,
+async def test_a_co_members_lookup_that_cannot_list_the_workspaces_leaves_the_row(
+    tmp_path, org_deployment, monkeypatch, entry_point,
 ):
     """The owner's row names their legacy folder, which the co-member opens
-    but may not be served. When listing the conversation workspaces fails
-    during that lookup, its scan sees only the shared root and the plant
-    there. The folder the row's open found still counts, so the plant is
-    logged as a duplicate of the row's folder, which the owner is still
-    served."""
+    but may not be served. Listing the conversation workspaces fails during
+    the co-member's lookup, which serves them the plant in the shared root.
+    The row's folder still holds the id, so the row stays as it was, and the
+    owner is still served their folder."""
     plant = _owners_artifact(tmp_path)
     first = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert first.folder == plant.owners_folder
@@ -2462,7 +2448,7 @@ async def test_the_recorded_folder_counts_when_the_scan_misses_it(
 
     assert (seen.folder, seen.is_own) == (plant.planted, True)
     assert not _conflicted(plant.org_id, plant.artifact_id)
-    assert duplicates() == [(plant.owners_folder.name, plant.planted.name)]
+    assert _row(plant.org_id, plant.artifact_id).slug == plant.owners_folder.name
     owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
 

@@ -402,7 +402,7 @@ def _a_write_that_raises(session, **kwargs) -> None:
 @pytest.mark.parametrize("refusal", ["raises", "statement"])
 @pytest.mark.parametrize("failing", list(_HEAL_WRITE_FAILURES))
 async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the_next_check(
-    tmp_path, monkeypatch, caplog, failing, refusal,
+    tmp_path, monkeypatch, caplog, duplicates, failing, refusal,
 ):
     """The heal's three writes (_record_listing) each run on their own: a
     hold, a reconcile of the sort times or a check of the locations that
@@ -421,11 +421,6 @@ async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the
     real = getattr(module, name)
     monkeypatch.setattr(module, name, refused)
     heal = _location_check(project, org_id)
-    caplog.set_level(logging.WARNING, logger=artifact_locations.logger.name)
-
-    def duplicates() -> list[tuple[str, ...]]:
-        return [tuple(record.artifact_slugs) for record in caplog.records if hasattr(record, "artifact_slugs")]
-
     with caplog.at_level(logging.WARNING, logger=ap.logger.name):
         await ap._record_listed_locations(heal)
 

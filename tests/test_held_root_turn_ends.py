@@ -97,7 +97,7 @@ async def _run_turn(*, scope: TenantScope, conversation_id) -> None:
     assert failure is None
 
 
-def test_a_failed_hold_raises_once_the_turns_rows_are_written(tmp_path, monkeypatch, caplog):
+def test_a_failed_hold_raises_once_the_turns_rows_are_written(tmp_path, monkeypatch, duplicates):
     """Raised last: the index, owner and location writes all run first. The
     id of the folder the turn made, and the id of a copy its listing found,
     each have a row naming another folder of the project, so both folders
@@ -110,7 +110,6 @@ def test_a_failed_hold_raises_once_the_turns_rows_are_written(tmp_path, monkeypa
         for artifact_id, slug in ((made_id, "made-original"), (listed_id, "listed-original")):
             record_checked_folders(session, artifact_id=artifact_id, folders=[Location(project.id, None, slug)])
     _refuse_holds(monkeypatch)
-    caplog.set_level(logging.WARNING, logger="cowork.services.artifact_locations")
 
     with scoped(org_id) as session:
         with pytest.raises(ListedLocationsUnchecked):
@@ -134,8 +133,7 @@ def test_a_failed_hold_raises_once_the_turns_rows_are_written(tmp_path, monkeypa
         made_id: LocationRow(Location(project.id, None, "made-original"), conflicted=False),
         listed_id: LocationRow(Location(project.id, None, "listed-original"), conflicted=False),
     }
-    duplicates = [tuple(record.artifact_slugs) for record in caplog.records if hasattr(record, "artifact_slugs")]
-    assert sorted(duplicates) == [("listed-original", "listed-copy"), ("made-original", "made")]
+    assert sorted(duplicates()) == [("listed-original", "listed-copy"), ("made-original", "made")]
     assert held_roots_of(org_id) == set()
 
 

@@ -88,12 +88,10 @@ class RecordOutcome(Enum):
     CONFLICTED = "conflicted"
     #: The row is gone: its folder no longer holds the id, and no folder does.
     DROPPED = "dropped"
-    #: The row names a folder the writer did not find, which may still hold
-    #: the id, so it stays as it was.
+    #: The row stays as it was: it names a folder the writer did not find,
+    #: which may still hold the id, or one of two or more folders holding the
+    #: id, the others logged as duplicates.
     KEPT = "kept"
-    #: The row names one of two or more folders holding the id and keeps it;
-    #: the others are duplicates, only logged.
-    DUPLICATED = "duplicated"
 
 
 def keeps_locations(scope: TenantScope) -> bool:
@@ -183,11 +181,8 @@ def record_made_folder(session: ScopedSession, *, artifact_id: str, location: Lo
     if not keeps_locations(session.scope):
         return
     row = _row(session, artifact_id)
-    if row is None or row.conflicted:
-        return
-    current = _location(row)
-    if current != location and current.project_id == location.project_id:
-        _log_duplicate(current, duplicate=location.slug)
+    if row is not None:
+        _log_if_held_elsewhere(row, location=location)
 
 
 def record_listed_folders(session: ScopedSession, *, project_id: UUID, listing: ListedIds) -> None:
@@ -217,18 +212,27 @@ def record_listed_folders(session: ScopedSession, *, project_id: UUID, listing: 
     by_id = {row.artifact_id: row for row in rows}
     for slug, artifact_id in listing.ids.items():
         row = by_id.get(artifact_id)
-        if row is None or row.conflicted:
+        if row is None:
             continue
-        current = _location(row)
-        if current.project_id != project_id or current == Location(project_id, None, slug):
-            continue
-        stale = (
+        if (
             row.conversation_id is None
+            and row.project_id == project_id
             and row.slug not in listing.unreadable
             and listing.ids.get(row.slug) != artifact_id
-        )
-        if not stale:
-            _log_duplicate(current, duplicate=slug)
+        ):
+            continue
+        _log_if_held_elsewhere(row, location=Location(project_id, None, slug))
+
+
+def _log_if_held_elsewhere(row: ArtifactLocation, *, location: Location) -> None:
+    """Log `location`, a folder holding `row`'s id, as a duplicate when it is
+    another folder of the project the row names. A conflicted id is already
+    known to be held twice."""
+    if row.conflicted:
+        return
+    current = _location(row)
+    if current != location and current.project_id == location.project_id:
+        _log_duplicate(current, duplicate=location.slug)
 
 
 def record_checked_folders(
@@ -250,8 +254,8 @@ def record_checked_folders(
     duplicates; they mark any other row conflicted when it names a folder of
     the same project. Otherwise the row stays as it was, since the folder it
     names may still hold the id: one in another project, or one the writer
-    could not read. A conflicted row whose folder is the
-    one folder found is no longer conflicted, so a writer passes a lone
+    could not read. A conflicted row whose folder is the one folder found is
+    no longer conflicted, so a writer passes a lone
     folder that may change a row only from a count that read every root and
     folder past every cache (the lookup's _strictly_held, the backfill's
     walk): a folder whose read failed is never taken for one holding no id.
@@ -286,7 +290,7 @@ def record_checked_folders(
             for folder in folders:
                 if folder != current:
                     _log_duplicate(current, duplicate=folder.slug)
-            return RecordOutcome.DUPLICATED
+            return RecordOutcome.KEPT
         if stale:
             _write(session, row, location=storable[0], conflicted=True)
         elif current.project_id == storable[0].project_id:
