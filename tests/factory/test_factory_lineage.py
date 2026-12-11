@@ -455,6 +455,182 @@ def test_the_library_folder_rollback_marks_each_page_cowork_made_in_an_own_folde
         engine.dispose()
 
 
+def test_the_library_folder_rollback_keeps_a_listed_page_whose_head_never_reached_its_file(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """A save from the window of a listed page while its folder was away, as on a drive the person unplugged,
+    waits as a pending write and is in no file. The rollback keeps that page, with its versions and its tray note,
+    as a page of the store's Library folder at a path the preceding build places there, under its own kind and
+    waiting for its publish at its head. A listed page whose file holds its head goes, and its file stays. The
+    next upgrade keys the kept page, and a start's recovery writes its head to its file in the store's folder."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from alembic import command
+
+    from cowork.factory import library
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.library_contracts import PageActor
+    from cowork.factory.models import LibraryPageRow
+    from cowork.factory.write_path import write_transaction
+    from tests.factory.test_library_project_folder import OWNER, _list_file, _put, _set_folder
+
+    db_uri = factory_home.db_uri
+    lineage.run_factory_migrations(db_uri=db_uri)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=folder)
+    plan_file = _put(folder=folder, path="plans/plan.md", body=b"# Plan\n")
+    readme_file = _put(folder=folder, path="README.md", body=b"# Team\n")
+    plan = _list_file(db_uri=db_uri, project_id=factory_work_item_project, path="plans/plan.md", body=b"# Plan\n")
+    readme = _list_file(
+        db_uri=db_uri, project_id=factory_work_item_project, path="README.md", body=b"# Team\n", kind="readme",
+    )
+    typed = b"# Plan\n\nAn hour of the person's work, typed in the window.\n"
+    with write_transaction(db_uri=db_uri) as session:
+        # The window's save, kept while the folder was away; its publish never ran.
+        row = session.get(LibraryPageRow, plan)
+        library._save_version(
+            session=session, page=row, body=typed, actor=PageActor(kind="user", id=OWNER), base_version=1,
+            at=datetime.now(UTC),
+        )
+    store_path = f"source/2026-12-04-listed-{plan}.md"
+
+    engine = migration_engine(db_uri=db_uri)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO library_tray_notes (note_id, owner_user_id, project_id, page_id, request_id, anchor, "
+                "created_at) VALUES ('tn_plan', 'owner', ?, ?, 'r1', '{}', '2026-12-04'), "
+                "('tn_readme', 'owner', ?, ?, 'r2', '{}', '2026-12-04')",
+                (factory_work_item_project, plan, factory_work_item_project, readme),
+            )
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "3c7a9e1d5b20")
+
+            def rows(sql: str) -> list[tuple]:
+                return [tuple(row) for row in connection.exec_driver_sql(sql).all()]
+
+            kept = rows("SELECT page_id, project_id, kind, path, head_version, pending_version FROM library_pages")
+            assert kept == [(plan, factory_work_item_project, "source", store_path, 2, 2)]
+            assert rows("SELECT page_id, version FROM page_versions ORDER BY version") == [(plan, 1), (plan, 2)]
+            assert rows("SELECT note_id, page_id FROM library_tray_notes") == [("tn_plan", plan)]
+        # The preceding build places a page's file at <kind>/<name> in its project's folder in the store, by the
+        # rule this build keeps for a project with no folder of its own.
+        store = library.store_library_folder(db_uri=db_uri)
+        location = library._store_page_location(
+            store=store, page=SimpleNamespace(path=store_path, kind="source", project_id=factory_work_item_project),
+        )
+        assert location.path() == store / factory_work_item_project / "source" / f"2026-12-04-listed-{plan}.md"
+        assert (plan_file.read_bytes(), readme_file.read_bytes()) == (b"# Plan\n", b"# Team\n")
+
+        lineage.run_factory_migrations(db_uri=db_uri)
+        assert factory_home.rows(sql="SELECT page_id, path, path_key, file_origin, pending_version FROM library_pages") == [
+            (plan, store_path, store_path, "cowork", 2),
+        ]
+        library.recover_pending_pages(db_uri=db_uri)
+        assert location.path().read_bytes() == typed
+        assert factory_home.rows(sql="SELECT pending_version FROM library_pages") == [(None,)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(("history", "kept"), [
+    # An editor's save, a git pull or a sync lands between the window save's check and its publish.
+    ("edit_lands_at_the_publish", True),
+    # The folder is away while the window saves, and a sync changes the file there before it comes back.
+    ("folder_away_and_edited_elsewhere", True),
+    # The person saves again from the window over the outside edit that took the first save's place.
+    ("saved_again_over_the_edit", True),
+    # A save that reached its file, which the person's editor changed later: kept too, since nothing tells it apart.
+    ("saved_then_edited", True),
+    ("saved", False),
+    ("edited", False),
+])
+def test_the_library_folder_rollback_keeps_a_listed_page_whose_window_save_an_outside_edit_landed_on(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch, history, kept,
+):
+    """An outside edit that lands before a window save's publish is kept as an ``external`` version on top of the
+    save and clears its pending marker, so the typed text lives only in the save's version. The rollback keeps
+    every listed page with an outside edit right on top of a version from Cowork, as a page of the store's Library
+    folder with all its versions, so the typed text stays in the store and the preceding build's start writes the
+    head to the page's file there. A page whose head is its last save from the window, or that holds only outside
+    edits, goes, and its file stays as it is."""
+    from alembic import command
+
+    from cowork.factory import library
+    from cowork.factory.connection_rules import migration_engine
+    from tests.factory.test_library_own_folder_files import _edit, _lands_after_the_check, _listed, _own_folder, _save
+    from tests.factory.test_library_project_folder import _row
+
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    lineage.run_factory_migrations(db_uri=db_uri)
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path="plan.md", body=b"# Plan\n")
+    typed = "# Plan\n\nAn hour of the person's work, typed in the window.\n"
+    pulled = b"# Plan\n\nA teammate's line that a git pull brought in.\n"
+    if history in ("edit_lands_at_the_publish", "saved_again_over_the_edit"):
+        with monkeypatch.context() as patch:
+            _lands_after_the_check(monkeypatch=patch, file=file, body=pulled)
+            _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown=typed)
+        library.check_page_file(db_uri=db_uri, page_id=page_id)
+        if history == "saved_again_over_the_edit":
+            _save(db_uri=db_uri, page_id=page_id, base_version=3, markdown=pulled.decode() + "\nA later save.\n")
+    elif history == "folder_away_and_edited_elsewhere":
+        away = folder.with_name("away")
+        folder.rename(away)
+        _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown=typed)
+        (away / "plan.md").write_bytes(pulled)
+        away.rename(folder)
+        library.recover_pending_pages(db_uri=db_uri)
+    elif history in ("saved_then_edited", "saved"):
+        _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown=typed)
+        assert file.read_bytes() == typed.encode()
+        if history == "saved_then_edited":
+            _edit(file=file, body=pulled)
+            library.check_page_file(db_uri=db_uri, page_id=page_id)
+    else:
+        _edit(file=file, body=pulled)
+        library.check_page_file(db_uri=db_uri, page_id=page_id)
+    row = _row(db_uri=db_uri, page_id=page_id)
+    assert row.pending_version is None
+    on_disk = file.read_bytes()
+    if history != "saved":
+        assert b"An hour" not in on_disk
+    head = row.head_version
+
+    engine = migration_engine(db_uri=db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "3c7a9e1d5b20")
+            pages = [tuple(r) for r in connection.exec_driver_sql(
+                "SELECT page_id, path, head_version, pending_version FROM library_pages",
+            ).all()]
+            bodies = [bytes(r[0]) for r in connection.exec_driver_sql(
+                "SELECT b.body FROM page_versions v JOIN page_blobs b ON b.sha256 = v.sha256 WHERE v.page_id = ? "
+                "ORDER BY v.version", (page_id,),
+            ).all()]
+        assert file.read_bytes() == on_disk
+        if not kept:
+            assert (pages, bodies) == ([], [])
+            return
+        store_path = f"source/2026-12-04-listed-{page_id}.md"
+        assert pages == [(page_id, store_path, head, head)]
+        assert len(bodies) == head and bodies[1] == typed.encode()
+
+        lineage.run_factory_migrations(db_uri=db_uri)
+        library.recover_pending_pages(db_uri=db_uri)
+        store_file = library.store_library_folder(db_uri=db_uri) / project / store_path
+        assert store_file.read_bytes() == bodies[-1]
+        assert file.read_bytes() == on_disk
+    finally:
+        engine.dispose()
+
+
 def test_upgrade_removes_only_overrides_for_deleted_projects(factory_home, factory_work_item_project):
     from uuid import uuid4
 

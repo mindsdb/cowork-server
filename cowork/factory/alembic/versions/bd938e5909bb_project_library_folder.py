@@ -12,6 +12,7 @@ import stat
 import sys
 import unicodedata
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -81,13 +82,78 @@ def upgrade() -> None:
 _LISTED_PAGES = "SELECT page_id FROM library_pages WHERE file_origin = 'folder'"
 
 
+def _store_path(*, kind: str, title: str, created_at: str, page_id: str) -> str:
+    """``cowork.factory.library_contracts.initial_path`` as this revision
+    ships it, on the day ``created_at`` names: ``<kind>/<day>-<slug>-<page
+    id>.md``, which the preceding build places in the store's Library folder.
+    A stored date that doesn't start with a day takes today's."""
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:80].rstrip("-") or "page"
+    day = created_at[:10] if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", created_at[:10]) else None
+    return f"{kind}/{day or datetime.now(UTC).date().isoformat()}-{slug}-{page_id}.md"
+
+
+#: The listed pages that may hold a version from Cowork no file ever held:
+#: one whose publish still waits, and one with an outside edit kept right on
+#: top of a version from Cowork (a save or a restore from the window, or an
+#: agent's save, so any actor but ``external``). An outside edit that lands
+#: before a pending publish, as a ``git pull`` or a sync while the folder was
+#: away, or an editor's save between the publish's check and its rename, is
+#: kept as an ``external`` version on top of the save and clears the pending
+#: marker (``_capture_outside_edit`` in ``cowork/factory/library.py``), so
+#: the save lives only in its version. A page's versions don't record
+#: whether a version reached its file, so the same shape from a save that
+#: did, edited later in the person's editor, is kept too.
+_UNPUBLISHED_LISTED_PAGES = (
+    "SELECT page_id, kind, title, created_at FROM library_pages AS page "
+    "WHERE file_origin = 'folder' AND (pending_version IS NOT NULL OR EXISTS ("
+    "SELECT 1 FROM page_versions AS saved JOIN page_versions AS edit "
+    "ON edit.page_id = saved.page_id AND edit.version = saved.version + 1 "
+    "WHERE saved.page_id = page.page_id AND json_extract(saved.actor, '$.kind') != 'external' "
+    "AND json_extract(edit.actor, '$.kind') = 'external'))"
+)
+
+
+def _keep_unpublished_listed_pages() -> None:
+    """Keep each page listed from a project's own Library folder that may
+    hold a version from Cowork no file ever held
+    (``_UNPUBLISHED_LISTED_PAGES``), as a page of the store's Library folder
+    that the preceding build publishes. A save kept as a pending write while
+    the folder was away, as on a drive the person unplugged, is in no file,
+    and so is a save an outside edit landed on before its publish, which
+    lives only in its own version below the edit, so deleting the page would
+    lose it. The rule also keeps a page whose save reached its file and that
+    the person's editor changed later, since nothing tells the two apart.
+    The page takes the path ``_store_path`` makes, under its own kind, which
+    the preceding build places at ``<kind>/<name>`` in the store's Library
+    folder, and ``file_origin`` ``cowork``, and waits for its publish at its
+    head, so that build's start writes the head there. Its versions, the
+    save among them, its tray notes and sends, and its source requests stay
+    with it."""
+    connection = op.get_bind()
+    kept = [
+        {"page_id": page_id, "path": _store_path(kind=kind, title=title, created_at=str(created_at), page_id=page_id)}
+        for page_id, kind, title, created_at in connection.exec_driver_sql(_UNPUBLISHED_LISTED_PAGES)
+    ]
+    if kept:
+        # A path the store's folder holds is lowercase ASCII, so its key is itself.
+        connection.execute(sa.text(
+            "UPDATE library_pages SET path = :path, path_key = :path, file_origin = 'cowork', "
+            "pending_version = head_version WHERE page_id = :page_id"
+        ), kept)
+
+
 def _delete_listed_pages() -> None:
-    """Delete each page listed from a project's own Library folder, with every
-    row that names it. The preceding build places a page's file only at
-    ``<kind>/<name>`` in the store's Library folder and raises on any other
-    path at start, and without the folder rows no folder holds these pages.
-    Migrations run with foreign keys off, so each table is cleared here rather
-    than by its cascade. The files stay in the user's folder."""
+    """Delete each page listed from a project's own Library folder, with
+    every row that names it. The preceding build places a page's file only
+    at ``<kind>/<name>`` in the store's Library folder and raises on any
+    other path at start, and without the folder rows no folder holds these
+    pages. Migrations run with foreign keys off, so each table is cleared
+    here rather than by its cascade. The files stay in the user's folder.
+    Each page left has no pending write and no outside edit kept right on top
+    of a version from Cowork, so its file held each of its versions that a
+    later one from Cowork didn't replace: a page that may hold one no file
+    held is kept first, as a page of the store's Library folder
+    (``_keep_unpublished_listed_pages``)."""
     op.execute(
         "DELETE FROM library_tray_send_notes "
         f"WHERE send_id IN (SELECT send_id FROM library_tray_sends WHERE page_id IN ({_LISTED_PAGES})) "
@@ -483,6 +549,7 @@ def _give_back_set_aside_files() -> None:
 
 def downgrade() -> None:
     _give_back_set_aside_files()
+    _keep_unpublished_listed_pages()
     _delete_listed_pages()
     _republish_pages_in_own_folders()
     op.drop_table("library_unlisted_files")
