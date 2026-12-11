@@ -127,6 +127,7 @@ from cowork.coding.workspace_models import (
 from cowork.common.settings.user_settings import Provider, inference_api_key_str
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
+from cowork.services.mindshub_zdr import zdr_org_id
 from cowork.services.providers import cached_minds_models
 from cowork.services.settings import SettingService
 from cowork.services.skills import CodeSkillService
@@ -182,7 +183,7 @@ def _credentials(settings, scope: TenantScope) -> EngineCredentials:
     return EngineCredentials(
         minds_url=settings.minds_url,
         minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
-        org_id=scope.org_id or "",
+        org_id=zdr_org_id(scope),
         user_id=scope.user_id or "",
     )
 

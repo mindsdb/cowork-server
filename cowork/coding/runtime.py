@@ -112,8 +112,7 @@ class RuntimeManager:
             # Read outside the manager lock; a running terminal keeps the runtime, as MindsHub drops the search anyway.
             if self.terminal_is_running(session.id) or not _zdr_known_on(credentials):
                 return existing
-            # Codex resumes the thread from engine_session_id, so the task keeps its history.
-            # Resume the old runtime's own thread: the task may not have saved it yet (a first /goal).
+            # Resume the old runtime's own thread, so the task keeps its history even before it saved one (a first /goal).
             zdr_on = True
             resume_id = existing.session_id or resume_id
             self.close_locked(session.id)
@@ -124,8 +123,8 @@ class RuntimeManager:
         isolated = {WorkspaceKind.git_worktree, WorkspaceKind.local_copy}
         web_search = session.web_search and not (zdr_on or _zdr_known_on(credentials))
         inference_token = capability_tokens.mint(purpose="inference", session_id=session.id)
-        try:
-            opened = engine.open_session(
+        def open_engine(existing_session_id: str | None) -> EngineSession:
+            return engine.open_session(
                 cowork_root=str(self._root),
                 workspace=runtime_workspace,
                 config=EngineSessionConfig(
@@ -151,9 +150,18 @@ class RuntimeManager:
                     inference_api_key=inference_token,
                 ),
                 credentials=credentials,
-                existing_session_id=resume_id,
+                existing_session_id=existing_session_id,
                 approval_handler=lambda method, params: self._approval_request(session.id, method, params),
             )
+
+        try:
+            try:
+                opened = open_engine(resume_id)
+            except Exception:
+                if resume_id == session.engine_session_id:
+                    raise
+                # A command-opened thread may have no history to resume yet; fall back to the task's own.
+                opened = open_engine(session.engine_session_id)
         except BaseException:
             capability_tokens.revoke(token=inference_token)
             raise

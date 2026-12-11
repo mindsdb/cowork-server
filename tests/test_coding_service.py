@@ -2505,6 +2505,30 @@ def test_zdr_restart_resumes_the_runtimes_own_thread(tmp_path: Path, monkeypatch
     assert engine.existing_ids[-1] == "engine-session-1"
 
 
+def test_zdr_restart_falls_back_to_the_tasks_thread_when_the_runtimes_cant_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A command-opened thread may have no history yet; the reopen then uses the task's own id.
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    unsaved = service.get_session(created.id).model_copy(update={"engine_session_id": None})
+    open_session = engine.open_session
+    attempts: list[str | None] = []
+
+    def resume_fails_once(**kwargs):
+        attempts.append(kwargs["existing_session_id"])
+        if len(attempts) == 1:
+            raise RuntimeError("no rollout for this thread")
+        return open_session(**kwargs)
+
+    engine.open_session = resume_fails_once
+    state["zdr"] = "on"
+
+    service.runtimes.open(unsaved, CREDS, recheck_zdr=True)
+
+    assert attempts == ["engine-session-1", None]
+    assert engine.configs[-1].web_search is False
+
+
 def test_zdr_restart_uses_the_orgs_recent_answer_when_mindshub_cant_say(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

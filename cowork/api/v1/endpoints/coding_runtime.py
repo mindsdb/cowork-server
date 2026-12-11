@@ -133,15 +133,14 @@ async def _without_zdr_web_search(lease: RuntimeLease | None, scope: TenantScope
     from dataclasses import replace
     from functools import partial
 
-    from cowork.common.settings.runtime_credential import get_organization
     from cowork.common.settings.user_settings import get_user_settings
     from cowork.db.units import run_on_unit_threads
-    from cowork.services.mindshub_zdr import ZdrState, zdr_state_for
+    from cowork.services.mindshub_zdr import ZdrState, zdr_org_id, zdr_state_for
 
     try:
         settings = await run_on_unit_threads(partial(get_user_settings, scope))
         # Tasks carry no org; on the desktop it's the mounted one, which also enables the recent-answer fallback.
-        zdr_scope = scope if scope.org_id else replace(scope, org_id=get_organization())
+        zdr_scope = replace(scope, org_id=zdr_org_id(scope))
         if await zdr_state_for(scope=zdr_scope, settings=settings) is not ZdrState.ON:
             return lease
     except Exception:

@@ -243,3 +243,29 @@ async def test_a_remote_runs_zdr_read_names_the_desktops_organization(monkeypatc
 
     assert asked == ["org-a"]
     assert out.execution.web_search is False
+
+
+async def test_a_remote_runs_zdr_read_keeps_an_org_scopes_own_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from cowork.common.settings import runtime_credential, user_settings
+    from cowork.db.scoped import TenantScope
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+    from tests.test_coding_runtime_caches import lease
+
+    asked = []
+
+    async def zdr_state_for(*, scope, **_kwargs):
+        asked.append(scope.org_id)
+        return ZdrState.OFF
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    monkeypatch.setattr(user_settings, "get_user_settings", lambda *_args, **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(runtime_credential, "_organization_id", "org-a")
+    leased = lease()
+    leased.execution.web_search = True
+
+    await coding_runtime._without_zdr_web_search(leased, TenantScope(org_mode=True, org_id="org-b", user_id="u"))
+
+    assert asked == ["org-b"]

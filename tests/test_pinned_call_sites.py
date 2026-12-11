@@ -42,14 +42,17 @@ def test_code_mode_engines_get_the_turn_key(pinned):
     assert coding._credentials(_settings(), LOCAL_SCOPE).minds_api_key == "mdb_turn_a"
 
 
-def test_code_mode_credentials_name_the_callers_org_and_user(pinned):
+def test_code_mode_credentials_name_the_callers_org_and_user(pinned, monkeypatch):
+    # Org tenancy names the scope's org; a desktop names its mounted org, or none.
     from cowork.api.v1.endpoints import coding
     from cowork.db.scoped import TenantScope
 
-    credentials = coding._credentials(_settings(), TenantScope(org_mode=True, org_id="org-a", user_id="user-a"))
-    assert (credentials.org_id, credentials.user_id) == ("org-a", "user-a")
+    credentials = coding._credentials(_settings(), TenantScope(org_mode=True, org_id="org-b", user_id="user-b"))
+    assert (credentials.org_id, credentials.user_id) == ("org-b", "user-b")
     local = coding._credentials(_settings(), LOCAL_SCOPE)
-    assert (local.org_id, local.user_id) == ("", "")
+    assert (local.org_id, local.user_id) == ("org-a", "")
+    monkeypatch.setattr(runtime_credential, "_organization_id", None)
+    assert coding._credentials(_settings(), LOCAL_SCOPE).org_id == ""
 
 
 def test_code_mode_model_levels_are_listed_with_the_turn_key(pinned, monkeypatch):
