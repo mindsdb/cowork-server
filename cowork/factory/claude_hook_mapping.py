@@ -76,27 +76,37 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
         response, success = payload.tool_response, True
     else:
         response, success = payload.error, False
-    if payload.tool_name in {"AskUserQuestion", "mcp__cowork__ask_user"}:
+    return tool_used_data(
+        tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
+        response=response, success=success, from_agent=payload.agent_id is not None,
+    )
+
+
+def tool_used_data(
+    *, tool_name: str, tool_use_id: str, tool_input: dict[str, JsonValue], response: JsonValue, success: bool,
+    from_agent: bool, command_field: str = "command",
+) -> events.ToolUsedData:
+    """Project a hosted tab's tool observation before either side of the call enters the journal."""
+    if tool_name in {"AskUserQuestion", "mcp__cowork__ask_user"}:
         # Selected labels can occur in the options, annotations, and free-form error echoes.
         # Build both views from counts alone. No unrecognized result text enters the event.
-        input_lengths = _answer_lengths(data=payload.tool_input)
+        input_lengths = _answer_lengths(data=tool_input)
         output_lengths = _response_lengths(response=response) if success else []
         tool_input = {"answer_chars": input_lengths}
         output = json.dumps({"answer_chars": output_lengths or input_lengths})
-    elif isinstance(command := payload.tool_input.get("command"), str) and displayable_command(command) is None:
+    elif isinstance(command := tool_input.get(command_field), str) and displayable_command(command) is None:
         # A tool result or error can echo the same credential as its arguments.
-        tool_input = {"command": REDACTED}
+        tool_input = {command_field: REDACTED}
         output = REDACTED if response is not None else None
     else:
-        tool_input = payload.tool_input
         # Keep field names available to the redactor until it has inspected their values.
         if response is None or isinstance(response, str):
             output = response
         else:
             output = json.dumps(sanitize(response), ensure_ascii=False)
     return events.ToolUsedData(
-        tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=payload.agent_id is not None,
+        tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
+        from_agent=from_agent,
     )
 
 

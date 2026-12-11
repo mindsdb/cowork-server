@@ -1136,6 +1136,7 @@ class ClaudeRelaunchAnswer(_RelaunchAnswerFields):
     trust_step: Literal[False] = False
     #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.
     ask_first: Literal[False] = False
+    plan_approved: Literal[False] = False
     pick_hint: None = None
 
 
@@ -1165,6 +1166,8 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
     #: The go's Ask in the Inbox, as the go check answered it, so the new
     #: process gets the same Codex flags.
     ask_first: bool = False
+    #: Resume the writer settings for the current conversation and its approved plan.
+    plan_approved: bool = False
     #: The go's start line on a relaunch that opens Codex's picker: no
     #: conversation id, no start line and no trust step. Codex shows each
     #: conversation by its first message, so the user picks the one that
@@ -1178,6 +1181,11 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
 
     @model_validator(mode="after")
     def _one_way_to_start(self) -> Self:
+        if self.plan_approved and (
+            not self.ask_first or self.flow_agent not in ("build", "debug", "review")
+            or self.harness_session_id is None or self.start_line is not None or self.trust_step
+        ):
+            raise ValueError("an approved Codex plan requires a writer resuming its conversation with Ask in the Inbox")
         if self.start_line is not None and self.trust_step:
             raise ValueError("Start again leaves the trust step, so it opens no trust step")
         if self.pick_hint is not None and (

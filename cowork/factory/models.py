@@ -433,6 +433,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
     permission_pick: str | None = None
+    #: Opening of the hosted Codex writer plan approved in the Inbox.
+    approved_plan_seq: int | None = None
     state: str
     opened_at: datetime = Field(sa_type=UTCDateTime)
     #: Whether an editor tab shows the agent; closing the tab changes nothing else.

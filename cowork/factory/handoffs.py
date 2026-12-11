@@ -385,15 +385,67 @@ def open_manual_gate(*, db_uri: str, owner: str, work_item_id: str, request: Gat
     return opened
 
 
-def _engine_plan(*, item: WorkItem, scope: SessionScope, args: StepDoneInput) -> bool:
-    """Whether this is a Codex · MindsHub writer's report of its plan, which opens its Plan ask with or without parts.
-
-    Claude Code asks for an unsplit plan's go through ExitPlanMode, which Cowork's hook turns into a Plan ask
-    (``cowork.factory.claude_permission_asks``). Code's engine has no plan approval the Factory shows, so the
-    sidecar opens the ask, and the go starts the agent's build turn (``cowork.factory.engine_plan_go``).
-    """
-    return (scope.harness == "codex_engine" and item.flow_step in PLAN_STEPS
+def _codex_writer_plan(*, item: WorkItem, scope: SessionScope, args: StepDoneInput) -> bool:
+    """Both Codex harnesses report their writer's plan through step_done, including an unsplit plan."""
+    return (scope.harness in ("codex_engine", "codex_tab") and item.flow_step in PLAN_STEPS
             and args.agent_step == PLAN_STEPS[item.flow_step] and args.next is None)
+
+
+def latest_writer_plan(*, session: Session, item: WorkItem, session_id: str) -> AskRow | None:
+    return session.exec(_subject_asks(item=item, subject_session_id=session_id).where(
+        AskRow.source == "sidecar", AskRow.kind == "plan_review", col(AskRow.handoff)["kind"].as_string() == "plan",
+    ).limit(1)).first()
+
+
+def hosted_plan_conversation(*, session: Session, plan: AskRow) -> str | None:
+    """Older split plans predate the conversation id on the opening. Recover it only from a recorded start."""
+    if plan.conversation_id:
+        return plan.conversation_id
+    launch = session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == plan.session_id, FactoryEventRow.kind == "session.launching",
+        FactoryEventRow.source == "launcher", FactoryEventRow.seq < plan.opened_seq,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if launch is None:
+        return None
+    return session.exec(select(FactoryEventRow.harness_session_id).where(
+        FactoryEventRow.seq > launch, col(FactoryEventRow.source).in_(("hook", "launcher")),
+        FactoryEventRow.session_id == plan.session_id, FactoryEventRow.user_id == plan.user_id,
+        FactoryEventRow.project_id == plan.project_id, FactoryEventRow.harness == "codex_tab",
+        col(FactoryEventRow.kind).in_(("session.started", "conversation.started")),
+        FactoryEventRow.seq <= plan.opened_seq, col(FactoryEventRow.harness_session_id).is_not(None),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def hosted_plan_approved(*, session: Session, tab: FactoryHostedTab, plan: AskRow) -> bool:
+    """Check the current plan's Inbox go and its uninterrupted conversation before using the write setting."""
+    if (plan.harness != "codex_tab" or plan.state != "answered" or plan.answered_in != "inbox"
+            or plan.decision != "approve_review_edits" or not tab.harness_session_id
+            or hosted_plan_conversation(session=session, plan=plan) != tab.harness_session_id
+            or tab.approved_plan_seq not in (None, plan.opened_seq)):
+        return False
+    # A new Start, Reopen or Start again can reuse the Cowork session id. Only resuming the existing
+    # conversation keeps its approval. Check the durable launches even if a new process never registered.
+    intent = col(FactoryEventRow.data)["relaunch"].as_string()
+    restart = session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == tab.tab_id, FactoryEventRow.source == "launcher",
+        FactoryEventRow.kind == "session.launching", FactoryEventRow.seq > plan.opened_seq,
+        intent.is_(None) | intent.not_in(("restore", "resume")),
+    ).limit(1)).first()
+    if restart is not None:
+        return False
+    if tab.approved_plan_seq == plan.opened_seq:
+        return True
+    # Older tabs have no pointer. Require the window's receipt for this exact opening before recovering it.
+    data = col(FactoryEventRow.data)
+    receipt = session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == tab.tab_id, FactoryEventRow.user_id == plan.user_id,
+        FactoryEventRow.project_id == plan.project_id, FactoryEventRow.harness == "codex_tab",
+        FactoryEventRow.source == "window", FactoryEventRow.kind == "ask.answered",
+        FactoryEventRow.seq > plan.opened_seq, data["ask_id"].as_string() == plan.ask_id,
+        data["opened_seq"].as_integer() == plan.opened_seq, data["answered_in"].as_string() == "inbox",
+        data["decision"].as_string() == "approve_review_edits",
+    ).limit(1)).first()
+    return receipt is not None
 
 
 class PlanSubmission(NamedTuple):
@@ -414,18 +466,24 @@ def _plan_submission(
 ) -> PlanSubmission:
     """Open or keep the subject's Plan ask. Only a plan with parts opens one, unless ``unsplit`` lets a plan
     without them open it too."""
-    plans = _subject_asks(item=item, subject_session_id=session_id).where(
-        AskRow.source == "sidecar", AskRow.kind == "plan_review", col(AskRow.handoff)["kind"].as_string() == "plan",
-    )
-    existing = session.exec(plans.limit(1)).first()
+    existing = latest_writer_plan(session=session, item=item, session_id=session_id)
+    tab = session.get(FactoryHostedTab, session_id) if scope.harness == "codex_tab" else None
+    conversation = tab.harness_session_id if tab and tab.launch_seq == scope.launch_seq else None
+    reusable = True
+    if scope.harness == "codex_tab" and existing is not None:
+        assert scope.launch_seq is not None
+        reusable = (existing.opened_seq > scope.launch_seq
+                    and (existing.conversation_id is None or existing.conversation_id == conversation))
+        if not reusable and tab is not None and existing.state == "answered":
+            reusable = hosted_plan_approved(session=session, tab=tab, plan=existing)
     if not args.parts and not unsplit:
-        if existing and existing.state == "open":
+        if reusable and existing and existing.state == "open":
             return PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=True)
         return _NO_PLAN
 
     finishing = args.next == "review"
     parts = [part.model_dump(mode="json") for part in args.parts or ()]
-    if existing and existing.parts == parts and (finishing or existing.plan == args.summary):
+    if reusable and existing and existing.parts == parts and (finishing or existing.plan == args.summary):
         if existing.state == "open":
             return PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=True)
         if existing.state == "answered" and existing.decision == "approve_review_edits":
@@ -439,6 +497,7 @@ def _plan_submission(
         ask=Ask(ask_id=str(uuid4()), kind="plan_review", work_item_id=item.id, session_id=session_id,
                 handoff=Handoff(kind="plan", flow_agent=item.flow_step, report_written=False),
                 harness=scope.harness, summary=args.summary, plan=args.summary, parts=args.parts or [],
+                conversation_id=conversation,
                 answerable_in=["inbox"]),
     )
     if opened is None:
@@ -489,15 +548,15 @@ def _submit(
     if args.parts and (item.flow_step != "build" or args.agent_step not in (None, "plan")
                        or args.next not in (None, "build", "review")):
         raise HandoffError("invalid_argument")
-    engine_plan = _engine_plan(item=item, scope=scope, args=args)
-    if item.flow_step == "build" or engine_plan:
+    codex_plan = _codex_writer_plan(item=item, scope=scope, args=args)
+    if item.flow_step == "build" or codex_plan:
         plan = _plan_submission(
             session=session, item=item, session_id=session_id, scope=scope, args=args,
-            gate_open=existing is not None and existing.kind != "plan_review", unsplit=engine_plan,
+            gate_open=existing is not None and existing.kind != "plan_review", unsplit=codex_plan,
         )
         if plan.ask_id:
             changed = plan.opened
-            if engine_plan and item.agent_step != args.agent_step and plan.is_open:
+            if codex_plan and item.agent_step != args.agent_step and plan.is_open:
                 # A Codex writer's plan that waits for its go moves the step strip to its plan step, as the step
                 # alone would. A repeat of an approved plan, and a Claude Code split plan, leave the strip.
                 report_agent_step(session=session, item=item, agent_step=args.agent_step)

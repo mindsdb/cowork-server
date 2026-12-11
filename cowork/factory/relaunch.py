@@ -50,7 +50,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
-from cowork.factory import branch_worktrees
+from cowork.factory import branch_worktrees, handoffs
 from cowork.factory.ask_broker import (
     RELAUNCH_WITHDRAW_REASON, finish_in_transaction, get_ask_broker, withdraw_for_session_event,
 )
@@ -435,6 +435,15 @@ def _relaunch_in_transaction(
     trust_step = newest.owes_start_line and start_line is None
     item = _work_item(session=session, owner=owner, work_item_id=launch.work_item_id)
     started = newest.data
+    plan_approved = False
+    if (codex and ask_first and request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
+            and item is not None and item.flow_step == started.flow_agent and item.flow_step in handoffs.PLAN_STEPS
+            and handoffs.current_flow_session(session=session, item=item) == session_id):
+        plan = handoffs.latest_writer_plan(session=session, item=item, session_id=session_id)
+        if (plan is not None and plan.handoff["flow_agent"] == started.flow_agent
+                and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan)):
+            tab.approved_plan_seq = plan.opened_seq
+            plan_approved = True
     pick = projection.pick
     name = projection.name
     if item is not None and launch_name_held_in_transaction(
@@ -488,7 +497,7 @@ def _relaunch_in_transaction(
             **common, harness="codex_tab", harness_session_id=conversation,
             effort=_known(adapter=_CODEX_EFFORT, value=pick.effort),
             resume_effort=_known(adapter=_CODEX_EFFORT, value=tab.resume_effort), plugin_skills=[],
-            start_line=start_line, trust_step=trust_step, ask_first=ask_first, pick_hint=pick_hint,
+            start_line=start_line, trust_step=trust_step, ask_first=ask_first, plan_approved=plan_approved, pick_hint=pick_hint,
         )
     else:
         assert tab.harness_session_id is not None

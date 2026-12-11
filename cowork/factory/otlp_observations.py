@@ -14,6 +14,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.claude_tool_buckets import CLAUDE_BUILTIN_TOOLS
+from cowork.factory.contract import CODEX_CONVERSATION_ID_PATTERN
 from cowork.factory.measurement_rollups import tool_counter_name
 from cowork.factory.starter_skills import FACTORY_PLUGIN_NAME
 
@@ -268,3 +269,16 @@ def decode_logs(*, payload: dict, launch_seq: int | None = None) -> list[Observa
                 if observation := _observation(record, legacy=legacy, launch_seq=launch_seq):
                     observations.append(observation)
     return observations
+
+
+def codex_conversation_start(*, payload: dict) -> str | None:
+    allowed = frozenset({"event.name", "conversation.id"})
+    for group in _objects(payload.get("resourceLogs")):
+        for scope in _objects(group.get("scopeLogs")):
+            for record in _objects(scope.get("logRecords")):
+                attributes = _values(record, allowed=allowed)
+                conversation = attributes.get("conversation.id")
+                if (attributes.get("event.name") == "codex.conversation_starts" and isinstance(conversation, str)
+                        and re.fullmatch(CODEX_CONVERSATION_ID_PATTERN, conversation)):
+                    return conversation
+    return None

@@ -93,6 +93,22 @@ def _agent(caller, project, *, role, harness, kind="feature"):
 
 
 @pytest.mark.parametrize(("role", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
+async def test_a_hosted_codex_writer_can_submit_and_approve_an_unsplit_plan(
+    caller, factory_work_item_project, api, monkeypatch, role, kind,
+):
+    sent = []
+    monkeypatch.setattr(ask_routes, "reconcile_writer_now", lambda **call: sent.append(call))
+    _, scope, _, token, client = _agent(caller, factory_work_item_project, role=role, harness="codex_tab", kind=kind)
+    receipt = await mcp.library_call(client, token, "step_done", agent_step=PLAN_STEPS[role], summary=PLAN)
+    plan, = asks(scope)
+    assert (plan.ask_id, plan.harness, plan.plan, plan.parts) == (receipt["gate_ask_id"], "codex_tab", PLAN, [])
+    async with api as web:
+        response = await approve_plan(web, plan)
+        assert response.status_code == 200, response.text
+    assert sent == []
+
+
+@pytest.mark.parametrize(("role", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
 async def test_a_codex_writer_opens_a_plan_ask_for_an_unsplit_plan(
     caller, factory_work_item_project, api, monkeypatch, role, kind,
 ):

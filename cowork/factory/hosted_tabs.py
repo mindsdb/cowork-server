@@ -149,6 +149,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 name=picks.name, flow_agent=picks.flow_agent, work_item_id=launch.work_item_id,
                 launch_mode=picks.launch_mode if launch.harness == "claude_code" else "own_login",
                 ultracode=picks.ultracode, opened_at=launch.at, state=state,
+                approved_plan_seq=row.approved_plan_seq if row and picks.relaunch in ("restore", "resume") else None,
                 tab_open=row.tab_open if row else True,
                 # A relaunch's new process keeps the mode the last hook reported until its own hooks report one.
                 closed_at=None, exit_code=None, permission_mode=row.permission_mode if row else None,
@@ -196,6 +197,8 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
             row.harness_session_id = hook_state.harness_session_id
     if published_start:
         notifier_for(db_uri=db_uri).publish()
+    elif launch.harness == "codex_tab" and initial_registration:
+        notifier_for(db_uri=db_uri).publish_deadline()
 
 
 def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> bool:
@@ -289,8 +292,8 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
     else:
         # A process that never reached the harness (for example a declined
         # trust prompt) also failed to start even if its CLI returned zero. A
-        # Codex tab reports no event to Cowork yet, so only its exit code says
-        # whether it failed.
+        # Codex tab may intentionally run without hooks or telemetry. Its
+        # exit code still reports whether it failed.
         observed = reseeded or launch.harness == "codex_tab" or db.exec(events.where(
             col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
         ).limit(1)).first() is not None

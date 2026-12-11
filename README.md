@@ -1,5 +1,7 @@
 # Cowork Server
 
+The local Factory sidecar accepts Codex command hooks over its private socket. A working tab’s first SessionStart or authenticated `codex.conversation_starts` identifies its conversation for restore. Hooks drive its state and coverage. Factory keeps the length of each Cowork `ask_user` answer and limits other tools’ recorded output to 8 KiB. For a Codex usage limit, it reads the reset time from the conversation’s own rollout when available.
+
 FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manages projects, conversations, files, scheduling, memory, and agent orchestration with a SQLite-backed data layer.
 
 This repo is the **Python backend**. The **frontend** (Electron shell + React SPA) lives in a separate repo: [`mindsdb/cowork`](https://github.com/mindsdb/cowork). They are developed and released independently. At runtime, the frontend spawns `cowork-server` as a local sidecar and communicates over HTTP (`127.0.0.1:26866`).

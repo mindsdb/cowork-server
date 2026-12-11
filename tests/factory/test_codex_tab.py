@@ -5,6 +5,7 @@ import io
 import json
 import os
 import subprocess
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -15,6 +16,8 @@ from sqlmodel import select
 from cowork.factory import hook_listener, hosted_tabs, mcp_bridge
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, Proposal
+from cowork.factory.claude_agent_view import record_sidecar_restart
+from cowork.factory.codex_trust import report_quiet_codex_tabs
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH,
     FACTORY_WORK_ITEMS_PATH,
@@ -25,10 +28,11 @@ from cowork.factory.contract import (
     SESSION_END_PATH,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
-from cowork.factory.event_stream import events_after
+from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.events import SessionStarted, TurnEnded, TurnStarted
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactoryTurnRecordRow
 from cowork.factory.records import read_session_record
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import AgentProposal, FactoryCoordinatorStartRequest, propose_agent
@@ -42,6 +46,7 @@ from tests.factory.test_launch_go import (
 )
 from tests.factory.test_start_box import PICK as CLAUDE_START_PICK
 from tests.factory.test_start_box import START
+from tests.factory.test_session_end import interventions_of
 
 store = test_launch_go.store
 api = test_start_box.api
@@ -247,7 +252,7 @@ def releases(monkeypatch) -> list[str]:
 
 @pytest.mark.parametrize(("exit_code", "state", "released"), [(0, "done", True), (1, "failed", False)])
 async def test_a_codex_tab_exit_alone_reads_as_its_exit_code_says(store, releases, exit_code, state, released):
-    """A Codex tab reports no event yet, so exit 0 ends the agent and gives up its folders, and any other
+    """A Codex tab without a hook or telemetry ends and gives up its folders on exit 0, and any other
     code fails it and keeps them for Resume, as for Claude Code."""
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
@@ -255,6 +260,54 @@ async def test_a_codex_tab_exit_alone_reads_as_its_exit_code_says(store, release
     row = agent_row(store, session_id)
     assert (row.state, row.owes_start_line) == (state, False)
     assert releases == ([session_id] if released else [])
+
+
+@pytest.mark.parametrize("trust_step", [False, True])
+async def test_codex_waits_after_ten_seconds_without_a_signal_then_user_end_wins(store, trust_step):
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store, trust_step=trust_step)
+        row = agent_row(store, session_id)
+        before = row.launched_at + timedelta(seconds=9, milliseconds=999)
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=before)
+        assert agent_row(store, session_id).state == "starting"
+        due = row.launched_at + timedelta(seconds=10)
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=due)
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=due + timedelta(seconds=1))
+        row = agent_row(store, session_id)
+        assert (row.state, row.state_since, row.action_code) == ("waiting_on_trust", due, "open_terminal")
+        assert kinds_after(store, seq).count("session.trust_pending") == 1
+        assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+    assert (agent_row(store, session_id).group, agent_row(store, session_id).line_code) == ("ended", "ended_by_user")
+    assert interventions_of(store, session_id) == [("end", "user")]
+
+
+async def test_a_sidecar_restart_during_a_codex_turn_marks_just_that_turn_incomplete(store):
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+    launch, = launches_of(store)
+    scope = dict(user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
+                 session_id=session_id, harness="codex_tab", harness_session_id=CODEX_CONVERSATION, source="hook")
+    append_event(db_uri=store.db_uri, event=SessionStarted(**scope, data={"cwd": "/work/wt"}))
+    append_event(db_uri=store.db_uri, event=TurnStarted(**scope, data={"turn_index": 1, "opened_by": "user"}))
+    latest = events_after(db_uri=store.db_uri, after=seq)[-1].received_at
+    restored = latest + timedelta(seconds=60)
+    record_sidecar_restart(db_uri=store.db_uri, now=restored)
+    row = agent_row(store, session_id)
+    assert (row.state, row.watch_level, row.watch_cause) == ("working", "none", "sidecar_restarted")
+    gap, = [e for e in events_after(db_uri=store.db_uri, after=seq) if e.kind == "adapter.degraded"]
+    assert [datetime.fromisoformat(time) for time in gap.data["gap"]] == [latest, restored]
+    for event_type, seconds, data in [
+        (TurnEnded, 1, {"turn_index": 1, "reason": "stop"}),
+        (TurnStarted, 2, {"turn_index": 2, "opened_by": "user"}),
+        (TurnEnded, 3, {"turn_index": 2, "reason": "stop"}),
+    ]:
+        append_event(db_uri=store.db_uri, event=event_type(**scope, at=restored + timedelta(seconds=seconds), data=data))
+    assert agent_row(store, session_id).watch_level == "full"
+    with read_transaction(db_uri=store.db_uri) as db:
+        turns = db.exec(select(FactoryTurnRecordRow).where(FactoryTurnRecordRow.session_id == session_id)
+                        .order_by(FactoryTurnRecordRow.turn_index)).all()
+    assert [(turn.turn_index, turn.complete) for turn in turns] == [(1, False), (2, True)]
 
 
 # Codex's trust step and Start again.

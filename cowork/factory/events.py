@@ -311,6 +311,22 @@ class TurnEndedData(EventData):
     cut: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
+class ModelRequestObservedData(EventData):
+    """One sampling attempt observed by the hosted Codex hooks."""
+
+    phase: Literal["started", "completed", "failed"]
+    request_id: str | None = None
+    attempt_number: int | None = Field(default=None, ge=0)
+    model: str | None = None
+    kind: str | None = None
+    thread_id: str | None = None
+
+
+class ToolRequestedData(EventData):
+    tool_name: Literal["request_user_input"]
+    tool_use_id: str | None = None
+
+
 class ToolUsedData(EventData):
     tool_name: str
     tool_use_id: str | None = None
@@ -531,7 +547,7 @@ class SecurityDeniedData(EventData):
 class AdapterDegradedData(EventData):
     reason: str
     #: Claude's adapter knows whether the agent list still sees the process.
-    watch_level: Literal["agent_list", "none"] | None = None
+    watch_level: Literal["agent_list", "telemetry", "none"] | None = None
     #: The time range ``[from, to]`` in which events may be missing, such as
     #: ``[last_received_at, now]`` after the sidecar restarts.
     gap: tuple[AwareDatetime, AwareDatetime] | None = None
@@ -714,6 +730,18 @@ class TurnStarted(_Envelope):
 class TurnEnded(_Envelope):
     kind: Literal["turn.ended"] = "turn.ended"
     data: TurnEndedData
+
+
+class ModelRequestObserved(_Envelope):
+    kind: Literal["model_request.observed"] = "model_request.observed"
+    source: Literal["hook"] = "hook"
+    data: ModelRequestObservedData
+
+
+class ToolRequested(_Envelope):
+    kind: Literal["tool.requested"] = "tool.requested"
+    source: Literal["hook"] = "hook"
+    data: ToolRequestedData
 
 
 class ToolUsed(_Envelope):
@@ -920,6 +948,8 @@ FactoryEvent = Annotated[
     | Stopped
     | TurnStarted
     | TurnEnded
+    | ModelRequestObserved
+    | ToolRequested
     | ToolUsed
     | AskOpened
     | AskSent

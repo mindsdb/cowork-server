@@ -6,16 +6,22 @@ from uuid import uuid4
 
 import pytest
 
+from cowork.capability_tokens import SessionScope
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory.contract import GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, SESSION_END_PATH
+from cowork.factory.event_stream import append_event
+from cowork.factory.events import ConversationStarted, ConversationStartedData
 from cowork.factory.go_records import CODEX_START_LINE_SHELL, CodexStartLineShell, codex_shell_line, record_go
-from cowork.factory.handoffs import _proposal
+from cowork.factory.handoffs import StepDoneInput, _proposal, step_done
 from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_launch_go, test_start_box
-from tests.factory.test_codex_tab import CODEX_PICK, PID, codex_spawn
+from tests.factory.engine_plan_steps import PLAN, approve_plan
+from tests.factory.test_codex_tab import CODEX_CONVERSATION, CODEX_PICK, PID, codex_spawn
 from tests.factory.test_handoff_answers import (
     _answer, _branch_start, _gate, _only_card, _projection_fields, _row, _set_state, _start_item,
 )
@@ -450,3 +456,74 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         await codex_exits(client, build, seq, exit_code=None)
         assert _only_card(factory_home).ask_id == review.ask_id
         assert holder(await preview()) == (None, False, None)
+
+
+
+async def test_only_the_current_hosted_plan_click_restores_write_access(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    checkout = make_repository(tmp_path, "parser")
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser",
+        local_path=str(checkout), default_branch="staging",
+    ))
+    db_uri = factory_home.db_uri
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        started = await _branch_start(client, card, pick={**CODEX, "ask_first": True})
+        assert started.status_code == 200, started.text
+        writer, seq = await codex_go(client, card.ask_id)
+        prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+            "work_item_id": item_id, "flow_agent": "build", "ask_id": card.ask_id, "opened_seq": card.opened_seq,
+            "session_id": writer, "expected_holder_session_id": None, "env": {},
+        })
+        assert prepared.status_code == 200, prepared.text
+        folders = prepared.json()["worktrees"]
+        spawn = dict(cwd=folders[0]["path"], worktree=folders[0]["worktree_id"],
+                     extra_dirs=[entry["path"] for entry in folders[1:]], harness_session_id=CODEX_CONVERSATION)
+        await codex_registers(client, writer, seq, **spawn)
+
+        def report(seq, summary):
+            scope = SessionScope(db_uri=db_uri, user_id=OWNER, project_id=body["project_id"], work_item_id=item_id,
+                                 harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+            receipt = step_done(session_id=writer, scope=scope, args=StepDoneInput(agent_step="plan", summary=summary))
+            return _row(factory_home, receipt["gate_ask_id"])
+
+        async def restart(seq, approved, intent="restore"):
+            response = await relaunch(client=client, session_id=writer, intent=intent, seq=seq)
+            assert response.status_code == 200, response.text
+            answer = response.json()
+            assert (answer["harness_session_id"], answer["ask_first"], answer["plan_approved"]) == (
+                CODEX_CONVERSATION, True, approved)
+            seq = answer["launch_seq"]
+            await codex_registers(client, writer, seq, **spawn)
+            return seq
+
+        pending = report(seq, PLAN)
+        seq = await restart(seq, False)
+        assert (await approve_plan(client, pending)).status_code == 409
+        append_event(db_uri=db_uri, event=ConversationStarted(
+            user_id=OWNER, project_id=body["project_id"], session_id=writer, work_item_id=item_id,
+            harness="codex_tab", source="hook", harness_session_id=CODEX_CONVERSATION,
+            data=ConversationStartedData(opened_by="resume"),
+        ))
+        current = report(seq, PLAN)
+        assert current.opened_seq > pending.opened_seq
+        assert (await approve_plan(client, current)).status_code == 200
+        with read_transaction(db_uri=db_uri) as db:
+            assert db.get(FactoryHostedTab, writer).approved_plan_seq == current.opened_seq
+        await codex_exits(client, writer, seq, exit_code=1)
+        seq = await restart(seq, True, intent="resume")
+        # An older store has the answered opening and its exact window receipt but neither pointer.
+        with write_transaction(db_uri=db_uri) as db:
+            db.get(FactoryHostedTab, writer).approved_plan_seq = None
+            db.get(AskRow, current.ask_id).conversation_id = None
+        seq = await restart(seq, True)
+        with read_transaction(db_uri=db_uri) as db:
+            assert db.get(FactoryHostedTab, writer).approved_plan_seq == current.opened_seq
+        revised = report(seq, PLAN + " in the parser")
+        assert revised.opened_seq > current.opened_seq
+        await restart(seq, False)
+        assert (await approve_plan(client, revised)).status_code == 409

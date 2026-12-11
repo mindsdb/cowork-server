@@ -525,7 +525,7 @@ def test_the_relaunch_bodies():
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports", "sideload_locked", "start_line",
-        "trust_step", "ask_first", "pick_hint",
+        "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         assert sorted(model.model_fields) == fields
@@ -537,7 +537,8 @@ def test_the_relaunch_bodies():
     claude = RELAUNCH_ANSWER.validate_python(CLAUDE_ANSWER)
     assert (type(claude), claude.resume_effort) == (contract.ClaudeRelaunchAnswer, "xhigh")
     assert RELAUNCH_ANSWER.dump_python(claude, mode="json") == {
-        **CLAUDE_ANSWER, "ports": {}, "start_line": None, "trust_step": False, "ask_first": False, "pick_hint": None,
+        **CLAUDE_ANSWER, "ports": {}, "start_line": None, "trust_step": False, "ask_first": False,
+        "plan_approved": False, "pick_hint": None,
     }
     codex = RELAUNCH_ANSWER.validate_python(CODEX_ANSWER)
     assert (type(codex), codex.harness_session_id, codex.effort) == (
@@ -555,7 +556,7 @@ def test_the_relaunch_bodies():
 @pytest.mark.parametrize("change", [
     *({"harness_session_id": conversation} for conversation in (None, CODEX_CONVERSATION, *REFUSED_CONVERSATIONS)),
     {"effort": "ultra"}, {"resume_effort": "ultra"}, {"resume_effort": "ultrathink"},
-    {"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}, {"pick_hint": "Build wi_1"},
+    {"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}, {"plan_approved": True}, {"pick_hint": "Build wi_1"},
 ])
 def test_a_claude_code_relaunch_answer_takes_only_what_claude_code_resumes(change):
     """A recorded v4 session at a Claude Code effort, and no Codex tab field."""
@@ -568,6 +569,10 @@ def test_a_claude_code_relaunch_answer_takes_only_what_claude_code_resumes(chang
     {"effort": "minimal"}, {"ultracode": True}, {"resume_model": "gpt-5.5"}, {"permission_pick": "default"},
     {"permission_mode": "default"},
     {"harness_session_id": None, "start_line": "Build wi_1", "trust_step": True},
+    {"plan_approved": True, "ask_first": False},
+    {"plan_approved": True, "ask_first": True, "flow_agent": "answer"},
+    {"plan_approved": True, "ask_first": True, "harness_session_id": None},
+    {"plan_approved": True, "ask_first": True, "trust_step": True},
     # The hint names the conversation to pick, so only a relaunch that opens Codex's picker carries one.
     {"pick_hint": "Build wi_1"},
     {"harness_session_id": None, "pick_hint": "Build wi_1", "start_line": "Build wi_1"},

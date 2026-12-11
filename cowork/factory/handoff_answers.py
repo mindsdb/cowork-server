@@ -19,7 +19,8 @@ from cowork.factory.go_records import (
     codex_shell_line, engine_go_holds, record_go_in_transaction,
 )
 from cowork.factory.library_update import update_page_of
-from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactorySessionRecordRow
+from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
+from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.notifier import notifier_for
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
@@ -242,16 +243,28 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
     if handoff.kind == "plan":
-        # The sidecar opens a Plan ask for a Build plan with parts, and for any Codex · MindsHub writer's plan
-        # (cowork.factory.handoffs._engine_plan).
+        # A split Build plan, or either Codex harness's unsplit writer plan.
         if row.source != "sidecar" or not (
             handoff.flow_agent == "build" and row.parts
-            or row.harness == "codex_engine" and handoff.flow_agent in handoffs.PLAN_STEPS
+            or row.harness in ("codex_engine", "codex_tab") and handoff.flow_agent in handoffs.PLAN_STEPS
         ):
             raise _invalid_answer()
         approval = FactoryPlanAnswer.model_validate(body)
         if row.opened_seq != approval.opened_seq:
             raise AskError(status_code=409, body={"reason": "ask_reopened"})
+        if row.harness == "codex_tab":
+            assert row.session_id is not None
+            launch = active_launch_in_transaction(session=session, session_id=row.session_id)
+            current = handoffs.latest_writer_plan(session=session, item=item, session_id=row.session_id)
+            if (launch is None or launch.harness != "codex_tab" or launch.seq >= row.opened_seq
+                    or current is None or current.opened_seq != row.opened_seq):
+                raise AskError(status_code=409, body={"reason": "go_changed"})
+            tab = session.get(FactoryHostedTab, row.session_id)
+            if tab is not None and tab.launch_seq == launch.seq:
+                conversation = handoffs.hosted_plan_conversation(session=session, plan=row)
+                if conversation and conversation != tab.harness_session_id:
+                    raise AskError(status_code=409, body={"reason": "go_changed"})
+                tab.approved_plan_seq = row.opened_seq
         settle_in_transaction(session=session, row=row, decision=approval.decision, source="window", answered_in="inbox")
         return ask_from_row(row=row)
 

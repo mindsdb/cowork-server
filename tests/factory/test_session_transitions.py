@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 from cowork.factory import contract
 from cowork.factory.ask_records import AskKind
-from cowork.factory.events import FactoryEvent, HarnessPick
+from cowork.factory.events import FactoryEvent
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.session_state import (
     _GROUPS, _LAUNCH_FAILURE_REASONS, SessionProjection, SessionState, reduce_session,
@@ -278,13 +278,94 @@ RESET = datetime(2026, 12, 1, 15, tzinfo=UTC)
 
 
 def codex_tab_agent():
-    # A hosted Codex row is supplied by its adapter once those launches exist.
-    agent = Agent()
+    agent = Agent("codex_tab", mode=None)
     agent.working()
-    pick = HarnessPick(harness="codex_tab", mode="manual")
-    agent.row = agent.row.model_copy(update={"harness": "codex_tab", "pick": pick})
-    agent.harness = "codex_tab"
     return agent
+
+
+def test_codex_working_launch_accepts_the_first_id_once_and_never_downgrades_hooks_to_telemetry():
+    agent = Agent("codex_tab", mode=None)
+    waiting = agent.apply("session.trust_pending", "sidecar")
+    assert (waiting.state, waiting.group, waiting.action_code) == ("waiting_on_trust", "needs_you", "open_terminal")
+    telemetry = agent.apply("session.started", "otel", harness_id="thread")
+    assert (telemetry.state, telemetry.watch_level, telemetry.watch_cause) == ("working", "telemetry", "no_hooks")
+    assert telemetry.watch_codes == ["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
+    assert telemetry.watch_action_code == "open_terminal"
+    watched = agent.working(harness_id="thread")
+    assert (watched.watch_level, watched.watch_codes, watched.harness_session_id, watched.conversation_count) == (
+        "full", [], "thread", 1,
+    )
+    assert agent.apply("session.started", "otel", harness_id="thread") is watched
+    assert agent.apply("session.started", "otel", harness_id="other") is watched
+    next_conversation = agent.apply("conversation.started", harness_id="second", opened_by="startup")
+    assert (next_conversation.harness_session_id, next_conversation.conversation_count) == ("second", 2)
+
+
+def test_setup_stays_at_the_trust_prompt_until_start_again():
+    agent = Agent("codex_tab", mode=None)
+    agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual", trust_step=True)
+    pending = agent.apply("session.trust_pending", "sidecar")
+    assert pending.watch_level == "none" and "cost_unavailable" in pending.watch_codes
+    assert agent.apply("session.started", "otel", harness_id="setup") is pending
+    assert agent.working(harness_id="setup") is pending
+    assert agent.apply("session.ended", "launcher", reason="process_exit").state == "stopped"
+    agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual", relaunch="start_again")
+    first = agent.working(harness_id="working")
+    assert (first.state, first.conversation_count, first.harness_session_id) == ("working", 1, "working")
+
+
+@pytest.mark.parametrize(("kind", "fields", "state"), [
+    ("model_request.observed", {"phase": "completed"}, "working"),
+    ("tool.used", {}, "working"),
+    ("turn.started", {"turn_index": 2, "opened_by": "user"}, "working"),
+    ("turn.ended", {"turn_index": 1, "reason": "stop"}, "idle"),
+    ("turn.ended", {"turn_index": 1, "reason": "interrupt"}, "idle"),
+])
+def test_codex_retry_notice_lasts_until_the_next_observed_result_or_turn(kind, fields, state):
+    agent = codex_tab_agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    row = agent.apply("model_request.observed", phase="failed", harness_id="thread")
+    assert (row.state, row.line_code) == ("working", "model_request_failed")
+    row = agent.apply("model_request.observed", phase="started", harness_id="thread", at=START + timedelta(hours=1))
+    assert row.line_code == "model_request_failed"
+    row = agent.apply("model_request.observed", phase="completed", harness_id="thread", thread_id="child")
+    assert row.line_code == "model_request_failed"
+    row = agent.apply(kind, **fields)
+    assert (row.state, row.line_code) == (state, state)
+
+
+def test_codex_limit_can_gain_its_reset_and_an_out_of_credit_failure_stays_failed():
+    agent = codex_tab_agent()
+    assert agent.apply("limit.reached").line_args.until is None
+    assert agent.apply("limit.reached", resets_at=RESET.isoformat()).line_args.until == RESET
+    assert agent.apply("model_request.observed", phase="completed").state == "limit_reached"
+    assert agent.apply("failed", reason="spend_cap").state == "failed"
+    assert agent.apply("model_request.observed", phase="completed").state == "failed"
+
+
+@pytest.mark.parametrize("watch", ["none", "telemetry", "full"])
+def test_codex_explicit_end_owns_the_line_through_hook_and_process_exit(watch):
+    agent = Agent("codex_tab", mode=None)
+    if watch == "none":
+        agent.apply("session.trust_pending", "sidecar")
+    else:
+        agent.apply("session.started", "otel" if watch == "telemetry" else "hook", harness_id="thread")
+    assert agent.row.watch_level == watch
+    row = agent.apply("session.ended", "launcher", reason="end_agent")
+    assert (row.state, row.group, row.line_code) == ("done", "ended", "ended_by_user")
+    assert agent.apply("session.ended", reason="exit") is row
+    assert agent.apply("failed", "launcher", reason="process_exit", exit_code=1) is row
+
+
+def test_codex_error_exit_after_an_early_hook_end_or_before_the_first_event():
+    agent = Agent("codex_tab", mode=None)
+    agent.apply("session.trust_pending", "sidecar")
+    row = agent.apply("failed", "launcher", reason="process_exit", exit_code=1)
+    assert (row.line_code, row.line_args.exit_code, row.action_code) == ("failed_exit", 1, "open_terminal")
+    agent = codex_tab_agent()
+    assert agent.apply("session.ended", reason="exit").state == "done"
+    row = agent.apply("failed", "launcher", reason="process_exit", exit_code=2)
+    assert (row.state, row.line_code, row.line_args.exit_code) == ("failed", "failed_exit", 2)
 
 
 @pytest.mark.parametrize("resets_at", [RESET, None])
