@@ -377,12 +377,23 @@ def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None
         _open_draft(session=session, draft=draft, launch=launch, at=end.at)
 
 
+def _counted(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _card_summary(*, agent: str, rules: list[RuleItem]) -> str:
+    """The card's heading, counting repository facts apart from rules, as the desktop's rule card heading does."""
+    facts = sum(rule.scope == "repository" for rule in rules)
+    others = len(rules) - facts
+    counted = " and ".join(_counted(count, noun) for count, noun in ((others, "rule"), (facts, "fact")) if count)
+    return f"{agent} wants to remember {counted}"
+
+
 def _card(*, draft: FactoryRuleTurn, launch: FactoryEventRow, items: list[dict], at: datetime) -> Ask:
     rules = [RuleItem.model_validate(item) for item in items]
     return Ask(ask_id=draft.ask_id, kind="rule_proposal", session_id=launch.session_id, work_item_id=launch.work_item_id,
-               harness=launch.harness, summary=f"{launch.data['name']} wants to remember {len(rules)} "
-               f"{'rule' if len(rules) == 1 else 'rules'}", rules=rules, messages_unchecked=launch.harness == "claude_code",
-               answerable_in=["inbox"], opened_at=at)
+               harness=launch.harness, summary=_card_summary(agent=launch.data["name"], rules=rules), rules=rules,
+               messages_unchecked=launch.harness == "claude_code", answerable_in=["inbox"], opened_at=at)
 
 
 def _fits_opening(*, card: Ask, launch: FactoryEventRow) -> bool:
