@@ -409,7 +409,7 @@ def test_the_picker_names_the_routers_and_a_failed_listing_keeps_them(session, m
     assert failed["routerModels"] == [AUTO]
 
 
-def test_a_retired_router_leaves_the_picker_but_stays_a_router(session, monkeypatch):
+def test_a_retired_router_leaves_the_picker_and_the_router_list(session, monkeypatch):
     _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [AUTO_ROW])})
 
     payload = _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [])})
@@ -417,7 +417,47 @@ def test_a_retired_router_leaves_the_picker_but_stays_a_router(session, monkeypa
     assert payload["routerModels"] == []
     stored = SettingService(session, LOCAL_SCOPE).load()
     assert json.loads(stored.minds_model_enabled) == {AIR: True}
-    # Router-ness is a property of the id, so the list only grows.
+    # A router fetch that answered replaces the list.
+    assert json.loads(stored.minds_router_models) == []
+
+
+def test_a_router_id_listed_as_a_chat_model_leaves_the_router_list(session, monkeypatch):
+    _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [AUTO_ROW])})
+
+    # The router fetch fails, but the chat listing now names `auto` as a chat model.
+    _picker(monkeypatch, {
+        "": (200, [{"id": AIR, "enabled": True}, {"id": AUTO, "kind": "chat", "enabled": True}]),
+        "?kind=router": (503, []),
+    })
+
+    stored = SettingService(session, LOCAL_SCOPE).load()
+    assert json.loads(stored.minds_router_models) == []
+    assert json.loads(stored.minds_model_enabled) == {AIR: True, AUTO: True}
+
+
+def test_a_carried_router_keeps_the_value_stored_at_write_time(session, monkeypatch):
+    from cowork.db.units import run_db
+    from cowork.services.model_list_refresh import persist_catalog_maps
+
+    _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [AUTO_ROW])})
+    service = SettingService(session, LOCAL_SCOPE)
+    service.upsert_setting("minds_model_enabled", json.dumps({AIR: False, AUTO: False}))
+    stale = service.load()
+    # A newer write lands between the refresh's read and its write.
+    service.upsert_setting("minds_model_enabled", json.dumps({AIR: True, AUTO: True}))
+    session.commit()
+    listing = providers.MindsModelListing(
+        [AIR], {}, {AIR: True}, {}, {}, {}, {}, {}, {}, {}, routers_known=False,
+    )
+
+    asyncio.run(run_db(
+        lambda unit: persist_catalog_maps(unit, prior=stale, listing=listing, write_availability=True),
+        scope=LOCAL_SCOPE,
+    ))
+
+    session.expire_all()
+    stored = SettingService(session, LOCAL_SCOPE).load()
+    assert json.loads(stored.minds_model_enabled) == {AIR: True, AUTO: True}
     assert json.loads(stored.minds_router_models) == [AUTO]
 
 

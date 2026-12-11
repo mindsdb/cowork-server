@@ -71,6 +71,12 @@ def persist_catalog_maps(
     """
     raw = unsafe_unscoped_session(session)
     scope = session.scope
+    if not listing.routers_known:
+        # Routers are carried from what is stored now: ``prior`` was read before the
+        # fetch, and may predate a newer write, such as another member's picker load.
+        from cowork.services.settings import unit_setting_service
+
+        prior = unit_setting_service(session).load()
     if write_availability:
         if scope.org_mode:
             persist_org_model_availability(raw, scope, prior=prior, listing=listing)

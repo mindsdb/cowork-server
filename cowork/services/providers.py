@@ -1380,7 +1380,11 @@ def persist_org_model_availability(
 
 
 def carried_router_ids(prior: UserSettings, listing: MindsModelListing) -> frozenset[str]:
-    """The stored router ids to keep when the listing's router fetch failed, else none."""
+    """The stored router ids to keep when the listing's router fetch failed, else none.
+
+    Carrying assumes the router endpoint is as reliable as the chat one: both are
+    the same inference ``/models`` route, so a router fetch fails only briefly.
+    """
     return frozenset() if listing.routers_known else prior._minds_router_ids()
 
 
@@ -1482,9 +1486,10 @@ def persist_image_model_map(
 def persist_router_models(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
     """Cache the listing's router ids (``minds_router_models``), so fallbacks skip them offline.
 
-    Grows by union only, since being a router is a property of the id: a listing
-    that leaves one out (failed router fetch, retired id) never makes it a coding model.
-    Written only from a listing that named chat models, sorted, and only on a change.
+    A listing whose router fetch answered replaces the list; one whose router fetch
+    failed adds to it, keeping the stored routers. Either way an id the chat listing
+    names as a chat model leaves it. Written only from a listing that named chat
+    models, sorted, and only on a change.
     """
     from cowork.common.settings.user_settings import _id_set
     from cowork.services.settings import SettingService
@@ -1492,7 +1497,9 @@ def persist_router_models(session, scope, prior_json: str | None, listing: Minds
     if not listing.ids:
         return False
     stored = _id_set(prior_json)
-    routers = sorted(stored | set(listing.router_models))
+    live = set(listing.router_models)
+    chat = set(listing.ids) - live
+    routers = sorted((live if listing.routers_known else stored | live) - chat)
     if routers == sorted(stored):
         return False
     SettingService(session, scope).upsert_setting("minds_router_models", json.dumps(routers))
@@ -1584,6 +1591,9 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
     if not minds_key or not s.minds_url:
         return False
     listing = await fetch_minds_models(s.minds_url, minds_key, mindshub=True)
+    if not listing.routers_known:
+        # Carry the routers' current entries, not ones read before the fetch.
+        s = SettingService(session, scope).load()
     changed = persist_enabled_model_map(
         session, scope, s.minds_model_enabled, listing.enabled, listing.ids,
         carried=carried_router_ids(s, listing),
