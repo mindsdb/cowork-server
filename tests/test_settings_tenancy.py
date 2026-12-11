@@ -450,7 +450,7 @@ def test_personal_keys_are_per_person(engine):
 def test_pinned_key_ignores_a_persons_own_row(engine, monkeypatch):
     # A stray row in a person's partition (the agent's code can write the
     # database) must not turn memory off for that person.
-    # The env differs from memory_mode's own default ("off"), so reading
+    # The env differs from memory_mode's own default ("autopilot"), so reading
     # it back proves the environment is consulted, not the field default.
     monkeypatch.setenv("MEMORY_MODE", "copilot")
     alice = _person(partition=PARTITION_A, user="alice")
@@ -514,4 +514,4 @@ def test_org_mode_still_keys_pinned_keys_by_org_and_user(engine):
     assert ("max_tool_rounds", "org", ORG_A, None) in rows
     assert ("memory_mode", "user", ORG_A, "alice") in rows
     assert _svc(engine, _org(ORG_A, "alice")).get_setting("memory_mode").value == "copilot"
-    assert _svc(engine, _org(ORG_A, "bob")).get_setting("memory_mode").value == "off"
+    assert _svc(engine, _org(ORG_A, "bob")).get_setting("memory_mode").value == "autopilot"
