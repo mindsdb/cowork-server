@@ -33,9 +33,10 @@ from cowork.common.paths import (
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope, scoped_user_storage_root
+from cowork.db.session import sqlite_database_file
 from cowork.factory.memory_slot_files import slot_file_text, slot_version_bytes, version_folder
 from cowork.harnesses.memory.policy import memory_shared
-from cowork.harnesses.memory.registry import MemorySlot, SLOT_REGISTRY
+from cowork.harnesses.memory.registry import STANDARD_REGISTRY, MemorySlot, SLOT_REGISTRY, StandardSlot, VersionedSlot
 
 PROJECT_SLOTS = (MemorySlot.RULES, MemorySlot.LESSONS)
 
@@ -144,6 +145,10 @@ class MemoryStore:
     def _validate_slot(self, slot_id: MemorySlot) -> None:
         return
 
+    def slot_id(self, name: str) -> VersionedSlot:
+        """The slot ``name`` names in this store, for Factory's version writer. Raises ValueError for any other."""
+        return MemorySlot(name)
+
     def _filename(self, slot_id: MemorySlot | str) -> str:
         slot_id = MemorySlot(slot_id) if isinstance(slot_id, str) else slot_id
         self._validate_slot(slot_id)
@@ -201,18 +206,18 @@ class MemoryStore:
         except FileNotFoundError:
             return False, ""
 
-    def read_version_bytes(self, *, slot: MemorySlot, limit: int) -> bytes | None:
+    def read_version_bytes(self, *, slot: VersionedSlot, limit: int) -> bytes | None:
         """Capture the exact file for versioning. Only absence means no file."""
         return slot_version_bytes(self, self._filename(slot), limit)
 
     @contextmanager
-    def version_writer(self, *, slot: MemorySlot, wait: bool = False) -> Iterator[None]:
+    def version_writer(self, *, slot: VersionedSlot, wait: bool = False) -> Iterator[None]:
         """Keep an Anton or Cowork writer out of Factory's compare-and-replace."""
         name = self._filename(slot)
         with version_folder(self, create=True) as root, _slot_writer(root=root, name=name, wait=wait):
             yield
 
-    def publish_version_bytes(self, *, slot: MemorySlot, body: bytes | None, create_only: bool = False) -> None:
+    def publish_version_bytes(self, *, slot: VersionedSlot, body: bytes | None, create_only: bool = False) -> None:
         """Publish the committed bytes, refusing to replace a newly occupied slot on first Save."""
         if create_only and body is None:
             raise ValueError("A create-only publication requires file content")
@@ -411,6 +416,43 @@ class GlobalMemoryStore(MemoryStore):
 
     def list_slots(self) -> list[MemorySlot]:
         return list(SLOT_REGISTRY.keys())
+
+
+#: The folder that holds the user's standards, one file per ``StandardSlot``.
+STANDARDS_DIRNAME = "standards"
+_KNOWN_STANDARD_FILENAMES = frozenset(spec.filename for spec in STANDARD_REGISTRY.values())
+
+
+def standards_folder() -> Path:
+    """Beside the database that holds the standards' versions, as the Library's folder is: ``<Cowork home>/standards``
+    on the desktop's own store, and in the organization's own store folder on a desktop that switches
+    organizations, so a file and its history never sit in different stores."""
+    database = sqlite_database_file(db_uri=get_app_settings().database.uri)
+    if database is None:
+        raise ValueError("The standards need a SQLite database file")
+    return database.parent / STANDARDS_DIRNAME
+
+
+class StandardsStore(MemoryStore):
+    """The user's standards, global only: ``standards_folder()/<kind>.md``.
+
+    The folder is Cowork's own, as the global memory tier's is, so the root is
+    trusted and only the slot file is opened without following links. Factory's
+    version writer is the only writer; it takes the same per-file writer lock a
+    memory slot's writers take.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(standards_folder())
+
+    def slot_id(self, name: str) -> StandardSlot:
+        return StandardSlot(name)
+
+    def _filename(self, slot_id: VersionedSlot | str) -> str:
+        name = STANDARD_REGISTRY[StandardSlot(slot_id)].filename
+        if name not in _KNOWN_STANDARD_FILENAMES or os.sep in name or (os.altsep and os.altsep in name):
+            raise ValueError(f"invalid standard filename: {name!r}")
+        return os.path.basename(name)
 
 
 class ProjectMemoryStore(MemoryStore):

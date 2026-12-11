@@ -28,6 +28,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ReasonData, SessionEnded
 from cowork.factory.go_records import GoPick, engine_task_mode
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
+from cowork.factory.memory_versions import save_standard
 from cowork.factory.models import KindOfWorkRow
 from cowork.factory.records import read_interventions, read_session_record
 from cowork.factory.session_rows import read_session_state
@@ -36,6 +37,7 @@ from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS, starter_skill_nam
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction, writer_lock
+from cowork.harnesses.memory.registry import StandardSlot
 from cowork.models.project import Project
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check
 from tests.factory.test_handoff_answers import _gate
@@ -178,12 +180,19 @@ async def test_hosted_start_hands_a_general_item_to_an_engine_answer(api, body, 
             ask_id, "answer", "approved", line,
         )
         await _prepare(client=client, receipt=receipt, session_id=answer_id, flow_agent="answer")
+        for kind, text in (("writing", "Write full sentences."), ("coding", "Prefer typed models.")):
+            save_standard(db_uri=factory_home.db_uri, owner=OWNER, kind=StandardSlot(kind), text=text, source_name=None)
         go = {**_go(receipt=receipt, session_id=answer_id), "ask_id": ask_id, "expected_opened_seq": seq}
         started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
         assert started.status_code == 200, started.text
+        # The engine reads its standards in its instructions, so the answer's memory.md holds none.
+        assert started.json()["memory_md"] == ""
         task = await asyncio.to_thread(wait_for_status, service, answer_id, SessionStatus.completed)
         assert (task.task_mode, task.permission_mode.value, task.factory_reads_only) == ("build", "read_only", True)
         assert engine.configs[0].factory_mcp.name == "cowork"
+        # The answer agent takes the writing standard alone.
+        assert "## Writing register\nWrite full sentences." in engine.configs[0].developer_instructions
+        assert "Prefer typed models." not in engine.configs[0].developer_instructions
         record = read_session_record(db_uri=factory_home.db_uri, session_id=answer_id)
         assert (record.started_by, record.flow_agent, record.attempt, record.redo_of) == ("flow_step", "answer", 1, None)
         used = (await client.get(recover, headers=START, params={"ask_id": ask_id})).json()

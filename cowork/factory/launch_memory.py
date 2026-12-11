@@ -10,6 +10,7 @@ from cowork.factory.events import SessionLaunchingData
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.standards import launch_standards, with_standards
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
@@ -61,10 +62,16 @@ def _engine_frame(*, session: Session, session_id: str) -> str:
 def engine_memory_instructions(
     *, db_uri: str, session_id: str, project_id: str | None, instructions: str | None,
 ) -> str:
-    """Read the frame and the tiers once when opening an authenticated Factory engine runtime. The frame comes
-    first, then the session's own instructions, the memory and the proposal instruction."""
+    """Read the frame, the tiers and the standards once when opening an authenticated Factory engine runtime. The
+    frame comes first, then the session's own instructions, the memory with the standards the session's flow agent
+    takes, and the proposal instruction. A session no Factory launch started takes no frame and no standards."""
     with read_transaction(db_uri=db_uri) as session:
         frame = _engine_frame(session=session, session_id=session_id)
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
+        launch = last_launch_state_in_transaction(session=session, session_id=session_id)
+        standards = launch_standards(session=session)
     memory = FactoryLaunchMemory().compose(project_path=path)
+    if launch is not None:
+        flow_agent = SessionLaunchingData.model_validate(launch[0].data).flow_agent
+        memory = with_standards(memory_md=memory, standards=standards, flow_agent=flow_agent)
     return with_frame(frame, instructions, memory, MEMORY_PROPOSAL_INSTRUCTION)

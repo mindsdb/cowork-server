@@ -98,6 +98,7 @@ from cowork.factory.session_launches import (
     registered_on,
 )
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -469,11 +470,18 @@ def _relaunch_in_transaction(
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        # Only Claude Code reads memory.md today, so only its relaunch takes the frame.
-        memory_md=memory_md if codex else with_frame(agent_frame(
-            item=item, flow_agent=started.flow_agent, harness="claude_code",
-            part_label=launch_part_label(session=session, session_id=session_id),
-        ), memory_md),
+        # Only Claude Code reads memory.md's frame today, so only its relaunch takes it. Both hosted harnesses take
+        # the standards after the memory, as the go does.
+        memory_md=with_standards(
+            memory_md=memory_md if codex else with_frame(agent_frame(
+                item=item, flow_agent=started.flow_agent, harness="claude_code",
+                part_label=launch_part_label(session=session, session_id=session_id),
+            ), memory_md),
+            standards=launch_standards(session=session), flow_agent=started.flow_agent,
+        ),
+        auto_memory_directory=effective_memory_folder(
+            session=session, owner=launch.user_id, project_id=launch.project_id,
+        ),
         tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
         sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
