@@ -293,13 +293,22 @@ def test_nothing_in_flight_returns_at_once(session):
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("MindsHub down"), "empty"])
-def test_a_failed_zdr_refusal_refresh_lets_the_next_refusal_try_again(session, org, failure):
-    # A refused scheduled run right after must not fall back on the stale list.
+def test_a_failed_zdr_refusal_refresh_lets_the_next_refusal_try_again_after_a_backoff(
+    session, org, monkeypatch, failure,
+):
+    # A refused scheduled run soon after must not fall back on the stale list, nor hammer a failing MindsHub.
     scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+    now = [1000.0]
+    monkeypatch.setattr(refresh.time, "monotonic", lambda: now[0])
     org.listing = MindsModelListing(None, {}, {}, {}, {}, {}, {}, {}, {}, {}) if failure == "empty" else failure
     asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
 
     org.listing = _listing(zdr=True)
+    now[0] += refresh.ZDR_REFUSAL_FAILURE_BACKOFF_S - 1
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+    assert len(org.fetched) == 1
+
+    now[0] += 2
     asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
     assert len(org.fetched) == 2
     assert _blocked(session, scope) == [MINDS_FREE_MODEL]

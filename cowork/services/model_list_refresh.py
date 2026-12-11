@@ -47,6 +47,8 @@ _LISTING_KEY_TTL_S = 60
 # The shortest gap between two refusal-driven refreshes of one saved list: a burst asks once,
 # and two refusal refreshes of the same list can't overlap. A staleness refresh still can.
 ZDR_REFUSAL_REFRESH_DEBOUNCE_S = _REFRESH_TIMEOUT_S + 5.0
+# After a failed refusal refresh, the next refusal waits this long instead, so a failing MindsHub isn't hammered.
+ZDR_REFUSAL_FAILURE_BACKOFF_S = 5.0
 
 
 # (org_id, user_id) -> when this process last refreshed (or tried to refresh) that saved list.
@@ -114,8 +116,8 @@ async def refresh_saved_model_list_after_zdr_refusal(scope: TenantScope) -> None
     """Refresh *scope*'s saved model list whatever its age, at most once per
     ZDR_REFUSAL_REFRESH_DEBOUNCE_S. Never raises.
 
-    Only a successful refresh resets the staleness clock, and a failed one clears
-    the debounce too, so the next refusal or unattended turn tries again."""
+    Only a successful refresh resets the staleness clock, and a failed one shortens
+    the debounce to ZDR_REFUSAL_FAILURE_BACKOFF_S, so the next refusal soon tries again."""
     key = _key(scope)
     now = time.monotonic()
     last = _refusal_refreshed_at.get(key)
@@ -123,7 +125,7 @@ async def refresh_saved_model_list_after_zdr_refusal(scope: TenantScope) -> None
         return
     _refusal_refreshed_at[key] = now
     if not await _refresh_quietly(scope) and _refusal_refreshed_at.get(key) == now:
-        del _refusal_refreshed_at[key]
+        _refusal_refreshed_at[key] = now - ZDR_REFUSAL_REFRESH_DEBOUNCE_S + ZDR_REFUSAL_FAILURE_BACKOFF_S
 
 
 def schedule_refresh_after_zdr_refusal(scope: TenantScope) -> None:
