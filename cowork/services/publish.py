@@ -2695,7 +2695,8 @@ def unpublish_artifact(
     if not published_json.is_file():
         raise FileNotFoundError("Artifact has no publish record")
     if not publish_url:
-        # Nothing on file for this page answers 404, as with a publisher; an unreadable record refuses.
+        # Nothing on file for this page answers 404, as a publisher without page ownership does;
+        # an unreadable record refuses.
         try:
             entry = json.loads(published_json.read_text(encoding="utf-8")).get(published_key)
         except (OSError, ValueError, AttributeError):
