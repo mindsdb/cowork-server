@@ -293,11 +293,12 @@ async def runtime_inference_proxy(
     except RuntimeAuthenticationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     settings = SettingService(session, scope).load()
-    credentials = EngineCredentials(
-        minds_url=settings.minds_url,
-        minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
-    )
     if not mindshub_url_configured(settings):
         # A self-hosted server without MINDS_URL: the proxy refuses rather than reach MindsHub.
         credentials = EngineCredentials(minds_url="", minds_api_key="")
+    else:
+        credentials = EngineCredentials(
+            minds_url=settings.minds_url,
+            minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        )
     return await proxy_inference(request, path, credentials)
