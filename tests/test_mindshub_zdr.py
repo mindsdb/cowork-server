@@ -233,6 +233,8 @@ async def test_a_blocking_read_never_runs_on_the_event_loop(monkeypatch):
 @pytest.fixture
 def self_hosted(monkeypatch):
     monkeypatch.delenv("MINDS_URL", raising=False)
+    monkeypatch.delenv("AUTH_SERVICE_BASE_URL", raising=False)
+    monkeypatch.delenv("COWORK_TURN_AUTH_INTERNAL_BASE_URL", raising=False)
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     enable_self_hosted(monkeypatch)
     get_app_settings.cache_clear()
@@ -257,8 +259,26 @@ def test_self_hosted_with_no_role_on_mindshub_never_reads_zdr(mindshub, self_hos
     assert mindshub.asked == []
 
 
-def test_self_hosted_with_a_role_on_a_configured_mindshub_reads_zdr(mindshub, self_hosted, monkeypatch):
+def test_self_hosted_with_a_role_on_mindshub_reads_zdr(mindshub, self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    assert _stored_key_read(settings) is ZdrState.OFF
+    assert [bearer for _path, bearer in mindshub.asked] == ["mdb_x"]
+
+
+def test_self_hosted_with_minds_url_elsewhere_never_reads_zdr(mindshub, self_hosted, monkeypatch):
+    # The read goes to MindsHub's auth host whatever MINDS_URL says.
+    monkeypatch.setenv("MINDS_URL", "https://minds.invalid")
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    assert _stored_key_read(settings) is ZdrState.UNKNOWN
+    assert mindshub.asked == []
+
+
+def test_self_hosted_with_minds_url_elsewhere_reads_zdr_from_the_operators_auth_host(
+    mindshub, self_hosted, monkeypatch
+):
     monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    monkeypatch.setenv("AUTH_SERVICE_BASE_URL", "https://auth.hub.example.com")
     settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
     assert _stored_key_read(settings) is ZdrState.OFF
     assert [bearer for _path, bearer in mindshub.asked] == ["mdb_x"]

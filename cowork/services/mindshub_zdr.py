@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import logging
 
-from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.app_settings import OAuthSettings, get_app_settings
 from cowork.services.mindshub_teams import ZdrState, fetch_mindshub_permissions, recent_org_zdr_state
+from cowork.services.providers import is_minds_host
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +41,13 @@ async def zdr_state_for(*, scope, settings, org_bearer: str = "", turn_key: str 
     """``zdr_state`` asked as the caller: their bearer on the web, else the turn's key or the stored MindsHub key."""
     from cowork.common.settings.user_settings import Provider, provider_api_key_str
 
-    # A self-hosted server asks MindsHub only for a role that runs there; UNKNOWN only keeps Jev off.
-    if get_app_settings().deployment_kind == "self-hosted" and Provider.MINDS_CLOUD not in (
-        settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider,
+    # A self-hosted server asks only for a role on MindsHub, and only an auth host its operator chose:
+    # the read ignores MINDS_URL, so a MINDS_URL elsewhere is no opt-in. UNKNOWN only keeps Jev off.
+    if get_app_settings().deployment_kind == "self-hosted" and (
+        Provider.MINDS_CLOUD not in (
+            settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider,
+        )
+        or not (OAuthSettings().auth_service_base_url or is_minds_host(settings.minds_url))
     ):
         return ZdrState.UNKNOWN
     if scope.org_mode and org_bearer:
