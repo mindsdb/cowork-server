@@ -44,7 +44,7 @@ from cowork.common.paths import (
     pinned_dir,
 )
 from cowork.db.scoped import scoped_storage_root
-from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, factory_skill_name
+from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.models.skill import (
     META_CREATED_AT,
     META_CREATED_BY,
@@ -129,18 +129,17 @@ class _Package(NamedTuple):
     source: str
 
 
-def _require_factory_name(slug: str) -> str:
-    """``slug`` as the Factory set's own string; SkillNotFoundError for any other name."""
-    name = factory_skill_name(slug)
-    if name is None:
+def _require_factory_name(slug: str) -> None:
+    if slug not in FACTORY_SKILL_SLUGS:
         raise SkillNotFoundError(f"{slug!r} isn't a Factory built-in skill.")
-    return name
 
 
 def _package(*, service: SkillService, slug: str) -> _Package:
     """The packaged folder for ``slug``, read through the package reader the store's own
     checks use. Raises FactorySkillUnavailable when it can't be read."""
-    folder = service.builtin_skills_dir / slug
+    # Callers hold ``slug`` to the Factory set; basename keeps the join a path leaf that
+    # Snyk Code sees as sanitized.
+    folder = service.builtin_skills_dir / os.path.basename(slug)
     content, skill = _packaged_factory_skill(folder)
     fingerprint = builtin_fingerprint(folder)
     if fingerprint is None:
@@ -177,13 +176,12 @@ def is_builtin_as_shipped(service: SkillService, skill: Skill) -> bool:
     person's own settings (_SETTINGS_KEYS): the packaged copy itself, or that copy turned
     off or linked into projects, which rewrites its SKILL.md but changes none of its text.
     A read error of the package or the store raises."""
-    slug = factory_skill_name(skill.name)
-    if slug is None:
+    if skill.name not in FACTORY_SKILL_SLUGS:
         return False
     if service.is_packaged_skill(skill, strict=True):
         return True
-    shipped = _package(service=service, slug=slug).skill
-    return _without_settings(skill) == _without_settings(shipped) and _holds_only_skill_files(service, slug)
+    shipped = _package(service=service, slug=skill.name).skill
+    return _without_settings(skill) == _without_settings(shipped) and _holds_only_skill_files(service, skill.name)
 
 
 def adaptation_of(service: SkillService, skill: Skill) -> Adaptation | None:
@@ -195,19 +193,18 @@ def adaptation_of(service: SkillService, skill: Skill) -> Adaptation | None:
 
     A copy with no form, an unknown form or no ``adapted_from`` was edited before Adapt
     existed: it reads as a copy whose built-in may have changed since."""
-    slug = factory_skill_name(skill.name)
     if (
-        slug is None
-        or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != slug
+        skill.name not in FACTORY_SKILL_SLUGS
+        or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != skill.name
         or is_builtin_as_shipped(service, skill)
     ):
         return None
-    current = _package(service=service, slug=slug).source
+    current = _package(service=service, slug=skill.name).source
     adapted_from = skill.metadata.get(ADAPTED_FROM)
     form = skill.metadata.get(ADAPTED_FORM)
     if not adapted_from or form not in tuple(AdaptedForm):
         return Adaptation(
-            slug=slug, form=AdaptedForm.COPY, adapted_from=None, current=current,
+            slug=skill.name, form=AdaptedForm.COPY, adapted_from=None, current=current,
             state=AdaptationState.UPDATE_AVAILABLE,
         )
     if adapted_from == current:
@@ -216,7 +213,7 @@ def adaptation_of(service: SkillService, skill: Skill) -> Adaptation | None:
         state = AdaptationState.SOURCE_CHANGED
     else:
         state = AdaptationState.UPDATE_AVAILABLE
-    return Adaptation(slug=slug, form=AdaptedForm(form), adapted_from=adapted_from, current=current, state=state)
+    return Adaptation(slug=skill.name, form=AdaptedForm(form), adapted_from=adapted_from, current=current, state=state)
 
 
 def _adapted(*, service: SkillService, slug: str) -> tuple[Skill, Adaptation]:
@@ -244,7 +241,7 @@ def adapt(*, service: SkillService, slug: str, form: AdaptedForm, body: str) -> 
     Refused when that folder already holds a skill that isn't the built-in as shipped
     (is_builtin_as_shipped). Keeps the shipped text as the starting text first, so a
     failure there leaves the skill as it was."""
-    slug = _require_factory_name(slug)
+    _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     if form == AdaptedForm.THIN and not starts_with_thin_header(body):
         raise ThinHeaderMissing(THIN_HEADER_MISSING)
@@ -278,7 +275,7 @@ def keep_mine(*, service: SkillService, slug: str) -> Skill:
     """Record that the person's version of ``slug`` answers the built-in shipped now:
     ``adapted_from`` moves to the current fingerprint, and a copy edited before Adapt gets
     its form. The body is written back as it reads."""
-    slug = _require_factory_name(slug)
+    _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     skill, adaptation = _adapted(service=service, slug=slug)
     service._refuse_unless_changeable(skill)
@@ -294,7 +291,7 @@ def reset(*, service: SkillService, slug: str) -> Skill:
     skill there, which may be one the person wrote before the name was a built-in, and drop
     the starting text. Refused when the folder is absent or already the built-in as shipped
     (is_builtin_as_shipped)."""
-    slug = _require_factory_name(slug)
+    _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     if not os.path.lexists(service._skill_entry(slug)):
         raise AdaptationConflict(NOT_ADAPTED)
@@ -318,7 +315,7 @@ def reset(*, service: SkillService, slug: str) -> Skill:
 
 def builtin_update(*, service: SkillService, slug: str) -> BuiltinUpdate:
     """The built-in's change since the person's version of ``slug`` started from it."""
-    slug = _require_factory_name(slug)
+    _require_factory_name(slug)
     _skill, adaptation = _adapted(service=service, slug=slug)
     current = _package(service=service, slug=slug).content.decode("utf-8")
     start = (
@@ -337,7 +334,7 @@ def _restore_package(*, service: SkillService, slug: str, package: _Package) -> 
     """The packaged folder's contents in the store's folder, exactly: every entry but a
     regular SKILL.md and anton's usage sidecar goes, then SKILL.md is replaced in one atomic
     write, as the seeding update writes it (SkillService._refresh_builtin_skill)."""
-    mode = stat.S_IMODE((service.builtin_skills_dir / slug / SKILL_FILE).stat().st_mode)
+    mode = stat.S_IMODE((service.builtin_skills_dir / os.path.basename(slug) / SKILL_FILE).stat().st_mode)
     with opened_subdir_nofollow(service.root, slug) as folder:
         for name, is_dir in _extra_entries(folder):
             if is_dir:

@@ -49,7 +49,7 @@ from cowork.common.settings import get_app_settings
 from cowork.creators import changer_for, turn_changer_for
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import TenantScope, scope_for_identity, scoped_storage_root
-from cowork.factory.starter_skills import FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS, factory_skill_name
+from cowork.factory.starter_skills import FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import (
     ManagedFolder,
     SharedSkill,
@@ -1028,14 +1028,15 @@ class SkillService:
         """
         if skill.name not in self.packaged_builtin_slugs:
             return False
-        slug = factory_skill_name(skill.name)
-        if slug is None:
+        if skill.name not in FACTORY_SKILL_SLUGS:
             return True
-        if self.has_stored_factory_identity(slug):
+        if self.has_stored_factory_identity(skill.name):
             return False
         try:
-            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / slug)
-            return skill == shipped and self._matches_factory_files(slug, content)
+            # The checks above hold the name to the Factory set; basename keeps the join a path
+            # leaf that Snyk Code sees as sanitized.
+            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / os.path.basename(skill.name))
+            return skill == shipped and self._matches_factory_files(skill.name, content)
         except OSError:
             if strict:
                 raise

@@ -28,12 +28,6 @@ FACTORY_PLUGIN_NAME = "cowork-factory"
 FACTORY_PLUGIN_SKILL_PREFIX = f"{FACTORY_PLUGIN_NAME}:"
 
 
-def factory_skill_name(name: str) -> str | None:
-    """``name`` as the Factory set's own string, or None for a name outside the set. A path
-    built from the answer holds a name the package ships, never the caller's text."""
-    return next((slug for slug in FACTORY_SKILL_SLUGS if slug == name), None)
-
-
 def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tuple[str, ...]:
     """A work item's agent gets its own role and shared guidance. Older items can lack a kind."""
     agent_skill = AGENT_SKILLS[flow_agent]
