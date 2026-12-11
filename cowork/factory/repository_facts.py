@@ -320,9 +320,9 @@ def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
             for text in entry_texts(markdown=markdown, slot="lessons"):
                 identity = fact_id(text)
                 if identity in sources:
-                    lessons.setdefault(identity, RepositoryFact(
-                        id=identity, text=text, source=_source(session=db, owner=owner, row=sources[identity]),
-                    ))
+                    # A listed lesson always has its source row, so it needs no first-held time.
+                    lessons.setdefault(identity, RepositoryFact(id=identity, text=text, source=_source(
+                        session=db, owner=owner, row=sources[identity], added_at=None)))
             if lessons:
                 projects.append(ProjectLessons(project_id=project_id, version=version, lessons=list(lessons.values())))
     return RepositoryFactList(repositories=repositories, projects=projects)
