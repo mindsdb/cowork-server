@@ -11,7 +11,7 @@ from sqlmodel import Session, col, select
 from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_broker import finish_in_transaction, pending_start_draft, record_opening_in_transaction
-from cowork.factory.ask_records import Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row
+from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row
 from cowork.factory.contract import LaunchFailedReason, StartHarness
 from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
 from cowork.factory.first_start import first_start_row, update_page_instruction
@@ -27,6 +27,7 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
+    trust_step_in_place,
 )
 from cowork.factory.starter_skills import approval_instruction, skills_instruction
 from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
@@ -387,7 +388,7 @@ def open_manual_gate(*, db_uri: str, owner: str, work_item_id: str, request: Gat
 
 def _codex_writer_plan(*, item: WorkItem, scope: SessionScope, args: StepDoneInput) -> bool:
     """Both Codex harnesses report their writer's plan through step_done, including an unsplit plan."""
-    return (scope.harness in ("codex_engine", "codex_tab") and item.flow_step in PLAN_STEPS
+    return (scope.harness in CODEX_HARNESSES and item.flow_step in PLAN_STEPS
             and args.agent_step == PLAN_STEPS[item.flow_step] and args.next is None)
 
 
@@ -397,31 +398,46 @@ def latest_writer_plan(*, session: Session, item: WorkItem, session_id: str) -> 
     ).limit(1)).first()
 
 
-def hosted_plan_conversation(*, session: Session, plan: AskRow) -> str | None:
-    """Older split plans predate the conversation id on the opening. Recover it only from a recorded start."""
-    if plan.conversation_id:
-        return plan.conversation_id
-    launch = session.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.session_id == plan.session_id, FactoryEventRow.kind == "session.launching",
-        FactoryEventRow.source == "launcher", FactoryEventRow.seq < plan.opened_seq,
-    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-    if launch is None:
-        return None
-    return session.exec(select(FactoryEventRow.harness_session_id).where(
-        FactoryEventRow.seq > launch, col(FactoryEventRow.source).in_(("hook", "launcher")),
-        FactoryEventRow.session_id == plan.session_id, FactoryEventRow.user_id == plan.user_id,
-        FactoryEventRow.project_id == plan.project_id, FactoryEventRow.harness == "codex_tab",
-        col(FactoryEventRow.kind).in_(("session.started", "conversation.started")),
-        FactoryEventRow.seq <= plan.opened_seq, col(FactoryEventRow.harness_session_id).is_not(None),
-    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+#: Why a Codex tab writer's open Plan ask closed when ``/new`` or ``/resume`` moved its tab to another conversation.
+CONVERSATION_CHANGED = "Conversation changed"
+
+
+def withdraw_hosted_plan_on_conversation_change(*, session: Session, session_id: str, conversation: str) -> list[str]:
+    """Withdraw a Codex tab writer's open Plan ask from an earlier conversation, in the caller's transaction, now
+    that its tab runs ``conversation``. Return the ids of the asks it withdrew.
+
+    The Inbox approves a Codex tab's plan only in the conversation that reported it (``hosted_plan_approved``), so
+    no click could approve such an ask, and it would hold the agent's hand-off. A plan reported before the tab's
+    conversation reached Cowork names none, so it goes too. A plan the conversation itself reported stays open, as
+    does an answered one, which ``hosted_plan_approved`` checks against the conversation at a restore."""
+    withdrawn = []
+    for row in session.exec(select(AskRow).where(
+        AskRow.session_id == session_id, AskRow.harness == "codex_tab", AskRow.source == "sidecar",
+        AskRow.kind == "plan_review", AskRow.state == "open", col(AskRow.handoff)["kind"].as_string() == "plan",
+    )).all():
+        if row.conversation_id != conversation:
+            finish_in_transaction(session=session, row=row, state="withdrawn", reason=CONVERSATION_CHANGED,
+                                  source="sidecar")
+            withdrawn.append(row.ask_id)
+    return withdrawn
 
 
 def hosted_plan_approved(*, session: Session, tab: FactoryHostedTab, plan: AskRow) -> bool:
-    """Check the current plan's Inbox go and its uninterrupted conversation before using the write setting."""
+    """Whether a Codex tab writer's restore may resume with the write setting its plan's go grants.
+
+    ``tab.approved_plan_seq`` is the record of the go: the Inbox approval sets it in the transaction that settles
+    the ask (``handoff_answers._decide``), and only a restore or Resume carries it to the next process
+    (``hosted_tabs.record_spawned``). A tab with no pointer gets no write setting, so after a rollback, or an
+    approval that landed before the launch's process registered, the agent reports its plan again and the person
+    approves it once more. The plan must also come from the conversation the tab runs now, and no Start, Reopen or
+    Start again may have followed it.
+
+    An approval covers the newest plan the sidecar accepted. When the agent revises its plan and the sidecar refuses
+    the revision (``plan_not_shown_in_full``), the earlier approval stays in force, so a restore before the agent
+    reports an accepted revision resumes with write access, although the agent was told its report failed."""
     if (plan.harness != "codex_tab" or plan.state != "answered" or plan.answered_in != "inbox"
             or plan.decision != "approve_review_edits" or not tab.harness_session_id
-            or hosted_plan_conversation(session=session, plan=plan) != tab.harness_session_id
-            or tab.approved_plan_seq not in (None, plan.opened_seq)):
+            or plan.conversation_id != tab.harness_session_id or tab.approved_plan_seq != plan.opened_seq):
         return False
     # A new Start, Reopen or Start again can reuse the Cowork session id. Only resuming the existing
     # conversation keeps its approval. Check the durable launches even if a new process never registered.
@@ -431,21 +447,7 @@ def hosted_plan_approved(*, session: Session, tab: FactoryHostedTab, plan: AskRo
         FactoryEventRow.kind == "session.launching", FactoryEventRow.seq > plan.opened_seq,
         intent.is_(None) | intent.not_in(("restore", "resume")),
     ).limit(1)).first()
-    if restart is not None:
-        return False
-    if tab.approved_plan_seq == plan.opened_seq:
-        return True
-    # Older tabs have no pointer. Require the window's receipt for this exact opening before recovering it.
-    data = col(FactoryEventRow.data)
-    receipt = session.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.session_id == tab.tab_id, FactoryEventRow.user_id == plan.user_id,
-        FactoryEventRow.project_id == plan.project_id, FactoryEventRow.harness == "codex_tab",
-        FactoryEventRow.source == "window", FactoryEventRow.kind == "ask.answered",
-        FactoryEventRow.seq > plan.opened_seq, data["ask_id"].as_string() == plan.ask_id,
-        data["opened_seq"].as_integer() == plan.opened_seq, data["answered_in"].as_string() == "inbox",
-        data["decision"].as_string() == "approve_review_edits",
-    ).limit(1)).first()
-    return receipt is not None
+    return restart is None
 
 
 class PlanSubmission(NamedTuple):
@@ -590,7 +592,13 @@ def _submit(
         raise HandoffError("invalid_argument")
     if existing:
         if existing.handoff["kind"] != kind:
-            raise HandoffError("gate_open")
+            hint = None
+            if existing.kind == "plan_review" and item.flow_step in PLAN_STEPS:
+                # A Codex tab's /new or /resume leaves an agent that may never have seen the plan it holds.
+                hint = ("Your Plan ask still waits for the person in Cowork's Inbox, so hand off after they approve it. "
+                        "If this conversation never reported that plan, report it again with "
+                        f'step_done(agent_step="{PLAN_STEPS[item.flow_step]}", summary=...), omitting next.')
+            raise HandoffError("gate_open", hint=hint)
         if existing.source == "window" and not existing.summary and existing.state == "open":
             if kind == "sign_off":
                 report_agent_step(session=session, item=item, agent_step="sign_off")
@@ -688,9 +696,11 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
     if not subject or subject[0].harness != event.harness or subject[0].data["flow_agent"] != item.flow_step:
         return
     users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
-    if not users_end and owes_start_line(launch=subject[0], tab=session.get(FactoryHostedTab, event.session_id)):
-        # No agent ran yet: Codex's trust step sends no start line, and a Start again that no process registered
-        # on started nothing. The user's Start again starts this agent, and an ended card's Run again would start
+    launch, tab = subject[0], session.get(FactoryHostedTab, event.session_id)
+    if not users_end and (owes_start_line(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)):
+        # No agent ran in this launch: Codex's trust step sends no start line, a Start again that no process
+        # registered on started nothing, and the trust step desktop main opened in place of a resume resumed
+        # nothing. The user's Start again starts or resumes this agent, and an ended card's Run again would start
         # a second one beside it. End agent rules Start again out, so it opens the ended card, whose Run again
         # runs the step again on any harness.
         return

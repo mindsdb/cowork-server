@@ -256,29 +256,42 @@ def _observation(record: dict, *, legacy: bool, launch_seq: int | None) -> Obser
     return observation
 
 
-def decode_logs(*, payload: dict, launch_seq: int | None = None) -> list[Observation]:
-    observations = []
+def _log_records(payload: dict) -> Iterator[tuple[dict, dict]]:
+    """Each OTLP log record of an export, with the resource group it came in."""
     for group in _objects(payload.get("resourceLogs")):
-        resource = group.get("resource")
-        resource_fields = _values(resource, allowed=frozenset({"service.version"})) if isinstance(resource, dict) else {}
-        version = resource_fields.get("service.version")
-        match = _VERSION.fullmatch(version) if isinstance(version, str) else None
-        legacy = match is not None and tuple(map(int, match.groups())) < (2, 1, 310)
         for scope in _objects(group.get("scopeLogs")):
             for record in _objects(scope.get("logRecords")):
-                if observation := _observation(record, legacy=legacy, launch_seq=launch_seq):
-                    observations.append(observation)
+                yield group, record
+
+
+def _legacy(group: dict) -> bool:
+    """Whether the group's ``service.version`` names a Claude Code before 2.1.310."""
+    resource = group.get("resource")
+    resource_fields = _values(resource, allowed=frozenset({"service.version"})) if isinstance(resource, dict) else {}
+    version = resource_fields.get("service.version")
+    match = _VERSION.fullmatch(version) if isinstance(version, str) else None
+    return match is not None and tuple(map(int, match.groups())) < (2, 1, 310)
+
+
+def decode_logs(*, payload: dict, launch_seq: int | None = None) -> list[Observation]:
+    observations = []
+    # Read each group's version once, however many records it carries.
+    versioned: dict | None = None
+    legacy = False
+    for group, record in _log_records(payload):
+        if group is not versioned:
+            versioned, legacy = group, _legacy(group)
+        if observation := _observation(record, legacy=legacy, launch_seq=launch_seq):
+            observations.append(observation)
     return observations
 
 
 def codex_conversation_start(*, payload: dict) -> str | None:
     allowed = frozenset({"event.name", "conversation.id"})
-    for group in _objects(payload.get("resourceLogs")):
-        for scope in _objects(group.get("scopeLogs")):
-            for record in _objects(scope.get("logRecords")):
-                attributes = _values(record, allowed=allowed)
-                conversation = attributes.get("conversation.id")
-                if (attributes.get("event.name") == "codex.conversation_starts" and isinstance(conversation, str)
-                        and re.fullmatch(CODEX_CONVERSATION_ID_PATTERN, conversation)):
-                    return conversation
+    for _, record in _log_records(payload):
+        attributes = _values(record, allowed=allowed)
+        conversation = attributes.get("conversation.id")
+        if (attributes.get("event.name") == "codex.conversation_starts" and isinstance(conversation, str)
+                and re.fullmatch(CODEX_CONVERSATION_ID_PATTERN, conversation)):
+            return conversation
     return None

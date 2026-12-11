@@ -1,18 +1,26 @@
 """A Codex tab (``codex_tab``) on a work item's hand-offs and first Start, through the real app: the start line it
-records, its go's reservation and spawn-time advance, its trust step's End agent, and a Codex writer that holds the
-branch. ``test_codex_tab.py`` covers the go check, the tab row and the relaunch on their own."""
+records, its go's reservation and spawn-time advance, its trust step's End agent, a Codex writer that holds the
+branch, and a Codex writer's plan go with the write setting a restore takes from it. ``test_codex_tab.py`` covers the
+go check, the tab row and the relaunch on their own."""
 
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 
-from cowork.capability_tokens import SessionScope
+from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.project_models import RepositoryResource
+from cowork.factory.codex_hook_adapter import store_hook
+from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.contract import GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, SESSION_END_PATH
-from cowork.factory.event_stream import append_event
-from cowork.factory.events import ConversationStarted, ConversationStartedData
+from cowork.factory.event_stream import events_after
 from cowork.factory.go_records import CODEX_START_LINE_SHELL, CodexStartLineShell, codex_shell_line, record_go
-from cowork.factory.handoffs import StepDoneInput, _proposal, step_done
+from cowork.factory.handoffs import (
+    CONVERSATION_CHANGED, PLAN_STEPS, HandoffError, StepDoneInput, _proposal, read_gate_decisions, step_done,
+    withdraw_hosted_plan_on_conversation_change,
+)
+from cowork.factory.hooks import ReceivedHook
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.snapshot import read_factory_state
@@ -458,72 +466,476 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         assert holder(await preview()) == (None, False, None)
 
 
+# A hosted Codex writer's plan go, and the write setting a restore takes from it.
 
-async def test_only_the_current_hosted_plan_click_restores_write_access(
-    api, body, factory_home, tmp_path, add_work_item_project_resources,
-):
+#: A conversation that ``/new`` in the tab opens after CODEX_CONVERSATION.
+NEXT_CONVERSATION = "019a1111-1111-7111-a111-111111111111"
+
+
+@pytest.fixture
+def parser_checkout(tmp_path, add_work_item_project_resources):
+    """The work item's one repository, in whose branch folders a writer works."""
     checkout = make_repository(tmp_path, "parser")
     add_work_item_project_resources(RepositoryResource(
         id="parser", name="parser", source_url="https://github.com/example/parser",
         local_path=str(checkout), default_branch="staging",
     ))
-    db_uri = factory_home.db_uri
+    return checkout
+
+
+@dataclass
+class HostedWriter:
+    """A writer on a Codex tab with Ask in the Inbox, and the launch its process runs now."""
+
+    db_uri: str
+    item_id: str
+    project_id: str
+    session_id: str
+    role: str
+    seq: int
+    spawn: dict
+
+    def scope(self) -> SessionScope:
+        return SessionScope(db_uri=self.db_uri, user_id=OWNER, project_id=self.project_id, work_item_id=self.item_id,
+                            harness="codex_tab", flow_agent=self.role, launch_mode=None, launch_seq=self.seq)
+
+
+async def codex_writer_registers(client, card, *, conversation: str | None) -> tuple[str, int, dict]:
+    """The go check, the writer's branch folders, and its process's registration on ``conversation``: the session
+    id, the launch seq and the spawn a restore registers again."""
+    session_id, seq = await codex_go(client, card.ask_id)
+    prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+        "work_item_id": card.work_item_id, "flow_agent": card.proposal.flow_agent, "ask_id": card.ask_id,
+        "opened_seq": card.opened_seq, "session_id": session_id, "expected_holder_session_id": None, "env": {},
+    })
+    assert prepared.status_code == 200, prepared.text
+    folders = prepared.json()["worktrees"]
+    spawn = dict(cwd=folders[0]["path"], worktree=folders[0]["worktree_id"],
+                 extra_dirs=[entry["path"] for entry in folders[1:]], harness_session_id=conversation)
+    await codex_registers(client, session_id, seq, **spawn)
+    return session_id, seq, spawn
+
+
+async def hosted_codex_writer(
+    client, body, home, *, role: str = "build", conversation: str | None = CODEX_CONVERSATION,
+) -> HostedWriter:
+    """``role`` started on a Codex tab with Ask in the Inbox. Debug works on a debug item. Review follows a Codex tab
+    Build that signed off and ended, which frees the branch for it."""
+    item_id, _ = await _start_item(client, body, "debug" if role == "debug" else "feature")
+    await _gate(client, item_id)
+    card = _only_card(home)
+    ask_first = {**CODEX, "ask_first": True}
+    if role == "review":
+        assert (await _branch_start(client, card, pick=CODEX)).status_code == 200
+        build, build_seq, _ = await codex_writer_registers(client, card, conversation=CODEX_CONVERSATION)
+        await _gate(client, item_id, "sign_off")
+        assert (await _answer(client, _only_card(home), "sign_off")).status_code == 200
+        await _gate(client, item_id)
+        assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
+        await codex_exits(client, build, build_seq, exit_code=None)
+        card = _only_card(home)
+        started = await _answer(client, card, "start", pick=ask_first, start_line=card.proposal.start_line)
+    else:
+        started = await _branch_start(client, card, pick=ask_first)
+    assert started.status_code == 200, started.text
+    assert card.proposal.flow_agent == role
+    session_id, seq, spawn = await codex_writer_registers(client, card, conversation=conversation)
+    return HostedWriter(db_uri=home.db_uri, item_id=item_id, project_id=body["project_id"], session_id=session_id,
+                        role=role, seq=seq, spawn=spawn)
+
+
+def report_plan(writer: HostedWriter, summary: str = PLAN) -> AskRow:
+    """The writer's plan report from the process it runs now: its Plan ask."""
+    receipt = step_done(session_id=writer.session_id, scope=writer.scope(),
+                        args=StepDoneInput(agent_step=PLAN_STEPS[writer.role], summary=summary))
+    with read_transaction(db_uri=writer.db_uri) as db:
+        return db.get(AskRow, receipt["gate_ask_id"])
+
+
+def hand_off(writer: HostedWriter) -> dict:
+    """The writer's hand-off to Review, or to nobody after Review."""
+    target = None if writer.role == "review" else "review"
+    return step_done(session_id=writer.session_id, scope=writer.scope(),
+                     args=StepDoneInput(summary="Done", next=target))
+
+
+async def relaunched(client, writer: HostedWriter, *, intent: str = "restore", register: bool = True) -> dict:
+    """Desktop main's relaunch of the writer, and the new process's registration on the conversation it resumes."""
+    response = await relaunch(client=client, session_id=writer.session_id, intent=intent, seq=writer.seq)
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert answer["ask_first"] is True
+    writer.seq = answer["launch_seq"]
+    if register:
+        await codex_registers(client, writer.session_id, writer.seq,
+                              **{**writer.spawn, "harness_session_id": answer["harness_session_id"]})
+    return answer
+
+
+def move_tab(writer: HostedWriter, conversation: str) -> None:
+    """The tab's conversation moves and nothing withdraws its plan, as on a path the hook adapter doesn't report as
+    a new conversation: the person can still see the plan's card, and the agent can still hand off."""
+    with write_transaction(db_uri=writer.db_uri) as db:
+        db.get(FactoryHostedTab, writer.session_id).harness_session_id = conversation
+
+
+def new_conversation(writer: HostedWriter, conversation: str) -> list[str]:
+    """Codex's SessionStart after ``/new`` or ``/resume`` in the tab, as the hook adapter takes it in one write: the
+    tab moves to ``conversation`` and the open plan an earlier conversation reported is withdrawn."""
+    with write_transaction(db_uri=writer.db_uri) as db:
+        db.get(FactoryHostedTab, writer.session_id).harness_session_id = conversation
+        return withdraw_hosted_plan_on_conversation_change(
+            session=db, session_id=writer.session_id, conversation=conversation,
+        )
+
+
+def approved_plan_seq(writer: HostedWriter) -> int | None:
+    with read_transaction(db_uri=writer.db_uri) as db:
+        return db.get(FactoryHostedTab, writer.session_id).approved_plan_seq
+
+
+def withdrawal_reasons(writer: HostedWriter, plan: AskRow) -> list[str]:
+    return [event.data["reason"] for event in events_after(db_uri=writer.db_uri, after=0)
+            if event.kind == "ask.withdrawn" and event.data.get("ask_id") == plan.ask_id]
+
+
+@pytest.mark.parametrize("role", ["build", "debug", "review"])
+async def test_a_hosted_writers_restore_takes_the_write_setting_only_after_its_plans_go(
+    api, body, factory_home, parser_checkout, role,
+):
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home, role=role)
+        pending = report_plan(writer)
+        assert (await relaunched(client, writer))["plan_approved"] is False
+        # The restore withdrew the plan, so the card the person still sees takes no go, and the agent's
+        # work_item_get reads it withdrawn, which step_done's description answers with the same report again.
+        assert (await approve_plan(client, pending)).status_code == 409
+        assert withdrawal_reasons(writer, pending) == ["Agent relaunched"]
+        decisions = read_gate_decisions(db_uri=writer.db_uri, item=item_of(factory_home, writer.item_id),
+                                        session_id=writer.session_id)
+        assert (decisions["plan_review"]["gate_ask_id"], decisions["plan_review"]["state"]) == (pending.ask_id, "withdrawn")
+        current = report_plan(writer)
+        assert current.opened_seq > pending.opened_seq
+        assert (await approve_plan(client, current)).status_code == 200
+        assert approved_plan_seq(writer) == current.opened_seq
+        await codex_exits(client, writer.session_id, writer.seq, exit_code=1)
+        answer = await relaunched(client, writer, intent="resume")
+        assert (answer["harness_session_id"], answer["plan_approved"]) == (CODEX_CONVERSATION, True)
+        assert (await relaunched(client, writer))["plan_approved"] is True
+
+
+async def test_only_the_current_hosted_plan_click_restores_write_access(api, body, factory_home, parser_checkout):
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        current = report_plan(writer)
+        assert (await approve_plan(client, current)).status_code == 200
+        assert (await relaunched(client, writer))["plan_approved"] is True
+        # The tab's pointer is the record of the go. A store without it, as after a rollback, resumes read-only
+        # until the agent reports its plan again and the person approves it once more.
+        with write_transaction(db_uri=writer.db_uri) as db:
+            db.get(FactoryHostedTab, writer.session_id).approved_plan_seq = None
+        assert (await relaunched(client, writer))["plan_approved"] is False
+        again = report_plan(writer)
+        assert again.opened_seq > current.opened_seq
+        assert (await approve_plan(client, again)).status_code == 200
+        assert (await relaunched(client, writer))["plan_approved"] is True
+        revised = report_plan(writer, PLAN + " in the parser")
+        assert revised.opened_seq > again.opened_seq
+        assert (await relaunched(client, writer))["plan_approved"] is False
+        assert (await approve_plan(client, revised)).status_code == 409
+
+
+async def test_a_reopen_after_a_hosted_plans_go_resumes_read_only(api, body, factory_home, parser_checkout):
+    """A Reopen is a new start of the session, so the go it followed no longer counts, even when no process
+    registered on it and the tab still holds the go's pointer. Start again can't follow a plan: it follows only
+    Codex's trust step, whose process gets none of Cowork's tools."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        plan = report_plan(writer)
+        assert (await approve_plan(client, plan)).status_code == 200
+        await codex_exits(client, writer.session_id, writer.seq, exit_code=1)
+        reopened = await relaunched(client, writer, intent="reopen", register=False)
+        assert (reopened["harness_session_id"], reopened["plan_approved"]) == (CODEX_CONVERSATION, False)
+        assert approved_plan_seq(writer) == plan.opened_seq
+        resumed = await relaunched(client, writer, intent="resume")
+        assert (resumed["harness_session_id"], resumed["plan_approved"]) == (CODEX_CONVERSATION, False)
+        assert (await relaunched(client, writer))["plan_approved"] is False
+
+
+async def test_a_hosted_plans_go_covers_only_the_conversation_that_reported_it(api, body, factory_home, parser_checkout):
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        plan = report_plan(writer)
+        assert (await approve_plan(client, plan)).status_code == 200
+        # /new keeps the answered plan, and the restore resumes the new conversation read-only.
+        assert new_conversation(writer, NEXT_CONVERSATION) == []
+        answer = await relaunched(client, writer)
+        assert (answer["harness_session_id"], answer["plan_approved"]) == (NEXT_CONVERSATION, False)
+        # The new conversation's own plan takes its own go.
+        current = report_plan(writer)
+        assert current.conversation_id == NEXT_CONVERSATION
+        assert (await approve_plan(client, current)).status_code == 200
+        assert (await relaunched(client, writer))["plan_approved"] is True
+
+
+async def test_a_refused_hosted_plan_approval_leaves_a_restore_read_only(api, body, factory_home, parser_checkout):
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        plan = report_plan(writer)
+        stale = await client.post(f"/api/v1/factory/asks/{plan.ask_id}/answer", headers=START, json={
+            "decision": "approve_review_edits", "opened_seq": plan.opened_seq - 1,
+        })
+        assert (stale.status_code, stale.json()["reason"]) == (409, "ask_reopened")
+        # A plan from the conversation the tab left takes no go while it stays open.
+        move_tab(writer, NEXT_CONVERSATION)
+        moved = await approve_plan(client, plan)
+        assert (moved.status_code, moved.json()["reason"]) == (409, "go_changed")
+        move_tab(writer, CODEX_CONVERSATION)
+        assert approved_plan_seq(writer) is None
+        assert (await relaunched(client, writer))["plan_approved"] is False
+
+
+async def test_a_plan_reported_before_the_tabs_conversation_reached_cowork_grants_no_write_setting(
+    api, body, factory_home, parser_checkout,
+):
+    """Its Inbox go stands for the running process, but it names no conversation for a restore to resume."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home, conversation=None)
+        plan = report_plan(writer)
+        assert plan.conversation_id is None
+        move_tab(writer, CODEX_CONVERSATION)
+        assert (await approve_plan(client, plan)).status_code == 200
+        assert approved_plan_seq(writer) == plan.opened_seq
+        answer = await relaunched(client, writer)
+        assert (answer["harness_session_id"], answer["plan_approved"]) == (CODEX_CONVERSATION, False)
+
+
+# A conversation change in the tab, and the plan the earlier conversation reported.
+
+
+async def test_a_new_conversation_withdraws_the_open_plan_an_earlier_one_reported(
+    api, body, factory_home, parser_checkout,
+):
+    """The person can approve a Codex tab's plan only in the conversation that reported it, so after /new its card
+    closes, and the agent hands off or reports its plan again."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        plan = report_plan(writer)
+        # A start that names the plan's own conversation keeps it.
+        assert new_conversation(writer, CODEX_CONVERSATION) == []
+        assert new_conversation(writer, NEXT_CONVERSATION) == [plan.ask_id]
+        assert withdrawal_reasons(writer, plan) == [CONVERSATION_CHANGED]
+        assert (await approve_plan(client, plan)).status_code == 409
+        # The hand-off waits on no card that nobody can answer.
+        handed = hand_off(writer)
+        assert handed["gate_ask_id"] != plan.ask_id
+        with read_transaction(db_uri=writer.db_uri) as db:
+            assert db.get(AskRow, handed["gate_ask_id"]).handoff["kind"] == "next"
+
+
+async def test_a_new_conversation_withdraws_a_plan_that_named_no_conversation_and_keeps_an_answered_one(
+    api, body, factory_home, parser_checkout,
+):
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home, conversation=None)
+        unnamed = report_plan(writer)
+        assert unnamed.conversation_id is None
+        assert new_conversation(writer, CODEX_CONVERSATION) == [unnamed.ask_id]
+        current = report_plan(writer)
+        assert current.conversation_id == CODEX_CONVERSATION
+        assert (await approve_plan(client, current)).status_code == 200
+        assert new_conversation(writer, NEXT_CONVERSATION) == []
+        with read_transaction(db_uri=writer.db_uri) as db:
+            assert db.get(AskRow, current.ask_id).state == "answered"
+
+
+def codex_hook(writer: HostedWriter, name: str, conversation: str, **fields) -> None:
+    """One Codex hook from the writer's process, through the hook adapter, as the private socket hands it over."""
+    payload = CODEX_HOOK_INPUT.validate_python({"session_id": conversation, "hook_event_name": name, **fields})
+    assert store_hook(hook=ReceivedHook(
+        capability=CapabilityRecord(purpose="hooks", session_id=writer.session_id, scope=writer.scope()),
+        payload=payload, received_at=datetime.now(UTC),
+    ))
+
+
+def tab_conversation(writer: HostedWriter) -> str | None:
+    with read_transaction(db_uri=writer.db_uri) as db:
+        return db.get(FactoryHostedTab, writer.session_id).harness_session_id
+
+
+@pytest.mark.parametrize("first_hook", ["SessionStart", "UserPromptSubmit"])
+async def test_a_sessionstart_under_a_new_id_withdraws_the_earlier_conversations_open_plan(
+    api, body, factory_home, parser_checkout, first_hook,
+):
+    """The user types /new before approving the plan. Codex's SessionStart under the new id moves the tab and, in
+    the same write, closes the plan's card, so the agent's hand-off waits on no card that nobody can answer. When
+    that SessionStart never reached Cowork, as in a sidecar restart, the new conversation's first hook, the user's
+    next prompt, does the same."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        codex_hook(writer, "SessionStart", CODEX_CONVERSATION, source="startup")
+        codex_hook(writer, "UserPromptSubmit", CODEX_CONVERSATION, turn_id="turn-1", prompt="plan it")
+        plan = report_plan(writer)
+        assert plan.conversation_id == CODEX_CONVERSATION
+        # Must stay free: a start that names the plan's own conversation, as /resume of it in the tab, keeps it.
+        codex_hook(writer, "SessionStart", CODEX_CONVERSATION, source="resume")
+        assert withdrawal_reasons(writer, plan) == []
+        if first_hook == "SessionStart":
+            codex_hook(writer, "SessionStart", NEXT_CONVERSATION, source="startup")
+        else:
+            codex_hook(writer, "UserPromptSubmit", NEXT_CONVERSATION, turn_id="turn-2", prompt="go on")
+        assert tab_conversation(writer) == NEXT_CONVERSATION
+        assert withdrawal_reasons(writer, plan) == [CONVERSATION_CHANGED]
+        assert (await approve_plan(client, plan)).status_code == 409
+        handed = hand_off(writer)
+        assert handed["gate_ask_id"] != plan.ask_id
+        with read_transaction(db_uri=writer.db_uri) as db:
+            assert db.get(AskRow, handed["gate_ask_id"]).handoff["kind"] == "next"
+
+
+async def test_a_plan_reported_before_the_first_id_stays_open_until_the_conversation_changes(
+    api, body, factory_home, parser_checkout,
+):
+    """The plan names no conversation, since the agent reported it before the tab's first id reached Cowork. Only a
+    move to another conversation closes it: the first id and a later start under that same id keep it."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home, conversation=None)
+        plan = report_plan(writer)
+        assert plan.conversation_id is None
+        codex_hook(writer, "SessionStart", CODEX_CONVERSATION, source="startup")
+        codex_hook(writer, "UserPromptSubmit", CODEX_CONVERSATION, turn_id="turn-1", prompt="plan it")
+        codex_hook(writer, "SessionStart", CODEX_CONVERSATION, source="resume")
+        assert withdrawal_reasons(writer, plan) == []
+        codex_hook(writer, "SessionStart", NEXT_CONVERSATION, source="clear")
+        assert withdrawal_reasons(writer, plan) == [CONVERSATION_CHANGED]
+
+
+async def test_a_plan_the_new_conversation_reports_again_takes_its_go_after_a_sessionstart_moved_the_tab(
+    api, body, factory_home, parser_checkout,
+):
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        codex_hook(writer, "SessionStart", CODEX_CONVERSATION, source="startup")
+        stale = report_plan(writer)
+        codex_hook(writer, "SessionStart", NEXT_CONVERSATION, source="startup")
+        current = report_plan(writer)
+        assert (current.conversation_id, withdrawal_reasons(writer, stale)) == (NEXT_CONVERSATION, [CONVERSATION_CHANGED])
+        assert (await approve_plan(client, current)).status_code == 200
+        # Must stay free: the answered plan outlives a later move, which restores without its write setting.
+        codex_hook(writer, "SessionStart", CODEX_CONVERSATION, source="resume")
+        with read_transaction(db_uri=writer.db_uri) as db:
+            assert db.get(AskRow, current.ask_id).state == "answered"
+        assert (await relaunched(client, writer))["plan_approved"] is False
+
+
+@pytest.mark.parametrize("role", ["build", "debug"])
+async def test_a_hand_off_held_by_an_open_plan_tells_the_agent_to_report_it_again(
+    api, body, factory_home, parser_checkout, role,
+):
+    """Its Plan ask stays open while a conversation that no hook reported runs in the tab, so the agent's hand-off
+    gets ``gate_open``. The hint names the report that opens a plan the person can approve."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home, role=role)
+        stale = report_plan(writer)
+        move_tab(writer, NEXT_CONVERSATION)
+        with pytest.raises(HandoffError) as refused:
+            hand_off(writer)
+        assert str(refused.value) == "gate_open"
+        assert f'step_done(agent_step="{PLAN_STEPS[role]}", summary=...)' in refused.value.hint
+        current = report_plan(writer)
+        assert current.conversation_id == NEXT_CONVERSATION
+        assert withdrawal_reasons(writer, stale) == ["Plan revised"]
+        assert (await approve_plan(client, current)).status_code == 200
+
+
+async def test_a_hand_off_held_by_another_open_gate_gets_no_plan_hint(api, body, factory_home, parser_checkout):
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        step_done(session_id=writer.session_id, scope=writer.scope(),
+                  args=StepDoneInput(agent_step="sign_off", summary="Ready for sign-off"))
+        with pytest.raises(HandoffError) as refused:
+            hand_off(writer)
+        assert (str(refused.value), refused.value.hint) == ("gate_open", None)
+
+
+async def test_a_codex_builds_submitted_sign_off_outlives_a_restore(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """Build waits at its sign-off when Cowork quits: the restore keeps the sign-off open, since Sign off and
+    Send back need no process."""
+    from tests.factory.test_handoff_answers import _submit_draft
+
+    checkout = make_repository(tmp_path, "parser")
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser",
+        local_path=str(checkout), default_branch="staging",
+    ))
     async with api as client:
         item_id, _ = await _start_item(client, body, "feature")
         await _gate(client, item_id)
         card = _only_card(factory_home)
-        started = await _branch_start(client, card, pick={**CODEX, "ask_first": True})
-        assert started.status_code == 200, started.text
-        writer, seq = await codex_go(client, card.ask_id)
+        assert (await _branch_start(client, card, pick=CODEX)).status_code == 200, card.ask_id
+        build, seq = await codex_go(client, card.ask_id)
         prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
             "work_item_id": item_id, "flow_agent": "build", "ask_id": card.ask_id, "opened_seq": card.opened_seq,
-            "session_id": writer, "expected_holder_session_id": None, "env": {},
+            "session_id": build, "expected_holder_session_id": None, "env": {},
         })
         assert prepared.status_code == 200, prepared.text
-        folders = prepared.json()["worktrees"]
-        spawn = dict(cwd=folders[0]["path"], worktree=folders[0]["worktree_id"],
-                     extra_dirs=[entry["path"] for entry in folders[1:]], harness_session_id=CODEX_CONVERSATION)
-        await codex_registers(client, writer, seq, **spawn)
+        folder = prepared.json()["worktrees"][0]
+        await codex_registers(client, build, seq, cwd=folder["path"], worktree=folder["worktree_id"])
+        sign_off = _submit_draft(db_uri=factory_home.db_uri, item=item_of(factory_home, item_id), sid=build,
+                                 draft="Built the parser change; tests pass.")
+        posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=build), headers=seq_headers(seq=seq),
+                                   json={"quitting": True, "exit_code": None, "pid": PID})
+        assert posted.status_code == 204, posted.text
+        restored = await relaunch(client=client, session_id=build, intent="restore", seq=seq)
+        assert restored.status_code == 200, restored.text
+        assert _row(factory_home, sign_off.ask_id).state == "open"
+        assert _only_card(factory_home).ask_id == sign_off.ask_id
+        assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
 
-        def report(seq, summary):
-            scope = SessionScope(db_uri=db_uri, user_id=OWNER, project_id=body["project_id"], work_item_id=item_id,
-                                 harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
-            receipt = step_done(session_id=writer, scope=scope, args=StepDoneInput(agent_step="plan", summary=summary))
-            return _row(factory_home, receipt["gate_ask_id"])
 
-        async def restart(seq, approved, intent="restore"):
-            response = await relaunch(client=client, session_id=writer, intent=intent, seq=seq)
-            assert response.status_code == 200, response.text
-            answer = response.json()
-            assert (answer["harness_session_id"], answer["ask_first"], answer["plan_approved"]) == (
-                CODEX_CONVERSATION, True, approved)
-            seq = answer["launch_seq"]
-            await codex_registers(client, writer, seq, **spawn)
-            return seq
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+async def test_a_codex_builds_submitted_sign_off_outlives_a_trust_step_in_place_of_its_restore(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, exit_code,
+):
+    """Build waits at its sign-off when Cowork quits, and Codex doesn't trust Cowork's hooks, so desktop main runs
+    Codex's trust step in place of the restore's ``codex resume``. That process runs no agent, so its own exit keeps
+    the sign-off the restore kept, and Start again resumes Build with the sign-off still open."""
+    from tests.factory.test_handoff_answers import _submit_draft
 
-        pending = report(seq, PLAN)
-        seq = await restart(seq, False)
-        assert (await approve_plan(client, pending)).status_code == 409
-        append_event(db_uri=db_uri, event=ConversationStarted(
-            user_id=OWNER, project_id=body["project_id"], session_id=writer, work_item_id=item_id,
-            harness="codex_tab", source="hook", harness_session_id=CODEX_CONVERSATION,
-            data=ConversationStartedData(opened_by="resume"),
-        ))
-        current = report(seq, PLAN)
-        assert current.opened_seq > pending.opened_seq
-        assert (await approve_plan(client, current)).status_code == 200
-        with read_transaction(db_uri=db_uri) as db:
-            assert db.get(FactoryHostedTab, writer).approved_plan_seq == current.opened_seq
-        await codex_exits(client, writer, seq, exit_code=1)
-        seq = await restart(seq, True, intent="resume")
-        # An older store has the answered opening and its exact window receipt but neither pointer.
-        with write_transaction(db_uri=db_uri) as db:
-            db.get(FactoryHostedTab, writer).approved_plan_seq = None
-            db.get(AskRow, current.ask_id).conversation_id = None
-        seq = await restart(seq, True)
-        with read_transaction(db_uri=db_uri) as db:
-            assert db.get(FactoryHostedTab, writer).approved_plan_seq == current.opened_seq
-        revised = report(seq, PLAN + " in the parser")
-        assert revised.opened_seq > current.opened_seq
-        await restart(seq, False)
-        assert (await approve_plan(client, revised)).status_code == 409
+    checkout = make_repository(tmp_path, "parser")
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser",
+        local_path=str(checkout), default_branch="staging",
+    ))
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=CODEX)).status_code == 200, card.ask_id
+        build, seq = await codex_go(client, card.ask_id)
+        prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+            "work_item_id": item_id, "flow_agent": "build", "ask_id": card.ask_id, "opened_seq": card.opened_seq,
+            "session_id": build, "expected_holder_session_id": None, "env": {},
+        })
+        assert prepared.status_code == 200, prepared.text
+        folder = prepared.json()["worktrees"][0]
+        spawn = {"cwd": folder["path"], "worktree": folder["worktree_id"], "harness_session_id": CODEX_CONVERSATION}
+        await codex_registers(client, build, seq, **spawn)
+        sign_off = _submit_draft(db_uri=factory_home.db_uri, item=item_of(factory_home, item_id), sid=build,
+                                 draft="Built the parser change; tests pass.")
+        posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=build), headers=seq_headers(seq=seq),
+                                   json={"quitting": True, "exit_code": None, "pid": PID})
+        assert posted.status_code == 204, posted.text
+        restored = await relaunch(client=client, session_id=build, intent="restore", seq=seq)
+        assert restored.status_code == 200, restored.text
+        seq = restored.json()["launch_seq"]
+        await codex_registers(client, build, seq, **spawn, trust_step=True)
+        await codex_exits(client, build, seq, exit_code=exit_code)
+        assert _row(factory_home, sign_off.ask_id).state == "open"
+        resumed = await relaunch(client=client, session_id=build, intent="resume", seq=seq)
+        assert resumed.status_code == 200, resumed.text
+        assert (resumed.json()["trust_step"], resumed.json()["harness_session_id"]) == (False, CODEX_CONVERSATION)
+        assert _only_card(factory_home).ask_id == sign_off.ask_id
+        assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200

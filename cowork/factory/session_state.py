@@ -22,6 +22,7 @@ from cowork.factory.events import (
     ENGINE_INTERRUPTION_REASONS,
     PERMISSION_MODE_PATTERN,
     STREAM_SOURCES,
+    TRUST_STEP_REASON,
     HarnessPick,
     SessionLaunchingData,
 )
@@ -127,11 +128,20 @@ class SessionRow(BaseModel):
     #: ``X-Cowork-Launch-Seq`` when desktop main holds no tab of the agent,
     #: as after a restart.
     launch_seq: int | None = None
-    #: The latest launch opened a Codex tab's trust step. Its process's exit
-    #: leaves the agent Stopped for the user's Start again, never Failed or
-    #: Done, and that Start again names ``launch_seq``. A Start again that no
-    #: process registered on also leaves Start again open, which only the
-    #: snapshot's ``schemas.SnapshotSessionRow.owes_start_line`` says.
+    #: The latest launch's process runs a Codex tab's trust step: the launch
+    #: opened it, or desktop main opened it in place of the process the launch
+    #: asked for, which the launcher's ``adapter.degraded`` with reason
+    #: ``events.TRUST_STEP_REASON`` says. The row ignores the process's hooks
+    #: and telemetry, and its own exit leaves the agent Stopped for the user's
+    #: Start again, never Failed or Done; a quit leaves the row as it was, for
+    #: the next start's restore. After a launch that opened the trust step, or
+    #: a Start again whose process ran it in place, that Start again sends the
+    #: go's start line on ``launch_seq``, and the snapshot's
+    #: ``schemas.SnapshotSessionRow.owes_start_line`` says so, as it does for a
+    #: Start again that no process registered on. After one in place of a
+    #: restore's, Resume's or Reopen's ``codex resume``, ``owes_start_line`` is
+    #: false, and Start again resumes the agent's conversation with intent
+    #: ``resume`` on ``launch_seq``.
     trust_step: bool = False
     state: SessionState
     state_since: AwareDatetime
@@ -317,7 +327,9 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     # start line, as a first launch does, and a relaunch of the trust step
     # opens the trust step again, so neither carries the earlier state.
     fresh = launch.relaunch == "start_again" or launch.trust_step
-    stopped = previous is not None and previous.state == "stopped" and not fresh
+    # A trust step's exit leaves the row Stopped, though no agent ran in its
+    # process, so the relaunch after it brings the agent back as a restore does.
+    stopped = previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
@@ -551,6 +563,43 @@ def _session_started(row: SessionProjection, event: FactoryEventRow) -> SessionP
     return row
 
 
+def _limit_resumed(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """A usage limit has passed: the agent goes on, or waits on an ask it opened before the limit."""
+    if row.blocking_asks:
+        return _transition(row, "needs_you", "needs_you", event.at)
+    return _transition(row, "working", "working", event.at)
+
+
+def _codex_model_request(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """A Codex tab's model request, as its Pre and PostModelRequest hooks observe it.
+
+    Only the conversation's own thread speaks for the row; a subagent's
+    requests run on a thread of their own. Only a ``sampling`` request opens
+    work at Idle or in a start state, or ends a usage limit. A ``/compact``
+    sends its compaction requests and no Stop after them, so a compaction
+    leaves the row as it was, a restored tab's Starting included, where
+    ``codex resume`` runs no hook before the user's first action. A
+    completed sampling request at LimitReached shows that the limit has
+    passed, as ``limit.resumed`` does. A failed request keeps a Working row
+    Working with the line that Codex may retry, until a completed one.
+    """
+    data = event.data
+    if data.get("thread_id") not in (None, event.harness_session_id):
+        return row
+    sampling = data.get("kind") == "sampling"
+    if row.state == "limit_reached":
+        return _limit_resumed(row, event) if sampling and data.get("phase") == "completed" else row
+    if sampling and (row.state in _STARTING or row.state == "idle"):
+        row = _transition(row, "working", "working", event.at)
+    if row.state != "working":
+        return row
+    if data.get("phase") == "failed":
+        return _transition(row, "working", "model_request_failed", event.at)
+    if data.get("phase") == "completed" and row.line_code == "model_request_failed":
+        return _transition(row, "working", "working", event.at)
+    return row
+
+
 def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     data = event.data
     index = data.get("turn_index")
@@ -678,6 +727,10 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if codex_tab and row.trust_step and source in {"hook", "otel"}:
         # The setup process carries no task. Only Start again launches the agent.
         return row
+    if codex_tab and kind == "adapter.degraded" and source == "launcher" and data.get("reason") == TRUST_STEP_REASON:
+        # Desktop main runs the trust step in place of this launch's ``codex resume``, as only its spawn says. The
+        # row keeps its state until the trust watcher's ``session.trust_pending`` or the process's exit.
+        return row.model_copy(update={"trust_step": True})
     if row.harness == "anton" and source == "anton_stream" and kind == "session.ended" and data.get("reason") == CHAT_DELETED_REASON:
         if row.line_code == "chat_deleted":
             return row
@@ -699,6 +752,11 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if row.state == "done" and (row.line_code == "ended_by_user" or not hosted_process_result):
         return row
     if codex_tab and kind == "adapter.degraded" and source == "sidecar" and data.get("reason") == "sidecar_restarted":
+        if row.watch_level == "telemetry":
+            # Its hooks still don't reach Cowork, which the restart doesn't change, and Codex sends a
+            # conversation's telemetry start only once, so nothing would bring back the row's telemetry level and
+            # its /hooks direction. The event's gap is still recorded (``measurement_timing.observe_event``).
+            return _activity(row, event)
         return _activity(row.model_copy(update={
             "watch_level": "none", "watch_cause": "sidecar_restarted", "seen_hook": False,
         }), event)
@@ -708,21 +766,21 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if codex_tab and kind == "session.started" and source == "otel":
         if not event.harness_session_id or row.seen_hook or row.state in INACTIVE_SESSION_STATES:
             return row
-        row = row.model_copy(update={"watch_level": "telemetry", "watch_cause": "no_hooks"})
+        if not row.awaiting_relaunch_start:
+            row = row.model_copy(update={"watch_level": "telemetry", "watch_cause": "no_hooks"})
+        # A restore, Resume or Reopen runs ``codex resume``, which sends the conversation's telemetry start at once
+        # and runs no hook, SessionStart included, until the user's first prompt. Desktop main resumes only while
+        # Codex trusts Cowork's hooks, so the row takes the conversation as a resumed SessionStart would, a restored
+        # row reads Idle, and the watch level stays ``none`` until the first hook moves it to ``full``.
         # SessionStart and telemetry share one conversation, in either arrival order.
         return _session_started(row, event)
     if codex_tab and source == "hook" and kind in {"model_request.observed", "tool.requested", "session.ended"}:
         row = _activity(row.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True}), event)
-        if kind == "model_request.observed" and data.get("thread_id") not in (None, event.harness_session_id):
-            return row
-        if kind != "session.ended" and (row.state in _STARTING or row.state == "idle"):
-            row = _transition(row, "working", "working", event.at)
-        if kind == "model_request.observed" and row.state in {"idle", "working"}:
-            if data.get("phase") == "failed":
-                return _transition(row, "working", "model_request_failed", event.at)
-            if data.get("phase") == "completed" and row.line_code == "model_request_failed":
+        if kind == "model_request.observed":
+            return _codex_model_request(row, event)
+        if kind == "tool.requested":
+            if row.state in _STARTING or row.state == "idle":
                 return _transition(row, "working", "working", event.at)
-        if kind != "session.ended":
             return row
     if kind == "adapter.degraded" and claude and source in {"agent_view", "sidecar", "launcher", "otel"}:
         return _degraded(row, event)
@@ -845,12 +903,11 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             args = LineArguments(until=data.get("resets_at"))
             return _transition(row, "limit_reached", "limit_reached", event.at, args=args)
     if kind == "limit.resumed" and source == "hook" and row.state == "limit_reached":
-        if row.blocking_asks:
-            return _transition(row, "needs_you", "needs_you", event.at)
-        return _transition(row, "working", "working", event.at)
+        return _limit_resumed(row, event)
     if (kind == "tool.used" and source == harness_source
             and (row.state == "idle" or row.state in _STARTING or row.line_code == "model_request_failed")):
         return _transition(row, "working", "working", event.at)
-    if row.state in _STARTING and source == "hook" and kind in _HOOK_ACTIVITY:
+    # A Codex compaction opens no work: a /compact typed in a restored tab before any prompt sends no Stop after it.
+    if row.state in _STARTING and source == "hook" and kind in _HOOK_ACTIVITY and not (codex_tab and kind == "compacted"):
         return _transition(row, "working", "working", event.at)
     return row

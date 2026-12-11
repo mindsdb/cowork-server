@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Annotated, Literal
 
-from pydantic import Field, JsonValue, TypeAdapter
+from pydantic import Field, JsonValue, TypeAdapter, field_validator
 
 from cowork.factory.contract import CodexConversationIdText
 from cowork.factory.hook_inputs import HookInput
@@ -45,6 +45,14 @@ class AfterTool(Tool):
     tool_input: dict[str, JsonValue]
     tool_response: JsonValue = None
 
+    @field_validator("tool_input", mode="before")
+    @classmethod
+    def _object_input(cls, value: JsonValue) -> JsonValue:
+        """Codex's schema lets a tool's input be any JSON value. Every recorded
+        0.173.0 tool sent an object; any other value is kept under ``input``,
+        so an unexpected shape never costs the hook its event."""
+        return value if isinstance(value, dict) else {"input": value}
+
 
 class ModelRequest(CodexHookInput):
     request_id: str = Field(min_length=1, max_length=255)
@@ -59,7 +67,9 @@ class BeforeRequest(ModelRequest):
 
 class AfterRequest(ModelRequest):
     hook_event_name: Literal["PostModelRequest"]
-    status: Literal["completed", "failed", "cancelled", "canceled", "aborted"]
+    #: ``completed``, ``failed`` or ``cancelled`` on 0.173.0. The adapter maps
+    #: only the first two, so a status it doesn't know stores no event.
+    status: str
     error: str | None = None
 
 
@@ -77,6 +87,8 @@ class Subagent(CodexHookInput):
 class Stop(CodexHookInput):
     hook_event_name: Literal["Stop"]
     last_assistant_message: str | None = None
+    #: Whether a Stop hook that blocked already continued this turn.
+    stop_hook_active: bool | None = None
 
 
 class Interrupt(CodexHookInput):
@@ -105,6 +117,11 @@ def hook_key(*, payload: CodexHook, launch_seq: int) -> str:
         identity.extend((payload.thread_id, payload.request_id, str(payload.attempt_number)))
         if isinstance(payload, AfterRequest):
             identity.append(payload.status)
+    elif isinstance(payload, Stop):
+        # A user's own Stop hook can block, and Codex then continues the same turn
+        # under the same turn_id, so the continuation's Stop needs its own key. A
+        # body without the relay's mark still tells the two Stops apart.
+        identity.append(payload.started_at.isoformat() if payload.started_at else payload.stop_hook_active)
     elif isinstance(payload, (SessionStart, Compact, SessionEnd)):
         # These can repeat within the same conversation. The relay marks each invocation
         # once, before either the warm or cold transport posts it.

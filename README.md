@@ -1,7 +1,5 @@
 # Cowork Server
 
-The local Factory sidecar accepts Codex command hooks over its private socket. A working tab’s first SessionStart or authenticated `codex.conversation_starts` identifies its conversation for restore. Hooks drive its state and coverage. Factory keeps the length of each Cowork `ask_user` answer and limits other tools’ recorded output to 8 KiB. For a Codex usage limit, it reads the reset time from the conversation’s own rollout when available.
-
 FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manages projects, conversations, files, scheduling, memory, and agent orchestration with a SQLite-backed data layer.
 
 This repo is the **Python backend**. The **frontend** (Electron shell + React SPA) lives in a separate repo: [`mindsdb/cowork`](https://github.com/mindsdb/cowork). They are developed and released independently. At runtime, the frontend spawns `cowork-server` as a local sidecar and communicates over HTTP (`127.0.0.1:26866`).
@@ -33,6 +31,8 @@ Factory stores each signed-in user’s kind-of-work rows and per-harness prefere
 The desktop reads personal harness preferences from `GET /api/v1/factory/default-picks` and edits a line with `PUT` or `DELETE` on its harness family. The MindsHub Codex engine and the user's own Codex tab have separate preferences. Start uses the first usable kind row, then the Code Project default for the MindsHub Codex engine, then the selected harness’s personal preference, and finally the harness default. Each settings write requires the signed-in desktop window’s proof.
 
 When the selected engine model advertises Max or Ultra, you can save that effort in Settings or select it at Start. An approved next-agent proposal carries the selected effort into the first Codex turn. Codex records the turn as Max or Ultra and sends `max` to the model provider for both. [Codex request mapping](https://github.com/openai/codex/blob/rust-v0.147.0/codex-rs/core/src/client.rs#L176-L181)
+
+A Project’s settings can list extra folders outside the Project that every one of its agents may read and write, at `/api/v1/factory/projects/{project_id}/extra-folders` (`GET` reads the list, `PUT` replaces it with the signed-in window’s proof). Save refuses a folder that is Cowork’s storage, the home folder, the user’s agent settings or keys, or another Project’s folder, and every launch checks the list again. [Factory Project extra folders](FACTORY.md#factory-project-extra-folders)
 
 In Factory, Cmd+K searches the signed-in desktop account’s work items by number or title, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. A numeric query such as `12` or `#12` puts the exact work item first. Closed items remain searchable across projects.
 

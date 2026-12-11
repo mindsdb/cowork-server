@@ -16,13 +16,15 @@ without a mirror.
 """
 
 from collections.abc import Mapping
+from enum import StrEnum
+from pathlib import PurePath
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_item_contracts import WRITERS, FlowAgent
 
 # The Factory MCP question hold and the Codex engine's cowork tool timeout.
 ASK_USER_TIMEOUT_SECONDS = 600
@@ -666,6 +668,9 @@ GoRefusal = Literal[
     # 409: the user's coordinator for the project is open. Two coordinator
     # starts recorded before the first one launched reach it at the second go.
     "coordinator_running",
+    # 409: one of the Project's extra folders is missing, can't be read, or
+    # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
+    "extra_folder_unavailable",
 ]
 
 #: The ``detail`` of a Start's 422 refusals for the Library page it names as
@@ -688,6 +693,84 @@ class RepositoryWithoutRemoteDetail(BaseModel):
     code: Literal["repository_without_remote"] = "repository_without_remote"
     message: str
     repository: str
+
+
+#: Where the window reads and saves a Project's extra folders: the folders
+#: outside the Project that its agents may read and write.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_EXTRA_FOLDERS_PATH = "/api/v1/factory/projects/{project_id}/extra-folders"
+
+#: The most extra folders one Project lists.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+EXTRA_FOLDERS_MAX = 16
+
+#: The longest path an extra folder may have, in characters.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+EXTRA_FOLDER_MAX_CHARS = 1024
+
+#: The response header that names the folder a refusal is about,
+#: percent-encoded because a header carries only Latin-1. Code's routes
+#: (``cowork.api.v1.endpoints.coding``) name it by its literal value.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+ERROR_FOLDER_HEADER = "X-MindsHub-Error-Folder"
+
+#: The code the go check, the relaunch and a launch's failure give when one of
+#: the Project's extra folders is missing, can't be read, or now fails a check
+#: its Save runs. Mirrored in cowork's src/shared/factory-contract.ts.
+EXTRA_FOLDER_UNAVAILABLE = "extra_folder_unavailable"
+
+
+class ExtraFolderRefusalCode(StrEnum):
+    """Why Save refused an extra folder, in the order Save checks each folder.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: Empty, relative, holding NUL, or longer than ``EXTRA_FOLDER_MAX_CHARS``.
+    folder_not_absolute = "folder_not_absolute"
+    #: The path doesn't exist or can't be read.
+    folder_missing = "folder_missing"
+    not_a_folder = "not_a_folder"
+    #: Cowork's private storage, or a folder inside it, other than the Library folder and the folders inside it.
+    inside_private_storage = "inside_private_storage"
+    #: A folder that holds any of Cowork's private storage, such as the home folder.
+    contains_private_storage = "contains_private_storage"
+    #: The user's agent settings or keys, a folder inside them, or one that holds them.
+    user_config_folder = "user_config_folder"
+    #: A Project's repository checkout or plain folder, or the Factory worktrees
+    #: folder, a folder inside one, or one that holds one.
+    overlaps_project_folder = "overlaps_project_folder"
+    #: The folder's resolved path holds ``*``, ``?``, ``[``, ``]`` or ``"``, which a Codex · MindsHub engine
+    #: can't be given.
+    unsupported_characters = "unsupported_characters"
+
+
+class ExtraFolderRefusalDetail(BaseModel):
+    """The 422 ``detail`` of a Save that refused a folder. Save changed nothing.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: ExtraFolderRefusalCode
+    #: The folder as the user sent it.
+    folder: str
+
+
+class ExtraFolders(BaseModel):
+    """A Project's extra folders: the resolved paths Save stored, in the user's
+    order. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    project_id: str
+    folders: list[str]
+
+
+class ExtraFoldersWrite(BaseModel):
+    """Save's body, which replaces the Project's whole list.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    folders: list[str] = Field(max_length=EXTRA_FOLDERS_MAX)
 
 
 #: Why a launch ended after the go check's yes.
@@ -716,6 +799,9 @@ LaunchFailedReason = Literal[
     # the agent without Cowork's tools, and the user never confirmed the
     # warning that says so.
     "sideload_unconfirmed",
+    # One of the Project's extra folders was missing, couldn't be read, or
+    # resolved somewhere else just before the spawn.
+    "extra_folder_unavailable",
 ]
 
 #: Claude Code's ``--permission-mode`` values a go can pick for one agent.
@@ -740,6 +826,29 @@ SessionIdText = Annotated[str, StringConstraints(pattern=SESSION_ID_PATTERN)]
 #: src/shared/factory-contract.ts.
 CODEX_CONVERSATION_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 CodexConversationIdText = Annotated[str, StringConstraints(pattern=CODEX_CONVERSATION_ID_PATTERN)]
+
+#: The longest Codex home a spawn record names, in characters: Linux's
+#: PATH_MAX, which is longer than macOS's. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+CODEX_HOME_MAX_CHARS = 4096
+
+
+def _absolute_path(value: str) -> str:
+    """Refuse a path that isn't absolute on the platform the sidecar runs on, or that holds a NUL.
+
+    On Windows a path is absolute only with a drive and a root (``C:\\codex``) or as a UNC share
+    (``\\\\server\\share\\codex``). A rooted path with no drive (``\\codex``) or a drive-relative one
+    (``C:codex``) resolves against each process's current drive, so it is refused, though Node's
+    ``path.isAbsolute`` takes the first. A spawn that names one gets 422 and its tab never registers, so desktop
+    main's ``spawnCodex`` (cowork's src/main/factory/launcher.ts) leaves such a home out."""
+    if "\0" in value or not PurePath(value).is_absolute():
+        raise ValueError("must be an absolute path")
+    return value
+
+
+CodexHomeText = Annotated[
+    str, StringConstraints(min_length=1, max_length=CODEX_HOME_MAX_CHARS), AfterValidator(_absolute_path),
+]
 
 #: The longest ask id the go check takes. Desktop main refuses a longer one
 #: before it asks. Mirrored in cowork's src/shared/factory-contract.ts.
@@ -854,6 +963,11 @@ class GoCheckAnswer(BaseModel):
     start_line: str
     #: ``memory.md``'s text, composed by the sidecar.
     memory_md: str
+    #: The Project's extra folders, which desktop main passes as ``--add-dir``:
+    #: checked again at the go, and none that is the agent's working folder or
+    #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
+    #: runtime reads the list itself when it opens.
+    extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
     #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     #: True when the last managed settings the user received whole turn on
@@ -943,6 +1057,23 @@ class HostedTabSpawned(BaseModel):
     #: The tab row keeps none of it. ``none`` names the agent's missing tools
     #: on its Agents row (``hosted_tabs.record_spawned``).
     cowork_tools: CoworkTools
+    #: The Codex home a Codex tab's process runs with: ``$CODEX_HOME`` as the
+    #: tab's login shell sets it to an absolute path, else ``~/.codex``. None
+    #: on Claude Code. The rollout reader finds a usage limit's reset time
+    #: under it, since the sidecar's own environment may name another home.
+    codex_home: CodexHomeText | None = None
+    #: True when the process runs Codex's trust step, as a launch that opened
+    #: the trust step does, and as desktop main does in place of a restore's,
+    #: Resume's or Reopen's ``codex resume``, or of a Start again's start line,
+    #: while its read of the user's Codex config says Codex doesn't trust
+    #: Cowork's hooks. That launch's own data says nothing of it, and the trust
+    #: step carries no hook or telemetry token, so the trust watcher
+    #: (``codex_trust``) reads this to count its ten seconds, and the sidecar
+    #: reads it to leave the agent Stopped, with its folders, at the process's
+    #: own exit, whatever its code (``hosted_tabs.record_exit``). A quit's
+    #: receipt leaves the launch open for the next start's restore, as for any
+    #: other process. False on Claude Code.
+    trust_step: bool = Field(default=False, strict=True)
 
 
 class HostedTabExit(BaseModel):
@@ -1026,6 +1157,9 @@ RelaunchRefusal = Literal[
     "conversation_unknown",
     # 503: the shim the session's ``mcp.json`` starts can't be repaired.
     "mcp_shim_unavailable",
+    # 409: one of the Project's extra folders is missing, can't be read, or
+    # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
+    "extra_folder_unavailable",
 ]
 
 
@@ -1098,6 +1232,9 @@ class _RelaunchAnswerFields(BaseModel):
     #: ``/branch`` is never empty.
     conversation_empty: bool
     memory_md: str
+    #: The Project's extra folders as the list stands now, as
+    #: ``GoCheckAnswer.extra_folders`` carries them.
+    extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     tab_open: bool
     #: The ports the session reserved with its branch folders, by variable
@@ -1152,8 +1289,9 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
     #: and opens Codex's picker.
     harness_session_id: CodexConversationIdText | None
     effort: CodexEffort | None
-    #: The effort a resume passes; None once the agent reported another level,
-    #: or when the recorded value is not one of Codex's efforts.
+    #: The effort a resume through Codex's picker passes, with ``model``
+    #: beside it. A resume by id passes none. None once the agent reported
+    #: another level, or when the recorded value is not one of Codex's efforts.
     resume_effort: CodexEffort | None
     #: The go's start line on Start again, which starts the agent with it as
     #: a first launch does. None on every relaunch that resumes a
@@ -1173,7 +1311,15 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
     #: conversation by its first message, so the user picks the one that
     #: starts with it, or pastes it when none does. None otherwise.
     pick_hint: str | None = None
-    #: Codex's resume keeps the conversation's own model and takes no Claude Code flag.
+    #: Codex's resume takes no Claude Code flag. ``model`` is the agent's
+    #: current model, which ``/model`` in the tab moves (``model.changed``).
+    #: ``codex resume <id>`` with no ``-m`` and no override of the model, the
+    #: provider or the reasoning effort restores the conversation's saved
+    #: model and effort. Any one of them makes Codex take the rest from the
+    #: user's config. So desktop main's ``buildCodexResumeArgs`` (cowork's
+    #: src/main/factory/codex-args.ts) passes neither ``-m`` nor an effort on
+    #: a resume by id, and passes ``model`` as ``-m`` only beside
+    #: ``resume_effort`` through Codex's picker.
     ultracode: Literal[False] = False
     resume_model: None = None
     permission_pick: None = None
@@ -1182,7 +1328,7 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
     @model_validator(mode="after")
     def _one_way_to_start(self) -> Self:
         if self.plan_approved and (
-            not self.ask_first or self.flow_agent not in ("build", "debug", "review")
+            not self.ask_first or self.flow_agent not in WRITERS
             or self.harness_session_id is None or self.start_line is not None or self.trust_step
         ):
             raise ValueError("an approved Codex plan requires a writer resuming its conversation with Ask in the Inbox")

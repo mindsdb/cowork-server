@@ -544,10 +544,23 @@ class SecurityDeniedData(EventData):
     reason: str
 
 
+#: The ``adapter.degraded`` reason that ``hosted_tabs.record_spawned`` stores,
+#: with source ``launcher``, once per launch, when the process that registers
+#: on a Codex tab's relaunch runs Codex's trust step in place of the process
+#: the launch asked for (``HostedTabSpawned.trust_step``), as desktop main does
+#: while Codex doesn't trust Cowork's hooks. The process carries no hook or
+#: telemetry token and runs no agent. The agent's row takes ``trust_step``
+#: from it (``session_state``), so the row ignores hooks and telemetry, and the
+#: process's own exit leaves the agent Stopped for Start again. A quit stores
+#: no end, so the next start's restore relaunches it.
+TRUST_STEP_REASON = "trust_step"
+
+
 class AdapterDegradedData(EventData):
     reason: str
     #: Claude's adapter knows whether the agent list still sees the process.
-    watch_level: Literal["agent_list", "telemetry", "none"] | None = None
+    #: A Codex tab has no agent list, so its sidecar restart writes ``none``.
+    watch_level: Literal["agent_list", "none"] | None = None
     #: The time range ``[from, to]`` in which events may be missing, such as
     #: ``[last_received_at, now]`` after the sidecar restarts.
     gap: tuple[AwareDatetime, AwareDatetime] | None = None

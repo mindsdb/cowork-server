@@ -2,8 +2,8 @@
 
 An agent whose process ends alone keeps its branch folders and the ports its
 go reserved, so its Resume starts in those folders with those ports. Exit 0
-and End agent give them up, End agent even when its process ends as Cowork
-quits. An agent that another agent's Start displaced is
+after the harness started and End agent give them up, End agent even when its
+process ends as Cowork quits. An agent that another agent's Start displaced is
 neither restored nor resumed into folders it no longer holds.
 """
 
@@ -17,6 +17,8 @@ from cowork.factory.contract import (
     SESSION_END_PATH,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.event_stream import append_event
+from cowork.factory.events import SessionStarted, SessionStartedData
 from cowork.factory.models import FactoryHostedTab
 from cowork.factory.worktree_ports import session_ports
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -101,6 +103,17 @@ async def _authorized(client, session_id) -> bool:
     return (await client.get(f"{ROUTE}/authority/{session_id}", headers=WINDOW)).json()["authorized"]
 
 
+def _started(home, session_id) -> None:
+    """Claude Code's SessionStart hook: the writer's process reached its harness."""
+    with read_transaction(db_uri=home.db_uri) as db:
+        tab = db.get(FactoryHostedTab, session_id)
+        scope = {"user_id": tab.user_id, "project_id": tab.project_id, "work_item_id": tab.work_item_id}
+    append_event(db_uri=home.db_uri, event=SessionStarted(
+        **scope, session_id=session_id, harness="claude_code", harness_session_id=CONVERSATION, source="hook",
+        data=SessionStartedData(cwd="/repo"),
+    ))
+
+
 def _ports(home, session_id) -> dict[str, int]:
     with read_transaction(db_uri=home.db_uri) as db:
         return session_ports(session=db, session_id=session_id)
@@ -130,11 +143,24 @@ async def test_a_writer_that_ended_gives_up_its_folders_and_ports(
 ):
     async with api as client:
         _, build, _ = await _build(client, body, factory_home)
+        _started(factory_home, build)
         if ending == "end_agent":
             assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
         await _exit(client, build, 0 if ending == "exit_0" else 129, quitting=quitting)
         assert not await _authorized(client, build)
         assert _ports(factory_home, build) == {}
+
+
+async def test_a_writer_that_exits_0_before_its_harness_started_keeps_its_folders_and_ports(
+    api, body, factory_home, repository,
+):
+    """Its process ended before any start, as at a declined trust prompt, so it reads Failed and its Resume starts
+    in the same folders with the same ports (``hosted_tabs._reached_harness``)."""
+    async with api as client:
+        _, build, prepared = await _build(client, body, factory_home)
+        await _exit(client, build, 0)
+        assert await _authorized(client, build)
+        assert _ports(factory_home, build) == prepared["ports"]
 
 
 async def test_a_writer_another_start_displaced_is_neither_restored_nor_resumed(api, body, factory_home, repository):

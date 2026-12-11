@@ -94,6 +94,17 @@ class FactoryProjectLinearTeam(FactoryModel, table=True):
     team_key: str = Field(max_length=64)
 
 
+class FactoryProjectExtraFolders(FactoryModel, table=True):
+    """The folders outside the Project that its agents may read and write, as Save stored them."""
+
+    __tablename__ = "factory_project_extra_folders"
+
+    project_id: UUID = Field(primary_key=True)
+    #: The resolved paths, in the user's order, with no two naming the same folder.
+    folders: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    updated_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
+
+
 class FactoryLineageCommit(FactoryModel, table=True):
     """One row per start that moved either lineage: the checkout's commit and
     the head each lineage reached. A build that finds a factory revision it
@@ -319,6 +330,11 @@ class AskRow(FactoryModel, table=True):
     #: The Library page version that wrote this page question's Inbox answer under its item.
     answer_version: int | None = None
     waited_seconds: float | None = None
+    #: Two kinds of id, told apart by the row's harness and source. On an Anton ask, Cowork's chat id, which
+    #: ``question_id`` completes (``cowork.factory.anton_asks``). On a Codex tab writer's sidecar Plan ask, the
+    #: Codex conversation the plan was reported in, which its approval and a restore's write access must match
+    #: (``cowork.factory.handoffs.hosted_plan_approved``). NULL on every other ask, and on a Plan ask reported
+    #: before the tab's conversation reached Cowork.
     conversation_id: str | None = None
     question_id: str | None = None
     refused_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
@@ -435,8 +451,27 @@ class FactoryHostedTab(FactoryModel, table=True):
     permission_pick: str | None = None
     #: Opening of the hosted Codex writer plan approved in the Inbox.
     approved_plan_seq: int | None = None
+    #: The Codex home the tab's process runs with, as desktop main resolved it
+    #: from the tab's login shell; NULL for Claude Code. The rollout reader
+    #: finds a usage limit's reset time under it.
+    codex_home: str | None = None
     state: str
     opened_at: datetime = Field(sa_type=UTCDateTime)
+    #: When ``hosted_tabs.record_spawned`` registered this launch's process, by
+    #: the sidecar's clock. A Codex tab's ten seconds to its first hook or
+    #: telemetry count from it (``codex_trust``), so a worktree's setup before
+    #: the spawn doesn't count. NULL on a row registered before the column
+    #: existed, whose ten seconds count from ``opened_at``.
+    spawned_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Whether this launch's process runs Codex's trust step, as its spawn
+    #: record says (``HostedTabSpawned.trust_step``). Desktop main opens the
+    #: trust step in place of a resume or a Start again's start line when Codex
+    #: doesn't trust Cowork's hooks, which the launch's own data doesn't say,
+    #: so the trust watcher reads it here, and so do the process's exit and the
+    #: owed start line (``session_launches.trust_step_in_place``). The agent's row learns it
+    #: from the launcher's ``adapter.degraded`` with reason
+    #: ``events.TRUST_STEP_REASON``, which the spawn's registration stores.
+    trust_step: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
     #: Whether an editor tab shows the agent; closing the tab changes nothing else.
     tab_open: bool
     closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)

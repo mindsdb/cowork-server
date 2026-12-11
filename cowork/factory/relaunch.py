@@ -20,14 +20,20 @@ power loss ended, and for a relaunch whose process never registered.
 ``reopen`` brings back an agent whose launch ended, End agent's included.
 ``start_again`` is the user's Start again after a Codex tab's trust step,
 which opened Codex with Cowork's hook definitions and no start line: it starts
-the agent with its go's start line, as its first launch would have.
+the agent with its go's start line, as its first launch would have. After a
+trust step desktop main opened in place of a restore's, Resume's or Reopen's
+``codex resume`` (``session_launches.trust_step_in_place``), no start line is
+owed, so desktop main's Start again sends ``resume`` instead, with or without
+a tab of the agent: the trust step's own exit leaves its receipt, which
+``resume`` takes.
 
 Desktop main sends the session's newest launch in ``X-Cowork-Launch-Seq``,
 so two relaunches of one session never both write. A relaunch whose process
 then fails to start is ended by desktop main's sequenced exit for the new
 launch (``hosted_tabs.record_exit``), which appends ``failed`` and
 ``session.ended``; a later ``resume`` brings it back. A Start again whose
-process never registered still owes the agent its start line
+process never registered, or whose process ran the trust step in its place
+while Codex didn't trust Cowork's hooks, still owes the agent its start line
 (``session_launches.owes_start_line``): the next Start again sends it, and a
 restore, Resume or reopen opens the trust step again. The agent's row in the
 state snapshot says so (``SnapshotSessionRow.owes_start_line``), so desktop
@@ -54,6 +60,7 @@ from cowork.factory import branch_worktrees, handoffs
 from cowork.factory.ask_broker import (
     RELAUNCH_WITHDRAW_REASON, finish_in_transaction, get_ask_broker, withdraw_for_session_event,
 )
+from cowork.factory.ask_records import Handoff
 from cowork.factory.contract import (
     GO_CHECK_BUDGET_SECONDS,
     HOSTED_HARNESSES,
@@ -84,6 +91,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.records import (
     latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
 )
@@ -173,8 +181,9 @@ class _NewestLaunch:
     def owes_start_line(self) -> bool:
         """A Codex tab whose go's start line no process has received
         (``session_launches.owes_start_line``): its trust step, or a Start
-        again that no process registered on. A relaunch of either opens the
-        trust step again, so the owed line carries over a chain of them."""
+        again that no process registered on or whose process ran the trust
+        step in its place. A relaunch of any of them opens the trust step
+        again, so the owed line carries over a chain of them."""
         return owes_start_line(launch=self.launch, tab=self.tab)
 
 
@@ -403,7 +412,7 @@ def _withdraw_ended_recovery(*, session: Session, launch: FactoryEventRow) -> li
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    memory_md: str,
+    memory_md: str, extra_folders: list[str],
 ) -> tuple[RelaunchAnswer, list[str]]:
     """The relaunch's write, and the asks it withdrew."""
     launch, active = _owned_newest_launch(
@@ -440,10 +449,8 @@ def _relaunch_in_transaction(
             and item is not None and item.flow_step == started.flow_agent and item.flow_step in handoffs.PLAN_STEPS
             and handoffs.current_flow_session(session=session, item=item) == session_id):
         plan = handoffs.latest_writer_plan(session=session, item=item, session_id=session_id)
-        if (plan is not None and plan.handoff["flow_agent"] == started.flow_agent
-                and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan)):
-            tab.approved_plan_seq = plan.opened_seq
-            plan_approved = True
+        plan_approved = (plan is not None and Handoff.model_validate(plan.handoff).flow_agent == started.flow_agent
+                         and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan))
     pick = projection.pick
     name = projection.name
     if item is not None and launch_name_held_in_transaction(
@@ -483,7 +490,7 @@ def _relaunch_in_transaction(
             item=item, flow_agent=started.flow_agent, harness="claude_code",
             part_label=launch_part_label(session=session, session_id=session_id),
         ), memory_md),
-        tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
+        extra_folders=extra_folders, tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
         sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
     if codex:
@@ -492,7 +499,7 @@ def _relaunch_in_transaction(
         # so the go's start line tells the user which one is this agent's, or that its start line never ran.
         opens_the_picker = conversation is None and start_line is None and not trust_step
         pick_hint = (go.go_start_line or None) if opens_the_picker and go is not None else None
-        # Codex's resume keeps the conversation's own model and loads no plugin.
+        # Codex's resume loads no plugin. ``model`` is the agent's current model, which ``/model`` in the tab moves.
         answer: RelaunchAnswer = CodexRelaunchAnswer(
             **common, harness="codex_tab", harness_session_id=conversation,
             effort=_known(adapter=_CODEX_EFFORT, value=pick.effort),
@@ -524,9 +531,12 @@ def relaunch(
     what desktop main needs to start it. A refusal raises ``RelaunchRefused``
     or ``LaunchSequenceError`` and writes nothing.
 
-    The shim and the memory are prepared before the write, as the go check
-    prepares them. The memory comes from the launch's project, since End
-    agent can clear the go's ``launch_session_id``. A write that ends past
+    The shim, the memory and the Project's extra folders are prepared before
+    the write, as the go check prepares them. The memory and the folders come
+    from the launch's project, since End agent can clear the go's
+    ``launch_session_id``. The folders are the list as it stands now, minus
+    the tab's own folders, and one that fails its check raises
+    ``ExtraFolderUnavailable`` before any write. A write that ends past
     ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503, as the go check's.
     """
     started = time.monotonic()
@@ -535,6 +545,8 @@ def relaunch(
             session=db, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
         )
         project_path = memory_project_path(session=db, project_id=launch.project_id)
+        tab = db.get(FactoryHostedTab, session_id)
+        own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
         reinstall_mcp_shim_if_missing()
     except OSError:
@@ -542,11 +554,12 @@ def relaunch(
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
     memory_md = FactoryLaunchMemory().compose(project_path=project_path)
+    extra_folders = launch_extra_folders(db_uri=db_uri, project_id=launch.project_id, besides=own_folders)
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
             answer, withdrawn = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                memory_md=memory_md,
+                memory_md=memory_md, extra_folders=extra_folders,
             )
             # Raised inside the write, so it rolls back.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
