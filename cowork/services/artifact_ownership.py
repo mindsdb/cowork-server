@@ -191,6 +191,25 @@ def _creator_in_project(conversation: Conversation | None, project_id) -> str | 
     return conversation.created_by or None
 
 
+def recorded_owner(session, *, project_id, conversation_id, slug: str) -> str | None:
+    """The owner recorded for one folder, by its location row's fields: the
+    attribution row of a project-root folder, or the creator of a legacy
+    root's conversation. None outside org mode or when none is recorded."""
+    if _org_scope(session) is None:
+        return None
+    if conversation_id is not None:
+        return conversation_creator(session, conversation_id, project_id=project_id)
+    row = session.exec(
+        session.select(SharedResourceAttribution).where(
+            SharedResourceAttribution.resource_kind == ARTIFACT,
+            SharedResourceAttribution.resource_key == artifact_resource_key(project_id, slug),
+        )
+    ).first()
+    if row is None or not row.created_by_id or row.pending_claim_token:
+        return None
+    return row.created_by_id
+
+
 def _report_unknown(project_id, slug: str) -> None:
     key = (str(project_id), slug)
     if key in _REPORTED_UNKNOWN:
