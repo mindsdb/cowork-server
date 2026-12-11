@@ -112,6 +112,70 @@ def test_a_failed_router_request_leaves_routers_unknown_but_keeps_the_listing(mo
     assert [(r.levelname, r.kind) for r in logged] == [("WARNING", "router")]
 
 
+def _slow_router_client(monkeypatch, cancelled: list, *, chat_waits: bool = False):
+    """A MindsHub whose router fetch never answers; ``chat_waits`` makes the chat fetch hang too."""
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            query = url.partition("/models/")[2]
+            if query == "?kind=router" or chat_waits:
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    cancelled.append(query)
+                    raise
+            rows = [{"id": AIR, "enabled": True}] if query == "" else []
+            return type("R", (), {"status_code": 200, "json": staticmethod(lambda: {"data": rows})})()
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
+
+
+def test_a_slow_router_fetch_barely_delays_the_listing(monkeypatch):
+    cancelled: list = []
+    _slow_router_client(monkeypatch, cancelled)
+    monkeypatch.setattr(providers, "_ROUTER_MODELS_GRACE_S", 0.05)
+
+    async def run():
+        listing = await asyncio.wait_for(
+            providers.fetch_minds_models("https://api.mindshub.ai", "mdb_test", mindshub=True), 2
+        )
+        await asyncio.sleep(0)
+        return listing
+
+    listing = asyncio.run(run())
+
+    assert listing.ids == [AIR]
+    assert listing.routers_known is False
+    assert cancelled == ["?kind=router"]
+
+
+def test_a_cancelled_listing_cancels_the_router_fetch(monkeypatch):
+    cancelled: list = []
+    _slow_router_client(monkeypatch, cancelled, chat_waits=True)
+
+    async def run():
+        task = asyncio.ensure_future(
+            providers.fetch_minds_models("https://api.mindshub.ai", "mdb_test", mindshub=True)
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+    assert "?kind=router" in cancelled
+
+
 def test_a_listing_with_only_a_router_is_a_failure(monkeypatch):
     listing, _ = _fetch(monkeypatch, {"": (200, []), "?kind=router": (200, [AUTO_ROW])})
 

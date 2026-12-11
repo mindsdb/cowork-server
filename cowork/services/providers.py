@@ -432,6 +432,8 @@ _IMAGE_KIND = "image"
 ROUTER_KIND = "router"
 # The router fetch's own budget, inside the listing's, so a slow one costs only the routers.
 _ROUTER_MODELS_TIMEOUT_S = 4.0
+# How long the listing waits for the router fetch once the chat and image fetches are done.
+_ROUTER_MODELS_GRACE_S = 0.5
 
 # The listing's ``disabled_reason`` for a model an admin's model rule restricts
 # for the caller. Unlike the billing reasons, it is true for the caller alone
@@ -803,7 +805,12 @@ async def fetch_minds_models(
         # return_exceptions: one request failing must not leave the other's error unretrieved.
         responses = await asyncio.wait_for(asyncio.gather(*fetches, return_exceptions=True), _MINDS_MODELS_TIMEOUT_S)
         if router_fetch is not None:
-            router_rows = await router_fetch
+            # A short grace only, so a slow router fetch barely delays the listing.
+            await asyncio.wait({router_fetch}, timeout=_ROUTER_MODELS_GRACE_S)
+            if router_fetch.done():
+                router_rows = router_fetch.result()
+            else:
+                _router_failed(reason="timeout", error_type="TimeoutError")
         for response in responses:
             if isinstance(response, BaseException):
                 raise response
@@ -812,9 +819,11 @@ async def fetch_minds_models(
         rejected = next((r.status_code for r in responses if r.status_code >= 400), None)
         parsed = [] if rejected is not None else [_rows(r) for r in responses]
     except Exception as exc:
-        if router_fetch is not None:
-            router_fetch.cancel()
         return _failed(reason="request_error", error_type=type(exc).__name__)
+    finally:
+        # Also on CancelledError, so the router fetch never outlives the request.
+        if router_fetch is not None and not router_fetch.done():
+            router_fetch.cancel()
     if rejected is not None:
         return _failed(reason="http_error", status_code=rejected)
     if any(part is None for part in parsed):
