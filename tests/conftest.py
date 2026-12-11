@@ -759,6 +759,23 @@ class OwnedLog:
 
 
 @pytest.fixture
+def duplicates(caplog):
+    """The duplicate artifact folders cowork.services.artifact_locations
+    logged, each as the name of the folder the id's location row names and
+    the name of the other folder holding the id."""
+    name = "cowork.services.artifact_locations"
+    caplog.set_level(logging.WARNING, logger=name)
+
+    def logged() -> list[tuple[str, ...]]:
+        return [
+            tuple(record.artifact_slugs) for record in caplog.records
+            if record.name == name and hasattr(record, "artifact_slugs")
+        ]
+
+    return logged
+
+
+@pytest.fixture
 def owned_logger(monkeypatch, caplog, tmp_path):
     """Route a logger through one production handler, then caplog.
 

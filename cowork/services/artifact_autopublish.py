@@ -772,7 +772,7 @@ async def autopublish_project_artifacts(
 # A remote turn whose pod named its artifacts opens and publishes only those
 # (`only_touched`), so this bounds how long the rest of the project waits for
 # a retry, such as an artifact whose publish failed, and how long a copy no
-# turn end claims waits for its id to be marked conflicted. A full listing
+# turn end claims waits to be logged as a duplicate. A full listing
 # that could not read a folder asks for the next location check alone, with
 # no publish (request_self_heal_for_unread_folders). Each replica keeps its
 # own requests and runs its own poll (scheduler._scheduler_loop calls
@@ -1117,10 +1117,10 @@ def _record_listing(
 
 
 async def _record_listed_locations(heal: SelfHeal) -> None:
-    """Read the id of every artifact folder in `heal`'s project, and mark an
-    id conflicted when its location row names another folder of the project,
-    unless the listing read the row's folder and found it gone or holding
-    another id, a stale row the id's next lookup moves
+    """Read the id of every artifact folder in `heal`'s project, and log a
+    folder as a duplicate when its id's location row names another folder
+    of the project, unless the listing read the row's folder and found it
+    gone or holding another id, a stale row the id's next lookup moves
     (artifact_locations.record_listed_folders). A turn end with the pod's
     list opens only the turn's own folders, so a copy no turn end claims,
     such as one a shell `cp -r` makes, is found here, at the first
