@@ -352,6 +352,9 @@ def _build_llm_block(
         )
         override = ""
     coding_model = override or user_coding_model or MINDS_FREE_MODEL
+    if coding_model in zdr_blocked:
+        # No model ZDR allows is known; MindsHub will refuse this one.
+        logger.warning("[producer] no ZDR-allowed coding model for org %s; using blocked %s", org_id, coding_model)
     if coding_model:
         block["coding_model"] = coding_model
     return block

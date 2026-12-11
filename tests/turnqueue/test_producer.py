@@ -1915,6 +1915,26 @@ def test_a_stale_list_under_zdr_skips_a_resolved_free_model_and_a_blocked_overri
     assert "org-zdr" in caplog.text
 
 
+def test_a_zdr_org_with_no_allowed_model_warns_and_mints_on_the_free_model(caplog):
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+    from cowork.common.settings.user_settings import UserSettings
+
+    # Every listed model is blocked, so there is no ZDR-allowed pick.
+    user_settings = UserSettings(
+        coding_provider=Provider.ANTHROPIC, coding_model="claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: True, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL, "kimi"]),
+    )
+    blocked = prod.turn_zdr_blocked(user_settings, "org-zdr")
+    coding_model = prod.turn_coding_model(user_settings, "org-zdr", blocked)
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="")
+    with caplog.at_level(logging.WARNING, logger=prod.logger.name):
+        block = prod._build_llm_block("k", settings, coding_model, blocked, org_id="org-zdr")
+    assert coding_model is None
+    assert block["coding_model"] == MINDS_FREE_MODEL
+    assert "no ZDR-allowed coding model for org org-zdr" in caplog.text
+
+
 def test_turn_zdr_blocked_adds_the_free_model_when_the_orgs_zdr_is_on():
     import time
 
