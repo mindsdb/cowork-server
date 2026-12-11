@@ -33,9 +33,8 @@ REDACTED_HINT = (
     "Cowork hides that command because it carries a credential; rerun the command in the foreground without the "
     "credential and cite that call"
 )
-TOOL_USE_ID_HINT = "cite the Bash call's tool use id"
-FINISHED_CALL_HINT = "cite a Bash call that ran to the end and passed"
-LATE_CALL_HINT = "rerun the command and cite that call"
+FINISHED_CALL_HINT = "cite a command that ran to the end and passed"
+LATE_CALL_HINT = "rerun the command and cite it"
 ITEM_ID_HINT = "cite the exact command you ran"
 COMMAND_TEXT_HINT = "cite the command exactly as it ran, including any cd prefix"
 LAST_RUN_FAILED_HINT = "the last run of this command failed; cite it after a run that passes"
@@ -79,23 +78,46 @@ def _ran_in_background(*, data: dict) -> bool:
     return isinstance(response, dict) and bool(response.get("backgroundTaskId"))
 
 
+def _newest_run(*, db: Session, calls: Select, tool_name: str, command: str) -> FactoryEventRow | None:
+    """The newest of ``calls`` that ran ``command`` exactly, as the event stores it."""
+    return db.exec(calls.where(
+        col(FactoryEventRow.data)["tool_name"].as_string() == tool_name,
+        col(FactoryEventRow.data)[("input", "command")].as_string() == command,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def _hook_call_refusal(*, data: dict, newest_run: bool) -> EvidenceMissing | None:
+    """Why a Claude Code Bash call can't stand, or None. A cited command is its newest run, and a failed one asks
+    for a passing run."""
+    if data.get("interrupted"):
+        return EvidenceMissing(FINISHED_CALL_HINT)
+    if data.get("success") is not True:
+        return EvidenceMissing(LAST_RUN_FAILED_HINT if newest_run else FINISHED_CALL_HINT)
+    if any(data.get(flag) for flag in _LATE_FLAGS):
+        return EvidenceMissing(LATE_CALL_HINT)
+    if _ran_in_background(data=data):
+        return EvidenceMissing(FOREGROUND_HINT)
+    return None
+
+
 def find_evidence(*, db: Session, harness: str, session_events: Select, evidence: str) -> Evidence | EvidenceMissing:
     """The caller's own successful foreground command among ``session_events``, its launch's events, that
     ``evidence`` names.
 
-    Claude Code cites the Bash call's tool use id. Codex cites the exact
-    command, and the newest run of that command stands only if it exited 0.
-    Either command must keep its own exit code (``can_hide_a_failure``).
+    Either harness cites the exact command, and the newest run of that
+    command stands only if it passed: Codex's must have exited 0, and Claude
+    Code's must have run to the end in the foreground before the turn ended.
+    Claude Code may cite the Bash call's tool use id instead, though its
+    model never sees one. Either command must keep its own exit code
+    (``can_hide_a_failure``).
     """
     calls = session_events.where(FactoryEventRow.kind == "tool.used", FactoryEventRow.source == _SOURCES.get(harness))
     if harness == "codex_engine":
+        # The engine stores the command without the shell wrapper it ran in.
         wanted = unwrapped_command(evidence)
         if displayable_tool_command(wanted) is None:
             return EvidenceMissing(REDACTED_HINT)
-        row = db.exec(calls.where(
-            col(FactoryEventRow.data)["tool_name"].as_string() == "command",
-            col(FactoryEventRow.data)[("input", "command")].as_string() == wanted,
-        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+        row = _newest_run(db=db, calls=calls, tool_name="command", command=wanted)
         if row is None:
             cited_an_id = db.exec(calls.where(
                 col(FactoryEventRow.data)["tool_use_id"].as_string() == evidence).limit(1)).first() is not None
@@ -104,17 +126,23 @@ def find_evidence(*, db: Session, harness: str, session_events: Select, evidence
             return EvidenceMissing(LAST_RUN_FAILED_HINT)
         command = wanted
     else:
-        row = db.exec(calls.where(FactoryEventRow.source_event_id == evidence).limit(1)).first()
-        if row is None or row.data.get("tool_name") != "Bash":
-            return EvidenceMissing(TOOL_USE_ID_HINT)
-        data = row.data
-        if data.get("success") is not True or data.get("interrupted"):
-            return EvidenceMissing(FINISHED_CALL_HINT)
-        if any(data.get(flag) for flag in _LATE_FLAGS):
-            return EvidenceMissing(LATE_CALL_HINT)
-        if _ran_in_background(data=data):
-            return EvidenceMissing(FOREGROUND_HINT)
-        tool_input = data.get("input")
+        by_id = db.exec(calls.where(FactoryEventRow.source_event_id == evidence).limit(1)).first()
+        if by_id is not None:
+            if by_id.data.get("tool_name") != "Bash":
+                return EvidenceMissing(COMMAND_TEXT_HINT)
+            row = by_id
+        else:
+            # The hook stores the command as Claude Code ran it, so only the surrounding space is dropped.
+            wanted = evidence.strip()
+            if displayable_tool_command(wanted) is None:
+                return EvidenceMissing(REDACTED_HINT)
+            row = _newest_run(db=db, calls=calls, tool_name="Bash", command=wanted)
+            if row is None:
+                return EvidenceMissing(COMMAND_TEXT_HINT)
+        refusal = _hook_call_refusal(data=row.data, newest_run=by_id is None)
+        if refusal is not None:
+            return refusal
+        tool_input = row.data.get("input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
         if displayable_tool_command(command) is None:
             return EvidenceMissing(REDACTED_HINT)

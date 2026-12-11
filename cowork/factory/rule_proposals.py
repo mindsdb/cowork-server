@@ -60,7 +60,7 @@ class RuleProposalInput(BaseModel):
         "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path."))
     evidence: str | None = Field(default=None, max_length=8192, description=(
         "Repository scope only: the foreground call that established the fact, a simple command or one chained only "
-        "with &&. Claude Code: the Bash tool use id. Codex: the exact command you ran, including any cd prefix."))
+        "with &&: the exact command you ran, including any cd prefix."))
 
     @field_validator("text", "replaces")
     @classmethod

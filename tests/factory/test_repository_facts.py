@@ -269,15 +269,14 @@ async def test_a_repository_is_named_by_its_path_or_host_and_path(agent):
         assert (await propose(client, token, evidence="toolu_1", repo=repo))["state"] == "pending"
 
 
-#: Each Claude Code call that can't stand as evidence, with the hint its refusal carries.
+#: Each Claude Code call, cited by its tool use id, that can't stand as evidence, with the hint its refusal carries.
 CLAUDE_REFUSALS = {
-    "unknown_id": hints.TOOL_USE_ID_HINT,
-    "command_text": hints.TOOL_USE_ID_HINT,
-    "another_session": hints.TOOL_USE_ID_HINT,
-    "earlier_launch": hints.TOOL_USE_ID_HINT,
-    "otel_only": hints.TOOL_USE_ID_HINT,
-    "not_a_tool_call": hints.TOOL_USE_ID_HINT,
-    "file_read": hints.TOOL_USE_ID_HINT,
+    "unknown_id": hints.COMMAND_TEXT_HINT,
+    "another_session": hints.COMMAND_TEXT_HINT,
+    "earlier_launch": hints.COMMAND_TEXT_HINT,
+    "otel_only": hints.COMMAND_TEXT_HINT,
+    "not_a_tool_call": hints.COMMAND_TEXT_HINT,
+    "file_read": hints.COMMAND_TEXT_HINT,
     "failed": hints.FINISHED_CALL_HINT,
     "interrupted": hints.FINISHED_CALL_HINT,
     "after_turn_end": hints.LATE_CALL_HINT,
@@ -296,9 +295,6 @@ async def test_claude_evidence_refusals(agent, case, memory_on):
     boundary(scope, start=True)
     evidence = "toolu_x"
     match case:
-        case "command_text":
-            bash(scope, "toolu_x")
-            evidence = "uv sync --locked"
         case "another_session":
             bash(scope, "toolu_x", session_id="another")
         case "earlier_launch":
@@ -339,6 +335,82 @@ async def test_claude_evidence_refusals(agent, case, memory_on):
     assert read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks == []
 
 
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_claude_code_cites_the_command_its_newest_run_passed(agent, memory_on, handoff_held):
+    # Claude Code's model never sees a tool use id, so it cites the command it ran.
+    scope, token, client = agent
+    boundary(scope, start=True)
+    bash(scope, "toolu_1", success=False)
+    newest = bash(scope, "toolu_2", command="cd web && uv sync --locked")
+    bash(scope, "toolu_3")
+    pending = await propose(client, token, evidence="  cd web && uv sync --locked\n")
+    assert pending["state"] == "pending"
+    boundary(scope, start=False)
+    item, = _card(scope).rules
+    assert (item.command, item.evidence_seq) == ("cd web && uv sync --locked", newest.seq)
+    assert (await _answer(pending["ask_id"], "save")).status_code == 200
+    with read_transaction(db_uri=scope.db_uri) as db:
+        source = db.get_one(MemoryRepositoryFact, ("repo:" + SERVER, fact_id(FACT)))
+    assert (source.tool_use_id, source.source, source.command) == ("toolu_2", "hook", "cd web && uv sync --locked")
+
+
+#: Each Claude Code command, cited by its text, that can't stand as evidence, with the hint its refusal carries.
+CLAUDE_COMMAND_REFUSALS = {
+    "never_ran": hints.COMMAND_TEXT_HINT,
+    "without_its_cd_prefix": hints.COMMAND_TEXT_HINT,
+    "another_session": hints.COMMAND_TEXT_HINT,
+    "earlier_launch": hints.COMMAND_TEXT_HINT,
+    "otel_only": hints.COMMAND_TEXT_HINT,
+    "passed_then_failed": hints.LAST_RUN_FAILED_HINT,
+    "interrupted": hints.FINISHED_CALL_HINT,
+    "after_turn_end": hints.LATE_CALL_HINT,
+    "run_in_background": hints.FOREGROUND_HINT,
+    "redacted_evidence": hints.REDACTED_HINT,
+    "redacted_marker": hints.REDACTED_HINT,
+}
+
+
+@pytest.mark.parametrize("case", CLAUDE_COMMAND_REFUSALS)
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_claude_command_refusals(agent, case, memory_on):
+    scope, token, client = agent
+    boundary(scope, start=True)
+    evidence = "uv sync --locked"
+    match case:
+        case "never_ran":
+            bash(scope, "toolu_x", command="uv sync")
+        case "without_its_cd_prefix":
+            bash(scope, "toolu_x", command="cd web && uv sync --locked")
+        case "another_session":
+            bash(scope, "toolu_x", session_id="another")
+        case "earlier_launch":
+            bash(scope, "toolu_x")
+            scope, token = _agent(db_uri=scope.db_uri, project_id=scope.project_id, work_item_id=scope.work_item_id,
+                                  harness=scope.harness)
+            boundary(scope, start=True, index=2)
+        case "otel_only":
+            bash(scope, "toolu_x", source="otel")
+        case "passed_then_failed":
+            bash(scope, "toolu_x")
+            bash(scope, "toolu_y", success=False)
+        case "interrupted":
+            bash(scope, "toolu_x", interrupted=True)
+        case "after_turn_end":
+            bash(scope, "toolu_x", after_turn_end=True)
+        case "run_in_background":
+            bash(scope, "toolu_x")
+            bash(scope, "toolu_y", extra_input={"run_in_background": True})
+        case "redacted_evidence":
+            # The hook stored the call redacted; citing it in full is refused before any lookup.
+            evidence = "curl -u admin:hunter2 https://example.test"
+            bash(scope, "toolu_x", command=REDACTED)
+        case "redacted_marker":
+            evidence = REDACTED
+            bash(scope, "toolu_x", command=REDACTED)
+    assert await propose(client, token, evidence=evidence) == f"evidence_not_found: {CLAUDE_COMMAND_REFUSALS[case]}"
+    assert _outcomes(scope) == ["evidence_not_found"]
+
+
 #: Text shlex can't split: a heredoc with an apostrophe in a comment. It holds no credential.
 UNSPLITTABLE = "uv run python - <<'EOF'\n# Check the parser's output\nimport app\nEOF"
 
@@ -355,13 +427,16 @@ UNSPLITTABLE = "uv run python - <<'EOF'\n# Check the parser's output\nimport app
     ("uv sync --locked\ntrue", False),
     (UNSPLITTABLE, False),
 ])
+@pytest.mark.parametrize("cite", ["command", "tool_use_id"])
 @pytest.mark.parametrize("agent", ["claude_code", "codex_engine"], indirect=True)
-async def test_evidence_must_keep_its_own_exit_code(agent, command, passes, memory_on):
+async def test_evidence_must_keep_its_own_exit_code(agent, cite, command, passes, memory_on):
     scope, token, client = agent
+    if scope.harness == "codex_engine" and cite == "tool_use_id":
+        pytest.skip("Codex cites only the command")
     boundary(scope, start=True)
     if scope.harness == "claude_code":
         bash(scope, "toolu_x", command=command)
-        evidence = "toolu_x"
+        evidence = "toolu_x" if cite == "tool_use_id" else command
     else:
         engine_command(scope, "x", command=command)
         evidence = command
