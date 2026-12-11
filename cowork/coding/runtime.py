@@ -107,12 +107,15 @@ class RuntimeManager:
                 # A runtime that closed itself leaves its token behind.
                 capability_tokens.revoke_session(session_id=session.id)
         zdr_on = False
+        resume_id = session.engine_session_id
         if existing is not None:
             # Read outside the manager lock; a running terminal keeps the runtime, as MindsHub drops the search anyway.
             if self.terminal_is_running(session.id) or not _zdr_known_on(credentials):
                 return existing
             # Codex resumes the thread from engine_session_id, so the task keeps its history.
+            # Resume the old runtime's own thread: the task may not have saved it yet (a first /goal).
             zdr_on = True
+            resume_id = existing.session_id or resume_id
             self.close_locked(session.id)
 
         engine = self._registry.get(session.engine_id)
@@ -148,7 +151,7 @@ class RuntimeManager:
                     inference_api_key=inference_token,
                 ),
                 credentials=credentials,
-                existing_session_id=session.engine_session_id,
+                existing_session_id=resume_id,
                 approval_handler=lambda method, params: self._approval_request(session.id, method, params),
             )
         except BaseException:

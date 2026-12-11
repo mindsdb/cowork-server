@@ -7,6 +7,7 @@ from pydantic import SecretStr
 
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.user_settings import Provider, UserSettings
+from cowork.db.scoped import LOCAL_SCOPE
 
 
 @pytest.fixture
@@ -38,14 +39,12 @@ def _settings():
 def test_code_mode_engines_get_the_turn_key(pinned):
     from cowork.api.v1.endpoints import coding
 
-    from cowork.db.scoped import LOCAL_SCOPE
-
     assert coding._credentials(_settings(), LOCAL_SCOPE).minds_api_key == "mdb_turn_a"
 
 
 def test_code_mode_credentials_name_the_callers_org_and_user(pinned):
     from cowork.api.v1.endpoints import coding
-    from cowork.db.scoped import LOCAL_SCOPE, TenantScope
+    from cowork.db.scoped import TenantScope
 
     credentials = coding._credentials(_settings(), TenantScope(org_mode=True, org_id="org-a", user_id="user-a"))
     assert (credentials.org_id, credentials.user_id) == ("org-a", "user-a")
