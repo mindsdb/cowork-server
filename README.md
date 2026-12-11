@@ -1041,9 +1041,9 @@ stays legal: a `minds-cloud` probe then goes to the vendor host, and an
 `openai-compatible` one answers `missing base URL`, which is what it did before this
 guard. A key the caller supplied may go anywhere, since nothing stored is at risk.
 On a self-hosted server (`COWORK_DEPLOYMENT_KIND=self-hosted`) a `minds-cloud` stored
-key has one host, the operator's `MINDS_URL`: saved cards and the default host don't
-count. A probe that omits the URL goes there, and without `MINDS_URL` it answers
-`missing MindsHub URL: set MINDS_URL` and sends nothing.
+key has one host, the operator's `MINDS_URL` (or a stored `minds_url`): saved cards and
+the default host don't count. A probe that omits the URL goes there, and without either
+it answers `missing MindsHub URL: set MINDS_URL` and sends nothing.
 
 A refused provider comes back `fail` with its reason and is never pinged, rather
 than failing the whole request. Callers send every configured provider in one call,
