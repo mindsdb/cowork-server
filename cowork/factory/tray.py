@@ -39,17 +39,9 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
-from cowork.factory.contract import (
-    TRAY_DRAIN_MARGIN_SECONDS,
-    TRAY_SENDING_TIMEOUT_SECONDS,
-)
+from cowork.factory.contract import TRAY_DRAIN_MARGIN_SECONDS, TRAY_SENDING_TIMEOUT_SECONDS
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.library import (
-    LibraryError,
-    OutsideCheck,
-    check_page_file,
-    owned_page,
-)
+from cowork.factory.library import LibraryError, OutsideCheck, check_page_file, owned_page
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.models import (
     FactoryEventRow,
@@ -61,10 +53,7 @@ from cowork.factory.models import (
     LibraryTraySendRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import (
-    agent_names,
-    last_launch_state_in_transaction,
-)
+from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,

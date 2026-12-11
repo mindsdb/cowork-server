@@ -11,13 +11,7 @@ from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.event_stream import append_event
 from cowork.factory.stop_commands import request_stops
 from cowork.factory.tray_message import prompt_digest
-from tests.factory.test_claude_hook_integration import (
-    launch,
-    payload,
-    post,
-    register,
-    rows,
-)
+from tests.factory.test_claude_hook_integration import launch, payload, post, register, rows
 from tests.factory.test_factory_hooks_transport import sidecar  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Unix desktop socket")

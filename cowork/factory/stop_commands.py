@@ -7,11 +7,7 @@ from uuid import uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
-from cowork.factory.contract import (
-    STOP_SESSION_ID_MAX_CHARS,
-    TRAY_RECENT_PROMPTS,
-    StopHow,
-)
+from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     STREAM_SOURCES,
