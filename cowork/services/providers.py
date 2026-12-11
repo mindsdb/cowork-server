@@ -988,6 +988,27 @@ def cached_org_model_catalog(*, org_id: str, user_id: str) -> MindsModelListing 
     return cached_minds_models(_org_catalog_url(), tenant_key=org_id, user_id=user_id)
 
 
+def router_model_ids(settings: UserSettings, *, org_id: str | None = None, user_id: str | None = None) -> frozenset[str]:
+    """The router ids (``auto``): the stored list plus the cached listing's ``kind: "router"`` rows.
+
+    The cached listing is the org member's with ``org_id`` and ``user_id``, else the
+    desktop's, fetched with the key turns bill with. Never raises.
+    """
+    routers = settings._minds_router_ids()
+    try:
+        if org_id and user_id:
+            listing = cached_org_model_catalog(org_id=org_id, user_id=user_id)
+        else:
+            from cowork.common.settings.user_settings import Provider, inference_api_key_str
+
+            key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
+            listing = cached_minds_models(settings.minds_url, api_key=key) if key else None
+    except Exception:
+        logger.debug("router ids: cached listing unreadable", exc_info=True)
+        listing = None
+    return routers | frozenset(listing.router_models) if listing is not None else routers
+
+
 async def fetch_org_model_catalog(
     *, org_id: str, user_id: str, bearer_token: str, refresh: bool = False
 ) -> MindsModelListing:
@@ -2148,7 +2169,7 @@ def build_llm_client(
     if settings is None:
         settings = get_user_settings()
     same_coding_provider = settings.resolved_coding_provider == settings.resolved_planning_provider
-    routers = settings._minds_router_ids()
+    routers = router_model_ids(settings)
     planning_model = model_override or settings.resolved_planning_model
     # A router override (`auto`) is for planning only; coding and summaries keep their own models.
     spread_override = model_override if model_override not in routers else None

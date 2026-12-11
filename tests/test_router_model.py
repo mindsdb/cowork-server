@@ -500,3 +500,26 @@ def test_an_org_router_fetch_failure_keeps_the_router_and_the_restriction(org, s
     assert json.loads(b.minds_router_models) == [AUTO]
     assert b.resolved_planning_model == AUTO
     assert json.loads(org["load"](MEMBER_A).minds_model_restricted) == [AUTO]
+
+
+# ── Quick edit ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("model, coding", [(AUTO, AIR), ("sonnet", "sonnet")])
+def test_a_hosted_quick_edit_keeps_the_router_out_of_the_coding_role(monkeypatch, model, coding):
+    from cowork.db.scoped import TenantScope
+    from cowork.services import quick_edit
+    from cowork.turnqueue import producer
+
+    async def mint(**kw):
+        return {"api_key": "mk", "base_url": "https://api.mindshub.ai/v1", "coding_model": AIR}
+
+    monkeypatch.setattr(producer, "mint_llm_block", mint)
+    settings = _minds(planning_model=AIR)
+    scope = TenantScope(org_mode=True, org_id="org", user_id="u")
+
+    backend = asyncio.run(quick_edit._minted_backend(
+        scope, settings, None, quick_edit.NO_DECISIONS, model=model,
+    ))
+
+    assert (backend.llm.planning_model, backend.llm.coding_model) == (model, coding)
