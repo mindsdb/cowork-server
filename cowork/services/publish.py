@@ -1961,9 +1961,11 @@ def _send_link_title(
     try:
         from anton.publisher import set_title
 
+        # Runs holding the publication owner and the artifact lock: bound it.
+        extra = {"timeout": 10} if "timeout" in inspect.signature(set_title).parameters else {}
         set_title(
             report_id, title, artifact_key=artifact_key, api_key=api_key,
-            publish_url=publish_url, ssl_verify=ssl_verify,
+            publish_url=publish_url, ssl_verify=ssl_verify, **extra,
         )
     except Exception:
         logger.warning("Could not update the link title after a publish", exc_info=True)
@@ -2197,14 +2199,20 @@ def publish_artifact(
 
         # The artifact's name, sent once and compared after the upload: a
         # rename while a long upload runs is sent right after it.
-        title_root = artifact_root(publish_target, artifacts_base)
-        sent_title = (
-            artifact_link_title(title_root, published_dir, published_key, artifacts_base)
-            if title_root is not None
-            and is_mindshub_publish_url(publish_url)
-            and "title" in inspect.signature(publish).parameters
-            else None
-        )
+        title_root = None
+        sent_title = None
+        try:
+            title_root = artifact_root(publish_target, artifacts_base)
+            if (
+                title_root is not None
+                and is_mindshub_publish_url(publish_url)
+                and "title" in inspect.signature(publish).parameters
+            ):
+                sent_title = artifact_link_title(title_root, published_dir, published_key, artifacts_base)
+        except Exception:
+            # The title is optional: a failed lookup must not fail the publish.
+            logger.warning("Could not read the artifact's link title", exc_info=True)
+            sent_title = None
         datasource_vault = None
         if is_fullstack:
             if not canonical_artifact_key:

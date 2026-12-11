@@ -288,36 +288,162 @@ async def test_sync_link_title_releases_its_lock_and_revokes_its_key(tmp_path, m
     assert artifact_locks.acquire(base, folder.name, ttl_s=5) is True
 
 
-async def test_a_timed_out_sync_frees_its_lock_and_key_once_the_thread_is_done(tmp_path, monkeypatch):
+async def test_an_abandoned_sync_frees_its_lock_and_key_once_the_thread_is_done(tmp_path, monkeypatch):
+    import threading
+
     folder, base = _artifact(tmp_path)
     _publish_entry(folder)
+    started, release = threading.Event(), threading.Event()
     revoked = []
 
-    def slow(*_a, **_kw):
-        import time
-        time.sleep(0.5)
+    def blocking(*_a, **_kw):
+        started.set()
+        assert release.wait(10)
         return {}
 
-    monkeypatch.setattr("anton.publisher.set_title", slow, raising=False)
+    monkeypatch.setattr("anton.publisher.set_title", blocking, raising=False)
 
     class _Key:
         async def revoke(self):
             revoked.append(True)
 
     credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
-    result = await rename.sync_link_title(
-        LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=True, budget_s=0.05,
-    )
+    # A generous budget keeps preparation from consuming it; the caller
+    # abandons the thread once it is known to run (the deadline path hands off
+    # the same way).
+    task = asyncio.ensure_future(rename.sync_link_title(
+        LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=True, budget_s=60.0,
+    ))
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
-    assert result == "failed"
-    from cowork.services import artifact_locks
-    # The thread still runs: its lock and key stay.
-    assert revoked == []
-    assert artifact_locks.acquire(base, folder.name, ttl_s=5) is False
+        from cowork.services import artifact_locks
+        # The thread still runs: its lock and key stay.
+        assert revoked == []
+        assert artifact_locks.acquire(base, folder.name, ttl_s=5) is False
+    finally:
+        release.set()
     # Once it is done, both go (not only at the lock's TTL).
-    await asyncio.sleep(0.8)
+    for _ in range(500):
+        if revoked:
+            break
+        await asyncio.sleep(0.01)
     assert revoked == [True]
-    assert artifact_locks.acquire(base, folder.name, ttl_s=5) is True
+    for _ in range(500):
+        if artifact_locks.acquire(base, folder.name, ttl_s=5):
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("the lock was not released")
+
+
+async def test_a_failing_lock_release_still_revokes_the_key_of_an_abandoned_sync(tmp_path, monkeypatch):
+    import threading
+
+    folder, _base = _artifact(tmp_path)
+    _publish_entry(folder)
+    started, release = threading.Event(), threading.Event()
+    revoked = []
+
+    def blocking(*_a, **_kw):
+        started.set()
+        assert release.wait(10)
+        return {}
+
+    async def failing_release(*_a, **_kw):
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr("anton.publisher.set_title", blocking, raising=False)
+
+    class _Key:
+        async def revoke(self):
+            revoked.append(True)
+
+    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+    task = asyncio.ensure_future(rename.sync_link_title(
+        LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=True, budget_s=60.0,
+    ))
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        monkeypatch.setattr(rename, "_release_lock", failing_release)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    for _ in range(500):
+        if revoked:
+            break
+        await asyncio.sleep(0.01)
+    assert revoked == [True]
+
+
+async def test_turn_sync_keeps_preparation_inside_the_budget(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    revoked = []
+
+    class _Key:
+        async def revoke(self):
+            revoked.append(True)
+
+    async def slow_credential(_scope):
+        await asyncio.sleep(5)
+        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+
+    async def offered(_scope):
+        return True
+
+    monkeypatch.setattr(rename, "publish_credential", slow_credential)
+    monkeypatch.setattr(rename, "title_route_offered", offered)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await rename.sync_turn_link_titles(
+        base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.2,
+    )
+    assert loop.time() - started < 2.0
+    assert revoked == []  # no credential was handed out yet
+
+
+async def test_turn_sync_revokes_its_key_when_the_budget_runs_out_in_the_loop(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    revoked = []
+
+    class _Key:
+        async def revoke(self):
+            revoked.append(True)
+
+    async def credential(_scope):
+        return rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+
+    async def offered(_scope):
+        return True
+
+    async def slow_sync(*_a, **_kw):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(rename, "publish_credential", credential)
+    monkeypatch.setattr(rename, "title_route_offered", offered)
+    monkeypatch.setattr(rename, "sync_link_title", slow_sync)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await rename.sync_turn_link_titles(
+        base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.2,
+    )
+    assert loop.time() - started < 2.0
+    assert revoked == [True]
 
 
 def test_sync_never_sends_a_report_id_the_service_could_not_have_issued(tmp_path, monkeypatch):

@@ -109,6 +109,37 @@ def test_a_rename_during_the_publish_is_sent_right_after(artifact, monkeypatch):
     assert titles == [("rid-1", "Renamed meanwhile")]
 
 
+def test_a_failing_title_lookup_does_not_fail_the_publish(artifact, monkeypatch):
+    folder, base = artifact
+    calls = _capture(monkeypatch)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("lookup failed")
+
+    monkeypatch.setattr("cowork.services.artifact_rename.artifact_link_title", boom)
+    result = p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
+    assert result["url"] == "https://view.example/r/1"
+    assert calls[0]["title"] is None
+
+
+def test_a_failing_title_send_does_not_fail_the_publish(artifact, monkeypatch):
+    folder, base = artifact
+
+    def renaming_publish(file_path, *, title=None, **kw):
+        meta = json.loads((folder / "metadata.json").read_text())
+        meta["name"] = "Renamed meanwhile"
+        (folder / "metadata.json").write_text(json.dumps(meta))
+        return {"view_url": "https://view.example/r/1", "report_id": "rid-1", "md5": "m"}
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("title route down")
+
+    monkeypatch.setattr("anton.publisher.publish", renaming_publish)
+    monkeypatch.setattr("anton.publisher.set_title", boom, raising=False)
+    result = p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
+    assert result["url"] == "https://view.example/r/1"
+
+
 def test_a_doc_is_published_under_its_name(tmp_path, monkeypatch):
     base = tmp_path / "org-1" / "proj" / ".anton" / "artifacts"
     folder = base / "plan"
