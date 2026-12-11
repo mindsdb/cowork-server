@@ -63,14 +63,23 @@ _registry_lock = threading.Lock()
 
 
 def refresh_watch_targets(*, db_uri: str, path: Path | None = None) -> None:
-    """Wake the store watcher after a folder, page, or memory tier becomes available."""
+    """Wake the store watcher after a folder, page, or memory tier becomes
+    available. A page's file outside the store's Library folder, in a
+    project's own folder, is never watched here, so it wakes the watcher only
+    while the watcher has yet to register its page."""
     with _registry_lock:
         watcher = _active.get(db_uri)
         if watcher is None:
             return
-        if path is None or (path.parent.parent.name not in watcher.stops and (
+        if path is None:
+            watcher.refresh.set()
+        elif not path.is_relative_to(watcher.root):
+            if path not in watcher.pages:
+                watcher.refresh.set()
+        elif path.parent.parent.name not in watcher.stops and (
             path not in watcher.pages or path.parent not in watcher.roots
-        )):
+        ):
+            # In the store's Library folder, a page's file is <project id>/<kind>/<name>.
             watcher.refresh.set()
 
 
@@ -90,6 +99,8 @@ class LibraryWatcher:
         self.recover_legacy_memory = True
         self.done = threading.Event()
         self.pages: dict[Path, str] = {}
+        #: The project of each page in ``pages``, read from the page record.
+        self.page_projects: dict[Path, str] = {}
         self.slots: dict[Path, tuple[str, str]] = {}
         self.owners: dict[str, str] = {}
         self.stops: dict[str, WatcherStopStatus] = {}
@@ -129,7 +140,8 @@ class LibraryWatcher:
         recover_memory_change_asks(db_uri=self.db_uri, include_legacy=self.recover_legacy_memory)
         if factory_owner_user_id():
             self.recover_legacy_memory = False
-        pages = page_watch_targets(db_uri=self.db_uri)
+        targets = page_watch_targets(db_uri=self.db_uri)
+        pages = {path: target.page_id for path, target in targets.items()}
         slots = memory_watch_targets(db_uri=self.db_uri)
         with read_transaction(db_uri=self.db_uri) as db:
             rows = db.exec(select(LibraryPageRow.project_id, LibraryPageRow.owner_user_id).distinct()).all()
@@ -142,6 +154,7 @@ class LibraryWatcher:
                     owners.setdefault(project, owner)
         self.owners = owners
         self.pages, self.slots = pages, slots
+        self.page_projects = {path: target.project_id for path, target in targets.items()}
         tiers = {path.parent: project for path, (project, _) in slots.items()}
         live_tiers = {folder for folder, key in tiers.items() if memory_tier_exists(directory=folder, project_key=key)}
         self.tiers = tiers
@@ -155,7 +168,11 @@ class LibraryWatcher:
                 folder = self.root / project / kind
                 if self._page_folder_exists(folder=folder):
                     page_folders.add(folder)
-        self.missing_page_folders = {path.parent for path in pages if path.parent.parent.name not in self.stops} - page_folders
+        # Only the store's Library folder holds the page folders watched here.
+        self.missing_page_folders = {
+            path.parent for path, target in targets.items()
+            if target.project_id not in self.stops and path.is_relative_to(self.root)
+        } - page_folders
         return page_folders, live_tiers
 
     def _stop_large_projects(self) -> None:
@@ -247,7 +264,7 @@ class LibraryWatcher:
         from cowork.factory.memory_watch import check_memory_slot
 
         page = self.pages.get(path)
-        if page is not None and path.parent.parent.name in self.stops:
+        if page is not None and self.page_projects.get(path) in self.stops:
             page = None
         try:
             if path in self.slots:

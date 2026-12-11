@@ -413,3 +413,70 @@ def test_configured_library_and_adopted_project_may_have_a_backslash(watched_hom
     watcher._process(changes={(library_watcher.Change.modified, str(path)), (library_watcher.Change.added, str(slot))})
     assert len(_versions(home=home, page_id=page)) == 2
     assert home.rows(sql="SELECT slot,version FROM factory_memory_slot_versions") == [("rules", 1)]
+
+
+def test_discovery_reads_each_pages_project_and_leaves_a_projects_own_folder_out_of_the_stores_watch(
+    watched_home, factory_work_item_project, tmp_path,
+):
+    import shutil
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from cowork.factory.models import FactoryProjectLibraryFolder
+    from cowork.factory.write_path import write_transaction
+
+    home = watched_home
+    own = tmp_path / "Team notes"
+    own.mkdir()
+    with write_transaction(db_uri=home.db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(factory_work_item_project), owner_user_id="owner", folder=str(own),
+            saved_at=datetime.now(UTC),
+        ))
+    store_page, store_path = _page(home=home)
+    own_page, _ = _page(home=home, project=factory_work_item_project)
+    ((relative,),) = home.rows(sql="SELECT path FROM library_pages WHERE page_id=?", parameters=(own_page,))
+    own_path = own / relative
+    assert own_path.read_text() == "original"
+    # A page folder gone from the user's folder is the user's to restore, not one the store's watch waits for.
+    shutil.rmtree(own_path.parent)
+
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    page_folders, _ = watcher._discover()
+
+    assert watcher.pages == {store_path: store_page, own_path: own_page}
+    assert watcher.page_projects == {store_path: "alpha", own_path: factory_work_item_project}
+    assert page_folders == {store_path.parent}
+    assert watcher.missing_page_folders == set()
+
+
+def test_a_publish_into_a_projects_own_folder_wakes_the_store_watch_only_for_a_page_it_does_not_know(
+    watched_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """The store's watch never watches a project's own folder, so a publish
+    there wakes it only to read a page it has yet to register."""
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from cowork.factory.models import FactoryProjectLibraryFolder
+    from cowork.factory.write_path import write_transaction
+
+    home = watched_home
+    own = tmp_path / "Team notes"
+    own.mkdir()
+    with write_transaction(db_uri=home.db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(factory_work_item_project), owner_user_id="owner", folder=str(own),
+            saved_at=datetime.now(UTC),
+        ))
+    own_page, _ = _page(home=home, project=factory_work_item_project)
+    ((relative,),) = home.rows(sql="SELECT path FROM library_pages WHERE page_id=?", parameters=(own_page,))
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    monkeypatch.setitem(library_watcher._active, home.db_uri, watcher)
+    assert watcher.pages[own / relative] == own_page
+
+    watcher.refresh.clear()
+    library_watcher.refresh_watch_targets(db_uri=home.db_uri, path=own / relative)
+    assert not watcher.refresh.is_set()
+    library_watcher.refresh_watch_targets(db_uri=home.db_uri, path=own / "findings" / "new.md")
+    assert watcher.refresh.is_set()

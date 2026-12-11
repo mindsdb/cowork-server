@@ -259,9 +259,9 @@ def test_the_start_check_skips_a_page_in_the_trash_without_reading_its_file(fact
     read = library._read_page_file
     names = []
 
-    def recorded(*, directory, file):
-        names.append(file.name)
-        return read(directory=directory, file=file)
+    def recorded(*, location):
+        names.append(location.name)
+        return read(location=location)
 
     monkeypatch.setattr(library, "_read_page_file", recorded)
     capture_outside_edits(db_uri=factory_home.db_uri)
@@ -274,9 +274,9 @@ def test_the_start_check_leaves_a_page_moved_to_the_trash_while_it_ran(factory_h
     _file(factory_home=factory_home, page_id=clock_test).write_bytes(b"edited outside Cowork")
     read = library._read_page_file
 
-    def trashed_during_the_read(*, directory, file):
+    def trashed_during_the_read(*, location):
         _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(0))
-        return read(directory=directory, file=file)
+        return read(location=location)
 
     monkeypatch.setattr(library, "_read_page_file", trashed_during_the_read)
     capture_outside_edits(db_uri=factory_home.db_uri)
@@ -290,8 +290,8 @@ def test_the_file_check_answers_missing_for_a_page_in_the_trash_without_reading_
     _trash(library_api=library_api, page_id=clock_test)
     names = []
 
-    def recorded(*, directory, file):
-        names.append(file.name)
+    def recorded(*, location):
+        names.append(location.name)
         return b"three"
 
     monkeypatch.setattr(library, "_read_page_file", recorded)

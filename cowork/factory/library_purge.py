@@ -5,13 +5,19 @@ import logging
 import re
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select
 
 from cowork.common.paths import PinnedDir, dir_fsync, dir_scandir, dir_unlink
-from cowork.factory.library import _library_directory, _page_file, _page_folder, _sqlite_busy, _warn_and_go_on
+from cowork.factory.library import (
+    PageLocation,
+    PageLocationError,
+    _location,
+    _page_folder,
+    _sqlite_busy,
+    _warn_and_go_on,
+)
 from cowork.factory.library_contracts import TRASH_RETENTION
 from cowork.factory.models import LibraryPageRow, MemorySlotVersion, PageBlobRow, PageVersionRow
 from cowork.factory.notifier import notifier_for
@@ -59,7 +65,7 @@ def _sync_folder(*, folder: PinnedDir, page_id: str) -> None:
         )
 
 
-def _remove_page_file(*, directory: Path, page: LibraryPageRow) -> None:
+def _remove_page_file(*, location: PageLocation, page_id: str) -> None:
     """Unlink the page's file, and any temporary copy a crashed publish left
     beside it, through the pinned folder and following no link. Then sync the
     folder, so the unlinks are durable before the rows go.
@@ -68,31 +74,45 @@ def _remove_page_file(*, directory: Path, page: LibraryPageRow) -> None:
     Any other error raises, so the page stays in the Trash for the next
     purge: a link on the way to the file is refused, not read as gone.
     """
-    file = _page_file(page=page)
-    copy = _leftover_copy(name=file.name)
+    copy = _leftover_copy(name=location.name)
     try:
-        with _page_folder(directory=directory, file=file, create=False) as folder:
+        with _page_folder(folder=location.folder, create=False) as folder:
             with dir_scandir(folder) as entries:
                 copies = [entry.name for entry in entries if copy.fullmatch(entry.name)]
-            for name in (file.name, *copies):
+            for name in (location.name, *copies):
                 _unlink_unless_gone(folder=folder, name=name)
             # A file already gone may be an earlier purge's unlink that wasn't durable yet.
-            _sync_folder(folder=folder, page_id=page.page_id)
+            _sync_folder(folder=folder, page_id=page_id)
     except FileNotFoundError:
         # A folder on the way isn't there, so nothing of the page is left in it.
         pass
 
 
-def _purge_page(*, session: Session, directory: Path, page_id: str, now: datetime) -> bool:
+def _purge_page(*, session: Session, db_uri: str, page_id: str, now: datetime) -> bool:
     """Purge one page under the writer lock: its file first, then its versions,
     its row and each of its blobs that no other version names. A crash before
     the commit leaves the page in the Trash with its file gone, and the next
-    purge finishes it. Returns whether the page was purged."""
+    purge finishes it. Returns whether the page was purged.
+
+    The page's file is placed by the Library folders read under the same lock,
+    so a project's own folder saved since the purge listed its pages counts.
+    A page whose stored path no Library folder holds, such as a page listed
+    from the own folder of a project since deleted, goes with its file left
+    where it is: Cowork can't reach that file, and it never deletes a file it
+    can't place."""
     page = session.get(LibraryPageRow, page_id)
     if page is None or page.trashed_at is None or page.trashed_at >= now - TRASH_RETENTION:
         return False
     digests = set(session.exec(select(PageVersionRow.sha256).where(PageVersionRow.page_id == page_id)).all())
-    _remove_page_file(directory=directory, page=page)
+    try:
+        location = _location(session=session, db_uri=db_uri, page=page)
+    except PageLocationError:
+        logger.warning(
+            "Purging a Library page whose file no Library folder holds, so its file stays",
+            extra={"event": "factory_library_purge_unplaced", "page_id": page_id},
+        )
+    else:
+        _remove_page_file(location=location, page_id=page_id)
     session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == page_id))
     session.delete(page)
     # Delete the versions before the blobs they name, so the blob check below sees them gone.
@@ -120,7 +140,6 @@ def purge_trash_at_start(*, db_uri: str) -> None:
     pages it left and stops, so a busy store never holds up the start. The
     hourly check picks those pages up.
     """
-    directory = _library_directory(db_uri=db_uri)
     now = datetime.now(UTC)
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
@@ -129,7 +148,7 @@ def purge_trash_at_start(*, db_uri: str) -> None:
             with _leave_for_the_next_purge(page_id=page_id):
                 try:
                     with writer.begin():
-                        _purge_page(session=writer, directory=directory, page_id=page_id, now=now)
+                        _purge_page(session=writer, db_uri=db_uri, page_id=page_id, now=now)
                 except OperationalError as error:
                     if not _sqlite_busy(error=error):
                         raise
@@ -143,7 +162,6 @@ def purge_trash_at_start(*, db_uri: str) -> None:
 def purge_trash(*, db_uri: str, now: datetime | None = None) -> int:
     """Purge every page due while the sidecar runs, and tell an open Library,
     even when a later page's purge raises. Returns how many pages went."""
-    directory = _library_directory(db_uri=db_uri)
     now = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as session:
         due = _due_page_ids(session=session, now=now)
@@ -152,7 +170,7 @@ def purge_trash(*, db_uri: str, now: datetime | None = None) -> int:
         for page_id in due:
             with _leave_for_the_next_purge(page_id=page_id):
                 with write_transaction(db_uri=db_uri) as session:
-                    removed = _purge_page(session=session, directory=directory, page_id=page_id, now=now)
+                    removed = _purge_page(session=session, db_uri=db_uri, page_id=page_id, now=now)
                 if removed:
                     purged += 1
     finally:

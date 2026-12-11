@@ -763,12 +763,12 @@ class AskBroker:
             page_id = row.page_id if row is not None and _from_page(row=row) and row.state == "open" else None
         if page_id is None:
             return
-        from cowork.factory.library import check_page_file
+        from cowork.factory.library import PageLocationError, check_page_file
 
         try:
             check_page_file(db_uri=self.db_uri, page_id=page_id)
-        except OSError:
-            # The answer's own check refuses a file it can't read, with its reason.
+        except (OSError, PageLocationError):
+            # The answer's own check refuses a file it can't read or place, with its reason.
             logger.warning("Could not check a page question's file before its answer", extra={
                 "event": "operation_failed", "operation": "check_page_file",
             })

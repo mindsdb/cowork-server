@@ -1,8 +1,10 @@
 """Serve the image files a Library page's Markdown names, read-only.
 
 A page names an image by a path relative to its project's Library folder,
-``<library dir>/<project id>/``, the same coordinates as the page row's own
-``path``. The read selects only the page row, never the page's file, so it
+the same coordinates as the page row's own ``path``: the project's own
+Library folder when it has one, else ``<library dir>/<project id>/``
+(``cowork.factory.library.LibraryRoots.project_folder``). The read selects
+only the page row and the project's folder row, never the page's file, so it
 starts no outside-change check and writes nothing. The file is read through
 the pinned no-follow walk the artifact drafts use, and it is served only as
 the image type its own bytes say it is.
@@ -17,9 +19,8 @@ from pydantic import BaseModel
 
 from cowork.factory.library import (
     LibraryError,
-    _library_directory,
-    _page_file,
-    _project_folder,
+    _page_folder,
+    library_roots,
     owned_page,
 )
 from cowork.factory.write_path import read_transaction
@@ -203,13 +204,11 @@ def read_page_image(
         page = owned_page(
             session=session, owner_user_id=owner_user_id, page_id=page_id
         )
-        project_id = _page_file(page=page).project_id
+        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(
+            project_id=page.project_id
+        )
     try:
-        with _project_folder(
-            directory=_library_directory(db_uri=db_uri),
-            project_id=project_id,
-            create=False,
-        ) as folder:
+        with _page_folder(folder=project_folder, create=False) as folder:
             data = read_artifact_file_entry(
                 folder=folder,
                 parts=parts,

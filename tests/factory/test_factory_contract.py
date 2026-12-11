@@ -29,6 +29,13 @@ def test_the_mirrored_values():
     assert PAGE_ID_PATTERN == r"^pg_[0-9a-f]{32}$"
     assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
     assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
+    assert contract.LIBRARY_FOLDER_FILE_LIMIT == 10_000
+    assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 200_000
+    assert get_args(contract.LibraryFolderRefusal) == (
+        "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
+        "library_folder_project_folder", "library_folder_in_use", "library_folder_too_large",
+        "library_folder_file_exists", "library_folder_already_set",
+    )
     assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
     assert contract.SESSION_CLOSE_CHECK_PATH == "/api/v1/factory/sessions/{session_id}/close-check"

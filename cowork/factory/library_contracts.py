@@ -1,6 +1,7 @@
 """The persistent Library records and their desktop read projections."""
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal, Self, get_args
@@ -37,10 +38,45 @@ DELETABLE_KINDS = ANALYSIS_KINDS | {"answer", "source"}
 TRASH_RETENTION = timedelta(days=30)
 
 
+#: The most characters of a title ``initial_path`` keeps in a file name.
+_SLUG_MAX_CHARS = 80
+
+
 def initial_path(*, title: str, kind: str, day: date, page_id: str) -> str:
     """The head's path, relative to the project folder and fixed when the page is created."""
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:80].rstrip("-") or "page"
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:_SLUG_MAX_CHARS].rstrip("-") or "page"
     return f"{kind}/{day}-{slug}-{page_id}.md"
+
+
+#: Exactly the paths ``initial_path`` makes: a kind's folder, then the day in
+#: ASCII digits, a slug of lowercase letters and digits joined by single
+#: hyphens, and the page id. ``\d`` would also match any other script's digits.
+_CREATED_PATH = re.compile(
+    rf"(?:{'|'.join(map(re.escape, PAGE_KINDS))})/[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-"
+    r"(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)-(?P<page_id>pg_[0-9a-f]{32})\.md"
+)
+
+
+def created_page_id(*, path: str) -> str | None:
+    """The page id in a path ``initial_path`` makes, or None for any other
+    path. A file at such a path in a project's own Library folder is one
+    Cowork created; a person's own file names no page id."""
+    match = _CREATED_PATH.fullmatch(path)
+    if match is None or len(match["slug"]) > _SLUG_MAX_CHARS:
+        return None
+    return match["page_id"]
+
+
+def path_key(*, path: str) -> str:
+    """The key two spellings of one file's path share: each part case-folded
+    and in one Unicode normalization. macOS's APFS compares names case- and
+    normalization-insensitively, so ``Findings/x.md`` and ``findings/x.md``,
+    or a name in NFC and the same name in NFD, open the same file there.
+    Each part is decomposed before it is folded and composed after, since
+    folding a composed character can leave it decomposed."""
+    return "/".join(
+        unicodedata.normalize("NFC", unicodedata.normalize("NFD", part).casefold()) for part in path.split("/")
+    )
 
 
 def description_markdown(*, title: str, urls: Iterable[str]) -> str:

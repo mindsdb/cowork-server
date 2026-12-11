@@ -152,6 +152,41 @@ GUIDANCE_MAX_BYTES = 48_000
 #: Mirrored in the desktop Library contract.
 LIBRARY_WATCH_ENTRY_LIMIT = 10_000
 
+#: Maximum Markdown files, at any depth, in a project's own Library folder. A
+#: folder that holds more is refused at Save, and a listing that finds more
+#: lists no new file. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something else: the
+#: direct entries of the folders the watcher watches.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_FOLDER_FILE_LIMIT = 10_000
+
+#: Maximum entries of any kind a walk of a project's own Library folder visits
+#: before it stops, so a folder that holds a large code tree can't hold up a
+#: Save or a start.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 200_000
+
+#: Why a project's Library folder was not saved. A refusal leaves the
+#: project's Library as it was.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderRefusal = Literal[
+    # The picked folder isn't there, or isn't a folder.
+    "library_folder_not_found",
+    # The picked folder is a link.
+    "library_folder_link",
+    # The picked folder is Cowork's data folder, a folder inside it, or a folder that holds it.
+    "library_folder_data_folder",
+    # The picked folder is the folder the project's chats run in, which a session may write.
+    "library_folder_project_folder",
+    # Another project uses the picked folder, a folder inside it, or a folder that holds it.
+    "library_folder_in_use",
+    # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files.
+    "library_folder_too_large",
+    # The picked folder already holds a different file at an earlier page's path, which the refusal names.
+    "library_folder_file_exists",
+    # The project already has a Library folder, which can't be changed or cleared.
+    "library_folder_already_set",
+]
+
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
 

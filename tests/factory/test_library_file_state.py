@@ -225,9 +225,11 @@ def test_watcher_registration_uses_only_listed_page_records(factory_home, page, 
         pytest.fail("The watcher index read a file")
 
     monkeypatch.setattr(library, "_read_page_file", no_content)
-    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {first: page}
+    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {first: library.WatchedPage(page, "alpha")}
     library.restore_trashed_page(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=second)
-    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {first: page, other: second}
+    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {
+        first: library.WatchedPage(page, "alpha"), other: library.WatchedPage(second, "alpha"),
+    }
 
 
 def test_restore_file_that_cannot_write_refuses_and_leaves_the_file_missing(factory_home, page, library_api, monkeypatch):
@@ -382,9 +384,9 @@ def test_a_list_opens_each_kind_folder_once_and_checks_each_name_in_it(two_folde
     folders, names = [], []
     page_folder, lstat = library._page_folder, library.dir_lstat
 
-    def counted_folder(*, directory, file, create):
-        folders.append(file.kind)
-        return page_folder(directory=directory, file=file, create=create)
+    def counted_folder(*, folder, create):
+        folders.append(folder.names[-1])
+        return page_folder(folder=folder, create=create)
 
     def counted_lstat(folder, name):
         names.append(name)
@@ -406,10 +408,10 @@ def test_a_list_leaves_the_pages_it_cannot_check_unchecked_with_one_warning(two_
     page_folder, lstat = library._page_folder, library.dir_lstat
     refused_name = two_folders[plan].name
 
-    def unreachable_findings(*, directory, file, create):
-        if file.kind == "findings":
+    def unreachable_findings(*, folder, create):
+        if folder.names[-1] == "findings":
             raise PermissionError(errno.EACCES, "the folder is locked")
-        return page_folder(directory=directory, file=file, create=create)
+        return page_folder(folder=folder, create=create)
 
     def refused_lstat(folder, name):
         if name == refused_name:

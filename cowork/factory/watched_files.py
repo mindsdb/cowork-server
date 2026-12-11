@@ -62,19 +62,24 @@ def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextM
 
 
 @contextmanager
-def named_folder(*, base: Path, parts: tuple[str, ...], create: bool = False, host_root: bool = False) -> Iterator[PinnedDir]:
+def named_folder(
+    *, base: Path, parts: tuple[str, ...], create: bool = False, host_root: bool = False, fixed: int = 0,
+) -> Iterator[PinnedDir]:
+    """Open ``base`` following links, then each of ``parts`` below it, following
+    none. With ``create``, a missing part is made, except the first ``fixed``
+    parts, which must already exist."""
     _check_parts(parts=parts, host_root=host_root)
     if os.name == "nt":
         from cowork.factory.windows_hunk_file import hold_workspace_directory
 
         folder = base.joinpath(*parts)
-        with hold_workspace_directory(path=folder, create_below=base if create else None):
+        with hold_workspace_directory(path=folder, create_below=base.joinpath(*parts[:fixed]) if create else None):
             yield PinnedDir(None, folder)
         return
     with ExitStack() as stack:
         current = stack.enter_context(pinned_dir(base))
-        for name in parts:
-            if create:
+        for index, name in enumerate(parts):
+            if create and index >= fixed:
                 try:
                     dir_mkdir(current, name)
                 except FileExistsError:

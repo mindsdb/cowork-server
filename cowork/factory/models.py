@@ -1099,6 +1099,31 @@ class FactoryInterventionRecordRow(FactoryModel, table=True):
     source: str
 
 
+class FactoryProjectLibraryFolder(FactoryModel, table=True):
+    """The folder a Project names as its Library folder, such as a git
+    repository of notes the user keeps. Each of the project's pages has its
+    file at its own path in that folder (``cowork.factory.library.library_roots``).
+    A project with no row keeps its pages in the store's Library folder."""
+
+    __tablename__ = "factory_project_library_folders"
+
+    project_id: UUID = Field(primary_key=True)
+    owner_user_id: str
+    #: The folder's absolute path.
+    folder: str = Field(max_length=4096)
+    saved_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a listing last found more Markdown files than ``LIBRARY_FOLDER_FILE_LIMIT``; None while under it.
+    over_limit_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a listing of the folder last ended.
+    listed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+
+
+#: Where a page's file came from. ``cowork``: Cowork wrote it. ``folder``: a
+#: listing found it in the project's own Library folder, and Cowork never
+#: deletes or moves it.
+PageFileOrigin = Literal["cowork", "folder"]
+
+
 class LibraryPageRow(FactoryModel, table=True):
     __tablename__ = "library_pages"
     __table_args__ = (
@@ -1108,6 +1133,8 @@ class LibraryPageRow(FactoryModel, table=True):
         sa.Index("ix_library_trashed", "trashed_at"),
         sa.Index("ix_library_reminder_due", sa.text("json_extract(remind_later, '$.until')"),
                  sqlite_where=sa.text("remind_later IS NOT NULL AND trashed_at IS NULL")),
+        # Not partial: a page in the Trash keeps its key, so the file it leaves behind never lists again.
+        sa.Index("ux_library_pages_project_path_key", "project_id", "path_key", unique=True),
     )
 
     page_id: str = Field(primary_key=True)
@@ -1115,7 +1142,13 @@ class LibraryPageRow(FactoryModel, table=True):
     project_id: str
     kind: str
     title: str
+    #: The file's path in the project's Library folder, in the spelling the file has on disk.
     path: str
+    #: ``cowork.factory.library_contracts.path_key`` of ``path``, the key two spellings of one file share on APFS.
+    path_key: str
+    file_origin: PageFileOrigin = Field(  # type: ignore[call-overload]
+        default="cowork", sa_type=sa.String, sa_column_kwargs={"server_default": "cowork"},
+    )
     writer_session_id: str | None
     writer_flow_agent: str | None
     work_item_id: str | None
@@ -1132,6 +1165,19 @@ class LibraryPageRow(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=UTCDateTime)
     #: When the user moved the page to the Trash; None while it is listed.
     trashed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class LibraryUnlistedFile(FactoryModel, table=True):
+    """A file in a project's own Library folder whose listed page was purged.
+    The file stays where it is, and the listing never lists it again."""
+
+    __tablename__ = "library_unlisted_files"
+
+    project_id: str = Field(primary_key=True)
+    #: ``cowork.factory.library_contracts.path_key`` of ``path``.
+    path_key: str = Field(primary_key=True)
+    path: str
+    unlisted_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
 class LibraryActionKey(FactoryModel, table=True):

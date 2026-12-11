@@ -1,0 +1,779 @@
+"""A project's own Library folder: where its pages' files live, which files
+Cowork may write there, and the helpers the folder's listing and its first
+copy build on."""
+
+import errno
+import logging
+import os
+import stat
+import sys
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import col, delete
+
+from cowork.factory import library
+from cowork.factory.library import LibraryError, LibraryRoots, PageLocationError
+from cowork.factory.library_contracts import (
+    PAGE_KINDS, TRASH_RETENTION, PageActor, created_page_id, initial_path, path_key,
+)
+from cowork.factory.library_files import PageImage, read_page_image
+from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, PageVersionRow
+from cowork.factory.write_path import read_transaction, write_transaction
+
+OWNER = "owner"
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links and permission bits on POSIX")
+#: A file a person keeps in the folder: in a nested folder whose name holds a
+#: space, under a name in NFD, as git on macOS can write it.
+LISTED = "reports/Q4 review/Re\u0301sume\u0301.md"
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(64)
+
+
+@dataclass(frozen=True)
+class OwnFolder:
+    """A project whose Library folder is a folder of the user's own."""
+
+    project_id: str
+    folder: Path
+
+
+def _set_folder(*, db_uri: str, project_id: str, folder: Path) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(project_id), owner_user_id=OWNER, folder=str(folder), saved_at=datetime.now(UTC),
+        ))
+
+
+@pytest.fixture
+def own_folder(factory_home, factory_work_item_project, tmp_path) -> OwnFolder:
+    folder = tmp_path / "Team notes"
+    folder.mkdir()
+    _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=folder)
+    return OwnFolder(project_id=factory_work_item_project, folder=folder)
+
+
+def _store_page(*, db_uri: str, project_id: str, kind: str = "findings", body: bytes | None = None) -> str:
+    """Store a page as the sidecar stores a kind no agent writes, and publish its file."""
+    at = datetime.now(UTC)
+    with write_transaction(db_uri=db_uri) as session:
+        page = library._new_page(
+            owner_user_id=OWNER, project_id=project_id, work_item_id=None, title=f"A {kind} page", kind=kind, at=at,
+        )
+        library._save_version(
+            session=session, page=page, body=body if body is not None else f"# {kind}\n".encode(),
+            actor=PageActor(kind="user", id=OWNER), base_version=None, at=at,
+        )
+        page_id = page.page_id
+    library.publish_pending_page(db_uri=db_uri, page_id=page_id)
+    return page_id
+
+
+def _save(*, db_uri: str, page_id: str, body: bytes) -> None:
+    """Save the user's next version of a page and publish it."""
+    at = datetime.now(UTC)
+    with write_transaction(db_uri=db_uri) as session:
+        page = session.get(LibraryPageRow, page_id)
+        library._save_version(
+            session=session, page=page, body=body, actor=PageActor(kind="user", id=OWNER),
+            base_version=page.head_version, at=at,
+        )
+    library.publish_pending_page(db_uri=db_uri, page_id=page_id)
+
+
+def _row(*, db_uri: str, page_id: str) -> LibraryPageRow:
+    with read_transaction(db_uri=db_uri) as session:
+        return session.get(LibraryPageRow, page_id)
+
+
+def _list_file(
+    *, db_uri: str, project_id: str, path: str, body: bytes, kind: str = "source",
+    changed_at: datetime = datetime(2026, 12, 4, 9, 30, tzinfo=UTC),
+) -> str:
+    with write_transaction(db_uri=db_uri) as session:
+        return library.list_folder_file_in_transaction(
+            session=session, owner_user_id=OWNER, project_id=project_id, path=path, kind=kind, title="Listed",
+            body=body, changed_at=changed_at, at=datetime.now(UTC),
+        ).page_id
+
+
+def _put(*, folder: Path, path: str, body: bytes) -> Path:
+    file = folder / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(body)
+    return file
+
+
+def _identity(*, file: Path) -> tuple[int, int, int, bytes]:
+    """What a rewrite changes even when it writes the same bytes: the inode, the mode and the change time."""
+    info = os.lstat(file)
+    return info.st_ino, info.st_mode, info.st_mtime_ns, file.read_bytes()
+
+
+def _versions(*, factory_home, page_id: str) -> list[tuple]:
+    return factory_home.rows(
+        sql="SELECT version, json_extract(actor, '$.kind'), json_extract(actor, '$.id') FROM page_versions "
+        "WHERE page_id = ? ORDER BY version",
+        parameters=(page_id,),
+    )
+
+
+def _umask() -> int:
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return mask
+
+
+def test_a_page_of_every_kind_lands_in_the_projects_own_folder_and_the_store_gets_nothing(factory_home, own_folder):
+    pages = {
+        kind: _store_page(db_uri=factory_home.db_uri, project_id=own_folder.project_id, kind=kind)
+        for kind in PAGE_KINDS
+    }
+
+    for kind, page_id in pages.items():
+        path = _row(db_uri=factory_home.db_uri, page_id=page_id).path
+        assert path.startswith(f"{kind}/") and created_page_id(path=path) == page_id
+        assert (own_folder.folder / path).read_bytes() == f"# {kind}\n".encode()
+    assert sorted(child.name for child in own_folder.folder.iterdir()) == sorted(PAGE_KINDS)
+    assert not (factory_home.home / "library").exists()
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE pending_version IS NOT NULL") == [(0,)]
+
+
+def test_a_project_with_no_folder_keeps_the_stores_layout_and_private_files(
+    factory_home, own_folder, add_factory_project,
+):
+    other = add_factory_project(name="beta")
+    for project_id in (other, "alpha"):
+        page_id = _store_page(db_uri=factory_home.db_uri, project_id=project_id)
+        path = _row(db_uri=factory_home.db_uri, page_id=page_id).path
+        file = factory_home.home / "library" / project_id / path
+        assert file.read_bytes() == b"# findings\n"
+        if os.name == "posix":
+            assert stat.S_IMODE(file.stat().st_mode) == 0o600
+    assert list(own_folder.folder.iterdir()) == []
+
+
+def test_a_listed_file_is_never_rewritten_by_a_list_a_start_or_a_check(factory_home, own_folder):
+    body = "# R\u00e9sum\u00e9\n\nWhat we learned.\n".encode()
+    file = _put(folder=own_folder.folder, path=LISTED, body=body)
+    file.chmod(0o640)
+    before = _identity(file=file)
+    changed_at = datetime.fromtimestamp(file.stat().st_mtime, UTC)
+
+    page_id = _list_file(
+        db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=body, changed_at=changed_at,
+    )
+
+    page = _row(db_uri=factory_home.db_uri, page_id=page_id)
+    assert (page.path, page.path_key, page.file_origin, page.kind) == (LISTED, path_key(path=LISTED), "folder", "source")
+    assert (page.head_version, page.pending_version, page.writer_session_id, page.work_item_id) == (1, None, None, None)
+    assert page.read_at is not None
+    assert page.created_at == page.updated_at == changed_at
+    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "user", OWNER)]
+    listed = library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
+    assert [(item.page_id, item.path, item.file_missing, item.file_link) for item in listed] == [
+        (page_id, LISTED, False, False),
+    ]
+    library.recover_pending_pages(db_uri=factory_home.db_uri)
+    library.capture_outside_edits(db_uri=factory_home.db_uri)
+    assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "unchanged"
+    assert _identity(file=file) == before
+    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "user", OWNER)]
+
+
+def test_a_listed_page_that_kept_its_pending_marker_would_have_its_file_rewritten(factory_home, own_folder):
+    """The test above rests on the listing clearing the page's marker: with
+    the marker left, the next list renames a new file over the listed one."""
+    body = b"# Notes\n"
+    file = _put(folder=own_folder.folder, path=LISTED, body=body)
+    page_id = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=body)
+    before = _identity(file=file)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        page = session.get(LibraryPageRow, page_id)
+        page.pending_version = page.head_version
+        session.add(page)
+
+    library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
+
+    assert file.read_bytes() == body
+    assert os.lstat(file).st_ino != before[0]
+
+
+def test_a_list_names_a_missing_listed_file_and_watches_each_file_at_its_own_path(factory_home, own_folder):
+    kept = _put(folder=own_folder.folder, path=LISTED, body=b"kept")
+    gone = _put(folder=own_folder.folder, path="archive/old.md", body=b"gone")
+    kept_id = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=b"kept")
+    gone_id = _list_file(
+        db_uri=factory_home.db_uri, project_id=own_folder.project_id, path="archive/old.md", body=b"gone",
+    )
+    gone.unlink()
+
+    listed = library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
+
+    assert {item.page_id: item.file_missing for item in listed} == {kept_id: False, gone_id: True}
+    assert library.page_watch_targets(db_uri=factory_home.db_uri) == {
+        kept: library.WatchedPage(kept_id, own_folder.project_id),
+        gone: library.WatchedPage(gone_id, own_folder.project_id),
+    }
+
+
+@pytest.mark.parametrize("path", [
+    pytest.param("../outside.md", id="parent"),
+    pytest.param("notes/../../outside.md", id="parent-inside"),
+    pytest.param("/etc/outside.md", id="absolute"),
+    pytest.param(".obsidian/workspace.md", id="hidden-folder"),
+    pytest.param("notes/.draft.md", id="hidden-file"),
+    pytest.param("notes/./x.md", id="dot"),
+    pytest.param("notes//x.md", id="empty-part"),
+    pytest.param("notes/", id="trailing-separator"),
+    pytest.param("", id="empty"),
+    pytest.param("notes/x.txt", id="not-markdown"),
+    pytest.param("notes\\x.md", id="backslash"),
+    pytest.param("notes/x\0.md", id="nul"),
+    pytest.param("a/" * 64 + "x.md", id="too-deep"),
+])
+def test_the_resolver_refuses_a_path_a_projects_folder_cannot_hold(tmp_path, path):
+    project_id = uuid4()
+    roots = LibraryRoots(store=tmp_path / "library", folders={project_id: tmp_path / "notes"})
+    page = LibraryPageRow(page_id="pg_x", project_id=str(project_id), kind="source", path=path)
+
+    with pytest.raises(PageLocationError):
+        roots.location(page=page)
+
+
+def test_the_resolver_places_a_page_by_its_projects_folder(tmp_path):
+    own, other = uuid4(), uuid4()
+    roots = LibraryRoots(store=tmp_path / "library", folders={own: tmp_path / "notes"})
+
+    def location(*, project_id: str, path: str, kind: str = "findings") -> Path:
+        return roots.location(page=LibraryPageRow(page_id="pg_x", project_id=project_id, kind=kind, path=path)).path()
+
+    assert location(project_id=str(own), path="a/b c/Notes.MD") == tmp_path / "notes" / "a" / "b c" / "Notes.MD"
+    assert location(project_id=str(own), path="findings/x.md") == tmp_path / "notes" / "findings" / "x.md"
+    assert location(project_id=str(other), path="findings/x.md") == (
+        tmp_path / "library" / str(other) / "findings" / "x.md"
+    )
+    assert location(project_id="alpha", path="findings/x.md") == tmp_path / "library" / "alpha" / "findings" / "x.md"
+    # The store's layout still takes exactly <kind>/<name>.
+    for path, kind in (("a/b/x.md", "findings"), ("plan/x.md", "findings"), ("findings/x.md", "folder")):
+        with pytest.raises(PageLocationError):
+            location(project_id=str(other), path=path, kind=kind)
+    relative = LibraryRoots(store=tmp_path / "library", folders={own: Path("notes")})
+    with pytest.raises(PageLocationError):
+        relative.location(page=LibraryPageRow(page_id="pg_x", project_id=str(own), kind="source", path="x.md"))
+
+
+@POSIX_ONLY
+def test_a_link_on_the_way_to_a_listed_file_is_never_followed(factory_home, own_folder):
+    real = _put(folder=own_folder.folder, path="real/x.md", body=b"their words")
+    (own_folder.folder / "linked").symlink_to(own_folder.folder / "real")
+    page_id = _list_file(
+        db_uri=factory_home.db_uri, project_id=own_folder.project_id, path="linked/x.md", body=b"their words",
+    )
+
+    assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "link"
+    _save(db_uri=factory_home.db_uri, page_id=page_id, body=b"a save")
+    with pytest.raises(LibraryError) as refused:
+        library.restore_page_file(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, confirmed=True)
+
+    assert refused.value.code == "page_file_unwritable"
+    assert real.read_bytes() == b"their words"
+    assert sorted(path.name for path in (own_folder.folder / "real").iterdir()) == ["x.md"]
+
+
+@POSIX_ONLY
+def test_a_library_folder_that_is_a_link_is_never_followed(factory_home, factory_work_item_project, tmp_path):
+    real = tmp_path / "real notes"
+    real.mkdir()
+    linked = tmp_path / "linked notes"
+    linked.symlink_to(real)
+    _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=linked)
+
+    page_id = _store_page(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+
+    assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "link"
+    assert list(real.iterdir()) == []
+    assert not (factory_home.home / "library").exists()
+
+
+@pytest.mark.parametrize("parent_kept", [False, True], ids=["parent-gone", "folder-gone"])
+def test_cowork_never_makes_a_projects_own_folder_or_the_folders_above_it(
+    factory_home, factory_work_item_project, tmp_path, caplog, parent_kept,
+):
+    """A folder the user moved or renamed after picking it stays gone: a
+    publish waits, Restore file refuses and the copy fails, and none of them
+    makes the folder or a folder above it."""
+    moved = tmp_path / "moved"
+    folder = moved / "Team notes"
+    if parent_kept:
+        moved.mkdir()
+    _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=folder)
+
+    def left() -> list[str]:
+        """What is at and below where the user's folder's parent was."""
+        if not moved.exists():
+            return []
+        return sorted(str(path.relative_to(tmp_path)) for path in (moved, *moved.rglob("*")))
+
+    with caplog.at_level(logging.WARNING, logger=library.__name__):
+        page_id = _store_page(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    assert [record.event for record in caplog.records if record.name == library.__name__] == [
+        "factory_library_publish_pending",
+    ]
+    assert _row(db_uri=factory_home.db_uri, page_id=page_id).pending_version == 1
+    assert left() == (["moved"] if parent_kept else [])
+
+    with pytest.raises(LibraryError) as refused:
+        library.restore_page_file(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, confirmed=True)
+    assert refused.value.code == "page_file_unwritable"
+    assert left() == (["moved"] if parent_kept else [])
+
+    with pytest.raises(FileNotFoundError):
+        _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+    assert left() == (["moved"] if parent_kept else [])
+    assert not (factory_home.home / "library").exists()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o600])
+def test_a_publish_onto_a_file_in_the_folder_keeps_its_permission_bits(factory_home, own_folder, mode):
+    page_id = _store_page(db_uri=factory_home.db_uri, project_id=own_folder.project_id, body=b"one")
+    file = own_folder.folder / _row(db_uri=factory_home.db_uri, page_id=page_id).path
+    # A new file takes the bits a new file there gets, not the store's private ones.
+    assert stat.S_IMODE(file.stat().st_mode) == 0o666 & ~_umask()
+    file.chmod(mode)
+    inode = file.stat().st_ino
+
+    _save(db_uri=factory_home.db_uri, page_id=page_id, body=b"two")
+
+    assert file.read_bytes() == b"two"
+    assert file.stat().st_ino != inode
+    assert stat.S_IMODE(file.stat().st_mode) == mode
+
+
+@pytest.fixture
+def earlier_pages(factory_home, factory_work_item_project, monkeypatch) -> dict[str, bytes]:
+    """The pages a project held before it had a folder of its own, by path,
+    with each one's head: a finding, a work item's note, a source in the
+    Trash, and a plan whose last write never reached its file."""
+    db_uri = factory_home.db_uri
+    project_id = factory_work_item_project
+    finding = _store_page(db_uri=db_uri, project_id=project_id, kind="findings", body=b"finding v1")
+    _save(db_uri=db_uri, page_id=finding, body=b"finding v2")
+    _store_page(db_uri=db_uri, project_id=project_id, kind="note", body=b"the description")
+    trashed = _store_page(db_uri=db_uri, project_id=project_id, kind="source", body=b"a source")
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=trashed)
+    plan = _store_page(db_uri=db_uri, project_id=project_id, kind="plan", body=b"plan v1")
+    with monkeypatch.context() as patch:
+        patch.setattr(library, "_publish_file", _unwritable)
+        _save(db_uri=db_uri, page_id=plan, body=b"plan v2")
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE pending_version IS NOT NULL") == [(1,)]
+    return dict(factory_home.rows(sql=(
+        "SELECT path, body FROM library_pages JOIN page_versions USING (page_id) JOIN page_blobs USING (sha256) "
+        "WHERE version = head_version"
+    )))
+
+
+def _unwritable(**_):
+    raise PermissionError(errno.EACCES, "the folder is read-only")
+
+
+def _copy(*, factory_home, project_id: str, folder: Path) -> int:
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        return library.copy_pages_into_folder_in_transaction(session=session, project_id=project_id, folder=folder)
+
+
+def _tree(*, folder: Path) -> dict[str, bytes | None]:
+    """Every entry below ``folder``, with each file's bytes and None for a folder or a link."""
+    return {
+        str(path.relative_to(folder)): path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        for path in sorted(folder.rglob("*"))
+    }
+
+
+def test_the_copy_puts_each_earlier_pages_head_in_the_new_folder(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path,
+):
+    store = factory_home.home / "library" / factory_work_item_project
+    store_before = _tree(folder=store)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+
+    copied = _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert copied == len(earlier_pages) == 4
+    assert {path: (folder / path).read_bytes() for path in earlier_pages} == earlier_pages
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE pending_version IS NOT NULL") == [(0,)]
+    assert factory_home.rows(sql="SELECT DISTINCT file_origin FROM library_pages") == [("cowork",)]
+    assert _tree(folder=store) == store_before
+    if os.name == "posix":
+        assert {stat.S_IMODE((folder / path).stat().st_mode) for path in earlier_pages} == {0o666 & ~_umask()}
+
+
+def test_the_copy_accepts_a_file_that_already_holds_the_pages_head(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path,
+):
+    folder = tmp_path / "notes"
+    path, body = next(iter(sorted(earlier_pages.items())))
+    done = _put(folder=folder, path=path, body=body)
+    before = _identity(file=done)
+
+    copied = _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert copied == len(earlier_pages) - 1
+    assert _identity(file=done) == before
+    assert {path: (folder / path).read_bytes() for path in earlier_pages} == earlier_pages
+
+
+def _occupy(*, folder: Path, path: str, occupant: str) -> None:
+    target = folder / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if occupant == "different-file":
+        target.write_bytes(b"the user's own words")
+    elif occupant == "folder":
+        target.mkdir()
+    elif occupant == "link":
+        (folder / "elsewhere.md").write_bytes(b"elsewhere")
+        target.symlink_to(folder / "elsewhere.md")
+    elif occupant == "file-for-folder":
+        target.parent.rmdir()
+        target.parent.write_bytes(b"a file where the page's folder goes")
+    else:
+        target.parent.rmdir()
+        (folder / "elsewhere").mkdir()
+        target.parent.symlink_to(folder / "elsewhere")
+
+
+@pytest.mark.parametrize("occupant", [
+    "different-file", "folder",
+    pytest.param("link", marks=POSIX_ONLY), "file-for-folder", pytest.param("link-for-folder", marks=POSIX_ONLY),
+])
+def test_the_copy_refuses_a_folder_that_holds_something_else_at_a_pages_path_and_writes_nothing(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path, occupant,
+):
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    path = sorted(earlier_pages)[-1]
+    _occupy(folder=folder, path=path, occupant=occupant)
+    before = _tree(folder=folder)
+    pending = factory_home.rows(sql="SELECT page_id, pending_version FROM library_pages ORDER BY page_id")
+
+    with pytest.raises(LibraryError) as refused:
+        _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert (refused.value.code, refused.value.details) == ("library_folder_file_exists", {"path": path})
+    assert _tree(folder=folder) == before
+    assert factory_home.rows(sql="SELECT page_id, pending_version FROM library_pages ORDER BY page_id") == pending
+
+
+def test_a_file_that_appears_while_the_copy_writes_refuses_it_and_removes_what_it_wrote(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path, monkeypatch,
+):
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    first, second = sorted(earlier_pages)[:2]
+    write = library.dir_atomic_write
+
+    def raced(pinned, name, **options):
+        if name == Path(second).name:
+            # The user's editor saves a file at the second page's path first.
+            (folder / second).write_bytes(b"saved meanwhile")
+        write(pinned, name, **options)
+
+    monkeypatch.setattr(library, "dir_atomic_write", raced)
+    with pytest.raises(LibraryError) as refused:
+        _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert (refused.value.code, refused.value.details) == ("library_folder_file_exists", {"path": second})
+    assert not (folder / first).exists()
+    assert (folder / second).read_bytes() == b"saved meanwhile"
+    assert [path for path, body in _tree(folder=folder).items() if body is not None] == [second]
+
+
+def test_path_key_folds_case_and_unicode_normalization():
+    assert path_key(path="Findings/Login.md") == path_key(path="findings/login.md") == "findings/login.md"
+    assert path_key(path="notes/R\u00e9sum\u00e9.md") == path_key(path="notes/Re\u0301sume\u0301.md") == "notes/r\u00e9sum\u00e9.md"
+    assert path_key(path="NOTES/RE\u0301SUME\u0301.MD") == "notes/r\u00e9sum\u00e9.md"
+    assert path_key(path="notes/a.md") != path_key(path="notes/b.md")
+    assert path_key(path="a/b.md") != path_key(path="a b.md")
+
+
+def test_a_listing_refuses_a_second_spelling_of_a_path_a_page_or_a_purge_holds(factory_home, own_folder):
+    db_uri, project_id = factory_home.db_uri, own_folder.project_id
+    page_id = _list_file(db_uri=db_uri, project_id=project_id, path="Findings/Login.md", body=b"one")
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    for spelling in ("Findings/Login.md", "findings/login.md", "FINDINGS/LOGIN.md"):
+        with pytest.raises(LibraryError) as refused:
+            _list_file(db_uri=db_uri, project_id=project_id, path=spelling, body=b"two")
+        assert (refused.value.code, refused.value.details) == ("page_path_taken", {"path": spelling})
+
+    unlisted = _list_file(db_uri=db_uri, project_id=project_id, path="notes/R\u00e9sum\u00e9.md", body=b"three")
+    with write_transaction(db_uri=db_uri) as session:
+        # As a purge of the listed page will: record its file, then remove its versions and its row.
+        page = session.get(LibraryPageRow, unlisted)
+        library.record_unlisted_file_in_transaction(session=session, page=page, at=datetime.now(UTC))
+        session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == unlisted))
+        session.delete(page)
+    for spelling in ("notes/R\u00e9sum\u00e9.md", "notes/Re\u0301sume\u0301.md"):
+        with pytest.raises(LibraryError) as refused:
+            _list_file(db_uri=db_uri, project_id=project_id, path=spelling, body=b"four")
+        assert refused.value.code == "page_path_taken"
+    assert factory_home.rows(sql="SELECT project_id, path_key, path FROM library_unlisted_files") == [
+        (project_id, "notes/r\u00e9sum\u00e9.md", "notes/R\u00e9sum\u00e9.md"),
+    ]
+
+
+@pytest.mark.parametrize(("path", "kind", "body", "code"), [
+    pytest.param("notes/x.txt", "source", b"text", "invalid_argument", id="not-markdown"),
+    pytest.param("../x.md", "source", b"text", "invalid_argument", id="outside"),
+    pytest.param("notes/\udcff.md", "source", b"text", "invalid_argument", id="name-not-utf-8"),
+    pytest.param("notes/x.md", "reports", b"text", "invalid_argument", id="unknown-kind"),
+    pytest.param("notes/x.md", "source", b"caf\xe9", "page_file_not_text", id="not-text"),
+    pytest.param("notes/x.md", "source", b"a" * (2 * 1024 * 1024 + 1), "page_file_too_large", id="too-large"),
+])
+def test_a_listing_refuses_what_no_page_keeps(factory_home, own_folder, path, kind, body, code):
+    with pytest.raises(LibraryError) as refused:
+        _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=path, kind=kind, body=body)
+
+    assert refused.value.code == code
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]
+
+
+def test_a_listing_refuses_a_project_with_no_folder_of_its_own(factory_home, factory_work_item_project):
+    for project_id in (factory_work_item_project, "alpha"):
+        with pytest.raises(LibraryError) as refused:
+            _list_file(db_uri=factory_home.db_uri, project_id=project_id, path="notes/x.md", body=b"x")
+        assert refused.value.code == "invalid_argument"
+
+
+def test_the_unique_index_refuses_a_second_page_with_one_path_key(factory_home):
+    at = datetime.now(UTC)
+
+    def page(*, page_id: str, path: str, project_id: str = "alpha") -> LibraryPageRow:
+        return LibraryPageRow(
+            page_id=page_id, owner_user_id=OWNER, project_id=project_id, kind="source", title="Login", path=path,
+            path_key=path_key(path=path), writer_session_id=None, writer_flow_agent=None, work_item_id=None,
+            head_version=0, pending_version=None, created_at=at, updated_at=at,
+        )
+
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(page(page_id="pg_first", path="Findings/Login.md"))
+    with pytest.raises(IntegrityError), write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(page(page_id="pg_second", path="findings/login.md"))
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(page(page_id="pg_other_project", path="findings/login.md", project_id="beta"))
+    assert factory_home.rows(sql="SELECT page_id, file_origin FROM library_pages ORDER BY page_id") == [
+        ("pg_first", "cowork"), ("pg_other_project", "cowork"),
+    ]
+
+
+@pytest.mark.parametrize("title", [
+    "Login flake: the cookie parser throws on an empty Set-Cookie header",
+    "",
+    "???",
+    "R\u00e9sum\u00e9 \u00fcber \u65e5\u672c",
+    "\u0130stanbul \u212a",
+    "x" * 200,
+    "a" + " b" * 60,
+    "  Spaces -- and   dashes --  ",
+])
+def test_created_page_id_reads_every_path_initial_path_makes(title):
+    for kind in PAGE_KINDS:
+        for day in (date(2026, 12, 4), date(999, 1, 2)):
+            page_id = f"pg_{uuid4().hex}"
+            assert created_page_id(path=initial_path(title=title, kind=kind, day=day, page_id=page_id)) == page_id
+
+
+HEX = "0123456789abcdef" * 2
+
+
+@pytest.mark.parametrize("path", [
+    "findings/2026-12-04-login-flake.md",
+    f"reports/2026-12-04-login-flake-pg_{HEX}.md",
+    f"Findings/2026-12-04-login-flake-pg_{HEX}.md",
+    f"findings/2026-12-04-Login-flake-pg_{HEX}.md",
+    f"findings/sub/2026-12-04-login-pg_{HEX}.md",
+    f"2026-12-04-login-pg_{HEX}.md",
+    f"findings/2026-12-04-login-pg_{HEX[:-1]}.md",
+    f"findings/2026-12-04-login-pg_{HEX.upper()}.md",
+    f"findings/2026-12-04-login-pg_{HEX}.MD",
+    f"findings/2026-12-04-login--flake-pg_{HEX}.md",
+    f"findings/2026-12-04--login-pg_{HEX}.md",
+    f"findings/2026-12-04-pg_{HEX}.md",
+    f"findings/2026-12-04-{'a' * 81}-pg_{HEX}.md",
+    f"findings/26-12-04-login-pg_{HEX}.md",
+    f"findings/2026-12-04-login-pg_{HEX}.md.bak",
+    f"findings/2026-12-04-r\u00e9sum\u00e9-pg_{HEX}.md",
+    # Arabic-Indic digits are decimal digits to Python's \d, and initial_path never writes them.
+    f"findings/\u0662\u0660\u0662\u0666-\u0661\u0662-\u0660\u0664-login-pg_{HEX}.md",
+    "README.md",
+])
+def test_created_page_id_reads_no_name_a_person_gives(path):
+    assert created_page_id(path=path) is None
+
+
+def test_an_image_resolves_against_the_projects_own_folder(factory_home, own_folder):
+    _put(folder=own_folder.folder, path="reports/x.md", body=b"![](parser.png)\n")
+    _put(folder=own_folder.folder, path="reports/parser.png", body=PNG)
+    page_id = _list_file(
+        db_uri=factory_home.db_uri, project_id=own_folder.project_id, path="reports/x.md", body=b"![](parser.png)\n",
+    )
+
+    image = read_page_image(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, path="reports/parser.png")
+
+    assert image == PageImage(data=PNG, media_type="image/png")
+    for refused in ("reports/.parser.png", "../Team notes/reports/parser.png", "parser.png"):
+        with pytest.raises(LibraryError) as error:
+            read_page_image(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, path=refused)
+        assert error.value.code == "not_found"
+
+
+@POSIX_ONLY
+def test_an_image_behind_a_link_in_the_projects_own_folder_is_not_served(factory_home, own_folder):
+    _put(folder=own_folder.folder, path="reports/parser.png", body=PNG)
+    (own_folder.folder / "shots").symlink_to(own_folder.folder / "reports")
+    page_id = _list_file(
+        db_uri=factory_home.db_uri, project_id=own_folder.project_id, path="reports/x.md", body=b"x",
+    )
+
+    with pytest.raises(LibraryError) as error:
+        read_page_image(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, path="shots/parser.png")
+
+    assert error.value.code == "not_found"
+
+
+def test_a_page_whose_folder_row_is_gone_never_stops_a_list_a_start_or_the_watcher(
+    factory_home, own_folder, caplog,
+):
+    """A deleted project takes its folder row with it, and its listed pages'
+    nested paths fit no other folder. Each walk leaves those pages out, and
+    an open shows the page from its last version."""
+    _put(folder=own_folder.folder, path=LISTED, body=b"listed")
+    page_id = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=b"listed")
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.delete(session.get(FactoryProjectLibraryFolder, UUID(own_folder.project_id)))
+        # A pending write too, which a list, a start and an open each try to publish.
+        page = session.get(LibraryPageRow, page_id)
+        page.pending_version = page.head_version
+        session.add(page)
+
+    with caplog.at_level(logging.WARNING, logger=library.__name__):
+        listed = library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
+        library.recover_pending_pages(db_uri=factory_home.db_uri)
+        library.capture_outside_edits(db_uri=factory_home.db_uri)
+        detail = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+        targets = library.page_watch_targets(db_uri=factory_home.db_uri)
+
+    assert [(item.page_id, item.file_missing) for item in listed] == [(page_id, False)]
+    assert targets == {}
+    assert (detail.file_state, detail.body_markdown) == ("unreadable", "listed")
+    assert (own_folder.folder / LISTED).read_bytes() == b"listed"
+    events = {record.event for record in caplog.records if record.name == library.__name__}
+    assert events == {
+        "factory_library_list_unplaced", "factory_library_publish_pending", "factory_library_start_check_unplaced",
+        "factory_library_check_failed", "factory_library_watch_unplaced",
+    }
+
+
+def _drop_folder_row(*, db_uri: str, project_id: str) -> None:
+    """Remove the project's folder row, as a delete of the project does."""
+    with write_transaction(db_uri=db_uri) as session:
+        session.delete(session.get(FactoryProjectLibraryFolder, UUID(project_id)))
+
+
+def test_a_page_whose_folder_row_is_gone_refuses_a_save_a_file_restore_an_answer_and_a_send(factory_home, own_folder):
+    """Each path on one page answers its own refusal for a page no Library
+    folder holds, never an error a route turns into a 500."""
+    from cowork.factory.ask_answers import AskError
+    from cowork.factory.ask_broker import get_ask_broker
+    from cowork.factory.tray import TrayError, _check_page_for_a_send
+
+    db_uri = factory_home.db_uri
+    body = b"## Needs your word\n\n- [q1] Ship it?\n"
+    file = _put(folder=own_folder.folder, path=LISTED, body=body)
+    page_id = _list_file(db_uri=db_uri, project_id=own_folder.project_id, path=LISTED, body=body, kind="findings")
+    ((ask_id,),) = factory_home.rows(
+        sql="SELECT ask_id FROM asks WHERE page_id = ? AND state = 'open'", parameters=(page_id,),
+    )
+    _drop_folder_row(db_uri=db_uri, project_id=own_folder.project_id)
+
+    with pytest.raises(LibraryError) as refused:
+        library.restore_page_version(
+            db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, version=1, base_version=1, restore_id=str(uuid4()),
+        )
+    assert refused.value.code == "page_file_unreadable"
+    with pytest.raises(LibraryError) as refused:
+        library.restore_page_file(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, confirmed=True)
+    assert refused.value.code == "page_file_unwritable"
+    with pytest.raises(AskError) as refused_answer:
+        get_ask_broker(db_uri=db_uri).answer(
+            ask_id=ask_id, body={"answers": [{"index": 0, "values": [], "text": "Yes."}]},
+        )
+    assert (refused_answer.value.status_code, refused_answer.value.body) == (409, {"reason": "page_file_unreadable"})
+    with pytest.raises(TrayError) as refused_send:
+        _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
+    assert refused_send.value.code == "page_check_failed"
+
+    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "user", OWNER)]
+    assert factory_home.rows(sql="SELECT state FROM asks WHERE ask_id = ?", parameters=(ask_id,)) == [("open",)]
+    assert file.read_bytes() == body
+
+
+def _past_retention() -> datetime:
+    return datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)
+
+
+def test_the_purge_of_a_page_no_folder_holds_removes_its_records_and_leaves_its_file(factory_home, own_folder, caplog):
+    """A page of a deleted project that had its own Library folder still goes
+    when its time in the Trash ends. Cowork can't reach its file, so the file
+    stays where it is."""
+    from cowork.factory import library_purge
+
+    db_uri = factory_home.db_uri
+    file = _put(folder=own_folder.folder, path=LISTED, body=b"listed")
+    page_id = _list_file(db_uri=db_uri, project_id=own_folder.project_id, path=LISTED, body=b"listed")
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    _drop_folder_row(db_uri=db_uri, project_id=own_folder.project_id)
+
+    with caplog.at_level(logging.INFO, logger=library_purge.__name__):
+        purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+
+    assert purged == 1
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(0,)]
+    assert file.read_bytes() == b"listed"
+    assert [
+        (record.levelname, record.event) for record in caplog.records if record.name == library_purge.__name__
+    ] == [("WARNING", "factory_library_purge_unplaced"), ("INFO", "factory_library_purged")]
+
+
+def test_a_purge_removes_a_file_where_the_folder_row_it_reads_under_the_writer_places_it(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """A project's folder saved after the purge read its due pages, and before
+    it took the writer, holds a copy of every page, those in the Trash too.
+    The purge removes that copy, a file Cowork made there."""
+    from cowork.factory import library_purge
+
+    db_uri = factory_home.db_uri
+    page_id = _store_page(db_uri=db_uri, project_id=factory_work_item_project, kind="source")
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    copied = tmp_path / "notes" / _row(db_uri=db_uri, page_id=page_id).path
+    copied.parent.parent.mkdir()
+    due_page_ids = library_purge._due_page_ids
+
+    def saved_meanwhile(*, session, now: datetime) -> list[str]:
+        due = due_page_ids(session=session, now=now)
+        _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=tmp_path / "notes")
+        assert _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=tmp_path / "notes") == 1
+        return due
+
+    monkeypatch.setattr(library_purge, "_due_page_ids", saved_meanwhile)
+    purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+
+    assert purged == 1
+    assert not copied.exists()
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]
