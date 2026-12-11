@@ -4722,6 +4722,9 @@ class ResponsesHandler:
                     "[responses] user-facing turn error: %s", exc,
                     extra={"request_id": corr},
                 )
+                if code == ZDR_RESTRICTED_CODE:
+                    # The saved list still offers the refused model; refresh it for the next turn.
+                    model_list_refresh.schedule_refresh_after_zdr_refusal(self.scope)
                 if code in CONTENT_REPAIR_CODES:
                     # ENG-1992: see the streaming path's twin for the full
                     # rationale — repair the conversation's stored history

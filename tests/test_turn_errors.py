@@ -3416,6 +3416,23 @@ async def test_an_in_process_admin_restriction_does_not_refresh_the_saved_model_
     assert scheduled == []
 
 
+def test_a_non_streaming_zdr_refusal_refreshes_the_saved_model_list(monkeypatch):
+    # A desktop stream=false turn answers 400 and still refreshes the saved list.
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    handler = _handler_with_raising_formatter(_zdr_failure(url=_minds_gateway_url()))
+    handler.scope = object()
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(handler._collect(stream=None, conversation_id=uuid4(), model="anton", original_content="hi"))
+    assert err.value.status_code == 400
+    assert err.value.detail["code"] == te.ZDR_RESTRICTED_CODE
+    assert scheduled == [handler.scope]
+
+
 def test_remote_zdr_restricted_error_keeps_its_own_code():
     code, message = te.remote_turn_error("ZdrRestrictedError: no 'sonnet' under ZDR")
     assert (code, message) == (te.ZDR_RESTRICTED_CODE, "no 'sonnet' under ZDR")

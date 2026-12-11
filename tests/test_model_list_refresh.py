@@ -3,7 +3,7 @@
 A channel message or a scheduled run resolves its model from the saved
 MindsHub model list. When that copy is older than the window it is refreshed
 from MindsHub first, so a model zero data retention now blocks is not picked.
-A failed refresh never stops the turn.
+A failed refresh never stops the turn. A turn refused for ZDR refreshes it at once.
 """
 from __future__ import annotations
 
@@ -158,6 +158,7 @@ def test_the_desktop_refreshes_with_its_stored_key(session, monkeypatch):
 
 
 # A turn refused for ZDR refreshes the saved list at once, whatever its age.
+# Only a successful refresh resets the staleness clock the unattended turns read.
 
 
 def test_a_zdr_refusal_refreshes_a_list_the_window_calls_fresh(session, org):
@@ -191,11 +192,39 @@ def test_the_debounce_is_per_person(session, org):
     assert [user for _, _, user in org.fetched] == [MEMBER, "u-2"]
 
 
-def test_a_failed_zdr_refusal_refresh_never_raises(session, org):
+@pytest.mark.parametrize("failure", [RuntimeError("MindsHub down"), "empty"])
+def test_a_failed_zdr_refusal_refresh_leaves_the_stale_refresh_free_to_run(session, org, failure):
     scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
-    org.listing = RuntimeError("MindsHub down")
+    org.listing = MindsModelListing(None, {}, {}, {}, {}, {}, {}, {}, {}, {}) if failure == "empty" else failure
     asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
     assert len(org.revoked) == 1
+
+    org.listing = _listing(zdr=True)
+    asyncio.run(refresh.refresh_saved_model_list_if_stale(scope))
+    assert len(org.fetched) == 2
+    assert _blocked(session, scope) == [MINDS_FREE_MODEL]
+
+
+def test_the_debounce_outlasts_a_refresh(session):
+    assert refresh.ZDR_REFUSAL_REFRESH_DEBOUNCE_S > refresh._REFRESH_TIMEOUT_S
+
+
+def test_the_desktop_refreshes_with_its_stored_key_after_a_zdr_refusal(session, monkeypatch):
+    _mode(monkeypatch, "local")
+    asked = []
+
+    async def fetch(base_url, api_key, **kw):
+        asked.append(api_key)
+        return _listing(zdr=True)
+
+    monkeypatch.setattr(refresh, "fetch_minds_models", fetch)
+    SettingService(session, LOCAL_SCOPE).upsert_setting("minds_api_key", "mdb_desktop")
+    refresh.note_saved_model_list_refreshed(LOCAL_SCOPE)
+
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(LOCAL_SCOPE))
+
+    assert asked == ["mdb_desktop"]
+    assert _blocked(session, LOCAL_SCOPE) == [MINDS_FREE_MODEL]
 
 
 def test_a_scheduled_refresh_runs_in_the_background(session, org):
