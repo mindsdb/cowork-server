@@ -181,6 +181,7 @@ async def test_an_accepted_fact_joins_its_turn_card_and_save_keeps_its_source(ag
     assert pending == {"state": "pending", "ask_id": pending["ask_id"]}
     assert not (memory_on / "repositories").exists()
     boundary(scope, start=False)
+    assert _card(scope).summary == "build-caller wants to remember 1 fact"
     item, = _card(scope).rules
     assert (item.scope, item.slot, item.repo, item.repo_name, item.command) == (
         "repository", "lessons", SERVER, "cowork-server", "uv sync --locked")
@@ -206,6 +207,23 @@ async def test_an_accepted_fact_joins_its_turn_card_and_save_keeps_its_source(ag
         refreshed = db.get_one(MemoryRepositoryFact, ("repo:" + SERVER, fact_id(FACT)))
     assert refreshed.at == datetime.fromisoformat(duplicate["date"]) > source.at
     assert refreshed.tool_use_id == "toolu_1"
+
+
+@pytest.mark.parametrize(("rules", "facts", "summary"), [
+    (1, 0, "Build wants to remember 1 rule"),
+    (2, 0, "Build wants to remember 2 rules"),
+    (0, 1, "Build wants to remember 1 fact"),
+    (0, 3, "Build wants to remember 3 facts"),
+    (2, 1, "Build wants to remember 2 rules and 1 fact"),
+    (1, 2, "Build wants to remember 1 rule and 2 facts"),
+])
+def test_the_card_summary_counts_facts_apart_from_rules(rules, facts, summary):
+    from cowork.factory.ask_records import RuleItem
+
+    items = [RuleItem(slot="rules", scope="project", text=f"Rule {n}.", rule_kind="always") for n in range(rules)]
+    items += [RuleItem(slot="lessons", scope="repository", text=f"Fact {n}.", repo=SERVER, repo_name="cowork-server",
+                       command="make test", evidence_seq=1) for n in range(facts)]
+    assert rule_proposals._card_summary(agent="Build", rules=items) == summary
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
