@@ -38,16 +38,19 @@ def _settings():
 def test_code_mode_engines_get_the_turn_key(pinned):
     from cowork.api.v1.endpoints import coding
 
-    assert coding._credentials(_settings()).minds_api_key == "mdb_turn_a"
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    assert coding._credentials(_settings(), LOCAL_SCOPE).minds_api_key == "mdb_turn_a"
 
 
 def test_code_mode_credentials_name_the_callers_org_and_user(pinned):
     from cowork.api.v1.endpoints import coding
-    from cowork.db.scoped import TenantScope
+    from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 
     credentials = coding._credentials(_settings(), TenantScope(org_mode=True, org_id="org-a", user_id="user-a"))
     assert (credentials.org_id, credentials.user_id) == ("org-a", "user-a")
-    assert (coding._credentials(_settings()).org_id, coding._credentials(_settings()).user_id) == ("", "")
+    local = coding._credentials(_settings(), LOCAL_SCOPE)
+    assert (local.org_id, local.user_id) == ("", "")
 
 
 def test_code_mode_model_levels_are_listed_with_the_turn_key(pinned, monkeypatch):

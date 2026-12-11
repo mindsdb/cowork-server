@@ -69,6 +69,8 @@ class RuntimeManager:
         self._runtimes: dict[str, EngineSession] = {}
         # Sessions whose runtime started with web search on, re-checked for ZDR when a turn reuses it.
         self._web_search_live: set[str] = set()
+        # Sessions with a /compact Cowork can't see finish; their next turn keeps the runtime.
+        self._compacting: set[str] = set()
         self._terminals: dict[tuple[str, str], TerminalBuffer] = {}
         self._closed = False
 
@@ -93,10 +95,15 @@ class RuntimeManager:
             if existing is not None and not existing.is_closed:
                 if not (recheck_zdr and session.id in self._web_search_live):
                     return existing
+                if session.id in self._compacting:
+                    # That turn runs after the compaction, so the turn after it re-checks.
+                    self._compacting.discard(session.id)
+                    return existing
             else:
                 existing = None
                 self._runtimes.pop(session.id, None)
                 self._web_search_live.discard(session.id)
+                self._compacting.discard(session.id)
                 # A runtime that closed itself leaves its token behind.
                 capability_tokens.revoke_session(session_id=session.id)
         zdr_on = False
@@ -163,6 +170,11 @@ class RuntimeManager:
             raise RuntimeError("The coding runtime manager is shutting down")
         return opened
 
+    def mark_compacting(self, session_id: str) -> None:
+        """Keep the runtime through the next turn: a ZDR restart would cut a background compaction short."""
+        with self._lock:
+            self._compacting.add(session_id)
+
     def close_session(self, session_id: str) -> None:
         with self.session_lock(session_id):
             self.close_locked(session_id)
@@ -172,6 +184,7 @@ class RuntimeManager:
         with self._lock:
             runtime = self._runtimes.pop(session_id, None)
             self._web_search_live.discard(session_id)
+            self._compacting.discard(session_id)
             terminals = [
                 self._terminals.pop(key)
                 for key in list(self._terminals)
@@ -193,6 +206,7 @@ class RuntimeManager:
             if self._runtimes.get(session_id) is runtime:
                 self._runtimes.pop(session_id, None)
                 self._web_search_live.discard(session_id)
+                self._compacting.discard(session_id)
                 # Under the lock, so a runtime opened for this session after
                 # the pop keeps the token it mints.
                 capability_tokens.revoke_session(session_id=session_id)
@@ -301,6 +315,7 @@ class RuntimeManager:
             terminals = list(self._terminals.values())
             self._runtimes.clear()
             self._web_search_live.clear()
+            self._compacting.clear()
             self._terminals.clear()
         for session_id, runtime in runtimes:
             try:

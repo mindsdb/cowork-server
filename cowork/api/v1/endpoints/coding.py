@@ -178,12 +178,12 @@ def _settings(session: Session, scope: TenantScope):
     return SettingService(session, scope).load()
 
 
-def _credentials(settings, scope: TenantScope | None = None) -> EngineCredentials:
+def _credentials(settings, scope: TenantScope) -> EngineCredentials:
     return EngineCredentials(
         minds_url=settings.minds_url,
         minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
-        org_id=(scope.org_id or "") if scope else "",
-        user_id=(scope.user_id or "") if scope else "",
+        org_id=scope.org_id or "",
+        user_id=scope.user_id or "",
     )
 
 

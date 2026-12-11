@@ -1241,7 +1241,7 @@ def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatc
     runtime_event(service, run, lease_id, 3, "turn_completed", {"status": "cancelled"})
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda _session, _scope: None)
-    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope=None: CREDS)
+    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope: CREDS)
     app = FastAPI()
     app.include_router(coding.router, prefix="/api/v1/coding")
     app.dependency_overrides[require_local] = lambda: None
@@ -1272,7 +1272,7 @@ def test_queue_run_with_an_instruction_id_is_idempotent(tmp_path: Path, monkeypa
     assert [item.id for item in service.get_session(created.id).queued_instructions] == [instruction_id]
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda _session, _scope: None)
-    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope=None: CREDS)
+    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope: CREDS)
 
     def run_queued(body: QueueRunRequest | None) -> CodingSession:
         return coding.run_next_queued(created.id, session=None, scope=None, body=body)
@@ -2429,6 +2429,68 @@ def test_reused_codex_runtime_drops_web_search_once_zdr_is_on(
     else:
         assert engine.closed == closes
         assert len(engine.configs) == opens
+
+
+def _web_search_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A task whose runtime runs with web search on while ZDR is off; flip ``state["zdr"]`` to change it."""
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    state = {"zdr": "off"}
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        return ZdrState(state["zdr"])
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
+    engine = _reopening_engine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.update_session_config(created.id, SessionUpdateRequest(web_search=True))
+    service.submit_turn(created.id, "Second turn", CREDS)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].web_search is True
+    return service, engine, created, state
+
+
+def _run_turn(service, session_id: str, prompt: str) -> None:
+    service.submit_turn(session_id, prompt, CREDS)
+    wait_for_status(service, session_id, SessionStatus.completed)
+
+
+def test_zdr_restart_waits_for_a_running_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A restart would kill the terminal, so the runtime keeps web search until the terminal stops.
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    service.start_terminal(created.id, CREDS, 120, 40)
+    opens, closes = len(engine.configs), engine.closed
+
+    state["zdr"] = "on"
+    _run_turn(service, created.id, "Third turn")
+    assert (len(engine.configs), engine.closed) == (opens, closes)
+    assert service.terminal(created.id).status.value == "running"
+
+    engine.terminal_exit(0, None)
+    _run_turn(service, created.id, "Fourth turn")
+    assert engine.closed == closes + 1
+    assert engine.configs[-1].web_search is False
+
+
+def test_zdr_restart_waits_out_a_compaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # /compact runs in the background, so the next turn keeps the runtime and the one after re-checks.
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    state["zdr"] = "on"
+    service.submit_turn(created.id, "/compact", CREDS)
+    assert engine.compactions == 1
+    opens, closes = len(engine.configs), engine.closed
+
+    _run_turn(service, created.id, "Third turn")
+    assert (len(engine.configs), engine.closed) == (opens, closes)
+
+    _run_turn(service, created.id, "Fourth turn")
+    assert engine.closed == closes + 1
+    assert engine.configs[-1].web_search is False
 
 
 def test_reused_codex_runtime_without_web_search_skips_the_zdr_read(
