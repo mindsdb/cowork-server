@@ -335,6 +335,8 @@ def _publish_save(*, db_uri: str, change_id: str) -> dict:
         published = db.exec(select(MemorySlotVersion).where(MemorySlotVersion.ask_id == change_id)).first()
     if published is None:
         return {"error": "memory_slot_changed", "hint": "the file changed outside Cowork; read it and propose again"}
+    # No event records the new version, so open windows reload Memories on this signal.
+    notifier_for(db_uri=db_uri).publish_state_change()
     return {"state": "saved"}
 
 

@@ -14,6 +14,7 @@ from cowork.factory import memory_versions, rule_proposals
 from cowork.factory.memory_versions import recover_pending_rule_slots
 from cowork.factory.memory_watch import check_memory_slot
 from cowork.factory.models import MemoryRepositoryFact, MemoryRuleQuote, MemorySlotVersion
+from cowork.factory.notifier import notifier_for
 from cowork.factory.repository_facts import fact_id
 from cowork.factory.rule_proposals import RuleProposalInput
 from cowork.factory.snapshot import read_factory_state
@@ -90,11 +91,15 @@ async def test_autopilot_saves_a_lesson_with_its_source_and_a_duplicate_moves_it
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_autopilot_saves_a_new_fact_with_its_evidence(agent, mode, memory_on):  # noqa: F811
+async def test_autopilot_saves_a_new_fact_with_its_evidence(agent, mode, memory_on, monkeypatch):  # noqa: F811
     scope, token, client = agent
     boundary(scope, start=True)
     call = bash(scope, "toolu_1", output=json.dumps({"stdout": "ok"}))
+    refreshes = []
+    monkeypatch.setattr(notifier_for(db_uri=scope.db_uri), "publish_state_change", lambda: refreshes.append(1))
     assert await propose(client, token, evidence="toolu_1") == {"state": "saved"}
+    # Open windows reload Memories, since no event carries the new version.
+    assert refreshes == [1]
     assert _lessons(memory_on) == f"- {FACT}\n"
     head = _head(scope, "repo:" + SERVER)
     assert head.actor["kind"] == "agent" and head.publish_from is None
