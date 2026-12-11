@@ -432,18 +432,15 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         ("cowork/factory/engine_mcp.py", "_mcp_file.home", "cowork_home()"),
         # Agents' worktrees check out the account's own repositories, each under its session's unique ID.
         # The row that names a folder lives in the active organization store, so no other store reaches it.
-        ("cowork/factory/worktrees.py", "_root", "cowork_home() / 'factory' / 'worktrees'"),
-        ("cowork/factory/worktrees.py", "_private_folders.home", "cowork_home()"),
-        # The removal guard's copy of that same root, with links resolved only in the Cowork home's own path.
-        # Its one expression reads the home twice.
-        *[
-            (
-                "cowork/factory/worktrees.py",
-                "_workspaces_root",
-                "cowork_home().resolve() / manager.worktrees_root.relative_to(cowork_home())",
-            )
-        ]
-        * 2,
+        ("cowork/factory/worktree_roots.py", "legacy_root", "cowork_home() / 'factory' / 'worktrees'"),
+        # Open the managed legacy folders beneath the account's resolved home.
+        ("cowork/factory/worktree_roots.py", "managed_directory.base", "cowork_home().resolve(strict=True)"),
+        # Existing rows use this same account root when verifying a worktree's location.
+        (
+            "cowork/factory/worktrees.py",
+            "_workspaces_root",
+            "cowork_home().resolve() / 'factory' / 'worktrees' / 'workspaces'",
+        ),
         # The account root, from which a start lists the account's stores: the root's own store and each
         # folder in its orgs folder, as desktop main lists them, so a Delete all's marker reaches a store that
         # is never served again. Each marker applies on that store's own database and Code root.

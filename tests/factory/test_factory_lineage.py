@@ -26,7 +26,7 @@ pytestmark = pytest.mark.usefixtures("empty_factory_database")
 #: The factory lineage's head. Each new factory revision moves it.
 FACTORY_HEAD = "3c7a9e1d5b20"
 #: The tables the revisions after the tray's note count create, which a downgrade below it drops.
-LATER_TABLES = {"factory_memory_folders"}
+LATER_TABLES = {"factory_project_worktree_folders", "factory_memory_folders"}
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -128,6 +128,8 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("e3005ebe55c5", set()),
     ("9a05bc126d3a", set()),
     ("9983229dba77", set()),
+    ("275d68f0a48c", set()),
+    ("3c7a9e1d5b20", set()),
 ]
 
 
@@ -292,8 +294,8 @@ def test_a_store_at_each_published_head_reaches_head_applying_only_what_it_lacks
         "ac8d2a9f704b",
         "INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, project_id) "
         "VALUES ('owner', 'coord-1', 0, 'project_folder', '/tmp/project', '2026-12-06 00:00:00', 'project')",
-        "SELECT session_id, kind, project_id, work_item_id FROM factory_worktrees",
-        ("coord-1", "project_folder", "project", None),
+        "SELECT session_id, kind, project_id, work_item_id, root_path FROM factory_worktrees",
+        ("coord-1", "project_folder", "project", None, None),
     ),
 ])
 def test_upgrades_preserve_published_data(factory_home, tip, insert, read, expected):
@@ -729,6 +731,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members", "factory_work_item_counters",
         "factory_work_item_repositories", "factory_work_item_prompts", "factory_pull_requests", "asks", "factory_project_linear_teams",
+        "factory_project_worktree_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes",
@@ -1314,7 +1317,7 @@ def test_the_standards_revision_adds_the_source_and_the_memory_folders_and_its_d
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.upgrade(config, "9983229dba77")
+            command.upgrade(config, "275d68f0a48c")
             connection.exec_driver_sql("INSERT INTO page_blobs (sha256, body) VALUES ('digest', x'')")
             connection.exec_driver_sql(
                 "INSERT INTO factory_memory_slot_versions (project_key, slot, version, sha256, actor, created_at) "
@@ -1327,11 +1330,39 @@ def test_the_standards_revision_adds_the_source_and_the_memory_folders_and_its_d
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, "9983229dba77")
+            command.downgrade(config, "275d68f0a48c")
             assert "factory_memory_folders" not in inspect(connection).get_table_names()
             assert "source_name" not in {
                 column["name"] for column in inspect(connection).get_columns("factory_memory_slot_versions")
             }
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_memory_slot_versions").scalar() == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
+    """The chosen root must stay even after removal, since a restart can restore that folder."""
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    root = "/chosen/_cowork-factory"
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            connection.exec_driver_sql(
+                "INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, "
+                "project_id, root_path, removed_at) VALUES ('owner', 'coord', 0, 'private_folder', ?, "
+                "CURRENT_TIMESTAMP, 'project', ?, ?)",
+                (root + "/workspaces/coord", root, "2026-12-10" if removed else None),
+            )
+            with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
+                command.downgrade(config, "9983229dba77")
+            assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
+            assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
     finally:
         engine.dispose()

@@ -85,6 +85,16 @@ class UserDefaultPickRow(FactoryModel, table=True):
     ultracode: bool
 
 
+class FactoryProjectWorktreeFolder(FactoryModel, table=True):
+    """The folder a person chose for new worktrees of this Project on this computer."""
+
+    __tablename__ = "factory_project_worktree_folders"
+
+    owner_user_id: str = Field(primary_key=True)
+    project_id: UUID = Field(primary_key=True)
+    folder: str
+
+
 class FactoryProjectLinearTeam(FactoryModel, table=True):
     """The team selected for the Project's Linear connection in the desktop store."""
 
@@ -676,6 +686,8 @@ class FactoryWorktree(FactoryModel, table=True):
     resource_id: str | None
     source_path: str | None
     path: str
+    #: Older rows use the original Factory manager root under Cowork home.
+    root_path: str | None = None
     commit: str | None
     base_branch: str | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]

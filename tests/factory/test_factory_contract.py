@@ -395,7 +395,8 @@ def test_the_launch_routes_and_codes():
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     assert get_args(contract.LaunchFailedReason) == (
         "go_check_unanswered", "start_line_refused", "model_refused", "effort_refused", "permission_mode_refused",
-        "agent_writes_code", "branch_missing", "worktree_failed", "port_name_reserved", "tokens_failed", "config_unreadable",
+        "agent_writes_code", "branch_missing", "worktree_failed", "worktrees_folder_project_unavailable",
+        "worktrees_folder_default_unavailable", "port_name_reserved", "tokens_failed", "config_unreadable",
         "files_failed", "spawn_failed", "sideload_unconfirmed",
     )
     assert get_args(contract.PermissionModeFlag) == (
