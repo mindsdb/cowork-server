@@ -13,7 +13,7 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 
-from cowork.common.paths import cowork_home
+from cowork.common.paths import cowork_home, shared_cowork_home
 
 # Every build kind's data home (cowork's channels.ts), and the folder the
 # installer stages server credentials in for one account.
@@ -32,12 +32,16 @@ def private_roots() -> list[Path]:
 
     The sandbox denies a path that does not exist yet, so a home or profile
     another build creates while a task runs is denied from the start. Homes a
-    developer made by hand are found by prefix.
+    developer made by hand are found by prefix. A second account's sidecar
+    runs on its own root inside the desktop's shared home, which holds the
+    other accounts' data, so the shared home desktop main names
+    (``shared_cowork_home``) is private too, wherever a developer put it.
     """
     user = Path.home()
     support = user / "Library" / "Application Support"
+    shared = shared_cowork_home()
     # ~/.anton/.env holds the CLI's provider keys.
-    roots = [cowork_home(), user / ".anton", _SYSTEM_PROVISION]
+    roots = [cowork_home(), *([] if shared is None else [shared]), user / ".anton", _SYSTEM_PROVISION]
     roots += [user / name for name in _DATA_HOMES]
     roots += [support / name for name in _ELECTRON_PROFILES]
     roots += sorted(user.glob(".cowork*"))

@@ -39,7 +39,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from cowork.common.paths import cowork_home
+from cowork.common.paths import cowork_home, shared_cowork_home
 from cowork.common.settings.app_settings import get_app_settings
 
 if TYPE_CHECKING:
@@ -81,7 +81,8 @@ def _windows_denied_roots(home: Path) -> list[Path]:
     """
     user = Path.home()
     appdata = Path(os.environ.get("APPDATA") or user / "AppData" / "Roaming")
-    roots = [home, user / ".anton"]
+    shared = shared_cowork_home()
+    roots = [home, *([] if shared is None else [shared]), user / ".anton"]
     roots += [user / name for name in _DATA_HOMES]
     roots += [appdata / name for name in _ELECTRON_PROFILES]
     roots += sorted(user.glob(".cowork*"))
@@ -95,11 +96,15 @@ def _denied_roots(home: Path) -> list[Path]:
     Seatbelt denies a path that does not exist yet, so a home or profile that
     another build creates while a cell runs is denied from the start. Folders
     found on disk with the same prefixes are added too, for homes a developer
-    made by hand.
+    made by hand. A second account's sidecar runs on its own root inside the
+    desktop's shared home, so the shared home desktop main names
+    (``shared_cowork_home``) is denied too, wherever a developer put it.
     """
     user = Path.home()
     support = user / "Library" / "Application Support"
-    roots = [home, user / "Library" / "Keychains", user / ".anton", _SYSTEM_PROVISION]
+    shared = shared_cowork_home()
+    roots = [home, *([] if shared is None else [shared])]
+    roots += [user / "Library" / "Keychains", user / ".anton", _SYSTEM_PROVISION]
     roots += [user / name for name in _DATA_HOMES]
     roots += [support / name for name in _ELECTRON_PROFILES]
     roots += sorted(user.glob(".cowork*"))

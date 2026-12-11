@@ -104,6 +104,30 @@ def test_refused_pick_and_missing_root(client, factory_home, factory_work_item_p
     assert not legacy_root().exists()
 
 
+@pytest.mark.parametrize(("named", "status"), [(False, 200), (True, 422)], ids=["unset", "named"])
+def test_a_pick_in_the_shared_home_desktop_main_names_is_refused_as_private(
+    client, factory_work_item_project, tmp_path, monkeypatch, named, status,
+):
+    """Desktop main runs a second account's sidecar on ``accounts/<id>`` in its shared home and names the
+    shared home in COWORK_SHARED_HOME. The shared home holds the first account's original worktrees root.
+    Every build's home is refused by its name. A home a developer put elsewhere is refused through the
+    variable alone."""
+    shared = tmp_path / "qa-home"
+    picked = shared / "factory"
+    picked.mkdir(parents=True)
+    if named:
+        monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    else:
+        monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+
+    for url in [DEFAULT, project_url(factory_work_item_project)]:
+        response = write(client, url, picked)
+        assert response.status_code == status
+        if named:
+            assert response.json()["detail"]["code"] == "worktrees_folder_private"
+            assert client.get(url).json()["folder"] is None
+
+
 def test_each_write_needs_window_proof(client, factory_work_item_project, tmp_path):
     for url in [DEFAULT, project_url(factory_work_item_project)]:
         response = client.put(url, json={"folder": str(tmp_path)})

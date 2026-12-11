@@ -437,3 +437,24 @@ def test_a_case_variant_of_a_private_root_is_inside_private_storage(tmp_path, mo
     assert not codex_config.inside_private_storage(path=tmp_path / "outside")
     assert not codex_config.inside_private_storage(path=tmp_path)
 
+
+def test_the_shared_home_desktop_main_names_is_private_storage(tmp_path, monkeypatch):
+    """Desktop main runs a second account's sidecar on ``accounts/<id>`` in its shared home and names the
+    shared home in COWORK_SHARED_HOME. Every build's home is private by its name. A home a developer put
+    elsewhere is private through the variable alone, never through the shape of COWORK_HOME."""
+    from cowork.coding.private_state import private_roots
+
+    shared = tmp_path / "qa-home"
+    (shared / "accounts" / "second").mkdir(parents=True)
+    (shared / ".master_key").write_text("KEY")
+    monkeypatch.setenv("COWORK_HOME", str(shared / "accounts" / "second"))
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    assert shared.resolve() not in private_roots()
+    assert not codex_config.inside_private_storage(path=shared / ".master_key")
+
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    assert shared.resolve() in private_roots()
+    assert codex_config.inside_private_storage(path=shared / ".master_key")
+    assert codex_config.inside_private_storage(path=shared / "factory" / "worktrees")
+    assert not codex_config.inside_private_storage(path=tmp_path / "notes")
+

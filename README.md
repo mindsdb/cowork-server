@@ -509,7 +509,7 @@ Settings, all optional, from the `cowork-push` Secret in the chart: `COWORK_PUSH
 
 Data lives in two places: a **SQLite database** for structured records and the **filesystem** for project files and agent workspaces. Understanding both is essential.
 
-> The `~/.cowork` paths below are the default (prod) home. The desktop app runs one of several build channels, each with its own isolated home (`~/.cowork-dev`, `~/.cowork-stable`, etc.) selected via `COWORK_HOME`. See the [Cowork frontend README → Build Channels](https://github.com/mindsdb/cowork#build-channels) for the full mapping.
+> The `~/.cowork` paths below are the default (prod) home. The desktop app runs one of several build channels, each with its own isolated home (`~/.cowork-dev`, `~/.cowork-stable`, etc.) selected via `COWORK_HOME`. See the [Cowork frontend README → Build Channels](https://github.com/mindsdb/cowork#build-channels) for the full mapping. One build's desktop can sign in several accounts. The account that owns the build's home runs its server on that home. Desktop main runs any other account's server with `COWORK_HOME` set to `accounts/<id>` in that home and `COWORK_SHARED_HOME` set to the home itself. That server counts the shared home as Cowork's data, as it counts its own home (`shared_cowork_home` in `cowork/common/paths.py`). A chat's working folder or a [project's own Library folder](FACTORY.md#a-projects-own-library-folder) may not equal, sit inside or hold it, a worktrees folder may not sit inside it, and a sandboxed task may not read it.
 
 ### SQLite database
 
