@@ -406,10 +406,12 @@ class MindsModelListing(NamedTuple):
     # whether a model is usable; ``enabled`` and ``disabled_reasons`` do.
     # Required for the same reason as ``role_defaults``.
     covered_by_tier: dict[str, str]
-    # The enabled `kind: "router"` ids (MindsHub's `auto`), in the gateway's order.
+    # The `kind: "router"` ids (MindsHub's `auto`), enabled or not, in the gateway's order.
     # Also in ``ids``/``enabled`` for the planning role; never a coding/summary model.
     # An immutable default, so the shared-default hazard above does not apply.
     router_models: tuple[str, ...] = ()
+    # False when the `?kind=router` fetch failed: the listing then says nothing about routers.
+    routers_known: bool = True
 
 
 def _empty_listing() -> MindsModelListing:
@@ -756,20 +758,43 @@ async def fetch_minds_models(
         )
         return _remember(listing if listing is not None else _empty_listing())
 
-    async def _router_rows() -> list:
-        # Optional: any failure here lists no routers rather than failing the listing.
+    def _router_failed(*, reason: str, status_code: int | None = None, error_type: str | None = None) -> None:
+        # Routers become unknown, not absent: the stored ones are carried forward.
+        logger.warning(
+            "Router model listing fetch failed",
+            extra={
+                "event": "model_listing_fetch_failed",
+                "operation": "fetch_minds_models",
+                "kind": ROUTER_KIND,
+                "reason": reason,
+                "status_code": status_code,
+                "error_type": error_type,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "host": _url_host(base),
+            },
+        )
+
+    async def _router_rows() -> list | None:
+        # Optional: a failure leaves routers unknown (None) rather than failing the listing.
         try:
             r = await asyncio.wait_for(_fetch(f"?kind={ROUTER_KIND}"), _ROUTER_MODELS_TIMEOUT_S)
         except Exception as exc:
-            logger.info("Router model listing failed: %s", type(exc).__name__)
-            return []
-        return (_rows(r) or []) if r.status_code < 400 else []
+            _router_failed(reason="request_error", error_type=type(exc).__name__)
+            return None
+        if r.status_code >= 400:
+            _router_failed(reason="http_error", status_code=r.status_code)
+            return None
+        rows = _rows(r)
+        if rows is None:
+            _router_failed(reason="unexpected_body")
+        return rows
 
     # MindsHub lists image models only when asked for with `?kind=image`, so a
     # chat picker that predates `kind` never offers one. One listing: either half failing fails it.
+    started = time.monotonic()
     fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
     router_fetch = asyncio.ensure_future(_router_rows()) if mindshub else None
-    started = time.monotonic()
+    router_rows: list | None = None
     try:
         # Hard TOTAL budget: httpx.Timeout is per-operation, so it alone does
         # not bound a redirect chain or a trickled response. asyncio.wait_for
@@ -777,7 +802,8 @@ async def fetch_minds_models(
         # through to the negative-cache path below.
         # return_exceptions: one request failing must not leave the other's error unretrieved.
         responses = await asyncio.wait_for(asyncio.gather(*fetches, return_exceptions=True), _MINDS_MODELS_TIMEOUT_S)
-        router_rows = await router_fetch if router_fetch is not None else []
+        if router_fetch is not None:
+            router_rows = await router_fetch
         for response in responses:
             if isinstance(response, BaseException):
                 raise response
@@ -803,7 +829,7 @@ async def fetch_minds_models(
         ]
         listed |= {str(row.get("id")).strip() for row in rows if isinstance(row, dict)}
         rows = rows + [
-            row for row in router_rows
+            row for row in router_rows or ()
             if isinstance(row, dict) and row.get("kind") == ROUTER_KIND and str(row.get("id")).strip() not in listed
         ]
     ids: list[str] = []
@@ -847,9 +873,9 @@ async def fetch_minds_models(
         # against them.
         kind = row.get("kind")
         is_image = kind == _IMAGE_KIND
-        # A router is listed only when the caller may use it, so a locked one is never offered.
+        # A locked router is parsed like any locked row; the picker hides it (recommended_models).
         is_router = kind == ROUTER_KIND
-        if is_router and (row.get("enabled") is not True or model_id in ids):
+        if is_router and model_id in ids:
             continue
         if (kind and kind not in ("chat", _IMAGE_KIND, ROUTER_KIND)) or _is_embedding_row(row, model_id):
             continue
@@ -929,6 +955,7 @@ async def fetch_minds_models(
     listing = MindsModelListing(
         (ids if has_chat else None), efforts, enabled, labels, providers, families, role_defaults,
         disabled_reasons, image_models, covered_by_tier, tuple(router_models),
+        routers_known=router_fetch is None or router_rows is not None,
     )
     if mindshub and not has_chat:
         # A readable MindsHub answer with no chat model (`{"data": []}`, or only
@@ -1179,6 +1206,7 @@ def persist_enabled_model_map(
     *,
     member_restricted: Collection[str] = (),
     key: str = "minds_model_enabled",
+    carried: Collection[str] = (),
 ) -> bool:
     """Guarded write of an availability map, `minds_model_enabled` unless ``key``
     names the image models' `minds_image_model_enabled` (persist_image_model_map).
@@ -1227,6 +1255,8 @@ def persist_enabled_model_map(
       caller's own model rules restrict (``persist_org_model_availability``),
       and the org-mode map is read by every member, so each keeps the flag the
       map already held for it, or ``True`` when it held none.
+    - Keep the stored entry of each ``carried`` id the listing left out: the
+      routers, when the router fetch failed (``carried_router_ids``).
 
     Returns True iff the stored map was updated.
     """
@@ -1261,6 +1291,9 @@ def persist_enabled_model_map(
         # No flags AND no catalogue — no evidence at all (a fetch failure), so
         # hold the known-good map rather than clobber it with an empty one.
         return False
+    for mid in carried:
+        if mid not in live_enabled and mid in prior:
+            live_enabled[mid] = prior[mid]
 
     desired = json.dumps(live_enabled)
     if desired == json.dumps(prior):
@@ -1297,7 +1330,7 @@ def persist_org_model_availability(
     restricted = _restricted_ids(listing)
     changed = persist_enabled_model_map(
         session, scope, prior.minds_model_enabled, listing.enabled, listing.ids,
-        member_restricted=restricted,
+        member_restricted=restricted, carried=carried_router_ids(prior, listing),
     )
     changed = persist_image_model_map(
         session, scope, prior.minds_image_model_enabled, listing, member_restricted=restricted,
@@ -1306,6 +1339,11 @@ def persist_org_model_availability(
     if not scope.user_id:
         return changed
     return persist_member_restrictions(session, scope, prior=prior, listing=listing) or changed
+
+
+def carried_router_ids(prior: UserSettings, listing: MindsModelListing) -> frozenset[str]:
+    """The stored router ids to keep when the listing's router fetch failed, else none."""
+    return frozenset() if listing.routers_known else prior._minds_router_ids()
 
 
 def _restricted_ids(listing: MindsModelListing) -> list[str]:
@@ -1334,7 +1372,9 @@ def persist_member_restrictions(session, scope, *, prior: UserSettings, listing:
 
     if not listing.enabled:
         return False
-    restricted = _restricted_ids(listing)
+    # A failed router fetch keeps the stored routers' restrictions.
+    kept = prior._minds_restricted_ids() & carried_router_ids(prior, listing)
+    restricted = sorted(set(_restricted_ids(listing)) | kept)
     if restricted == sorted(prior._minds_restricted_ids()):
         return False
     SettingService(session, scope).upsert_setting("minds_model_restricted", json.dumps(restricted))
@@ -1346,21 +1386,25 @@ def zdr_blocked_ids(listing: MindsModelListing) -> frozenset[str]:
     return frozenset(mid for mid, reason in listing.disabled_reasons.items() if reason == ZDR_RESTRICTED_REASON)
 
 
-def persist_zdr_blocked(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
+def persist_zdr_blocked(
+    session, scope, prior_json: str | None, listing: MindsModelListing, *, carried: Collection[str] = (),
+) -> bool:
     """Cache the ids MindsHub refuses under zero data retention (``minds_model_zdr_blocked``).
 
     Same evidence rule as the restriction list: a listing with no ``enabled`` flags
     says nothing, so the stored list stays. Written sorted, only on a change.
+    A ``carried`` id (a router the listing could not fetch) keeps its stored entry.
     """
+    from cowork.common.settings.user_settings import _id_set
     from cowork.services.settings import SettingService
 
     if not (listing.enabled or listing.image_models):
         return False
-    blocked = sorted(zdr_blocked_ids(listing))
     try:
         prior = json.loads(prior_json or "[]")
     except (ValueError, TypeError):
         prior = None
+    blocked = sorted(set(zdr_blocked_ids(listing)) | (_id_set(prior_json) & set(carried)))
     if prior == blocked:
         return False
     SettingService(session, scope).upsert_setting("minds_model_zdr_blocked", json.dumps(blocked))
@@ -1400,18 +1444,18 @@ def persist_image_model_map(
 def persist_router_models(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
     """Cache the listing's router ids (``minds_router_models``), so fallbacks skip them offline.
 
+    Grows by union only, since being a router is a property of the id: a listing
+    that leaves one out (failed router fetch, retired id) never makes it a coding model.
     Written only from a listing that named chat models, sorted, and only on a change.
     """
+    from cowork.common.settings.user_settings import _id_set
     from cowork.services.settings import SettingService
 
     if not listing.ids:
         return False
-    routers = sorted(listing.router_models)
-    try:
-        prior = json.loads(prior_json or "[]")
-    except (ValueError, TypeError):
-        prior = None
-    if prior == routers:
+    stored = _id_set(prior_json)
+    routers = sorted(stored | set(listing.router_models))
+    if routers == sorted(stored):
         return False
     SettingService(session, scope).upsert_setting("minds_router_models", json.dumps(routers))
     return True
@@ -1503,10 +1547,13 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
         return False
     listing = await fetch_minds_models(s.minds_url, minds_key, mindshub=True)
     changed = persist_enabled_model_map(
-        session, scope, s.minds_model_enabled, listing.enabled, listing.ids
+        session, scope, s.minds_model_enabled, listing.enabled, listing.ids,
+        carried=carried_router_ids(s, listing),
     )
     changed = persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
-    changed = persist_zdr_blocked(session, scope, s.minds_model_zdr_blocked, listing) or changed
+    changed = persist_zdr_blocked(
+        session, scope, s.minds_model_zdr_blocked, listing, carried=carried_router_ids(s, listing)
+    ) or changed
     changed = persist_router_models(session, scope, s.minds_router_models, listing) or changed
     return persist_member_restrictions(session, scope, prior=s, listing=listing) or changed
 

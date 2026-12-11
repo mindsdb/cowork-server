@@ -23,6 +23,7 @@ from uuid import uuid4
 from cowork.db.scoped import ScopedSession, TenantScope, unsafe_unscoped_session
 from cowork.services.providers import (
     MindsModelListing,
+    carried_router_ids,
     fetch_minds_models,
     persist_enabled_model_map,
     persist_image_model_map,
@@ -75,11 +76,14 @@ def persist_catalog_maps(
             persist_org_model_availability(raw, scope, prior=prior, listing=listing)
         else:
             persist_enabled_model_map(
-                raw, scope, prior.minds_model_enabled, listing.enabled, listing.ids
+                raw, scope, prior.minds_model_enabled, listing.enabled, listing.ids,
+                carried=carried_router_ids(prior, listing),
             )
             persist_image_model_map(raw, scope, prior.minds_image_model_enabled, listing)
             persist_member_restrictions(raw, scope, prior=prior, listing=listing)
-        persist_zdr_blocked(raw, scope, prior.minds_model_zdr_blocked, listing)
+        persist_zdr_blocked(
+            raw, scope, prior.minds_model_zdr_blocked, listing, carried=carried_router_ids(prior, listing)
+        )
         persist_router_models(raw, scope, prior.minds_router_models, listing)
     persist_role_defaults_map(raw, scope, prior.minds_role_defaults, listing.role_defaults)
 

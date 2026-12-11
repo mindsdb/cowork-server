@@ -89,24 +89,27 @@ def test_routers_are_asked_for_by_kind_and_listed_after_the_chat_models(monkeypa
     assert listing.role_defaults == {}
 
 
-@pytest.mark.parametrize("row", [
-    {**AUTO_ROW, "enabled": False, "disabled_reason": "model_restricted"},
-    {k: v for k, v in AUTO_ROW.items() if k != "enabled"},
-])
-def test_a_router_the_caller_cannot_use_is_never_listed(monkeypatch, row):
+def test_a_locked_router_is_parsed_like_any_locked_row(monkeypatch):
+    row = {**AUTO_ROW, "enabled": False, "disabled_reason": "model_restricted"}
     listing, _ = _fetch(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [row])})
 
-    assert listing.ids == [AIR]
-    assert listing.router_models == ()
-    assert listing.disabled_reasons == {}
+    assert listing.ids == [AIR, AUTO]
+    assert listing.enabled == {AIR: True, AUTO: False}
+    assert listing.router_models == (AUTO,)
+    assert listing.disabled_reasons == {AUTO: "model_restricted"}
+    assert listing.routers_known is True
 
 
 @pytest.mark.parametrize("failure", [(503, []), (200, "not rows"), RuntimeError("boom")])
-def test_a_failed_router_request_lists_no_routers_but_keeps_the_listing(monkeypatch, failure):
-    listing, _ = _fetch(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": failure})
+def test_a_failed_router_request_leaves_routers_unknown_but_keeps_the_listing(monkeypatch, caplog, failure):
+    with caplog.at_level("WARNING", logger=providers.logger.name):
+        listing, _ = _fetch(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": failure})
 
     assert listing.ids == [AIR]
     assert listing.router_models == ()
+    assert listing.routers_known is False
+    logged = [r for r in caplog.records if getattr(r, "event", None) == "model_listing_fetch_failed"]
+    assert [(r.levelname, r.kind) for r in logged] == [("WARNING", "router")]
 
 
 def test_a_listing_with_only_a_router_is_a_failure(monkeypatch):
@@ -292,10 +295,144 @@ def test_the_picker_names_the_routers_and_a_failed_listing_keeps_them(session, m
     assert failed["routerModels"] == [AUTO]
 
 
-def test_a_listing_without_routers_clears_the_stored_ones(session, monkeypatch):
+def test_a_retired_router_leaves_the_picker_but_stays_a_router(session, monkeypatch):
     _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [AUTO_ROW])})
 
-    payload = _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}])})
+    payload = _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [])})
 
     assert payload["routerModels"] == []
-    assert json.loads(SettingService(session, LOCAL_SCOPE).load().minds_router_models) == []
+    stored = SettingService(session, LOCAL_SCOPE).load()
+    assert json.loads(stored.minds_model_enabled) == {AIR: True}
+    # Router-ness is a property of the id, so the list only grows.
+    assert json.loads(stored.minds_router_models) == [AUTO]
+
+
+@pytest.mark.parametrize("failure", [(503, []), RuntimeError("boom")])
+def test_a_failed_router_fetch_keeps_the_stored_routers(session, monkeypatch, failure):
+    _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [AUTO_ROW])})
+
+    payload = _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": failure})
+
+    assert payload["recommendedModels"]["minds-cloud"] == [AIR, AUTO]
+    assert payload["routerModels"] == [AUTO]
+    assert payload["modelEnabled"][AUTO] is True
+    stored = SettingService(session, LOCAL_SCOPE).load()
+    assert json.loads(stored.minds_model_enabled) == {AIR: True, AUTO: True}
+    assert json.loads(stored.minds_router_models) == [AUTO]
+
+
+def test_a_desktop_warm_with_a_failed_router_fetch_keeps_the_stored_routers(session, monkeypatch):
+    _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [AUTO_ROW])})
+    _fetch(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (503, [])})
+    providers._minds_models_cache.clear()
+
+    asyncio.run(providers.warm_enabled_model_map(session, LOCAL_SCOPE))
+
+    stored = SettingService(session, LOCAL_SCOPE).load()
+    assert json.loads(stored.minds_model_enabled) == {AIR: True, AUTO: True}
+    assert json.loads(stored.minds_router_models) == [AUTO]
+
+
+def test_a_disabled_router_is_hidden_from_the_picker(session, monkeypatch):
+    locked = {**AUTO_ROW, "enabled": False, "disabled_reason": "wallet_empty"}
+    payload = _picker(monkeypatch, {"": (200, [{"id": AIR, "enabled": True}]), "?kind=router": (200, [locked])})
+
+    assert payload["recommendedModels"]["minds-cloud"] == [AIR]
+    assert payload["routerModels"] == []
+    assert AUTO not in payload["modelEnabled"]
+    assert AUTO not in payload["modelDisabledReasons"]
+    # Stored like any locked model, and as a router.
+    stored = SettingService(session, LOCAL_SCOPE).load()
+    assert json.loads(stored.minds_model_enabled) == {AIR: True, AUTO: False}
+    assert json.loads(stored.minds_router_models) == [AUTO]
+
+    failed = _picker(monkeypatch, {"": (503, [])})
+
+    assert failed["recommendedModels"]["minds-cloud"] == [AIR]
+    assert failed["routerModels"] == []
+
+
+# ── Org members with different model rules ───────────────────────────
+
+ORG = "org-router"
+MEMBER_A = "u-restricted"
+MEMBER_B = "u-allowed"
+
+
+def _org_listing(*, restricted: bool, routers_known: bool = True) -> providers.MindsModelListing:
+    enabled = {AIR: True, AUTO: not restricted} if routers_known else {AIR: True}
+    reasons = {AUTO: "model_restricted"} if restricted and routers_known else {}
+    ids = [AIR, AUTO] if routers_known else [AIR]
+    return providers.MindsModelListing(
+        ids, {}, enabled, {}, {}, {}, {}, reasons, {}, {},
+        (AUTO,) if routers_known else (), routers_known=routers_known,
+    )
+
+
+@pytest.fixture()
+def org(session, monkeypatch):
+    """Org tenancy; ``state`` says who is restricted and whether the router fetch fails."""
+    from cowork.db.scoped import TenantScope
+
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    us.get_app_settings.cache_clear()
+    state = {"restricted": {MEMBER_A}, "routers_known": True}
+
+    async def fake_org_catalog(*, org_id, user_id, bearer_token, refresh=False):
+        return _org_listing(restricted=user_id in state["restricted"], routers_known=state["routers_known"])
+
+    monkeypatch.setattr(ep, "fetch_org_model_catalog", fake_org_catalog)
+
+    def scope(user_id):
+        return TenantScope(org_mode=True, org_id=ORG, user_id=user_id)
+
+    def open_picker(user_id):
+        request = FakeRequest({"Authorization": f"Bearer jwt-{user_id}"})
+        return asyncio.run(ep.recommended_models(request, scope(user_id)))
+
+    def load(user_id):
+        return SettingService(session, scope(user_id)).load()
+
+    state.update(scope=scope, open_picker=open_picker, load=load)
+    yield state
+    us.get_app_settings.cache_clear()
+
+
+def test_a_restricted_member_does_not_remove_the_router_for_others(org, session):
+    org["open_picker"](MEMBER_B)
+    SettingService(session, org["scope"](MEMBER_B)).upsert_setting("planning_model", AUTO)
+    SettingService(session, org["scope"](MEMBER_A)).upsert_setting("planning_model", AUTO)
+
+    payload = org["open_picker"](MEMBER_A)
+
+    # Hidden from the member it is restricted for.
+    assert payload["recommendedModels"]["minds-cloud"] == [AIR]
+    assert payload["routerModels"] == []
+    assert AUTO not in payload["modelEnabled"]
+    # The org rows still offer it to everyone else.
+    b = org["load"](MEMBER_B)
+    assert json.loads(b.minds_model_enabled) == {AIR: True, AUTO: True}
+    assert json.loads(b.minds_router_models) == [AUTO]
+    assert b.resolved_planning_model == AUTO
+    a = org["load"](MEMBER_A)
+    assert json.loads(a.minds_model_restricted) == [AUTO]
+    assert a.resolved_planning_model == AIR
+    assert org["open_picker"](MEMBER_B)["routerModels"] == [AUTO]
+
+
+def test_an_org_router_fetch_failure_keeps_the_router_and_the_restriction(org, session):
+    org["open_picker"](MEMBER_B)
+    org["open_picker"](MEMBER_A)
+    SettingService(session, org["scope"](MEMBER_B)).upsert_setting("planning_model", AUTO)
+    org["routers_known"] = False
+
+    b_payload = org["open_picker"](MEMBER_B)
+    a_payload = org["open_picker"](MEMBER_A)
+
+    assert b_payload["routerModels"] == [AUTO]
+    assert a_payload["routerModels"] == []
+    b = org["load"](MEMBER_B)
+    assert json.loads(b.minds_model_enabled) == {AIR: True, AUTO: True}
+    assert json.loads(b.minds_router_models) == [AUTO]
+    assert b.resolved_planning_model == AUTO
+    assert json.loads(org["load"](MEMBER_A).minds_model_restricted) == [AUTO]
