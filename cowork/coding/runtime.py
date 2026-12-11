@@ -21,6 +21,7 @@ from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.terminal import TerminalBuffer
 from cowork.factory.engine_mcp import engine_mcp_server
 from cowork.factory.launch_memory import engine_memory_instructions
+from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.worktrees import managed_engine_workspace_paths
 from cowork.factory.worktree_ports import engine_ports
 
@@ -193,10 +194,17 @@ class RuntimeManager:
             ports = engine_ports(db_uri=self._factory_db_uri, session_id=session.id) if mcp else ()
             environment = {**session.environment, **{name: str(number) for name, number in ports}}
             instructions = session.developer_instructions
+            extra_folders: tuple[str, ...] = ()
             if mcp is not None and self._factory_db_uri is not None:
+                # The Project's extra folders join this runtime only, never the
+                # task's own folders, so agents never wait on each other for them.
+                extra_folders = tuple(launch_extra_folders(
+                    db_uri=self._factory_db_uri, project_id=session.project_id or "",
+                    besides=(*(item.workspace_path for item in workspaces), *session.additional_dirs),
+                ))
                 instructions = engine_memory_instructions(
                     db_uri=self._factory_db_uri, session_id=session.id, project_id=session.project_id,
-                    instructions=instructions,
+                    instructions=instructions, extra_folders=extra_folders,
                 )
             opened = engine.open_session(
                 cowork_root=str(self._root),
@@ -210,7 +218,8 @@ class RuntimeManager:
                     personality=session.personality,
                     network_access=session.network_access,
                     web_search=session.web_search and not _zdr_known_on(credentials),
-                    additional_dirs=tuple(session.additional_dirs),
+                    additional_dirs=(*session.additional_dirs, *extra_folders),
+                    extra_folders=extra_folders,
                     managed_workspaces=tuple(item.workspace_path for item in workspaces if item.workspace_kind in isolated),
                     backing_repositories=tuple(item.repository_root for item in workspaces if item.repository_root),
                     writes_allowed=session.writes_allowed,

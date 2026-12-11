@@ -229,17 +229,25 @@ def uses_permissions_profile(permission_mode: PermissionMode, platform: str | No
     return (platform or sys.platform) == "darwin" and permission_mode != PermissionMode.full_access
 
 
+#: The folders inside each of a Project's extra folders that stay read-only
+#: while the rest of the folder is writable: the agent settings Claude Code
+#: loads from a folder it adds, and the Git store, whose hooks run commands.
+EXTRA_FOLDER_READ_ONLY_NAMES = (".claude", ".git")
+
+
 def permissions_profile(
     permission_mode: PermissionMode,
     additional_dirs: tuple[str, ...] = (),
     network_access: bool = False,
     private_rules: dict[str, str] | None = None,
     managed_writes: tuple[str, ...] = (),
+    extra_folders: tuple[str, ...] = (),
 ) -> list[str]:
     """Config overrides for the effective workspace and private-storage permissions.
 
     A more specific path wins, so a denied entry holds inside a writable
-    folder and a writable folder holds inside a denied one.
+    folder and a writable folder holds inside a denied one. So does each
+    extra folder's ``.claude`` and ``.git``, which stay read-only inside it.
     """
     filesystem = {":root": "read"}
     if permission_mode != PermissionMode.read_only:
@@ -248,6 +256,9 @@ def permissions_profile(
     filesystem.update(private_rules or {})
     if permission_mode != PermissionMode.read_only:
         filesystem.update({path: "write" for path in managed_writes})
+    filesystem.update({
+        str(Path(folder) / name): "read" for folder in extra_folders for name in EXTRA_FOLDER_READ_ONLY_NAMES
+    })
     table = ",".join(f"{toml_string(path)}={toml_string(access)}" for path, access in filesystem.items())
     return [
         f"default_permissions={toml_string(PERMISSIONS_PROFILE)}",
@@ -291,6 +302,14 @@ def inside_private_storage(*, path: str | Path) -> bool:
     """Whether ``task_private_rules`` refuses ``path`` as a workspace Cowork doesn't manage."""
     roots, protected = private_workspace_roots()
     return within(path=Path(path).expanduser().resolve(), roots=(*roots, *protected))
+
+
+def contains_private_storage(*, path: str | Path) -> bool:
+    """Whether ``path`` holds any of Cowork's private storage, as the home folder does: ``within`` the other way
+    round, over the same roots as ``inside_private_storage``."""
+    folder = Path(path).expanduser().resolve()
+    roots, protected = private_workspace_roots()
+    return any(within(path=root, roots=(folder,)) for root in (*roots, *protected))
 
 
 def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[dict[str, str], tuple[str, ...]]:
@@ -340,7 +359,15 @@ def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[di
         factory_reads.update(map(Path, config.factory_workspaces))
         granted.update(factory_reads)
     grant_factory_branch_writes(config, granted, managed)
-    allowed_workspaces = managed | factory_reads
+    # The runtime checked each of the Project's extra folders again as it opened, and that check lets only the
+    # Library folder and the folders inside it sit in Cowork's private storage. Grant each such folder like a
+    # workspace, so its parents stay traversable and every other child of them stays denied.
+    library_grants = {
+        folder for folder in (Path(path).resolve() for path in config.extra_folders)
+        if within(path=folder, roots=roots) and not within(path=folder, roots=protected)
+    }
+    granted.update(library_grants)
+    allowed_workspaces = managed | factory_reads | library_grants
     for path in (workspace, *map(Path, config.additional_dirs)):
         selected = path.resolve()
         if within(path=selected, roots=protected) or (
@@ -470,7 +497,10 @@ def prepare_launch(
     profile: list[str] = []
     if uses_permissions_profile(permission, platform):
         private_rules, managed_writes = task_private_rules(config, workspace)
-        profile = permissions_profile(permission, config.additional_dirs, config.network_access, private_rules, managed_writes)
+        profile = permissions_profile(
+            permission, config.additional_dirs, config.network_access, private_rules, managed_writes,
+            extra_folders=config.extra_folders,
+        )
         resolved_policy = None
     overrides = [
         'model_provider="mindshub"',

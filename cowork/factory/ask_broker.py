@@ -415,10 +415,16 @@ def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: P
         reopen_launch_ask(session=session, row=routed, reason=reason, proposal=kept)
 
 
+def submitted_sign_off(*, row: AskRow) -> bool:
+    """An agent's submitted sign-off, which a relaunch, such as a restore after Cowork quits, leaves open: Sign off
+    and Send back start the next agent or a redo, so neither needs the process that asked."""
+    return bool(row.state == "open" and row.kind == "sign_off" and row.summary and row.handoff
+                and row.handoff.get("kind") == "sign_off")
+
+
 def pending_start_draft(*, row: AskRow) -> bool:
     """A submitted draft takes its answer from the person even when its submitting process is gone."""
-    return bool(row.state == "open" and row.kind == "sign_off" and row.summary and row.handoff
-                and row.handoff.get("kind") == "sign_off" and row.handoff.get("flow_agent") == "start_work")
+    return submitted_sign_off(row=row) and row.handoff is not None and row.handoff.get("flow_agent") == "start_work"
 
 
 def withdrawable(*, row: AskRow) -> bool:
@@ -483,12 +489,13 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent) -> list
     if event.kind == "failed" or (event.kind == "turn.ended" and event.data.reason == "failed"):
         reason = AGENT_FAILED
     explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
+    kept = submitted_sign_off if event.kind == "session.launching" else pending_start_draft
     closed = []
     for row in open_session_asks(
         session=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id,
         harness=event.harness,
     ):
-        if withdrawable(row=row) and (explicit_end or not pending_start_draft(row=row)):
+        if withdrawable(row=row) and (explicit_end or not kept(row=row)):
             finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason, at=event.at)
             closed.append(row.ask_id)
     return closed

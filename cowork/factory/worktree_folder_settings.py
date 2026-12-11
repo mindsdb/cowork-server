@@ -39,7 +39,18 @@ class WorktreeFolderSetting(BaseModel):
 def _default_key(owner: str) -> str:
     # Factory owns this sidecar setting. The generic settings API and environment importer
     # expose only registered UserSettings keys, so writes always pass the Factory checks.
-    return "factory_worktrees_folder." + sha256(owner.encode()).hexdigest()
+    return _DEFAULT_PREFIX + sha256(owner.encode()).hexdigest()
+
+
+_DEFAULT_PREFIX = "factory_worktrees_folder."
+
+
+def saved_worktree_roots(session: Session) -> list[Path]:
+    """The worktrees root each saved choice makes, every owner's default and every Project's own: the chosen
+    folder's ``FACTORY_FOLDER``, present or not."""
+    defaults = session.exec(select(Setting.value).where(Setting.scope.is_(None), Setting.key.startswith(_DEFAULT_PREFIX)))
+    chosen = session.exec(select(FactoryProjectWorktreeFolder.folder))
+    return [Path(folder) / FACTORY_FOLDER for folder in (*defaults, *chosen)]
 
 
 def _default(session: Session, owner: str) -> Setting | None:

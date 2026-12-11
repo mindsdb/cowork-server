@@ -16,6 +16,7 @@ without a mirror.
 """
 
 from collections.abc import Mapping
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
 
@@ -666,6 +667,9 @@ GoRefusal = Literal[
     # 409: the user's coordinator for the project is open. Two coordinator
     # starts recorded before the first one launched reach it at the second go.
     "coordinator_running",
+    # 409: one of the Project's extra folders is missing, can't be read, or
+    # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
+    "extra_folder_unavailable",
 ]
 
 #: The ``detail`` of a Start's 422 refusals for the Library page it names as
@@ -688,6 +692,84 @@ class RepositoryWithoutRemoteDetail(BaseModel):
     code: Literal["repository_without_remote"] = "repository_without_remote"
     message: str
     repository: str
+
+
+#: Where the window reads and saves a Project's extra folders: the folders
+#: outside the Project that its agents may read and write.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_EXTRA_FOLDERS_PATH = "/api/v1/factory/projects/{project_id}/extra-folders"
+
+#: The most extra folders one Project lists.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+EXTRA_FOLDERS_MAX = 16
+
+#: The longest path an extra folder may have, in characters.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+EXTRA_FOLDER_MAX_CHARS = 1024
+
+#: The response header that names the folder a refusal is about,
+#: percent-encoded because a header carries only Latin-1. Code's routes
+#: (``cowork.api.v1.endpoints.coding``) name it by its literal value.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+ERROR_FOLDER_HEADER = "X-MindsHub-Error-Folder"
+
+#: The code the go check, the relaunch and a launch's failure give when one of
+#: the Project's extra folders is missing, can't be read, or now fails a check
+#: its Save runs. Mirrored in cowork's src/shared/factory-contract.ts.
+EXTRA_FOLDER_UNAVAILABLE = "extra_folder_unavailable"
+
+
+class ExtraFolderRefusalCode(StrEnum):
+    """Why Save refused an extra folder, in the order Save checks each folder.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: Empty, relative, holding NUL, or longer than ``EXTRA_FOLDER_MAX_CHARS``.
+    folder_not_absolute = "folder_not_absolute"
+    #: The path doesn't exist or can't be read.
+    folder_missing = "folder_missing"
+    not_a_folder = "not_a_folder"
+    #: Cowork's private storage, or a folder inside it, other than the Library folder and the folders inside it.
+    inside_private_storage = "inside_private_storage"
+    #: A folder that holds any of Cowork's private storage, such as the home folder.
+    contains_private_storage = "contains_private_storage"
+    #: The user's agent settings or keys, a folder inside them, or one that holds them.
+    user_config_folder = "user_config_folder"
+    #: A Project's repository checkout or plain folder, or the Factory worktrees
+    #: folder, a folder inside one, or one that holds one.
+    overlaps_project_folder = "overlaps_project_folder"
+    #: The folder's resolved path holds ``*``, ``?``, ``[``, ``]`` or ``"``, which a Codex · MindsHub engine
+    #: can't be given.
+    unsupported_characters = "unsupported_characters"
+
+
+class ExtraFolderRefusalDetail(BaseModel):
+    """The 422 ``detail`` of a Save that refused a folder. Save changed nothing.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: ExtraFolderRefusalCode
+    #: The folder as the user sent it.
+    folder: str
+
+
+class ExtraFolders(BaseModel):
+    """A Project's extra folders: the resolved paths Save stored, in the user's
+    order. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    project_id: str
+    folders: list[str]
+
+
+class ExtraFoldersWrite(BaseModel):
+    """Save's body, which replaces the Project's whole list.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    folders: list[str] = Field(max_length=EXTRA_FOLDERS_MAX)
 
 
 #: Why a launch ended after the go check's yes.
@@ -716,6 +798,9 @@ LaunchFailedReason = Literal[
     # the agent without Cowork's tools, and the user never confirmed the
     # warning that says so.
     "sideload_unconfirmed",
+    # One of the Project's extra folders was missing, couldn't be read, or
+    # resolved somewhere else just before the spawn.
+    "extra_folder_unavailable",
 ]
 
 #: Claude Code's ``--permission-mode`` values a go can pick for one agent.
@@ -854,6 +939,11 @@ class GoCheckAnswer(BaseModel):
     start_line: str
     #: ``memory.md``'s text, composed by the sidecar.
     memory_md: str
+    #: The Project's extra folders, which desktop main passes as ``--add-dir``:
+    #: checked again at the go, and none that is the agent's working folder or
+    #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
+    #: runtime reads the list itself when it opens.
+    extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
     #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     #: True when the last managed settings the user received whole turn on
@@ -1026,6 +1116,9 @@ RelaunchRefusal = Literal[
     "conversation_unknown",
     # 503: the shim the session's ``mcp.json`` starts can't be repaired.
     "mcp_shim_unavailable",
+    # 409: one of the Project's extra folders is missing, can't be read, or
+    # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
+    "extra_folder_unavailable",
 ]
 
 
@@ -1098,6 +1191,9 @@ class _RelaunchAnswerFields(BaseModel):
     #: ``/branch`` is never empty.
     conversation_empty: bool
     memory_md: str
+    #: The Project's extra folders as the list stands now, as
+    #: ``GoCheckAnswer.extra_folders`` carries them.
+    extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     tab_open: bool
     #: The ports the session reserved with its branch folders, by variable
