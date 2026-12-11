@@ -558,8 +558,13 @@ def test_the_purge_removes_the_temporary_copy_a_crashed_publish_left(
         write_report(markdown="four", page_id=clock_test, base_version=3)
     leftover, = (entry for entry in path.parent.iterdir() if entry.name.endswith(".tmp"))
     assert leftover.read_bytes() == b"four"
-    # Names that only look like a copy of this page's file belong to someone else.
-    others = [path.parent / f".{path.name}.draft.tmp", path.parent / f".{path.name}x.{'0' * 32}.tmp"]
+    # Names that only look like a copy of this page's file belong to someone else: a copy of another file
+    # beside it, and an editor's own temporary file.
+    others = [
+        path.parent / f"{paths._staged_copy_prefix(f'{path.name}x')}{'0' * 16}.tmp",
+        path.parent / f"{paths._staged_copy_prefix(path.name)}draft.tmp",
+        path.parent / f".{path.name}.{'0' * 32}.tmp",
+    ]
     for other in others:
         other.write_bytes(b"not this page's")
     _trash(library_api=library_api, page_id=clock_test)

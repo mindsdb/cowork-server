@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from cowork.common import paths
 from cowork.factory import library, library_purge, library_watcher
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.library import LibraryError
@@ -219,7 +220,7 @@ def test_the_purge_keeps_a_listed_file_byte_for_byte_and_no_later_listing_lists_
     folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Committed\n")
     # A crashed save through Cowork leaves its temporary copy beside the file.
-    leftover = file.with_name(f".{file.name}.{uuid4().hex}.tmp")
+    leftover = file.with_name(f"{paths._staged_copy_prefix(file.name)}{uuid4().hex[:16]}.tmp")
     leftover.write_bytes(b"# Committed\n")
     before = _fingerprint(file=file)
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)

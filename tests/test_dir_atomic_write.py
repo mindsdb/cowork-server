@@ -11,13 +11,12 @@ import errno
 import json
 import os
 import stat
-import uuid
 from pathlib import Path
 
 import pytest
 
 from cowork.common import paths
-from cowork.common.paths import dir_atomic_write, pinned_dir
+from cowork.common.paths import dir_atomic_write, is_staged_copy, pinned_dir
 from cowork.services import artifact_identity, artifact_journal, artifact_revisions
 from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.artifact_metadata import ArtifactMetadata
@@ -85,9 +84,8 @@ def test_a_link_planted_at_the_temporary_name_is_never_written_through(tmp_path,
     folder_path = tmp_path / "folder"
     folder_path.mkdir()
     (folder_path / "record.json").write_bytes(b"old")
-    fixed = uuid.UUID(int=0)
-    monkeypatch.setattr(paths.uuid, "uuid4", lambda: fixed)
-    plant(target, folder_path / f".record.json.{fixed.hex}.tmp")
+    monkeypatch.setattr(paths.secrets, "token_hex", lambda size: "0" * 2 * size)
+    plant(target, folder_path / f"{paths._staged_copy_prefix('record.json')}{'0' * 16}.tmp")
 
     with pinned_dir(folder_path) as folder, pytest.raises(OSError):
         dir_atomic_write(folder, "record.json", content=b"new")
@@ -124,6 +122,79 @@ def test_a_write_that_fails_leaves_the_old_file_and_no_temporary_file(tmp_path, 
 
     assert (tmp_path / "record.json").read_bytes() == b"old"
     assert _leftovers(tmp_path) == []
+
+
+#: Names near the volumes' limits: 250 bytes, and 255 bytes in CJK characters of 3 bytes each, the most ext4
+#: takes (APFS counts 255 characters). A staged copy's name built on either would pass the limit.
+LONG_NAMES = [
+    pytest.param("n" * 247 + ".json", id="250-bytes"),
+    pytest.param("\u8b70" * 84 + ".md", id="cjk-255-bytes"),
+]
+
+
+@pytest.mark.parametrize("name", LONG_NAMES)
+@pytest.mark.parametrize("create_only", [False, True], ids=["replace", "create-only"])
+def test_a_name_at_the_volumes_limit_gets_its_copy_staged_beside_it(tmp_path, monkeypatch, name, create_only):
+    staged: list[str] = []
+    real_open = paths.dir_open
+
+    def spy(folder, child, *args, **kwargs):
+        staged.append(child)
+        return real_open(folder, child, *args, **kwargs)
+
+    if not create_only:
+        (tmp_path / name).write_bytes(b"old")
+    monkeypatch.setattr(paths, "dir_open", spy)
+    with pinned_dir(tmp_path) as folder:
+        dir_atomic_write(folder, name, content=b"new", create_only=create_only)
+
+    assert (tmp_path / name).read_bytes() == b"new"
+    copy, = staged
+    assert len(copy) == len(copy.encode()) == 41
+    assert is_staged_copy(copy, of=name)
+    assert not is_staged_copy(copy, of=name[1:])
+    assert sorted(path.name for path in tmp_path.iterdir()) == [name]
+
+
+@pytest.mark.parametrize("length", [3, 4, 8, 217, 255])
+def test_a_staged_copy_is_never_longer_than_the_name_the_copy_had_before(tmp_path, monkeypatch, length):
+    """A Windows path without long paths holds 260 characters, so a short name in a long folder path needs a
+    short copy too. The copy was named ``.{name}.{32 hex}.tmp`` before it took a name of fixed length, and no name
+    of 3 or more characters gets a longer one now."""
+    staged: list[str] = []
+    real_open = paths.dir_open
+
+    def spy(folder, child, *args, **kwargs):
+        staged.append(child)
+        return real_open(folder, child, *args, **kwargs)
+
+    name = ("n" * length)[:-3] + ".md" if length > 3 else "n.m"
+    monkeypatch.setattr(paths, "dir_open", spy)
+    with pinned_dir(tmp_path) as folder:
+        dir_atomic_write(folder, name, content=b"new")
+
+    copy, = staged
+    assert len(copy) <= len(f".{name}.{'0' * 32}.tmp")
+    assert is_staged_copy(copy, of=name)
+
+
+def test_a_staged_copy_names_only_its_own_child():
+    """The purge and a skill's update remove a staged copy by its child's name, so a name that only looks like
+    one, another child's copy, the name an older build gave a copy and an editor's own temporary file, never
+    counts."""
+    random = "0123456789abcdef"
+    own = f"{paths._staged_copy_prefix('notes.md')}{random}.tmp"
+    assert len(own) == 41 and is_staged_copy(own, of="notes.md")
+    for other in (
+        f"{paths._staged_copy_prefix('notes.md.bak')}{random}.tmp",
+        f"{paths._staged_copy_prefix('notes.md')}{random}0.tmp",
+        f"{paths._staged_copy_prefix('notes.md')}{random[:-1]}.tmp",
+        f"{paths._staged_copy_prefix('notes.md')}{random.upper()}.tmp",
+        f"{paths._staged_copy_prefix('notes.md')}draft.tmp",
+        f".notes.md.{random * 2}.tmp",
+        f"{paths._staged_copy_prefix('notes.md')}{random}.tmp.swp",
+    ):
+        assert not is_staged_copy(other, of="notes.md"), other
 
 
 def test_a_folder_that_cannot_be_synced_still_takes_the_write(tmp_path, monkeypatch):

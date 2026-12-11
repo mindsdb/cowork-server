@@ -18,6 +18,7 @@ from types import ModuleType
 import pytest
 
 import cowork.services.skills as skills_mod
+from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.services.skills import (
@@ -558,9 +559,13 @@ def test_a_skill_file_planted_as_a_link_is_not_written_through(skills_root, monk
     assert os.path.islink(copy / "SKILL.md")
 
 
-def test_a_temp_file_left_by_an_interrupted_write_does_not_block_the_update(skills_root, monkeypatch):
+@pytest.mark.parametrize("leftover", [
+    pytest.param(".SKILL.md.0123abcd.tmp", id="a-skill-write"),
+    pytest.param(f"{paths._staged_copy_prefix('SKILL.md')}{'0' * 16}.tmp", id="an-update-staged-copy"),
+])
+def test_a_temp_file_left_by_an_interrupted_write_does_not_block_the_update(skills_root, monkeypatch, leftover):
     copy = _seed_at_previous_version_with(OLD_BODY, shipped=True, monkeypatch=monkeypatch)
-    (copy / ".SKILL.md.0123abcd.tmp").write_text("half")
+    (copy / leftover).write_text("half")
 
     SkillService(_org()).ensure_builtin_skills()
 

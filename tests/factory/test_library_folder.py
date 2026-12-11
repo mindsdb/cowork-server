@@ -1954,3 +1954,43 @@ def test_a_listed_file_s_first_version_is_an_outside_writer_s_at_every_listing_a
         (1, "external", None), (2, "user", OWNER), (3, "user", OWNER),
     ]
     assert (notes / "saved.md").read_bytes() == b"# Saved\n"
+
+
+# --- Names at the volume's limit ---------------------------------------------
+
+
+@pytest.mark.parametrize("name", [
+    pytest.param("n" * 247 + ".md", id="250-bytes"),
+    # 255 bytes, the most ext4 takes, in CJK characters of 3 bytes each; APFS counts 255 characters.
+    pytest.param("議" * 84 + ".md", id="cjk-255-bytes"),
+])
+def test_a_save_a_restore_and_a_file_restore_from_the_window_land_in_a_listed_file_whose_name_is_at_the_limit(
+    folder_api, factory_home, factory_work_item_project, notes, name,
+):
+    """The listing takes any name the volume does. A save, a restore of a version and a restore of the file
+    through the window each write the file through a staged copy beside it, whose name never grows with the
+    file's, so each lands in the file and nothing waits."""
+    project_id = factory_work_item_project
+    file = _put(folder=notes, path=name, body=b"# Notes\n")
+    assert _save(folder_api, project_id=project_id, folder=notes).json()["listed"] == 1
+    page_id = _pages(db_uri=factory_home.db_uri, project_id=project_id)[name].page_id
+
+    saved = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions", json={
+        "base_version": 1, "body_markdown": "# Notes\n\nA line from Cowork's editor.\n", "save_id": str(uuid4()),
+    })
+    assert saved.status_code == 201, saved.text
+    assert file.read_bytes() == b"# Notes\n\nA line from Cowork's editor.\n"
+
+    restored = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions/1/restore", json={
+        "base_version": 2, "restore_id": str(uuid4()),
+    })
+    assert restored.status_code == 201, restored.text
+    assert file.read_bytes() == b"# Notes\n"
+
+    file.unlink()
+    file_restore = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/file")
+    assert file_restore.status_code == 204, file_restore.text
+    assert file.read_bytes() == b"# Notes\n"
+    assert _row(db_uri=factory_home.db_uri, page_id=page_id).pending_version is None
+    assert folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").json()["file_state"] == "ok"
+    assert [entry.name for entry in notes.iterdir()] == [name]

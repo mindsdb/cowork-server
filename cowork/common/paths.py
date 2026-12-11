@@ -13,12 +13,14 @@ silently leak across builds and defeat the isolation.
 """
 
 import errno
+import hashlib
 import os
+import re
+import secrets
 import shutil
 import stat
 import sys
 import time
-import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -546,6 +548,25 @@ def dir_create_exclusively(d: PinnedDir, name: str, *, content: bytes, mode: int
         raise
 
 
+def _staged_copy_prefix(name: str) -> str:
+    """What every staged copy's name for *name* starts with: ``.cowork-``,
+    the first 12 hex digits of the SHA-256 of the name's bytes, and ``-``."""
+    return f".cowork-{hashlib.sha256(os.fsencode(name)).hexdigest()[:12]}-"
+
+
+#: The rest of a staged copy's name: 16 random hex digits and ``.tmp``.
+_STAGED_COPY_SUFFIX = re.compile(r"[0-9a-f]{16}\.tmp")
+
+
+def is_staged_copy(entry: str, *, of: str) -> bool:
+    """Whether *entry* is a name ``dir_atomic_write`` gives its staged copy
+    of the child *of*, which a crash between the copy's write and its rename
+    leaves beside it. A staged copy of another child doesn't count, unless
+    the two names' digests share their first 48 bits."""
+    prefix = _staged_copy_prefix(of)
+    return entry.startswith(prefix) and _STAGED_COPY_SUFFIX.fullmatch(entry, len(prefix)) is not None
+
+
 def dir_atomic_write(
     d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_only: bool = False,
     before_replace: Callable[[], None] | None = None,
@@ -554,9 +575,15 @@ def dir_atomic_write(
 
     The bytes go to a new file beside *name*, created with ``O_EXCL |
     O_NOFOLLOW`` so nothing planted at that name is written through, synced,
-    and renamed over *name*. The rename acts on the name itself, so a link or a
-    second name already there is replaced, never written through. The new file
-    takes *mode* as its permission bits, and is private (0o600) without it.
+    and renamed over *name*. The new file's name has 41 ASCII characters
+    whatever *name* is (``is_staged_copy``), so a name up to the volume's
+    limit, 255 bytes on ext4 and 255 characters on APFS, still gets its
+    copy, and a name of 3 or more characters never gets a longer one than
+    ``.{name}.{32 hex}.tmp`` gave it, which a Windows path without long
+    paths counts toward its 260 characters. The rename acts on the name
+    itself, so a link or a second name already there is replaced, never
+    written through. The new file takes *mode* as its permission bits, and
+    is private (0o600) without it.
     When *create_only* is set, an existing name raises FileExistsError; on a
     volume that can't publish the copy exclusively, the bytes are written
     straight to *name* instead (``dir_create_exclusively``). *before_replace*
@@ -565,7 +592,7 @@ def dir_atomic_write(
     """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
-    tmp = f".{name}.{uuid.uuid4().hex}.tmp"
+    tmp = f"{_staged_copy_prefix(name)}{secrets.token_hex(8)}.tmp"
     try:
         fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
         _write_synced(d=d, fd=fd, content=content, mode=mode)

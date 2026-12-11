@@ -2,14 +2,13 @@
 
 import asyncio
 import logging
-import re
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select
 
-from cowork.common.paths import PinnedDir, dir_fsync, dir_scandir, dir_unlink
+from cowork.common.paths import PinnedDir, dir_fsync, dir_scandir, dir_unlink, is_staged_copy
 from cowork.factory.library import (
     PageLocation,
     PageLocationError,
@@ -38,13 +37,6 @@ def _due_page_ids(*, session: Session, now: datetime) -> list[str]:
     ).all())
 
 
-def _leftover_copy(*, name: str) -> re.Pattern[str]:
-    """The name ``dir_atomic_write`` gives its temporary copy of ``name``:
-    ``.<name>.<32 hex digits>.tmp``. A crash inside a publish can leave one
-    beside the page's file, holding the page's body."""
-    return re.compile(rf"\.{re.escape(name)}\.[0-9a-f]{{32}}\.tmp")
-
-
 def _unlink_unless_gone(*, folder: PinnedDir, name: str) -> None:
     try:
         dir_unlink(folder, name)
@@ -68,8 +60,8 @@ def _sync_folder(*, folder: PinnedDir, page_id: str) -> None:
 
 def _remove_page_file(*, location: PageLocation, page_id: str, keep_file: bool) -> None:
     """Unlink the page's file, unless ``keep_file``, and any temporary copy a
-    crashed publish left beside it, through the pinned folder and following
-    no link. Then sync the folder, so the unlinks are durable before the rows
+    crashed publish left beside it (``is_staged_copy``), through the pinned
+    folder and following no link. Then sync the folder, so the unlinks are durable before the rows
     go.
 
     Only ENOENT reads as already gone, for a name or for a folder on the way.
@@ -80,11 +72,10 @@ def _remove_page_file(*, location: PageLocation, page_id: str, keep_file: bool) 
     read, holds no temporary copy it can reach: it is logged, and the purge
     goes on.
     """
-    copy = _leftover_copy(name=location.name)
     try:
         with _page_folder(folder=location.folder, create=False) as folder:
             with dir_scandir(folder) as entries:
-                copies = [entry.name for entry in entries if copy.fullmatch(entry.name)]
+                copies = [entry.name for entry in entries if is_staged_copy(entry.name, of=location.name)]
             for name in copies if keep_file else [location.name, *copies]:
                 _unlink_unless_gone(folder=folder, name=name)
             # A file already gone may be an earlier purge's unlink that wasn't durable yet.
