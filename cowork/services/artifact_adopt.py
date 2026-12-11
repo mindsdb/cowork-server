@@ -75,15 +75,16 @@ class AdoptOutcome:
         return frozenset(result.slug for result in self.results if result.status == "adopted")
 
     def moved_folders(self, conversation_id: UUID) -> dict[str, str]:
-        """Each staged folder this pass moved, as project paths: its staging
-        path to the folder it is in now, the shared root's for an adopted
-        one (and for an "exists", whose staged copy was dropped), the
-        conversation's not-saved-artifacts folder for a kept one."""
+        """Where the saved answer names each staged folder of this pass, as
+        project paths: the shared root's for an adopted one (and for an
+        "exists", whose staged copy was dropped) and for a deferred or failed
+        one, which a later pass moves there; the conversation's
+        not-saved-artifacts folder for a kept one."""
         conversation_folder = "/".join(staging_names(conversation_id)[:2])
         staging = "/".join(staging_names(conversation_id))
         moved: dict[str, str] = {}
         for result in self.results:
-            if result.status in ("adopted", "exists"):
+            if result.status in ("adopted", "exists", "deferred", "failed"):
                 moved[f"{staging}/{result.slug}"] = "/".join((*_ARTIFACTS_SUBPATH, result.slug))
             elif result.kept_as is not None:
                 moved[f"{staging}/{result.slug}"] = f"{conversation_folder}/{files.KEPT_DIRNAME}/{result.kept_as}"

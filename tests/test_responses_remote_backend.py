@@ -5146,6 +5146,8 @@ async def test_the_saved_answer_names_staged_images_where_the_adoptions_moved_th
         AdoptResult("big-2b3c4d5e", "refused", "Big", reason="too_large", kept_as="big-2b3c4d5e"),
         AdoptResult("later-3c4d5e6f", "deferred", "Later"),
         AdoptResult("old-4d5e6f70", "exists", "Old"),
+        AdoptResult("broken-5e6f7081", "failed", "Broken"),
+        AdoptResult("kept-6f708192", "refused", "Kept", reason="owner_conflict"),
     ))
     handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before, at_end=at_end)
     real = responses_mod._with_moved_images
@@ -5168,7 +5170,9 @@ async def test_the_saved_answer_names_staged_images_where_the_adoptions_moved_th
         f"{staging}/left-1a2b3c4d": ".anton/artifacts/left-1a2b3c4d",
         f"{staging}/fresh-1a2b3c4d": ".anton/artifacts/fresh-1a2b3c4d",
         f"{staging}/big-2b3c4d5e": f"conversations/{conv_id}/not-saved-artifacts/big-2b3c4d5e",
+        f"{staging}/later-3c4d5e6f": ".anton/artifacts/later-3c4d5e6f",
         f"{staging}/old-4d5e6f70": ".anton/artifacts/old-4d5e6f70",
+        f"{staging}/broken-5e6f7081": ".anton/artifacts/broken-5e6f7081",
     }]
 
 

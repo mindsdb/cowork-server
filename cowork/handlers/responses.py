@@ -802,8 +802,8 @@ class _RemoteTurnArtifacts:
     # pod in this project); None otherwise. With the controller's read-only
     # root the pod can change only these and what is adopted.
     writable: frozenset[str] | None = None
-    # Staging folders the adoptions moved, by project path: the saved answer's
-    # image events name where each one is now (_with_moved_images).
+    # Staging folders of the adoptions, by project path: the saved answer's
+    # image events name where each one is or will be (_with_moved_images).
     moved_folders: dict[str, str] = field(default_factory=dict)
 
 
