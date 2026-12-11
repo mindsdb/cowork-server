@@ -3764,15 +3764,14 @@ class ResponsesHandler:
                             not_saved.extend(retried.lines())
                             retrying.moved_folders.update(retried.moved_folders(conv_id))
 
-                    # After the snapshot: what it moves counts as this turn's new
-                    # artifacts. A cancel waits for the pass, so the turn's end
-                    # still records what it moved.
-                    await run_to_completion(adopt_left_staged())
+                    # Before the pass, so a busy pool ends the turn before anything moves.
+                    listed = False
                     try:
                         writable_artifacts = await writable_artifacts_for_turn(
                             scope=scope, project_path=artifacts.project_path,
                             project_id=artifacts.project_id, artifacts_base=artifacts.base,
                         )
+                        listed = True
                     except PoolTimeoutError:
                         # The busy frame with its Retry-After, rather than a turn
                         # whose owner finds their own artifacts read-only.
@@ -3783,6 +3782,18 @@ class ResponsesHandler:
                             "[responses] could not list the artifacts this turn may write; the pod gets none",
                             exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+                    # After the snapshot: what it moves counts as this turn's new
+                    # artifacts. A cancel waits for the pass, so the turn's end
+                    # still records what it moved.
+                    await run_to_completion(adopt_left_staged())
+                    if (
+                        listed and scope.org_mode and turn_artifacts.adopted_before and scope.user_id
+                        and str(scope.user_id) == str(artifacts.creator)
+                    ):
+                        # The pass made the creator the owner of what it moved.
+                        writable_artifacts = [
+                            *sorted(turn_artifacts.adopted_before - set(writable_artifacts)), *writable_artifacts,
+                        ]
                     if scope.org_mode:
                         turn_artifacts.writable = frozenset(writable_artifacts)
             if remote_docs and artifacts is not None:

@@ -4959,7 +4959,7 @@ async def test_the_adoption_and_the_writable_list_come_before_the_job(monkeypatc
 
     await _run_staging_turn(handler, conv_id)
 
-    assert calls["order"][:3] == ["before_turn", "writable", "enqueue"]
+    assert calls["order"][:3] == ["writable", "before_turn", "enqueue"]
     before = calls["before_turn"]
     assert (before["project_path"], before["project_id"], before["conversation_id"], before["creator"]) == (
         tmp_path, _STAGING_PROJECT, conv_id, "creator-1",
@@ -5011,10 +5011,37 @@ async def test_a_busy_database_on_the_writable_list_ends_the_turn_busy_before_th
 
     await _run_staging_turn(handler, buffer=buffer)
 
-    assert "enqueue" not in calls["order"]
+    assert "enqueue" not in calls["order"] and "before_turn" not in calls["order"]
     failed = [frame for frame in buffer.frames if "response.failed" in frame]
     assert failed and "server_busy" in failed[-1] and "retry_after" in failed[-1]
     assert buffer.frames[-1] == "CLOSE:error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("user_id", "expected"), [
+    ("creator-1", ["left-1a2b3c4d", "mine-1"]),
+    ("user-456", ["mine-1"]),
+])
+async def test_the_slugs_adopted_before_the_turn_are_writable_for_the_creator(monkeypatch, tmp_path, user_id, expected):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    class OrgScope(_FakeScope):
+        org_mode = True
+
+    OrgScope.user_id = user_id
+    before = AdoptOutcome(results=(_adopted("left-1a2b3c4d", "Left"),))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before, writable=["mine-1"])
+    monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: OrgScope())
+
+    async def allowed(scope, permission):
+        return True
+
+    monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", allowed)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["job"]["writable_artifacts"] == expected
 
 
 @pytest.mark.asyncio
@@ -5085,7 +5112,7 @@ async def test_the_turn_end_adopts_first_and_its_slugs_join_the_turns_new_artifa
 
     await _run_staging_turn(handler, conv_id, buffer)
 
-    assert calls["order"] == ["before_turn", "writable", "enqueue", "turn_end", "diff"]
+    assert calls["order"] == ["writable", "before_turn", "enqueue", "turn_end", "diff"]
     assert (calls["turn_end"]["project_path"], calls["turn_end"]["conversation_id"], calls["turn_end"]["creator"]) == (
         tmp_path, conv_id, "creator-1",
     )
