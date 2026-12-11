@@ -803,14 +803,16 @@ class _RemoteTurnArtifacts:
     # root the pod can change only these and what is adopted.
     writable: frozenset[str] | None = None
     # Staging folders of the adoptions, by project path: the saved answer's
-    # image events name where each one is or will be (_with_moved_images).
+    # image and figure-source events name where each one is or will be
+    # (_with_moved_paths).
     moved_folders: dict[str, str] = field(default_factory=dict)
 
 
-def _with_moved_images(events: Sequence[dict], moved: dict[str, str]) -> list[dict]:
-    """``events`` with each generated image under a moved staging folder
-    named at its new place, so a reload fetches a file that exists. Events
-    that change are copied; the streamed ones are left as they were."""
+def _with_moved_paths(events: Sequence[dict], moved: dict[str, str]) -> list[dict]:
+    """``events`` with each generated image and figure-source step under a
+    moved staging folder named at its new place, so a reload fetches a file
+    that exists. Events that change are copied; the streamed ones are left
+    as they were."""
     if not moved:
         return list(events)
 
@@ -828,6 +830,12 @@ def _with_moved_images(events: Sequence[dict], moved: dict[str, str]) -> list[di
             event = {**event, "generated_images": [
                 {**image, "path": moved_path(image.get("path"))} if isinstance(image, dict) else image
                 for image in images
+            ]}
+        steps = event.get("steps") if event.get("type") == "response.figure_sources" else None
+        if isinstance(steps, list) and steps:
+            event = {**event, "steps": [
+                {**step, "path": moved_path(step.get("path"))} if isinstance(step, dict) else step
+                for step in steps
             ]}
         result.append(event)
     return result
@@ -3548,7 +3556,7 @@ class ResponsesHandler:
                 conversation_id=conv_id,
                 question_id=question_id,
                 text="".join(collected_text),
-                events=tuple(_with_moved_images(
+                events=tuple(_with_moved_paths(
                     collected_events, turn_artifacts.moved_folders if turn_artifacts is not None else {},
                 )),
                 tool_rows=tuple(turn_rows) if clean else (),

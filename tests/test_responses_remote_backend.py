@@ -5150,14 +5150,14 @@ async def test_the_saved_answer_names_staged_images_where_the_adoptions_moved_th
         AdoptResult("kept-6f708192", "refused", "Kept", reason="owner_conflict"),
     ))
     handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before, at_end=at_end)
-    real = responses_mod._with_moved_images
+    real = responses_mod._with_moved_paths
     seen = []
 
-    def with_moved_images(events, moved):
+    def with_moved_paths(events, moved):
         seen.append(dict(moved))
         return real(events, moved)
 
-    monkeypatch.setattr(responses_mod, "_with_moved_images", with_moved_images)
+    monkeypatch.setattr(responses_mod, "_with_moved_paths", with_moved_paths)
     monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
         _PERSISTENT, ("turn_delta", {"text": "Done."}), ("turn_completed", {"artifacts_touched": []}),
     ]))
@@ -5186,7 +5186,7 @@ def test_image_events_under_a_moved_folder_name_its_new_place():
     ]}
     other = {"type": "response.output_text.delta", "delta": "hi"}
 
-    events = responses_mod._with_moved_images([image_event, other], moved)
+    events = responses_mod._with_moved_paths([image_event, other], moved)
 
     assert events[0]["generated_images"] == [
         {"path": ".anton/artifacts/cat-1a2b3c4d/img/cat.png"},
@@ -5195,6 +5195,25 @@ def test_image_events_under_a_moved_folder_name_its_new_place():
     ]
     assert events[1] is other
     assert image_event["generated_images"][0]["path"] == f"{staging}/cat-1a2b3c4d/img/cat.png"
+
+
+def test_figure_source_steps_under_a_moved_folder_name_its_new_place():
+    staging = "conversations/c/.anton/artifact-staging"
+    moved = {f"{staging}/cat-1a2b3c4d": ".anton/artifacts/cat-1a2b3c4d"}
+    sources = {"type": "response.figure_sources", "figures": [], "steps": [
+        {"tool_use_id": "t1", "path": f"{staging}/cat-1a2b3c4d/data/stock.csv"},
+        {"tool_use_id": "t2", "path": "conversations/c/stock.csv"},
+        {"tool_use_id": "t3", "path": None},
+    ]}
+    other = {"type": "response.in_progress", "steps": [{"path": f"{staging}/cat-1a2b3c4d/x.csv"}]}
+
+    events = responses_mod._with_moved_paths([sources, other], moved)
+
+    assert [step["path"] for step in events[0]["steps"]] == [
+        ".anton/artifacts/cat-1a2b3c4d/data/stock.csv", "conversations/c/stock.csv", None,
+    ]
+    assert events[1] is other
+    assert sources["steps"][0]["path"] == f"{staging}/cat-1a2b3c4d/data/stock.csv"
 
 
 class _OrgScope(_FakeScope):
