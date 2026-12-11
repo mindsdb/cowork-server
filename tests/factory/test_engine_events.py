@@ -159,7 +159,7 @@ def test_fast_proposal_projects_its_persisted_engine_turn(db, code, factory_work
     from cowork.factory.input_contracts import EngineSubmission
     from cowork.factory.prompt_origins import save_engine_input
 
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: True)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(db.home / "memory"))
     agent = task(code=code, project=factory_work_item_project)
     adapter = EngineEventAdapter(db_uri=db.db_uri, store=code)

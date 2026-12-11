@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Literal, NamedTuple, Self
 from unicodedata import category
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func
@@ -16,11 +17,11 @@ from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import AskError, prepare_opening
 from cowork.factory.ask_records import Ask, MemorySlot, RuleItem
 from cowork.factory.events import MemoryProposed, MemoryProposedData
-from cowork.factory.models import AskRow, FactoryDroppedRule, FactoryEventRow, FactoryRuleTurn
+from cowork.factory.models import AskRow, FactoryDroppedRule, FactoryEventRow, FactoryRuleTurn, MemorySlotVersion
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.source_text import strip_hidden_characters
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 
 RuleKind = Literal["always", "never", "when"]
@@ -93,9 +94,16 @@ def rule_text_hash(*, text: str) -> str:
     return sha256(text.encode("utf-8")).hexdigest()
 
 
-def memory_is_on() -> bool:
+def memory_mode() -> str | None:
+    """``autopilot`` or ``copilot``, or None when memory is off."""
     settings = get_user_settings(LOCAL_SCOPE)
-    return settings.memory_enabled and settings.memory_mode in {"autopilot", "copilot"}
+    if settings.memory_enabled and settings.memory_mode in {"autopilot", "copilot"}:
+        return settings.memory_mode
+    return None
+
+
+def memory_is_on() -> bool:
+    return memory_mode() is not None
 
 
 class TypedQuote(NamedTuple):
@@ -175,13 +183,16 @@ def _open_turn(*, db: Session, scope: SessionScope, session_id: str) -> FactoryE
 
 
 def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RuleProposalInput,
-             at: datetime, enabled: bool, launch: FactoryEventRow) -> tuple[dict, TypedQuote | None]:
+             at: datetime, mode: str | None, change_id: str, launch: FactoryEventRow) -> tuple[dict, TypedQuote | None]:
     from cowork.factory.memory_versions import rule_kinds, saved_rule_exists
+    from cowork.factory.repository_facts import refresh_fact_date
 
-    if not enabled:
+    if mode is None:
         return {"error": "memory_off"}, None
+    autopilot = mode == "autopilot"
     if args.scope == "repository":
-        return _collect_fact(db=db, scope=scope, session_id=session_id, args=args, at=at, launch=launch), None
+        return _collect_fact(db=db, scope=scope, session_id=session_id, args=args, at=at, launch=launch,
+                             autopilot=autopilot, change_id=change_id), None
     if (args.scope == "managed" or (args.scope == "project" and args.slot == "profile")
             or (args.scope == "global" and args.slot == "lessons")):
         return {"error": "read_only_scope"}, None
@@ -217,16 +228,20 @@ def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RulePro
     except AskError as error:
         return {"error": error.body["detail"]}, quoted
     if duplicate is not None:
+        if args.slot == "lessons":
+            # A lesson Autopilot saved lists its source, whose date moves forward too.
+            refresh_fact_date(session=db, key=scope.project_id, text=args.text, at=at)
         return {"state": "duplicate", "date": duplicate.isoformat()}, quoted
     item = RuleItem(slot=args.slot, scope=args.scope, text=args.text, rule_kind=args.kind,
                     quote=args.quote, quote_turn_id=quoted.turn_id, quote_at=quoted.at,
                     replaces=replaces, replaces_kind=replaces_kind)
-    return _join_card(db=db, scope=scope, session_id=session_id, turn=turn, launch=launch, item=item, at=at), quoted
+    return _settle(db=db, scope=scope, session_id=session_id, turn=turn, launch=launch, item=item, at=at,
+                   autopilot=autopilot, change_id=change_id), quoted
 
 
 def _collect_fact(*, db: Session, scope: SessionScope, session_id: str, args: RuleProposalInput,
-                  at: datetime, launch: FactoryEventRow) -> dict:
-    """Check a repository fact's repository and evidence, then add it to its turn's card like a lesson."""
+                  at: datetime, launch: FactoryEventRow, autopilot: bool, change_id: str) -> dict:
+    """Check a repository fact's repository and evidence, then settle it like a lesson."""
     from cowork.factory.memory_versions import slot_entry_texts
     from cowork.factory.repository_facts import (
         OPEN_TURN_HINT, EvidenceMissing, find_evidence, normalized_fact, refresh_fact_date,
@@ -264,6 +279,17 @@ def _collect_fact(*, db: Session, scope: SessionScope, session_id: str, args: Ru
         return {"state": "duplicate", "date": at.isoformat()}
     item = RuleItem(slot="lessons", scope="repository", text=args.text, replaces=replaces, repo=tier.path,
                     repo_name=tier.name, command=found.command, evidence_seq=found.event.seq)
+    return _settle(db=db, scope=scope, session_id=session_id, turn=turn, launch=launch, item=item, at=at,
+                   autopilot=autopilot, change_id=change_id)
+
+
+def _settle(*, db: Session, scope: SessionScope, session_id: str, turn: FactoryEventRow, launch: FactoryEventRow,
+            item: RuleItem, at: datetime, autopilot: bool, change_id: str) -> dict:
+    """Autopilot saves a project lesson or a new repository fact at once. Every rule and profile line, and any
+    item that replaces another, joins the turn's card."""
+    if autopilot and item.slot == "lessons" and item.replaces is None:
+        return _stage_save(db=db, scope=scope, session_id=session_id, launch=launch, item=item, at=at,
+                           change_id=change_id)
     return _join_card(db=db, scope=scope, session_id=session_id, turn=turn, launch=launch, item=item, at=at)
 
 
@@ -271,6 +297,44 @@ def _holds(items: list[dict], *, facts: bool) -> bool:
     """Whether a card's items hold a repository fact, or with ``facts`` false a quoted item: a rule, profile line
     or lesson."""
     return any((RuleItem.model_validate(item).scope == "repository") == facts for item in items)
+
+
+def _stage_save(*, db: Session, scope: SessionScope, session_id: str, launch: FactoryEventRow, item: RuleItem,
+                at: datetime, change_id: str) -> dict:
+    """Stage the item as a new version of its slot under ``change_id``, with its source, for ``_publish_save``."""
+    from cowork.factory.memory_versions import AgentActor, stage_agent_save
+    from cowork.factory.repository_facts import save_fact_source
+    from cowork.factory.watched_files import memory_slot_key
+
+    key = memory_slot_key(scope=item.scope, project_id=scope.project_id, repo=item.repo)
+    agent = AgentActor(agent=launch.data.get("name"), session_id=session_id, work_item_id=scope.work_item_id)
+    try:
+        with db.begin_nested():
+            stage_agent_save(session=db, key=key, item=item, agent=agent, change_id=change_id, at=at)
+            save_fact_source(session=db, key=key, item=item, saved_by="automatically", session_id=session_id,
+                             work_item_id=scope.work_item_id, harness=scope.harness, at=at)
+    except AskError as error:
+        return {"error": error.body["detail"]}
+    return {"state": "saved"}
+
+
+def _publish_save(*, db_uri: str, change_id: str) -> dict:
+    """Write a staged Autopilot save to its file, as a card's Save is written.
+
+    A failed write leaves the version staged for the next start's recovery. An
+    outside edit that reached the file first is kept, and the save is lost.
+    """
+    from cowork.factory.memory_versions import publish_rule_slots
+
+    try:
+        publish_rule_slots(db_uri=db_uri, ask_id=change_id)
+    except AskError as error:
+        return {"error": error.body["detail"]}
+    with read_transaction(db_uri=db_uri) as db:
+        published = db.exec(select(MemorySlotVersion).where(MemorySlotVersion.ask_id == change_id)).first()
+    if published is None:
+        return {"error": "memory_slot_changed", "hint": "the file changed outside Cowork; read it and propose again"}
+    return {"state": "saved"}
 
 
 def _join_card(*, db: Session, scope: SessionScope, session_id: str, turn: FactoryEventRow, launch: FactoryEventRow,
@@ -310,24 +374,37 @@ def _join_card(*, db: Session, scope: SessionScope, session_id: str, turn: Facto
 def propose(*, scope: SessionScope, session_id: str, args: RuleProposalInput) -> dict:
     from cowork.factory.event_stream import append_in_transaction
 
-    enabled = memory_is_on()
-    if enabled and scope.harness == "codex_engine":
+    mode = memory_mode()
+    if mode is not None and scope.harness == "codex_engine":
         from cowork.factory.engine_events import drain_engine_events
 
         drain_engine_events(db_uri=scope.db_uri, session_id=session_id)
     at = datetime.now(UTC)
-    with write_transaction(db_uri=scope.db_uri) as db:
-        launch = active_launch_in_transaction(session=db, session_id=session_id)
-        if launch is None or launch.seq != scope.launch_seq:
-            raise RuleRefusal("unknown_session")
-        result, quoted = _collect(db=db, scope=scope, session_id=session_id, args=args, at=at, enabled=enabled, launch=launch)
-        append_in_transaction(session=db, event=MemoryProposed(
+
+    def proposed(result: dict, quoted: TypedQuote | None) -> MemoryProposed:
+        return MemoryProposed(
             session_id=session_id, user_id=scope.user_id, work_item_id=scope.work_item_id,
             project_id=scope.project_id, harness=scope.harness, source="mcp", at=at,
             data=MemoryProposedData(result=result.get("state") or result["error"], quote_passed=quoted is not None,
                                     quote_turn_id=quoted.turn_id if quoted else None, slot=args.slot, scope=args.scope,
                                     ask_id=result.get("ask_id")),
-        ))
+        )
+
+    change_id = f"memory-auto-{uuid4().hex}"
+    # Hold the writer from the staged save through its publication, as a card's Save does.
+    with writer_lock(db_uri=scope.db_uri):
+        with write_transaction(db_uri=scope.db_uri) as db:
+            launch = active_launch_in_transaction(session=db, session_id=session_id)
+            if launch is None or launch.seq != scope.launch_seq:
+                raise RuleRefusal("unknown_session")
+            result, quoted = _collect(db=db, scope=scope, session_id=session_id, args=args, at=at, mode=mode,
+                                      change_id=change_id, launch=launch)
+            if result.get("state") != "saved":
+                append_in_transaction(session=db, event=proposed(result, quoted))
+        if result.get("state") == "saved":
+            result = _publish_save(db_uri=scope.db_uri, change_id=change_id)
+            with write_transaction(db_uri=scope.db_uri) as db:
+                append_in_transaction(session=db, event=proposed(result, quoted))
     notifier_for(db_uri=scope.db_uri).publish()
     if "error" in result:
         raise RuleRefusal(result["error"], hint=result.get("hint"))

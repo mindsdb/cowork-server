@@ -1314,17 +1314,18 @@ class MemoryRuleQuote(FactoryModel, table=True):
 
 
 class MemoryRepositoryFact(FactoryModel, table=True):
-    """Where a saved repository fact came from, keyed by its tier and the hash of its normalized text.
+    """Where a saved repository fact, or a project lesson Autopilot saved, came from, keyed by its tier (the
+    repository's key or the project's id) and the hash of its normalized text.
 
-    It copies the command and its ``tool.used`` event's data, so a delete of
-    the agent's events leaves the source intact.
+    It copies a fact's command and its ``tool.used`` event's data, so a delete
+    of the agent's events leaves the source intact.
     """
 
     __tablename__ = "factory_memory_repository_facts"
 
     project_key: str = Field(primary_key=True)
     text_hash: str = Field(primary_key=True)
-    #: ``card``: the user saved it from a rule card.
+    #: ``card``: the user saved it from a rule card. ``automatically``: Autopilot saved it with no card.
     saved_by: str
     #: The agent's launch name, when its session row has one.
     agent: str | None = None

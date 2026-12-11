@@ -8,8 +8,9 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
+from pydantic import BaseModel
 from sqlalchemy import or_
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
@@ -93,18 +94,33 @@ def _slot_text(*, body: bytes | None) -> str:
         raise _conflict("memory_slot_unreadable") from error
 
 
+class AgentActor(BaseModel):
+    """The actor of a version Autopilot saved for an agent, with no card."""
+
+    kind: Literal["agent"] = "agent"
+    #: The agent's launch name, when its session row has one.
+    agent: str | None
+    session_id: str
+    work_item_id: str | None
+
+
 def _version(
     *, session: Session, key: str, slot: str, prior: MemorySlotVersion | None, body: bytes | None,
     at: datetime, ask: AskRow | None = None, publish_from: str | None = None, restored_from: int | None = None,
     outside_edit: bool = False, user_id: str | None = None, change_id: str | None = None,
+    agent: AgentActor | None = None,
 ) -> MemorySlotVersion:
-    """``ask`` is the card a version saves; a user's change from no card names ``user_id`` and its own ``change_id``."""
+    """``ask`` is the card a version saves; a user's change from no card names ``user_id`` and its own ``change_id``,
+    and an Autopilot save names its ``agent`` and its own ``change_id``."""
     if body is not None and len(body) > LIBRARY_MAX_BODY_BYTES:
         raise _conflict("memory_slot_too_large")
     if outside_edit:
         _slot_text(body=body)
     user_id = ask.user_id if ask else user_id
-    actor = {"kind": "user", "id": user_id} if user_id else {"kind": "external"}
+    if agent is not None:
+        actor = agent.model_dump()
+    else:
+        actor = {"kind": "user", "id": user_id} if user_id else {"kind": "external"}
     if (outside_edit and key and key != MANAGED_PROJECT_KEY and not key.startswith(REPOSITORY_KEY_PREFIX)
             and body is not None and (owner := factory_owner_user_id())):
         candidate = suspected_writer(session=session, owner_user_id=owner, project_id=key)
@@ -365,7 +381,22 @@ def _stage_selected(*, session: Session, ask: AskRow, head: MemorySlotVersion, b
         if item.scope == "repository":
             from cowork.factory.repository_facts import save_fact_source
 
-            save_fact_source(session=session, ask=ask, key=key, item=item, at=at)
+            save_fact_source(session=session, key=key, item=item, saved_by="card", session_id=ask.session_id,
+                             work_item_id=ask.work_item_id, harness=ask.harness, at=at)
+
+
+def stage_agent_save(*, session: Session, key: str, item: RuleItem, agent: AgentActor, change_id: str,
+                     at: datetime) -> None:
+    """Stage Autopilot's save of one item, with its quote, for ``publish_rule_slots(change_id)``."""
+    head, body = _baseline(session=session, key=key, slot=item.slot, at=at)
+    markdown = _add_line(markdown=_slot_text(body=body), item=item)
+    version = _version(session=session, key=key, slot=item.slot, prior=head, body=markdown.encode(), at=at,
+                       publish_from=_disk_hash(body), change_id=change_id, agent=agent)
+    session.add(MemoryRuleQuote(
+        project_key=key, slot=item.slot, text_hash=sha256(item.text.encode()).hexdigest(),
+        version=version.version, quote=item.quote, turn_id=item.quote_turn_id, session_id=agent.session_id,
+        updated_at=at,
+    ))
 
 
 def blocked_rule_undos(*, session: Session, ask_ids: list[str]) -> set[str]:
@@ -439,7 +470,9 @@ def _reconcile_files(*, session: Session, ask_id: str) -> None:
         staged.publish_from = None
         session.add(staged)
         if row is None:
-            # Legacy imported versions without a card cannot authorize a new write.
+            # Legacy imported versions, a removal and an Autopilot save have no card to authorize a new write.
+            # The unapplied version stays in history but can't block an Undo or be an outside edit's base.
+            staged.ask_id = None
             continue
         if staged.restored_from is not None:
             original = session.get_one(PageBlobRow, staged.sha256)

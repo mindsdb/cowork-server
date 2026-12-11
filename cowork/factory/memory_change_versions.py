@@ -42,7 +42,7 @@ def memory_change_base(*, session: Session, external: MemorySlotVersion) -> Memo
     latest_save = session.exec(select(MemorySlotVersion).where(
         MemorySlotVersion.project_key == key, MemorySlotVersion.slot == slot,
         MemorySlotVersion.version < external.version,
-        MemorySlotVersion.actor["kind"].as_string() == "user",
+        MemorySlotVersion.actor["kind"].as_string().in_(("user", "agent")),
         col(MemorySlotVersion.ask_id).is_not(None), col(MemorySlotVersion.publish_from).is_(None), ~superseded,
     ).order_by(col(MemorySlotVersion.version).desc()).limit(1)).first()
     return latest_save or session.get_one(MemorySlotVersion, (key, slot, 1))
