@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import html as _html
+import inspect
 import io
 import json
 import logging
@@ -1953,6 +1954,21 @@ def _upload_access(effective_access: dict[str, Any], *, owner_save: bool) -> dic
     return access
 
 
+def _send_link_title(
+    report_id: str, title: str, *, artifact_key, api_key: str, publish_url: str, ssl_verify
+) -> None:
+    """Best effort: the next rename, turn end or publish retries a failure."""
+    try:
+        from anton.publisher import set_title
+
+        set_title(
+            report_id, title, artifact_key=artifact_key, api_key=api_key,
+            publish_url=publish_url, ssl_verify=ssl_verify,
+        )
+    except Exception:
+        logger.warning("Could not update the link title after a publish", exc_info=True)
+
+
 def publish_artifact(
     artifact: Path,
     *,
@@ -2177,6 +2193,18 @@ def publish_artifact(
                 )
                 raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
         canonical_artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+        from cowork.services.artifact_rename import artifact_link_title, artifact_name, artifact_root, link_title
+
+        # The artifact's name, sent once and compared after the upload: a
+        # rename while a long upload runs is sent right after it.
+        title_root = artifact_root(publish_target, artifacts_base)
+        sent_title = (
+            artifact_link_title(title_root, published_dir, published_key, artifacts_base)
+            if title_root is not None
+            and is_mindshub_publish_url(publish_url)
+            and "title" in inspect.signature(publish).parameters
+            else None
+        )
         datasource_vault = None
         if is_fullstack:
             if not canonical_artifact_key:
@@ -2291,6 +2319,7 @@ def publish_artifact(
                 md_tmp_dir.cleanup()
             raise
 
+        title_kwargs = {"title": sent_title} if "title" in inspect.signature(publish).parameters else {}
         try:
             result = publish(
                 publish_source,
@@ -2316,6 +2345,7 @@ def publish_artifact(
                 previous_access=previous if isinstance(previous, dict) else None,
                 job_budget_s=job_budget_s,
                 on_job_accepted=on_job_accepted,
+                **title_kwargs,
             )
         except ArtifactOwnedByOtherUserError as exc:
             # Not a failure to log or wrap: the upload service holds this
@@ -2448,6 +2478,14 @@ def publish_artifact(
                 entry["publisher_origin"] = publish_url
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
+            if sent_title is not None:
+                # The page is known to be the artifact's own: re-read the name only.
+                current_title = link_title(artifact_name(title_root))
+                if current_title and current_title != sent_title:
+                    _send_link_title(
+                        returned_report_id, current_title, artifact_key=canonical_artifact_key,
+                        api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify,
+                    )
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
