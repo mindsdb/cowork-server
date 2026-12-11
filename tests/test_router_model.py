@@ -215,10 +215,11 @@ def _listing_with_router():
     )
 
 
+@pytest.mark.parametrize("value", [AUTO, f"latest:{AUTO}"])
 @pytest.mark.parametrize("key, rejected", [
     ("planning_model", False), ("coding_model", True), ("router_model", True),
 ])
-def test_a_router_is_rejected_for_every_role_but_planning(monkeypatch, key, rejected):
+def test_a_router_is_rejected_for_every_role_but_planning(monkeypatch, key, rejected, value):
     monkeypatch.setattr(providers, "fetch_minds_models", AsyncMock(return_value=_listing_with_router()))
     settings = UserSettings.model_validate(dict(
         minds_api_key="sk-test", minds_url="https://api.mindshub.ai",
@@ -226,7 +227,7 @@ def test_a_router_is_rejected_for_every_role_but_planning(monkeypatch, key, reje
         router_provider=Provider.MINDS_CLOUD,
     ))
 
-    reason = asyncio.run(providers.model_value_rejection(settings, key, AUTO))
+    reason = asyncio.run(providers.model_value_rejection(settings, key, value))
 
     assert (reason is not None) is rejected
     if rejected:

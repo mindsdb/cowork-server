@@ -1197,7 +1197,8 @@ async def model_value_rejection(
     # no chat models; in both cases we hold no evidence, so we allow. An image
     # model is refused by any good catalog that lacks it, even one listing none.
     served = list(listing.image_models) if image else listing.ids
-    if key in ("coding_model", "router_model") and value in listing.router_models:
+    bare = value[len(_LEGACY_MODEL_PREFIX):] if value.startswith(_LEGACY_MODEL_PREFIX) else value
+    if key in ("coding_model", "router_model") and bare in listing.router_models:
         role = "coding" if key == "coding_model" else "summarization"
         return (
             f"'{value}' picks a model per request, so it can't be the {role} model. "
