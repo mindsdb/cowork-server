@@ -9,6 +9,7 @@ import pytest
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import Provider, UserSettings
+from cowork.handlers.responses import ResponsesHandler
 from cowork.services import mindshub_teams, mindshub_zdr
 from cowork.services.mindshub_client import MindsHubAnswer, MindsHubReply
 from cowork.services.mindshub_zdr import ZdrState, zdr_on, zdr_on_for, zdr_state, zdr_state_for
@@ -235,6 +236,8 @@ def self_hosted(monkeypatch):
     monkeypatch.delenv("MINDS_URL", raising=False)
     monkeypatch.delenv("AUTH_SERVICE_BASE_URL", raising=False)
     monkeypatch.delenv("COWORK_TURN_AUTH_INTERNAL_BASE_URL", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.delenv("COWORK_MINDS_AUTH_ORIGIN", raising=False)
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     enable_self_hosted(monkeypatch)
     get_app_settings.cache_clear()
@@ -272,6 +275,28 @@ def test_self_hosted_with_minds_url_elsewhere_never_reads_zdr(mindshub, self_hos
     settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
     assert _stored_key_read(settings) is ZdrState.UNKNOWN
     assert mindshub.asked == []
+
+
+def test_self_hosted_with_minds_url_on_another_mindshub_never_reads_zdr(mindshub, self_hosted, monkeypatch):
+    # Without its own auth host the read goes to production's, which a staging key doesn't belong to.
+    monkeypatch.setenv("MINDS_URL", "https://api.staging.mindshub.ai/v1")
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    assert _stored_key_read(settings) is ZdrState.UNKNOWN
+    assert mindshub.asked == []
+
+
+def test_a_self_hosted_turn_with_minds_url_elsewhere_never_reads_zdr(mindshub, self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    assert asyncio.run(ResponsesHandler().zdr_state(None, settings)) is ZdrState.UNKNOWN
+    assert mindshub.asked == []
+
+
+def test_a_self_hosted_turn_with_a_role_on_mindshub_reads_zdr(mindshub, self_hosted, monkeypatch):
+    monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
+    settings = UserSettings(minds_api_key="mdb_x", planning_provider=Provider.MINDS_CLOUD)
+    assert asyncio.run(ResponsesHandler().zdr_state(None, settings)) is ZdrState.OFF
+    assert [bearer for _path, bearer in mindshub.asked] == ["mdb_x"]
 
 
 def test_self_hosted_with_minds_url_elsewhere_reads_zdr_from_the_operators_auth_host(

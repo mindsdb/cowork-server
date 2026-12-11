@@ -1949,6 +1949,8 @@ class ResponsesHandler:
             if not bearer:
                 if settings is None:
                     settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+                if mindshub_zdr.self_hosted_skips_zdr(settings):
+                    return ZdrState.UNKNOWN
                 bearer = inference_api_key_str(settings, Provider.MINDS_CLOUD)
         return await mindshub_zdr.zdr_state(
             bearer_token=bearer or "", org_id=self.scope.org_id or "", user_id=self.scope.user_id or "",

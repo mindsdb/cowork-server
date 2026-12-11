@@ -7,10 +7,11 @@ read as their permissions (cowork.services.mindshub_teams).
 from __future__ import annotations
 
 import logging
+import re
+from urllib.parse import urlsplit
 
-from cowork.common.settings.app_settings import OAuthSettings, get_app_settings
+from cowork.common.settings.app_settings import OAuthSettings, default_minds_auth_host, get_app_settings
 from cowork.services.mindshub_teams import ZdrState, fetch_mindshub_permissions, recent_org_zdr_state
-from cowork.services.providers import is_minds_host
 
 logger = logging.getLogger(__name__)
 
@@ -37,18 +38,30 @@ async def zdr_on(*, bearer_token: str, org_id: str, user_id: str) -> bool:
     return await zdr_state(bearer_token=bearer_token, org_id=org_id, user_id=user_id) is not ZdrState.OFF
 
 
+def self_hosted_skips_zdr(settings) -> bool:
+    """Whether a self-hosted server must not read ZDR with its stored MindsHub key.
+
+    It reads only for a role on the MindsHub its operator set, and only from an auth host the
+    operator chose: ``AUTH_SERVICE_BASE_URL``, or the default one when ``MINDS_URL`` is its API host.
+    The read never goes to ``MINDS_URL`` itself. Skipping answers UNKNOWN, which only keeps Jev off."""
+    from cowork.common.settings.user_settings import Provider, mindshub_url_configured
+
+    if get_app_settings().deployment_kind != "self-hosted":
+        return False
+    roles = (settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider)
+    if not mindshub_url_configured(settings) or Provider.MINDS_CLOUD not in roles:
+        return True
+    if OAuthSettings().auth_service_base_url:
+        return False
+    api_host = (urlsplit(settings.minds_url).hostname or "").lower()
+    return re.sub(r"^api([.-])", r"auth\1", api_host) != (urlsplit(default_minds_auth_host()).hostname or "")
+
+
 async def zdr_state_for(*, scope, settings, org_bearer: str = "", turn_key: str = "") -> ZdrState:
     """``zdr_state`` asked as the caller: their bearer on the web, else the turn's key or the stored MindsHub key."""
     from cowork.common.settings.user_settings import Provider, provider_api_key_str
 
-    # A self-hosted server asks only for a role on MindsHub, and only an auth host its operator chose:
-    # the read ignores MINDS_URL, so a MINDS_URL elsewhere is no opt-in. UNKNOWN only keeps Jev off.
-    if get_app_settings().deployment_kind == "self-hosted" and (
-        Provider.MINDS_CLOUD not in (
-            settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider,
-        )
-        or not (OAuthSettings().auth_service_base_url or is_minds_host(settings.minds_url))
-    ):
+    if self_hosted_skips_zdr(settings):
         return ZdrState.UNKNOWN
     if scope.org_mode and org_bearer:
         bearer = org_bearer
