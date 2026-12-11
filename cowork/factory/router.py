@@ -24,12 +24,17 @@ from cowork.factory.agents_preferences import router as agents_preferences_route
 from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.contract import (
+    FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
+    FACTORY_SIGNED_IN_HEADER,
+    ExtraFolders,
+    ExtraFoldersWrite,
+)
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import event_frames, parse_after, parse_event_id, stream_position
 from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
-from cowork.factory.launch_routes import router as launch_router
+from cowork.factory.launch_routes import factory_route, router as launch_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
@@ -40,6 +45,12 @@ from cowork.factory.project_connections import (
     ProjectConnectionsPatch,
     get_connections,
     update_connections,
+)
+from cowork.factory.project_extra_folders import (
+    ExtraFolderRefused,
+    get_extra_folders,
+    refusal_headers,
+    save_extra_folders,
 )
 from cowork.factory.prompt_origins import router as prompt_router
 from cowork.factory.records_delete_routes import router as records_delete_router
@@ -129,6 +140,43 @@ def edit_project_connections(
         raise HTTPException(status_code=409, detail=str(error)) from None
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
+
+
+_EXTRA_FOLDERS_ROUTE = factory_route(FACTORY_PROJECT_EXTRA_FOLDERS_PATH)
+
+
+@router.get(_EXTRA_FOLDERS_ROUTE, dependencies=[Depends(require_single_user)], response_model=ExtraFolders)
+def project_extra_folders(*, project_id: UUID) -> ExtraFolders:
+    try:
+        return get_extra_folders(db_uri=_db_uri(), project_id=project_id)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+
+
+@router.put(
+    _EXTRA_FOLDERS_ROUTE,
+    dependencies=[Depends(require(WindowProof)), Depends(require_single_user)],
+    response_model=ExtraFolders,
+    responses={422: {"description": "ExtraFolderRefusalDetail: the first folder a check refused; nothing changed"}},
+)
+def edit_project_extra_folders(
+    *, project_id: UUID, write: ExtraFoldersWrite, request: Request,
+    signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
+) -> ExtraFolders:
+    """Replace the Project's extra folders, which every agent of the Project may read and write."""
+    if app_secret.held_handoff() is None:
+        raise WindowProof.refusal(request=request)
+    if signed_in != "1" or factory_owner_user_id() is None:
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    try:
+        return save_extra_folders(db_uri=_db_uri(), project_id=project_id, write=write)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+    except ExtraFolderRefused as refused:
+        raise HTTPException(
+            status_code=422, detail=refused.detail.model_dump(mode="json"),
+            headers=refusal_headers(code=refused.detail.code, folder=refused.detail.folder),
+        ) from None
 
 
 @router.patch("/work-items/{work_item_id}", dependencies=[Depends(require(WindowProof))], response_model=WorkItem)

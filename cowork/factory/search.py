@@ -21,7 +21,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.start_routes import start_owner
-from cowork.factory.work_item_contracts import FlowAgent, WorkItemState, WorkKind
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, FlowAgent, WorkItemState, WorkKind
 from cowork.factory.write_path import read_transaction
 
 # The desktop mirrors the route and these four hit kinds.
@@ -99,7 +99,7 @@ _sessions = FactorySessionRow.__table__
 _members = FactoryWorkItemMember.__table__
 _RUNNING_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) in {"working", "needs_you"})
 # An agent in these states waits on the user: on a trust or approval prompt in its terminal, or on a blocking ask.
-_WAITING_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) == "needs_you")
+_NEEDS_YOU_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) == "needs_you")
 
 
 def _item_link(*, owner: str, project: ColumnElement, item_id: ColumnElement, include_membership: bool = False):
@@ -135,9 +135,11 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
         agent.project_id, agent.projection["work_item_id"].as_string().label("projected_id"),
         _members.c.work_item_id.label("joined_id"), agent_state.label("state"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id)).where(
+        # The account filter is defense in depth: a launch already refuses another account's work item
+        # (launches.approved_launch). The side bar's snapshot (snapshot.read_factory_state) does not scope agents by account.
         agent.user_id == owner, agent_state.in_(_RUNNING_STATES),
     ).cte("active_agents")
-    waiting = select(active).where(active.c.state.in_(_WAITING_STATES)).cte("waiting_agents")
+    needs_you_agents = select(active).where(active.c.state.in_(_NEEDS_YOU_STATES)).cte("needs_you_agents")
 
     def has_agent(*, agents: CTE) -> ColumnElement[bool]:
         return or_(
@@ -146,7 +148,9 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
         )
 
     # An open item needs the user while it holds a blocking ask or an agent that waits on the user.
-    needs_you = item.state.in_(("draft", "in_progress")) & (blocking | has_agent(agents=waiting))
+    # cowork's src/renderer/cowork/factory/inbox/inboxModel.ts holds the side bar's copy of this rule in
+    # buildEntries and workItemStanding: change both together.
+    needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents))
     exact_number = cast(item.number, String) == needle.removeprefix("#")
     query = select(
         _item_id.label("id"), item.project_id, item.title, item.number, item.item_type, item.state, item.work_kind,
