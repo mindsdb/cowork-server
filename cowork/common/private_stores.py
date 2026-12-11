@@ -1,12 +1,13 @@
 """Configured stores shared by desktop filesystem access checks."""
 
+import sys
 from pathlib import Path
 
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from cowork.common.encryption import key_file_path
-from cowork.common.paths import cowork_home, shared_cowork_home
+from cowork.common.paths import cowork_data_locations, cowork_home, shared_cowork_home
 from cowork.common.settings.app_settings import OAuthSettings, get_app_settings
 
 
@@ -43,11 +44,13 @@ def app_data_roots() -> list[Path]:
     which every organization's store lives; the desktop's shared home when
     desktop main runs this sidecar on one account's root inside it
     (``shared_cowork_home``), since it holds the other accounts' data; the
-    coding store, Anton's folder in the user's home, and each private store.
-    A folder a person picks for Cowork to use, a chat's working folder or a
-    project's Library folder, may not equal, sit inside or hold one."""
+    coding store; Cowork's data at the names every build gives it
+    (``cowork_data_locations``): each build's home, the installers' provision
+    folders, ``~/.anton`` and each build's Electron profile; and each private
+    store. A folder a person picks for Cowork to use, a chat's working folder
+    or a project's Library folder, may not equal, sit inside or hold one."""
     shared = shared_cowork_home()
     return [
         cowork_home(), *([] if shared is None else [shared]), Path(get_app_settings().coding.root_dir),
-        Path.home() / ".anton", *private_stores(),
+        *cowork_data_locations(platform=sys.platform), *private_stores(),
     ]

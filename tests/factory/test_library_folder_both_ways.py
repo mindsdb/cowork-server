@@ -36,6 +36,7 @@ from fastapi.testclient import TestClient
 from httpx import Response
 from sqlmodel import Session
 
+from cowork.common import paths
 from cowork.db import session as db_session
 from cowork.factory import library_folder, library_purge
 from cowork.factory.contract import (
@@ -56,6 +57,7 @@ from tests.factory.test_library_folder import (
     PERMISSION_BITS,
     POSIX_ONLY,
     _add_project,
+    _an_agents_worktree_in,
     _cowork_named,
     _look,
     _pages,
@@ -63,6 +65,7 @@ from tests.factory.test_library_folder import (
     _real,
     _save,
     _store_file,
+    _the_persons_home,
     folder_api,  # noqa: F401  (a fixture)
 )
 from tests.factory.test_library_project_folder import _put, _row
@@ -408,6 +411,65 @@ def _a_sibling_of_the_shared_home(scene: Scene) -> Pick:
     notes = _the_shared_home(scene).parent / "notes"
     _put(folder=notes, path="ideas.md", body=b"# Ideas\n")
     return Pick(folder=notes, listed=("ideas.md",))
+
+
+def _cowork_s_data_by_name(scene: Scene) -> Path:
+    """Every build's data on disk at the names it gives it (``cowork_data_locations``), with the Preview build's
+    agent worktree of the app in its home. The person's home folder is ``scene.user``, as ~, and
+    ``scene.user / "root"`` stands for the disk's root, whose /Library holds the installer's system provision
+    folder. Answers the app-data folder of the platform the row runs on: ~/Library/Application Support on
+    macOS."""
+    app_data = _the_persons_home(user=scene.user, root=scene.user / "root", monkeypatch=scene.monkeypatch)
+    for location in paths.cowork_data_locations(platform=sys.platform):
+        location.mkdir(parents=True, exist_ok=True)
+    _an_agents_worktree_in(home=scene.user / ".cowork-preview")
+    _put(folder=app_data / "anton", path="notes.md", body=b"# Notes\n")
+    return app_data
+
+
+def _another_builds_home(scene: Scene) -> Pick:
+    _cowork_s_data_by_name(scene)
+    return Pick(folder=scene.user / ".cowork-preview")
+
+
+def _the_installers_provision_folder(scene: Scene) -> Pick:
+    _cowork_s_data_by_name(scene)
+    return Pick(folder=scene.user / ".cowork-provision")
+
+
+def _the_system_library(scene: Scene) -> Pick:
+    # /Library, which holds the installer's system provision folder.
+    _cowork_s_data_by_name(scene)
+    return Pick(folder=scene.user / "root" / "Library")
+
+
+def _prods_electron_profile(scene: Scene) -> Pick:
+    return Pick(folder=_cowork_s_data_by_name(scene) / "anton")
+
+
+def _docs_in_another_builds_agent_worktree(scene: Scene) -> Pick:
+    # A prod sidecar beside the Preview build's agent worktree.
+    _cowork_s_data_by_name(scene)
+    return Pick(folder=scene.user / ".cowork-preview" / "factory" / "worktrees" / "workspaces" / "s1" / "app" / "docs")
+
+
+def _a_folder_named_like_a_build_home(scene: Scene) -> Pick:
+    _cowork_s_data_by_name(scene)
+    notes = scene.user / ".cowork-notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    return Pick(folder=notes, listed=("plan.md",))
+
+
+def _the_notes_beside_every_builds_data(scene: Scene) -> Pick:
+    _cowork_s_data_by_name(scene)
+    return Pick(folder=scene.notes, listed=tuple(NOTES))
+
+
+def _an_icloud_vault_beside_the_app_data_folder(scene: Scene) -> Pick:
+    _cowork_s_data_by_name(scene)
+    vault = scene.user / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents" / "Vault"
+    _put(folder=vault, path="Daily/2026-12-11.md", body=b"# Today\n")
+    return Pick(folder=vault, listed=("Daily/2026-12-11.md",))
 
 
 def _a_sibling_of_another_projects_folder(scene: Scene) -> Pick:
@@ -953,6 +1015,19 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _save_row(lambda scene: Pick(folder=_the_shared_home(scene) / "accounts" / "other"))), ()),
     (Row("a-sibling-of-the-shared-home-from-a-second-account", "allow", _save_row(_a_sibling_of_the_shared_home)),
      ()),
+    # Cowork's data at the names every build gives it beside the person's folders next to it.
+    (Row("another-builds-home", "library_folder_data_folder", _save_row(_another_builds_home)), ()),
+    (Row("docs-in-another-builds-agent-worktree", "library_folder_data_folder",
+         _save_row(_docs_in_another_builds_agent_worktree)), ()),
+    (Row("the-installers-provision-folder", "library_folder_data_folder",
+         _save_row(_the_installers_provision_folder)), ()),
+    (Row("prods-electron-profile", "library_folder_data_folder", _save_row(_prods_electron_profile)), ()),
+    (Row("the-app-data-folder-that-holds-the-profiles", "library_folder_data_folder",
+         _save_row(lambda scene: Pick(folder=_cowork_s_data_by_name(scene)))), ()),
+    (Row("a-folder-named-like-a-build-home", "allow", _save_row(_a_folder_named_like_a_build_home)), ()),
+    (Row("the-notes-beside-every-builds-data", "allow", _save_row(_the_notes_beside_every_builds_data)), ()),
+    (Row("an-icloud-vault-beside-the-app-data-folder", "allow", _save_row(_an_icloud_vault_beside_the_app_data_folder)),
+     ()),
     # Folders Factory keeps worktrees in beside the person's folders next to them.
     (Row("an-agents-worktree", "library_folder_worktrees_folder", _save_row(_an_agents_worktree)), ()),
     (Row("docs-in-an-agents-worktree", "library_folder_worktrees_folder", _save_row(_docs_in_an_agents_worktree)),
@@ -1120,13 +1195,30 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
 ]
 
 
-@pytest.mark.parametrize("row", [pytest.param(row, id=row.case, marks=marks) for row, marks in ROWS])
-def test_each_row_gets_what_it_must(scene, row, record_property):
+#: The row only macOS has: only a macOS pkg stages server credentials in /Library for every account
+#: (``paths.SYSTEM_PROVISION``).
+MACOS_ROW = Row(
+    "the-system-library-that-holds-the-installers-provision-folder", "library_folder_data_folder",
+    _save_row(_the_system_library),
+)
+
+
+def _gets_what_it_must(*, scene: Scene, row: Row, record_property) -> None:
     seen = row.run(scene)
     record_property("outcome", seen.outcome)
 
     assert seen.outcome == row.must
     assert seen.got == seen.want
+
+
+@pytest.mark.parametrize("row", [pytest.param(row, id=row.case, marks=marks) for row, marks in ROWS])
+def test_each_row_gets_what_it_must(scene, row, record_property):
+    _gets_what_it_must(scene=scene, row=row, record_property=record_property)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the pkg's system provision folder is macOS only")
+def test_the_macos_row_gets_what_it_must(scene, record_property):
+    _gets_what_it_must(scene=scene, row=MACOS_ROW, record_property=record_property)
 
 
 def test_every_refusal_has_a_row_and_a_row_that_must_be_taken():

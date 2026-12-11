@@ -97,6 +97,75 @@ def shared_cowork_home() -> Path | None:
     return Path(raw).expanduser().absolute() if raw else None
 
 
+#: Each build kind's data home in the user's home folder, as cowork's
+#: ``src/main/channels.ts`` names it: prod's, dev's, preview's and stable's.
+BUILD_HOME_NAMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable")
+#: Electron's user data folder for every build kind, in the platform's app-data
+#: folder. prod's is frozen to ``anton``.
+ELECTRON_PROFILE_NAMES = (
+    "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
+    "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
+)
+#: Where a macOS pkg installed with nobody signed in stages server credentials
+#: for every account. No other platform writes it.
+SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
+
+
+def electron_app_data(*, platform: str) -> Path:
+    """The folder Electron keeps each app's user data in on ``platform``
+    (``app.getPath('appData')``): ``~/Library/Application Support`` on macOS,
+    the roaming AppData on Windows, and ``$XDG_CONFIG_HOME`` or ``~/.config``
+    elsewhere."""
+    user = Path.home()
+    if platform == "darwin":
+        return user / "Library" / "Application Support"
+    if platform == "win32":
+        return Path(os.environ.get("APPDATA") or user / "AppData" / "Roaming")
+    return Path(os.environ.get("XDG_CONFIG_HOME") or user / ".config")
+
+
+def cowork_data_locations(*, platform: str) -> list[Path]:
+    """Cowork's own data at the names every build gives it, present or not.
+
+    The list holds each build's home in the user's home folder, the folder the
+    installer stages server credentials in for one account
+    (``~/.cowork-provision``), ``~/.anton``, whose ``.env`` holds the CLI's
+    provider keys, Electron's profile for each build in ``platform``'s app-data
+    folder (``electron_app_data``), and on macOS ``SYSTEM_PROVISION``. A home
+    another build creates later is on the list before it exists. No other
+    platform's list holds ``SYSTEM_PROVISION``: on Windows it has no drive, so
+    it is not absolute, and anton's AppContainer sandbox refuses a denied root
+    that is not absolute.
+
+    It is the one list of these names: Code mode's private roots
+    (``cowork.coding.private_state``), the desktop sandbox's denied roots
+    (``cowork.desktop_sandbox``) and the roots a chat's working folder and a
+    project's own Library folder may not overlap
+    (``cowork.common.private_stores.app_data_roots``) each read it. It names
+    each folder exactly, so a person may still pick their own
+    ``~/.cowork-notes`` as a working folder or a Library folder.
+    """
+    user = Path.home()
+    app_data = electron_app_data(platform=platform)
+    return [
+        *(user / name for name in (*BUILD_HOME_NAMES, ".cowork-provision", ".anton")),
+        *(app_data / name for name in ELECTRON_PROFILE_NAMES),
+        *([SYSTEM_PROVISION] if platform == "darwin" else []),
+    ]
+
+
+def cowork_data_by_prefix(*, platform: str) -> list[Path]:
+    """The folders on disk named like Cowork's data: each ``.cowork*`` in the
+    user's home folder and each ``MindsHub Cowork*`` in ``platform``'s
+    app-data folder. A read denial adds them for a home a developer made by
+    hand, such as one ``COWORK_DEV_HOME`` names, since denying a person's
+    ``~/.cowork-notes`` to a sandboxed task costs little. A refusal of a folder
+    a person picks leaves them out (``cowork_data_locations``)."""
+    app_data = electron_app_data(platform=platform)
+    found = sorted(Path.home().glob(".cowork*"))
+    return found + (sorted(app_data.glob("MindsHub Cowork*")) if app_data.is_dir() else [])
+
+
 def desktop_coding_root() -> Path:
     """The desktop's Code store, shared by its runtime and pre-start readers."""
     from cowork.common.settings.app_settings import get_app_settings

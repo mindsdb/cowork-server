@@ -267,10 +267,11 @@ def permissions_profile(
     ]
 
 
-def private_workspace_roots() -> tuple[set[Path], set[Path]]:
+def private_workspace_roots(*, platform: str | None = None) -> tuple[set[Path], set[Path]]:
     """Where no task may pick its workspace: Cowork's private homes and Code mode's own storage, and the private
-    stores no grant opens."""
-    roots = {*private_roots(), Path(get_app_settings().coding.root_dir).expanduser().resolve()}
+    stores no grant opens. ``platform`` names the system whose folders hold Cowork's data (``private_roots``),
+    this machine's when None."""
+    roots = {*private_roots(platform=platform), Path(get_app_settings().coding.root_dir).expanduser().resolve()}
     protected = {path.expanduser().resolve() for path in private_stores()}
     return roots, protected
 
@@ -312,8 +313,12 @@ def contains_private_storage(*, path: str | Path) -> bool:
     return any(within(path=root, roots=(folder,)) for root in (*roots, *protected))
 
 
-def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[dict[str, str], tuple[str, ...]]:
-    roots, protected = private_workspace_roots()
+def task_private_rules(
+    config: EngineSessionConfig, workspace: Path, *, platform: str | None = None,
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """The private rules of a profile built for ``platform``, this machine's when None, and the managed
+    workspaces it writes. Raises ``ValueError`` for a workspace inside Cowork's private storage."""
+    roots, protected = private_workspace_roots(platform=platform)
     if config.worker_storage_root:
         roots.add(Path(config.worker_storage_root).resolve())
     granted: set[Path] = set()
@@ -477,7 +482,9 @@ STREAM_MAX_RETRIES = 2
 def prepare_launch(
     config: EngineSessionConfig, workspace: Path, endpoint: str, *, platform: str | None = None,
 ) -> CodexLaunchConfig:
-    """Translate Cowork runtime controls into one consistent Codex launch policy."""
+    """Translate Cowork runtime controls into one consistent Codex launch policy for ``platform``, this
+    machine's when None. A profile's private rules deny the folders ``platform`` keeps Cowork's data in."""
+    platform = platform or sys.platform
     permission = PermissionMode.read_only if config.task_mode == "plan" else config.permission_mode
     resolved_approval = "never" if config.task_mode == "plan" else approval_policy(permission)
     resolved_reviewer = approvals_reviewer(permission)
@@ -496,7 +503,7 @@ def prepare_launch(
     )
     profile: list[str] = []
     if uses_permissions_profile(permission, platform):
-        private_rules, managed_writes = task_private_rules(config, workspace)
+        private_rules, managed_writes = task_private_rules(config, workspace, platform=platform)
         profile = permissions_profile(
             permission, config.additional_dirs, config.network_access, private_rules, managed_writes,
             extra_folders=config.extra_folders,

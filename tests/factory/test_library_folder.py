@@ -19,6 +19,8 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, col, delete, select
 
 from cowork import app_secret, server
+from cowork.common import paths
+from cowork.common.paths import BUILD_HOME_NAMES, electron_app_data
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
@@ -41,6 +43,7 @@ from cowork.models.project import Project
 from cowork.server import create_app
 from cowork.services.projects import ProjectService
 from tests._launch_handoff import PROOF, TOKEN
+from tests.factory.conftest import FactoryHome
 from tests.factory.test_library_project_folder import OWNER, _identity, _put, _row, _store_page, _versions
 from tests.test_router_probe_lifespan import boot  # noqa: F401  (a fixture)
 
@@ -505,13 +508,18 @@ def test_a_folder_beside_each_refused_one_is_saved_and_listed(
 # ``COWORK_SHARED_HOME``.
 
 
-def _the_first_accounts_worktree(*, shared: Path) -> Path:
-    """An agent's worktree of a repository in the first account's original worktrees root."""
-    worktree = shared / "factory" / "worktrees" / "workspaces" / "s1" / "app"
+def _an_agents_worktree_in(*, home: Path) -> Path:
+    """An agent's worktree of a repository in the original worktrees root of the Cowork home ``home``."""
+    worktree = home / "factory" / "worktrees" / "workspaces" / "s1" / "app"
     _put(folder=worktree, path="README.md", body=b"# App\n")
     _put(folder=worktree, path="docs/architecture.md", body=b"# Architecture\n")
     _put(folder=worktree, path=".git", body=b"gitdir: /elsewhere/.git/worktrees/app\n")
     return worktree
+
+
+def _the_first_accounts_worktree(*, shared: Path) -> Path:
+    """An agent's worktree of a repository in the first account's original worktrees root."""
+    return _an_agents_worktree_in(home=shared)
 
 
 def test_a_second_account_s_save_of_the_first_account_s_worktrees_root_lists_and_copies_nothing(
@@ -571,6 +579,140 @@ def test_a_second_account_s_save_of_a_folder_beside_the_shared_home_is_saved_and
     response = _save(folder_api, project_id=factory_work_item_project, folder=notes)
 
     assert (response.status_code, response.json()["folder"], response.json()["listed"]) == (200, _real(notes), 1)
+
+
+# Cowork's data at the names every build gives it (``cowork_data_locations``),
+# wherever this sidecar's own home is: each build's home in the person's home
+# folder, the installers' provision folders and each build's Electron profile.
+
+
+def _the_persons_home(*, user: Path, root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Make ``user`` the person's home folder, with the app-data folder of the platform the test runs on in it,
+    and let ``root`` stand for the disk's root, whose /Library holds the installer's system provision folder.
+    Answers the app-data folder."""
+    user.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.setenv("USERPROFILE", str(user))
+    monkeypatch.setenv("APPDATA", str(user / "AppData" / "Roaming"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(
+        paths, "SYSTEM_PROVISION", root / "Library" / "Application Support" / "MindsHub Cowork" / ".provision",
+    )
+    get_app_settings.cache_clear()
+    return electron_app_data(platform=sys.platform)
+
+
+@pytest.mark.parametrize("build_home", BUILD_HOME_NAMES)
+@pytest.mark.parametrize("account", ["default-account", "second-account"])
+def test_a_save_of_another_build_s_agent_worktree_is_refused_and_changes_nothing(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, build_home, account,
+):
+    """A prod sidecar's Save of ~/.cowork-preview/factory/worktrees/workspaces/s1/app, the Preview build's agent
+    worktree, and the same for each build's home. The store's home, ``tmp_path / "home"``, stands for this
+    sidecar's own home, so ~/.cowork is another build's home here too. A second account's sidecar, whose shared
+    home is ~/.cowork, refuses them as well."""
+    user = tmp_path / "user"
+    _the_persons_home(user=user, root=tmp_path / "root", monkeypatch=monkeypatch)
+    if account == "second-account":
+        monkeypatch.setenv("COWORK_SHARED_HOME", str(user / ".cowork"))
+    worktree = _an_agents_worktree_in(home=user / build_home)
+    page_id = _store_page(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    before = _tree(folder=tmp_path)
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=worktree)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_data_folder"}})
+    assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] is None
+    pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    assert [(page.page_id, page.file_origin) for page in pages.values()] == [(page_id, "cowork")]
+    assert _tree(folder=tmp_path) == before
+
+
+@pytest.mark.parametrize("case", [
+    "a-builds-home",
+    "a-builds-worktrees-root",
+    "the-installers-provision-folder",
+    "prods-electron-profile",
+    "a-builds-electron-profile",
+    "the-app-data-folder-that-holds-them",
+])
+def test_a_save_of_cowork_s_data_at_a_build_s_name_is_refused_and_changes_nothing(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, case,
+):
+    """Each holds a Markdown file the Save would otherwise list. The app-data folder is the platform's:
+    ~/Library/Application Support on macOS."""
+    user = tmp_path / "user"
+    app_data = _the_persons_home(user=user, root=tmp_path / "root", monkeypatch=monkeypatch)
+    picked = {
+        "a-builds-home": user / ".cowork-stable",
+        "a-builds-worktrees-root": user / ".cowork-preview" / "factory" / "worktrees",
+        "the-installers-provision-folder": user / ".cowork-provision",
+        "prods-electron-profile": app_data / "anton",
+        "a-builds-electron-profile": app_data / "MindsHub Cowork (Preview)",
+        "the-app-data-folder-that-holds-them": app_data,
+    }[case]
+    _a_save_of_cowork_s_data_is_refused_and_changes_nothing(
+        folder_api, factory_home=factory_home, project_id=factory_work_item_project, tmp_path=tmp_path, picked=picked,
+    )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the pkg's system provision folder is macOS only")
+@pytest.mark.parametrize("case", ["the-installers-system-provision-folder", "the-system-library-that-holds-it"])
+def test_a_save_of_the_pkg_s_system_provision_folder_is_refused_and_changes_nothing(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, case,
+):
+    """Only a macOS pkg stages server credentials in /Library for every account (``paths.SYSTEM_PROVISION``).
+    ``tmp_path / "root" / "Library"`` stands for /Library, which holds that folder."""
+    root = tmp_path / "root"
+    _the_persons_home(user=tmp_path / "user", root=root, monkeypatch=monkeypatch)
+    picked = {
+        "the-installers-system-provision-folder": paths.SYSTEM_PROVISION,
+        "the-system-library-that-holds-it": root / "Library",
+    }[case]
+    _a_save_of_cowork_s_data_is_refused_and_changes_nothing(
+        folder_api, factory_home=factory_home, project_id=factory_work_item_project, tmp_path=tmp_path, picked=picked,
+    )
+
+
+def _a_save_of_cowork_s_data_is_refused_and_changes_nothing(
+    folder_api: TestClient, *, factory_home: FactoryHome, project_id: str, tmp_path: Path, picked: Path,
+) -> None:
+    """A Save of ``picked``, which holds a Markdown file the Save would otherwise list, answers
+    ``library_folder_data_folder`` and changes no setting, page or file."""
+    _put(folder=picked, path="notes.md", body=b"# Notes\n")
+    page_id = _store_page(db_uri=factory_home.db_uri, project_id=project_id)
+    before = _tree(folder=tmp_path)
+
+    response = _save(folder_api, project_id=project_id, folder=picked)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_data_folder"}})
+    assert folder_api.get(_path(project_id=project_id)).json()["folder"] is None
+    pages = _pages(db_uri=factory_home.db_uri, project_id=project_id)
+    assert [(page.page_id, page.file_origin) for page in pages.values()] == [(page_id, "cowork")]
+    assert _tree(folder=tmp_path) == before
+
+
+@pytest.mark.parametrize("case", ["a-folder-named-like-a-build-home", "a-notes-repository-in-projects", "an-icloud-vault"])
+def test_a_save_of_a_person_s_folder_beside_cowork_s_data_is_saved_and_listed(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, case,
+):
+    """~/.cowork-notes, ~/Projects/notes and an Obsidian vault in iCloud Drive, beside ~/Library/Application
+    Support on macOS, with every build's data on disk next to them. Only Cowork's data by its exact name counts."""
+    user = tmp_path / "user"
+    _the_persons_home(user=user, root=tmp_path / "root", monkeypatch=monkeypatch)
+    for location in paths.cowork_data_locations(platform=sys.platform):
+        location.mkdir(parents=True, exist_ok=True)
+    _an_agents_worktree_in(home=user / ".cowork-preview")
+    picked = {
+        "a-folder-named-like-a-build-home": user / ".cowork-notes",
+        "a-notes-repository-in-projects": user / "Projects" / "notes",
+        "an-icloud-vault": user / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents" / "Vault",
+    }[case]
+    _put(folder=picked, path="plan.md", body=b"# Plan\n")
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=picked)
+
+    assert (response.status_code, response.json()["folder"], response.json()["listed"]) == (200, _real(picked), 1)
 
 
 @POSIX_ONLY
