@@ -2059,14 +2059,15 @@ class ResponsesHandler:
         from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model, turn_zdr_blocked
 
         corr = str(uuid4())
+        zdr_blocked = turn_zdr_blocked(settings, self.scope.org_id)
         gate = await mint_turn_llm(
             org_id=self.scope.org_id,
             user_id=self.scope.user_id,
             correlation_id=corr,
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
-            coding_model=turn_coding_model(settings, self.scope.org_id),
-            zdr_blocked=turn_zdr_blocked(settings, self.scope.org_id),
+            coding_model=turn_coding_model(settings, self.scope.org_id, zdr_blocked),
+            zdr_blocked=zdr_blocked,
         )
         provider = OpenAIProvider(
             api_key=gate.block["api_key"],
