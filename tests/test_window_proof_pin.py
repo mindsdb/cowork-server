@@ -217,6 +217,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/sessions/{session_id}/submitted-input", ("POST",)): (
         "mark submitted text as keyboard input on the person's behalf"
     ),
+    ("/api/v1/factory/worktrees-folder", ("PUT",)): (
+        "choose where agents in every Project create worktrees on the person's computer"
+    ),
+    ("/api/v1/factory/projects/{project_id}/worktrees-folder", ("PUT",)): (
+        "choose a folder on the person's computer for a Project's agents to write to"
+    ),
     ("/api/v1/factory/worktrees", ("POST",)): (
         "run the Project's setup commands in the person's repositories with an environment it chose"
     ),
@@ -973,8 +979,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
     # which writes a version as the person, adds one.
     # More time on an Anton agent's question moves the deadline Anton waits until.
-    # Saving a Project's extra folders widens what every agent of the Project can write.
-    assert len(proof_routes) <= 214, (
+    # The default and per-Project worktree folder writes add two. Saving a Project's extra folders widens what
+    # every agent of the Project can write.
+    assert len(proof_routes) <= 216, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

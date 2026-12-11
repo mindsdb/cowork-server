@@ -64,6 +64,7 @@ from cowork.factory.tray_routes import router as tray_router
 from cowork.factory.work_item_contracts import WorkItem, WorkItemPatch
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
 from cowork.factory.work_items import RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item
+from cowork.factory.worktree_folder_routes import router as worktree_folder_router
 from cowork.factory.worktree_routes import router as worktree_router
 from cowork.services.projects import ProjectNotFoundError
 
@@ -80,6 +81,7 @@ router.include_router(token_router)
 router.include_router(otlp_router)
 router.include_router(redirect_router)
 router.include_router(prompt_router)
+router.include_router(worktree_folder_router)
 router.include_router(worktree_router)
 router.include_router(launch_router)
 router.include_router(branch_router)

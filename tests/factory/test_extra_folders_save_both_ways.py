@@ -25,7 +25,7 @@ from cowork.db.session import get_engine
 from cowork.factory import library
 from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, ExtraFolderRefusalCode as Code
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable, launch_extra_folders
-from cowork.factory.worktrees import worktrees_folder
+from cowork.factory.worktree_roots import legacy_root
 from cowork.models.project import Project
 from tests.factory.conftest import FactoryHome
 from tests.factory.test_project_extra_folders import (  # noqa: F401
@@ -467,14 +467,14 @@ PROJECTS = [
     refuse("another_projects_own_folder", Code.overlaps_project_folder, _in_home("beta")),
     # Cowork makes a Project's own folder and the worktrees folder inside its data folder, and that check runs first.
     refuse("this_projects_own_folder", Code.inside_private_storage, _this_projects_own_folder),
-    refuse("worktrees_folder", Code.inside_private_storage, lambda disk: str(_folder(worktrees_folder()))),
+    refuse("worktrees_folder", Code.inside_private_storage, lambda disk: str(_folder(legacy_root()))),
     refuse(
         "inside_the_worktrees_folder", Code.inside_private_storage,
-        lambda disk: str(_folder(worktrees_folder() / "wt_1")),
+        lambda disk: str(_folder(legacy_root() / "wt_1")),
     ),
     refuse(
         "link_to_the_worktrees_folder", Code.inside_private_storage,
-        lambda disk: str(_link(link=disk.home / "worktrees", target=_folder(worktrees_folder()))),
+        lambda disk: str(_link(link=disk.home / "worktrees", target=_folder(legacy_root()))),
     ),
 ]
 
@@ -725,7 +725,7 @@ RELAUNCH = [
         id="parent_now_a_link_into_claude_settings",
     ),
     pytest.param(
-        Relaunch(_in_home("factory-notes"), _now_a_link_to(lambda disk: _folder(worktrees_folder()))),
+        Relaunch(_in_home("factory-notes"), _now_a_link_to(lambda disk: _folder(legacy_root()))),
         id="now_a_link_to_the_worktrees_folder",
     ),
     pytest.param(

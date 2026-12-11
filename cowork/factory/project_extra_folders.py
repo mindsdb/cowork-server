@@ -26,7 +26,7 @@ from typing import NamedTuple
 from urllib.parse import quote
 from uuid import UUID
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from cowork.coding.context import EngineFailure, FolderUnavailable, NotAFolder, validate_directories
 from cowork.coding.engines.codex_config import (
@@ -48,8 +48,9 @@ from cowork.factory.contract import (
     ExtraFoldersWrite,
 )
 from cowork.factory.library import _library_directory
-from cowork.factory.models import AskRow, FactoryProjectExtraFolders
-from cowork.factory.worktrees import worktrees_folder
+from cowork.factory.models import AskRow, FactoryProjectExtraFolders, FactoryWorktree
+from cowork.factory.worktree_folder_settings import saved_worktree_roots
+from cowork.factory.worktree_roots import legacy_root
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import ProjectService
@@ -104,10 +105,11 @@ class _Checked(NamedTuple):
 
 
 class _Reads(NamedTuple):
-    """What a check reads from the store: the Project's list as Save stored it, and every Project's folders."""
+    """What a check reads from the store: the Project's list as Save stored it, and the folders no extra folder may
+    overlap (``_overlap_roots``)."""
 
     stored: list[str]
-    project_folders: list[str]
+    overlaps: list[Path]
 
 
 def refusal_headers(*, code: str, folder: str) -> dict[str, str]:
@@ -139,17 +141,25 @@ def _reads(*, session: Session, project_id: str) -> _Reads:
     try:
         key = UUID(project_id)
     except ValueError:
-        return _Reads(stored=[], project_folders=[])
+        return _Reads(stored=[], overlaps=[])
     row = session.get(FactoryProjectExtraFolders, key)
     if row is None or not row.folders:
-        return _Reads(stored=[], project_folders=[])
-    return _Reads(stored=list(row.folders), project_folders=_project_folders(session=session))
+        return _Reads(stored=[], overlaps=[])
+    return _Reads(stored=list(row.folders), overlaps=_overlap_roots(session=session))
 
 
-def _overlap_roots(*, project_folders: Iterable[str]) -> list[Path]:
-    """The folders no extra folder may be, sit inside or hold: every Project's folders and the Factory
-    worktrees folder. A folder that doesn't exist still counts by name."""
-    return [*(Path(folder).expanduser().resolve() for folder in project_folders), worktrees_folder().resolve()]
+def _overlap_roots(*, session: Session) -> list[Path]:
+    """The folders no extra folder may be, sit inside or hold: every Project's folders, the worktrees root under
+    Cowork's home, the root each saved worktrees folder makes, and the root of each worktree not yet removed, which
+    can sit under an earlier choice. A folder that doesn't exist still counts by name."""
+    in_use = session.exec(
+        select(FactoryWorktree.root_path)
+        .where(FactoryWorktree.removed_at.is_(None), FactoryWorktree.root_path.is_not(None))  # type: ignore[union-attr]
+        .distinct(),
+    )
+    roots = [Path(folder).expanduser() for folder in _project_folders(session=session)]
+    roots += [legacy_root(), *saved_worktree_roots(session), *(Path(root) for root in in_use if root)]
+    return [root.resolve() for root in roots]
 
 
 def _user_config_folders() -> list[Path]:
@@ -248,8 +258,7 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
     ``ProjectNotFoundError`` for an unknown Project, having stored nothing."""
     with read_transaction(db_uri=db_uri) as session:
         ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
-        project_folders = _project_folders(session=session) if write.folders else []
-    overlaps = _overlap_roots(project_folders=project_folders)
+        overlaps = _overlap_roots(session=session) if write.folders else []
     library = _library_folder(db_uri=db_uri)
     folders: list[str] = []
     seen: set[tuple[int, int]] = set()
@@ -272,7 +281,7 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
 def _launch_folders(*, db_uri: str, reads: _Reads, besides: Iterable[str]) -> list[str]:
     if not reads.stored:
         return []
-    overlaps = _overlap_roots(project_folders=reads.project_folders)
+    overlaps = reads.overlaps
     library = _library_folder(db_uri=db_uri)
     seen = _identities(paths=besides)
     folders = []

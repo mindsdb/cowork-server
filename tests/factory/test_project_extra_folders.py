@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -21,16 +22,17 @@ from cowork.coding.contracts import EventType, SessionStatus
 from cowork.coding.engines.codex_config import prepare_launch
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
 from cowork.db.session import get_engine
-from cowork.factory import engine_launch, library, project_extra_folders
+from cowork.factory import engine_launch, library, project_extra_folders, worktree_folder_settings
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH,
     GO_CHECK_PATH, ExtraFoldersWrite,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.launch_memory import extra_folders_instruction
-from cowork.factory.models import FactoryHostedTab, FactoryProjectExtraFolders
+from cowork.factory.models import FactoryHostedTab, FactoryProjectExtraFolders, FactoryWorktree
 from cowork.factory.project_extra_folders import launch_extra_folders, save_extra_folders
-from cowork.factory.write_path import read_transaction
+from cowork.factory.worktree_roots import FACTORY_FOLDER
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from tests.factory import test_engine_launch, test_start_box
 from tests.factory.engine_plan_steps import approve_plan, open_plan, wait_for_build
@@ -184,8 +186,32 @@ def _listed(user: Path, add_resources) -> Path:
 
 
 def _worktrees(user: Path, monkeypatch) -> str:
-    monkeypatch.setattr(project_extra_folders, "worktrees_folder", lambda: user / "factory-worktrees")
+    """A folder inside the worktrees root under Cowork's home, which a test home puts outside it."""
+    monkeypatch.setattr(project_extra_folders, "legacy_root", lambda: user / "factory-worktrees")
     return str(_folder(user / "factory-worktrees" / "wt_1"))
+
+
+def _chosen_worktrees(user: Path, factory_home, project: UUID | None = None) -> Path:
+    """The folder saved as the worktrees folder, the default when ``project`` is None and else that Project's."""
+    chosen = _folder(user / "code")
+    worktree_folder_settings.save_setting(db_uri=factory_home.db_uri, owner="owner", project=project, folder=str(chosen))
+    return chosen
+
+
+def _project_worktrees(user: Path, factory_home, add_project) -> Path:
+    return _chosen_worktrees(user, factory_home, UUID(add_project(name="beta")))
+
+
+def _earlier_worktree(user: Path, factory_home) -> Path:
+    """The root of a worktree made under an earlier worktrees folder and not yet removed."""
+    root = _folder(user / "before" / FACTORY_FOLDER)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(FactoryWorktree(
+            owner_user_id="owner", session_id="s_1", project_id="project", position=0, kind="worktree", resource_id="app",
+            source_path=None, path=str(root / "workspaces" / "s_1" / "app"), root_path=str(root), commit=None,
+            created_at=datetime.now(UTC),
+        ))
+    return root
 
 
 def _case_variant(user: Path, add_resources) -> str:
@@ -228,6 +254,20 @@ REFUSALS = {
         lambda user, factory_home, add_project, **_: str(_another_project_folder(factory_home, add_project, user)),
     ),
     "worktrees": ("overlaps_project_folder", lambda user, monkeypatch, **_: _worktrees(user, monkeypatch)),
+    "holds_chosen_worktrees": (
+        "overlaps_project_folder", lambda user, factory_home, **_: str(_chosen_worktrees(user, factory_home)),
+    ),
+    "inside_chosen_worktrees": (
+        "overlaps_project_folder",
+        lambda user, factory_home, **_: str(_folder(_chosen_worktrees(user, factory_home) / FACTORY_FOLDER / "wt_1")),
+    ),
+    "holds_a_projects_worktrees": (
+        "overlaps_project_folder",
+        lambda user, factory_home, add_project, **_: str(_project_worktrees(user, factory_home, add_project)),
+    ),
+    "earlier_worktrees_root": (
+        "overlaps_project_folder", lambda user, factory_home, **_: str(_earlier_worktree(user, factory_home).parent),
+    ),
 }
 
 
@@ -250,6 +290,15 @@ async def test_each_refusal_names_its_folder_and_changes_nothing(
         assert answer.json()["detail"] == {"code": code, "folder": refused}
         assert (answer.headers[ERROR_CODE], answer.headers[ERROR_FOLDER]) == (code, quote(refused, safe=""))
         assert (await client.get(path, headers=BEARER)).json()["folders"] == [str(kept)]
+
+
+async def test_a_folder_beside_the_worktrees_root_in_the_chosen_folder_is_stored(api, body, user, factory_home):
+    """The chosen worktrees folder holds Cowork's worktrees only in its ``FACTORY_FOLDER``, so a folder beside it
+    stays free."""
+    beside = str(_folder(_chosen_worktrees(user, factory_home) / "notes"))
+    async with api as client:
+        answer = await client.put(_path(body["project_id"]), headers=START, json={"folders": [beside]})
+    assert (answer.status_code, answer.json()["folders"]) == (200, [beside])
 
 
 @needs_links

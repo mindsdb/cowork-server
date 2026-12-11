@@ -137,6 +137,7 @@ COWORK_ROOT = Path(paths.__file__).resolve().parents[1]
 # ``from os import open`` or ``posix.open``; the codebase uses neither.
 RAW_OS_OPEN_ALLOWED = {
     "common/paths.py": 6,
+    "factory/worktree_roots.py": 2,  # O_DIRECTORY on the root and each picked path component.
     "services/artifact_revisions.py": 1,
 }
 

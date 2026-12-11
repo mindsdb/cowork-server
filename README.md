@@ -22,6 +22,8 @@ On the `factory-m0` branch, work-item agents load their kind, role and shared sk
 
 Factory agents report progress and hand off in separate `step_done` calls. If an agent combines them, the MCP error explains the two calls. When the step requires Your sign-off, the hint tells the agent how to open the approval before handing off.
 
+Settings › Factory › Work sets the worktrees folder on this computer. A Project can choose its own folder in Project settings. Changes apply to new worktrees. Agents resume existing worktrees in their original locations. [Folder placement and settings API](FACTORY.md#where-factory-creates-worktrees)
+
 Factory gives the work item’s branch a worktree in every repository it selects, and each Build part’s branch one in the part’s repositories. Build, Debug, and Review on one branch share its folders and hand them to the next agent when idle. The sidecar reserves each writing agent’s named development ports across restarts and records which repository and branch it acquired. [Branch worktrees and ports](FACTORY.md#branch-worktrees-and-ports)
 
 Factory stores each signed-in user’s kind-of-work rows and per-harness preferences locally. The desktop can update, remove, or reset a kind at `/api/v1/factory/kind-of-work/{work_kind}` (reset uses `POST` on the `/reset` suffix). The optional `project_id` selects a project override. Removing an override reveals the user’s all-projects row. Removing that row keeps the kind selectable and leaves it removed across restarts.
