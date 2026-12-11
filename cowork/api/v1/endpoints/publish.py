@@ -190,7 +190,7 @@ def unpublish_artifact(
     path: str = Query(..., description="Absolute path to the published HTML artifact"),
 ):
     try:
-        artifact, artifacts_base, api_key, publish_url = _desktop_context(path, scope=scope, take_down=True)
+        artifact, artifacts_base, api_key, publish_url = _desktop_context(path, scope=scope)
         return _unpublish(
             artifact, artifacts_base=artifacts_base,
             api_key=api_key, publish_url=publish_url, scope=scope,

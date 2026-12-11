@@ -872,10 +872,9 @@ def desktop_artifact_and_base(
     raise FileNotFoundError("Artifact is not in a known artifacts directory")
 
 
-def desktop_publish_credential(*, take_down: bool = False) -> tuple[str, str]:
-    """(api_key, publish_url) from the active provider, for the desktop path.
-    ``take_down`` resolves the publisher pages already went to (`_resolve_publish_endpoint`)."""
-    publish_url, api_key = _resolve_publish_endpoint(get_user_settings(), take_down=take_down)
+def desktop_publish_credential() -> tuple[str, str]:
+    """(api_key, publish_url) from the active provider, for the desktop path."""
+    publish_url, api_key = _resolve_publish_endpoint(get_user_settings())
     if not publish_url:
         raise PublishUrlMissing()
     if not api_key:
@@ -893,7 +892,7 @@ class PublishContext(NamedTuple):
 
 
 def desktop_publish_context(
-    raw_path: str, *, scope: TenantScope | None, take_down: bool = False
+    raw_path: str, *, scope: TenantScope | None
 ) -> PublishContext:
     """The artifact, its artifacts root and the credential, for the desktop path.
 
@@ -904,7 +903,7 @@ def desktop_publish_context(
     key instead.
     """
     found = desktop_artifact_and_base(raw_path, scope=scope)
-    api_key, publish_url = desktop_publish_credential(take_down=take_down)
+    api_key, publish_url = desktop_publish_credential()
     return PublishContext(
         artifact=found.artifact,
         artifacts_base=found.artifacts_base,
@@ -972,16 +971,7 @@ def uses_shared_publish_token(scope: TenantScope | None) -> bool:
     return not org and bool(_shared_publish_token())
 
 
-def _self_hosted_without_publisher(settings) -> bool:
-    """A self-hosted server whose operator named no publisher (ANTON_PUBLISH_URL or publish_url)."""
-    return (
-        get_app_settings().deployment_kind == "self-hosted"
-        and not os.environ.get("ANTON_PUBLISH_URL", "").strip()
-        and not settings.publish_url
-    )
-
-
-def _resolve_publish_endpoint(settings, *, take_down: bool = False) -> tuple[str, str]:
+def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     """Resolve the desktop's launch-pinned publisher, or the standalone publisher.
 
     In standalone mode publishing follows the env the provider points at: a custom OpenAI-compatible
@@ -1007,18 +997,17 @@ def _resolve_publish_endpoint(settings, *, take_down: bool = False) -> tuple[str
     (`normalize_publish_url`): a saved setting may still name it.
 
     A self-hosted server never derives one: without 1. or 2. it answers
-    ``("", "")`` and callers refuse with ``PublishUrlMissing``. ``take_down``
-    still derives it, so pages published there before can come down;
-    `unpublish_identifier` sends only MindsHub pages to it.
+    ``("", "")`` and callers refuse with ``PublishUrlMissing``, taking a page
+    down included: the link a publish record names is no opt-in.
     """
     desktop = desktop_minds_credentials(settings=settings)
     if desktop is not None:
         origin, key = desktop
         return publish_url_for_desktop_origin(origin=origin), key
 
-    if not take_down and _self_hosted_without_publisher(settings):
-        return "", ""
     env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
+    if not env_publish_url and not settings.publish_url and get_app_settings().deployment_kind == "self-hosted":
+        return "", ""
     oai_host = (urlparse(settings.openai_base_url or "").hostname or "").lower()
     if oai_host.startswith("api") and oai_host.endswith(".mindshub.ai"):
         endpoint = settings.openai_base_url
@@ -2641,12 +2630,6 @@ def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: st
 def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
     """Take down a recorded page before Stop sharing or deleting its local files."""
     if not publish_url:
-        raise PublishUrlMissing()
-    if (
-        get_app_settings().deployment_kind == "self-hosted"
-        and not (isinstance(entry.get("url"), str) and is_mindshub_publish_url(entry["url"]))
-        and _self_hosted_without_publisher(get_user_settings())
-    ):
         raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Unpublishing requires an API key")

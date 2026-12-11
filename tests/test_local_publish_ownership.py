@@ -54,7 +54,7 @@ def publisher(personal_deployment, monkeypatch, tmp_path):
 
     monkeypatch.setattr("anton.publisher.publish", upload)
     monkeypatch.setattr("anton.publisher.unpublish", delete)
-    monkeypatch.setattr(routes, "_desktop_context", lambda path, *, scope, take_down=False: (Path(path), tmp_path, "test-key", endpoint))
+    monkeypatch.setattr(routes, "_desktop_context", lambda path, *, scope: (Path(path), tmp_path, "test-key", endpoint))
 
     class Publisher:
         def page(self, name="page"):
@@ -232,7 +232,7 @@ def test_update_keeps_another_pages_record_written_after_its_publish(publisher, 
     other = page.with_name("other.html")
     other.write_text("<html><body>another tester's page</body></html>")
     monkeypatch.setattr(publish, "desktop_artifact_and_base", lambda raw, *, scope: publish.DesktopArtifact(page, page.parent.parent))
-    monkeypatch.setattr(publish, "desktop_publish_credential", lambda *, take_down=False: ("test-key", publisher.endpoint))
+    monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("test-key", publisher.endpoint))
     content_mtime = publish._content_mtime
     ready, writer_finished = Event(), Event()
     update_thread = None
@@ -465,7 +465,7 @@ def test_the_path_delete_route_answers_the_owner_refusal(publisher, monkeypatch)
     page = publisher.page()
     publisher.send(page)
     monkeypatch.setattr(publish, "desktop_artifact_and_base", lambda raw, *, scope: publish.DesktopArtifact(page.parent, publisher.root))
-    monkeypatch.setattr(publish, "desktop_publish_credential", lambda *, take_down=False: ("test-key", publisher.endpoint))
+    monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("test-key", publisher.endpoint))
     with pytest.raises(HTTPException) as caught:
         artifact_routes.delete_artifact_endpoint(scope=BOB, path=str(page.parent))
     assert caught.value.status_code == 409
@@ -483,9 +483,9 @@ def test_every_publish_path_refuses_another_testers_page(publisher, monkeypatch,
     publisher.send(page, access={"mode": "password", "password": "owner-password"})
     before = copy.deepcopy(publisher.pages)
     before_uploads = len(publisher.uploads)
-    monkeypatch.setattr(publish, "desktop_publish_context", lambda raw, *, scope, take_down=False: publish.PublishContext(page, publisher.root, "test-key", publisher.endpoint))
+    monkeypatch.setattr(publish, "desktop_publish_context", lambda raw, *, scope: publish.PublishContext(page, publisher.root, "test-key", publisher.endpoint))
     monkeypatch.setattr(publish, "desktop_artifact_and_base", lambda raw, *, scope: publish.DesktopArtifact(page, publisher.root))
-    monkeypatch.setattr(publish, "desktop_publish_credential", lambda *, take_down=False: ("test-key", publisher.endpoint))
+    monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("test-key", publisher.endpoint))
     if path == "agent":
         with use_settings_scope(BOB), pytest.raises(publish.PublishOwnedByOtherUser):
             tools._publish_artifact(str(page))
@@ -581,7 +581,7 @@ def test_the_slug_delete_route_checks_the_requesting_tester(publisher, monkeypat
 
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(publisher.root / "projects"))
     get_app_settings.cache_clear()
-    monkeypatch.setattr(publish, "_resolve_publish_endpoint", lambda settings, *, take_down=False: (publisher.endpoint, "test-key"))
+    monkeypatch.setattr(publish, "_resolve_publish_endpoint", lambda settings: (publisher.endpoint, "test-key"))
     engine = get_engine(get_app_settings().database.uri)
     with Session(engine) as raw:
         project = ProjectService(ScopedSession(raw, ALICE)).create_project("shared")
