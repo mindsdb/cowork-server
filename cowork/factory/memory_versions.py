@@ -526,6 +526,10 @@ def _publish_decision(*, session: Session, ask_id: str) -> AskRow | None:
     from cowork.factory.rule_decisions import finish_publication
 
     pending = _pending_versions(session=session, ask_id=ask_id)
+    if any(version.project_key.startswith(REPOSITORY_KEY_PREFIX) for version in pending):
+        from cowork.factory.memory_watch import watch_repository_tiers
+
+        watch_repository_tiers(session=session)
     with _slot_writers(session=session, pending=pending) as slots:
         for version, store in slots:
             _publish(session=session, head=version, store=store)

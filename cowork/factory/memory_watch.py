@@ -126,6 +126,14 @@ def _project_changed(mapper, connection, project: Project) -> None:
         session.info.setdefault(_PROJECT_CHANGES, set()).add(transaction)
 
 
+def watch_repository_tiers(*, session: Session) -> None:
+    """Refresh the watched files after ``session`` commits, as a Project change does. A repository tier's first
+    saved fact makes a file the watcher's targets don't name yet."""
+    if session.get_bind().engine.url in _project_listeners:
+        transaction = session.get_nested_transaction() or session.get_transaction()
+        session.info.setdefault(_PROJECT_CHANGES, set()).add(transaction)
+
+
 @event.listens_for(Project, "after_update")
 def _project_updated(mapper, connection, project: Project) -> None:
     attrs = inspect(project).attrs
