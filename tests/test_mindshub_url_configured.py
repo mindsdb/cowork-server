@@ -2,7 +2,10 @@
 the default MindsHub host never counts there."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
+from anton.config.settings import AntonSettings
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
@@ -10,6 +13,8 @@ import cowork.models.setting  # noqa: F401  (registers the settings table)
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import Provider, UserSettings, mindshub_url_configured
 from cowork.handlers.jev_route import gate_mode
+from cowork.harnesses.anton_harness.harness import anton_settings_for_user
+from cowork.services.quick_edit import NO_DECISIONS, decisions_for
 from cowork.services.settings import SettingService
 from _self_hosted import enable_self_hosted
 
@@ -108,3 +113,32 @@ def test_self_hosted_with_no_minds_url_asks_for_it_not_for_a_key(self_hosted):
 def test_self_hosted_with_minds_url_set_keeps_mindshub_roles(self_hosted, monkeypatch):
     monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
     assert _mindshub_roles_and_nothing_else().resolved_router_provider is Provider.MINDS_CLOUD
+
+
+@pytest.fixture
+def no_anton_env_file(monkeypatch):
+    monkeypatch.setitem(AntonSettings.model_config, "env_file", None)
+
+
+def test_self_hosted_with_no_minds_url_gives_the_agent_no_mindshub_key_or_url(self_hosted, no_anton_env_file):
+    agent = anton_settings_for_user(_mindshub_roles_and_nothing_else())
+    assert not agent.minds_api_key
+    assert agent.minds_url == ""
+
+
+def test_self_hosted_with_minds_url_set_gives_the_agent_its_mindshub_key_and_url(
+    self_hosted, no_anton_env_file, monkeypatch
+):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
+    agent = anton_settings_for_user(_mindshub_roles_and_nothing_else())
+    assert (agent.minds_api_key, agent.minds_url) == ("mdb_x", "https://hub.example.com/v1")
+
+
+def test_self_hosted_with_no_minds_url_asks_for_decisions_without_a_mindshub_key(self_hosted, no_anton_env_file):
+    seen = []
+    anton = SimpleNamespace(
+        decisions_available=lambda settings: seen.append((settings.minds_api_key, settings.minds_url)) or False,
+        decisions_config=lambda settings: None,
+    )
+    assert decisions_for(anton, _mindshub_roles_and_nothing_else()) is NO_DECISIONS
+    assert seen == [("", "")]
