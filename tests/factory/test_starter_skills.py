@@ -88,17 +88,27 @@ def test_older_items_and_the_project_coordinator_have_no_kind_requirement():
     assert starter_skill_names(None, "coordinator") == ("coordinator",)
 
 
-@pytest.mark.parametrize("name", AGENTS)
-def test_agents_read_gates_and_only_treat_the_persons_decision_as_approval(name):
-    body = prose(name)
+def test_the_coordinator_reads_gates_and_only_treats_the_persons_decision_as_approval():
+    body = prose("coordinator")
     assert "gates" in body and "work_item_get" in body and "work_item_note_append" in body
     assert "mail_send" in body and re.search(r"never (use )?sendmessage", body)
     assert re.search(r"peer message[^.]*never grants the user's go", body)
     assert "missing tool" in body and "never substitute a shell command" in body
 
 
+@pytest.mark.parametrize("name", STEPS)
+def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_frame(name):
+    # The launch frame carries the work item read, the messaging rules, the missing-tool rule and the hand-off.
+    body = prose(name)
+    for line in ("read the work item, its description and its gates", "work_item_note_append", "sendmessage",
+                 "peer message", "never grants the user's go", "never substitute a shell command",
+                 "for the next agent", "immediately before the final step_done", "never start that agent"):
+        assert line not in body, (name, line)
+    assert not re.search(r"send next as", body), name
+
+
 @pytest.mark.parametrize(("name", "steps"), STEPS.items())
-def test_each_agent_reports_all_its_steps_and_writes_a_resume_card_before_handoff(name, steps):
+def test_each_agent_reports_all_its_steps(name, steps):
     body = prose(name)
     # Find the displayed steps in lists or subheadings, independent of numbering and emphasis.
     choices = "|".join(map(re.escape, steps))
@@ -110,46 +120,25 @@ def test_each_agent_reports_all_its_steps_and_writes_a_resume_card_before_handof
         step_id = STEP_IDS.get(step, step.lower().replace(" ", "_"))
         assert re.search(rf"(?<!\w){step_id}(?!\w)", details), step_id
     assert "step_done" in body and "agent_step" in body
-    in_order(body, "resume_card_write", "step_done", "next")
 
 
-def test_start_work_retains_an_uncreated_draft_and_hands_off_to_the_kinds_second_agent():
+def test_start_work_saves_the_draft_before_requesting_one_durable_sign_off():
     body = prose("start-work")
-    in_order(body, "open questions", "goal", "out of scope", "linear_issue_create", "edit the draft", "create the ticket")
-    in_order(body, "on a denial", "leave the draft on the work item", "no ticket was created", "approve or revise ask")
-    assert "manual and auto" in body
-    for recommendation in PICKS:
-        assert recommendation in body
-    in_order(body, "resume_card_write", "step_done", "summary", "next", "build", "debug", "answer")
-    general = prose("general")
-    in_order(general, "skip ticket creation", "ask_user", "approve and revise", "wait for approve", "after approval",
-             "hand off to answer")
-    in_order(body, "sources", "provider linear", "pasted ticket link", "reuse its ref and url", "never request a second ticket")
-    in_order(body, "manual and auto", "skips ticket creation", "already has a linear source",
-             "linear_issue_create is absent from your tools or refused", "the ticket waits", "hold the hand-off",
-             "after approval", "without calling linear_issue_create", "existing issue", "fresh item",
-             "while linear_issue_create is in your tools", "submit the draft through it")
+    in_order(body, "prepare a draft", "sources", "provider linear", "pasted ticket link",
+             "reuse its ref and url", "never request a second ticket", "existing linear issue",
+             "saved draft", "person's note", "resume_card_write", "manual and auto",
+             'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
+             "when they sign off", "send back", "separate create the ticket decision")
+    assert "ask_user" not in body
 
 
-START_WORK_KINDS = tuple(kind for kind, roles in KINDS.items() if "start-work" in roles)
-
-
-def test_start_works_approval_is_an_ask_user_ask_on_every_kind_and_is_asked_again():
-    sign_off = prose("start-work")
-    sign_off = sign_off[sign_off.index("4. your sign-off."):sign_off.index("5. create the ticket.")]
-    assert "never a step_done sign-off" in sign_off
-    in_order(sign_off, 'step_done(agent_step="sign_off") and no summary', "before any hand-off",
-             "call ask_user with the draft", "choices approve and revise", "on every kind")
-    in_order(sign_off, "on revise", "ask_user with no choices", "ask approve or revise again")
-    in_order(sign_off, "ends with no answer", "call ask_user again", "stays in the inbox", "hand off only after approve")
-
-
-@pytest.mark.parametrize("kind", START_WORK_KINDS)
-def test_every_kind_with_start_work_names_its_ask_user_approval(kind):
-    # The launch line sends Start work to the kind's skill too, so each kind names the approval tool itself.
+@pytest.mark.parametrize("kind", [kind for kind, roles in KINDS.items() if "start-work" in roles])
+def test_each_start_work_kind_opens_sign_off_and_stops(kind):
     body = prose(kind)
-    in_order(body, "ask_user", "approve and revise")
-    assert "step_done" not in body or "never use step_done for this approval" in body
+    in_order(body, "saves the draft", 'step_done(agent_step="sign_off", summary=...)', "ends its turn")
+    assert "ask_user" not in body
+    if kind == "general":
+        in_order(body, "skip ticket creation", "sign-off", "cowork offers answer", "user closes")
 
 
 def test_pr_reviews_only_agent_keeps_its_own_sign_off():
@@ -171,10 +160,10 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
             f"load your Factory skills {' and '.join(names)} "
             f"(in Claude Code, {' and '.join('cowork-factory:' + name for name in names)}) and follow them"
         )
-        # Start work's line names both tools it needs past its findings: the approval's, then the hand-off's.
+        # The launch text also tells agents without the role skill when to stop.
         assert approval_instruction(agent, harness=harness) == (
-            " Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
-            "After Approve, hand off with step_done." if agent == "start_work" else "")
+            " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+            "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
     for name in names:
         # Claude Code's plugin and Codex's snapshot both carry the named skill.
         assert name in starter_skill_names(work_kind, agent)
@@ -182,8 +171,8 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
     # names none, not even in the approval's sentence.
     assert skills_instruction(work_kind, agent, harness="codex_tab") == ""
     assert approval_instruction(agent, harness="codex_tab") == (
-        " Before any hand-off, open your Approve or Revise ask for the draft with ask_user. "
-        "After Approve, hand off with step_done." if agent == "start_work" else "")
+        " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
+        "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
 
 
 def test_the_plugin_name_matches_the_desktops_inline_plugin():
@@ -209,8 +198,6 @@ def test_build_and_debug_refresh_only_an_unstarted_branch_and_estimate_the_plan(
     in_order(body, "fetch", "base first", "no commits of its own", "fast-forward", "own commits",
              "leave the branch", "merge on the pr branch", "never rebase pushed commits")
     in_order(body, "plan page", "estimate_set", "plan go", "sign-off", "pr_create_draft")
-    assert PICKS <= set(re.findall(r"recommended_\w+", body[body.rindex("for the next agent"):]))
-    in_order(body, "resume_card_write", "step_done", "next as review")
 
 
 def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs():
@@ -231,7 +218,7 @@ def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs()
              "parts passed separately", "failing combined check blocks your sign-off, draft pr requests and hand-off",
              "fix the failure", "ask_user", "repository and failing command", "repeat the checks",
              "pass in every repository", "after your sign-off", "one draft pr per", "pr_create_draft", "merge order", "allow once")
-    in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened", "step_done")
+    in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened")
 
 
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():
@@ -240,7 +227,6 @@ def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_th
              "push fixes", "pr_create_draft", "allow once", "existing pr", "only for a repository that has none",
              "tool is missing", "no git push or gh", "fixes were not pushed",
              "send back", "redo by debug on a debug work item", "by build on other kinds", "ask for reviews", "copy message")
-    in_order(body, "step_done", "next as null", "findings", "raised", "confirmed", "refuted")
 
 
 @pytest.mark.parametrize("name", ("kickoff-ticket", "review-own-pr", "find-and-fix", "anton-git-pr"))
@@ -257,33 +243,31 @@ def test_sign_off_uses_the_recorded_harness_and_external_actions_keep_their_own_
     body = prose(name)
     sign_off = body[body.index("sign-off operation"):]
     assert 'step_done(agent_step="sign_off", summary=...)' in sign_off and "omitting next" in sign_off
-    assert "read sign_off in work_item_get" in sign_off
+    if name in ("kickoff-ticket", "find-and-fix"):
+        in_order(body, "resume_card_write", "sign-off operation", "end your turn", "cowork opens start review")
+    else:
+        assert "read sign_off in work_item_get" in sign_off
     in_order(sign_off, "open", "ask", "pending sign-off")
     if name == "pr-review":
         assert "send back" not in body
         assert "drafts until sign off" in sign_off
-    else:
+    elif name == "review-own-pr":
         assert "sign off or send back" in sign_off
+    else:
+        assert "redo on send back" in sign_off
     in_order(sign_off, "manual and personal sign-ins", "auto on claude",
              "codex · mindshub", "anton", "records the sign-off", "reaches other people")
 
 
 def test_answer_pr_review_coordinator_and_anton_follow_their_distinct_endings():
     answer = prose("answer-question")
-    in_order(answer, "finding", "library_write", "step_done", "next as null", "user closes")
+    in_order(answer, "finding", "library_write", "leave the ticket, branch, and pr untouched")
     review = prose("pr-review")
     in_order(review, "independent findings", "existing review threads", "credit an existing discussion",
              "new evidence", "omit duplicate comments")
-    in_order(review, "draft comments", "sign-off", "post.", "reaches other people", "approved comments",
-             "step_done", "next as null", "raised", "confirmed", "refuted")
+    in_order(review, "draft comments", "sign-off", "post.", "reaches other people", "approved comments")
     coordinator = prose("coordinator")
     assert "session_propose" in coordinator and "resume_card_write" in coordinator
     assert "step_done" not in coordinator
     anton = prose("anton-git-pr")
     in_order(anton, "commit", "tests", "pr_create_draft", "allow once", "missing", "never run git push or gh")
-
-
-@pytest.mark.parametrize("name", ("start-work", "kickoff-ticket", "find-and-fix"))
-def test_handoff_recommendations_follow_the_published_tool_schema(name):
-    instructions = prose(name).rsplit("for the next agent", 1)[1]
-    in_order(instructions, "published step_done input schema", "only if", "recommended_harness", "omit them")

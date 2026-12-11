@@ -14,8 +14,9 @@ from cowork.factory.contract import (
 )
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import LibraryTraySendRow
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import dispose_engines_for, write_transaction
 from tests.factory.tray_setup import (
+    FIRST,
     MAIN,
     WINDOW,
     add_note,
@@ -79,6 +80,31 @@ def _sent_tab(*, library_api, page_id: str) -> list[tuple[str, str, str | None, 
         (row["send_id"], row["state"], row["reason"], row["note_count"])
         for row in sends(client=library_api, page_id=page_id, open=False)
     ]
+
+
+def test_the_page_lists_original_anchors_in_send_order_with_their_send_time_locations(
+    *, factory_home, library_api, page, writer,
+):
+    first = add_note(client=library_api, page_id=page, note="Why does it drift?")
+    second = add_note(client=library_api, page_id=page, note="How far?")
+    write(db_uri=factory_home.db_uri, markdown="An introduction.\n\n" + FIRST, base_version=1)
+    answer = send(client=library_api, page_id=page, notes=[second, first], version=2, line=5).json()
+    send_id = answer["send_id"]
+    _report(library_api=library_api, send_id=send_id, body=written())
+    expected = [
+        {"note_id": note["note_id"], "anchor": note["anchor"], "resolved_version": 2, "line": 5}
+        for note in (second, first)
+    ]
+    listed, = sends(client=library_api, page_id=page, open=False)
+    assert (listed["send_id"], listed["passages"]) == (send_id, expected)
+    watched, = sends(client=library_api, page_id=page)
+    assert "passages" not in watched
+
+    resolved = library_api.post(FACTORY_TRAY_RESOLVE_PATH.replace("{send_id}", send_id), headers=WINDOW)
+    assert resolved.status_code == 200, resolved.text
+    dispose_engines_for(db_uri=factory_home.db_uri)
+    reopened, = sends(client=library_api, page_id=page, open=False)
+    assert (reopened["send_id"], reopened["state"], reopened["passages"]) == (send_id, "resolved", expected)
 
 
 def test_two_open_sends_that_return_for_different_reasons_each_keep_their_row(*, library_api, page, writer):

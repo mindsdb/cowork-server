@@ -203,8 +203,8 @@ class RuntimeManager:
                     besides=(*(item.workspace_path for item in workspaces), *session.additional_dirs),
                 ))
                 instructions = engine_memory_instructions(
-                    db_uri=self._factory_db_uri, project_id=session.project_id, instructions=instructions,
-                    extra_folders=extra_folders,
+                    db_uri=self._factory_db_uri, session_id=session.id, project_id=session.project_id,
+                    instructions=instructions, extra_folders=extra_folders,
                 )
             opened = engine.open_session(
                 cowork_root=str(self._root),

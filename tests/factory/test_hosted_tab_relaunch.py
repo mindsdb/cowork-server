@@ -48,7 +48,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import kept_versions, library_call
 from tests.factory.test_launch_go import (  # noqa: F401
     DESKTOP, HARNESS_VERSION, OWNER, PICK, START_HEADERS, WINDOW, Store, _client, _start_request, check, launches_of,
-    plant_memory, recorded_go, store,
+    plant_memory, recorded_go, start_work_frame, store,
 )
 
 PID = 4242
@@ -196,6 +196,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "pick_hint": None,
         }
         assert "Never touch the vendored folder." in answer["memory_md"]
+        # The relaunch opens memory.md with the same frame as the go.
+        assert answer["memory_md"].startswith(start_work_frame(store) + "\n\n")
         # The new launch keeps the agent's name, role, start and attempt, and names its intent.
         assert (second.source, second.harness, second.work_item_id, second.project_id) == (
             "launcher", "claude_code", store.work_item_id, store.project_id,

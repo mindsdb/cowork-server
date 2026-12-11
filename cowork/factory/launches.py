@@ -64,6 +64,7 @@ from cowork.factory.first_start import first_agent, is_original_opening, reopen_
 from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
@@ -356,7 +357,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
             raise GoRefused(status_code=404, detail="work_item_not_found")
 
     if row.handoff is not None:
-        from cowork.factory.handoffs import current_flow_session
+        from cowork.factory.handoffs import approved_start_draft, current_flow_session
 
         if work_item.state != "in_progress":
             raise GoRefused(status_code=409, detail="go_work_item_closed")
@@ -365,6 +366,11 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
                 or current_flow_session(session=session, item=work_item) != row.session_id
                 or row.proposal is None or row.proposal.get("work_kind") != work_item.work_kind
                 or row.proposal.get("flow_agent") != pick.flow_agent):
+            raise GoRefused(status_code=409, detail="go_changed")
+        # A stored but unused click from an older release may predate approval of the draft.
+        if work_item.flow_step == "start_work" and pick.flow_agent != "start_work" and not approved_start_draft(
+            session=session, item=work_item, subject_session_id=row.session_id,
+        ):
             raise GoRefused(status_code=409, detail="go_changed")
         proposal = Proposal.model_validate(row.proposal)
         if not _checkouts_ready(proposal, work_item):
@@ -460,6 +466,13 @@ def use_go_in_transaction(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
     ))
+    if pick.harness == "claude_code":
+        # The engine reads its frame when its runtime opens, and nothing reads a Codex tab's memory.md yet, so only
+        # Claude Code's memory.md takes it here.
+        memory_md = with_frame(agent_frame(
+            item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
+            part_label=proposal.part_label if proposal is not None else None,
+        ), memory_md)
     return GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,

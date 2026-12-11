@@ -22,7 +22,7 @@ from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.library import trash_page, write_page
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
-from cowork.factory.models import FactoryWorkItemRow, MailMessage
+from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow, MailMessage
 from cowork.factory.search import FACTORY_SEARCH_PATH, SEARCH_BLOCKING_ASK_KINDS, _agents, _work_items
 from cowork.factory.work_item_contracts import WorkItemCreate, work_item_row_id
 from cowork.factory.work_items import create_work_item, join_work_item
@@ -58,6 +58,12 @@ def _change_item(*, db, item, **changes):
     row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item.id))
     for field, value in changes.items():
         setattr(row, field, value)
+
+
+def _set_agent_state(*, db, session_id, state):
+    row = db.get(FactorySessionRow, session_id)
+    # A new dict marks the JSON column as changed.
+    row.projection = {**row.projection, "state": state}
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -181,6 +187,55 @@ def test_work_item_needs_you_matches_the_inbox_ask_kinds(factory_home, factory_w
     assert {hit["title"].removeprefix("Ask category "): hit["needs_you"] for hit in hits} == {
         kind: kind in SEARCH_BLOCKING_ASK_KINDS for kind in get_args(AskKind)
     }
+
+
+def _item_with_agent(*, uri, project, item_state, agent_owner="owner", agent_state, joined=False):
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project, item=WorkItemCreate(title="Agent standing"))
+    _launch(db_uri=uri, owner=agent_owner, project=project, item=None if joined else item.id, session_id="agent", name="Build")
+    if joined:
+        join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id="agent")
+    with write_transaction(db_uri=uri) as db:
+        _change_item(db=db, item=item, state=item_state)
+        _set_agent_state(db=db, session_id="agent", state=agent_state)
+    return item
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("joined", [False, True], ids=["launched", "joined"])
+@pytest.mark.parametrize("agent_state", ["waiting_on_trust", "waiting_on_approval", "needs_you"])
+def test_an_agent_waiting_on_the_user_puts_its_work_item_in_needs_you_without_an_ask(
+    factory_home, factory_work_item_project, write_report, library_api, agent_state, joined,
+):
+    # No ask names the item or its agent, so only the agent's own state can raise needs_you.
+    item = _item_with_agent(uri=factory_home.db_uri, project=factory_work_item_project, item_state="in_progress",
+                            agent_state=agent_state, joined=joined)
+    work = _search(client=library_api, q="Agent standing")[0]
+    assert (work["id"], work["needs_you"], work["running"]) == (item.id, True, True)
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize(("agent_owner", "agent_state", "running"), [
+    ("owner", "working", True), ("owner", "waiting_outside", False), ("owner", "stopped", False),
+    ("other", "waiting_on_trust", False),
+], ids=["working", "waiting_outside", "stopped", "other_account_waiting"])
+def test_an_agent_that_does_not_wait_on_the_user_leaves_its_work_item_out_of_needs_you(
+    factory_home, factory_work_item_project, write_report, library_api, agent_owner, agent_state, running,
+):
+    item = _item_with_agent(uri=factory_home.db_uri, project=factory_work_item_project, item_state="in_progress",
+                            agent_owner=agent_owner, agent_state=agent_state)
+    work = _search(client=library_api, q="Agent standing")[0]
+    assert (work["id"], work["needs_you"], work["running"]) == (item.id, False, running)
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("item_state", ["done", "dropped", "combined"])
+def test_a_closed_work_item_with_a_waiting_agent_is_not_needs_you(
+    factory_home, factory_work_item_project, write_report, library_api, item_state,
+):
+    item = _item_with_agent(uri=factory_home.db_uri, project=factory_work_item_project, item_state=item_state,
+                            agent_state="waiting_on_trust")
+    work = _search(client=library_api, q="Agent standing")[0]
+    assert (work["id"], work["state"], work["needs_you"]) == (item.id, item_state, False)
 
 
 @pytest.mark.usefixtures("handoff_held")

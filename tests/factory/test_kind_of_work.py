@@ -223,7 +223,7 @@ def test_engine_project_default_precedes_user_default_only_after_a_launchable_ki
 
         assert resolve("general").prefill.model == "project-model"
         session.add(KindOfWorkRow(id=str(uuid4()), owner_user_id="alex", project_id=project, work_kind="tests",
-                                  harness="codex_engine", model="invalid-override", effort="max",
+                                  harness="codex_engine", model="invalid-override", effort="turbo",
                                   ultracode=False, mode="manual"))
         assert resolve("tests") == kind
 
@@ -417,7 +417,6 @@ def test_each_codex_path_reads_only_its_own_personal_line(
     assert _opening(picks, "general", project, "codex_engine")["prefill_source"] == "user_default"
     own = _opening(picks, "general", project, "codex_tab")
     assert (own["prefill_source"], own["prefill"]["model"], own["prefill"]["effort"]) == ("harness_default", None, None)
-    # ``ultra`` is a Codex effort that the engine's Start doesn't take.
     tab_line = {"model": "gpt-5.5", "effort": "ultra", "ultracode": False}
     saved = picks.put(FACTORY_DEFAULT_PICKS_PATH + "/codex_tab", headers=WINDOW, json=tab_line)
     assert (saved.status_code, saved.json()) == (200, {**tab_line, "harness": "codex_tab"})
@@ -480,6 +479,32 @@ def test_codex_settings_refuse_efforts_the_effective_model_cannot_use(picks, mon
     assert _opening(picks, "refactor")["prefill"]["effort"] == "low"
     assert _opening(picks, "general", harness="codex_engine")["prefill_source"] == "user_default"
     assert _opening(picks, "general", harness="codex_engine")["prefill"]["effort"] == "low"
+
+
+@pytest.mark.parametrize("effort", ["max", "ultra"])
+def test_codex_start_requires_catalog_support_for_max_and_ultra(picks, monkeypatch, handoff_held, effort):
+    model = "gpt-sol-6-1"
+    catalog = SimpleNamespace(ids=[model], efforts={model: {"efforts": ["high", effort]}})
+    monkeypatch.setattr("cowork.factory.kind_of_work.cached_minds_models", lambda url, *, api_key: catalog)
+    personal = {"model": model, "effort": effort}
+    kind = {**personal, "harness": "codex_engine", "mode": "manual"}
+    edits = [(REFACTOR, kind), (FACTORY_DEFAULT_PICKS_PATH + "/codex", personal)]
+
+    for path, body in edits:
+        saved = picks.put(path, headers=WINDOW, json=body)
+        assert saved.status_code == 200, saved.text
+        refused = picks.put(path, headers=WINDOW, json={**body, "effort": "turbo"})
+        assert refused.status_code == 422, refused.text
+    for work_kind, source in [("refactor", "kind_of_work_table"), ("general", "user_default")]:
+        opening = _opening(picks, work_kind, harness="codex_engine")
+        assert (opening["prefill_source"], opening["prefill"]["effort"]) == (source, effort)
+
+    for catalog in (SimpleNamespace(ids=[model], efforts={model: {"efforts": ["high"]}}), None):
+        for path, body in edits:
+            refused = picks.put(path, headers=WINDOW, json=body)
+            assert refused.status_code == 422, refused.text
+        for work_kind in ("refactor", "general"):
+            assert _opening(picks, work_kind, harness="codex_engine")["prefill"]["effort"] is None
 
 
 def test_two_owners_get_independent_defaults_and_kind_edits(picks, monkeypatch, handoff_held):

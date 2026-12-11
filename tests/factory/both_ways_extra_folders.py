@@ -17,9 +17,9 @@ folder name in it as <id>, each SHA-256 digest (the cowork MCP server's key) as 
 worktree folder's digest name (``bw_`` and its digest, which the profile spells out letter by letter) as x. The
 sidecar hands out a session's ports in the order its sessions ask, so each port a config names is written as <port>.
 
-The module imports only what feb8f440b had. test_extra_folders_both_ways.py runs it at the head, after it lists the
+The module imports only what 40f52cf95 had. test_extra_folders_both_ways.py runs it at the head, after it lists the
 two folders use_test_home made through the route desktop calls, or lists none. The same module ran once in an export
-of feb8f440b, which has no extra folders, to capture the fixture fixtures/extra_folders_engine_feb8f440b.json.
+of 40f52cf95, which has no extra folders, to capture the fixture fixtures/extra_folders_engine_40f52cf95.json.
 """
 
 import hashlib

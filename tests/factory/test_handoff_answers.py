@@ -5,18 +5,21 @@ from uuid import uuid4
 
 import pytest
 
+from cowork.capability_tokens import SessionScope
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.project_models import RepositoryResource
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library, work_item_branch, worktrees
 from cowork.factory.ask_broker import withdraw_in_transaction
 from cowork.factory.contract import (
     ASK_ID_MAX_CHARS, FACTORY_COORDINATOR_PATH, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH,
     LAUNCH_FAILED_PATH, SESSION_END_PATH,
 )
+from cowork.factory.handoffs import StepDoneInput, current_flow_session, latest_sign_off, step_done
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 from cowork.factory.records import read_session_record
-from cowork.factory.session_launches import latest_findings_page_id
+from cowork.factory.session_launches import active_launch_in_transaction, latest_findings_page_id
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item
@@ -72,7 +75,40 @@ async def _start_item(client, body, kind):
     return receipt["id"], await _launch(client, receipt["proposal_ask_id"])
 
 
+def _next_gates(db_uri, item_id):
+    return [ask for ask in read_factory_state(db_uri=db_uri).open_asks
+            if ask.work_item_id == item_id and ask.handoff and ask.handoff.kind == "next"]
+
+
+def _submit_draft(*, db_uri, item, sid, draft):
+    with read_transaction(db_uri=db_uri) as db:
+        launch = active_launch_in_transaction(session=db, session_id=sid)
+    scope = SessionScope(db_uri=db_uri, user_id=OWNER, project_id=item.project_id, work_item_id=item.id,
+                         harness=launch.harness, flow_agent=item.flow_step, launch_mode=launch.data.get("launch_mode"),
+                         launch_seq=launch.seq)
+    receipt = step_done(session_id=sid, scope=scope, args=StepDoneInput(agent_step="sign_off", summary=draft))
+    return next(ask for ask in read_factory_state(db_uri=db_uri).open_asks if ask.ask_id == receipt["gate_ask_id"])
+
+
 async def _gate(client, item_id, kind="next_agent"):
+    """Advance setup through the same draft, decision and hand-off a person sees."""
+    db_uri = get_app_settings().database.uri
+    if kind == "next_agent":
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        open_next = _next_gates(db_uri, item_id)
+        if open_next:
+            only, = open_next
+            return only.ask_id
+        if item.flow_step == "start_work":
+            with read_transaction(db_uri=db_uri) as db:
+                sid = current_flow_session(session=db, item=item)
+                latest = latest_sign_off(session=db, item=item, subject_session_id=sid)
+            if latest is None:
+                sign_off = _submit_draft(db_uri=db_uri, item=item, sid=sid, draft="Draft for the next agent")
+                approved = await _answer(client, sign_off, "sign_off")
+                assert approved.status_code == 200, approved.text
+                successor, = _next_gates(db_uri, item_id)
+                return successor.ask_id
     response = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/gate", headers=START, json={"kind": kind})
     assert response.status_code == 201, response.text
     return response.json()["gate_ask_id"]
@@ -449,8 +485,8 @@ async def test_a_run_again_of_an_update_agent_updates_the_same_page(api, body, f
         assert rerun.proposal.start_line.endswith(
             f"and follow them. Then update Library page {page_id}: read it with library_read, "
             "and save a new version with library_write, its page_id and the base_version you read. "
-            "Before any hand-off, open your Approve or Revise ask for the draft with ask_user, as start-work says. "
-            "After Approve, hand off with step_done."
+            "Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+            "Omit next and end your turn. Cowork opens the next prompt when the person signs off."
         )
         assert (await _answer(client, rerun, "start", pick=PICK)).status_code == 200
         second = await _launch(client, rerun.ask_id)
@@ -643,28 +679,85 @@ async def test_ask_in_the_inbox_starts_a_claude_code_hand_off_in_its_default_per
         assert (launch.json()["flow_agent"], launch.json()["permission_mode"]) == ("answer", "default")
 
 
-async def test_start_on_end_asks_for_confirmation_before_launch(api, body, factory_home):
+async def test_a_start_work_redo_reads_the_note_and_needs_its_own_sign_off(api, body, factory_home):
+    db_uri = factory_home.db_uri
+    async with api as client:
+        item_id, first = await _start_item(client, body, "docs")
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        draft = _submit_draft(db_uri=db_uri, item=item, sid=first, draft="Write a guide")
+        note = "Name the audience in the first line."
+        assert (await _answer(client, draft, "send_back", note=note)).status_code == 200
+        redo = _only_card(factory_home)
+        assert (redo.handoff.redo_of, redo.summary) == (first, draft.summary)
+        assert (await _answer(client, redo, "start", pick=PICK)).status_code == 200
+        second = await _launch(client, redo.ask_id)
+        updated = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        assert second != first and updated.prompts[-1].text.endswith(note)
+        refused = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/gate", headers=START)
+        assert refused.status_code == 409 and refused.json()["detail"] == "sign_off_required"
+        revised = _submit_draft(db_uri=db_uri, item=updated, sid=second, draft="For admins: write a guide")
+        assert (revised.session_id, revised.state) == (second, "open")
+        assert draft.ask_id != revised.ask_id and (await _answer(client, draft, "sign_off")).status_code == 409
+        assert (await _answer(client, revised, "sign_off")).status_code == 200
+        successor = _only_card(factory_home)
+        assert (successor.proposal.flow_agent, successor.summary) == ("build", revised.summary)
+
+
+async def test_a_signed_off_draft_can_advance_after_its_process_exits(api, body, factory_home):
+    db_uri = factory_home.db_uri
+    async with api as client:
+        item_id, first = await _start_item(client, body, "general")
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        draft = _submit_draft(db_uri=db_uri, item=item, sid=first, draft="Answer the open question")
+        exited = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=first), headers=DESKTOP,
+                                   json={"quitting": False, "exit_code": 0, "pid": 1234})
+        assert exited.status_code == 204, exited.text
+        assert _only_card(factory_home).ask_id == draft.ask_id
+        assert (await _answer(client, draft, "sign_off")).status_code == 200
+        successor = _only_card(factory_home)
+        assert (successor.proposal.flow_agent, successor.summary) == ("answer", draft.summary)
+        assert (await _answer(client, successor, "start", pick=PICK)).status_code == 200
+        await _launch(client, successor.ask_id)
+
+
+async def test_a_legacy_clicked_but_unused_handoff_cannot_launch_and_accepts_a_real_draft(api, body, factory_home):
+    from cowork.factory.go_records import GoPick, record_go
+    from cowork.factory.handoffs import open_next_in_transaction
+
+    db_uri = factory_home.db_uri
+    async with api as client:
+        item_id, first = await _start_item(client, body, "general")
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        with write_transaction(db_uri=db_uri) as db:
+            legacy = open_next_in_transaction(session=db, item=item, subject_session_id=first,
+                                              next_agent="answer", summary="Previously queued")
+        pick = GoPick(flow_agent="answer", harness="claude_code", launch_mode="own_login", mode="manual")
+        record_go(db_uri=db_uri, ask_id=legacy.ask_id, pick=pick, start_line="Answer now", go_by="click")
+        refused = await check(client, session_id=str(uuid4()), ask_id=legacy.ask_id)
+        assert refused.status_code == 409 and refused.json()["detail"] == "go_changed"
+        draft = _submit_draft(db_uri=db_uri, item=item, sid=first, draft="Ready to answer")
+        assert _row(factory_home, legacy.ask_id).state == "withdrawn"
+        assert (await _answer(client, draft, "sign_off")).status_code == 200
+        successor = _only_card(factory_home)
+        assert successor.ask_id != legacy.ask_id and successor.summary == draft.summary
+        assert (await check(client, session_id=str(uuid4()), ask_id=legacy.ask_id)).status_code == 404
+        assert (await _answer(client, successor, "start", pick=PICK)).status_code == 200
+        await _launch(client, successor.ask_id)
+
+
+async def test_ending_unsigned_start_work_offers_only_a_new_start_work_attempt(api, body, factory_home):
     async with api as client:
         item_id, first = await _start_item(client, body, "general")
         ended = await client.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)
         assert ended.status_code == 204, ended.text
         recovery = _only_card(factory_home)
-        assert (await _answer(client, recovery, "start", pick=PICK)).status_code == 422
-        assert (await _answer(client, recovery, "start")).status_code == 200
-        confirmation = _only_card(factory_home)
-        assert confirmation.handoff.kind == "next" and confirmation.proposal.flow_agent == "answer"
-        assert confirmation.summary == ""
-        unused = await check(client, session_id=str(uuid4()), ask_id=confirmation.ask_id)
-        assert unused.status_code == 404
-        item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
-        assert item.session_ids == [first]
-        assert (await _answer(client, confirmation, "start", pick=PICK)).status_code == 200
-        await _launch(client, confirmation.ask_id)
-        await _gate(client, item_id)
-        final = _only_card(factory_home)
-        assert final.handoff.kind == "final" and final.proposal is None
-        assert (await _answer(client, final, "start", pick=PICK)).status_code == 422
-        assert (await _answer(client, final, "not_now")).status_code == 422
+        assert recovery.handoff.kind == "ended" and recovery.proposal is None
+        assert (await _answer(client, recovery, "start")).status_code == 409
+        assert (await _answer(client, recovery, "rerun")).status_code == 200
+        fresh = _only_card(factory_home)
+        assert fresh.proposal.flow_agent == "start_work" and fresh.handoff.redo_of == first
+        assert fresh.work_item_id == item_id
+
 
 
 @pytest.mark.parametrize("cancel", ["spawn_failed", "end_agent"])

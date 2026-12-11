@@ -663,25 +663,25 @@ def test_a_handoff_ask_marks_its_subject_due(priced_store, factory_work_item_pro
     """The agent's step_done hand-off and the window's manual gate each mark the subject,
     which the hand-off leaves idle and never ended."""
     item = _item(store=priced_store, project=factory_work_item_project)
-    turn = _launch(store=priced_store, item=item, session_id="start", agent="start_work", harness="codex_engine",
+    turn = _launch(store=priced_store, item=item, session_id="builder", agent="build", harness="codex_engine",
                    first=True)
     _end(store=priced_store, turn=turn)
-    scope = _scope(store=priced_store, item=item, session_id="start", harness="codex_engine", flow_agent="start_work")
+    scope = _scope(store=priced_store, item=item, session_id="builder", harness="codex_engine", flow_agent="build")
     # The turn end marked it once.
-    assert _mark_seqs(store=priced_store) == {"start": 1}
+    assert _mark_seqs(store=priced_store) == {"builder": 1}
 
     if ask == "step_done":
-        step_done(session_id="start", scope=scope, args=StepDoneInput(summary="The draft is ready", next="build"))
+        step_done(session_id="builder", scope=scope, args=StepDoneInput(summary="The fix is ready", next="review"))
     else:
         open_manual_gate(db_uri=priced_store.db_uri, owner=OWNER, work_item_id=item.id, request=GateRequest())
 
     (gate,) = asks(scope)
     assert (gate.kind, gate.session_id, gate.handoff["kind"], gate.proposal["flow_agent"]) == (
-        "next_agent", "start", "next", "build",
+        "next_agent", "builder", "next", "review",
     )
     assert _state(store=priced_store, turn=turn) == "idle"
     (mark,) = _marks(store=priced_store)
-    assert (mark.session_id, mark.mark_seq, mark.attempts) == ("start", 2, 0) and mark.due_at is not None
+    assert (mark.session_id, mark.mark_seq, mark.attempts) == ("builder", 2, 0) and mark.due_at is not None
 
 
 @pytest.mark.parametrize("handoff", ["window_gate_next", "window_gate_sign_off", "go_before_turn_end"])
@@ -693,16 +693,15 @@ def test_a_handoff_answered_before_the_last_reply_ends_is_read_after_that_turn_e
     ``cowork.factory.handoffs._submit``, which opens no ask and marks nothing), or the
     user's Go answers the agent's own hand-off ask. The turn end then marks the agent
     once more, due ``READ_DELAY`` after it."""
-    agent = "build" if handoff == "window_gate_sign_off" else "start_work"
     item = _item(store=priced_store, project=factory_work_item_project)
-    turn = _launch(store=priced_store, item=item, session_id="engine", agent=agent, harness="codex_engine", first=True)
-    scope = _scope(store=priced_store, item=item, session_id="engine", harness="codex_engine", flow_agent=agent)
+    turn = _launch(store=priced_store, item=item, session_id="engine", agent="build", harness="codex_engine", first=True)
+    scope = _scope(store=priced_store, item=item, session_id="engine", harness="codex_engine", flow_agent="build")
 
     if handoff == "go_before_turn_end":
-        step_done(session_id="engine", scope=scope, args=StepDoneInput(summary="The draft is ready", next="build"))
+        step_done(session_id="engine", scope=scope, args=StepDoneInput(summary="The fix is ready", next="review"))
         (opened,) = asks(scope)
-        record_go(db_uri=priced_store.db_uri, ask_id=opened.ask_id, start_line="Build the fix", go_by="click",
-                  pick=GoPick(flow_agent="build", harness="codex_engine", mode="manual"))
+        record_go(db_uri=priced_store.db_uri, ask_id=opened.ask_id, start_line="Review the fix", go_by="click",
+                  pick=GoPick(flow_agent="review", harness="codex_engine", mode="manual"))
         (answered,) = asks(scope)
         assert (answered.state, answered.decision) == ("answered", "start")
     else:
@@ -710,7 +709,7 @@ def test_a_handoff_answered_before_the_last_reply_ends_is_read_after_that_turn_e
         open_manual_gate(db_uri=priced_store.db_uri, owner=OWNER, work_item_id=item.id,
                          request=GateRequest(kind="sign_off") if sign_off else GateRequest())
         args = (StepDoneInput(agent_step="sign_off", summary="Checks pass") if sign_off
-                else StepDoneInput(summary="The draft is ready", next="build"))
+                else StepDoneInput(summary="The fix is ready", next="review"))
         (gate,) = asks(scope)
         assert step_done(session_id="engine", scope=scope, args=args) == {"gate_ask_id": gate.ask_id}
         (filled,) = asks(scope)
@@ -813,15 +812,16 @@ def _fire(*, store, project: str, kind: str, trigger: str, number: int) -> tuple
     # A hosted tab's session id is the harness's own UUID.
     session_id = str(uuid4())
     item = _item(store=store, project=project)
-    turn = _launch(store=store, item=item, session_id=session_id, agent="start_work", harness=harness,
+    role = "build" if trigger == "ended_after_handoff" else "start_work"
+    turn = _launch(store=store, item=item, session_id=session_id, agent=role, harness=harness,
                    launch_mode=launch_mode, first=True)
     if trigger in {"handoff", "work_item_close"} or (trigger == "stop" and harness not in UNPROJECTED):
         _end(store=store, turn=turn)
     elif trigger in {"process_exit", "process_failed"}:
         _spawn(store=store, session_id=session_id)
     elif trigger == "ended_after_handoff":
-        scope = _scope(store=store, item=item, session_id=session_id, harness=harness, flow_agent="start_work")
-        step_done(session_id=session_id, scope=scope, args=StepDoneInput(summary="The draft is ready", next="build"))
+        scope = _scope(store=store, item=item, session_id=session_id, harness=harness, flow_agent=role)
+        step_done(session_id=session_id, scope=scope, args=StepDoneInput(summary="The fix is ready", next="review"))
         assert [ask.kind for ask in asks(scope)] == ["next_agent"]
     before = _mark_seqs(store=store)
     if trigger == "turn_end":
@@ -858,7 +858,7 @@ def _fire(*, store, project: str, kind: str, trigger: str, number: int) -> tuple
             None if harness in UNPROJECTED else "failed" if failed else "done"
         )
     elif trigger == "handoff":
-        opened = open_manual_gate(db_uri=store.db_uri, owner=OWNER, work_item_id=item.id, request=GateRequest())
+        opened = open_manual_gate(db_uri=store.db_uri, owner=OWNER, work_item_id=item.id, request=GateRequest(kind="sign_off"))
         assert opened.session_id == session_id
     elif trigger == "pr_merge":
         _explicit(scope={"db_uri": store.db_uri, "work_item_id": item.id}, who=session_id, number=number)
@@ -945,7 +945,7 @@ def test_several_triggers_before_the_due_time_make_one_read(priced_store, factor
             maker="subagent", agent_id="thread-sub", agent_type="worker")
 
     _engine_stop(store=priced_store, turn=turn)
-    open_manual_gate(db_uri=priced_store.db_uri, owner=OWNER, work_item_id=item.id, request=GateRequest())
+    open_manual_gate(db_uri=priced_store.db_uri, owner=OWNER, work_item_id=item.id, request=GateRequest(kind="sign_off"))
     session_end.end_session(db_uri=priced_store.db_uri, session_id="engine")
     work_items._change(db_uri=priced_store.db_uri, owner_user_id=OWNER, work_item_id=item.id, apply=_close("done"))
 
