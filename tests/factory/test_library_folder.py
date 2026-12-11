@@ -1281,22 +1281,12 @@ async def test_the_lifespan_lists_the_owners_folders_beside_the_port(boot, facto
 # --- Adopting a project folder -----------------------------------------------
 
 
-@pytest.mark.parametrize(("picked", "refused"), [
-    pytest.param("notes", True, id="the-library-folder"),
-    pytest.param("notes/inside", True, id="inside-it"),
-    pytest.param(".", True, id="holding-it"),
-    pytest.param("NOTES/inside", True, id="another-case", marks=pytest.mark.skipif(
-        sys.platform != "darwin", reason="APFS opens a name in another case",
-    )),
-    pytest.param("beside", False, id="a-sibling"),
-])
-def test_a_project_never_adopts_a_folder_that_overlaps_a_library_folder(
-    factory_home, factory_work_item_project, tmp_path, picked, refused,
-):
+def _adopt(*, factory_home, project_id: str, tmp_path: Path, picked: str, refused: bool) -> None:
+    """Adopt ``picked`` beside a project's Library folder ``shared/notes``, and check the adoption is ``refused`` or made."""
     shared = tmp_path / "shared"
     (shared / "notes" / "inside").mkdir(parents=True)
     (shared / "beside").mkdir()
-    _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=shared / "notes")
+    _set_folder(db_uri=factory_home.db_uri, project_id=project_id, folder=shared / "notes")
     with Session(db_session.get_engine(factory_home.db_uri)) as session:
         service = ProjectService(ScopedSession(session, LOCAL_SCOPE))
         if refused:
@@ -1305,3 +1295,25 @@ def test_a_project_never_adopts_a_folder_that_overlaps_a_library_folder(
         else:
             assert Path(service.create_project("adopted", path=shared / picked).path) == (shared / picked).resolve()
     assert factory_home.rows(sql="SELECT COUNT(*) FROM projects WHERE name = 'adopted'") == [(0 if refused else 1,)]
+
+
+@pytest.mark.parametrize(("picked", "refused"), [
+    pytest.param("notes", True, id="the-library-folder"),
+    pytest.param("notes/inside", True, id="inside-it"),
+    pytest.param(".", True, id="holding-it"),
+    pytest.param("beside", False, id="a-sibling"),
+])
+def test_a_project_never_adopts_a_folder_that_overlaps_a_library_folder(
+    factory_home, factory_work_item_project, tmp_path, picked, refused,
+):
+    _adopt(factory_home=factory_home, project_id=factory_work_item_project, tmp_path=tmp_path, picked=picked, refused=refused)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="APFS opens a name in another case")
+def test_a_project_never_adopts_a_folder_inside_a_library_folder_spelled_in_another_case(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    _adopt(
+        factory_home=factory_home, project_id=factory_work_item_project, tmp_path=tmp_path, picked="NOTES/inside",
+        refused=True,
+    )
