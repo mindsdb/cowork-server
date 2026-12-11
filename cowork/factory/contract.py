@@ -704,6 +704,8 @@ LaunchFailedReason = Literal[
     # A Build or Debug go whose branch step didn't run for that work item and agent.
     "branch_missing",
     "worktree_failed",
+    "worktrees_folder_project_unavailable",
+    "worktrees_folder_default_unavailable",
     # A Project's port name would replace a variable the agent needs.
     "port_name_reserved",
     "tokens_failed",
