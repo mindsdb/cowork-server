@@ -666,16 +666,22 @@ class StopRequestedData(EventData):
     interrupt_pending: bool = False
 
 
+#: ``typed_not_sent`` is a Stop's wrap-up's alone: some of its text may sit in the agent's box without Enter.
 StopReceiptOutcome = Literal[
     "authorized", "force_authorized", "dispatched", "forced", "no_row", "dialog",
-    "unconfirmed", "awaiting_confirmation", "force_offered",
+    "unconfirmed", "awaiting_confirmation", "force_offered", "typed_not_sent",
 ]
 StopObservationOutcome = Literal[StopReceiptOutcome, "stopped"]
+#: Why desktop main typed none of a Stop's wrap-up: ``draft``, the agent's box holds the user's own input. Only an
+#: ``unconfirmed`` receipt for a wrap-up carries it. Mirrored as STOP_OBSERVATION_REASONS in cowork's
+#: src/shared/factory-contract.ts.
+StopReceiptReason = Literal["draft"]
 
 
 class StopUpdatedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
     outcome: Literal["claimed", "force_claimed", "idle_observed"] | StopReceiptOutcome
+    reason: StopReceiptReason | None = None
 
 
 class StoppedData(EventData):

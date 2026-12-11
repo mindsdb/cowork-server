@@ -8,13 +8,22 @@ row reads Stopped, with "wrote its note" when the agent called ``resume_card_wri
 The attempt's phases (``session_stops.StopPhase``):
 
 - ``awaiting_turn_end``: a turn runs, or the agent waits mid-turn on an ask or a usage limit. Nothing is typed.
+  A turn that starts meanwhile becomes the one it waits for.
 - ``pending_outside``: the turn ended, but the agent waits outside it on background tasks, crons or a set wait,
-  so the row reads "Wrap-up not finished" with Stop now. A turn that starts later puts the wrap-up back to
-  ``awaiting_turn_end``.
-- ``ready``, ``claimed``, ``authorized``, ``dispatched``: the grant and the one typing, as for a key. A refused
-  or lost grant goes back to ``awaiting_turn_end`` and never types twice.
+  so the row reads "Writes its note and stops when its wait ends" with Stop now, or "Wrap-up not finished" once
+  the text went in. A turn that starts later puts the wrap-up back to ``awaiting_turn_end``.
+- ``ready``, ``claimed``, ``authorized``, ``dispatched``: the grant and the one typing, as for a key. A receipt
+  that typed nothing (``unconfirmed``, ``no_row`` or ``dialog``, or a claim that expired) puts the wrap-up back to
+  ``ready``, and the next claim waits ``WRAP_UP_RETRY_AFTER``. When a turn started since the text went ready, it
+  waits for that turn's end instead. A ``draft`` reason makes the row say the wrap-up waits for the user's own
+  unsent text.
+- ``typed_not_sent``: the typing stopped after it wrote, before Enter, so the text may sit in the agent's box. It
+  never types again: the row asks the user to press Enter or use Stop now, and the next turn is the wrap-up's.
 - ``wrap_up_running``: the turn the text opened runs.
 - ``wrap_up_done``: that turn ended. ``session_rows`` appends the ``stopped`` event that moves the row to Stopped.
+
+Once the text went in, the end of the first turn after the one the wrap-up waited for ends the wrap-up, whoever
+opened it: Claude Code's agent list reports a turn's start as the user's.
 
 A Code mode engine agent has no terminal: the sidecar queues the text into its engine at the click
 (``cowork.factory.engine_wrap_up``), so its attempt starts ``ready`` and the engine runs the text as its next turn.
@@ -22,6 +31,7 @@ A Code mode engine agent has no terminal: the sidecar queues the text into its e
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
@@ -34,11 +44,24 @@ if TYPE_CHECKING:
     from cowork.factory.session_stops import StopAttempt, StopPhase
 
 
-#: The phases in which no turn runs and nothing has been typed: a Stop now replacing the wrap-up stops at once.
-_NO_TURN = frozenset({"ready", "pending_outside"})
-#: The phases in which desktop main holds or used the grant to type the text.
-_TYPING = frozenset({"claimed", "authorized", "dispatched"})
+#: How long a wrap-up that a receipt sent back to ``ready`` waits before desktop main may claim it again, so an
+#: agent's box that stays busy doesn't add a receipt at every stop-ready poll.
+WRAP_UP_RETRY_AFTER = timedelta(seconds=10)
+#: The phases in which desktop main holds or used the grant to type the text. A Claude Code prompt of exactly
+#: ``WRAP_UP_TEXT`` in one of them opens the wrap-up's turn (``claude_hook_adapter``).
+TYPING_PHASES = frozenset({"claimed", "authorized", "dispatched", "typed_not_sent"})
+#: The grant's steps a receipt moves the attempt through, each from the phase before it.
+_GRANT_STEPS = frozenset({"claimed", "authorized", "dispatched"})
+#: The phases in which the text went in once ``sent_at`` is set.
+_SENT_PHASES = frozenset({"authorized", "dispatched", "typed_not_sent"})
+#: The phases in which the text is typed or went in, so its turn may open at any moment.
+_TURN_ABOUT_TO_OPEN = frozenset({"authorized", "dispatched", "wrap_up_running"})
+#: The phases in which the row keeps saying the wrap-up waits for the user's unsent text.
+_DRAFT_PHASES = frozenset({"ready", "claimed", "authorized", "awaiting_turn_end"})
 _GAPS = frozenset({"unconfirmed", "no_row", "dialog"})
+#: The lines of a row that Stop's wrap-up stopped (feedback). A writer's go waits for its Resume then
+#: (``cowork.factory.engine_plan_go``).
+STOPPED_LINES: frozenset[LineCode] = frozenset({"stopped_wrote_note", "stopped_no_note"})
 
 
 def _args(**values) -> LineArguments:
@@ -46,11 +69,11 @@ def _args(**values) -> LineArguments:
     return LineArguments(**values)
 
 
-def _harness_source(row: SessionProjection) -> str:
+def _harness_source(*, row: SessionProjection) -> str:
     return STREAM_SOURCES.get(row.harness, "hook")
 
 
-def outside_cause(row: SessionProjection) -> WrapUpCause:
+def outside_cause(*, row: SessionProjection) -> WrapUpCause:
     """Why an agent waiting outside its turn hasn't wrapped up."""
     if row.background_tasks:
         return "background_tasks"
@@ -59,19 +82,26 @@ def outside_cause(row: SessionProjection) -> WrapUpCause:
     return "waiting_set"
 
 
-def _line(row: SessionProjection, attempt: StopAttempt) -> tuple[LineCode, LineArguments, str | None]:
+def _line(*, row: SessionProjection, attempt: StopAttempt) -> tuple[LineCode, LineArguments, str | None]:
     """The row's line, its arguments and its action while the wrap-up runs."""
     if attempt.phase == "pending_outside":
-        cause = row.line_args.cause if row.line_code == "stop_wrap_up_unfinished" else outside_cause(row)
+        if attempt.sent_at is None:
+            # The agent waits outside its turn before the text went: it writes its note once that wait ends.
+            return "stop_wrap_up_waits_outside", _args(), "stop_now"
+        cause = row.line_args.cause if row.line_code == "stop_wrap_up_unfinished" else outside_cause(row=row)
         return "stop_wrap_up_unfinished", _args(cause=cause), "stop_now"
     if row.state == "needs_you":
         return "stop_wrap_up_waits_ask", _args(), "stop_now"
     if row.state == "limit_reached":
         return "stop_wrap_up_waits_limit", row.line_args, None
+    if attempt.phase == "typed_not_sent":
+        return "stop_wrap_up_typed_not_sent", _args(), "stop_now"
+    if attempt.phase in _DRAFT_PHASES and row.line_code == "stop_wrap_up_waits_draft":
+        return "stop_wrap_up_waits_draft", _args(), "stop_now"
     return "stopping_wrap_up", _args(), "stop_now"
 
 
-def show(row: SessionProjection, attempt: StopAttempt, *, at: datetime) -> SessionProjection:
+def show(*, row: SessionProjection, attempt: StopAttempt, at: datetime) -> SessionProjection:
     """The row with ``attempt`` current: Stopping while its turn runs or its text waits, and the state the agent
     is in while it waits on an ask, a limit or work outside its turn."""
     state = row.state
@@ -79,7 +109,7 @@ def show(row: SessionProjection, attempt: StopAttempt, *, at: datetime) -> Sessi
         state = "stopping"
     elif attempt.phase == "pending_outside" and state not in {"waiting_outside", "stopping"}:
         state = "stopping"
-    line, args, action = _line(row.model_copy(update={"state": state}), attempt)
+    line, args, action = _line(row=row.model_copy(update={"state": state}), attempt=attempt)
     pending = state in {"needs_you", "limit_reached", "waiting_outside"}
     return row.model_copy(update={
         "state": state, "state_since": at if state != row.state else row.state_since,
@@ -89,11 +119,18 @@ def show(row: SessionProjection, attempt: StopAttempt, *, at: datetime) -> Sessi
     })
 
 
-def _phase(attempt: StopAttempt, phase: StopPhase, *, at: datetime, **changes) -> StopAttempt:
-    return attempt.model_copy(update={"phase": phase, "phase_at": at, **changes})
+def _phase(*, attempt: StopAttempt, phase: StopPhase, at: datetime, **changes) -> StopAttempt:
+    """``attempt`` moved to ``phase`` at ``at``. Only a receipt that typed nothing sets ``retry``."""
+    return attempt.model_copy(update={"phase": phase, "phase_at": at, "retry": False, **changes})
 
 
-def request(row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> SessionProjection:
+def claimable(*, attempt: StopAttempt, at: datetime) -> bool:
+    """Whether desktop main may claim the ready wrap-up ``attempt`` at ``at``: not while it waits
+    ``WRAP_UP_RETRY_AFTER`` after a receipt that typed nothing."""
+    return not attempt.retry or attempt.phase_at is None or at >= attempt.phase_at + WRAP_UP_RETRY_AFTER
+
+
+def request(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> SessionProjection:
     """The user's Stop on a row with no stop in flight. An idle agent's attempt starts ``ready`` with no turn to
     wait for, so the claim stops it with nothing typed (``stop_commands.claim_stop``)."""
     if row.state == "idle":
@@ -104,19 +141,21 @@ def request(row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt
         phase = "ready"
     else:
         phase = "awaiting_turn_end"
-    attempt = _phase(attempt, phase, at=event.at)
+    attempt = _phase(attempt=attempt, phase=phase, at=event.at, turn_open=row.state not in {"idle", "waiting_outside"})
     if phase == "ready" and row.state == "idle":
         return row.model_copy(update={"stop_attempt": attempt, "last_signal_at": max(row.last_signal_at, event.at)})
-    return show(row, attempt, at=event.at)
+    return show(row=row, attempt=attempt, at=event.at)
 
 
-def replace_for_stop_now(row: SessionProjection) -> SessionProjection:
-    """Drop the wrap-up so a Stop now starts its own attempt. With no turn running, the row reads idle, so the
-    claim stops it at once; with a turn running or about to run, Stop now's key interrupts it."""
+def replace_for_stop_now(*, row: SessionProjection) -> SessionProjection:
+    """Drop the wrap-up so a Stop now starts its own attempt. With no turn open, the row reads idle, so the claim
+    stops it at once; with a turn open, or about to open on the text desktop main types, Stop now's key interrupts
+    it. A claimed grant types nothing once Stop now replaces it, since its ``authorized`` receipt is then stale."""
     attempt = row.stop_attempt
     state = row.state
     if row.state == "stopping":
-        state = "idle" if attempt is not None and attempt.phase in _NO_TURN else "working"
+        runs = attempt is not None and (attempt.turn_open or attempt.phase in _TURN_ABOUT_TO_OPEN)
+        state = "working" if runs else "idle"
     return row.model_copy(update={
         "state": state, "stop_attempt": None, "stop_pending": None, "action_code": None,
         "line_code": "idle" if state == "idle" else ("working" if state == "working" else row.line_code),
@@ -124,8 +163,10 @@ def replace_for_stop_now(row: SessionProjection) -> SessionProjection:
     })
 
 
-def feedback(row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> SessionProjection:
+def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> SessionProjection:
     """Desktop main's receipts for the grant and the typing, and the ``stopped`` event that ends the wrap-up."""
+    from cowork.factory.session_stops import _PREVIOUS_PHASE
+
     if event.source not in {"window", "sidecar"}:
         return row
     if event.kind == "stopped":
@@ -140,14 +181,26 @@ def feedback(row: SessionProjection, event: FactoryEventRow, attempt: StopAttemp
             "action_code": "resume", "last_signal_at": max(row.last_signal_at, event.at), "background_tasks": 0,
         })
     outcome = event.data.get("outcome")
-    previous = {"claimed": "ready", "authorized": "claimed", "dispatched": "authorized"}
-    if previous.get(outcome) == attempt.phase:
+    if outcome in _GRANT_STEPS and _PREVIOUS_PHASE.get(outcome) == attempt.phase:
         changes = {"sent_at": event.at} if outcome == "dispatched" else {}
-        return show(row, _phase(attempt, outcome, at=event.at, **changes), at=event.at)
+        return show(row=row, attempt=_phase(attempt=attempt, phase=outcome, at=event.at, **changes), at=event.at)
+    if outcome == "typed_not_sent" and attempt.phase == "authorized":
+        # Some of the text may sit in the agent's box without Enter, so it never types again. The turn the user's
+        # Enter opens, with or without words of their own, is the wrap-up's.
+        typed = _phase(attempt=attempt, phase="typed_not_sent", at=event.at, sent_at=event.at)
+        return show(row=row, attempt=typed, at=event.at)
     if outcome in _GAPS and attempt.phase in {"ready", "claimed", "authorized"}:
-        # Desktop main typed nothing: the agent's terminal was busy, gone or showed a dialog, or the claim
-        # expired. The next turn end makes the text ready again, and Stop now stays offered meanwhile.
-        return show(row, _phase(attempt, "awaiting_turn_end", at=event.at), at=event.at)
+        # Desktop main typed nothing: the agent's box held the user's text or was busy, its terminal was gone or
+        # showed a dialog, or the claim expired. With no turn started since the text went ready, the text is
+        # claimed again after a short wait, and Stop now stays offered meanwhile. A turn that started since makes
+        # the text ready at its end, and the next command names that turn.
+        index = row.stop_turn_index
+        if attempt.turn_open and index != attempt.turn_index:
+            waiting = _phase(attempt=attempt, phase="awaiting_turn_end", at=event.at, turn_index=index)
+        else:
+            waiting = _phase(attempt=attempt, phase="ready", at=event.at, turn_index=index, retry=True)
+        line = "stop_wrap_up_waits_draft" if event.data.get("reason") == "draft" else "stopping_wrap_up"
+        return show(row=row.model_copy(update={"line_code": line}), attempt=waiting, at=event.at)
     return row
 
 
@@ -172,49 +225,67 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
     typed = attempt.sent_at is not None
     if event.kind == "resume_card.written" and event.source == "mcp":
         if typed or attempt.phase in {"authorized", "dispatched", "wrap_up_running"}:
-            return show(reduced, attempt.model_copy(update={"wrote_note": True}), at=at)
+            return show(row=reduced, attempt=attempt.model_copy(update={"wrote_note": True}), at=at)
         return reduced
     if event.kind == "waiting.outside" and event.source == "mcp" and not attempt.wrote_note:
-        attempt = _phase(attempt, "pending_outside", at=at)
-        return show(reduced.model_copy(update={"line_code": "stop_wrap_up_unfinished",
-                                               "line_args": _args(cause="waiting_set")}), attempt, at=at)
+        waiting = reduced.model_copy(update={"line_code": "stop_wrap_up_unfinished", "line_args": _args(cause="waiting_set")})
+        return show(row=waiting, attempt=_phase(attempt=attempt, phase="pending_outside", at=at), at=at)
     # An agent followed by Claude Code's agent list while its hooks don't arrive reports its turns from there.
-    own_source = event.source == _harness_source(current) or (
+    own_source = event.source == _harness_source(row=current) or (
         current.harness == "claude_code" and event.source == "agent_view" and not current.seen_hook
     )
     if event.kind == "turn.started" and own_source and reduced.turn_index != current.turn_index:
-        if event.data.get("opened_by") == "wrap_up" and attempt.phase in _TYPING | {"ready"}:
-            return show(reduced, _phase(attempt, "wrap_up_running", at=at, turn_index=reduced.turn_index,
-                                        sent_at=attempt.sent_at or at), at=at)
-        if attempt.phase in {"ready", "pending_outside"}:
-            # The user's own prompt, or a background task's notice, opened a turn before the text went.
-            return show(reduced, _phase(attempt, "awaiting_turn_end", at=at, turn_index=reduced.turn_index), at=at)
-        return show(reduced, attempt, at=at)
+        index = reduced.turn_index
+        if event.data.get("opened_by") == "wrap_up" and attempt.phase in TYPING_PHASES | {"ready"}:
+            running = _phase(attempt=attempt, phase="wrap_up_running", at=at, turn_index=index,
+                             sent_at=attempt.sent_at or at, turn_open=True)
+            return show(row=reduced, attempt=running, at=at)
+        if attempt.phase == "typed_not_sent":
+            # The user sent the typed text, with or without words of their own.
+            running = _phase(attempt=attempt, phase="wrap_up_running", at=at, turn_index=index, turn_open=True)
+            return show(row=reduced, attempt=running, at=at)
+        if attempt.phase in {"ready", "pending_outside", "awaiting_turn_end"}:
+            # The user's own prompt, or a background task's notice, opened a turn before the text went. The text
+            # waits for this turn's end, and the command then names this turn.
+            waiting = _phase(attempt=attempt, phase="awaiting_turn_end", at=at, turn_index=index, turn_open=True)
+            return show(row=reduced, attempt=waiting, at=at)
+        # A turn that starts while desktop main holds the grant, or after the text went in.
+        return show(row=reduced, attempt=attempt.model_copy(update={"turn_open": True}), at=at)
     if event.kind == "turn.ended" and own_source and reduced.state in {"idle", "waiting_outside"}:
-        if attempt.phase == "wrap_up_running" or (typed and attempt.phase in {"awaiting_turn_end", "pending_outside"}):
+        closed = attempt.model_copy(update={"turn_open": False})
+        ended = event.data.get("turn_index")
+        # Once the text went in, the first later turn's end is the wrap-up's, whoever opened that turn.
+        later = typed and attempt.phase in _SENT_PHASES and (
+            attempt.turn_index is None or (isinstance(ended, int) and ended > attempt.turn_index)
+        )
+        if attempt.phase == "wrap_up_running" or later or (typed and attempt.phase in {"awaiting_turn_end", "pending_outside"}):
             # The text went once. The turn that took it ends the wrap-up, unless the agent left work running
             # outside its turn, or set a wait, before it wrote its note.
             outside = reduced.state == "waiting_outside" or attempt.phase == "pending_outside"
             if outside and not attempt.wrote_note:
-                return show(reduced, _phase(attempt, "pending_outside", at=at), at=at)
-            return show(reduced, _phase(attempt, "wrap_up_done", at=at), at=at)
+                return show(row=reduced, attempt=_phase(attempt=closed, phase="pending_outside", at=at), at=at)
+            return show(row=reduced, attempt=_phase(attempt=closed, phase="wrap_up_done", at=at), at=at)
         if attempt.phase in {"awaiting_turn_end", "pending_outside"}:
             phase: StopPhase = "pending_outside" if reduced.state == "waiting_outside" else "ready"
-            return show(reduced, _phase(attempt, phase, at=at), at=at)
-        return show(reduced, attempt, at=at)
+            readied = _phase(attempt=closed, phase=phase, at=at, turn_index=reduced.stop_turn_index)
+            return show(row=reduced, attempt=readied, at=at)
+        return show(row=reduced, attempt=closed, at=at)
     if event.kind == "waiting.cleared" and attempt.phase == "pending_outside":
         if reduced.state == "idle" and not typed:
-            return show(reduced, _phase(attempt, "ready", at=at), at=at)
+            readied = _phase(attempt=attempt, phase="ready", at=at, turn_index=reduced.stop_turn_index, turn_open=False)
+            return show(row=reduced, attempt=readied, at=at)
         if reduced.state == "working":
-            return show(reduced, _phase(attempt, "awaiting_turn_end", at=at), at=at)
+            return show(row=reduced, attempt=_phase(attempt=attempt, phase="awaiting_turn_end", at=at, turn_open=True),
+                        at=at)
     if reduced.state in {"needs_you", "limit_reached", "working", "idle", "waiting_outside"} or reduced != current:
-        return show(reduced, attempt, at=at)
+        return show(row=reduced, attempt=attempt, at=at)
     return reduced
 
 
 def confirmation(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow,
                  attempt: StopAttempt) -> Stopped | None:
-    """The ``stopped`` event for a wrap-up turn that just ended."""
+    """The ``stopped`` event for a wrap-up turn that just ended. It names no turn: the turn's own end closed its
+    record, so the stop doesn't close it again as an interrupted turn (``measurement_timing``)."""
     done = reduced.stop_attempt
     if done is None or done.id != attempt.id or done.phase != "wrap_up_done" or attempt.phase == "wrap_up_done":
         return None
@@ -223,5 +294,5 @@ def confirmation(*, current: SessionProjection, reduced: SessionProjection, even
         session_id=current.session_id, harness=current.harness,
         harness_session_id=attempt.harness_session_id or event.harness_session_id,
         source="sidecar", at=event.at, source_event_id=f"stopped:{attempt.id}",
-        data=StoppedData(attempt_id=attempt.id, how="wrap_up", turn_index=done.turn_index, wrote_note=done.wrote_note),
+        data=StoppedData(attempt_id=attempt.id, how="wrap_up", wrote_note=done.wrote_note),
     )

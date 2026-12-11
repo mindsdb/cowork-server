@@ -63,7 +63,8 @@ from cowork.coding.contracts import (
 from cowork.api.v1.endpoints import coding
 from cowork.api.v1.endpoints.guards import require_local
 from cowork.coding.context import is_context_exhaustion_error
-from cowork.coding.control_errors import StateConflict, WaitStopped
+from cowork.coding.control_errors import NoActiveTurn, StateConflict, WaitStopped, WrapUpInstruction
+from cowork.factory.input_contracts import EngineSubmission
 from cowork.coding.control_models import (
     CodeTask,
     Computer,
@@ -2820,6 +2821,123 @@ def test_failed_queue_promotion_restores_the_instruction(tmp_path: Path) -> None
     assert engine.steers == []
     service.cancel(created.id)
     wait_for_status(service, created.id, SessionStatus.cancelled)
+
+
+#: A Factory Stop's wrap-up text, as cowork.factory.engine_wrap_up queues it.
+WRAP_UP_TEXT = "Write your resume card, then stop."
+WRAP_UP = EngineSubmission(launch_seq=1, spans=[], wrap_up_attempt_id="attempt-1")
+
+
+def _queued_prompts(service, session_id: str) -> list[str]:
+    return [item.prompt for item in service.get_session(session_id).queued_instructions]
+
+
+def _wait_for_prompts(engine: FakeEngine, count: int) -> None:
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and len(engine.prompts) < count:
+        time.sleep(0.01)
+
+
+def test_queue_turn_refuses_a_task_with_no_turn_running_with_no_active_turn(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model")
+    wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+    with pytest.raises(NoActiveTurn):
+        service.queue_turn(created.id, WRAP_UP_TEXT, factory_input=WRAP_UP, first=True)
+
+
+def test_a_wrap_up_text_runs_next_and_neither_the_queue_nor_a_go_runs_after_it(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    builds: list[str] = []
+    service.turns._send_factory_build = lambda session_id, credentials: builds.append(session_id)
+    service._wrap_up_is_current = lambda session_id, attempt_id: attempt_id == "attempt-1"
+    created = service.create_session(SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model")
+    wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+    # A turn with no wrap-up behind it offers a pending go its build turn.
+    assert builds == [created.id]
+    builds.clear()
+
+    engine.block_until_release = True
+    engine.started.clear()
+    service.submit_turn(created.id, "Long second turn", CREDS)
+    assert engine.started.wait(timeout=1)
+    service.queue_turn(created.id, "Queued before the Stop")
+    service.queue_turn(created.id, WRAP_UP_TEXT, factory_input=WRAP_UP, first=True)
+    assert _queued_prompts(service, created.id) == [WRAP_UP_TEXT, "Queued before the Stop"]
+
+    engine.release_events.set()
+    _wait_for_prompts(engine, 3)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+    assert engine.prompts == ["First turn", "Long second turn", WRAP_UP_TEXT]
+    assert _queued_prompts(service, created.id) == ["Queued before the Stop"]
+    assert builds == []
+
+
+def test_a_wrap_up_text_whose_stop_ended_is_dropped_and_the_queue_goes_on(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    service._wrap_up_is_current = lambda session_id, attempt_id: False
+    created = service.create_session(SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model")
+    wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+
+    engine.block_until_release = True
+    engine.started.clear()
+    service.submit_turn(created.id, "Long second turn", CREDS)
+    assert engine.started.wait(timeout=1)
+    service.queue_turn(created.id, "Queued before the Stop")
+    service.queue_turn(created.id, WRAP_UP_TEXT, factory_input=WRAP_UP, first=True)
+
+    engine.release_events.set()
+    _wait_for_prompts(engine, 3)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    wait_for_turn_thread(created.id)
+    assert engine.prompts == ["First turn", "Long second turn", "Queued before the Stop"]
+    assert _queued_prompts(service, created.id) == []
+    assert "Queued instruction removed" in [event.title for event in service.events(created.id).items]
+
+
+def test_remove_and_steer_refuse_a_wrap_up_text(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    engine = FakeEngine(block_until_cancel=True)
+    service = service_with(tmp_path, engine)
+    created = service.create_session(SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model")
+    assert engine.started.wait(timeout=1)
+    wait_for_steerable_turn(service, created.id)
+    queued = service.queue_turn(created.id, WRAP_UP_TEXT, factory_input=WRAP_UP, first=True)
+    instruction_id = queued.queued_instructions[0].id
+
+    with pytest.raises(WrapUpInstruction, match="Use Stop now"):
+        service.remove_queued_turn(created.id, instruction_id)
+    with pytest.raises(WrapUpInstruction, match="Use Stop now"):
+        service.steer_queued_turn(created.id, instruction_id)
+    assert _queued_prompts(service, created.id) == [WRAP_UP_TEXT]
+    assert engine.steers == []
+    service.cancel(created.id)
+    wait_for_status(service, created.id, SessionStatus.cancelled)
+
+
+def test_a_turn_that_ends_any_way_but_completed_withdraws_the_wrap_up_text(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    engine = FakeEngine(block_until_cancel=True)
+    service = service_with(tmp_path, engine)
+    created = service.create_session(SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model")
+    assert engine.started.wait(timeout=1)
+    service.queue_turn(created.id, "Queued before the Stop")
+    service.queue_turn(created.id, WRAP_UP_TEXT, factory_input=WRAP_UP, first=True)
+
+    service.cancel(created.id)
+    wait_for_status(service, created.id, SessionStatus.cancelled)
+    wait_for_turn_thread(created.id)
+    assert _queued_prompts(service, created.id) == ["Queued before the Stop"]
+    assert engine.prompts == ["Long turn"]
 
 
 def test_turn_accepts_native_file_references_and_workspace_mentions(tmp_path: Path) -> None:

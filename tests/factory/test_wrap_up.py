@@ -1,15 +1,24 @@
 """Stop's wrap-up on a Claude Code agent: Stopping until the running turn ends, one typing of the fixed text,
 and Stopped when the turn it opened ends (cowork.factory.session_wrap_up)."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlmodel import Session, create_engine, select
 
-from cowork.factory import events
+from cowork.factory import events, library, session_wrap_up, stop_commands
+from cowork.factory.claude_hook_adapter import _wrap_up_typed
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_READY_PATH, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_event, events_after
-from cowork.factory.models import FactoryEventRow, FactorySessionRow
+from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryTurnRecordRow, LibraryPageRow
+from cowork.factory.records import launch_pick
 from tests.factory.test_stop_commands import HEADERS, agent, desktop, observe  # noqa: F401  (fixture)
+
+
+@pytest.fixture
+def no_retry_wait(monkeypatch):
+    """Let the next stop-ready poll claim a wrap-up a receipt sent back to ready, with no 10 second wait."""
+    monkeypatch.setattr(session_wrap_up, "WRAP_UP_RETRY_AFTER", timedelta(0))
 
 
 def _row(uri: str, session_id: str) -> dict:
@@ -55,12 +64,39 @@ def _stopped(uri: str) -> list[tuple[str, str, bool]]:
 
 def _type_once(client, uri: str, scope: dict, index: int) -> dict:
     """Desktop main's part: claim the ready wrap-up, take the grant, type, report the receipt."""
+    command = _typed(client, scope)
+    _turn(uri, scope, index, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
+    return command
+
+
+def _typed(client, scope: dict) -> dict:
+    """Claim the ready wrap-up and report its text typed, with no turn started yet."""
     command, = _ready(client)["commands"]
     assert (command["session_id"], command["how"], command["force"]) == (scope["session_id"], "wrap_up", False)
     assert observe(client, command, "authorized").status_code == 204
     assert observe(client, command, "dispatched").status_code == 204
-    _turn(uri, scope, index, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
     return command
+
+
+def _phase(uri: str, session_id: str) -> str:
+    return _row(uri, session_id)["stop_attempt"]["phase"]
+
+
+def _ask(uri: str, scope: dict, ask_id: str) -> None:
+    append_event(db_uri=uri, event=events.AskOpened(**scope, source="hook", data=events.AskOpenedData(
+        ask_id=ask_id, kind="permission", summary="Write probe.txt", tool_name="Write", tool_use_id=f"tool-{ask_id}",
+        answerable_in=["inbox", "tab"],
+    )))
+
+
+def _answer(uri: str, scope: dict, ask_id: str) -> None:
+    with Session(create_engine(uri)) as db:
+        opened = db.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.kind == "ask.opened", FactoryEventRow.session_id == scope["session_id"],
+        )).one()
+    append_event(db_uri=uri, event=events.AskAnswered(**scope, source="hook", data=events.AskAnsweredData(
+        ask_id=ask_id, opened_seq=opened, decision="allow", answered_in="tab",
+    )))
 
 
 def test_stop_holds_a_working_agent_until_its_turn_ends_then_types_once_and_stops_with_its_note(desktop, factory_home):
@@ -126,17 +162,10 @@ def test_a_permission_ask_during_the_wrap_up_moves_the_row_to_needs_you_and_the_
     uri = factory_home.db_uri
     scope = agent(uri, "asker")
     _stop(desktop, "asker")
-    append_event(db_uri=uri, event=events.AskOpened(**scope, source="hook", data=events.AskOpenedData(
-        ask_id="ask-1", kind="permission", summary="Write probe.txt", tool_name="Write", tool_use_id="tool-1",
-        answerable_in=["inbox", "tab"],
-    )))
+    _ask(uri, scope, "ask-1")
     row = _row(uri, "asker")
     assert (row["state"], row["line_code"], row["stop_pending"]) == ("needs_you", "stop_wrap_up_waits_ask", "wrap_up")
-    with Session(create_engine(uri)) as db:
-        opened = db.exec(select(FactoryEventRow.seq).where(FactoryEventRow.kind == "ask.opened")).one()
-    append_event(db_uri=uri, event=events.AskAnswered(**scope, source="hook", data=events.AskAnsweredData(
-        ask_id="ask-1", opened_seq=opened, decision="allow", answered_in="tab",
-    )))
+    _answer(uri, scope, "ask-1")
     row = _row(uri, "asker")
     assert (row["state"], row["line_code"]) == ("stopping", "stopping_wrap_up")
     _end(uri, scope, 1)
@@ -146,14 +175,16 @@ def test_a_permission_ask_during_the_wrap_up_moves_the_row_to_needs_you_and_the_
     assert _row(uri, "asker")["line_code"] == "stopped_wrote_note"
 
 
-def test_stop_on_an_agent_with_background_tasks_reads_wrap_up_not_finished_and_types_nothing(desktop, factory_home):
+def test_stop_on_an_agent_already_waiting_outside_says_it_writes_its_note_when_its_wait_ends(desktop, factory_home):
     uri = factory_home.db_uri
     scope = agent(uri, "bg")
     _end(uri, scope, 1, background=2)
     assert _row(uri, "bg")["state"] == "waiting_outside"
     _stop(desktop, "bg")
     row = _row(uri, "bg")
-    assert (row["line_code"], row["line_args"]["cause"], row["action_code"]) == ("stop_wrap_up_unfinished", "background_tasks", "stop_now")
+    assert (row["state"], row["line_code"], row["line_args"].get("cause"), row["action_code"]) == (
+        "waiting_outside", "stop_wrap_up_waits_outside", None, "stop_now",
+    )
     assert _ready(desktop)["commands"] == []
     # Stop now from the row ends it at once, with nothing typed.
     reply = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "bg", "interrupt_pending": True})
@@ -179,19 +210,209 @@ def test_a_wrap_up_turn_that_leaves_background_tasks_before_the_card_is_not_fini
     assert _row(uri, "bg")["line_code"] == "stopped_wrote_note"
 
 
-def test_a_refused_typing_waits_for_the_next_turn_end_and_never_types_twice(desktop, factory_home):
+@pytest.mark.parametrize("outcome", ["unconfirmed", "no_row", "dialog"])
+def test_a_typing_refused_with_no_turn_since_is_claimed_again_after_the_retry_wait(desktop, factory_home, monkeypatch, outcome):
     uri = factory_home.db_uri
     scope = agent(uri, "build")
     _stop(desktop, "build")
     _end(uri, scope, 1)
     command, = _ready(desktop)["commands"]
-    assert observe(desktop, command, "unconfirmed").status_code == 204
-    assert _row(uri, "build")["state"] == "stopping"
-    assert _ready(desktop)["commands"] == []
-    _turn(uri, scope, 2)
+    assert observe(desktop, command, outcome).status_code == 204
+    row = _row(uri, "build")
+    assert (row["state"], row["line_code"], row["action_code"], row["stop_attempt"]["phase"]) == (
+        "stopping", "stopping_wrap_up", "stop_now", "ready",
+    )
+    # Within the wait the poll claims nothing and still reports the stop pending.
+    waiting = _ready(desktop)
+    assert (waiting["commands"], waiting["pending"]) == ([], True)
+    monkeypatch.setattr(session_wrap_up, "WRAP_UP_RETRY_AFTER", timedelta(0))
+    again, = _ready(desktop)["commands"]
+    assert (again["attempt_id"], again["turn_index"]) == (command["attempt_id"], 1)
+    assert observe(desktop, again, "authorized").status_code == 204
+    assert observe(desktop, again, "dispatched").status_code == 204
+    _turn(uri, scope, 2, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
     _end(uri, scope, 2)
+    assert _row(uri, "build")["state"] == "stopped"
+
+
+def test_the_retry_wait_holds_its_agent_while_the_poll_claims_another(desktop, factory_home):
+    uri = factory_home.db_uri
+    first = agent(uri, "first")
+    second = agent(uri, "second")
+    _stop(desktop, "first")
+    _end(uri, first, 1)
+    refused, = _ready(desktop)["commands"]
+    assert observe(desktop, refused, "unconfirmed").status_code == 204
+    _stop(desktop, "second")
+    _end(uri, second, 1)
+    command, = _ready(desktop)["commands"]
+    assert command["session_id"] == "second"
+    assert _phase(uri, "first") == "ready"
+
+
+def test_a_claim_that_expires_is_claimed_again(desktop, factory_home, monkeypatch, no_retry_wait):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    monkeypatch.setattr(stop_commands, "_CLAIM_TIMEOUT", timedelta(0))
+    # The poll that finds the claim expired records it, and the next one claims the text again.
+    assert _ready(desktop)["commands"] == []
+    assert _phase(uri, "build") == "ready"
     again, = _ready(desktop)["commands"]
     assert again["attempt_id"] == command["attempt_id"]
+
+
+def test_a_refusal_after_the_users_own_turn_started_waits_for_that_turns_end(desktop, factory_home, no_retry_wait):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    _turn(uri, scope, 2)
+    assert observe(desktop, command, "unconfirmed").status_code == 204
+    assert (_phase(uri, "build"), _row(uri, "build")["stop_attempt"]["turn_index"]) == ("awaiting_turn_end", 2)
+    assert _ready(desktop)["commands"] == []
+    _end(uri, scope, 2)
+    again, = _ready(desktop)["commands"]
+    assert (again["attempt_id"], again["turn_index"]) == (command["attempt_id"], 2)
+
+
+def test_a_turn_that_starts_while_the_text_waits_for_a_turn_end_becomes_the_one_it_waits_for(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    _turn(uri, scope, 2)
+    _end(uri, scope, 2, background=1)
+    assert _phase(uri, "build") == "pending_outside"
+    _turn(uri, scope, 3, opened_by="task_notification")
+    assert (_phase(uri, "build"), _row(uri, "build")["stop_attempt"]["turn_index"]) == ("awaiting_turn_end", 3)
+    _turn(uri, scope, 4)
+    assert _row(uri, "build")["stop_attempt"]["turn_index"] == 4
+    _end(uri, scope, 4)
+    command, = _ready(desktop)["commands"]
+    assert command["turn_index"] == 4
+
+
+def test_an_unconfirmed_receipt_for_the_users_draft_says_the_wrap_up_waits_for_their_text(desktop, factory_home, no_retry_wait):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    assert observe(desktop, command, "unconfirmed", reason="draft").status_code == 204
+    row = _row(uri, "build")
+    assert (row["state"], row["line_code"], row["action_code"]) == ("stopping", "stop_wrap_up_waits_draft", "stop_now")
+    with Session(create_engine(uri)) as db:
+        updated = db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "stop.updated")
+                          .order_by(FactoryEventRow.seq.desc())).first()
+    assert (updated.data["outcome"], updated.data["reason"]) == ("unconfirmed", "draft")
+    # The line stays through the next claim, and the typing that goes in ends it.
+    again, = _ready(desktop)["commands"]
+    assert _row(uri, "build")["line_code"] == "stop_wrap_up_waits_draft"
+    assert observe(desktop, again, "authorized").status_code == 204
+    assert observe(desktop, again, "dispatched").status_code == 204
+    assert _row(uri, "build")["line_code"] == "stopping_wrap_up"
+
+
+def test_a_reason_goes_only_with_an_unconfirmed_receipt_for_a_wrap_up(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    assert observe(desktop, command, "authorized", reason="draft").status_code == 422
+    assert _phase(uri, "build") == "claimed"
+    agent(uri, "now")
+    key, = _stop(desktop, "now", how="now")["commands"]
+    assert observe(desktop, key, "unconfirmed", reason="draft").status_code == 422
+    assert _row(uri, "now")["stop_attempt"]["phase"] == "claimed"
+    assert observe(desktop, command, "unconfirmed", reason="draft").status_code == 204
+
+
+@pytest.mark.parametrize("opened_by", ["wrap_up", "user"])
+def test_a_text_typed_but_not_sent_is_never_typed_again_and_the_next_turn_is_the_wrap_ups(
+    desktop, factory_home, no_retry_wait, opened_by,
+):
+    """The user presses Enter on the text in the agent's box, alone or after words of their own."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    assert observe(desktop, command, "authorized").status_code == 204
+    at = datetime.now(UTC).isoformat()
+    assert observe(desktop, command, "typed_not_sent", at=at).status_code == 204
+    # A receipt sent again after its reply was lost changes nothing.
+    assert observe(desktop, command, "typed_not_sent", at=at).status_code == 204
+    assert observe(desktop, command, "dispatched").status_code == 409
+    row = _row(uri, "build")
+    assert (row["state"], row["line_code"], row["action_code"]) == ("stopping", "stop_wrap_up_typed_not_sent", "stop_now")
+    assert row["stop_attempt"]["sent_at"] is not None
+    assert _ready(desktop)["commands"] == []
+    with Session(create_engine(uri)) as db:
+        assert _wrap_up_typed(db=db, session_id="build") is True
+    _turn(uri, scope, 2, opened_by=opened_by, prompt=WRAP_UP_TEXT if opened_by == "wrap_up" else f"Also {WRAP_UP_TEXT}")
+    assert _phase(uri, "build") == "wrap_up_running"
+    _card(uri, scope)
+    _end(uri, scope, 2)
+    assert _row(uri, "build")["line_code"] == "stopped_wrote_note"
+    assert _stopped(uri) == [("build", "wrap_up", True)]
+
+
+def test_a_later_turn_that_reads_as_the_users_ends_a_typed_wrap_up(desktop, factory_home):
+    """Claude Code's agent list reports the wrap-up turn's start as the user's."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    _typed(desktop, scope)
+    _turn(uri, scope, 2, opened_by="user", prompt=WRAP_UP_TEXT)
+    assert _row(uri, "build")["state"] == "stopping"
+    _end(uri, scope, 2)
+    row = _row(uri, "build")
+    assert (row["state"], row["line_code"]) == ("stopped", "stopped_no_note")
+    assert _stopped(uri) == [("build", "wrap_up", False)]
+
+
+def test_a_wrap_up_gets_no_watch_and_refuses_a_keys_receipts(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command = _typed(desktop, scope)
+    assert _ready(desktop)["watches"] == []
+    for outcome in ("stopped", "force_offered", "force_authorized", "forced"):
+        assert observe(desktop, command, outcome).status_code == 409, outcome
+    assert (_row(uri, "build")["state"], _phase(uri, "build")) == ("stopping", "dispatched")
+    assert _stopped(uri) == []
+
+
+def test_stop_now_over_a_claimed_wrap_up_with_no_turn_open_stops_the_agent_at_once(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    claimed, = _ready(desktop)["commands"]
+    reply = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "build"}).json()
+    assert reply["commands"] == []
+    assert _row(uri, "build")["state"] == "stopped"
+    assert _stopped(uri) == [("build", "now", False)]
+    assert observe(desktop, claimed, "authorized").status_code == 409
+
+
+def test_stop_now_over_a_claimed_wrap_up_after_the_user_started_a_turn_sends_the_key(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    _ready(desktop)
+    _turn(uri, scope, 2)
+    command, = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "build"}).json()["commands"]
+    assert (command["how"], command["turn_index"]) == ("now", 2)
+    assert _stopped(uri) == []
 
 
 def test_stop_now_during_a_wrap_up_replaces_it(desktop, factory_home):
@@ -229,6 +450,39 @@ def test_stop_all_wraps_up_working_rows_stops_idle_ones_and_holds_a_limited_one(
     assert (row["state"], row["stop_pending"]) == ("limit_reached", "wrap_up")
 
 
+def test_stop_all_holds_a_row_that_needs_you_and_one_waiting_outside_without_typing(desktop, factory_home):
+    uri = factory_home.db_uri
+    asker = agent(uri, "asker")
+    _ask(uri, asker, "ask-1")
+    waiting = agent(uri, "waiting")
+    _end(uri, waiting, 1, background=1)
+    response = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"})
+    assert response.status_code == 200, response.text
+    assert (response.json()["commands"], response.json()["pending"]) == ([], True)
+    row = _row(uri, "asker")
+    assert (row["state"], row["line_code"], row["stop_pending"]) == ("needs_you", "stop_wrap_up_waits_ask", "wrap_up")
+    row = _row(uri, "waiting")
+    assert (row["state"], row["line_code"], row["action_code"]) == ("waiting_outside", "stop_wrap_up_waits_outside", "stop_now")
+    _answer(uri, asker, "ask-1")
+    assert _row(uri, "asker")["state"] == "stopping"
+    assert _stopped(uri) == []
+
+
+def test_stop_on_an_anton_agent_is_refused_and_stop_all_stops_it_now(desktop, factory_home):
+    uri = factory_home.db_uri
+    agent(uri, "anton", harness="anton")
+    agent(uri, "build")
+    response = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "anton", "how": "wrap_up"})
+    assert (response.status_code, response.json()["detail"]) == (422, "wrap_up_unsupported")
+    assert _row(uri, "anton")["stop_attempt"] is None
+    response = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"})
+    assert response.status_code == 200, response.text
+    command, = response.json()["commands"]
+    assert (command["session_id"], command["how"], command["harness"]) == ("anton", "now", "anton")
+    assert _row(uri, "anton")["stop_attempt"]["how"] == "now"
+    assert (_row(uri, "build")["state"], _row(uri, "build")["stop_attempt"]["how"]) == ("stopping", "wrap_up")
+
+
 def test_stop_all_with_no_body_stays_stop_now(desktop, factory_home):
     uri = factory_home.db_uri
     agent(uri, "working")
@@ -244,7 +498,6 @@ def test_a_wrap_up_takes_neither_force_nor_interrupt_pending(desktop, factory_ho
 
 
 def test_the_wrap_up_text_typed_by_the_user_alone_opens_a_user_turn(factory_home):
-    from cowork.factory.claude_hook_adapter import _wrap_up_typed
     uri = factory_home.db_uri
     from cowork.factory.lineage import run_factory_migrations
     run_factory_migrations(db_uri=uri)
@@ -274,3 +527,63 @@ def test_a_turn_end_stamped_before_the_stop_still_readies_the_text(desktop, fact
     _end(uri, scope, 1, at=before)
     command, = _ready(desktop)["commands"]
     assert command["how"] == "wrap_up"
+
+
+def test_an_ask_inside_the_wrap_up_turn_moves_the_row_to_needs_you_and_the_answer_continues_it(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "asker")
+    _stop(desktop, "asker")
+    _end(uri, scope, 1)
+    _type_once(desktop, uri, scope, 2)
+    _ask(uri, scope, "ask-2")
+    row = _row(uri, "asker")
+    assert (row["state"], row["line_code"], row["stop_pending"]) == ("needs_you", "stop_wrap_up_waits_ask", "wrap_up")
+    assert row["stop_attempt"]["phase"] == "wrap_up_running"
+    _answer(uri, scope, "ask-2")
+    assert (_row(uri, "asker")["state"], _phase(uri, "asker")) == ("stopping", "wrap_up_running")
+    _card(uri, scope)
+    _end(uri, scope, 2)
+    assert _row(uri, "asker")["line_code"] == "stopped_wrote_note"
+    assert _ready(desktop)["commands"] == []
+
+
+def test_the_earlier_note_stays_as_it_was_after_a_wrap_up_with_no_card(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    earlier = library.write_resume_card(
+        db_uri=uri, owner_user_id="owner", project_id="project", session_id="build", flow_agent="coordinator",
+        harness="claude_code", work_item_id=None, markdown="## Where I stand\n\nTests pass.\n",
+    )
+    before = library.list_page_versions(db_uri=uri, owner_user_id="owner", page_id=earlier.page_id)
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    _type_once(desktop, uri, scope, 2)
+    _end(uri, scope, 2)
+    assert _row(uri, "build")["line_code"] == "stopped_no_note"
+    with Session(create_engine(uri)) as db:
+        page = db.get(LibraryPageRow, earlier.page_id)
+        assert (page.kind, page.head_version) == ("resume", earlier.version)
+    assert library.list_page_versions(db_uri=uri, owner_user_id="owner", page_id=earlier.page_id) == before
+    assert library.get_page_version(
+        db_uri=uri, owner_user_id="owner", page_id=earlier.page_id, version=earlier.version,
+    ).body_markdown == "## Where I stand\n\nTests pass.\n"
+
+
+def test_the_wrap_up_turns_record_keeps_its_own_end_and_is_not_interrupted(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = dict(user_id="owner", project_id="project", session_id="build", harness="claude_code")
+    append_event(db_uri=uri, event=events.SessionLaunching(**scope, source="launcher", data=events.SessionLaunchingData(
+        name="build", mode="manual", flow_agent="coordinator", launch_mode="own_login", started_by="user",
+        launch=launch_pick(launched=events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")),
+    )))
+    _turn(uri, scope, 1)
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    _type_once(desktop, uri, scope, 2)
+    _card(uri, scope)
+    _end(uri, scope, 2)
+    assert _stopped(uri) == [("build", "wrap_up", True)]
+    with Session(create_engine(uri)) as db:
+        records = db.exec(select(FactoryTurnRecordRow).where(FactoryTurnRecordRow.session_id == "build")
+                          .order_by(FactoryTurnRecordRow.turn_index)).all()
+    assert [(r.turn_index, r.opened_by, r.interrupted) for r in records] == [(1, "user", False), (2, "wrap_up", False)]

@@ -23,6 +23,8 @@ from cowork.factory.prompt_origins import consume_terminal_spans
 from cowork.factory.resume_effort import observe_stop_effort
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_rows import finish_managed_hook_gap
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.session_wrap_up import TYPING_PHASES
 from cowork.factory.tray_joins import answered_sends, observe_tray_turns
 from cowork.factory.tray_turns import UNSTORED_SEQ, LaunchTurns, PendingEnd, Place
 from cowork.factory.write_path import write_transaction, writer_lock
@@ -36,8 +38,10 @@ def _wrap_up_typed(*, db: Session, session_id: str) -> bool:
     """Whether desktop main holds or used the grant to type Stop's text into this agent: only then is a prompt
     with that exact text the wrap-up's turn, never text the user typed on their own."""
     stored = db.get(FactorySessionRow, session_id)
-    attempt = (stored.projection.get("stop_attempt") if stored is not None else None) or {}
-    return attempt.get("how") == "wrap_up" and attempt.get("phase") in {"claimed", "authorized", "dispatched"}
+    if stored is None:
+        return False
+    attempt = SessionProjection.model_validate(stored.projection).stop_attempt
+    return attempt is not None and attempt.how == "wrap_up" and attempt.phase in TYPING_PHASES
 
 def _ended_by_agent_list(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
     """Whether the agent list stored this turn's end during this launch."""

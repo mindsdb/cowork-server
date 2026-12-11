@@ -263,6 +263,7 @@ class CodingService(
             factory_db_uri=factory_db_uri,
             hold_factory_plan=self._hold_factory_plan,
             send_factory_build=self._send_factory_build,
+            withdraw_wrap_up=self.withdraw_wrap_up,
         )
         sessions_by_run: dict[str, CodingSession] = {}
         for session in self.store.list_sessions():

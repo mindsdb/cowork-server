@@ -7,11 +7,13 @@ from uuid import uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
+from cowork.factory import session_wrap_up
 from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     STREAM_SOURCES,
     StopObservationOutcome,
+    StopReceiptReason,
     Stopped,
     StoppedData,
     StopRequested,
@@ -60,6 +62,14 @@ class StopObservation(BaseModel):
     outcome: StopObservationOutcome
     at: AwareDatetime
     watching: bool = False
+    #: Why desktop main typed none of a wrap-up. Only an ``unconfirmed`` receipt for a wrap-up takes it.
+    reason: StopReceiptReason | None = None
+
+    @model_validator(mode="after")
+    def _reason_only_unconfirmed(self) -> Self:
+        if self.reason is not None and self.outcome != "unconfirmed":
+            raise ValueError("only an unconfirmed receipt takes a reason")
+        return self
 
 
 class StopCommand(BaseModel):
@@ -80,7 +90,8 @@ class StopCommand(BaseModel):
 
 
 class StopWatch(StopCommand):
-    """Reconnect to an issued key. A watch never authorizes another write."""
+    """Reconnect to an issued key. A watch never authorizes another write. Only Stop now's key gets one, so its
+    ``how`` is ``now``: a wrap-up ends with the turn its text opened."""
     sent_at: AwareDatetime
     force_offered: bool
 
@@ -97,6 +108,21 @@ class NoSuchAgent(Exception):
 
 class StaleObservation(Exception):
     pass
+
+
+class InvalidObservation(Exception):
+    """A receipt with a ``reason`` for an attempt that isn't a wrap-up."""
+
+
+class WrapUpUnsupported(Exception):
+    """A Stop (``how`` ``wrap_up``) for an agent that can't write its note."""
+
+
+#: The harnesses whose agents can't write a resume card yet, so they take only Stop now: a single Stop of one gets
+#: ``WRAP_UP_UNSUPPORTED``, and Stop all's wrap-up stops it now.
+_NO_WRAP_UP = frozenset({"anton"})
+#: The 422 detail of a Stop for an agent in ``_NO_WRAP_UP``.
+WRAP_UP_UNSUPPORTED = "wrap_up_unsupported"
 
 
 _PHASE = col(FactorySessionRow.projection)["stop_attempt"]["phase"].as_string()
@@ -116,6 +142,14 @@ def _expired(row: SessionProjection, at: datetime) -> bool:
             and at - (attempt.phase_at or attempt.requested_at) >= _CLAIM_TIMEOUT)
 
 
+def _claimable(row: SessionProjection, at: datetime) -> bool:
+    """Whether the row's attempt is ready for a claim at ``at``, past a wrap-up's wait after a receipt that typed
+    nothing (``session_wrap_up.claimable``)."""
+    attempt = row.stop_attempt
+    return (attempt is not None and attempt.phase == "ready"
+            and (attempt.how != "wrap_up" or session_wrap_up.claimable(attempt=attempt, at=at)))
+
+
 def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_only: bool) -> StopBatch:
     query = select(FactorySessionRow.session_id).where(FactorySessionRow.user_id == owner, _PHASE.in_(_PENDING))
     pending = session.exec(query.limit(1)).first() is not None
@@ -128,9 +162,9 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
         for record in session.exec(issued):
             row = SessionProjection.model_validate(record.projection)
             attempt = row.stop_attempt
-            if attempt and attempt.sent_at:
+            if attempt and attempt.sent_at and attempt.how == "now":
                 watches.append(StopWatch(
-                    session_id=row.session_id, attempt_id=attempt.id, harness=row.harness,
+                    session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how,
                     force=attempt.phase == "forced", turn_index=attempt.turn_index,
                     harness_session_id=attempt.harness_session_id, engine_turn_id=None,
                     sent_at=(attempt.phase_at or attempt.sent_at) if attempt.phase == "forced" else attempt.sent_at,
@@ -163,6 +197,11 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
     attempt = row.stop_attempt
     force = request is not None and request.force
     how = request.how if request is not None else how
+    if how == "wrap_up" and row.harness in _NO_WRAP_UP:
+        if request is not None:
+            raise WrapUpUnsupported
+        # Stop all stops such an agent now, as Stop now on its row would.
+        how = "now"
     changed = False
     if row.awaiting_engine_cancel:
         # The engine accepted cancellation of this turn. Its event may arrive
@@ -192,6 +231,9 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         changed = True
     if attempt is None or (not force and attempt.phase != "ready"):
         return None, changed
+    if not force and not _claimable(row, at):
+        # A receipt that typed none of the wrap-up sent it back to ready a moment ago.
+        return None, changed
     # A records delete leaves idle a row whose agent may still run the turn it was in
     # (``SessionProjection.deleted_turn_index``), so that agent gets its key, as a Working one does.
     if row.state in {"idle", "waiting_outside"} and row.deleted_turn_index is None:
@@ -200,23 +242,33 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         return None, True
     _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="force_claimed" if force else "claimed"),
             deferred=attempt.deferred, at=at)
-    asked, recent = _prompt_context(session, record.session_id) if attempt.how == "wrap_up" else (False, [])
+    context = PromptContext()
+    if attempt.how == "wrap_up" and row.harness == "claude_code":
+        context = _prompt_context(session=session, session_id=record.session_id)
     return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how, force=force,
                        turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
                        # An Anton turn's id is its run_id, which its cancel names.
                        engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None,
-                       asked_since_prompt=asked, recent_prompts=recent), True
+                       asked_since_prompt=context.asked_since_prompt, recent_prompts=context.recent_prompts), True
 
 
-def _prompt_context(session: Session, session_id: str) -> tuple[bool, list[TrayPrompt]]:
-    """What desktop main's prompt reader needs before it types a wrap-up into the session's tab, read as a tray send
-    reads it from the session's newest launch."""
+class PromptContext(BaseModel):
+    """What desktop main's prompt reader needs before it types a wrap-up into a Claude Code tab
+    (``StopCommand.asked_since_prompt`` and ``StopCommand.recent_prompts``)."""
+
+    model_config = ConfigDict(frozen=True)
+    asked_since_prompt: bool = False
+    recent_prompts: list[TrayPrompt] = Field(default_factory=list)
+
+
+def _prompt_context(*, session: Session, session_id: str) -> PromptContext:
+    """The prompt context of the session's tab, read as a tray send reads it from the session's newest launch."""
     state = last_launch_state_in_transaction(session=session, session_id=session_id)
     if state is None:
-        return False, []
+        return PromptContext()
     launch = state[0]
     asked = asked_since_prompt(session=session, launch=launch, prompt=latest_prompt(session=session, launch=launch))
-    return asked, recent_prompts(session=session, launch=launch)
+    return PromptContext(asked_since_prompt=asked, recent_prompts=recent_prompts(session=session, launch=launch))
 
 
 def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False,
@@ -231,7 +283,7 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
         with read_transaction(db_uri=db_uri) as reader:
             at = datetime.now(UTC)
             candidates = (SessionProjection.model_validate(record.projection) for record in reader.exec(agents))
-            if not any(row.stop_attempt.phase == "ready" or _expired(row, at) for row in candidates):
+            if not any(_claimable(row, at) or _expired(row, at) for row in candidates):
                 return _batch(reader, owner, [], ready_only=True)
     elif request:
         agents = agents.where(FactorySessionRow.session_id == request.session_id)
@@ -267,6 +319,11 @@ def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> No
         attempt = row.stop_by_id(observation.attempt_id)
         if attempt is None:
             raise StaleObservation
+        if observation.reason is not None and attempt.how != "wrap_up":
+            raise InvalidObservation
+        if attempt.how == "wrap_up" and (observation.outcome == "stopped" or observation.outcome.startswith("force")):
+            # A wrap-up ends with the turn its text opened (``session_wrap_up``), never on a key's receipt.
+            raise StaleObservation
         if attempt != row.stop_attempt and observation.outcome not in {"dispatched", "forced", "awaiting_confirmation", "unconfirmed"}:
             raise StaleObservation
         earliest = attempt.sent_at or attempt.requested_at
@@ -298,7 +355,9 @@ def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> No
                 return
             if observation.outcome == "forced" and attempt.phase == "forced" and attempt.phase_at == observed_at:
                 return
-            data = StopUpdatedData(attempt_id=attempt.id, outcome=observation.outcome)
+            if observation.outcome == "typed_not_sent" and attempt.phase == "typed_not_sent" and attempt.sent_at == observed_at:
+                return
+            data = StopUpdatedData(attempt_id=attempt.id, outcome=observation.outcome, reason=observation.reason)
         updated = _append(session, record, data, deferred=attempt.deferred, at=observed_at)
         if updated == row:
             if (observation.watching and force_pending and observation.outcome == "stopped" and attempt.confirmation_seq

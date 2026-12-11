@@ -52,7 +52,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.event_stream import append_event
 from cowork.factory.hosted_tabs import record_exit
-from cowork.factory.library import list_page_versions, list_pages, write_page
+from cowork.factory.library import list_page_versions, list_pages, write_page, write_resume_card
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.lineage import factory_alembic_config, run_factory_migrations
 from cowork.factory.measurement_contracts import RequestInput, Tokens
@@ -973,6 +973,23 @@ def test_a_deleted_agents_open_ask_and_library_page_still_name_it(store, factory
 
     assert "session.launching" not in _event_kinds(store=store, session_id="build")
     assert names() == (["build"], ["build"], [("build", "build")])
+
+
+def test_a_deleted_agents_resume_card_keeps_its_page_and_its_written_event(store, factory_work_item_project):
+    """The resume page stays with its writer, so the event that names its version stays too."""
+    item = _item(store=store, project=factory_work_item_project)
+    build = _measured(store=store, item=item, session_id="build", first=True)
+    card = write_resume_card(db_uri=store.db_uri, owner_user_id=OWNER, project_id=item.project_id, session_id="build",
+                             flow_agent="build", harness="claude_code", work_item_id=item.id, markdown="Tests pass.\n")
+    _end_agent(store=store, turn=build)
+    _settle(store=store)
+
+    delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="build")
+
+    assert "resume_card.written" in _event_kinds(store=store, session_id="build")
+    assert "session.launching" not in _event_kinds(store=store, session_id="build")
+    assert store.rows(sql="SELECT kind, writer_session_id, head_version FROM library_pages WHERE page_id = ?",
+                      parameters=(card.page_id,)) == [("resume", "build", card.version)]
 
 
 async def test_a_deleted_agents_rule_cards_answer_list_and_undo_through_the_routes(

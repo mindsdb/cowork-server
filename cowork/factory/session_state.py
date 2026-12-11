@@ -54,12 +54,16 @@ LineCode = Literal[
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
     "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
     "chat_deleted", "turn_cut",
-    # A Stop's wrap-up: the agent writes its resume card, then stops (cowork.factory.session_wrap_up).
+    # A Stop's wrap-up: the agent writes its resume card, then stops (cowork.factory.session_wrap_up). Mirrored in
+    # LINE_CODES in cowork's src/renderer/cowork/factory/inbox/inboxModel.ts, and each one that starts with "stop"
+    # in the stop.lines of its factory.json catalogs.
     "stopping_wrap_up", "stop_wrap_up_waits_ask", "stop_wrap_up_waits_limit", "stop_wrap_up_unfinished",
-    "stopped_wrote_note", "stopped_no_note",
+    "stopped_wrote_note", "stopped_no_note", "stop_wrap_up_waits_draft", "stop_wrap_up_typed_not_sent",
+    "stop_wrap_up_waits_outside",
 ]
 #: Why a wrap-up stalled before the agent wrote its note: its Stop hook listed background tasks or recurring
-#: session crons, or it set a wait with ``waiting_set``.
+#: session crons, or it set a wait with ``waiting_set``. Mirrored as WRAP_UP_CAUSES in cowork's
+#: src/renderer/cowork/factory/inbox/inboxModel.ts.
 WrapUpCause = Literal["background_tasks", "recurring_crons", "waiting_set"]
 
 _GROUPS: dict[SessionState, StateGroup] = {

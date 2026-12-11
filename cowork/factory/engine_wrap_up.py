@@ -2,35 +2,40 @@
 
 A Stop on a Working engine agent starts its wrap-up attempt ``ready`` (``session_wrap_up.request``), so the
 ``request_stops`` call that records the Stop also claims it. After that call commits, the sidecar takes the grant
-as desktop main does for a terminal, and queues ``WRAP_UP_TEXT`` behind the running turn with Code's ``queue_turn``.
-Code runs a queued instruction as its own turn when the running turn completes. The submission's
+as desktop main does for a terminal, and queues ``WRAP_UP_TEXT`` at the head of Code's queue with ``queue_turn``, so
+it runs as the very next turn, ahead of instructions the user queued earlier. The submission's
 ``wrap_up_attempt_id`` marks that turn's "Agent started" (``cowork.coding.turns.TurnExecutor``), which
 ``engine_event_map`` maps to a turn opened by "wrap_up". With no turn running, the text starts a new turn instead.
+Code runs neither the queue nor a pending go's build turn after the wrap-up turn, and the go waits for Resume.
 
-A text Code refused records ``unconfirmed``, so the wrap-up waits for the next turn end and the next claim
-(``session_wrap_up.feedback``). The queued instruction keeps its attempt's id, so a retried claim never queues the
-text twice. A Stop now on an engine agent removes a wrap-up text still queued, so it never runs as a later turn.
+A text Code refused records ``unconfirmed``, so the next stop-ready poll claims it again after
+``session_wrap_up.WRAP_UP_RETRY_AFTER`` (``session_wrap_up.feedback``). The queued instruction keeps its attempt's
+id, so a retried claim never queues the text twice. Only Factory removes it: the person can't steer or remove it,
+Code withdraws it when the turn ahead of it ends any way but completed, and a Stop now withdraws it. Code checks
+``wrap_up_is_current`` before it runs one, so a text whose wrap-up ended never runs.
 """
 
 import logging
 from datetime import UTC, datetime
 from typing import Protocol
 
-from cowork.coding.contracts import CodingSession, InputReference, QueuedInstruction
+from cowork.coding.contracts import CodingSession, InputReference
+from cowork.coding.control_errors import NoActiveTurn
 from cowork.coding.engines.base import EngineCredentials
 from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.engine_plan_go import desktop_code_service, desktop_credentials
 from cowork.factory.events import StopObservationOutcome
 from cowork.factory.input_contracts import EngineSubmission
+from cowork.factory.models import FactorySessionRow
 from cowork.factory.session_launches import active_launch
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.stop_commands import (
     NoSuchAgent, StaleObservation, StopBatch, StopCommand, StopObservation, observe_stop,
 )
+from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
 
-#: ``CodingService.queue_turn``'s refusal when the task runs no turn to queue behind.
-_NO_ACTIVE_TURN = "There is no active turn. Send this as a new turn instead"
 _Attachments = list[InputReference] | tuple[InputReference, ...]
 
 
@@ -40,13 +45,13 @@ class EngineTexts(Protocol):
     def get_session(self, session_id: str) -> CodingSession: ...
 
     def queue_turn(self, session_id: str, prompt: str, attachments: _Attachments = (),
-                   *, factory_input: EngineSubmission | None = None) -> CodingSession: ...
+                   *, factory_input: EngineSubmission | None = None, first: bool = False) -> CodingSession: ...
 
     def submit_turn(self, session_id: str, prompt: str, credentials: EngineCredentials,
                     attachments: _Attachments = (),
                     *, factory_input: EngineSubmission | None = None) -> CodingSession: ...
 
-    def remove_queued_turn(self, session_id: str, instruction_id: str) -> CodingSession: ...
+    def withdraw_wrap_up(self, session_id: str) -> CodingSession: ...
 
 
 class EngineUnavailable(RuntimeError):
@@ -71,26 +76,30 @@ def send_engine_text(*, db_uri: str, session_id: str, text: str, factory_input: 
     service.submit_turn(session_id, text, credentials, factory_input=factory_input)
 
 
-def _is_wrap_up(item: QueuedInstruction, attempt_id: str | None = None) -> bool:
-    marked = item.factory_input.wrap_up_attempt_id if item.factory_input else None
-    return marked is not None and (attempt_id is None or marked == attempt_id)
+def wrap_up_is_current(*, db_uri: str, session_id: str, attempt_id: str) -> bool:
+    """Whether ``attempt_id`` is still the agent's current Stop wrap-up, so its queued text may run. Code asks this
+    before it runs a queued wrap-up text (``cowork.coding.service_turns``)."""
+    with read_transaction(db_uri=db_uri) as reader:
+        stored = reader.get(FactorySessionRow, session_id)
+        if stored is None:
+            return False
+        attempt = SessionProjection.model_validate(stored.projection).stop_attempt
+    return attempt is not None and attempt.how == "wrap_up" and attempt.id == attempt_id
 
 
 def _give_text(*, db_uri: str, command: StopCommand) -> None:
-    """Queue the wrap-up text behind the running turn, or start a turn on it when none runs."""
+    """Queue the wrap-up text at the head of the queue, or start a turn on it when no turn runs."""
     service = _engine(db_uri=db_uri)
     task = service.get_session(command.session_id)
-    if any(_is_wrap_up(item, command.attempt_id) for item in task.queued_instructions):
+    if any(item.wrap_up_attempt_id == command.attempt_id for item in task.queued_instructions):
         return
     launch = active_launch(db_uri=db_uri, session_id=command.session_id)
     if launch is None:
         raise EngineUnavailable("the agent's launch ended")
     submission = EngineSubmission(launch_seq=launch.seq, spans=[], wrap_up_attempt_id=command.attempt_id)
     try:
-        service.queue_turn(command.session_id, WRAP_UP_TEXT, factory_input=submission)
-    except RuntimeError as error:
-        if str(error) != _NO_ACTIVE_TURN:
-            raise
+        service.queue_turn(command.session_id, WRAP_UP_TEXT, factory_input=submission, first=True)
+    except NoActiveTurn:
         send_engine_text(db_uri=db_uri, session_id=command.session_id, text=WRAP_UP_TEXT, factory_input=submission)
 
 
@@ -112,7 +121,7 @@ def _deliver(*, db_uri: str, owner: str, command: StopCommand) -> None:
     outcome: StopObservationOutcome = "dispatched"
     try:
         _give_text(db_uri=db_uri, command=command)
-    except Exception as error:  # noqa: BLE001 - a refused text waits for the next turn end, with Stop now offered.
+    except Exception as error:  # noqa: BLE001 - a refused text is claimed again, with Stop now offered meanwhile.
         logger.warning("Could not give a Stop's wrap-up text to its engine agent",
                        extra={"session_id": command.session_id, "error_type": type(error).__name__})
         outcome = "unconfirmed"
@@ -127,15 +136,13 @@ def _withdraw_queued_text(*, db_uri: str, session_id: str) -> None:
     if service is None:
         return
     try:
-        for item in service.get_session(session_id).queued_instructions:
-            if _is_wrap_up(item):
-                service.remove_queued_turn(session_id, item.id)
+        service.withdraw_wrap_up(session_id)
     except Exception as error:  # noqa: BLE001 - Stop now's key goes to desktop main whatever the queue holds.
         logger.warning("Could not remove a Stop's queued wrap-up text from its engine agent",
                        extra={"session_id": session_id, "error_type": type(error).__name__})
 
 
-def _engine_wrap_up(command: StopCommand) -> bool:
+def _engine_wrap_up(*, command: StopCommand) -> bool:
     return command.harness == "codex_engine" and command.how == "wrap_up"
 
 
@@ -143,8 +150,8 @@ def deliver_engine_wrap_ups(*, db_uri: str, owner: str, batch: StopBatch) -> Sto
     """Give each engine agent whose wrap-up the batch claimed its text, and return the batch desktop main gets,
     which holds no engine wrap-up. ``stop_commands.request_stops`` calls this after its transaction commits."""
     for command in batch.commands:
-        if _engine_wrap_up(command):
+        if _engine_wrap_up(command=command):
             _deliver(db_uri=db_uri, owner=owner, command=command)
         elif command.harness == "codex_engine":
             _withdraw_queued_text(db_uri=db_uri, session_id=command.session_id)
-    return batch.model_copy(update={"commands": [c for c in batch.commands if not _engine_wrap_up(c)]})
+    return batch.model_copy(update={"commands": [c for c in batch.commands if not _engine_wrap_up(command=c)]})
