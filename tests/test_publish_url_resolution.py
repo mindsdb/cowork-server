@@ -346,3 +346,14 @@ def test_self_hosted_stop_sharing_without_a_publish_url(self_hosted, by_path, ta
         publish_routes.unpublish_artifact(LOCAL_SCOPE, path=str(folder / "index.html"))
     assert refused.value.status_code == 400 and "ANTON_PUBLISH_URL" in refused.value.detail
     assert taken_down == []
+
+
+def test_self_hosted_stop_sharing_without_a_publish_url_of_a_never_published_artifact(
+    self_hosted, by_path, taken_down, tmp_path
+):
+    source, folder = _artifact(tmp_path, published=False)
+    by_path(source)
+    with pytest.raises(HTTPException) as missing:
+        publish_routes.unpublish_artifact(LOCAL_SCOPE, path=str(folder / "index.html"))
+    assert missing.value.status_code == 404 and missing.value.detail == "Artifact has no publish record"
+    assert taken_down == []

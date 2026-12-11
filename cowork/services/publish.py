@@ -2686,16 +2686,17 @@ def unpublish_artifact(
     Desktop launches verify the publisher and distinguish a missing report
     from an unavailable route. Standalone servers retain their 404 handling.
     """
-    if not publish_url:
-        raise PublishUrlMissing()
-    if not api_key:
-        raise ValueError("Unpublishing requires an API key")
-
     # Mirror publish: resolve the same .published.json location + key
     # (primary file name) whether a folder or a file was passed.
     _publish_target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
         artifact, container_dirs=[artifacts_base]
     )
+    if not (published_dir / ".published.json").is_file():
+        raise FileNotFoundError("Artifact has no publish record")
+    if not publish_url:
+        raise PublishUrlMissing()
+    if not api_key:
+        raise ValueError("Unpublishing requires an API key")
     from cowork.services.published_page_ownership import PageClaim, publication_owner
 
     with publication_owner(
