@@ -1,6 +1,7 @@
 """A self-hosted server with no MINDS_URL never lists MindsHub's models: not on
-the boot warm, not for the model picker, not to check a model on a settings write.
-With MINDS_URL set, or on a desktop, all three list them as before."""
+the boot warm, not for the model picker, not to check a model on a settings write,
+not to refresh the saved list before an unattended turn.
+With MINDS_URL set, or on a desktop, all four list them as before."""
 from __future__ import annotations
 
 import asyncio
@@ -13,6 +14,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_open_session
 from cowork.schemas.settings import SettingUpsertRequest
+from cowork.services import model_list_refresh
 from cowork.services.settings import SettingService
 from _fakes import FakeRequest
 from _self_hosted import enable_self_hosted
@@ -72,6 +74,7 @@ def fetched(monkeypatch):
 
     monkeypatch.setattr(providers, "fetch_minds_models", fake)
     monkeypatch.setattr(settings_endpoint, "fetch_minds_models", fake)
+    monkeypatch.setattr(model_list_refresh, "fetch_minds_models", fake)
     return urls
 
 
@@ -92,4 +95,13 @@ def test_the_recommended_models(deployment, fetched):
 @pytest.mark.parametrize("key, value", [("planning_model", CHAT_MODEL), ("image_model", IMAGE_MODEL)])
 def test_the_model_check_on_a_settings_write(deployment, fetched, key, value):
     asyncio.run(settings_endpoint.upsert_setting(key, SettingUpsertRequest(value=value), LOCAL_SCOPE, None))
+    assert bool(fetched) is deployment
+
+
+def test_the_refresh_before_an_unattended_turn(deployment, fetched):
+    model_list_refresh.reset_for_tests()
+    try:
+        asyncio.run(model_list_refresh.refresh_saved_model_list_if_stale(LOCAL_SCOPE))
+    finally:
+        model_list_refresh.reset_for_tests()
     assert bool(fetched) is deployment
