@@ -38,7 +38,9 @@ def _zdr_known_on(credentials: EngineCredentials) -> bool:
     """Codex runs on MindsHub, which drops web search under ZDR: asked only for a session that wants it."""
     from cowork.services.mindshub_zdr import zdr_known_on_blocking
 
-    return zdr_known_on_blocking(bearer_token=credentials.minds_api_key)
+    return zdr_known_on_blocking(
+        bearer_token=credentials.minds_api_key, org_id=credentials.org_id, user_id=credentials.user_id,
+    )
 
 
 class RuntimeManager:
@@ -65,6 +67,10 @@ class RuntimeManager:
         self._lock = threading.RLock()
         self._session_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
         self._runtimes: dict[str, EngineSession] = {}
+        # Sessions whose runtime started with web search on, re-checked for ZDR when a turn reuses it.
+        self._web_search_live: set[str] = set()
+        # Sessions with a /compact Cowork can't see finish; their next turn keeps the runtime.
+        self._compacting: set[str] = set()
         self._terminals: dict[tuple[str, str], TerminalBuffer] = {}
         self._closed = False
 
@@ -72,29 +78,53 @@ class RuntimeManager:
         with self._lock:
             return self._session_locks.setdefault(session_id, threading.RLock())
 
-    def open(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
+    def open(self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False) -> EngineSession:
         with self.session_lock(session.id):
-            return self.open_locked(session, credentials)
+            return self.open_locked(session, credentials, recheck_zdr=recheck_zdr)
 
-    def open_locked(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
-        """Open or reuse a runtime while the caller owns ``session_lock``."""
+    def open_locked(
+        self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False,
+    ) -> EngineSession:
+        """Open or reuse a runtime while the caller owns ``session_lock``.
+
+        ``recheck_zdr`` (between turns only) restarts a reused runtime without web search once ZDR is on."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("The coding runtime manager is shutting down")
             existing = self._runtimes.get(session.id)
             if existing is not None and not existing.is_closed:
+                if not (recheck_zdr and session.id in self._web_search_live):
+                    return existing
+                if session.id in self._compacting:
+                    # That turn runs after the compaction, so the turn after it re-checks.
+                    self._compacting.discard(session.id)
+                    return existing
+            else:
+                existing = None
+                self._runtimes.pop(session.id, None)
+                self._web_search_live.discard(session.id)
+                self._compacting.discard(session.id)
+                # A runtime that closed itself leaves its token behind.
+                capability_tokens.revoke_session(session_id=session.id)
+        zdr_on = False
+        resume_id = session.engine_session_id
+        if existing is not None:
+            # Read outside the manager lock; a running terminal keeps the runtime, as MindsHub drops the search anyway.
+            if self.terminal_is_running(session.id) or not _zdr_known_on(credentials):
                 return existing
-            self._runtimes.pop(session.id, None)
-            # A runtime that closed itself leaves its token behind.
-            capability_tokens.revoke_session(session_id=session.id)
+            # Resume the old runtime's own thread, so the task keeps its history even before it saved one (a first /goal).
+            zdr_on = True
+            resume_id = existing.session_id or resume_id
+            self.close_locked(session.id)
 
         engine = self._registry.get(session.engine_id)
         runtime_workspace = engine_workspace_path(session)
         workspaces = session.workspaces or [session]
         isolated = {WorkspaceKind.git_worktree, WorkspaceKind.local_copy}
+        web_search = session.web_search and not (zdr_on or _zdr_known_on(credentials))
         inference_token = capability_tokens.mint(purpose="inference", session_id=session.id)
-        try:
-            opened = engine.open_session(
+        def open_engine(existing_session_id: str | None) -> EngineSession:
+            return engine.open_session(
                 cowork_root=str(self._root),
                 workspace=runtime_workspace,
                 config=EngineSessionConfig(
@@ -105,7 +135,7 @@ class RuntimeManager:
                     service_tier=None if session.service_tier == "standard" else session.service_tier,
                     personality=session.personality,
                     network_access=session.network_access,
-                    web_search=session.web_search and not _zdr_known_on(credentials),
+                    web_search=web_search,
                     additional_dirs=tuple(session.additional_dirs),
                     managed_workspaces=tuple(item.workspace_path for item in workspaces if item.workspace_kind in isolated),
                     backing_repositories=tuple(item.repository_root for item in workspaces if item.repository_root),
@@ -120,9 +150,18 @@ class RuntimeManager:
                     inference_api_key=inference_token,
                 ),
                 credentials=credentials,
-                existing_session_id=session.engine_session_id,
+                existing_session_id=existing_session_id,
                 approval_handler=lambda method, params: self._approval_request(session.id, method, params),
             )
+
+        try:
+            try:
+                opened = open_engine(resume_id)
+            except Exception:
+                if resume_id == session.engine_session_id:
+                    raise
+                # A command-opened thread may have no history to resume yet; fall back to the task's own.
+                opened = open_engine(session.engine_session_id)
         except BaseException:
             capability_tokens.revoke(token=inference_token)
             raise
@@ -130,6 +169,10 @@ class RuntimeManager:
             closing = self._closed
             if not closing:
                 self._runtimes[session.id] = opened
+                if web_search:
+                    self._web_search_live.add(session.id)
+                else:
+                    self._web_search_live.discard(session.id)
         if closing:
             try:
                 opened.close()
@@ -137,6 +180,11 @@ class RuntimeManager:
                 capability_tokens.revoke(token=inference_token)
             raise RuntimeError("The coding runtime manager is shutting down")
         return opened
+
+    def mark_compacting(self, session_id: str) -> None:
+        """Keep the runtime through the next turn: a ZDR restart would cut a background compaction short."""
+        with self._lock:
+            self._compacting.add(session_id)
 
     def close_session(self, session_id: str) -> None:
         with self.session_lock(session_id):
@@ -146,6 +194,8 @@ class RuntimeManager:
         """Close a runtime while the caller owns ``session_lock``."""
         with self._lock:
             runtime = self._runtimes.pop(session_id, None)
+            self._web_search_live.discard(session_id)
+            self._compacting.discard(session_id)
             terminals = [
                 self._terminals.pop(key)
                 for key in list(self._terminals)
@@ -166,6 +216,8 @@ class RuntimeManager:
         with self._lock:
             if self._runtimes.get(session_id) is runtime:
                 self._runtimes.pop(session_id, None)
+                self._web_search_live.discard(session_id)
+                self._compacting.discard(session_id)
                 # Under the lock, so a runtime opened for this session after
                 # the pop keeps the token it mints.
                 capability_tokens.revoke_session(session_id=session_id)
@@ -273,6 +325,8 @@ class RuntimeManager:
             runtimes = list(self._runtimes.items())
             terminals = list(self._terminals.values())
             self._runtimes.clear()
+            self._web_search_live.clear()
+            self._compacting.clear()
             self._terminals.clear()
         for session_id, runtime in runtimes:
             try:

@@ -17,6 +17,15 @@ LAST_ZDR_ANSWER_MAX_AGE_S = 30 * 60
 PUSH_ZDR_ANSWER_MAX_AGE_S = LAST_ZDR_ANSWER_MAX_AGE_S
 
 
+def zdr_org_id(scope) -> str:
+    """The org a ZDR read is for: the scope's in org tenancy, else the desktop's mounted org ("" when none)."""
+    if scope.org_mode:
+        return scope.org_id or ""
+    from cowork.common.settings.runtime_credential import get_organization
+
+    return get_organization() or ""
+
+
 async def zdr_state(*, bearer_token: str, org_id: str, user_id: str) -> ZdrState:
     """ZDR for the caller's organization. A failed or missing read falls back to the org's
     last answer here, so an auth blip doesn't switch features off; UNKNOWN when there is none."""

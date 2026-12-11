@@ -25,6 +25,9 @@ TerminalExitHandler = Callable[[int | None, str | None], None]
 class EngineCredentials:
     minds_url: str
     minds_api_key: str
+    # Who the key acts for, so ZDR reads name the org (and fall back to its last answer).
+    org_id: str = ""
+    user_id: str = ""
 
 
 @dataclass(frozen=True)
