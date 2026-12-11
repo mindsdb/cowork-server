@@ -24,6 +24,7 @@ from cowork.factory.launch_memory import FactoryLaunchMemory
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.memory_watch import check_memory_slot, memory_watch_targets
 from cowork.factory.models import FactoryEventRow, MemoryRepositoryFact, MemorySlotVersion
+from cowork.factory import repository_facts as hints
 from cowork.factory.repository_facts import fact_id
 from cowork.factory.repository_memory import repository_store, work_item_repository_tiers
 from cowork.factory.snapshot import read_factory_state
@@ -33,7 +34,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
 from tests.factory import test_factory_mcp as mcp
-from tests.factory.test_rule_cards import boundary
+from tests.factory.test_rule_cards import RULE, boundary
 
 SERVER = "github.com/mindsdb/cowork-server"
 AUTH = "gitlab.example.com/platform/identity/auth"
@@ -270,19 +271,21 @@ async def test_a_repository_is_named_by_its_path_or_host_and_path(agent):
 
 #: Each Claude Code call that can't stand as evidence, with the hint its refusal carries.
 CLAUDE_REFUSALS = {
-    "unknown_id": None,
-    "another_session": None,
-    "earlier_launch": None,
-    "failed": None,
-    "otel_only": None,
-    "not_a_tool_call": None,
-    "file_read": None,
-    "after_turn_end": None,
-    "after_process_exit": None,
-    "run_in_background": "foreground",
-    "background_task_output": "foreground",
-    "background_mark": "foreground",
-    "redacted": "credential",
+    "unknown_id": hints.TOOL_USE_ID_HINT,
+    "command_text": hints.TOOL_USE_ID_HINT,
+    "another_session": hints.TOOL_USE_ID_HINT,
+    "earlier_launch": hints.TOOL_USE_ID_HINT,
+    "otel_only": hints.TOOL_USE_ID_HINT,
+    "not_a_tool_call": hints.TOOL_USE_ID_HINT,
+    "file_read": hints.TOOL_USE_ID_HINT,
+    "failed": hints.FINISHED_CALL_HINT,
+    "interrupted": hints.FINISHED_CALL_HINT,
+    "after_turn_end": hints.LATE_CALL_HINT,
+    "after_process_exit": hints.LATE_CALL_HINT,
+    "run_in_background": hints.FOREGROUND_HINT,
+    "background_task_output": hints.FOREGROUND_HINT,
+    "background_mark": hints.FOREGROUND_HINT,
+    "redacted": hints.REDACTED_HINT,
 }
 
 
@@ -291,7 +294,11 @@ CLAUDE_REFUSALS = {
 async def test_claude_evidence_refusals(agent, case, memory_on):
     scope, token, client = agent
     boundary(scope, start=True)
+    evidence = "toolu_x"
     match case:
+        case "command_text":
+            bash(scope, "toolu_x")
+            evidence = "uv sync --locked"
         case "another_session":
             bash(scope, "toolu_x", session_id="another")
         case "earlier_launch":
@@ -301,6 +308,9 @@ async def test_claude_evidence_refusals(agent, case, memory_on):
             boundary(scope, start=True, index=2)
         case "failed":
             bash(scope, "toolu_x", success=False)
+        case "interrupted":
+            # The hook marked it; the stored output was cut before it could say so.
+            bash(scope, "toolu_x", interrupted=True, output='{"stdout": "' + "x" * 100)
         case "otel_only":
             # Even an OpenTelemetry record that carries the same id is no hook's report of the call.
             row = bash(scope, "toolu_x", source="otel")
@@ -323,26 +333,66 @@ async def test_claude_evidence_refusals(agent, case, memory_on):
             bash(scope, "toolu_x", background=True, output='{"stdout": "' + "x" * 100)
         case "redacted":
             bash(scope, "toolu_x", command=REDACTED)
-    refusal = await propose(client, token, evidence="toolu_x")
-    hint = CLAUDE_REFUSALS[case]
-    assert refusal.startswith("evidence_not_found") and (hint is None) == (refusal == "evidence_not_found")
-    assert hint is None or hint in refusal
+    assert await propose(client, token, evidence=evidence) == f"evidence_not_found: {CLAUDE_REFUSALS[case]}"
     assert _outcomes(scope) == ["evidence_not_found"]
     boundary(scope, start=False, index=2 if case == "earlier_launch" else 1)
     assert read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks == []
 
 
-ENGINE_REFUSALS = ("mismatch", "exit_code_none", "nonzero_exit", "failed", "file_change", "redacted_evidence",
-                   "redacted_command")
+#: Text shlex can't split: a heredoc with an apostrophe in a comment. It holds no credential.
+UNSPLITTABLE = "uv run python - <<'EOF'\n# Check the parser's output\nimport app\nEOF"
+
+
+@pytest.mark.parametrize(("command", "passes"), [
+    ("uv sync --locked", True),
+    ("cd web && uv sync --locked", True),
+    ("uv sync --locked 2>&1", True),
+    ("uv run pytest -k 'a or b' -q -p 'x|y'", True),
+    ("uv sync --locked || true", False),
+    ("uv sync --locked; true", False),
+    ("uv sync --locked | tee sync.log", False),
+    ("uv sync --locked &", False),
+    ("uv sync --locked\ntrue", False),
+    (UNSPLITTABLE, False),
+])
+@pytest.mark.parametrize("agent", ["claude_code", "codex_engine"], indirect=True)
+async def test_evidence_must_keep_its_own_exit_code(agent, command, passes, memory_on):
+    scope, token, client = agent
+    boundary(scope, start=True)
+    if scope.harness == "claude_code":
+        bash(scope, "toolu_x", command=command)
+        evidence = "toolu_x"
+    else:
+        engine_command(scope, "x", command=command)
+        evidence = command
+    result = await propose(client, token, evidence=evidence)
+    if passes:
+        assert result["state"] == "pending"
+    else:
+        # A command that only failed to split carries no credential, so its hint names none.
+        assert result == f"evidence_not_found: {hints.ON_ITS_OWN_HINT}"
+
+
+#: Each engine citation that can't stand as evidence, with the hint its refusal carries.
+ENGINE_REFUSALS = {
+    "mismatch": hints.COMMAND_TEXT_HINT,
+    "item_id": hints.ITEM_ID_HINT,
+    "file_change": hints.COMMAND_TEXT_HINT,
+    "exit_code_none": hints.LAST_RUN_FAILED_HINT,
+    "nonzero_exit": hints.LAST_RUN_FAILED_HINT,
+    "failed": hints.LAST_RUN_FAILED_HINT,
+    "passed_then_failed": hints.LAST_RUN_FAILED_HINT,
+    "redacted_evidence": hints.REDACTED_HINT,
+    "redacted_command": hints.REDACTED_HINT,
+}
 
 
 @pytest.mark.parametrize("agent", ["codex_engine"], indirect=True)
-async def test_engine_evidence_is_the_newest_matching_command_that_exited_zero(agent, memory_on, handoff_held):
+async def test_engine_evidence_is_the_newest_run_of_the_command(agent, memory_on, handoff_held):
     scope, token, client = agent
     boundary(scope, start=True)
-    engine_command(scope, "first")
+    engine_command(scope, "first", exit_code=1)
     newest = engine_command(scope, "second", command="bash -lc 'uv sync --locked'")
-    engine_command(scope, "later_failure", exit_code=1)
     pending = await propose(client, token, evidence="/bin/zsh -lc 'uv sync --locked'")
     assert pending["state"] == "pending"
     boundary(scope, start=False)
@@ -362,7 +412,11 @@ async def test_engine_evidence_refusals(agent, case, memory_on):
     evidence = "uv sync --locked"
     match case:
         case "mismatch":
-            engine_command(scope, "x", command="/bin/zsh -lc 'uv sync'")
+            # The agent cites the command without the cd prefix it ran with.
+            engine_command(scope, "x", command="/bin/zsh -lc 'cd web && uv sync --locked'")
+        case "item_id":
+            engine_command(scope, "item_42")
+            evidence = "item_42"
         case "exit_code_none":
             # Codex reports no exit code for a command it could not finish; the stream counts it a success.
             engine_command(scope, "x", exit_code=None)
@@ -370,6 +424,9 @@ async def test_engine_evidence_refusals(agent, case, memory_on):
             engine_command(scope, "x", exit_code=2)
         case "failed":
             engine_command(scope, "x", success=False)
+        case "passed_then_failed":
+            engine_command(scope, "x")
+            engine_command(scope, "y", exit_code=1)
         case "file_change":
             append_event(db_uri=scope.db_uri, event=events.ToolUsed(
                 user_id=scope.user_id, project_id=scope.project_id, work_item_id=scope.work_item_id,
@@ -388,9 +445,7 @@ async def test_engine_evidence_refusals(agent, case, memory_on):
                 data=events.ToolUsedData(tool_name="command", tool_use_id="x", success=True,
                                          input={"command": evidence}, exit_code=0),
             ))
-    refusal = await propose(client, token, evidence=evidence)
-    assert refusal.startswith("evidence_not_found")
-    assert ("credential" in refusal) == case.startswith("redacted")
+    assert await propose(client, token, evidence=evidence) == f"evidence_not_found: {ENGINE_REFUSALS[case]}"
     assert _outcomes(scope) == ["evidence_not_found"]
 
 
@@ -534,7 +589,7 @@ def test_memory_md_names_the_work_items_repositories_and_their_fact_counts(work,
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_a_dropped_fact_stays_dropped_and_fact_cards_count_toward_the_open_cards(agent, handoff_held):
+async def test_a_dropped_fact_stays_dropped_and_facts_have_their_own_three_cards(agent, handoff_held):
     scope, token, client = agent
     boundary(scope, start=True)
     bash(scope, "toolu_1")
@@ -553,15 +608,35 @@ async def test_a_dropped_fact_stays_dropped_and_fact_cards_count_toward_the_open
     boundary(scope, start=True, index=6)
     bash(scope, "toolu_6")
     assert await propose(client, token, evidence="toolu_6", text="Fact 6.") == "too_many_proposals"
-    assert len(read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks) == 3
+    # Three open fact cards leave a typed rule its own card.
+    assert (await mcp.library_call(client, token, "memory_propose", **RULE))["state"] == "pending"
+    boundary(scope, start=False, index=6)
+    assert len(read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks) == 4
+
+
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_a_card_with_a_rule_and_a_fact_counts_for_both(agent):
+    scope, token, client = agent
+    for index in range(1, 4):
+        boundary(scope, start=True, index=index)
+        bash(scope, f"toolu_{index}")
+        rule = await mcp.library_call(client, token, "memory_propose", **(RULE | {"text": f"Rule {index}."}))
+        fact = await propose(client, token, evidence=f"toolu_{index}", text=f"Fact {index}.")
+        assert rule["state"] == fact["state"] == "pending" and rule["ask_id"] == fact["ask_id"]
+        boundary(scope, start=False, index=index)
+    boundary(scope, start=True, index=4)
+    bash(scope, "toolu_4")
+    assert await mcp.library_call(client, token, "memory_propose", **RULE) == "too_many_proposals"
+    assert await propose(client, token, evidence="toolu_4", text="Fact 4.") == "too_many_proposals"
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
 async def test_a_fact_outside_an_open_turn_has_no_card_to_join(agent):
     scope, token, client = agent
     bash(scope, "toolu_1")
-    assert await propose(client, token, evidence="toolu_1") == "evidence_not_found"
+    refusal = f"evidence_not_found: {hints.OPEN_TURN_HINT}"
+    assert await propose(client, token, evidence="toolu_1") == refusal
     boundary(scope, start=True)
     boundary(scope, start=False)
-    assert await propose(client, token, evidence="toolu_1") == "evidence_not_found"
+    assert await propose(client, token, evidence="toolu_1") == refusal
     assert _outcomes(scope) == ["evidence_not_found"] * 2

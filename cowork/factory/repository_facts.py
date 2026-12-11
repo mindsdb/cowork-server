@@ -13,26 +13,34 @@ from sqlmodel.sql.expression import Select
 
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import RuleItem
-from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.memory_versions import _head, entry_texts, publish_rule_slots, read_slot, stage_removal
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactorySessionRow, FactoryWorkItemRow, MemoryRepositoryFact,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.repository_memory import repository_tier_keys, tier_of
-from cowork.factory.shell_commands import unwrapped_command
+from cowork.factory.shell_commands import can_hide_a_failure, unwrapped_command
 from cowork.factory.watched_files import REPOSITORY_KEY_PREFIX
 from cowork.factory.work_item_contracts import work_item_row_id
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 logger = logging.getLogger(__name__)
 
-#: The hint an agent gets when its cited call can't stand as evidence but a rerun can.
+#: What an agent can cite instead when its evidence can't stand. Each refusal carries one.
 FOREGROUND_HINT = "rerun the command in the foreground and cite that call"
 REDACTED_HINT = (
     "Cowork hides that command because it carries a credential; rerun the command in the foreground without the "
     "credential and cite that call"
 )
+TOOL_USE_ID_HINT = "cite the Bash call's tool use id"
+FINISHED_CALL_HINT = "cite a Bash call that ran to the end and passed"
+LATE_CALL_HINT = "rerun the command and cite that call"
+ITEM_ID_HINT = "cite the exact command you ran"
+COMMAND_TEXT_HINT = "cite the command exactly as it ran, including any cd prefix"
+LAST_RUN_FAILED_HINT = "the last run of this command failed; cite it after a run that passes"
+ON_ITS_OWN_HINT = "run the command on its own and cite that run"
+OPEN_TURN_HINT = "propose the fact before your turn ends"
 _LATE_FLAGS = ("after_process_exit", "after_conversation_end", "after_turn_end")
 _SOURCES = {"claude_code": "hook", "codex_engine": "engine"}
 
@@ -54,8 +62,8 @@ class Evidence(NamedTuple):
 
 
 class EvidenceMissing(NamedTuple):
-    #: What the agent can do instead, when a rerun can supply the evidence.
-    hint: str | None = None
+    #: What the agent can cite instead.
+    hint: str
 
 
 def _ran_in_background(*, data: dict) -> bool:
@@ -76,34 +84,42 @@ def find_evidence(*, db: Session, harness: str, session_events: Select, evidence
     ``evidence`` names.
 
     Claude Code cites the Bash call's tool use id. Codex cites the exact
-    command, and the newest matching command that exited 0 is taken.
+    command, and the newest run of that command stands only if it exited 0.
+    Either command must keep its own exit code (``can_hide_a_failure``).
     """
     calls = session_events.where(FactoryEventRow.kind == "tool.used", FactoryEventRow.source == _SOURCES.get(harness))
     if harness == "codex_engine":
         wanted = unwrapped_command(evidence)
-        if displayable_command(wanted) is None:
+        if displayable_tool_command(wanted) is None:
             return EvidenceMissing(REDACTED_HINT)
         row = db.exec(calls.where(
             col(FactoryEventRow.data)["tool_name"].as_string() == "command",
-            col(FactoryEventRow.data)["success"].as_boolean().is_(True),
-            col(FactoryEventRow.data)["exit_code"].as_integer() == 0,
             col(FactoryEventRow.data)[("input", "command")].as_string() == wanted,
         ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-        return EvidenceMissing() if row is None else Evidence(event=row, command=wanted)
-    row = db.exec(calls.where(FactoryEventRow.source_event_id == evidence).limit(1)).first()
-    if row is None:
-        return EvidenceMissing()
-    data = row.data
-    if data.get("tool_name") != "Bash" or data.get("success") is not True:
-        return EvidenceMissing()
-    if any(data.get(flag) for flag in _LATE_FLAGS):
-        return EvidenceMissing()
-    if _ran_in_background(data=data):
-        return EvidenceMissing(FOREGROUND_HINT)
-    tool_input = data.get("input")
-    command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if displayable_command(command) is None:
-        return EvidenceMissing(REDACTED_HINT)
+        if row is None:
+            cited_an_id = db.exec(calls.where(
+                col(FactoryEventRow.data)["tool_use_id"].as_string() == evidence).limit(1)).first() is not None
+            return EvidenceMissing(ITEM_ID_HINT if cited_an_id else COMMAND_TEXT_HINT)
+        if row.data.get("success") is not True or row.data.get("exit_code") != 0:
+            return EvidenceMissing(LAST_RUN_FAILED_HINT)
+        command = wanted
+    else:
+        row = db.exec(calls.where(FactoryEventRow.source_event_id == evidence).limit(1)).first()
+        if row is None or row.data.get("tool_name") != "Bash":
+            return EvidenceMissing(TOOL_USE_ID_HINT)
+        data = row.data
+        if data.get("success") is not True or data.get("interrupted"):
+            return EvidenceMissing(FINISHED_CALL_HINT)
+        if any(data.get(flag) for flag in _LATE_FLAGS):
+            return EvidenceMissing(LATE_CALL_HINT)
+        if _ran_in_background(data=data):
+            return EvidenceMissing(FOREGROUND_HINT)
+        tool_input = data.get("input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if displayable_tool_command(command) is None:
+            return EvidenceMissing(REDACTED_HINT)
+    if can_hide_a_failure(command):
+        return EvidenceMissing(ON_ITS_OWN_HINT)
     return Evidence(event=row, command=command)
 
 
