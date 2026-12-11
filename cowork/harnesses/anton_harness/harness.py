@@ -1876,6 +1876,7 @@ class AntonHarness:
         )
         from .schedule_connector_reporting import build_blocked_connector_tool
         from .schedule_tools import build_schedule_tools
+        from .share_tools import build_share_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
@@ -1967,6 +1968,9 @@ class AntonHarness:
             if interactive and elicitor is not None and channel_context is None
             else []
         )
+        # Sharing an artifact from chat waits on a card the same way (ENG-5386).
+        if interactive and elicitor is not None and channel_context is None:
+            schedule_tools.append(build_share_tool())
         if scheduled and not interactive and disabled_connections:
             schedule_tools.append(build_blocked_connector_tool(disabled_connections))
 

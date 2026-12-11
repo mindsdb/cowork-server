@@ -17,11 +17,9 @@ from _self_hosted import enable_self_hosted
 
 
 PRODUCT = "Acme & Co's $workbench"
-# Exact unbranded prompts: the gate's since it delegates write, approval and
-# reply-to-a-question turns and anything about an open doc and forbids
-# clarifying questions, the take's since staging 8b1ecf4. These
-# compatibility assertions exercise provider requests, not just the constants.
-DEFAULT_GATE_SHA256 = "5d9bc42033c01aaebd15a50f8e1599f36c1488ae41ddaf833a6e702517ff6c08"
+# Exact unbranded prompts the providers receive; a deliberate prompt edit updates
+# its hash here. These assertions exercise provider requests, not just the constants.
+DEFAULT_GATE_SHA256 = "1538fa3feba849f5af18e64d8ea99f7d65fce6e76d329279e89e52a055d6dc55"
 DEFAULT_TAKE_SHA256 = "423cf10dd88589f84adadb158b7851a89cfd32da4bad967c473062f07a51427a"
 
 

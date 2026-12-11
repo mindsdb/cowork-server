@@ -56,7 +56,7 @@ from cowork.db.scoped import (
 from cowork.models.message import Message
 from cowork.models.skill import META_CREATED_BY, Skill
 from cowork.models.skill_access import SkillAccess
-from cowork.principal import ORG_MANAGE_ROLE, Principal
+from cowork.principal import ORG_MANAGE_ROLE, Principal, caller_bearer
 from cowork.models.skill_user_setting import LOCAL_PERSON_ID, SkillUserSetting
 from cowork.schemas.skills import (
     SkillCreateRequest,
@@ -3099,7 +3099,7 @@ def _check(access, *, principal=None, stored=None, scope=None, reads=None):
         raise HTTPException(status_code=400, detail=access_refusal(exc.errors(include_url=False))) from exc
     caller = principal or _principal(ALICE)
     return asyncio.run(aw._checked_team_audience(
-        parsed, request=member_request(caller), scope=scope or _ORG_SCOPE, principal=caller, stored_rule=stored_rule,
+        parsed, bearer_token=caller_bearer(member_request(caller)), scope=scope or _ORG_SCOPE, principal=caller, stored_rule=stored_rule,
     )).access.publisher_access()
 
 
