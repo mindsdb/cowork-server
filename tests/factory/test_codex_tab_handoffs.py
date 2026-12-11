@@ -450,3 +450,41 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         await codex_exits(client, build, seq, exit_code=None)
         assert _only_card(factory_home).ask_id == review.ask_id
         assert holder(await preview()) == (None, False, None)
+
+
+
+async def test_a_codex_builds_submitted_sign_off_outlives_a_restore(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """Build waits at its sign-off when Cowork quits: the restore keeps the sign-off open, since Sign off and
+    Send back need no process."""
+    from tests.factory.test_handoff_answers import _submit_draft
+
+    checkout = make_repository(tmp_path, "parser")
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser",
+        local_path=str(checkout), default_branch="staging",
+    ))
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=CODEX)).status_code == 200, card.ask_id
+        build, seq = await codex_go(client, card.ask_id)
+        prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+            "work_item_id": item_id, "flow_agent": "build", "ask_id": card.ask_id, "opened_seq": card.opened_seq,
+            "session_id": build, "expected_holder_session_id": None, "env": {},
+        })
+        assert prepared.status_code == 200, prepared.text
+        folder = prepared.json()["worktrees"][0]
+        await codex_registers(client, build, seq, cwd=folder["path"], worktree=folder["worktree_id"])
+        sign_off = _submit_draft(db_uri=factory_home.db_uri, item=item_of(factory_home, item_id), sid=build,
+                                 draft="Built the parser change; tests pass.")
+        posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=build), headers=seq_headers(seq=seq),
+                                   json={"quitting": True, "exit_code": None, "pid": PID})
+        assert posted.status_code == 204, posted.text
+        restored = await relaunch(client=client, session_id=build, intent="restore", seq=seq)
+        assert restored.status_code == 200, restored.text
+        assert _row(factory_home, sign_off.ask_id).state == "open"
+        assert _only_card(factory_home).ask_id == sign_off.ask_id
+        assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
