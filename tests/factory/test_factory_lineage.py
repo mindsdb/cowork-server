@@ -1738,11 +1738,13 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
                 "CURRENT_TIMESTAMP, 'project', ?, ?)",
                 (root + "/workspaces/coord", root, "2026-12-10" if removed else None),
             )
+            # The revisions above the worktree folders' own step down first, so the refusal is that revision's.
+            command.downgrade(config, "275d68f0a48c")
             with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
                 command.downgrade(config, "9983229dba77")
-            # The Project extra folders', hosted Codex plan approval's, send records', work item UUID and standards'
-            # revisions sit above the worktree folders', so they downgrade before the refusal, and the chosen-root
-            # revision stays applied.
+            # The Project extra folders', hosted Codex plan approval's, send records', work item UUID, standards' and
+            # repository facts' revisions sit above the worktree folders', so they downgrade before the refusal, and
+            # the chosen-root revision stays applied.
             assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
     finally:
