@@ -188,7 +188,18 @@ def test_slack_message_gets_a_reply_via_the_remote_worker(monkeypatch, org_mode_
         _delete_binding_and_its_rows("slack", "D1", ORG_A)
 
 
-def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch, org_mode_remote_backend):
+@pytest.mark.parametrize(("code", "refreshes"), [("anton_error", False), ("zdr_restricted", True)])
+def test_a_remote_turn_failure_delivers_an_error_message_not_silence(
+    monkeypatch, org_mode_remote_backend, code, refreshes,
+):
+    import cowork.channels.runtime as runtime_mod
+
+    # A ZDR refusal also refreshes the org's saved list, so the next message picks an allowed model.
+    scheduled: list = []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal",
+        lambda scope: scheduled.append((scope.org_id, scope.user_id)),
+    )
     monkeypatch.setattr(
         "cowork.handlers.responses.ResponsesHandler._stage_remote_workspace_files",
         staticmethod(lambda session, conv_id: None),
@@ -211,7 +222,7 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
     )
 
     async def fake_replies(**kwargs):
-        yield "turn_failed", {"code": "anton_error", "message": "the worker is down"}
+        yield "turn_failed", {"code": code, "message": "the worker is down"}
 
     monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
 
@@ -261,6 +272,7 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
         sends = [p for (m, p) in posted if m == "chat.postMessage"]
         assert len(sends) == 1
         assert "the worker is down" in sends[0]["text"]
+        assert scheduled == ([(ORG_A, None)] if refreshes else [])
 
         s = get_open_session()
         try:

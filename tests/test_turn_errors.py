@@ -3433,6 +3433,20 @@ def test_a_non_streaming_zdr_refusal_refreshes_the_saved_model_list(monkeypatch)
     assert scheduled == [handler.scope]
 
 
+@pytest.mark.parametrize(("zdr", "refreshes"), [(True, True), (False, False)])
+async def test_an_in_process_channel_zdr_refusal_refreshes_the_saved_model_list(monkeypatch, zdr, refreshes):
+    from cowork.channels import runtime as runtime_mod
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    scheduled = []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    failure = _zdr_failure if zdr else _restricted_failure
+    await runtime_mod._refresh_if_zdr_refusal(LOCAL_SCOPE, failure(url=_minds_gateway_url()))
+    assert scheduled == ([LOCAL_SCOPE] if refreshes else [])
+
+
 def test_remote_zdr_restricted_error_keeps_its_own_code():
     code, message = te.remote_turn_error("ZdrRestrictedError: no 'sonnet' under ZDR")
     assert (code, message) == (te.ZDR_RESTRICTED_CODE, "no 'sonnet' under ZDR")

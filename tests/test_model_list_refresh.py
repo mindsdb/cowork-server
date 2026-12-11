@@ -205,10 +205,6 @@ def test_a_failed_zdr_refusal_refresh_leaves_the_stale_refresh_free_to_run(sessi
     assert _blocked(session, scope) == [MINDS_FREE_MODEL]
 
 
-def test_the_debounce_outlasts_a_refresh(session):
-    assert refresh.ZDR_REFUSAL_REFRESH_DEBOUNCE_S > refresh._REFRESH_TIMEOUT_S
-
-
 def test_the_desktop_refreshes_with_its_stored_key_after_a_zdr_refusal(session, monkeypatch):
     _mode(monkeypatch, "local")
     asked = []
@@ -245,3 +241,52 @@ def test_a_scheduled_refresh_runs_in_the_background(session, org):
 def test_scheduling_without_a_running_loop_never_raises(session, org):
     refresh.schedule_refresh_after_zdr_refusal(TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER))
     assert org.fetched == []
+
+
+def test_a_caller_can_wait_for_the_refresh_in_flight(session, org, monkeypatch):
+    # A scheduled run's fallback resolves the default only once the refresh has landed.
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+    release = None
+    real_fetch = refresh.fetch_minds_models
+
+    async def slow_fetch(*args, **kw):
+        await release.wait()
+        return await real_fetch(*args, **kw)
+
+    monkeypatch.setattr(refresh, "fetch_minds_models", slow_fetch)
+
+    async def refuse_then_wait():
+        nonlocal release
+        release = asyncio.Event()
+        refresh.schedule_refresh_after_zdr_refusal(scope)
+        # A second refusal while it runs starts nothing new.
+        refresh.schedule_refresh_after_zdr_refusal(scope)
+        assert len(refresh._background) == 1
+        asyncio.get_running_loop().call_later(0.05, release.set)
+        await refresh.await_refresh_in_flight(scope)
+        assert _blocked(session, scope) == [MINDS_FREE_MODEL]
+
+    asyncio.run(refuse_then_wait())
+
+
+def test_waiting_for_a_refresh_is_bounded(session, org, monkeypatch):
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+
+    async def hang(*args, **kw):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(refresh, "fetch_minds_models", hang)
+
+    async def refuse_then_wait():
+        refresh.schedule_refresh_after_zdr_refusal(scope)
+        await refresh.await_refresh_in_flight(scope, timeout=0.05)
+        (task,) = refresh._background
+        assert not task.done()
+        await refresh.cancel_background_refreshes()
+        assert task.cancelled()
+
+    asyncio.run(refuse_then_wait())
+
+
+def test_nothing_in_flight_returns_at_once(session):
+    asyncio.run(refresh.await_refresh_in_flight(TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)))

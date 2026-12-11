@@ -145,6 +145,27 @@ async def test_an_unservable_pin_runs_again_on_the_account_default(schedule_id, 
     assert run.unavailable_model == PINNED
 
 
+@pytest.mark.parametrize(("code", "waits"), [("zdr_restricted", True), ("model_not_found", False)])
+async def test_a_zdr_refused_pin_waits_for_the_model_list_refresh_before_the_fallback(
+    schedule_id, turns, monkeypatch, code, waits,
+):
+    # The default resolves from the saved list the refusal is refreshing, so the fallback waits for it.
+    from cowork.services import model_list_refresh
+
+    order: list = []
+
+    async def awaited(scope):
+        order.append(("waited", len(turns.requests)))
+
+    monkeypatch.setattr(model_list_refresh, "await_refresh_in_flight", awaited)
+    turns.endings.extend([_failed(code), COMPLETED])
+
+    await _run_due_slot(schedule_id)
+
+    assert [r.model for r in turns.requests] == [PINNED, None]
+    assert order == ([("waited", 1)] if waits else [])
+
+
 async def test_the_fallback_goes_ahead_when_the_failed_turn_has_no_answer_to_delete(schedule_id, turns):
     turns.endings.extend([_failed("model_disabled"), COMPLETED])
 
