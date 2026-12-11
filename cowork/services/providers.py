@@ -1001,7 +1001,11 @@ def router_model_ids(settings: UserSettings, *, org_id: str | None = None, user_
     The cached listing is the org member's with ``org_id`` and ``user_id``, else the
     desktop's, fetched with the key turns bill with. Never raises.
     """
-    routers = settings._minds_router_ids()
+    try:
+        routers = settings._minds_router_ids()
+    except Exception:
+        logger.debug("router ids: stored list unreadable", exc_info=True)
+        routers = frozenset()
     try:
         if org_id and user_id:
             listing = cached_org_model_catalog(org_id=org_id, user_id=user_id)
@@ -1185,6 +1189,20 @@ async def model_value_rejection(
         logger.debug("model validation: could not resolve provider for %s", key, exc_info=True)
         return None
 
+    bare = value[len(_LEGACY_MODEL_PREFIX):] if value.startswith(_LEGACY_MODEL_PREFIX) else value
+
+    def _router_rejection() -> str:
+        role = "coding" if key == "coding_model" else "summarization"
+        return (
+            f"'{value}' picks a model per request, so it can't be the {role} model. "
+            "Pick a specific model from the model list in Settings."
+        )
+
+    # Checked before the fetch too: the stored routers refuse it even when the listing fails.
+    router_role = key in ("coding_model", "router_model")
+    if router_role and bare in router_model_ids(settings, org_id=org_id, user_id=user_id):
+        return _router_rejection()
+
     try:
         if org_id and user_id and bearer_token:
             listing = await fetch_org_model_catalog(
@@ -1204,13 +1222,8 @@ async def model_value_rejection(
     # no chat models; in both cases we hold no evidence, so we allow. An image
     # model is refused by any good catalog that lacks it, even one listing none.
     served = list(listing.image_models) if image else listing.ids
-    bare = value[len(_LEGACY_MODEL_PREFIX):] if value.startswith(_LEGACY_MODEL_PREFIX) else value
-    if key in ("coding_model", "router_model") and bare in listing.router_models:
-        role = "coding" if key == "coding_model" else "summarization"
-        return (
-            f"'{value}' picks a model per request, so it can't be the {role} model. "
-            "Pick a specific model from the model list in Settings."
-        )
+    if router_role and bare in listing.router_models:
+        return _router_rejection()
     if image and not served and (listing.ids or listing.enabled):
         return (
             f"'{value}' is not an image model this provider offers. "

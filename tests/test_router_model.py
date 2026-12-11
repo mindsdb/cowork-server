@@ -283,6 +283,22 @@ def test_a_router_is_rejected_for_every_role_but_planning(monkeypatch, key, reje
         assert "picks a model per request" in reason
 
 
+@pytest.mark.parametrize("key, rejected", [
+    ("planning_model", False), ("coding_model", True), ("router_model", True),
+])
+def test_a_stored_router_is_rejected_when_the_listing_fails(monkeypatch, key, rejected):
+    monkeypatch.setattr(providers, "fetch_minds_models", AsyncMock(return_value=providers._empty_listing()))
+    settings = UserSettings.model_validate(dict(
+        minds_api_key="sk-test", minds_url="https://api.mindshub.ai",
+        planning_provider=Provider.MINDS_CLOUD, coding_provider=Provider.MINDS_CLOUD,
+        router_provider=Provider.MINDS_CLOUD, minds_router_models=json.dumps([AUTO]),
+    ))
+
+    reason = asyncio.run(providers.model_value_rejection(settings, key, AUTO))
+
+    assert (reason is not None) is rejected
+
+
 # ── Resolution ───────────────────────────────────────────────────────
 
 
@@ -358,6 +374,16 @@ def test_a_web_turn_sends_no_effort_for_the_router():
 
     assert producer._turn_effort(AUTO, "high", s, org_id="org", user_id="u") is None
     assert producer._turn_effort(AIR, "high", s, org_id=None, user_id=None) == "high"
+
+
+def test_a_web_turn_sends_no_effort_for_a_router_only_the_cached_listing_names(monkeypatch):
+    from cowork.turnqueue import producer
+
+    monkeypatch.setattr(providers, "cached_org_model_catalog", lambda **kw: _listing_with_router())
+    s = _minds(planning_model=AUTO)
+    s.minds_router_models = "[]"
+
+    assert producer._turn_effort(AUTO, "high", s, org_id="org", user_id="u") is None
 
 
 # ── The picker ───────────────────────────────────────────────────────

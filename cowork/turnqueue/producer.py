@@ -42,7 +42,7 @@ from cowork.handlers.turn_errors import (
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
 from cowork.services.user_progress import user_progress
-from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url
+from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url, router_model_ids
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
 from cowork.services import decisions_proxy, product_permissions
@@ -1331,8 +1331,7 @@ def _turn_effort(model: str, picked: str | None, user_settings, *, org_id: str |
     that, else None for the model's default. The order the composer's pill
     names (resolveEffort), so a stale pick left on a task falls to the saved
     effort, not past it. A router (``auto``) takes no effort."""
-    routers = getattr(user_settings, "_minds_router_ids", None)
-    if callable(routers) and model in routers():
+    if model in router_model_ids(user_settings, org_id=org_id, user_id=user_id):
         return None
     return (
         _offered_effort(model, picked, org_id=org_id, user_id=user_id)
