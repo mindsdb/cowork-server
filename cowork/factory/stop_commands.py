@@ -7,15 +7,28 @@ from uuid import uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
-from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, StopHow
+from cowork.factory.contract import (
+    STOP_SESSION_ID_MAX_CHARS,
+    TRAY_RECENT_PROMPTS,
+    StopHow,
+)
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
-    STREAM_SOURCES, StopObservationOutcome, StopRequested, StopRequestedData, Stopped, StoppedData, StopUpdated,
+    STREAM_SOURCES,
+    StopObservationOutcome,
+    Stopped,
+    StoppedData,
+    StopRequested,
+    StopRequestedData,
+    StopUpdated,
     StopUpdatedData,
 )
 from cowork.factory.models import FactorySessionRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.tray_contracts import TrayPrompt
+from cowork.factory.tray_turns import asked_since_prompt, latest_prompt, recent_prompts
 from cowork.factory.write_path import read_transaction, write_transaction
 
 SessionId = Annotated[str, Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)]
@@ -63,6 +76,11 @@ class StopCommand(BaseModel):
     turn_index: int | None
     harness_session_id: str | None
     engine_turn_id: str | None
+    #: A Claude Code wrap-up's prompt context, as a tray send carries it (``TraySendAnswer``): whether the user answered
+    #: a dialog in the tab since the latest prompt, so a lone digit there answered it, and the writer's recent prompts,
+    #: so a prompt the user typed and sent isn't read as a draft. Desktop main reads them only when it types.
+    asked_since_prompt: bool = False
+    recent_prompts: list[TrayPrompt] = Field(default_factory=list, max_length=TRAY_RECENT_PROMPTS)
 
 
 class StopWatch(StopCommand):
@@ -186,10 +204,23 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         return None, True
     _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="force_claimed" if force else "claimed"),
             deferred=attempt.deferred, at=at)
+    asked, recent = _prompt_context(session, record.session_id) if attempt.how == "wrap_up" else (False, [])
     return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how, force=force,
                        turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
                        # An Anton turn's id is its run_id, which its cancel names.
-                       engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None), True
+                       engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None,
+                       asked_since_prompt=asked, recent_prompts=recent), True
+
+
+def _prompt_context(session: Session, session_id: str) -> tuple[bool, list[TrayPrompt]]:
+    """What desktop main's prompt reader needs before it types a wrap-up into the session's tab, read as a tray send
+    reads it from the session's newest launch."""
+    state = last_launch_state_in_transaction(session=session, session_id=session_id)
+    if state is None:
+        return False, []
+    launch = state[0]
+    asked = asked_since_prompt(session=session, launch=launch, prompt=latest_prompt(session=session, launch=launch))
+    return asked, recent_prompts(session=session, launch=launch)
 
 
 def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False,

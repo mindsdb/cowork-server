@@ -39,12 +39,19 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
-from cowork.factory.contract import TRAY_DRAIN_MARGIN_SECONDS, TRAY_RECENT_PROMPTS, TRAY_SENDING_TIMEOUT_SECONDS
+from cowork.factory.contract import (
+    TRAY_DRAIN_MARGIN_SECONDS,
+    TRAY_SENDING_TIMEOUT_SECONDS,
+)
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.library import LibraryError, OutsideCheck, check_page_file, owned_page
+from cowork.factory.library import (
+    LibraryError,
+    OutsideCheck,
+    check_page_file,
+    owned_page,
+)
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.models import (
-    AskRow,
     FactoryEventRow,
     FactoryHostedTab,
     FactorySessionRow,
@@ -54,7 +61,10 @@ from cowork.factory.models import (
     LibraryTraySendRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
+from cowork.factory.session_launches import (
+    agent_names,
+    last_launch_state_in_transaction,
+)
 from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
@@ -63,7 +73,6 @@ from cowork.factory.tray_contracts import (
     TrayNote,
     TrayNoteCreate,
     TrayNoteList,
-    TrayPrompt,
     TrayReason,
     TrayRefusal,
     TrayReturned,
@@ -88,9 +97,17 @@ from cowork.factory.tray_joins import (
     send_changed,
     taken_back_before_relay,
 )
+from cowork.factory.tray_message import TrayMessageNote, build_message, tray_text
 from cowork.factory.tray_phantoms import end_phantom_turn, end_restored_turn
-from cowork.factory.tray_message import TrayMessageNote, build_message, prompt_digest, tray_text
-from cowork.factory.tray_turns import UNSTORED_SEQ, LaunchTurns, Place, launch_events, launch_of, placed_after
+from cowork.factory.tray_turns import (
+    UNSTORED_SEQ,
+    LaunchTurns,
+    Place,
+    asked_since_prompt,
+    latest_prompt,
+    launch_of,
+    recent_prompts,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -489,67 +506,6 @@ def _recipient(*, session: Session, page: LibraryPageRow, screen: TrayScreenRead
     )
 
 
-def _latest_prompt(*, session: Session, launch: FactoryEventRow) -> Place | None:
-    """The writer's latest ``turn.started`` of its own hooks in ``launch``, by
-    the events' own times and then their order in the stream; None before its
-    first prompt. The agent list's turn events place no prompt."""
-    found = session.exec(select(FactoryEventRow.at, FactoryEventRow.seq).where(
-        *launch_events(launch=launch), FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
-    ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
-    return None if found is None else Place(at=found[0], seq=found[1])
-
-
-def _recent_prompts(*, session: Session, launch: FactoryEventRow) -> list[TrayPrompt]:
-    """The writer's latest ``TRAY_RECENT_PROMPTS`` prompts in ``launch``, each
-    from a ``turn.started`` that holds its prompt, newest first by the events'
-    own times and then their order in the stream.
-
-    A prompt's digest is the one the hook stored for the whole prompt when
-    the stream cut it (``prompt_digest`` on its ``turn.started``), and
-    otherwise that of the prompt as stored. Whether Claude Code queued the
-    prompt, and when its queue drained, come from ``LaunchTurns``."""
-    data = col(FactoryEventRow.data)
-    found = session.exec(select(
-        FactoryEventRow.at, data["turn_index"].as_integer(), data["prompt"].as_string(), data["prompt_digest"].as_string(),
-    ).where(
-        *launch_events(launch=launch), FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
-        data["prompt"].as_string().is_not(None),
-    ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(TRAY_RECENT_PROMPTS)).all()
-    turns = LaunchTurns(session=session, launch=launch)
-    prompts = []
-    for at, turn_index, prompt, stored in found:
-        queue = turns.place(turn_index=turn_index)
-        prompts.append(TrayPrompt(
-            at=at, digest=stored or prompt_digest(text=prompt), queued=queue.queued, drained_at=queue.drained_at,
-        ))
-    return prompts
-
-
-def _asked_since_prompt(*, session: Session, launch: FactoryEventRow, prompt: Place | None) -> bool:
-    """Whether a dialog in the writer's tab opened an ask in ``launch`` after
-    its latest prompt, and the user answered it there, placed by the
-    ``ask.opened`` event's own time and then its order in the stream. A lone
-    digit typed since then may answer that dialog rather than start a draft.
-
-    Only an ask the writer's hooks opened (``source`` ``hook``: a permission,
-    plan, question or form dialog) counts. An ``ask_user`` call that Claude
-    Code canceled is also closed as answered in the tab, but Claude Code
-    cancels it when the user presses Esc, so no key went to a dialog. For
-    the same reason an ask an Interrupt closed doesn't count: the user's Esc
-    or Ctrl+C rejected the dialog or stopped its turn
-    (``claude_permission_asks``). An ask answered in the window leaves no
-    key in the tab, and ``waiting.user`` is Claude Code's idle reminder, not
-    a dialog, so neither counts."""
-    asks = select(AskRow.ask_id).join(FactoryEventRow, col(FactoryEventRow.seq) == col(AskRow.opened_seq)).where(
-        *launch_events(launch=launch), FactoryEventRow.kind == "ask.opened", AskRow.session_id == launch.session_id,
-        AskRow.user_id == launch.user_id, AskRow.project_id == launch.project_id, AskRow.source == "hook",
-        AskRow.answered_in == "tab", col(AskRow.hook_match)["interrupted"].as_boolean().is_not(True),
-    )
-    if prompt is not None:
-        asks = asks.where(placed_after(place=prompt))
-    return session.exec(asks.limit(1)).first() is not None
-
-
 #: The page checks that leave the file uncompared with the head, by the
 #: ``error_class`` the refusal logs: a pending write that couldn't publish,
 #: a file over the size limit or not valid UTF-8, which no version can
@@ -613,10 +569,10 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
             ],
         ) if to_type else None
         # Desktop main reads these only when it types.
-        asked = to_type and _asked_since_prompt(
-            session=session, launch=recipient.launch, prompt=_latest_prompt(session=session, launch=recipient.launch),
+        asked = to_type and asked_since_prompt(
+            session=session, launch=recipient.launch, prompt=latest_prompt(session=session, launch=recipient.launch),
         )
-        recent = _recent_prompts(session=session, launch=recipient.launch) if to_type else []
+        recent = recent_prompts(session=session, launch=recipient.launch) if to_type else []
         now = datetime.now(UTC)
         send = LibraryTraySendRow(
             send_id=send_id, owner_user_id=owner_user_id, project_id=page.project_id, page_id=page.page_id,
