@@ -39,7 +39,8 @@ BASE = ExtraFolderRuns.model_validate_json(
 BASE_PROPOSAL_INSTRUCTION = MEMORY_PROPOSAL_INSTRUCTION.split(" Before you run a repository's checks")[0]
 #: The memory line a work item on the test's one repository adds, with no fact saved yet.
 REPOSITORY_LINE = (
-    'Repository facts: example/parser (0). Read them with memory_read (scope "repository") before you run checks.'
+    'Repository facts: example/parser (0). Read them with memory_read (scope "repository", repo as listed here) '
+    "before you run checks."
 )
 
 

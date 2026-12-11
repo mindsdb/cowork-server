@@ -38,6 +38,9 @@ from tests.factory.test_rule_cards import RULE, boundary
 
 SERVER = "github.com/mindsdb/cowork-server"
 AUTH = "gitlab.example.com/platform/identity/auth"
+#: The refusal for a repository the work item doesn't hold, naming the ones it does as an agent cites them.
+WRONG_REPO = ("invalid_argument: name one of your work item's repositories as repo: mindsdb/cowork-server, "
+              "gitlab.example.com/platform/identity/auth")
 FACT = "Run uv sync --locked before pytest."
 WINDOW = {"Authorization": "Bearer " + TOKEN, "X-Cowork-Window-Proof": PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
 
@@ -246,7 +249,10 @@ async def test_refusals_are_logged_and_save_nothing(agent, memory_on, monkeypatc
     bash(scope, "toolu_1")
     assert await propose(client, token) == "missing_evidence"
     assert await propose(client, token, evidence=" ") == "missing_evidence"
-    assert await propose(client, token, evidence="toolu_1", repo="mindsdb/other") == "invalid_argument"
+    assert await propose(client, token, evidence="toolu_1", repo="mindsdb/other") == WRONG_REPO
+    # With two repositories, a fact must say which one it's about.
+    assert await mcp.library_call(client, token, "memory_propose", scope="repository", text=FACT,
+                                  evidence="toolu_1") == WRONG_REPO
     # A quote, a slot other than lessons, or a repository on another scope is refused before it's read.
     assert await propose(client, token, evidence="toolu_1", quote="typed") == "invalid_argument"
     assert await propose(client, token, evidence="toolu_1", slot="rules", kind="always") == "invalid_argument"
@@ -254,7 +260,8 @@ async def test_refusals_are_logged_and_save_nothing(agent, memory_on, monkeypatc
                                   text="Use purple.", quote="purple", repo="mindsdb/cowork-server") == "invalid_argument"
     monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: False)
     assert await propose(client, token, evidence="toolu_1") == "memory_off"
-    assert _outcomes(scope) == ["missing_evidence", "missing_evidence", "invalid_argument", "memory_off"]
+    assert _outcomes(scope) == ["missing_evidence", "missing_evidence", "invalid_argument", "invalid_argument",
+                                "memory_off"]
     assert not (memory_on / "repositories").exists()
     boundary(scope, start=False)
     assert read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks == []
@@ -551,11 +558,14 @@ async def test_memory_read_reads_each_tier_without_recording_a_version(agent, me
     (tier / "lessons.md").write_text(f"- {FACT}\n")
     assert await read(scope="repository", repo="mindsdb/cowork-server") == {"markdown": f"- {FACT}\n", "version": None}
 
-    for refused in ({"scope": "project", "slot": "profile"}, {"scope": "repository", "repo": "mindsdb/other"},
+    for refused in ({"scope": "project", "slot": "profile"},
                     {"scope": "repository", "repo": "mindsdb/cowork-server", "slot": "rules"},
                     {"scope": "global"}, {"scope": "global", "slot": "rules", "repo": "mindsdb/cowork-server"},
-                    {"scope": "repository"}, {"scope": "repository", "repo": SERVER, "project": scope.project_id}):
+                    {"scope": "repository", "repo": SERVER, "project": scope.project_id}):
         assert await read(**refused) == "invalid_argument", refused
+    # A repository the work item doesn't hold, or none of its two, names the ones it holds.
+    for refused in ({"scope": "repository", "repo": "mindsdb/other"}, {"scope": "repository"}):
+        assert await read(**refused) == WRONG_REPO, refused
     with read_transaction(db_uri=scope.db_uri) as db:
         assert db.exec(select(MemorySlotVersion)).all() == []
 
@@ -655,12 +665,52 @@ def test_memory_md_names_the_work_items_repositories_and_their_fact_counts(work,
     with read_transaction(db_uri=factory_home.db_uri) as db:
         tiers = work_item_repository_tiers(session=db, owner_user_id="owner", project_id=factory_work_item_project,
                                            work_item_id=work)
-    line = ('Repository facts: cowork-server (3), auth (0). Read them with memory_read (scope "repository") '
-            "before you run checks.")
+    line = ('Repository facts: mindsdb/cowork-server (3), gitlab.example.com/platform/identity/auth (0). Read them '
+            'with memory_read (scope "repository", repo as listed here) before you run checks.')
     assert FactoryLaunchMemory().compose(project_path=None, repositories=tiers) == line
     assert FactoryLaunchMemory().compose(project_path=None) == ""
     monkeypatch.setattr(launch_memory, "get_user_settings", lambda scope: UserSettings(memory_enabled=False))
     assert FactoryLaunchMemory().compose(project_path=None, repositories=tiers) == ""
+
+
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_each_repository_the_memory_line_names_reads_as_named(agent, memory_on):
+    # Agents copy the name from memory.md, so every name there must be one memory_read accepts.
+    scope, token, client = agent
+    with read_transaction(db_uri=scope.db_uri) as db:
+        tiers = work_item_repository_tiers(session=db, owner_user_id="owner", project_id=scope.project_id,
+                                           work_item_id=scope.work_item_id)
+    line = FactoryLaunchMemory().compose(project_path=None, repositories=tiers)
+    named = line.removeprefix("Repository facts: ").split(". Read them")[0].split(", ")
+    repos = [name.rsplit(" (", 1)[0] for name in named]
+    assert repos == ["mindsdb/cowork-server", AUTH]
+    for repo in repos:
+        result = await mcp.library_call(client, token, "memory_read", scope="repository", repo=repo)
+        assert result == {"markdown": "", "version": None}, repo
+
+
+async def test_a_work_item_with_one_repository_may_leave_repo_out(work, factory_home, factory_work_item_project,
+                                                                memory_on, handoff_held):
+    only = create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="One repository",
+                                                repositories=[RepositorySelection(resource_id="server")])).id
+    scope, token = _agent(db_uri=factory_home.db_uri, project_id=factory_work_item_project, work_item_id=only,
+                          harness="claude_code")
+    tier = memory_on / "repositories" / SERVER
+    tier.mkdir(parents=True)
+    (tier / "lessons.md").write_text("- One.\n")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_hook_app(db_uri=scope.db_uri)),
+                                 base_url="http://cowork") as client:
+        assert await mcp.library_call(client, token, "memory_read", scope="repository") == {
+            "markdown": "- One.\n", "version": None}
+        boundary(scope, start=True)
+        bash(scope, "toolu_1")
+        pending = await mcp.library_call(client, token, "memory_propose", scope="repository", text=FACT,
+                                         evidence="uv sync --locked")
+        assert pending["state"] == "pending"
+    boundary(scope, start=False)
+    item, = _card(scope).rules
+    assert item.repo == SERVER
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
