@@ -89,6 +89,14 @@ def _ask(uri: str, scope: dict, ask_id: str) -> None:
     )))
 
 
+def _sign_off(uri: str, scope: dict, ask_id: str) -> None:
+    """The agent's step_done opens its sign-off, then its turn ends while the ask waits."""
+    append_event(db_uri=uri, event=events.AskOpened(**scope, source="mcp", data=events.AskOpenedData(
+        ask_id=ask_id, kind="sign_off", summary="Start Build?", answerable_in=["inbox"],
+    )))
+    _end(uri, scope, 1)
+
+
 def _answer(uri: str, scope: dict, ask_id: str) -> None:
     with Session(create_engine(uri)) as db:
         opened = db.exec(select(FactoryEventRow.seq).where(
@@ -174,6 +182,37 @@ def test_a_permission_ask_during_the_wrap_up_moves_the_row_to_needs_you_and_the_
     _end(uri, scope, 2)
     assert _row(uri, "asker")["line_code"] == "stopped_wrote_note"
 
+
+
+def test_stop_on_an_agent_left_idle_by_an_answer_after_its_turn_stops_it_with_nothing_typed(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "signed")
+    _sign_off(uri, scope, "ask-1")
+    _answer(uri, scope, "ask-1")
+    assert _row(uri, "signed")["state"] == "idle"
+    assert _stop(desktop, "signed")["commands"] == []
+    row = _row(uri, "signed")
+    assert (row["state"], row["line_code"]) == ("stopped", "stopped")
+    assert _stopped(uri) == [("signed", "wrap_up", False)]
+
+
+def test_stop_while_an_ask_outlives_the_turn_types_the_text_once_the_answer_leaves_the_agent_idle(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "signer")
+    _sign_off(uri, scope, "ask-1")
+    _stop(desktop, "signer")
+    row = _row(uri, "signer")
+    assert (row["state"], row["line_code"], row["stop_pending"]) == ("needs_you", "stop_wrap_up_waits_ask", "wrap_up")
+    assert _row(uri, "signer")["stop_attempt"]["turn_open"] is False
+    assert _ready(desktop)["commands"] == []
+    _answer(uri, scope, "ask-1")
+    row = _row(uri, "signer")
+    assert (row["state"], row["line_code"], _phase(uri, "signer")) == ("stopping", "stopping_wrap_up", "ready")
+    _type_once(desktop, uri, scope, 2)
+    _card(uri, scope)
+    _end(uri, scope, 2)
+    assert _row(uri, "signer")["line_code"] == "stopped_wrote_note"
+    assert _stopped(uri) == [("signer", "wrap_up", True)]
 
 def test_stop_on_an_agent_already_waiting_outside_says_it_writes_its_note_when_its_wait_ends(desktop, factory_home):
     uri = factory_home.db_uri

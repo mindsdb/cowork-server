@@ -58,6 +58,8 @@ _SENT_PHASES = frozenset({"authorized", "dispatched", "typed_not_sent"})
 _TURN_ABOUT_TO_OPEN = frozenset({"authorized", "dispatched", "wrap_up_running"})
 #: The phases in which the row keeps saying the wrap-up waits for the user's unsent text.
 _DRAFT_PHASES = frozenset({"ready", "claimed", "authorized", "awaiting_turn_end"})
+#: The events that settle an ask (``session_state._ask``).
+_ASK_SETTLEMENTS = frozenset({"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"})
 _GAPS = frozenset({"unconfirmed", "no_row", "dialog"})
 #: The lines of a row that Stop's wrap-up stopped (feedback). A writer's go waits for its Resume then
 #: (``cowork.factory.engine_plan_go``).
@@ -141,7 +143,8 @@ def request(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtte
         phase = "ready"
     else:
         phase = "awaiting_turn_end"
-    attempt = _phase(attempt=attempt, phase=phase, at=event.at, turn_open=row.state not in {"idle", "waiting_outside"})
+    attempt = _phase(attempt=attempt, phase=phase, at=event.at,
+                     turn_open=row.state not in {"idle", "waiting_outside"} and not row.idle_under_ask)
     if phase == "ready" and row.state == "idle":
         return row.model_copy(update={"stop_attempt": attempt, "last_signal_at": max(row.last_signal_at, event.at)})
     return show(row=row, attempt=attempt, at=event.at)
@@ -251,9 +254,13 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
             return show(row=reduced, attempt=waiting, at=at)
         # A turn that starts while desktop main holds the grant, or after the text went in.
         return show(row=reduced, attempt=attempt.model_copy(update={"turn_open": True}), at=at)
-    if event.kind == "turn.ended" and own_source and reduced.state in {"idle", "waiting_outside"}:
+    # An answer that leaves the row with no turn running, as a sign-off's answer after its turn ended does, counts
+    # as the end of the turn the ask held.
+    left_ask = (event.kind in _ASK_SETTLEMENTS and current.state == "needs_you"
+                and reduced.state in {"idle", "waiting_outside"})
+    if ((event.kind == "turn.ended" and own_source) or left_ask) and reduced.state in {"idle", "waiting_outside"}:
         closed = attempt.model_copy(update={"turn_open": False})
-        ended = event.data.get("turn_index")
+        ended = event.data.get("turn_index") if event.kind == "turn.ended" else reduced.turn_index
         # Once the text went in, the first later turn's end is the wrap-up's, whoever opened that turn.
         later = typed and attempt.phase in _SENT_PHASES and (
             attempt.turn_index is None or (isinstance(ended, int) and ended > attempt.turn_index)

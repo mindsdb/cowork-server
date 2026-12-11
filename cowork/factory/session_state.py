@@ -218,6 +218,9 @@ class SessionProjection(SessionRow):
     relaunched: bool = False
     awaiting_relaunch_start: bool = False
     conversation_had_turn: bool = False
+    #: No turn runs while an ask holds the row in Needs you: the turn ended under the ask, as a sign-off's does,
+    #: or the ask opened between turns. The ask's answer then leaves the row idle, not working.
+    idle_under_ask: bool = False
     #: Claude's StopFailure ends a turn but leaves its process available for /exit.
     failed_in_hook: bool = False
     #: A records delete removed this Codex · MindsHub agent's records, and its
@@ -423,7 +426,8 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             ask_id=ask_id, from_agent_list=event.source == "agent_view",
             tool_use_id=data.get("tool_use_id"), tool_name=data.get("tool_name"),
         )
-        row = row.model_copy(update={"blocking_asks": outstanding})
+        between_turns = row.idle_under_ask or row.state in {"idle", "waiting_outside"}
+        row = row.model_copy(update={"blocking_asks": outstanding, "idle_under_ask": between_turns})
         return _transition(row, "needs_you", "needs_you", event.at)
     if event.kind == "ask.returned":
         # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
@@ -448,8 +452,21 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     del outstanding[opened_seq]
     row = row.model_copy(update={"blocking_asks": outstanding})
     if row.state == "needs_you" and not outstanding:
+        if row.idle_under_ask:
+            return _between_turns(row.model_copy(update={"idle_under_ask": False}), event.at)
         return _transition(row, "working", "working", event.at)
     return _activity(row, event)
+
+
+def _between_turns(row: SessionProjection, at: datetime) -> SessionProjection:
+    """The row once an answer leaves it with no turn running: waiting on the background tasks or crons its last
+    turn's end counted, or idle."""
+    args = LineArguments(background_tasks=row.background_tasks, recurring_crons=row.recurring_crons)
+    if row.background_tasks:
+        return _transition(row, "waiting_outside", "background_tasks", at, args=args)
+    if row.recurring_crons:
+        return _transition(row, "waiting_outside", "recurring_crons", at, args=args)
+    return _transition(row, "idle", "idle", at)
 
 
 def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
@@ -561,7 +578,8 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             engine_id = (row.engine_turn_id if row.turn_index == index else None) or data.get("engine_turn_id")
         if not row.awaiting_relaunch_start:
             row = _conversation(row, event, first=True)
-        row = row.model_copy(update={"turn_index": index, "engine_turn_id": engine_id, "conversation_had_turn": True})
+        row = row.model_copy(update={"turn_index": index, "engine_turn_id": engine_id, "conversation_had_turn": True,
+                                     "idle_under_ask": False})
         if row.state == "needs_you" or row.blocking_asks:
             if event.source != "agent_view":
                 return _transition(row, "needs_you", "needs_you", event.at)
@@ -607,7 +625,9 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             "background_tasks": background.background_tasks, "recurring_crons": background.recurring_crons,
             "pending_wakeups": wakeups if type(wakeups) is int and wakeups > 0 else 0,
         })
-    if row.state in INACTIVE_SESSION_STATES or row.state in {"needs_you", "limit_reached"}:
+    if row.state == "needs_you":
+        return row.model_copy(update={"idle_under_ask": True})
+    if row.state in INACTIVE_SESSION_STATES or row.state == "limit_reached":
         return row
     if row.state == "waiting_outside" and (background is None or row.line_args.reason is not None):
         return row
