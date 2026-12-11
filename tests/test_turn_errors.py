@@ -3391,6 +3391,31 @@ def test_anton_zdr_error_keeps_its_copy_in_process():
     assert te.friendly_turn_error(exc) == (te.ZDR_RESTRICTED_CODE, copy)
 
 
+async def test_an_in_process_zdr_refusal_refreshes_the_saved_model_list(monkeypatch):
+    # The desktop's next turn must not pick the refused model from a stale saved list.
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    frames = await _collect_produce_sse(_handler_with_raising_formatter(_zdr_failure(url=_minds_gateway_url())))
+    payload = json.loads([f for f in frames if "response.failed" in f][0].split("data: ", 1)[1].strip())
+    assert payload["code"] == te.ZDR_RESTRICTED_CODE
+    assert len(scheduled) == 1
+
+
+async def test_an_in_process_admin_restriction_does_not_refresh_the_saved_model_list(monkeypatch):
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    await _collect_produce_sse(_handler_with_raising_formatter(_restricted_failure(url=_minds_gateway_url())))
+    assert scheduled == []
+
+
 def test_remote_zdr_restricted_error_keeps_its_own_code():
     code, message = te.remote_turn_error("ZdrRestrictedError: no 'sonnet' under ZDR")
     assert (code, message) == (te.ZDR_RESTRICTED_CODE, "no 'sonnet' under ZDR")

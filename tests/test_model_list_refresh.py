@@ -155,3 +155,64 @@ def test_the_desktop_refreshes_with_its_stored_key(session, monkeypatch):
 
     assert asked == ["mdb_desktop"]
     assert _blocked(session, LOCAL_SCOPE) == [MINDS_FREE_MODEL]
+
+
+# A turn refused for ZDR refreshes the saved list at once, whatever its age.
+
+
+def test_a_zdr_refusal_refreshes_a_list_the_window_calls_fresh(session, org):
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+    refresh.note_saved_model_list_refreshed(scope)
+
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+
+    assert len(org.fetched) == 1
+    assert _blocked(session, scope) == [MINDS_FREE_MODEL]
+    # It counts as a refresh, so a channel turn right after asks nothing.
+    asyncio.run(refresh.refresh_saved_model_list_if_stale(scope))
+    assert len(org.fetched) == 1
+
+
+def test_a_burst_of_zdr_refusals_refreshes_once(session, org, monkeypatch):
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+    assert len(org.fetched) == 1
+
+    stamped = refresh._refusal_refreshed_at[(ORG, MEMBER)]
+    monkeypatch.setattr(refresh.time, "monotonic", lambda: stamped + refresh.ZDR_REFUSAL_REFRESH_DEBOUNCE_S + 1)
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+    assert len(org.fetched) == 2
+
+
+def test_the_debounce_is_per_person(session, org):
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)))
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(TenantScope(org_mode=True, org_id=ORG, user_id="u-2")))
+    assert [user for _, _, user in org.fetched] == [MEMBER, "u-2"]
+
+
+def test_a_failed_zdr_refusal_refresh_never_raises(session, org):
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+    org.listing = RuntimeError("MindsHub down")
+    asyncio.run(refresh.refresh_saved_model_list_after_zdr_refusal(scope))
+    assert len(org.revoked) == 1
+
+
+def test_a_scheduled_refresh_runs_in_the_background(session, org):
+    scope = TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER)
+
+    async def refuse_then_wait():
+        refresh.schedule_refresh_after_zdr_refusal(scope)
+        # Not awaited by the caller: nothing has been fetched yet.
+        assert org.fetched == []
+        (task,) = refresh._background
+        await task
+        assert refresh._background == set()
+
+    asyncio.run(refuse_then_wait())
+    assert _blocked(session, scope) == [MINDS_FREE_MODEL]
+
+
+def test_scheduling_without_a_running_loop_never_raises(session, org):
+    refresh.schedule_refresh_after_zdr_refusal(TenantScope(org_mode=True, org_id=ORG, user_id=MEMBER))
+    assert org.fetched == []

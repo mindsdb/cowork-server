@@ -10,6 +10,9 @@ zero data retention on leaves those turns picking a model MindsHub refuses.
 Refreshed as the turn's identity: on the web with a short-lived minted key
 (the org keeps no stored one), on the desktop with the stored key. A failed
 refresh is logged and the turn goes on with the saved copy.
+
+An interactive turn refused for zero data retention refreshes it at once, in
+the background, so the person's next turn picks a model MindsHub allows.
 """
 
 from __future__ import annotations
@@ -41,8 +44,15 @@ _REFRESH_TIMEOUT_S = 15.0
 # Long enough for the one listing call; revoked right after anyway.
 _LISTING_KEY_TTL_S = 60
 
+# The shortest gap between two refusal-driven refreshes of one saved list, so a burst asks once.
+ZDR_REFUSAL_REFRESH_DEBOUNCE_S = 10.0
+
 # (org_id, user_id) -> when this process last refreshed (or tried to refresh) that saved list.
 _refreshed_at: dict[tuple[str | None, str | None], float] = {}
+# (org_id, user_id) -> when a ZDR refusal last asked for a refresh.
+_refusal_refreshed_at: dict[tuple[str | None, str | None], float] = {}
+# Strong references, so a running refresh isn't garbage-collected; discarded on completion.
+_background: set[asyncio.Task[None]] = set()
 
 
 def _key(scope: TenantScope) -> tuple[str | None, str | None]:
@@ -93,6 +103,34 @@ async def refresh_saved_model_list_if_stale(scope: TenantScope) -> None:
     if last is not None and now - last < SAVED_MODEL_LIST_MAX_AGE_S:
         return
     _refreshed_at[key] = now
+    await _refresh_quietly(scope)
+
+
+async def refresh_saved_model_list_after_zdr_refusal(scope: TenantScope) -> None:
+    """Refresh *scope*'s saved model list whatever its age, at most once per
+    ZDR_REFUSAL_REFRESH_DEBOUNCE_S. Never raises."""
+    key = _key(scope)
+    now = time.monotonic()
+    last = _refusal_refreshed_at.get(key)
+    if last is not None and now - last < ZDR_REFUSAL_REFRESH_DEBOUNCE_S:
+        return
+    _refusal_refreshed_at[key] = now
+    _refreshed_at[key] = now
+    await _refresh_quietly(scope)
+
+
+def schedule_refresh_after_zdr_refusal(scope: TenantScope) -> None:
+    """Start the refusal-driven refresh as a background task, so the turn's error isn't held up. Never raises."""
+    try:
+        task = asyncio.get_running_loop().create_task(refresh_saved_model_list_after_zdr_refusal(scope))
+    except Exception:
+        logger.warning("Could not schedule a saved model list refresh after a ZDR refusal", exc_info=True)
+        return
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+async def _refresh_quietly(scope: TenantScope) -> None:
     try:
         async with asyncio.timeout(_REFRESH_TIMEOUT_S):
             await _refresh(scope)
@@ -152,3 +190,4 @@ async def _org_listing(scope: TenantScope, *, workspace_id: str | None) -> Minds
 
 def reset_for_tests() -> None:
     _refreshed_at.clear()
+    _refusal_refreshed_at.clear()

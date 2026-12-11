@@ -143,6 +143,7 @@ from cowork.handlers.turn_errors import (
     TURN_LOST_CODE,
     TURN_LOST_MESSAGE,
     WINDOW_ALLOWANCE_EXHAUSTED_CODE,
+    ZDR_RESTRICTED_CODE,
     auth_error_detail,
     friendly_turn_error,
     gate_budget_model,
@@ -185,6 +186,7 @@ from cowork.services.product_permissions import (
     ProductPermissionDenied, ProductPermissionUnavailable, require_product_permission,
 )
 from cowork.services import mindshub_zdr
+from cowork.services import model_list_refresh
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.memory_compaction import start_compaction
@@ -3962,6 +3964,9 @@ class ResponsesHandler:
         except _RemoteTurnFailed:
             message = failure.get("message") or GENERIC_TURN_ERROR_MESSAGE
             code = failure.get("code") or GENERIC_TURN_ERROR_CODE
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # At WARNING because that is the floor the deployed environments
             # run at: the id below is what the client shows the user as a
             # Reference, so a line carrying it has to survive prod's log level
@@ -4388,6 +4393,9 @@ class ResponsesHandler:
                     "[responses] turn failed",
                     extra=log_context(request_id=corr, conversation_id=conv_id),
                 )
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # For an auth failure, tell the client which provider failed so it
             # offers the right action: "Reconnect" only for MindsHub (we can
             # re-provision the key in place), "Open Settings" for a BYOK key the
