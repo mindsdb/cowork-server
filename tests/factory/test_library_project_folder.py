@@ -395,7 +395,7 @@ def _copy(*, factory_home, project_id: str, folder: Path) -> int:
         return library.copy_pages_into_folder_in_transaction(
             session=session, project_id=project_id, folder=folder,
             store=library.store_library_folder(db_uri=factory_home.db_uri), at=datetime.now(UTC),
-        )
+        ).count
 
 
 def _tree(*, folder: Path) -> dict[str, bytes | None]:
@@ -535,8 +535,8 @@ def test_an_earlier_copy_the_person_changes_before_its_rename_stays_and_refuses_
     factory_home, factory_work_item_project, earlier_pages, tmp_path, monkeypatch,
 ):
     """The copy reads an earlier copy again right before its rename, so a save the person's editor makes after
-    the check stays, and the copy refuses with the page's path. The files the copy made are removed, and an
-    earlier copy it already replaced keeps the head."""
+    the check stays, and the copy refuses with the page's path. The refused copy leaves the folder as it found
+    it: the files it made are removed, and an earlier copy it already replaced gets back the version it held."""
     folder = tmp_path / "notes"
     finding_path = _path_of(earlier_pages=earlier_pages, kind="findings")
     plan_path = _path_of(earlier_pages=earlier_pages, kind="plan")
@@ -555,7 +555,7 @@ def test_an_earlier_copy_the_person_changes_before_its_rename_stays_and_refuses_
 
     assert (refused.value.code, refused.value.details) == ("library_folder_file_exists", {"path": plan_path})
     assert {path: body for path, body in _tree(folder=folder).items() if body is not None} == {
-        finding_path: earlier_pages[finding_path], plan_path: b"the person's words",
+        finding_path: b"finding v1", plan_path: b"the person's words",
     }
 
 

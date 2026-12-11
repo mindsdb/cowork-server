@@ -23,6 +23,7 @@ from cowork.common.paths import (
     PinnedDir,
     dir_atomic_write,
     dir_lstat,
+    dir_rmdir,
     dir_unlink,
     is_child_name,
 )
@@ -2100,7 +2101,32 @@ def record_unlisted_file_in_transaction(*, session: Session, page: LibraryPageRo
 _CopyTarget = Literal["absent", "copied", "earlier", "taken"]
 
 
-def _copy_target(*, session: Session, location: PageLocation, page: LibraryPageRow) -> _CopyTarget:
+class _PageCopy(NamedTuple):
+    """One page a copy puts in a new Library folder, and what its path there holds."""
+
+    page: LibraryPageRow
+    location: PageLocation
+    target: _CopyTarget
+    #: For ``earlier``, the bytes the file holds: an earlier stored version of the page.
+    earlier: bytes | None = None
+    #: For ``absent``, the folders on the way to the file that aren't there, which the copy makes, shallowest first.
+    missing: tuple[LibraryFolder, ...] = ()
+
+
+def _missing_folders(*, folder: LibraryFolder) -> tuple[LibraryFolder, ...]:
+    """The folders on the way to ``folder``, ``folder`` included, that
+    aren't there, shallowest first: the ones a publish into it makes. Cowork
+    never makes the first ``fixed`` names, so they never count."""
+    for depth in range(folder.fixed + 1, len(folder.names) + 1):
+        try:
+            with _page_folder(folder=folder._replace(names=folder.names[:depth]), create=False):
+                pass
+        except FileNotFoundError:
+            return tuple(folder._replace(names=folder.names[:each]) for each in range(depth, len(folder.names) + 1))
+    return ()
+
+
+def _page_copy(*, session: Session, location: PageLocation, page: LibraryPageRow) -> _PageCopy:
     """What a page's path in a new Library folder holds, opening every folder
     on the way without following a link: nothing (``absent``), a regular file
     that holds the page's head (``copied``), one that holds an earlier stored
@@ -2113,44 +2139,100 @@ def _copy_target(*, session: Session, location: PageLocation, page: LibraryPageR
             pass
     except FileNotFoundError:
         # A folder on the way isn't there yet, and the copy makes it.
-        return "absent"
+        return _PageCopy(
+            page=page, location=location, target="absent", missing=_missing_folders(folder=location.folder),
+        )
     except OSError as error:
         if error.errno in (errno.ENOTDIR, errno.ELOOP):
-            return "taken"
+            return _PageCopy(page=page, location=location, target="taken")
         raise
     read = read_named_file(
         base=location.folder.base, parts=(*location.folder.names, location.name), limit=LIBRARY_MAX_BODY_BYTES,
         host_root=location.folder.host_root,
     )
     if read == "missing":
-        return "absent"
+        return _PageCopy(page=page, location=location, target="absent")
     if not isinstance(read, bytes):
-        return "taken"
+        return _PageCopy(page=page, location=location, target="taken")
     if hashlib.sha256(read).hexdigest() == _head_sha256(session=session, page=page):
-        return "copied"
-    return "earlier" if _written_by_cowork(session=session, page=page, body=read, any_version=True) else "taken"
+        return _PageCopy(page=page, location=location, target="copied")
+    if _written_by_cowork(session=session, page=page, body=read, any_version=True):
+        return _PageCopy(page=page, location=location, target="earlier", earlier=read)
+    return _PageCopy(page=page, location=location, target="taken")
 
 
-def _remove_copy(*, location: PageLocation) -> None:
-    """Unlink a file a copy made, through its folder, following no link."""
+class _CopyWrite(NamedTuple):
+    """A file a copy wrote in a new Library folder."""
+
+    location: PageLocation
+    #: The page's head, which the copy wrote.
+    head: bytes
+    #: The earlier stored version the file held before the copy replaced it, or None for a file the copy made.
+    replaced: bytes | None
+
+
+def _put_back(*, write: _CopyWrite) -> None:
+    """Undo one file a copy wrote, while it still holds the head the copy
+    wrote, read again right before the unlink or the rename: remove a file
+    the copy made, and put back the earlier version a file held before the
+    copy replaced it, through the same temporary-file rename a publish
+    writes with. A file the person changed since stays as it is, and so does
+    one that can't be written; each logs a warning."""
+    def still_the_copys() -> None:
+        if _read_page_file(location=write.location) != write.head:
+            raise FileExistsError(errno.EEXIST, "The file changed after the copy wrote it")
+
     try:
-        with _page_folder(folder=location.folder, create=False) as folder:
-            dir_unlink(folder, location.name)
+        if write.replaced is None:
+            with _page_folder(folder=write.location.folder, create=False) as folder:
+                still_the_copys()
+                dir_unlink(folder, write.location.name)
+        else:
+            _publish_file(location=write.location, body=write.replaced, before_replace=still_the_copys)
     except FileNotFoundError:
         pass
     except OSError as error:
         logger.warning(
-            "Could not remove a file a refused Library folder copy wrote",
+            "Could not put back a file a refused Library folder copy wrote",
             extra={"event": "factory_library_copy_cleanup", "error_class": type(error).__name__},
         )
 
 
-class _PageCopy(NamedTuple):
-    """One page a copy puts in a new Library folder, and what its path there holds."""
+def _remove_made_folder(*, folder: LibraryFolder) -> None:
+    """Remove a folder a copy made on the way to a page's file, through its
+    parent and following no link, while it is empty. A folder that holds
+    anything stays, such as one where the person put a file meanwhile or
+    one that holds a file the put-back left."""
+    try:
+        with _page_folder(folder=folder._replace(names=folder.names[:-1]), create=False) as parent:
+            dir_rmdir(parent, folder.names[-1])
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            logger.warning(
+                "Could not remove a folder a refused Library folder copy made",
+                extra={"event": "factory_library_copy_cleanup", "error_class": type(error).__name__},
+            )
 
-    page: LibraryPageRow
-    location: PageLocation
-    target: _CopyTarget
+
+class FolderCopy(NamedTuple):
+    """What ``copy_pages_into_folder_in_transaction`` wrote in a new Library folder."""
+
+    #: How many files it wrote.
+    count: int
+    #: Each file it wrote, in the order it wrote them.
+    writes: tuple[_CopyWrite, ...]
+    #: Each folder it made, or set out to make, on the way to a page's file.
+    folders: tuple[LibraryFolder, ...] = ()
+
+    def put_back(self) -> None:
+        """Leave the folder as the copy found it, for a Save whose write
+        fails after the copy: undo each file it wrote (``_put_back``), then
+        remove each folder it made while it is empty, the deepest first
+        (``_remove_made_folder``)."""
+        for write in reversed(self.writes):
+            _put_back(write=write)
+        for folder in sorted(self.folders, key=lambda made: len(made.names), reverse=True):
+            _remove_made_folder(folder=folder)
 
 
 def _keep_store_file_edit(*, session: Session, store: Path, page: LibraryPageRow, at: datetime) -> None:
@@ -2176,17 +2258,19 @@ def _keep_store_file_edit(*, session: Session, store: Path, page: LibraryPageRow
 
 def copy_pages_into_folder_in_transaction(
     *, session: Session, project_id: str, folder: Path, store: Path, at: datetime,
-) -> int:
+) -> FolderCopy:
     """Copy the head of each of the project's pages into ``folder``, the
     project's new Library folder, at the page's own path, in the caller's
-    write. Returns how many files it wrote. ``store`` is the store's Library
-    folder, where the project's pages' files are until the copy.
+    write. Returns what it wrote, which the caller puts back
+    (``FolderCopy.put_back``) when its write fails after the copy. ``store``
+    is the store's Library folder, where the project's pages' files are
+    until the copy.
 
     Every page of the project counts: each kind, ``note`` and ``resume``
     among them, and the pages in the Trash. First each page's file in the
     store keeps an edit no check has kept yet as a version
     (``_keep_store_file_edit``), so the copy writes it. Each target is then
-    checked before anything is written (``_copy_target``). A regular file
+    checked before anything is written (``_page_copy``). A regular file
     that already holds the page's head counts as copied. One that holds an
     earlier stored version of the same page is an earlier copy of the page,
     cut short by a crash, a quit or a failed commit, or left from before a
@@ -2202,11 +2286,16 @@ def copy_pages_into_folder_in_transaction(
     while a read right before the rename finds it still holding a stored
     version (``_still_written_by_cowork``). Only folders below ``folder``
     are made. A name that appears or a file that changes meanwhile refuses
-    the same way, after every file this call made is removed, and an
-    earlier copy it replaced keeps the head. Each page's pending marker
-    clears, since its file in the new folder holds its head. Pages keep
-    their paths and versions, and their files in the store's Library folder
-    stay where they are.
+    the same way. A refused copy leaves the folder as it found it: each file
+    it made is removed, and each earlier copy it replaced gets back the
+    earlier version it held, which a rollback keeps, each only while it
+    still holds the head the copy wrote (``_put_back``), and each folder it
+    made on the way goes while it is empty (``_remove_made_folder``). So a
+    head the transaction kept from a store file's edit, which a rollback
+    drops, never stays in the folder. Each page's pending marker clears,
+    since its file in the new folder holds its head. Pages keep their paths
+    and versions, and their files in the store's Library folder stay where
+    they are.
     """
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
@@ -2215,30 +2304,31 @@ def copy_pages_into_folder_in_transaction(
         _keep_store_file_edit(session=session, store=store, page=page, at=at)
     copies = []
     for page in pages:
-        location = folder_page_location(folder=folder, path=page.path)
-        target = _copy_target(session=session, location=location, page=page)
-        if target == "taken":
+        copy = _page_copy(session=session, location=folder_page_location(folder=folder, path=page.path), page=page)
+        if copy.target == "taken":
             raise LibraryError("library_folder_file_exists", path=page.path)
-        copies.append(_PageCopy(page=page, location=location, target=target))
-    made: list[PageLocation] = []
+        copies.append(copy)
+    writes: list[_CopyWrite] = []
+    folders: list[LibraryFolder] = []
     current: LibraryPageRow | None = None
     try:
         for copy in copies:
             if copy.target == "copied":
                 continue
             current = copy.page
+            # Before the publish that makes them, so a publish that fails after its folders still has them removed.
+            folders.extend(made for made in copy.missing if made not in folders)
             absent = copy.target == "absent"
+            head = _head_body(session=session, page=copy.page)
             _publish_file(
-                location=copy.location, body=_head_body(session=session, page=copy.page), create_only=absent,
+                location=copy.location, body=head, create_only=absent,
                 before_replace=None if absent else _still_written_by_cowork(
                     session=session, location=copy.location, page=copy.page, any_version=True,
                 ),
             )
-            if absent:
-                made.append(copy.location)
+            writes.append(_CopyWrite(location=copy.location, head=head, replaced=copy.earlier))
     except BaseException as error:
-        for location in made:
-            _remove_copy(location=location)
+        FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders)).put_back()
         if current is not None and isinstance(error, OSError) and error.errno in (
             errno.EEXIST, errno.ENOTDIR, errno.ELOOP,
         ):
@@ -2248,4 +2338,4 @@ def copy_pages_into_folder_in_transaction(
         # Its file in the new folder holds its head.
         copy.page.pending_version = None
         session.add(copy.page)
-    return sum(copy.target != "copied" for copy in copies)
+    return FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders))

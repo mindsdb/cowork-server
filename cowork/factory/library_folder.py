@@ -42,6 +42,7 @@ from cowork.factory.contract import (
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.findings_section import _closes, _fence_marker, page_lines
 from cowork.factory.library import (
+    FolderCopy,
     LibraryError,
     PageLocationError,
     _own_folder,
@@ -670,7 +671,9 @@ def save_library_folder(
     copies each earlier page's head into the folder
     (``copy_pages_into_folder_in_transaction``), after it keeps any edit in
     the page's file in the store as a version, in the same transaction, so a
-    refused copy saves nothing. A folder that went away before the copy
+    refused copy saves nothing. A Save refused at the copy, or whose write
+    fails after it, leaves the folder as it found it
+    (``FolderCopy.put_back``). A folder that went away before the copy
     refuses ``library_folder_not_found``, and one the copy may not write in
     ``library_folder_unwritable``. Raises ``LibraryFolderProjectNotFound``
     for an unknown project.
@@ -687,42 +690,50 @@ def save_library_folder(
         return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
     _refuse_too_large(walk=walk_library_folder(folder=folder), page_keys=page_keys)
     at = datetime.now(UTC)
-    with write_transaction(db_uri=db_uri) as session:
-        _project(session=session, project_id=project_id)
-        saved = _saved_setting(session=session, project_id=project_id, folder=folder)
-        if saved is not None:
-            # A Save of the same folder landed while this one walked it.
-            return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
-        _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder)
-        # The folder, or a folder above it, may have become a link since the
-        # check: the write check and the copy then write nothing.
-        if _picked_folder(picked=str(folder)) != folder:
-            raise LibraryFolderError(code="library_folder_not_found")
-        _refuse_unwritable(folder=folder)
-        session.add(FactoryProjectLibraryFolder(
-            project_id=project_id, owner_user_id=owner_user_id, folder=str(folder), saved_at=at,
-        ))
-        session.flush()
-        try:
-            copied = copy_pages_into_folder_in_transaction(
-                session=session, project_id=str(project_id), folder=folder, store=store_library_folder(db_uri=db_uri),
-                at=at,
-            )
-        except LibraryError as error:
-            path = str(error.details.get("path"))
-            if error.code == "library_folder_file_exists":
-                raise LibraryFolderError(code="library_folder_file_exists", path=path) from error
-            if error.code == "library_folder_page_file_unkept":
-                raise LibraryFolderError(code="library_folder_page_file_unkept", path=path) from error
-            raise
-        except OSError as error:
-            refusal = _folder_refusal(error=error, writing=True)
-            if refusal is None:
+    copy: FolderCopy | None = None
+    try:
+        with write_transaction(db_uri=db_uri) as session:
+            _project(session=session, project_id=project_id)
+            saved = _saved_setting(session=session, project_id=project_id, folder=folder)
+            if saved is not None:
+                # A Save of the same folder landed while this one walked it.
+                return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
+            _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder)
+            # The folder, or a folder above it, may have become a link since the
+            # check: the write check and the copy then write nothing.
+            if _picked_folder(picked=str(folder)) != folder:
+                raise LibraryFolderError(code="library_folder_not_found")
+            _refuse_unwritable(folder=folder)
+            session.add(FactoryProjectLibraryFolder(
+                project_id=project_id, owner_user_id=owner_user_id, folder=str(folder), saved_at=at,
+            ))
+            session.flush()
+            try:
+                copy = copy_pages_into_folder_in_transaction(
+                    session=session, project_id=str(project_id), folder=folder,
+                    store=store_library_folder(db_uri=db_uri), at=at,
+                )
+            except LibraryError as error:
+                path = str(error.details.get("path"))
+                if error.code == "library_folder_file_exists":
+                    raise LibraryFolderError(code="library_folder_file_exists", path=path) from error
+                if error.code == "library_folder_page_file_unkept":
+                    raise LibraryFolderError(code="library_folder_page_file_unkept", path=path) from error
                 raise
-            raise refusal from error
+            except OSError as error:
+                refusal = _folder_refusal(error=error, writing=True)
+                if refusal is None:
+                    raise
+                raise refusal from error
+    except BaseException:
+        if copy is not None:
+            # The write that holds the copy failed after the copy wrote the
+            # folder, so the folder goes back as the Save found it.
+            copy.put_back()
+        raise
     logger.info(
         "Saved a project's Library folder",
-        extra={"event": "factory_library_folder_saved", "project_id": str(project_id), "count": copied},
+        extra={"event": "factory_library_folder_saved", "project_id": str(project_id), "count": copy.count},
     )
     # Every page of the project now has its file in the new folder.
     refresh_watch_targets(db_uri=db_uri)

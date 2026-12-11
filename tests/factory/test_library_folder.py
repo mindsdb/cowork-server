@@ -6,16 +6,20 @@ import asyncio
 import errno
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select
 
 from cowork import app_secret, server
@@ -1265,8 +1269,8 @@ def test_a_folder_on_a_read_only_volume_is_refused(
 
     assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_unwritable"}})
     assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] is None
-    # A refused copy removes every file it wrote.
-    assert [path for path, body in _tree(folder=notes).items() if body is not None] == []
+    # A refused copy removes every file it wrote, and the folder it made for it.
+    assert _tree(folder=notes) == {}
 
 
 # --- The earlier pages' files in the store -----------------------------------
@@ -1297,6 +1301,117 @@ def test_a_save_keeps_an_edit_no_check_has_kept_yet_and_copies_it(
     assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "user", OWNER), (2, "external", None)]
     detail = library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
     assert (detail.body_markdown, detail.file_state) == (edited.decode(), "ok")
+
+
+class _EarlierCopy(NamedTuple):
+    """A page whose earlier copy sits in the folder at version 1 while its head is version 2, and whose file in
+    the store holds an edit no check has kept yet; a page the Save copies next, whose file it makes; and a last
+    page it copies after both."""
+
+    first: str
+    first_path: str
+    made_path: str
+    second_path: str
+    store_edit: bytes
+
+
+def _an_earlier_copy_and_a_store_edit(*, factory_home, project_id: str, notes: Path) -> _EarlierCopy:
+    db_uri = factory_home.db_uri
+    first = _store_page(db_uri=db_uri, project_id=project_id, kind="findings", body=b"# Finding\n")
+    made = _store_page(db_uri=db_uri, project_id=project_id, kind="note", body=b"# Note\n")
+    second = _store_page(db_uri=db_uri, project_id=project_id, kind="plan", body=b"# Plan\n")
+    first_path = _row(db_uri=db_uri, page_id=first).path
+    # A Save from before a rollback left the finding's version 1 in the folder, and the page changed since.
+    _put(folder=notes, path=first_path, body=b"# Finding\n")
+    _save_page(db_uri=db_uri, page_id=first, body=b"# Finding\n\nVersion 2.\n")
+    store_edit = b"# Finding\n\nThe person's edit in the store's file.\n"
+    _store_file(factory_home=factory_home, project_id=project_id, page_id=first).write_bytes(store_edit)
+    return _EarlierCopy(
+        first=first, first_path=first_path, made_path=_row(db_uri=db_uri, page_id=made).path,
+        second_path=_row(db_uri=db_uri, page_id=second).path, store_edit=store_edit,
+    )
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "the-person-edits-the-replaced-copy"])
+def test_a_refused_save_puts_back_the_earlier_copy_it_replaced_with_an_edit_it_kept_from_the_store(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch, meanwhile,
+):
+    """A Save keeps an edit in a page's store file as a version in its own write, and the copy replaces the
+    page's earlier copy in the folder with that head. When the Save then refuses, the rollback drops the version,
+    so the copy puts the earlier copy's version 1 back and removes the file it made, each read again right
+    before, and the folder it made for that file, and the folder holds only what it held: the person edits the
+    store's file again, and the next Save replaces the earlier copy once more rather than refusing on it. A file
+    the person changed after the copy wrote it stays as they left it, with its folder."""
+    project_id = factory_work_item_project
+    scene = _an_earlier_copy_and_a_store_edit(factory_home=factory_home, project_id=project_id, notes=notes)
+    write = library.dir_atomic_write
+    theirs = b"# Finding\n\nThe person's own line in the folder.\n"
+
+    def raced(pinned, name, **options):
+        if name == Path(scene.second_path).name:
+            # The person's editor saves a file at the plan's path while the Save copies, after the finding's copy.
+            _put(folder=notes, path=scene.second_path, body=b"# My plan\n")
+            if meanwhile != "nothing":
+                (notes / scene.first_path).write_bytes(theirs)
+                (notes / scene.made_path).write_bytes(theirs)
+        write(pinned, name, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library, "dir_atomic_write", raced)
+        refused = _save(folder_api, project_id=project_id, folder=notes)
+
+    assert (refused.status_code, refused.json()) == (
+        409, {"detail": {"error": "library_folder_file_exists", "path": scene.second_path}},
+    )
+    files = (
+        {scene.first_path: b"# Finding\n", scene.second_path: b"# My plan\n"} if meanwhile == "nothing" else
+        {scene.first_path: theirs, scene.made_path: theirs, scene.second_path: b"# My plan\n"}
+    )
+    assert _tree(folder=notes) == {**{path: None for path in _folders(files)}, **files}
+    assert [version for version, *_ in _versions(factory_home=factory_home, page_id=scene.first)] == [1, 2]
+    assert folder_api.get(_path(project_id=project_id)).json()["folder"] is None
+    if meanwhile != "nothing":
+        return
+
+    edited_again = b"# Finding\n\nThe person's second edit in the store's file.\n"
+    _store_file(factory_home=factory_home, project_id=project_id, page_id=scene.first).write_bytes(edited_again)
+    (notes / scene.second_path).rename(notes / "my-plan.md")
+    saved = _save(folder_api, project_id=project_id, folder=notes)
+
+    assert saved.status_code == 200, saved.text
+    assert (notes / scene.first_path).read_bytes() == edited_again
+    assert [version for version, *_ in _versions(factory_home=factory_home, page_id=scene.first)] == [1, 2, 3]
+
+
+def test_a_save_whose_write_fails_after_the_copy_leaves_the_folder_as_it_found_it(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """The copy writes the folder inside the Save's write, and a commit that fails, as on a full disk, rolls the
+    write back: each file the copy made goes with the folder it made for it, the person's own empty folder that
+    it wrote a file in stays, and the earlier copy it replaced gets its version 1 back."""
+    project_id = factory_work_item_project
+    scene = _an_earlier_copy_and_a_store_edit(factory_home=factory_home, project_id=project_id, notes=notes)
+    theirs = notes / Path(scene.second_path).parent
+    theirs.mkdir()
+    real = library_folder.copy_pages_into_folder_in_transaction
+
+    def then_the_commit_fails(*, session, **options):
+        copied = real(session=session, **options)
+
+        def full(_session):
+            raise OperationalError("COMMIT", {}, sqlite3.OperationalError("database or disk is full"))
+
+        event.listen(session, "before_commit", full)
+        return copied
+
+    monkeypatch.setattr(library_folder, "copy_pages_into_folder_in_transaction", then_the_commit_fails)
+    with pytest.raises(OperationalError):
+        _save(folder_api, project_id=project_id, folder=notes)
+
+    files = {scene.first_path: b"# Finding\n"}
+    assert _tree(folder=notes) == {**{path: None for path in _folders(files)}, theirs.name: None, **files}
+    assert [version for version, *_ in _versions(factory_home=factory_home, page_id=scene.first)] == [1, 2]
+    assert folder_api.get(_path(project_id=project_id)).json()["folder"] is None
 
 
 @pytest.mark.parametrize("held", [
