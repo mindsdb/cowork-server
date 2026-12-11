@@ -11,6 +11,7 @@ from typing import Any
 from cowork.factory.input_contracts import EngineSubmission
 from cowork.factory.engine_branch_use import engine_workspace_use
 from cowork.factory.prompt_origins import save_engine_input
+from cowork.factory.project_extra_folders import ExtraFolderUnavailable
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
 from cowork.coding.engines.base import (
@@ -282,8 +283,12 @@ class TurnExecutor:
                         # final teardown fallback.
                         pass
             finally:
+                failure = (
+                    exc.failure() if isinstance(exc, ExtraFolderUnavailable)
+                    else classify_engine_failure(str(exc), credentials, model)
+                )
                 with self._state_lock:
-                    self._record_failure(session_id, classify_engine_failure(str(exc), credentials, model))
+                    self._record_failure(session_id, failure)
                     self._running.pop(session_id, None)
                     reservation_released = True
         finally:
