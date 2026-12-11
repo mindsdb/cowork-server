@@ -42,9 +42,10 @@ def memory_change_base(*, session: Session, external: MemorySlotVersion) -> Memo
     latest_save = session.exec(select(MemorySlotVersion).where(
         MemorySlotVersion.project_key == key, MemorySlotVersion.slot == slot,
         MemorySlotVersion.version < external.version,
-        MemorySlotVersion.actor["kind"].as_string() == "user",
-        # A card's decision, or a standard's save, which no card carries. A save records its source: the imported
-        # file's name, or ``standards.EDITED_SOURCE_NAME`` for text typed in Cowork. NULL is an outside edit.
+        MemorySlotVersion.actor["kind"].as_string().in_(("user", "agent")),
+        # A card's decision, an Autopilot save, which names its own change as its card, or a standard's save, which no
+        # card carries. A standard's save records its source: the imported file's name, or
+        # ``standards.EDITED_SOURCE_NAME`` for text typed in Cowork. NULL is an outside edit.
         col(MemorySlotVersion.ask_id).is_not(None) | col(MemorySlotVersion.source_name).is_not(None),
         col(MemorySlotVersion.publish_from).is_(None), ~superseded,
     ).order_by(col(MemorySlotVersion.version).desc()).limit(1)).first()

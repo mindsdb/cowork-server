@@ -273,19 +273,28 @@ def refresh_fact_date(*, session: Session, key: str, text: str, at: datetime) ->
         session.add(source)
 
 
-def save_fact_source(*, session: Session, ask: AskRow, key: str, item: RuleItem, at: datetime) -> None:
-    """Keep where a fact the user saved came from, with a copy of its evidence event when that event remains."""
+def save_fact_source(*, session: Session, key: str, item: RuleItem, saved_by: Literal["card", "automatically"],
+                     session_id: str | None, work_item_id: str | None, harness: str | None, at: datetime) -> None:
+    """Keep where a saved fact, or a project lesson Autopilot saved, came from. A fact keeps a copy of its evidence
+    event when that event remains."""
     event = session.get(FactoryEventRow, item.evidence_seq) if item.evidence_seq is not None else None
-    if event is not None and (event.session_id != ask.session_id or event.kind != "tool.used"):
+    if event is not None and (event.session_id != session_id or event.kind != "tool.used"):
         event = None
-    agent = session.get(FactorySessionRow, ask.session_id) if ask.session_id else None
+    agent = session.get(FactorySessionRow, session_id) if session_id else None
     data = ToolUsedData.model_validate(event.data) if event is not None else None
+    if event is not None:
+        source = event.source
+    elif item.scope == "repository":
+        source = NATIVE_SOURCES.get(harness or "")
+    else:
+        # A lesson cites no command.
+        source = None
     session.merge(MemorySource(
-        project_key=key, text_hash=fact_id(item.text), saved_by="card",
+        project_key=key, text_hash=fact_id(item.text), saved_by=saved_by,
         agent=agent.projection.get("name") if agent is not None else None,
-        work_item_id=ask.work_item_id, session_id=ask.session_id, at=at, command=item.command,
+        work_item_id=work_item_id, session_id=session_id, at=at, command=item.command,
         tool_use_id=data.tool_use_id if data is not None else None,
-        source=event.source if event is not None else NATIVE_SOURCES.get(ask.harness or ""),
+        source=source,
         # The fields that prove the run. Memories never shows the output, so the copy keeps none past a records
         # delete.
         evidence=data.model_dump(mode="json", exclude={"output"}) if data is not None else None,
