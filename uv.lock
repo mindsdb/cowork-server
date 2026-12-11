@@ -142,8 +142,8 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.10.1rc4.dev23+ga7a2aeeb5"
-source = { git = "https://github.com/mindsdb/anton?branch=feat%2FENG-4315-v2#a7a2aeeb518a6cc6723f7abf9a8682574c84699d" }
+version = "2.26.12.10.1rc4.dev24+gf58af882d"
+source = { git = "https://github.com/mindsdb/anton?branch=feat%2FENG-4315-v2#f58af882d9ff9d151a3cccfb2574b231ae66e325" }
 dependencies = [
     { name = "anthropic" },
     { name = "anyio" },
