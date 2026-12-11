@@ -199,8 +199,8 @@ LibraryFolderRefusal = Literal[
     # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files, counting the earlier
     # pages a Save copies into it. The refusal carries that limit as ``limit``.
     "library_folder_too_large",
-    # The picked folder already holds a different file at an earlier page's path, which the refusal names
-    # as ``path``.
+    # An earlier page's path in the picked folder holds something other than a version of that page: another
+    # file, a part-written one, a link or a folder. The refusal names that path as ``path``.
     "library_folder_file_exists",
     # The project already has another Library folder, which can't be changed or cleared. A Save of the
     # folder it has answers that setting instead.

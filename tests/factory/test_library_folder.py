@@ -47,7 +47,9 @@ from cowork.services.project_repositories import ProjectResourceConflictError, P
 from cowork.services.projects import ProjectService
 from tests._launch_handoff import PROOF, TOKEN
 from tests.factory.conftest import FactoryHome
-from tests.factory.test_library_project_folder import OWNER, _identity, _put, _row, _store_page, _versions
+from tests.factory.test_library_project_folder import (
+    OWNER, _identity, _put, _row, _save as _save_page, _store_page, _versions,
+)
 from tests.test_router_probe_lifespan import boot  # noqa: F401  (a fixture)
 
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links and permission bits on POSIX")
@@ -919,6 +921,25 @@ def test_a_folder_that_holds_a_different_file_at_an_earlier_pages_path_is_refuse
     assert _tree(folder=notes) == before
     assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] is None
     assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == [path]
+
+
+def test_the_same_save_again_after_its_copy_was_cut_short_and_the_page_changed_saves_the_head(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A Save whose copy wrote a page's file and then stopped before its commit, by a crash, a quit or a failed
+    commit, left the page's head of its day in the folder. The page then gets a new version, and the person tries
+    the same Save again: it saves the folder, and the page's file holds the head."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project, body=b"# v1\n")
+    path = _row(db_uri=db_uri, page_id=page_id).path
+    _put(folder=notes, path=path, body=b"# v1\n")
+    _save_page(db_uri=db_uri, page_id=page_id, body=b"# v2\n")
+
+    response = _save(folder_api, project_id=project, folder=notes)
+
+    assert (response.status_code, response.json()["folder"]) == (200, _real(notes))
+    assert (notes / path).read_bytes() == b"# v2\n"
+    assert sorted(_pages(db_uri=db_uri, project_id=project)) == [path]
 
 
 def test_a_save_copies_the_earlier_pages_and_does_not_list_them_again(

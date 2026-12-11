@@ -639,28 +639,36 @@ def _head_actor(*, session: Session, page: LibraryPageRow) -> PageActor:
     return PageActor.model_validate(actor)
 
 
-def _written_by_cowork(*, session: Session, page: LibraryPageRow, body: bytes) -> bool:
+def _written_by_cowork(*, session: Session, page: LibraryPageRow, body: bytes, any_version: bool = False) -> bool:
     """Whether the page's file holds a body Cowork wrote there.
 
     With no pending write, that is the head's body. While a pending write
     waits, a crash between its commit and its rename leaves the file holding
-    an earlier version's body, so any stored version of the page counts.
+    an earlier version's body, so any stored version of the page counts. So
+    does it with ``any_version``, for the file at the page's path in a new
+    Library folder, where an earlier copy of the page, cut short or from
+    before a rollback, left the head of its day.
     """
     digest = hashlib.sha256(body).hexdigest()
-    if page.pending_version is None:
+    if page.pending_version is None and not any_version:
         return digest == _head_sha256(session=session, page=page)
     stored = select(PageVersionRow.version).where(PageVersionRow.page_id == page.page_id, PageVersionRow.sha256 == digest)
     return session.exec(stored.limit(1)).first() is not None
 
 
-def _still_written_by_cowork(*, session: Session, location: PageLocation, page: LibraryPageRow) -> Callable[[], None]:
+def _still_written_by_cowork(
+    *, session: Session, location: PageLocation, page: LibraryPageRow, any_version: bool = False,
+) -> Callable[[], None]:
     """A ``before_replace`` for a publish over a file the check found
     holding a body Cowork wrote: read the file again right before the rename,
-    and raise ``FileExistsError`` unless it still holds one, so an editor's
-    save that lands after the check stays where it is."""
+    and raise ``FileExistsError`` unless it still holds one
+    (``_written_by_cowork``), so an editor's save that lands after the check
+    stays where it is."""
     def check() -> None:
         read = _read_page_file(location=location)
-        if not isinstance(read, bytes) or not _written_by_cowork(session=session, page=page, body=read):
+        if not isinstance(read, bytes) or not _written_by_cowork(
+            session=session, page=page, body=read, any_version=any_version,
+        ):
             raise FileExistsError(errno.EEXIST, "The Library page's file changed before its publish")
 
     return check
@@ -2069,15 +2077,17 @@ def record_unlisted_file_in_transaction(*, session: Session, page: LibraryPageRo
     session.merge(LibraryUnlistedFile(project_id=page.project_id, path_key=page.path_key, path=page.path, unlisted_at=at))
 
 
-_CopyTarget = Literal["absent", "copied", "taken"]
+_CopyTarget = Literal["absent", "copied", "earlier", "taken"]
 
 
-def _copy_target(*, location: PageLocation, sha256: str) -> _CopyTarget:
+def _copy_target(*, session: Session, location: PageLocation, page: LibraryPageRow) -> _CopyTarget:
     """What a page's path in a new Library folder holds, opening every folder
     on the way without following a link: nothing (``absent``), a regular file
-    that holds the page's head (``copied``), or anything else (``taken``),
-    such as a different file, a link, a folder, or a file or a link where the
-    path needs a folder."""
+    that holds the page's head (``copied``), one that holds an earlier stored
+    version of the same page (``earlier``), as a copy cut short or one from
+    before a rollback leaves it, or anything else (``taken``), such as a
+    different file, a part-written one, a link, a folder, or a file or a link
+    where the path needs a folder."""
     try:
         with _page_folder(folder=location.folder, create=False):
             pass
@@ -2094,13 +2104,15 @@ def _copy_target(*, location: PageLocation, sha256: str) -> _CopyTarget:
     )
     if read == "missing":
         return "absent"
-    if isinstance(read, bytes) and hashlib.sha256(read).hexdigest() == sha256:
+    if not isinstance(read, bytes):
+        return "taken"
+    if hashlib.sha256(read).hexdigest() == _head_sha256(session=session, page=page):
         return "copied"
-    return "taken"
+    return "earlier" if _written_by_cowork(session=session, page=page, body=read, any_version=True) else "taken"
 
 
 def _remove_copy(*, location: PageLocation) -> None:
-    """Unlink a file a copy wrote, through its folder, following no link."""
+    """Unlink a file a copy made, through its folder, following no link."""
     try:
         with _page_folder(folder=location.folder, create=False) as folder:
             dir_unlink(folder, location.name)
@@ -2114,11 +2126,11 @@ def _remove_copy(*, location: PageLocation) -> None:
 
 
 class _PageCopy(NamedTuple):
-    """One page a copy puts in a new Library folder, and whether its file needs writing."""
+    """One page a copy puts in a new Library folder, and what its path there holds."""
 
     page: LibraryPageRow
     location: PageLocation
-    write: bool
+    target: _CopyTarget
 
 
 def _keep_store_file_edit(*, session: Session, store: Path, page: LibraryPageRow, at: datetime) -> None:
@@ -2155,16 +2167,26 @@ def copy_pages_into_folder_in_transaction(
     store keeps an edit no check has kept yet as a version
     (``_keep_store_file_edit``), so the copy writes it. Each target is then
     checked before anything is written (``_copy_target``). A regular file
-    that already holds the page's head counts as copied, which finishes a
-    copy a crash cut short. Anything else there refuses with
+    that already holds the page's head counts as copied. One that holds an
+    earlier stored version of the same page is an earlier copy of the page,
+    cut short by a crash, a quit or a failed commit, or left from before a
+    rollback, and the head replaces it. Its bytes are in the page's
+    versions, so the replace loses nothing. Anything else there refuses with
     ``LibraryError("library_folder_file_exists", path=...)``, naming the
-    page's path, and nothing is written. Each head is then written only
-    where no name is (``dir_atomic_write`` with ``create_only``), and only
-    folders below ``folder`` are made. A name that appears meanwhile refuses
-    the same way, after every file this call wrote is removed. Each page's
-    pending marker clears, since its file in the new folder holds its head.
-    Pages keep their paths and versions, and their files in the store's
-    Library folder stay where they are.
+    page's path, and nothing is written. A part-written file, as a crash
+    inside the write on a volume with no exclusive publish leaves it
+    (``dir_create_exclusively``), holds no stored version, so it refuses
+    too: nothing on disk tells it from a person's file. Each head is then
+    written through ``_publish_file``, only where no name is
+    (``create_only``) for an absent file, and over an earlier copy only
+    while a read right before the rename finds it still holding a stored
+    version (``_still_written_by_cowork``). Only folders below ``folder``
+    are made. A name that appears or a file that changes meanwhile refuses
+    the same way, after every file this call made is removed, and an
+    earlier copy it replaced keeps the head. Each page's pending marker
+    clears, since its file in the new folder holds its head. Pages keep
+    their paths and versions, and their files in the store's Library folder
+    stay where they are.
     """
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
@@ -2174,25 +2196,28 @@ def copy_pages_into_folder_in_transaction(
     copies = []
     for page in pages:
         location = folder_page_location(folder=folder, path=page.path)
-        target = _copy_target(location=location, sha256=_head_sha256(session=session, page=page))
+        target = _copy_target(session=session, location=location, page=page)
         if target == "taken":
             raise LibraryError("library_folder_file_exists", path=page.path)
-        copies.append(_PageCopy(page=page, location=location, write=target == "absent"))
-    written: list[PageLocation] = []
+        copies.append(_PageCopy(page=page, location=location, target=target))
+    made: list[PageLocation] = []
     current: LibraryPageRow | None = None
     try:
         for copy in copies:
-            if not copy.write:
+            if copy.target == "copied":
                 continue
             current = copy.page
-            with _page_folder(folder=copy.location.folder, create=True) as pinned:
-                dir_atomic_write(
-                    pinned, copy.location.name, content=_head_body(session=session, page=copy.page),
-                    mode=_NEW_FOLDER_FILE_MODE, create_only=True,
-                )
-            written.append(copy.location)
+            absent = copy.target == "absent"
+            _publish_file(
+                location=copy.location, body=_head_body(session=session, page=copy.page), create_only=absent,
+                before_replace=None if absent else _still_written_by_cowork(
+                    session=session, location=copy.location, page=copy.page, any_version=True,
+                ),
+            )
+            if absent:
+                made.append(copy.location)
     except BaseException as error:
-        for location in written:
+        for location in made:
             _remove_copy(location=location)
         if current is not None and isinstance(error, OSError) and error.errno in (
             errno.EEXIST, errno.ENOTDIR, errno.ELOOP,
@@ -2203,4 +2228,4 @@ def copy_pages_into_folder_in_transaction(
         # Its file in the new folder holds its head.
         copy.page.pending_version = None
         session.add(copy.page)
-    return len(written)
+    return sum(copy.target != "copied" for copy in copies)

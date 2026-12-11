@@ -505,6 +505,83 @@ def test_a_file_that_appears_while_the_copy_writes_refuses_it_and_removes_what_i
     assert [path for path, body in _tree(folder=folder).items() if body is not None] == [second]
 
 
+def _path_of(*, earlier_pages: dict[str, bytes], kind: str) -> str:
+    return next(path for path in earlier_pages if path.startswith(f"{kind}/"))
+
+
+def test_the_copy_brings_an_earlier_copy_of_a_page_up_to_its_head(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path,
+):
+    """A copy that a crash, a quit or a failed commit cut short, or one from before a rollback, left each page's
+    head of its day at the page's path, and the pages changed since. The next copy replaces each with the head,
+    keeping the file's permission bits, as a publish does."""
+    folder = tmp_path / "notes"
+    finding = _put(folder=folder, path=_path_of(earlier_pages=earlier_pages, kind="findings"), body=b"finding v1")
+    plan = _put(folder=folder, path=_path_of(earlier_pages=earlier_pages, kind="plan"), body=b"plan v1")
+    if os.name == "posix":
+        finding.chmod(0o640)
+
+    copied = _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert copied == len(earlier_pages)
+    assert {path: (folder / path).read_bytes() for path in earlier_pages} == earlier_pages
+    assert (finding.read_bytes(), plan.read_bytes()) == (b"finding v2", b"plan v2")
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE pending_version IS NOT NULL") == [(0,)]
+    if os.name == "posix":
+        assert stat.S_IMODE(finding.stat().st_mode) == 0o640
+
+
+def test_an_earlier_copy_the_person_changes_before_its_rename_stays_and_refuses_the_copy(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path, monkeypatch,
+):
+    """The copy reads an earlier copy again right before its rename, so a save the person's editor makes after
+    the check stays, and the copy refuses with the page's path. The files the copy made are removed, and an
+    earlier copy it already replaced keeps the head."""
+    folder = tmp_path / "notes"
+    finding_path = _path_of(earlier_pages=earlier_pages, kind="findings")
+    plan_path = _path_of(earlier_pages=earlier_pages, kind="plan")
+    _put(folder=folder, path=finding_path, body=b"finding v1")
+    plan = _put(folder=folder, path=plan_path, body=b"plan v1")
+    write = library.dir_atomic_write
+
+    def raced(pinned, name, **options):
+        if name == plan.name:
+            plan.write_bytes(b"the person's words")
+        write(pinned, name, **options)
+
+    monkeypatch.setattr(library, "dir_atomic_write", raced)
+    with pytest.raises(LibraryError) as refused:
+        _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert (refused.value.code, refused.value.details) == ("library_folder_file_exists", {"path": plan_path})
+    assert {path: body for path, body in _tree(folder=folder).items() if body is not None} == {
+        finding_path: earlier_pages[finding_path], plan_path: b"the person's words",
+    }
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param(b"plan v1", id="another-pages-version"),
+    pytest.param(b"finding v", id="part-written"),
+    pytest.param(b"", id="empty"),
+])
+def test_the_copy_refuses_a_file_that_holds_no_version_of_the_page_at_its_path_and_writes_nothing(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path, body,
+):
+    """Only a file that holds a version of the page at that page's path counts as an earlier copy. A part-written
+    file, as a crash inside an exclusive create on exFAT leaves it, holds none, and nothing on disk tells it from a
+    file the person started, so it refuses, as another page's version there does."""
+    folder = tmp_path / "notes"
+    path = _path_of(earlier_pages=earlier_pages, kind="findings")
+    _put(folder=folder, path=path, body=body)
+    before = _tree(folder=folder)
+
+    with pytest.raises(LibraryError) as refused:
+        _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert (refused.value.code, refused.value.details) == ("library_folder_file_exists", {"path": path})
+    assert _tree(folder=folder) == before
+
+
 def test_path_key_folds_case_and_unicode_normalization():
     assert path_key(path="Findings/Login.md") == path_key(path="findings/login.md") == "findings/login.md"
     assert path_key(path="notes/R\u00e9sum\u00e9.md") == path_key(path="notes/Re\u0301sume\u0301.md") == "notes/r\u00e9sum\u00e9.md"
