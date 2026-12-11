@@ -13,12 +13,13 @@ import threading
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO
+from typing import IO, Protocol
 
 from cowork.coding.contracts import (
     DiffFile,
     GitIdentity,
     GitState,
+    WorkspaceCleanupStatus,
     WorkspaceInspection,
     WorkspaceKind,
     WorkspaceReasonCode,
@@ -294,8 +295,20 @@ def git_timed_out(*, error: WorkspaceError) -> bool:
     return isinstance(error.__cause__, subprocess.TimeoutExpired)
 
 
+class WorkspaceRemovalQueue(Protocol):
+    root: Path
+    on_drained: Callable[[], None]
+
+    def discard(self, path: Path) -> bool: ...
+    def status(self) -> WorkspaceCleanupStatus: ...
+    def retry(self) -> WorkspaceCleanupStatus: ...
+    def wait(self, timeout: float | None = None) -> bool: ...
+
+
 class WorkspaceManager:
-    def __init__(self, root: Path, git: GitRunner | None = None) -> None:
+    def __init__(
+        self, root: Path, git: GitRunner | None = None, *, pending_removals: WorkspaceRemovalQueue | None = None,
+    ) -> None:
         self.root = root
         # Git worktrees and local folder copies share a per-task parent. Codex
         # goal turns receive only a thread-level workspace root, so this layout
@@ -306,7 +319,7 @@ class WorkspaceManager:
         self.git = git or GitRunner()
         self.local_copies = LocalCopyManager(root, self.worktrees_root)
         # Under the coding root so moving a task folder here is a same-disk rename.
-        self.pending_removals = PendingRemovals(root / "pending-removal")
+        self.pending_removals = pending_removals if pending_removals is not None else PendingRemovals(root / "pending-removal")
         self._mutation_lock = threading.RLock()
         self._refusals: dict[str, str] = {}
         self.worktrees_root.mkdir(parents=True, exist_ok=True)

@@ -51,6 +51,7 @@ from cowork.factory.work_item_branch import branch_repositories
 from cowork.factory.work_items import WorkItemNotFound, create_work_item, get_work_item, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
+from cowork.models.setting import Setting
 from cowork.models.project_repository import ProjectRepository
 from cowork.server import create_app
 from cowork.services.project_repositories import ProjectRepositoryService
@@ -1028,7 +1029,8 @@ def test_branch_revision_preserves_legacy_reader_and_guards_live_branch_folder(a
         with pytest.raises(RuntimeError, match="Remove the Factory branch worktrees"):
             move(command.downgrade, "0584b2e637c0")
         assert Path(folder["path"]).is_dir()
-        # Only an explicit cleanup authorizes an older build to take over this store.
+        # The running sidecar removes the folder against its own schema.
+        move(command.upgrade, "head")
         assert api.delete(folder["worktree_id"]).json() == {"removed": True}
         assert not Path(folder["path"]).exists()
         move(command.downgrade, "0584b2e637c0")
@@ -1868,7 +1870,7 @@ def test_worktree_ids_are_random_and_another_stores_id_is_not_found(api, tmp_pat
     entry = api.prepare(api.work_item()).json()["worktrees"][0]
     other = f"sqlite:///{tmp_path / 'other.db'}"
     engine = db_session.get_engine(other)
-    SQLModel.metadata.create_all(engine, tables=[Project.__table__, ProjectRepository.__table__])
+    SQLModel.metadata.create_all(engine, tables=[Project.__table__, ProjectRepository.__table__, Setting.__table__])
     with Session(engine) as session:
         project = Project(name="beta", path=str(tmp_path / "beta"))
         session.add(project)

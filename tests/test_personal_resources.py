@@ -114,6 +114,8 @@ def test_every_store_passed_to_a_scoped_root_has_a_resource():
 # unnoticed. Keyed by file for stability against line shifts.
 _ALLOWED_UNSCOPED_ROOT_READS: dict[str, str] = {
     "common/settings/app_settings.py": "defines the root_dir/vault_dir settings fields and their cowork_home() defaults",
+    "factory/worktree_roots.py": "opens the account's built-in Factory worktree folder for sessions recorded "
+    "in the active organization store",
     "factory/worktrees.py": "agents' worktrees under the account's factory folder; each row that names one "
     "lives in the active organization store",
     "harnesses/anton_harness/settings.py": "anton harness settings defaults under cowork_home()",
