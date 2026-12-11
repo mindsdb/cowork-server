@@ -153,7 +153,7 @@ def published_entry_exists(folder: Path, artifacts_base: Path) -> bool:
 def _route_answer(exc: urllib.error.HTTPError) -> LinkTitle:
     try:
         body = json.loads(exc.read() or b"{}")
-    except (ValueError, OSError):
+    except Exception:
         body = {}
     code = body.get("code") if isinstance(body, dict) else None
     if exc.code == 404 and code == "report_not_found":
@@ -347,14 +347,15 @@ async def sync_link_title(
         if credential is None:
             return "failed"
     handed_off = False
+    locked = False
     try:
         wait = deadline - loop.time() if lock_wait_s is None else min(lock_wait_s, deadline - loop.time())
         if not await _acquire_artifact_lock(folder, scope, timeout_s=max(0.0, wait)):
             logger.warning("Could not set the link title of %s: publish lock busy", folder)
             return "failed"
+        locked = True
         remaining = deadline - loop.time()
         if remaining <= 0:
-            await _release_lock(folder, scope)
             return "failed"
         work = asyncio.ensure_future(asyncio.to_thread(
             sync_published_title, folder, artifacts_base=folder.parent,
@@ -382,8 +383,9 @@ async def sync_link_title(
                 raise
             logger.warning("Could not set the link title of %s: timed out", folder)
             return "failed"
-        await _release_lock(folder, scope)
         return result
     finally:
+        if locked and not handed_off:
+            await _release_lock(folder, scope)
         if owns_key and credential.key is not None and not handed_off:
             await credential.key.revoke()

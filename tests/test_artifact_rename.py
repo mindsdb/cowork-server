@@ -408,3 +408,50 @@ async def test_a_first_publish_running_alongside_keeps_its_report_id(tmp_path, m
         LOCAL_SCOPE, folder, project_id=None, credential=rename.PublishCredential(api_key="k", publish_url=MINDSHUB),
     ) == "updated"
     assert titles[-1] == "rid1"
+
+
+def test_sync_survives_an_error_body_that_cannot_be_read(tmp_path, monkeypatch):
+    import http.client
+
+    class _Broken(io.BytesIO):
+        def read(self, *_a):
+            raise http.client.IncompleteRead(b"par")
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    _fake_set_title(monkeypatch, raises=urllib.error.HTTPError("u", 500, "x", {}, _Broken()))
+    assert _sync(folder, base) == "failed"
+
+
+async def test_an_exception_from_the_thread_propagates_and_frees_the_lock(tmp_path, monkeypatch):
+    from cowork.services import artifact_locks
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("boom")
+
+    _fake_set_title(monkeypatch)
+    monkeypatch.setattr(rename, "sync_published_title", boom)
+    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB)
+    with pytest.raises(RuntimeError):
+        await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=credential)
+    assert artifact_locks.acquire(base, folder.name, ttl_s=5) is True
+
+
+async def test_a_passed_credential_is_not_revoked_without_owns_key(tmp_path, monkeypatch):
+    folder, _base = _artifact(tmp_path)
+    _publish_entry(folder)
+    _fake_set_title(monkeypatch)
+    revoked = []
+
+    class _Key:
+        async def revoke(self):
+            revoked.append(True)
+
+    credential = rename.PublishCredential(api_key="k", publish_url=MINDSHUB, key=_Key())
+    assert await rename.sync_link_title(
+        LOCAL_SCOPE, folder, project_id=None, credential=credential, owns_key=False,
+    ) == "updated"
+    assert revoked == []
