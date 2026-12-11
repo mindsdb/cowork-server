@@ -165,6 +165,31 @@ def test_a_background_command_is_marked_from_its_whole_response(tool_input, resp
     assert ("background" in bounded_data(event=event)) is background
 
 
+@pytest.mark.parametrize(("response", "interrupted"), [
+    # The mark can sit past the 8 KiB the stored output keeps.
+    ({"stdout": "x" * 9000, "interrupted": True}, True),
+    ({"stdout": "ok", "interrupted": False}, False),
+    ({"stdout": "ok", "interrupted": "true"}, False),
+    ("interrupted", False),
+])
+def test_an_interrupted_command_is_marked_from_its_whole_response(response, interrupted):
+    hook = observation("PostToolUse", tool_use_id="i1", tool_name="Bash", tool_input={"command": "make test"},
+                       tool_response=response)
+    event = map_observation(hook, turn_index=1)
+    assert event.data.interrupted is interrupted
+    assert ("interrupted" in bounded_data(event=event)) is interrupted
+
+
+def test_a_command_shlex_cant_split_keeps_its_text_unless_the_redactor_finds_a_credential():
+    heredoc = "uv run python - <<'EOF'\n# Check the parser's output\nimport app\nEOF"
+    kept = map_observation(observation("PostToolUse", tool_name="Bash", tool_use_id="h1", tool_input={
+        "command": heredoc}, tool_response={"stdout": "ok"}), turn_index=1)
+    assert kept.data.input == {"command": heredoc} and json.loads(kept.data.output) == {"stdout": "ok"}
+    hidden = map_observation(observation("PostToolUse", tool_name="Bash", tool_use_id="h2", tool_input={
+        "command": "PASSWORD=example-fixture-value echo it's done"}, tool_response={"stdout": "ok"}), turn_index=1)
+    assert (hidden.data.input, hidden.data.output) == ({"command": "[redacted]"}, "[redacted]")
+
+
 @pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])
 def test_private_command_and_its_echo_are_omitted_from_tool_history(kind):
     marker = "example-fixture-value"
