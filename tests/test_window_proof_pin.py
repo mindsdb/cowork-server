@@ -182,6 +182,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
+    ("/api/v1/factory/memory/repositories", ("GET",)): (
+        "read every repository fact with the agent, work item and command each came from"),
+    ("/api/v1/factory/memory/repositories/remove", ("POST",)): (
+        "remove a repository fact that later agents read, as a new version of its file"),
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
@@ -980,8 +984,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # which writes a version as the person, adds one.
     # More time on an Anton agent's question moves the deadline Anton waits until.
     # The default and per-Project worktree folder writes add two. Saving a Project's extra folders widens what
-    # every agent of the Project can write.
-    assert len(proof_routes) <= 216, (
+    # every agent of the Project can write. Memories' repository facts list and their Remove add two.
+    assert len(proof_routes) <= 218, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
