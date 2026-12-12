@@ -282,6 +282,8 @@ jobs:
           tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
           ${NATIVE_CASE:+"$NATIVE_CASE"}
           -p scripts.pytest_inventory --test-cohort=desktop-export
+          -p scripts.pytest_liveness
+          --test-liveness-observations="$TEST_REPORT_DIR/liveness.json"
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"
 
@@ -300,5 +302,6 @@ jobs:
           path: |
             ${{ env.TEST_REPORT_DIR }}/inventory.json
             ${{ env.TEST_REPORT_DIR }}/junit.xml
+            ${{ env.TEST_REPORT_DIR }}/liveness.json
           if-no-files-found: error
           retention-days: 14
