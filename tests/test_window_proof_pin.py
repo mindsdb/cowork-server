@@ -168,6 +168,24 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/take_back", ("POST",)): (
         "return a Library tray send's notes to the tray and close the send for good on the person's behalf"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/release", ("POST",)): (
+        "move a queued Library tray send to typing, so its notes go into the writer's terminal as the person's input"
+    ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
+        "rewrite the person's words in a queued Library tray send's notes before they are typed"
+    ),
+    ("/api/v1/factory/send-records/{record_id}", ("PUT",)): (
+        "record the person's text from Chat or the coordinator's panel queued, typed or removed, and count a Send now "
+        "as the person's redirect"
+    ),
+    ("/api/v1/factory/send-records/{record_id}/taken", ("POST",)): (
+        "mark the person's returned text from Chat or the coordinator's panel taken back into a box, which drops "
+        "the only stored copy of the words"
+    ),
+    ("/api/v1/factory/queued-sends", ("GET",)): (
+        "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel, "
+        "and close as written each text a prompt already took as typed, which drops its words"
+    ),
     ("/api/v1/factory/asks/{ask_id}/answer", ("POST",)): "answer a Factory ask on the person's behalf",
     ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
         "refuse, on the person's behalf, an agent's request that the person end it"
@@ -972,6 +990,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Rule cards add the source and Undo routes and both submitted-input methods.
     # Moving a Library page to the Trash, its Restore and Restore file act for the person.
     # The Library tray's six writes act as the person.
+    # The send queue's release, notes edit, send-record write and taken mark act as the person, and its
+    # start read reads the person's queued and returned words and closes the ones a prompt took as typed.
     # The Factory's branch prefix, branch check and branch creation add three.
     # Changing or removing a kind, resetting it, and changing or removing a harness default act for the owner.
     # A Library action and its Undo each change the user's page records.
@@ -984,8 +1004,11 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # which writes a version as the person, adds one.
     # More time on an Anton agent's question moves the deadline Anton waits until.
     # The default and per-Project worktree folder writes add two. Saving a Project's extra folders widens what
-    # every agent of the Project can write. Memories' repository facts list and their Remove add two.
-    assert len(proof_routes) <= 218, (
+    # every agent of the Project can write.
+    # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
+    # that a box took back a closed record's words, which drops them.
+    # Memories' repository facts list and their Remove add two.
+    assert len(proof_routes) <= 223, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

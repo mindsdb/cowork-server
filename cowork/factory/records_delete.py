@@ -4,7 +4,9 @@ of one person's from Settings.
 A records delete removes what Factory recorded about an agent: its session
 record with its conversations, interventions, requests and turns, its
 measurement rows and rollups, its rule turns, the prompts the window
-submitted to it, and its events. It keeps the event kinds that belong to
+submitted to it, the records of the text sends desktop main queued for it,
+the user's text from Chat or the coordinator's panel (``send_records``), and
+its events. It keeps the event kinds that belong to
 records it keeps (every ``ask.*`` kind and ``KEPT_EVENT_KINDS``), and the
 tables ``KEPT_TABLES`` names, each for its reason: the agent's Agents row,
 its asks, memory, mail, pull requests, Library pages, the Library tray's
@@ -21,7 +23,11 @@ Codex's stores are rewritten without the freed bytes.
 An agent whose launch is still open, a Stopped row whose process still runs
 included, keeps its launch event and the bookkeeping ``LAUNCH_TABLES`` names,
 and gets an empty session record and run rollup from it in the same
-transaction, so it records again from its next turn. Claude Code keeps its
+transaction, so it records again from its next turn. Each of its ``queued``
+text sends stays as a record closed for good, with no text, so desktop
+main's next write of it gets ``send_record_closed`` and drops the item
+rather than type it (``send_records.close_send_records_at_records_delete``);
+the delete that finds the launch closed removes those records too. Claude Code keeps its
 conversation through a delete, so a Claude Code agent's empty record opens on
 the newest one while it holds history, and a relaunch resumes it
 (``records.reseed_session_record``). Its MindsHub read mark
@@ -159,6 +165,7 @@ from cowork.factory.start import (
     roll_back_hot_journal,
     store_schema,
 )
+from cowork.factory.send_records import close_send_records_at_records_delete
 from cowork.factory.tray_joins import close_sends_at_records_delete
 from cowork.factory.write_path import (
     ScrubFailed,
@@ -210,6 +217,10 @@ KEPT_EVENT_KINDS = frozenset({"pr.state", "ci.state", "report.written", "tray_se
 #: foreign key to the events has no ON DELETE, so they go first) and
 #: ``factory_session_records``. The record's children come before it although
 #: their foreign keys cascade, so the delete never depends on that rule being on.
+#: While the agent's launch is open, ``factory_send_records`` keeps the
+#: records an earlier delete closed while they were queued
+#: (``records_deleted_at``), and this delete closes its queued ones the same
+#: way rather than delete them.
 _SESSION_TABLES: tuple[str, ...] = (
     "factory_conversation_records",
     "factory_intervention_records",
@@ -232,6 +243,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_subagent_rollups",
     "factory_subagent_ids",
     "factory_mindshub_reads",
+    "factory_send_records",
 )
 
 #: The tables a delete seeds rows in for an open launch beside its empty
@@ -518,14 +530,17 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     index of a turn the agent may still run for a Stop, and moves a Working
     row to idle (``without_deleted_turns``). Closes for good each of the
     Library tray's sends to the agent that may still change
-    (``tray_joins.close_sends_at_records_delete``).
+    (``tray_joins.close_sends_at_records_delete``), and, for an open launch,
+    each of the agent's queued text sends, whose closed records stay
+    (``send_records.close_send_records_at_records_delete``).
 
     Called again for an agent that recorded nothing since, it deletes
     nothing more. An agent with no open launch has nothing left, and an
     engine agent whose Code task an earlier delete removed isn't marked
     again (``SessionDeletion.engine_files_gone``). An agent whose launch is
     still open gets None and no change: it keeps the empty record, run rollup,
-    MindsHub read mark and conversation the earlier delete seeded, so a second Delete all, or a marker
+    MindsHub read mark and conversation the earlier delete seeded, and the
+    text-send records it closed, so a second Delete all, or a marker
     applied again before its store served, neither deletes nor logs that
     agent again (``_only_the_seed_left``). Whatever an agent recorded since
     the earlier call goes, so a marker goes once its delete committed
@@ -556,6 +571,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     if record is not None:
         work_item_ids.add(record.work_item_id)
     launch_state = last_launch_state_in_transaction(session=session, session_id=session_id)
+    launch_open = launch_state is not None and launch_state[1]
     kept_launch = closed_launch = None
     if launch_state is not None and launch_state[0].user_id == user_id:
         if launch_state[1]:
@@ -593,8 +609,12 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     ]
     for name in _SESSION_TABLES:
         table = FACTORY_METADATA.tables[name]
-        doomed.append(_SessionRows(table=table, where=table.c.session_id == session_id))
-    if launch_state is None or not launch_state[1]:
+        where = table.c.session_id == session_id
+        if name == "factory_send_records" and launch_open:
+            # Desktop main may still hold the text sends an earlier delete closed in its queue.
+            where = sa.and_(where, table.c.records_deleted_at.is_(None))
+        doomed.append(_SessionRows(table=table, where=where))
+    if not launch_open:
         # Every reader of a launch's bookkeeping starts from the launch, which goes below.
         for name, launch_table in LAUNCH_TABLES.items():
             table = FACTORY_METADATA.tables[name]
@@ -623,7 +643,11 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
             )
     # The tray's open sends to the agent would wait for prompts and turns that go below.
     close_sends_at_records_delete(session=session, session_id=session_id, user_id=user_id)
-    deleted = sum(
+    # Desktop main may still type a queued text send, so its record stays, closed and without its text.
+    closed_records = (
+        close_send_records_at_records_delete(session=session, session_id=session_id) if launch_open else 0
+    )
+    deleted = closed_records + sum(
         _execute(session=session, statement=sa.delete(rows.table).where(rows.where)) for rows in doomed
     )
     # The ORM form of these two deletes drops any loaded row from the session,

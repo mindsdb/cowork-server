@@ -881,6 +881,7 @@ async def lifespan(app: FastAPI):
         _end_remote_turns_on_sigterm()
     watchdog = None
     request_settlement = None
+    codex_trust_watch = None
     library_purge = None
     library_reminders = None
     mindshub_reads = None
@@ -902,6 +903,7 @@ async def lifespan(app: FastAPI):
 
             from cowork.factory.checkout import read_checkout_revision
             from cowork.factory.claude_agent_view import record_sidecar_restart
+            from cowork.factory.codex_trust import watch_codex_trust
             from cowork.factory.engine_events import recover_asks_on_start
 
             from cowork.factory.measurement_writer import settle_pending_requests
@@ -928,8 +930,9 @@ async def lifespan(app: FastAPI):
             # On a worker thread, since an adapter a previous start left registered drains first.
             await asyncio.to_thread(register_anton_hooks, db_uri=factory_store,
                                     drain_seconds=ANTON_EVENTS_DRAIN_SECONDS)
-            # The Claude Code tabs that kept running while no sidecar watched them.
+            # The hosted tabs that kept running while no sidecar watched them.
             await asyncio.to_thread(record_sidecar_restart, db_uri=factory_store, now=datetime.now(UTC))
+            codex_trust_watch = asyncio.create_task(watch_codex_trust(db_uri=factory_store))
             # After the restart recovery above. What it or the engine adapter's
             # thread appends marks its own reads; the worker's start sweep marks
             # the agents whose activity no read has covered.
@@ -960,6 +963,7 @@ async def lifespan(app: FastAPI):
         # replica stops taking new uploads it would have to abandon.
         await _cancel_and_wait(pr_worker)
         await _cancel_and_wait(request_settlement)
+        await _cancel_and_wait(codex_trust_watch)
         await _cancel_and_wait(library_purge)
         await _cancel_and_wait(library_reminders)
         await _cancel_and_wait(mindshub_reads)
