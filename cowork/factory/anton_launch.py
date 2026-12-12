@@ -206,7 +206,9 @@ def confirm_anton_first_turn(*, db_uri: str, session_id: str, ask_id: str) -> No
 def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[ResponsesRequest], None],
                  deadline: float) -> GoCheckAnswer:
     """Create the conversation and consume the go atomically before any observer sees a turn."""
-    with session_worktree_lock(request.session_id):
+    chat_id = UUID(request.session_id)
+    session_id = str(chat_id)
+    with session_worktree_lock(session_id):
         with write_transaction(db_uri=db_uri) as db:
             row, pick, item = approved_launch(session=db, request=request)
             if item is None or row.user_id != factory_owner_user_id():
@@ -214,10 +216,10 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             if TurnQueueSettings().is_remote:
                 raise GoRefused(status_code=409, detail="go_unsupported")
             installed = installed_anton_version()
-            if db.get(Conversation, UUID(request.session_id)) is not None:
+            if db.get(Conversation, chat_id) is not None:
                 raise GoRefused(status_code=409, detail="session_launched")
             try:
-                workspace = _workspace(session=db, owner=row.user_id, session_id=request.session_id, item=item,
+                workspace = _workspace(session=db, owner=row.user_id, session_id=session_id, item=item,
                                        flow_agent=pick.flow_agent, allow_failed_setup=request.allow_failed_setup)
             except (WorktreeHeld, WorktreeRefused, AntonWorkspaceUnavailable):
                 raise GoRefused(status_code=409, detail="anton_worktree_not_ready") from None
@@ -227,9 +229,9 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                 # launch_session_id spends this click immediately. The opening becomes
                 # recoverable only after the registry confirms its first user question.
                 row.go_used_at = None
-                db.add(Conversation(id=UUID(request.session_id), project_id=UUID(item.project_id), topic=issued.name,
+                db.add(Conversation(id=chat_id, project_id=UUID(item.project_id), topic=issued.name,
                                     harness="anton", model=issued.model, reasoning_effort=issued.effort))
-                confirm(session=db, session_id=request.session_id, owner=row.user_id,
+                confirm(session=db, session_id=session_id, owner=row.user_id,
                         project_id=item.project_id, work_item_id=item.id)
             if time.monotonic() >= deadline:
                 raise GoRefused(status_code=503, detail="go_check_late")
@@ -245,8 +247,8 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
         start_turn(ResponsesRequest(conversation=issued.session_id, model=issued.model, reasoning_effort=issued.effort,
                                     harness="anton", input=prompt, stream=True))
     except Exception as error:
-        fail_anton_start(db_uri=db_uri, session_id=request.session_id, ask_id=request.ask_id)
-        logger.warning("Factory Anton first turn failed for %s (%s)", request.session_id, type(error).__name__)
+        fail_anton_start(db_uri=db_uri, session_id=session_id, ask_id=request.ask_id)
+        logger.warning("Factory Anton first turn failed for %s (%s)", session_id, type(error).__name__)
         raise GoRefused(status_code=409, detail="anton_start_failed") from None
-    confirm_anton_first_turn(db_uri=db_uri, session_id=request.session_id, ask_id=request.ask_id)
+    confirm_anton_first_turn(db_uri=db_uri, session_id=session_id, ask_id=request.ask_id)
     return issued

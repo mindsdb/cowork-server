@@ -94,7 +94,10 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_ports_and_a
         assert all(not (folder / ".anton").exists() for folder in folders)
     finally:
         for turn in built:
-            await close_turn(turn.session, turn.turn_scratch_dir)
+            # The temporary Factory home owns the scratch folders for both turns.
+            await close_turn(turn.session, None)
+            if turn.turn_scratch_dir is not None:
+                assert turn.turn_scratch_dir.parent == factory_home.home / "tmp"
 
 
 @pytest.mark.parametrize("failure", [False, True], ids=["completed", "failed"])

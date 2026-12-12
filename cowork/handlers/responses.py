@@ -657,7 +657,7 @@ def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) 
     return conversation
 
 
-def _factory_anton_turn(session: ScopedSession, conversation_id: UUID, project_id: UUID | None) -> bool:
+def _factory_anton_turn(session: ScopedSession, conversation_id: UUID, conversation: Conversation | None) -> bool:
     """Route a local Factory chat only while its agent still owns it. A missing one cannot be adopted."""
     from cowork.factory.anton_events import registered_anton_store
 
@@ -668,7 +668,7 @@ def _factory_anton_turn(session: ScopedSession, conversation_id: UUID, project_i
 
     try:
         return requires_anton_turn(session=unsafe_unscoped_session(session), conversation_id=str(conversation_id),
-                                   project_id=str(project_id) if project_id is not None else None)
+                                   project_id=str(conversation.project_id) if conversation is not None else None)
     except AntonWorkspaceUnavailable as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -1521,7 +1521,7 @@ class ResponsesHandler:
             )
 
         conversation_id = conversation.id
-        factory_anton = _factory_anton_turn(session, conversation_id, conversation.project_id)
+        factory_anton = _factory_anton_turn(session, conversation_id, conversation)
         if factory_anton:
             harness_name = "anton"
         side = ComparisonService(session).contained_side(conversation)
