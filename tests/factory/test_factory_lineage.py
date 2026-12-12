@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "af65798f277f"
+FACTORY_HEAD = "63ab4ed912fc"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -127,6 +127,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("9a05bc126d3a", set()),
     ("9983229dba77", set()),
     ("275d68f0a48c", set()),
+    ("af65798f277f", set()),
 ]
 
 
@@ -1330,7 +1331,8 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
             )
             with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
                 command.downgrade(config, "9983229dba77")
-            # The Project extra folders' revision sits above the worktree folders', so it downgrades before the refusal.
+            # The Project extra folders' and hosted Codex plan approval's revisions sit above the worktree folders',
+            # so they downgrade before the refusal, and the chosen-root revision stays applied.
             assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
     finally:

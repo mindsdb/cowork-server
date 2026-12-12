@@ -142,8 +142,8 @@ class _Changes:
 
 
 def _live_launch(*, db: Session, tab: FactoryHostedTab) -> FactoryEventRow | None:
-    """The tab's launch when the tab is a running hosted Claude Code process of its session's latest, open launch."""
-    if tab.harness != "claude_code" or tab.pid is None or tab.closed_at is not None:
+    """The tab's launch when its process belongs to its session's latest, open launch."""
+    if tab.pid is None or tab.closed_at is not None:
         return None
     latest = last_launch_state_in_transaction(session=db, session_id=tab.tab_id)
     if latest is None:
@@ -511,7 +511,7 @@ def observe_agent_view(*, db_uri: str, poll: AgentViewPoll, now: datetime) -> Ag
         with write_transaction(db_uri=db_uri) as db:
             for observed in poll.sessions:
                 tab = db.get(FactoryHostedTab, observed.session_id)
-                launch = _live_launch(db=db, tab=tab) if tab is not None else None
+                launch = _live_launch(db=db, tab=tab) if tab is not None and tab.harness == "claude_code" else None
                 if launch is None or launch.seq != observed.launch_seq or tab.pid != observed.pid:
                     continue
                 previous = tracker.seen.get(observed.session_id)
@@ -541,7 +541,7 @@ def open_agent_list_ask_in_transaction(*, db: Session, session_id: str) -> AskRo
 
 
 def record_sidecar_restart(*, db_uri: str, now: datetime) -> None:
-    """Start following the store, and mark the time no sidecar watched each running Claude Code tab.
+    """Start following the store, and mark the time no sidecar watched each running hosted tab.
 
     Each open tab of a latest launch with a pid and no exit gets one
     ``adapter.degraded`` whose gap runs to ``now`` from the last thing the
@@ -554,7 +554,7 @@ def record_sidecar_restart(*, db_uri: str, now: datetime) -> None:
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
             tabs = db.exec(select(FactoryHostedTab).where(
-                FactoryHostedTab.harness == "claude_code", col(FactoryHostedTab.pid).is_not(None),
+                col(FactoryHostedTab.harness).in_(("claude_code", "codex_tab")), col(FactoryHostedTab.pid).is_not(None),
                 col(FactoryHostedTab.closed_at).is_(None),
             ).order_by(FactoryHostedTab.tab_id)).all()
             for tab in tabs:
@@ -570,9 +570,12 @@ def record_sidecar_restart(*, db_uri: str, now: datetime) -> None:
                     since = max(since, hook.last_received_at)
                 event = AdapterDegraded(
                     user_id=launch.user_id, project_id=launch.project_id, session_id=tab.tab_id,
-                    work_item_id=launch.work_item_id, harness="claude_code", source="sidecar", at=now,
+                    work_item_id=launch.work_item_id, harness=launch.harness, source="sidecar", at=now,
                     source_event_id=f"sidecar_restarted:{tracker.start_id}",
-                    data=AdapterDegradedData(reason="sidecar_restarted", watch_level="agent_list", gap=(min(since, now), now)),
+                    data=AdapterDegradedData(
+                        reason="sidecar_restarted", watch_level="agent_list" if tab.harness == "claude_code" else "none",
+                        gap=(min(since, now), now),
+                    ),
                 )
                 changes.stored |= append_in_transaction(session=db, event=event).stored
         changes.after_commit(db_uri=db_uri)

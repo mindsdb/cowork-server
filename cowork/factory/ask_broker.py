@@ -458,8 +458,13 @@ def _engine_state(*, db: Session, user_id: str, project_id: str, session_id: str
     return row.projection["state"] if row.projection["harness"] == "codex_engine" else None
 
 
-def withdraw_for_session_event(*, session: Session, event: FactoryEvent) -> list[str]:
-    """An end or relaunch and the withdrawals it causes occupy one stream transaction."""
+def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_agent: bool = False) -> list[str]:
+    """An end or relaunch and the withdrawals it causes occupy one stream transaction.
+
+    A launcher's relaunch keeps an agent's submitted sign-off (``submitted_sign_off``), and so does the end of a
+    process that ran no agent (``ran_no_agent``): Codex's trust step, which desktop main opens in place of a
+    restore's ``codex resume`` (``session_launches.runs_the_trust_step``). The agent still waits at its sign-off, so
+    neither withdraws it. Any other end keeps only a Start work draft (``pending_start_draft``)."""
     if event.kind == "session.launching" and event.source != "launcher":
         return []
     if event.kind == "session.ended" and event.source not in ("launcher", "hook"):
@@ -489,7 +494,7 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent) -> list
     if event.kind == "failed" or (event.kind == "turn.ended" and event.data.reason == "failed"):
         reason = AGENT_FAILED
     explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
-    kept = submitted_sign_off if event.kind == "session.launching" else pending_start_draft
+    kept = submitted_sign_off if event.kind == "session.launching" or ran_no_agent else pending_start_draft
     closed = []
     for row in open_session_asks(
         session=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id,

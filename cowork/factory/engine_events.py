@@ -25,6 +25,7 @@ from cowork.factory.prompt_origins import apply_engine_input
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import _joined_work_item, add_redirect
 from cowork.factory.session_launches import last_launch_state_in_transaction, session_boundary
+from cowork.factory.work_item_contracts import WRITERS
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 logger = logging.getLogger(__name__)
@@ -397,7 +398,7 @@ class EngineEventAdapter:
                     if append_in_transaction(session=db, event=event).stored:
                         published = True
                         if (event.kind == "turn.started" and owner.work_item_id
-                                and owner.data.get("flow_agent") in branch_worktrees.WRITERS
+                                and owner.data.get("flow_agent") in WRITERS
                                 and branch_worktrees.has_branch_authority(session=db, session_id=task.id)):
                             # Preparation and launch binding can still fail before a turn
                             # exists. Confirm its checkout with the first real engine turn.
