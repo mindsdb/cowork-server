@@ -16,7 +16,6 @@ from cowork.factory.library import create_work_item_note, publish_pending_page
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
-    FactoryWorkItemCounter,
     FactoryWorkItemMember,
     FactoryWorkItemPrompt,
     FactoryWorkItemRepositoryRow,
@@ -33,8 +32,7 @@ from cowork.factory.work_item_contracts import (
     WorkItemRepository,
     WorkItemState,
     WorkItemSummary,
-    public_work_item_id,
-    work_item_row_id,
+    canonical_work_item_id,
 )
 from cowork.factory.work_item_repositories import resolve_work_item_repositories
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -69,33 +67,55 @@ class WorkItemAlreadyStarted(ValueError):
 
 
 def _owned_row(*, session: Session, owner_user_id: str, work_item_id: str) -> FactoryWorkItemRow:
-    row_id = work_item_row_id(work_item_id=work_item_id)
-    if row_id is None:
+    if canonical_work_item_id(work_item_id=work_item_id) is None:
         raise WorkItemNotFound
-    row = session.get(FactoryWorkItemRow, row_id)
+    row = session.get(FactoryWorkItemRow, work_item_id)
     if row is None or row.owner_user_id != owner_user_id:
         raise WorkItemNotFound
     return row
 
 
+def owned_work_item_id(
+    *, session: Session, owner_user_id: str, work_item_id: str, project_id: str | None = None,
+) -> str | None:
+    """``work_item_id`` when it names one of the owner's work items, in
+    ``project_id`` when one is given, or None for any other text."""
+    try:
+        row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+    except WorkItemNotFound:
+        return None
+    if project_id is not None and row.project_id != project_id:
+        return None
+    return row.id
+
+
+def stored_work_item_id(*, session: Session, work_item_id: str) -> str | None:
+    """``work_item_id`` when it names a work item in the store, whichever
+    account owns it, or None for any other text."""
+    canonical = canonical_work_item_id(work_item_id=work_item_id)
+    if canonical is None or session.get(FactoryWorkItemRow, canonical) is None:
+        return None
+    return canonical
+
+
 def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[WorkItem]:
     """Build each row's record with one query per child table, whatever the number of rows."""
     ids = [row.id for row in rows]
-    session_ids: dict[int, list[str]] = {row_id: [] for row_id in ids}
+    session_ids: dict[str, list[str]] = {row_id: [] for row_id in ids}
     for work_item_id, session_id in session.exec(
         select(FactoryWorkItemMember.work_item_id, FactoryWorkItemMember.session_id)
         .where(col(FactoryWorkItemMember.work_item_id).in_(ids))
         .order_by(col(FactoryWorkItemMember.id))
     ):
         session_ids[work_item_id].append(session_id)
-    repositories: dict[int, list[FactoryWorkItemRepositoryRow]] = {row_id: [] for row_id in ids}
+    repositories: dict[str, list[FactoryWorkItemRepositoryRow]] = {row_id: [] for row_id in ids}
     for repo in session.exec(
         select(FactoryWorkItemRepositoryRow)
         .where(col(FactoryWorkItemRepositoryRow.work_item_id).in_(ids))
         .order_by(col(FactoryWorkItemRepositoryRow.position))
     ):
         repositories[repo.work_item_id].append(repo)
-    prompts: dict[int, list[SavedPrompt]] = {row_id: [] for row_id in ids}
+    prompts: dict[str, list[SavedPrompt]] = {row_id: [] for row_id in ids}
     for prompt, work_item_id, session_id in session.exec(
         select(FactoryWorkItemPrompt, FactoryWorkItemMember.work_item_id, FactoryWorkItemMember.session_id)
         .join(FactoryWorkItemMember, col(FactoryWorkItemPrompt.member_id) == col(FactoryWorkItemMember.id))
@@ -105,8 +125,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         prompts[work_item_id].append(SavedPrompt(text=prompt.text, session_id=session_id, saved_at=prompt.saved_at))
     return [
         WorkItem.model_validate({
-            **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed"}),
-            "id": public_work_item_id(row.id),
+            **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed", "line_key"}),
             "session_ids": session_ids[row.id],
             "repositories": [repo.model_dump(exclude={"position", "work_item_id"}) for repo in repositories[row.id]],
             "prompts": prompts[row.id],
@@ -120,11 +139,12 @@ def _read(*, session: Session, row: FactoryWorkItemRow) -> WorkItem:
 
 
 def read_owner_work_items(*, session: Session, owner_user_id: str) -> list[WorkItem]:
-    """Every work item the owner has, in number order, read in the caller's transaction."""
+    """Every work item the owner has, oldest first by creation time and then by
+    ID, read in the caller's transaction."""
     rows = list(session.exec(
         select(FactoryWorkItemRow)
         .where(FactoryWorkItemRow.owner_user_id == owner_user_id)
-        .order_by(col(FactoryWorkItemRow.number))
+        .order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))
     ))
     return _read_many(session=session, rows=rows)
 
@@ -147,14 +167,9 @@ def create_work_item_in_transaction(
     # The Project resolver accepts UUID spellings the renderer can normalize.
     # Store its canonical id, as the launch scope does.
     canonical_project_id = str(UUID(project_id))
-    counter = session.get(FactoryWorkItemCounter, owner_user_id)
-    if counter is None:
-        counter = FactoryWorkItemCounter(owner_user_id=owner_user_id, last_number=0)
-        session.add(counter)
-    counter.last_number += 1
     now = datetime.now(UTC)
     row = FactoryWorkItemRow(
-        number=counter.last_number, owner_user_id=owner_user_id, project_id=canonical_project_id,
+        owner_user_id=owner_user_id, project_id=canonical_project_id,
         title=item.title, work_kind=item.work_kind, priority=item.priority, due=item.due,
         sources=[source.model_dump(mode="json") for source in item.sources],
         item_type="work_item", state="draft", flow_step="start_work", mode="manual",
@@ -219,15 +234,18 @@ def get_agent_work_item(
 def list_project_work_items(
     *, db_uri: str, owner_user_id: str, project_id: str, state: WorkItemState | None, limit: int,
 ) -> list[WorkItemSummary]:
-    """The owner's work items in one project, newest first by number, each with its count of open asks."""
+    """The owner's work items in one project, newest first by creation time and
+    then by ID, each with its count of open asks."""
     with read_transaction(db_uri=db_uri) as session:
         query = select(FactoryWorkItemRow).where(
             FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
         )
         if state is not None:
             query = query.where(FactoryWorkItemRow.state == state)
-        rows = session.exec(query.order_by(col(FactoryWorkItemRow.number).desc()).limit(limit)).all()
-        ids = [public_work_item_id(row.id) for row in rows]
+        rows = session.exec(query.order_by(
+            col(FactoryWorkItemRow.created_at).desc(), col(FactoryWorkItemRow.id).desc(),
+        ).limit(limit)).all()
+        ids = [row.id for row in rows]
         open_asks = dict(session.exec(
             select(AskRow.work_item_id, func.count()).where(
                 AskRow.user_id == owner_user_id, AskRow.project_id == project_id, AskRow.state == "open",
@@ -236,7 +254,7 @@ def list_project_work_items(
         ).all())
     return [
         WorkItemSummary(
-            id=work_item_id, number=row.number, title=row.title, state=row.state, flow_step=row.flow_step,
+            id=work_item_id, title=row.title, state=row.state, flow_step=row.flow_step,
             agent_step=row.agent_step, work_kind=row.work_kind, priority=row.priority,
             open_asks=open_asks.get(work_item_id, 0),
         )

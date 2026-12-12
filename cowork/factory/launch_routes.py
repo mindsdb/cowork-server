@@ -53,7 +53,8 @@ from cowork.factory.contract import (
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.stop_commands import (
-    NoSuchAgent, StaleObservation, StopBatch, StopObservation, StopRequest, observe_stop, request_stops,
+    WRAP_UP_UNSUPPORTED, InvalidObservation, NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation,
+    StopRequest, WrapUpUnsupported, observe_stop, request_stops,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
@@ -314,17 +315,23 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, db_uri
         raise _extra_folder_unavailable(unavailable) from None
 
 
-@router.post(factory_route(STOP_NOW_PATH))
+@router.post(factory_route(STOP_NOW_PATH), responses={
+    422: {"description": "WRAP_UP_UNSUPPORTED: a Stop (how wrap_up) for an Anton agent, which takes only Stop now"},
+})
 def stop_agent(body: StopRequest, db_uri: RegistrationStore) -> StopBatch:
     try:
         return request_stops(db_uri=db_uri, owner=_owner(), request=body)
     except NoSuchAgent:
         raise HTTPException(status_code=404, detail="unknown_agent") from None
+    except WrapUpUnsupported:
+        raise HTTPException(status_code=422, detail=WRAP_UP_UNSUPPORTED) from None
 
 
 @router.post(factory_route(STOP_ALL_NOW_PATH))
-def stop_all_agents(db_uri: RegistrationStore) -> StopBatch:
-    return request_stops(db_uri=db_uri, owner=_owner())
+def stop_all_agents(db_uri: RegistrationStore, body: StopAllRequest | None = None) -> StopBatch:
+    """Stop all. An empty body is Stop now's stop-everyone-now call; ``{"how": "wrap_up"}`` is the dialog's main
+    button, which has every listed agent write its note, then stop, and stops an Anton agent now."""
+    return request_stops(db_uri=db_uri, owner=_owner(), how=body.how if body is not None else "now")
 
 
 @router.post(factory_route(STOP_READY_PATH))
@@ -340,4 +347,6 @@ def agent_stop_observed(body: StopObservation, db_uri: RegistrationStore) -> Res
         raise HTTPException(status_code=404, detail="unknown_agent") from None
     except StaleObservation:
         raise HTTPException(status_code=409, detail="stop_attempt_changed") from None
+    except InvalidObservation:
+        raise HTTPException(status_code=422, detail="invalid_argument") from None
     return Response(status_code=204)

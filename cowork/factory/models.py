@@ -22,6 +22,8 @@ import sqlalchemy as sa
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
+from cowork.factory.work_item_contracts import new_work_item_id
+
 FACTORY_REGISTRY = registry()
 
 
@@ -568,13 +570,12 @@ class FactoryPriceCatalog(FactoryModel, table=True):
 
 
 class FactoryWorkItemRow(FactoryModel, table=True):
-    """One user's work. Its public ID is wi_<id>; number is the owner's display sequence."""
+    """One user's work. Its ID, the primary key, is a random UUID version 4 in
+    canonical lowercase form, and people read its first 8 hex characters."""
 
     __tablename__ = "factory_work_items"
-    __table_args__ = (sa.UniqueConstraint("owner_user_id", "number"), {"sqlite_autoincrement": True})
 
-    id: int | None = Field(default=None, primary_key=True)
-    number: int
+    id: str = Field(default_factory=new_work_item_id, primary_key=True)
     owner_user_id: str
     project_id: str = Field(index=True)
     title: str
@@ -603,6 +604,10 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     work_kind_fixed: bool = False
     first_session_id: str | None = None
     first_launch_id: str | None = None
+    #: The cost line key a work item with no session record uses. The UUID
+    #: revision sets it for work items made before it, from their old ID, so
+    #: their lines keep one key; it is null for later work items.
+    line_key: str | None = None
 
 
 class FactoryWorkItemMember(FactoryModel, table=True):
@@ -611,17 +616,8 @@ class FactoryWorkItemMember(FactoryModel, table=True):
     __tablename__ = "factory_work_item_members"
 
     id: int | None = Field(default=None, primary_key=True)
-    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", index=True)
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", index=True)
     session_id: str = Field(unique=True)
-
-
-class FactoryWorkItemCounter(FactoryModel, table=True):
-    """The highest work-item number issued to this owner in this database."""
-
-    __tablename__ = "factory_work_item_counters"
-
-    owner_user_id: str = Field(primary_key=True)
-    last_number: int
 
 
 class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
@@ -633,7 +629,7 @@ class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
         sa.Index("ix_factory_work_item_repositories_repo", sa.column("repo").collate("NOCASE")),
     )
 
-    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", primary_key=True)
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", primary_key=True)
     position: int = Field(primary_key=True)
     resource_id: str
     repo: str
@@ -651,7 +647,7 @@ class FactoryPullRequestRow(FactoryModel, table=True):
     origin: str = Field(primary_key=True)
     repo: str = Field(sa_column=sa.Column(sa.String(collation="NOCASE"), primary_key=True))
     number: int = Field(primary_key=True)
-    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
     session_id: str
     state: str
     superseded_by: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
@@ -713,7 +709,7 @@ class FactoryWorktree(FactoryModel, table=True):
     public_id: str | None = Field(default=None, unique=True)
     owner_user_id: str
     session_id: str
-    work_item_id: int | None = Field(
+    work_item_id: str | None = Field(
         default=None, foreign_key="factory_work_items.id", ondelete="CASCADE", index=True,
     )
     #: The Cowork project of a coordinator's folder; None for a work item's.
@@ -740,7 +736,7 @@ class FactoryBranchWorktree(FactoryModel, table=True):
     __table_args__ = (sa.UniqueConstraint("work_item_id", "resource_id", "branch"),)
 
     worktree_id: int = Field(primary_key=True, foreign_key="factory_worktrees.id", ondelete="CASCADE")
-    work_item_id: int = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
     resource_id: str
     branch: str
     holder_session_id: str | None = None
@@ -1262,6 +1258,10 @@ class LibraryTraySendRow(FactoryModel, table=True):
     reason: str | None = None
     #: ``idle`` or ``working`` on a send that answered ``to_type``.
     writer_state: str | None = None
+    #: The attempt id of the release that moved the send to ``sending``
+    #: (``TrayRelease.attempt_id``), so a repeat of that release, whose answer
+    #: desktop main never got, answers ``to_type`` again.
+    release_attempt_id: str | None = None
     inline: bool
     #: The notes the send carried when it was made. A note the user removes
     #: from the tray later takes its ``library_tray_send_notes`` row with it,
@@ -1324,6 +1324,61 @@ class LibraryTraySendNoteRow(FactoryModel, table=True):
     position: int
     resolved_version: int
     line: int
+
+
+class FactorySendRecordRow(FactoryModel, table=True):
+    """One text send, the user's text from Chat or the coordinator's panel
+    that desktop main keeps in a hosted tab's queue, and what became of it
+    (``send_records``). A records delete of the session deletes its rows,
+    except a ``queued`` one while the session's launch is open, which it
+    closes with ``records_deleted_at``."""
+
+    __tablename__ = "factory_send_records"
+    __table_args__ = (
+        sa.Index("ix_factory_send_records_owner", "owner_user_id", "state", "created_at"),
+        sa.Index("ix_factory_send_records_session", "session_id", "state"),
+    )
+
+    #: Desktop main's id, ``SEND_RECORD_ID_PATTERN``.
+    record_id: str = Field(primary_key=True)
+    owner_user_id: str
+    project_id: str
+    session_id: str
+    agent_name: str
+    harness: str
+    box: str
+    state: str
+    reason: str | None = None
+    #: The text, kept while the record is ``queued`` and, on a record that
+    #: closed ``tab_gone`` or ``removed``, until a box takes the words back
+    #: (``taken_at``).
+    text: str | None = None
+    #: The lowercase hex SHA-256 of the UTF-8 of the text's comparison form
+    #: (``send_records._comparison_form``) and that form's length in code
+    #: points, kept from the move to ``written`` for the typed mark.
+    text_sha256: str | None = None
+    text_length: int | None = None
+    #: ``idle`` or ``working`` from the latest ``to_type`` answer, which a
+    #: written record keeps; None while the writer's state holds the record.
+    writer_state: str | None = None
+    #: The seq of the session's launch the latest answer read, or that was
+    #: newest when the record moved to ``written``.
+    launch_seq: int
+    #: When a turn's prompt took the text as typed; a record marks one turn at most.
+    typed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a box took back the words of a record that closed unsent, which
+    #: drops its text, so no later start read returns them again.
+    taken_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When desktop main pressed Cowork's Enter on the text.
+    written_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a records delete closed the record while it was ``queued`` and
+    #: the session's launch was open. The record stays ``removed``, with no
+    #: text, digest or writer state, so desktop main's next write of it gets
+    #: ``send_record_closed`` rather than making it again
+    #: (``send_records.close_send_records_at_records_delete``).
+    records_deleted_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
 class MemorySlotVersion(FactoryModel, table=True):

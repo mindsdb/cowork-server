@@ -30,7 +30,7 @@ from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.events import Harness, ReportWritten, ReportWrittenData
+from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, ResumeCardWritten, ResumeCardWrittenData
 from cowork.factory.library_contracts import (
     ANALYSIS_KINDS,
     DELETABLE_KINDS,
@@ -67,7 +67,7 @@ from cowork.factory.records import record_page_answer_in_transaction
 from cowork.factory.session_rows import agents_row_name
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
 from cowork.factory.watched_files import is_link, named_folder, read_named_file
-from cowork.factory.work_item_contracts import FlowAgent, public_work_item_id, work_item_row_id
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
 from cowork.services.projects import display_label
@@ -190,12 +190,10 @@ def _save_version(
 
 def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: str | None) -> str:
     """Add the description inside the item's own create transaction."""
-    if row.id is None:
-        raise ValueError("a work item's ID must be assigned before its note")
     markdown = text if text is not None else description_markdown(title=row.title, urls=(source["url"] for source in row.sources))
     body = _body_bytes(markdown=markdown)
     page = _new_page(
-        owner_user_id=row.owner_user_id, project_id=row.project_id, work_item_id=public_work_item_id(row.id),
+        owner_user_id=row.owner_user_id, project_id=row.project_id, work_item_id=row.id,
         title=row.title, kind="note", at=row.created_at,
     )
     _save_version(
@@ -932,6 +930,53 @@ def write_page(
     return result
 
 
+#: Every resume card's title. A session has one card, so the title names nothing more.
+RESUME_CARD_TITLE = "Resume card"
+
+
+def write_resume_card(
+    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, flow_agent: FlowAgent, harness: Harness,
+    work_item_id: str | None, markdown: str,
+) -> ResumeCardWrittenData:
+    """Save ``markdown`` as the next version of the session's own resume card.
+
+    A session has one ``resume`` page in its project, which its first call
+    creates at version 1. A later call first keeps an edit made to the card's
+    file outside Cowork as its own version, as a ``library_write`` save does,
+    and then saves on that head. The save appends ``resume_card.written`` and
+    no ``report.written``, since the card is no report the user reads in the
+    Library.
+    """
+    body = _body_bytes(markdown=markdown)
+    with write_transaction(db_uri=db_uri) as session:
+        page = session.exec(select(LibraryPageRow).where(
+            LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.project_id == project_id,
+            LibraryPageRow.writer_session_id == session_id, LibraryPageRow.kind == "resume", listed(),
+        )).first()
+        at = datetime.now(UTC)
+        base_version = None
+        if page is None:
+            page = _new_page(
+                owner_user_id=owner_user_id, project_id=project_id, work_item_id=work_item_id, title=RESUME_CARD_TITLE,
+                kind="resume", at=at, writer_session_id=session_id, writer_flow_agent=flow_agent,
+            )
+        else:
+            _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+            base_version = page.head_version
+        saved = _save_version(
+            session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
+            base_version=base_version, at=at,
+        )
+        written = ResumeCardWrittenData(page_id=page.page_id, version=saved.version)
+        append_in_transaction(session=session, event=ResumeCardWritten(
+            user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
+            work_item_id=work_item_id, data=written,
+        ))
+    notifier_for(db_uri=db_uri).publish()
+    publish_pending_page(db_uri=db_uri, page_id=written.page_id)
+    return written
+
+
 def page_writer_name() -> ColumnElement[str]:
     # A later launch may reuse the session ID. Keep the name of the launcher
     # record that owned it when the page was created, including after exit.
@@ -992,21 +1037,19 @@ def _list_items(
     item_ids = {page.work_item_id for page in pages if page.work_item_id is not None}
     items = {}
     if item_ids:
-        query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.number, FactoryWorkItemRow.project_id)
-        # Real work-item IDs are wi_<integer>. Use the primary key for these lookups.
-        row_ids = {row_id for work_item_id in item_ids if (row_id := work_item_row_id(work_item_id=work_item_id)) is not None}
-        work_items = session.exec(query.where(FactoryWorkItemRow.owner_user_id == owner_user_id, col(FactoryWorkItemRow.id).in_(row_ids)))
-        items = {(project_id, public_work_item_id(row_id)): (title, number) for row_id, title, number, project_id in work_items}
+        query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.project_id)
+        work_items = session.exec(query.where(FactoryWorkItemRow.owner_user_id == owner_user_id, col(FactoryWorkItemRow.id).in_(item_ids)))
+        items = {(project_id, work_item_id): title for work_item_id, title, project_id in work_items}
     results = []
     for page, writer_name, answered_at in rows:
-        title, number = items.get((page.project_id, page.work_item_id), (None, None))
+        title = items.get((page.project_id, page.work_item_id))
         extra = {}
         if include_note_body and page.kind == "note":
             extra["body_markdown"] = _markdown(body=_head_body(session=session, page=page))
         summary = LibraryPage.model_validate(page)
         summary.asked = _original_request(asked=summary.asked)
         results.append(PageListItem(
-            **summary.model_dump(), work_item_title=title, work_item_number=number,
+            **summary.model_dump(), work_item_title=title,
             project_name=projects.get(page.project_id), writer_name=writer_name,
             answered_at=answered_at if summary.asked is not None else None,
             file_missing=file_states.get(page.page_id) == "missing" and page.pending_version is None,
@@ -1105,7 +1148,7 @@ def get_agent_page(
     note_item = select(FactoryWorkItemRow.id).where(
         FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
         FactoryWorkItemRow.notes_page_id == LibraryPageRow.page_id,
-        LibraryPageRow.work_item_id == "wi_" + cast(FactoryWorkItemRow.id, String),
+        LibraryPageRow.work_item_id == FactoryWorkItemRow.id,
     )
     if not coordinator:
         note_item = note_item.join(FactoryWorkItemMember).where(

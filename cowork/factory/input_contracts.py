@@ -40,3 +40,6 @@ class TerminalSubmission(SubmittedInput, TerminalPosition):
 
 class EngineSubmission(SubmittedInput):
     launch_seq: int
+    #: The Stop attempt whose wrap-up text this is (``cowork.factory.engine_wrap_up``). Only the sidecar sets it: a
+    #: window's input arrives as ``SubmittedInput`` and becomes a submission in ``prompt_origins.allow_engine_input``.
+    wrap_up_attempt_id: str | None = None

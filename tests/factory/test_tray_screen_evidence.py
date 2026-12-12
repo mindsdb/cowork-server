@@ -73,7 +73,7 @@ def test_after_a_restart_a_send_without_the_writers_idle_screen_holds(
     page_id, _ = writer
     _restarted(factory_home=factory_home, monkeypatch=monkeypatch)
     answer = _send_with(library_api=library_api, page_id=page_id, screen=screen)
-    assert (answer["delivered"], answer["reason"]) == ("held", "no_input_state")
+    assert (answer["delivered"], answer["reason"]) == ("queued", "no_input_state")
 
 
 def _watch_cause(*, factory_home, cause: str) -> None:
@@ -99,7 +99,7 @@ def test_an_idle_screen_lifts_no_other_unknown_of_the_writers_state(
     else:
         _watch_cause(factory_home=factory_home, cause="no_hooks")
     answer = _send_with(library_api=library_api, page_id=page_id, screen=("idle", WRITER))
-    assert answer["delivered"] == "held"
+    assert answer["delivered"] == "queued"
 
 
 def _take_back(*, library_api, send_id: str, at: datetime, evidence: str | None):
@@ -287,7 +287,7 @@ def test_a_restart_keeps_an_earlier_cause_so_an_idle_screen_still_holds(
     shown = _projection(factory_home=factory_home)
     assert (shown.watch_level, shown.watch_cause) == ("agent_list", "no_hooks")
     answer = _send_with(library_api=library_api, page_id=page_id, screen=("idle", WRITER))
-    assert (answer["delivered"], answer["reason"]) == ("held", "no_input_state")
+    assert (answer["delivered"], answer["reason"]) == ("queued", "no_input_state")
 
 
 def _sent_and_entered(*, factory_home, library_api, page_id: str, entered: datetime) -> dict:

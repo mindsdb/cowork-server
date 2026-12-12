@@ -25,7 +25,7 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
 from cowork.factory.handoffs import HandoffError, StepDoneInput, flow_agents, read_gate_decisions, step_done
-from cowork.factory.library import LibraryError, get_agent_page, get_page, write_page
+from cowork.factory.library import LibraryError, get_agent_page, get_page, write_page, write_resume_card
 from cowork.factory.library_contracts import ANALYSIS_KINDS, PAGE_KINDS, PageSummary
 from cowork.factory.mail import (
     MAX_WAIT_SECONDS,
@@ -67,7 +67,9 @@ class SessionGetInput(ToolInput):
 
 
 class WorkItemGetInput(ToolInput):
-    work_item_id: str = Field(min_length=1, description="The work item's ID, such as wi_12.")
+    work_item_id: str = Field(
+        min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    )
 
 
 class WorkItemListInput(ToolInput):
@@ -128,6 +130,15 @@ class LibraryWriteInput(ToolInput):
         default=None,
         description="One line on what this version changes, shown in the page's Versions panel. Line breaks become spaces.",
     )
+
+
+class ResumeCardWriteInput(ToolInput):
+    markdown: str = Field(description="The card's complete Markdown body, up to 2 MiB of UTF-8.")
+
+
+class ResumeCardWriteResult(ToolResult):
+    page_id: str
+    version: int
 
 
 class GitHubItemInput(ToolInput):
@@ -350,6 +361,15 @@ def _library_write(caller: Caller, args: LibraryWriteInput) -> dict:
     return saved.model_dump(mode="json")
 
 
+def _resume_card_write(caller: Caller, args: ResumeCardWriteInput) -> ResumeCardWriteResult:
+    scope = caller.scope
+    written = write_resume_card(
+        db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
+        flow_agent=scope.flow_agent, harness=scope.harness, work_item_id=scope.work_item_id, markdown=args.markdown,
+    )
+    return ResumeCardWriteResult(page_id=written.page_id, version=written.version)
+
+
 def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
     page_id, separator, anchor = args.address.removeprefix("library:").partition("#")
     if not page_id:
@@ -549,8 +569,8 @@ SESSION_LIST = Tool(
 WORK_ITEM_LIST = Tool(
     name="work_item_list",
     description=(
-        "List the work items in the project you coordinate, newest first by number, each with its count of"
-        " asks still open. Read one in full with work_item_get."
+        "List the work items in the project you coordinate, newest first, each with its count of asks still"
+        " open. Read one in full with work_item_get."
     ),
     input_model=WorkItemListInput,
     allowed_agents=frozenset({"coordinator"}),
@@ -622,6 +642,17 @@ LIBRARY_WRITE = Tool(
     allowed_agents=frozenset(get_args(FlowAgent)),
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=_library_write,
+)
+RESUME_CARD_WRITE = Tool(
+    name="resume_card_write",
+    description=(
+        "Write your resume card: where you stand, what's open and your next step. Each call saves a new version of"
+        " your own card; Cowork shows it to the user before anyone continues from it."
+    ),
+    input_model=ResumeCardWriteInput,
+    allowed_agents=frozenset(get_args(FlowAgent)),
+    annotations={"destructiveHint": False, "openWorldHint": False},
+    handler=_resume_card_write,
 )
 
 
@@ -747,6 +778,6 @@ TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, STEP_DONE, LIBRARY_READ,
-        LIBRARY_WRITE, TRAY_READ, MEMORY_PROPOSE, *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
+        LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
     )
 }

@@ -37,7 +37,7 @@ from pydantic import (
 )
 
 from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
-from cowork.factory.contract import RelaunchIntent
+from cowork.factory.contract import RelaunchIntent, StopHow
 from cowork.factory.library_contracts import PageActorKind, PageId, PageKind
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.tray_contracts import TrayReason, TraySendState
@@ -691,26 +691,34 @@ class SessionEnded(_Envelope):
 
 class StopRequestedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
-    how: Literal["now"] = "now"
+    how: StopHow = "now"
     interrupt_pending: bool = False
 
 
+#: ``typed_not_sent`` is a Stop's wrap-up's alone: some of its text may sit in the agent's box without Enter.
 StopReceiptOutcome = Literal[
     "authorized", "force_authorized", "dispatched", "forced", "no_row", "dialog",
-    "unconfirmed", "awaiting_confirmation", "force_offered",
+    "unconfirmed", "awaiting_confirmation", "force_offered", "typed_not_sent",
 ]
 StopObservationOutcome = Literal[StopReceiptOutcome, "stopped"]
+#: Why desktop main typed none of a Stop's wrap-up: ``draft``, the agent's box holds the user's own input. Only an
+#: ``unconfirmed`` receipt for a wrap-up carries it. Mirrored as STOP_OBSERVATION_REASONS in cowork's
+#: src/shared/factory-contract.ts.
+StopReceiptReason = Literal["draft"]
 
 
 class StopUpdatedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
     outcome: Literal["claimed", "force_claimed", "idle_observed"] | StopReceiptOutcome
+    reason: StopReceiptReason | None = None
 
 
 class StoppedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
-    how: Literal["now", "force"]
+    how: Literal["now", "force", "wrap_up"]
     turn_index: int | None = Field(default=None, ge=0)
+    #: A Stop's wrap-up turn called ``resume_card_write`` before it ended.
+    wrote_note: bool = False
     #: A user's held prompt began a new turn as the key stopped the previous one.
     next_prompt: bool = False
     #: A late confirmation closes the recorded turn while a newer one is running.
@@ -895,6 +903,19 @@ class MemoryDecision(_Envelope):
     data: RuleDecisionData
 
 
+class ResumeCardWrittenData(EventData):
+    #: The session's one ``resume`` page, which ``resume_card_write`` saved.
+    page_id: str
+    version: int = Field(ge=1)
+
+
+class ResumeCardWritten(_Envelope):
+    """An agent saved its resume card through Cowork's MCP server. A Stop's wrap-up reads it as the note written."""
+    kind: Literal["resume_card.written"] = "resume_card.written"
+    source: Literal["mcp"] = "mcp"
+    data: ResumeCardWrittenData
+
+
 class SecurityDenied(_Envelope):
     kind: Literal["security.denied"] = "security.denied"
     data: SecurityDeniedData
@@ -990,6 +1011,7 @@ FactoryEvent = Annotated[
     | MailRead
     | MemoryProposed
     | MemoryDecision
+    | ResumeCardWritten
     | SecurityDenied
     | AdapterDegraded
     | PRState

@@ -147,7 +147,7 @@ def test_back_to_tray_waits_for_the_typing_report_and_refuses_a_send_that_came_b
     early = _back(library_api=library_api, send_id=send_id)
     assert (early.status_code, early.json()) == (409, {"detail": "delivery_pending"})
     assert early.headers.get("X-Cowork-Reason") is None
-    held = library_api.post(_delivery(send_id=send_id), json={"result": "queued", "reason": "unsent_text"},
+    held = library_api.post(_delivery(send_id=send_id), json={"result": "queued", "reason": "not_delivered"},
                             headers=MAIN)
     assert held.json()["state"] == "returned"
     refused = _back(library_api=library_api, send_id=send_id)

@@ -164,8 +164,9 @@ FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH = FACTORY_LIBRARY_ATTACHMENT_PATH +
 
 #: The Library tray's routes. The window adds, lists and removes notes, and
 #: resolves a send or takes it back to the tray (Back to tray); desktop main
-#: alone posts a send and its delivery, with the window's proof and the
-#: launch's app secret. Mirrored in cowork's src/shared/factory-contract.ts.
+#: alone posts a send and its delivery, releases a queued send and edits its
+#: notes, with the window's proof and the launch's app secret. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
 FACTORY_TRAY_PATH = "/api/v1/factory/library/tray"
 FACTORY_TRAY_NOTES_PATH = FACTORY_TRAY_PATH + "/notes"
 FACTORY_TRAY_NOTE_PATH = FACTORY_TRAY_NOTES_PATH + "/{note_id}"
@@ -174,6 +175,19 @@ FACTORY_TRAY_SENDS_PATH = FACTORY_TRAY_PATH + "/sends"
 FACTORY_TRAY_DELIVERY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/delivery"
 FACTORY_TRAY_RESOLVE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/resolve"
 FACTORY_TRAY_TAKE_BACK_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/take_back"
+FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
+FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
+
+#: Desktop main's record of a text send, the user's text from Chat or the
+#: coordinator's panel that waits in a hosted tab's queue, its mark that a
+#: box took back the words of a record that closed unsent, and its start
+#: read of every queued tray send and text send and of the closed text
+#: sends whose words no box took yet. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+FACTORY_SEND_RECORDS_PATH = "/api/v1/factory/send-records"
+FACTORY_SEND_RECORD_PATH = FACTORY_SEND_RECORDS_PATH + "/{record_id}"
+FACTORY_SEND_RECORD_TAKEN_PATH = FACTORY_SEND_RECORD_PATH + "/taken"
+FACTORY_QUEUED_SENDS_PATH = "/api/v1/factory/queued-sends"
 
 #: The longest message desktop main types into a Claude Code tab. A longer set
 #: types only the send id, and the writer reads the notes with ``tray_read``.
@@ -497,6 +511,14 @@ STOP_ALL_NOW_PATH = "/api/v1/factory/agents/stop-all"
 STOP_READY_PATH = "/api/v1/factory/agents/stop-ready"
 STOP_OBSERVATION_PATH = "/api/v1/factory/agents/stop-observation"
 STOP_SESSION_ID_MAX_CHARS = 255
+#: How a stop ends the agent: "now" sends the stop key at once, without a note, and "wrap_up" (Stop) lets the
+#: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
+#: src/shared/factory-contract.ts.
+StopHow = Literal["now", "wrap_up"]
+#: The fixed text Stop types into an agent once its running turn ends, and queues for a Code mode engine agent.
+#: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
+#: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
+WRAP_UP_TEXT = "Write your resume card, then stop."
 
 # --- Claude Code's agent list -------------------------------------------------
 #
