@@ -12,6 +12,12 @@ When the organization's managed settings turn on `disableSideloadFlags`, Claude 
 
 When a Codex engine agent reconnects, its chat shows the notice. Factory keeps the agent in its current state and leaves its open asks available. If you quit Cowork mid-turn, the agent shows Interrupted when you reopen Cowork. Send a follow-up to resume it.
 
+Start an Anton agent from the Factory Start box or a next-agent ask. Its Chat opens in the work item. Cells start in the first repository’s assigned worktree, and the first message names any additional worktrees. The Project keeps its Anton memory, artifacts and scratchpad environments. Build and Review receive their assigned ports as environment variables. In a Project without repositories, non-code agents work in the Project folder. Each direct GitHub or Linear write asks for approval in that chat or the Factory Inbox. If Factory asks you to update Anton, open Settings › Backend and retry the start after updating.
+
+Factory worktrees require the Anton source build `2.26.12.10.1rc5.dev2` or later with both `ChatSessionConfig.cell_working_directory` and `ChatSession.close_worktree_backends()`. The sidecar checks both capabilities before it creates the chat.
+
+On macOS, the protected desktop sandbox grants access to the assigned checkout. In a test with a source clone outside the Project and outside Cowork’s protected home, `git status` read the checkout, but `git add` could not create the linked worktree’s `index.lock` in the source clone. With the separate clone inside Cowork’s protected home, both commands failed. Use your terminal for Git operations that require access to that clone’s metadata.
+
 Anton agents that Factory starts show in Agents, and their questions reach the Inbox. Factory records each turn of the agent's chat from its stream, so the row shows Starting, Working, Needs you, Idle, Stopped, Interrupted, Failed or Ended, and the model and effort each turn runs on. An answer in the Inbox reaches Anton through the chat's own answer route, and Factory stores only the typed answer's length. More time (`POST /api/v1/factory/asks/{ask_id}/more-time`) gives a waiting question five more minutes. Deleting the agent's chat ends the agent.
 
 Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)

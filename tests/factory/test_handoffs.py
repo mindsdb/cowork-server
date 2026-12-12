@@ -11,7 +11,7 @@ from sqlmodel import col, select
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ConversationEnded, SessionEnded
-from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH
+from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind, work_item_row_id
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item, start_work_item
@@ -262,6 +262,8 @@ async def test_later_gate_retains_user_default_independent_of_first_agent_overri
     opening = {"prefill": {"harness": "claude_code", "launch_mode": "own_login", "mode": "manual",
                            "model": "sonnet", "effort": "low", "ultracode": False}, "prefill_source": "user_default"}
     async with api as client:
+        removed = await client.delete(FACTORY_KIND_OF_WORK_PATH + "/general", headers=start_box.START)
+        assert removed.status_code == 204, removed.text
         path = start_box.FACTORY_WORK_ITEMS_PATH
         first = await client.post(path, headers=start_box.START, json={**body, "opening": opening, "work_kind": "general"})
         assert first.status_code == 201, first.text
@@ -386,6 +388,8 @@ async def test_later_gate_resolves_changed_project_model_using_original_harness(
                            "model": "old-project-model", "effort": None, "ultracode": False},
                "prefill_source": "project_default"}
     async with api as client:
+        removed = await client.delete(FACTORY_KIND_OF_WORK_PATH + "/general", headers=start_box.START)
+        assert removed.status_code == 204, removed.text
         path = start_box.FACTORY_WORK_ITEMS_PATH
         first = await client.post(path, headers=start_box.START, json={**body, "opening": opening, "work_kind": "general"})
         assert first.status_code == 201

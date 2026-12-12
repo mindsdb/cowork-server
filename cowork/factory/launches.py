@@ -375,7 +375,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
         proposal = Proposal.model_validate(row.proposal)
         if not _checkouts_ready(proposal, work_item):
             raise CheckoutChanged(row.opened_seq)
-    if row.handoff is not None or pick.harness == "codex_engine":
+    if row.handoff is not None or pick.harness in ("codex_engine", "anton"):
         from cowork.factory.worktrees import worktree_role_supported
 
         if not worktree_role_supported(flow_agent=pick.flow_agent):
@@ -465,6 +465,7 @@ def use_go_in_transaction(
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
+        harness_session_id=request.session_id if pick.harness == "anton" else None,
     ))
     if pick.harness == "claude_code":
         # The engine reads its frame when its runtime opens, and nothing reads a Codex tab's memory.md yet, so only
@@ -566,10 +567,19 @@ def fail_launch(
             process_recorded = db.get(FactoryHostedTab, session_id) or db.get(FactoryHostedExit, session_id)
             if launch is None or launch.harness not in harnesses or process_recorded is not None:
                 raise LaunchNotFound(session_id)
+            if launch.harness == "anton" and reason == "go_check_unanswered":
+                # A check that already committed owns the first turn. A lost HTTP answer
+                # must not turn that launch into a second chat or release its folders.
+                return
             if go.handoff is not None:
                 from cowork.factory.handoffs import current_flow_session
 
                 item = get_work_item_in_transaction(session=db, owner_user_id=go.user_id, work_item_id=go.work_item_id)
+                if launch.harness == "anton" and go.go_used_at is None:
+                    # Anton advanced the role when it bound the chat. Its first question
+                    # failed, so restore that handoff in the same write that reopens it.
+                    go.go_used_at = launch.at
+                    db.flush()
                 current = current_flow_session(session=db, item=item)
                 pending = go.go_used_at is None
                 reopen = item.state == "in_progress" and current == (go.session_id if pending else session_id)
@@ -584,6 +594,10 @@ def fail_launch(
                     col(AskRow.handoff).is_not(None), AskRow.state == "open",
                 )).all():
                     finish_in_transaction(session=db, row=dependent, state="withdrawn", source="sidecar", reason=reason)
+            if launch.harness == "anton":
+                from cowork.factory.anton_launch import discard_empty_anton_chat
+
+                discard_empty_anton_chat(session=db, session_id=session_id)
             append_in_transaction(session=db, event=SessionEnded(
                 user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
                 work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",

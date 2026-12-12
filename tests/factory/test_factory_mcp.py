@@ -1599,14 +1599,15 @@ def _withdraw(db_uri: str, ask_id: str) -> None:
     ({"recommended_harness": "claude_code", "recommended_effort": "ultra"}, False),
     ({"recommended_harness": "codex_tab", "recommended_ultracode": True}, False),
     ({"recommended_harness": "codex_engine", "recommended_effort": "minimal"}, False),
-    ({"recommended_harness": "anton", "recommended_effort": "low"}, False),
+    ({"recommended_harness": "anton", "recommended_effort": "low"}, True),
+    ({"recommended_harness": "anton", "recommended_effort": "High"}, False),
     ({"recommended_harness": "anton", "recommended_ultracode": True}, False),
     ({"recommended_effort": "High"}, False),
     ({"recommended_ultracode": "yes"}, False),
 ], ids=[
     "nothing", "claude_default_max_ultracode", "claude_low_ultracode", "codex_tab_ultra", "codex_engine_xhigh",
     "anton_no_effort", "claude_default_ultra", "claude_ultra", "codex_ultracode", "codex_minimal", "anton_effort",
-    "anton_ultracode", "uppercase_effort", "ultracode_text",
+    "anton_uppercase_effort", "anton_ultracode", "uppercase_effort", "ultracode_text",
 ])
 async def test_session_propose_checks_each_recommendation_against_its_harness(
     caller, factory_work_item_project, arguments, allowed,

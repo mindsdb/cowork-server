@@ -238,6 +238,16 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
                 raise CloseCheckChanged(session_id)
             for request in _close_requests(asks):
                 settle_in_transaction(session=db, row=request, decision="end_agent", source="launcher", answered_in="inbox")
+            query = select(AskRow).where(AskRow.launch_session_id == session_id, col(AskRow.go_used_at).is_(None))
+            if row.harness != "anton":
+                query = query.where(col(AskRow.handoff).is_not(None))
+            claim = db.exec(query).first()
+            # A cancelled first send never ran an agent. The End event must see its cancellation
+            # before deciding whether to offer the ended agent a second way to run the step.
+            if claim is not None and row.harness == "anton":
+                from cowork.factory.anton_launch import end_pending_anton_start
+
+                end_pending_anton_start(session=db, ask=claim, session_id=session_id, reason=END_AGENT_REASON)
             event = SessionEnded(
                 user_id=stored.user_id, project_id=stored.project_id, session_id=session_id,
                 work_item_id=row.work_item_id, harness=row.harness, source="launcher",
@@ -251,17 +261,17 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
             if tab is not None and tab.closed_at is None:
                 tab.closed_at = datetime.now(UTC)
                 db.add(tab)
-            claim = db.exec(select(AskRow).where(
-                AskRow.launch_session_id == session_id, col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
-            )).first()
-            if claim is not None:
+            if claim is not None and row.harness != "anton":
                 db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
                 reopen_launch_ask(session=db, row=claim, reason=END_AGENT_REASON)
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
     if row.harness == "anton":
+        from cowork.factory.anton_launch import release_ended_anton
+
         _cancel_anton_turn(session_id=session_id)
+        release_ended_anton(db_uri=db_uri, session_id=session_id)
     if row.harness == "codex_engine":
         _stop_engine_session(db_uri=db_uri, session_id=session_id)
         from cowork.factory.branch_worktrees import release_in_transaction

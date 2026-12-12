@@ -498,6 +498,27 @@ class ConversationService:
                     )
                 )
             )
+        from cowork.factory.anton_events import registered_anton_store
+
+        if registered_anton_store() == str(self.session.get_bind().url):
+            from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
+
+            # Factory stores UUIDs as text with hyphens. SQLite's Conversation
+            # UUIDs are hex. Select both columns to keep the match project-local.
+            records = sa_select(
+                func.replace(FactorySessionRecordRow.session_id, "-", ""),
+                func.replace(FactorySessionRecordRow.project_id, "-", ""),
+            ).where(FactorySessionRecordRow.agent == "anton")
+            # Delete records retains the Agents row after removing its record.
+            # A launcher event with no record on an ordinary chat proves no ownership.
+            deleted = sa_select(
+                func.replace(FactorySessionRow.session_id, "-", ""),
+                func.replace(FactorySessionRow.project_id, "-", ""),
+            ).where(
+                FactorySessionRow.projection["harness"].as_string() == "anton",
+                FactorySessionRow.projection["records_deleted"].as_boolean().is_(True),
+            )
+            stmt = stmt.where(tuple_(Conversation.id, Conversation.project_id).not_in(records.union_all(deleted)))
         # created_at then id break ties deterministically so equal-activity rows
         # (e.g. two empty conversations) keep a stable order across polls.
         stmt = stmt.order_by(

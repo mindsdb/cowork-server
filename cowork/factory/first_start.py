@@ -44,7 +44,7 @@ class FactoryStartPick(BaseModel):
             raise ValueError("Unsupported Claude effort")
         if self.harness == "codex_tab" and self.effort is not None and self.effort not in get_args(CodexEffort):
             raise ValueError("Unsupported Codex effort")
-        if self.harness in ("codex_engine", "codex_tab") and self.ultracode:
+        if self.harness != "claude_code" and self.ultracode:
             raise ValueError("Ultracode is a Claude setting")
         if self.harness != "codex_engine" and self.engine_permission_mode is not None:
             raise ValueError("The engine permission mode is a Codex engine setting")

@@ -468,6 +468,14 @@ def answer_first_proposal(
     return ask_from_row(row=row)
 
 
+def _visible_launch(row: AskRow) -> str | None:
+    # A Factory Anton first turn may still fail before persistence. A lost go-check
+    # response cannot open its chat until the first question is committed.
+    if row.go_pick and row.go_pick.get("harness") == "anton" and row.go_used_at is None:
+        return None
+    return row.launch_session_id
+
+
 def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFirstStart:
     with read_transaction(db_uri=db_uri) as session:
         row = first_start_row(session=session, owner=owner, work_item_id=work_item_id)
@@ -485,7 +493,7 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
             work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
             original_opening=is_original_opening(session=session, row=row),
             work_kind=row.proposal["work_kind"], flow_agent=fields["flow_agent"],
-            state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=row.launch_session_id,
+            state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=_visible_launch(row),
         )
 
 
@@ -634,5 +642,5 @@ def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: st
             original_opening=row.start_request_digest is not None and is_original_opening(session=session, row=row),
             work_kind=row.proposal["work_kind"], flow_agent=row.go_pick["flow_agent"],
             state="used" if row.go_used_at is not None else "approved", pick=displayed_pick(row.go_pick),
-            opening=row.start_opening, session_id=row.launch_session_id, start_line=row.go_start_line,
+            opening=row.start_opening, session_id=_visible_launch(row), start_line=row.go_start_line,
         )

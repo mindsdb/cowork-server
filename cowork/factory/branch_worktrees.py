@@ -178,7 +178,7 @@ def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBran
     ).limit(1)).first()
     busy = preparing is not None or len(ids) > 1 or len(known) < len(ids) or any(
         projection.state not in _TRANSFERABLE
-        or (db_uri is not None and projection.harness == "codex_engine"
+        or (db_uri is not None and projection.harness in ("codex_engine", "anton")
             and engine_branch_busy(db_uri=db_uri, session_id=projection.session_id))
         for projection in known
     )
@@ -201,7 +201,7 @@ def _park_engine(*, db_uri: str, holder: Holder, expected: str | None) -> None:
         return
     with read_transaction(db_uri=db_uri) as session:
         projection = _projection(session, expected)
-    if projection is not None and projection.harness == "codex_engine":
+    if projection is not None and projection.harness in ("codex_engine", "anton"):
         try:
             park_idle_engine(db_uri=db_uri, session_id=expected)
         except StateConflict as exc:

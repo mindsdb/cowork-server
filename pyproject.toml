@@ -278,6 +278,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
+pythonpath = ["tests"]
 addopts = "-p tests.factory_connection_rules_off"
 asyncio_mode = "auto"
 # A test that hangs fails on its own name after this many seconds (setup, call

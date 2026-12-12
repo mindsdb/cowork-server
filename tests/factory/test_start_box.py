@@ -184,7 +184,7 @@ async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_
                                      json={"model": model, "effort": effort})
             assert saved.status_code == 200, saved.text
         result = await client.get(FACTORY_START_PREFILL_PATH, headers=START,
-                                  params={"work_kind": kind, "project_id": body["project_id"]})
+                                  params={"work_kind": kind, "project_id": body["project_id"], "harness": "claude_code"})
         assert result.status_code == 200, result.text
         opening = result.json()
         assert opening == {"prefill_source": source, "prefill": {
@@ -352,7 +352,7 @@ async def test_invalid_or_unproven_starts_make_nothing(api, body, factory_home, 
                         {"pick": {**PICK, "permission_mode": "auto"}}, {"pick": {**PICK, "effort": "unsupported"}},
                         {"pick": {**PICK, "engine_permission_mode": "supervised"}}, {"pick": {**PICK, "ask_first": 1}},
                         {"opening": {"prefill_source": "kind_of_work_table", "prefill": {
-                            "harness": "anton", "launch_mode": None, "mode": "manual", **PICK,
+                            "harness": "anton", "launch_mode": "own_login", "mode": "manual", **PICK,
                         }}},
                         {"memory_level": "unknown"}):
             response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, **changes})

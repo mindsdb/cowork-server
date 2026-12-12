@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+from collections.abc import Awaitable, Callable
 
 from cowork.code_sandbox import refuse_a_missing_policy
 from cowork.common.settings.app_settings import get_app_settings
@@ -72,9 +73,13 @@ def build_chat_session(config):
 # reference to a task once nothing else does, so a dropped `create_task` result
 # can be garbage-collected mid-flight. Discarded on completion.
 _scratchpad_closes: set[asyncio.Task[None]] = set()
+# A failed Factory close owns the manager and its checkout lease until a later drain retries it.
+_retry_scratchpad_closes: set[Callable[[], object]] = set()
 
 
-def close_session_scratchpads(session, *, owner: str) -> None:
+def close_session_scratchpads(
+    session, *, owner: str, after_close: Callable[[], Awaitable[None]] | None = None,
+) -> asyncio.Task[None] | None:
     """Kill the scratchpad processes a finished ChatSession started.
 
     Every pad is a child process that exits only when told to. Dropping the
@@ -95,24 +100,47 @@ def close_session_scratchpads(session, *, owner: str) -> None:
     later cleanup steps still run. `drain_scratchpad_closes` waits for any
     still running at shutdown.
     """
+    retry = (functools.partial(close_session_scratchpads, session, owner=owner, after_close=after_close)
+             if after_close is not None else None)
     manager = getattr(session, "_scratchpads", None)
     if manager is None:
         # anton's ChatSession.__init__ always sets it, so None means an anton
         # release renamed it. The desktop wheel installs anton outside uv.lock,
         # where no test pins the name, so say so instead of leaking quietly.
         logger.warning("Cannot close the scratchpads of %s: the session has no _scratchpads", owner)
+        if retry is not None:
+            _retry_scratchpad_closes.add(retry)
         return
+
+    async def close():
+        if after_close is None:
+            await manager.close_all()
+            return
+        try:
+            await manager.close_all()
+        except (Exception, asyncio.CancelledError):
+            # Anton retains its pads until all close. Retry any unfinished child before
+            # giving the worktree to another agent, even if the first close was cancelled.
+            logger.warning("Retrying the scratchpad close for %s", owner, exc_info=True)
+            await manager.close_all()
+        await after_close()
+
     try:
-        task = asyncio.get_running_loop().create_task(manager.close_all())
+        task = asyncio.get_running_loop().create_task(close())
     except Exception:
         logger.exception("Could not schedule closing the scratchpads of %s", owner)
+        if retry is not None:
+            _retry_scratchpad_closes.add(retry)
         return
     _scratchpad_closes.add(task)
-    task.add_done_callback(functools.partial(_log_scratchpad_close, owner=owner))
+    task.add_done_callback(functools.partial(_log_scratchpad_close, owner=owner, retry=retry))
+    return task
 
 
-def _log_scratchpad_close(task: asyncio.Task[None], *, owner: str) -> None:
+def _log_scratchpad_close(task: asyncio.Task[None], *, owner: str, retry: Callable[[], object] | None) -> None:
     _scratchpad_closes.discard(task)
+    if retry is not None and (task.cancelled() or task.exception() is not None):
+        _retry_scratchpad_closes.add(retry)
     if task.cancelled():
         logger.warning("Closing the scratchpads of %s was cancelled; some may still be running", owner)
         return
@@ -133,6 +161,12 @@ async def drain_scratchpad_closes(*, timeout: float = 5.0) -> None:
     exits reads EOF on stdin and exits. `asyncio.wait` does not cancel on
     timeout, so a slow close keeps running for as long as the loop does.
     """
+    # Try each previously failed Factory close once per drain. A permanently
+    # unclosed child keeps its lease and cannot block other sessions' cleanup.
+    retries = tuple(_retry_scratchpad_closes)
+    _retry_scratchpad_closes.clear()
+    for retry in retries:
+        retry()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while pending := [task for task in _scratchpad_closes if not task.done()]:

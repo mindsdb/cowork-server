@@ -311,9 +311,8 @@ def test_snapshot_takes_the_agent_name_and_queue_from_the_same_project(factory_h
     ({"harness": "codex_tab", "effort": "none"}, False),
     ({"harness": "claude_code", "effort": "High"}, False),
     ({"harness": "claude_code", "model": "-not-a-model"}, False),
-    # Each effort fits only a harness that offers it: ultra is Codex's alone, and Anton takes none.
     ({"harness": "claude_code", "effort": "ultra"}, False),
-    ({"harness": "anton", "effort": "high"}, False),
+    ({"harness": "anton", "effort": "high"}, True),
 ], ids=[
     "claude", "codex_ultra", "codex_engine_xhigh", "codex_engine_none", "defaults", "anton_no_effort", "unknown_effort",
     "codex_tab_none", "uppercase_effort", "bad_model", "claude_ultra", "anton_high",
@@ -337,7 +336,7 @@ def test_a_stored_proposal_takes_the_efforts_and_models_its_picks_offer(picks, a
     ("codex_engine", "", False),
     ("codex_tab", "none", False),
     ("claude_code", "none", False),
-    ("anton", "none", False),
+    ("anton", "none", True),
 ])
 def test_a_codex_engine_offers_any_level_of_the_reasoning_effort_shape(harness, effort, offered):
     """The Codex engine takes the levels its model advertises, which its task's creation checks; every other

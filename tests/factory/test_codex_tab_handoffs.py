@@ -21,7 +21,7 @@ from cowork.factory.handoffs import (
     withdraw_hosted_plan_on_conversation_change,
 )
 from cowork.factory.hooks import ReceivedHook
-from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH, StartPrefill
 from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import WorkItemCreate
@@ -44,7 +44,7 @@ store = test_launch_go.store
 
 #: The pick a hand-off's card sends for Codex · your sign-in.
 CODEX = {"model": None, "effort": "high", "ultracode": False, "harness": "codex_tab"}
-#: The general item's hand-off proposal on Claude Code, which ``resolve_start_prefill`` opens for this account.
+#: The general item's hand-off proposal on its shipped Anton pick.
 ANSWER_LINE = (
     "Answer on work item 1 (general). Read it with work_item_get for wi_1, and load your Factory skills general and "
     "answer-question (in Claude Code, cowork-factory:general and cowork-factory:answer-question) and follow them."
@@ -93,7 +93,7 @@ async def answer_hand_off(client, body, home) -> tuple[str, str]:
     item_id, _ = await _start_item(client, body, "general")
     await _gate(client, item_id)
     card = _only_card(home)
-    assert (card.proposal.harness, card.proposal.start_line) == ("claude_code", ANSWER_LINE)
+    assert (card.proposal.harness, card.proposal.start_line) == ("anton", ANSWER_LINE)
     started = await _answer(client, card, "start", pick=CODEX, start_line=card.proposal.start_line)
     assert started.status_code == 200, started.text
     return item_id, card.ask_id
@@ -159,7 +159,7 @@ def test_a_hand_offs_proposal_carries_its_opening_words_on_each_harness_its_card
         "cowork-factory:answer-question) and follow them."
     )
     assert proposal.start_line_heads == {
-        "claude_code": claude_line, "codex_engine": claude_line, "codex_tab": codex_line,
+        "anton": claude_line, "claude_code": claude_line, "codex_engine": claude_line, "codex_tab": codex_line,
     }
     assert proposal.start_line == claude_line + "\nCheck the release notes first."
 
@@ -167,6 +167,8 @@ def test_a_hand_offs_proposal_carries_its_opening_words_on_each_harness_its_card
 async def hand_off_on(client, body, harness: str) -> str:
     """A general item whose Start work hands off to Answer, the hand-off proposed on ``harness``: the Start box's
     harness, which the hand-off falls back to when nothing else names one."""
+    removed = await client.delete(FACTORY_KIND_OF_WORK_PATH + "/general", headers=START)
+    assert removed.status_code == 204, removed.text
     opening = {"prefill_source": "harness_default", "prefill": {
         "harness": harness, "launch_mode": "own_login" if harness == "claude_code" else None, "model": None,
         "effort": None, "ultracode": False, "mode": "manual",

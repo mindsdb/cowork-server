@@ -67,6 +67,8 @@ class GoPick(BaseModel):
             raise ValueError("the engine permission mode is a Codex engine setting")
         if self.ask_first and self.harness == "claude_code" and self.permission_mode != "default":
             raise ValueError("Ask in the Inbox starts Claude Code in its default permission mode")
+        if self.harness == "anton" and (self.launch_mode is not None or self.permission_mode or self.ultracode):
+            raise ValueError("Anton takes no Claude launch mode, permission flag or Ultracode")
         # A Codex tab passes Codex's own flags: Ask in the Inbox picks its Codex recommendation in desktop main.
         if self.harness == "codex_tab" and (
             self.launch_mode is not None or self.permission_mode is not None or self.ultracode

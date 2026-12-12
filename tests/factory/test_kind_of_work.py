@@ -139,13 +139,14 @@ def test_get_lists_shipped_rows_then_only_this_owners_project_overrides(picks, f
     for kind, source, model, effort in [
         ("small_fix", "kind_of_work_table", sonnet, "high"),
         ("docs", "kind_of_work_table", sonnet, "low"),
-        ("general", "harness_default", None, None),
+        ("general", "kind_of_work_table", sonnet, "medium"),
     ]:
         response = picks.get(FACTORY_START_PREFILL_PATH, headers=headers, params={**params, "work_kind": kind})
         assert response.status_code == 200
         assert response.json() == {
             "prefill_source": source,
-            "prefill": {"harness": "claude_code", "launch_mode": "own_login", "model": model,
+            "prefill": {"harness": "anton" if kind == "general" else "claude_code",
+                        "launch_mode": None if kind == "general" else "own_login", "model": model,
                         "effort": effort, "ultracode": False, "mode": "manual"},
         }
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(0,)]
@@ -412,7 +413,7 @@ def test_each_codex_path_reads_only_its_own_personal_line(
     # ``gpt`` is a MindsHub id, and the user's own Codex has no model by that name.
     engine_line = {"model": "gpt", "effort": "high", "ultracode": False}
     assert picks.put(FACTORY_DEFAULT_PICKS_PATH + "/codex", headers=WINDOW, json=engine_line).status_code == 200
-    assert _opening(picks, "general")["prefill_source"] == "harness_default"
+    assert _opening(picks, "general")["prefill_source"] == "kind_of_work_table"
     project = factory_work_item_project
     assert _opening(picks, "general", project, "codex_engine")["prefill_source"] == "user_default"
     own = _opening(picks, "general", project, "codex_tab")
@@ -434,9 +435,9 @@ def test_each_codex_path_reads_only_its_own_personal_line(
             return resolve_start_prefill(session=db, owner="alex", project_id=None, work_kind="general", **selection)
 
         # A hand-off that kept the user's own Codex reads that line, and the engine's line stays the engine's.
-        handoff = resolve(fallback_harness="codex_tab")
+        handoff = resolve(fallback_harness="codex_tab", supported_harnesses=("codex_tab", "codex_engine"))
         assert (handoff.prefill_source, handoff.prefill.model_dump()) == ("user_default", own_pick)
-        handoff = resolve(fallback_harness="codex_engine")
+        handoff = resolve(fallback_harness="codex_engine", supported_harnesses=("codex_tab", "codex_engine"))
         assert (handoff.prefill.harness, handoff.prefill.model) == ("codex_engine", "gpt")
         # Without a hand-off harness, the engine's line comes first, as in Settings.
         first = resolve(supported_harnesses=("codex_tab", "codex_engine"))
