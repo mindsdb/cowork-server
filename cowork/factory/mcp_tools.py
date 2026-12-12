@@ -41,6 +41,7 @@ from cowork.factory.mail import (
     wait_for_mail,
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
@@ -195,6 +196,15 @@ class Caller:
 
 class ToolRefusal(Exception):
     """A shared tool refusal code safe to return to the agent."""
+
+
+def _invalid_argument_text(*, error: ValidationError) -> str:
+    """``invalid_argument``, with the hint an input model's own check wrote when that check alone refused. Those
+    messages are Cowork's text, never the caller's input."""
+    checks = [detail["ctx"]["error"] for detail in error.errors() if detail["type"] == "value_error"]
+    if len(checks) != len(error.errors()):
+        return "invalid_argument"
+    return "invalid_argument: " + "; ".join(str(check) for check in checks)
 
 
 def _caller(capability: CapabilityRecord, request: QuestionRequest | None = None) -> Caller:
@@ -463,6 +473,9 @@ class Tool[Args: BaseModel]:
     #: ``\uXXXX`` escapes, which cost the agent several tokens a character.
     #: Only a tool whose result holds no hidden characters sets it.
     ensure_ascii: bool = True
+    #: True adds the hint an input model's own check wrote to its
+    #: ``invalid_argument``. Every other tool answers the bare code.
+    explains_invalid_arguments: bool = False
 
     def allows(self, scope: SessionScope) -> bool:
         return self.offered_to(flow_agent=scope.flow_agent, harness=scope.harness, work_item_id=scope.work_item_id)
@@ -488,7 +501,9 @@ class Tool[Args: BaseModel]:
             raise ToolRefusal("wrong_agent")
         try:
             return caller, self.input_model.model_validate(arguments)
-        except ValidationError:
+        except ValidationError as error:
+            if self.explains_invalid_arguments:
+                raise ToolRefusal(_invalid_argument_text(error=error)) from None
             raise ToolRefusal("invalid_argument") from None
 
     def _run(self, capability: CapabilityRecord, arguments: dict) -> dict:
@@ -508,9 +523,9 @@ class Tool[Args: BaseModel]:
                 payload = await self.handler(caller, args)
             else:
                 payload = await asyncio.to_thread(self._run, capability, arguments)
-        except HandoffError as refusal:
+        except (HandoffError, RuleRefusal) as refusal:
             return {"content": [{"type": "text", "text": refusal.agent_text()}], "isError": True}
-        except (ToolRefusal, QuestionError, RuleRefusal) as refusal:
+        except (ToolRefusal, QuestionError) as refusal:
             return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -739,14 +754,28 @@ ASK_USER = Tool(
 MEMORY_PROPOSE = Tool(
     name="memory_propose", description=MEMORY_PROPOSAL_INSTRUCTION, input_model=RuleProposalInput,
     allowed_agents=_EVERY_AGENT, allowed_harnesses=frozenset({"claude_code", "codex_engine"}),
-    needs_factory_context=True,
+    needs_factory_context=True, explains_invalid_arguments=True,
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=lambda caller, args: propose(scope=caller.scope, session_id=caller.session_id, args=args),
+)
+MEMORY_READ = Tool(
+    name="memory_read",
+    description=(
+        "Read one memory slot as its file holds it, with its version, or null when Cowork recorded none."
+        " global, project and managed take slot; project is your Cowork project's."
+        " repository reads the facts agents learned about one of your work item's repositories, named in repo as"
+        " owner/path or host/owner/path; a work item with one repository may leave repo out."
+        f" A repository read stops after {REPOSITORY_READ_LINES} lines or {REPOSITORY_READ_BYTES // 1024} KB and"
+        " then returns truncated true."
+    ),
+    input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT, allowed_harnesses=frozenset({"claude_code", "codex_engine"}),
+    needs_factory_context=True, annotations={"readOnlyHint": True},
+    handler=lambda caller, args: read_memory(scope=caller.scope, args=args),
 )
 TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, STEP_DONE, LIBRARY_READ,
-        LIBRARY_WRITE, TRAY_READ, MEMORY_PROPOSE, *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
+        LIBRARY_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
     )
 }

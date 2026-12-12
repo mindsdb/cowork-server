@@ -11,6 +11,7 @@ from cowork.common.settings.user_settings import get_user_settings
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.repository_memory import RepositoryTier, repository_facts_line, work_item_repository_tiers
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction
@@ -27,12 +28,15 @@ class FactoryLaunchMemory(BaseMemoryAdapter):
 
     PROMPT_INJECT_SLOTS = [MemorySlot.PROFILE, MemorySlot.RULES]
 
-    def compose(self, *, project_path: Path | None) -> str:
+    def compose(self, *, project_path: Path | None, repositories: list[RepositoryTier] | None = None) -> str:
+        """The tiers' text, then a line naming the work item's repositories and their fact counts."""
         if not get_user_settings(LOCAL_SCOPE).memory_enabled:
             return ""
         if project_path is None:
-            return self._format_global_prompt_context().strip()
-        return self.build_prompt_context(project_path).strip()
+            memory = self._format_global_prompt_context().strip()
+        else:
+            memory = self.build_prompt_context(project_path).strip()
+        return "\n\n".join(part for part in (memory, repository_facts_line(tiers=repositories or [])) if part)
 
 
 def memory_project_path(*, session: Session, project_id: str) -> Path | None:
@@ -70,7 +74,12 @@ def engine_memory_instructions(
     with read_transaction(db_uri=db_uri) as session:
         frame = _engine_frame(session=session, session_id=session_id)
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
-    memory = FactoryLaunchMemory().compose(project_path=path)
+        launch = last_launch_state_in_transaction(session=session, session_id=session_id)
+        tiers = work_item_repository_tiers(
+            session=session, owner_user_id=launch[0].user_id, project_id=launch[0].project_id,
+            work_item_id=launch[0].work_item_id,
+        ) if launch is not None else []
+    memory = FactoryLaunchMemory().compose(project_path=path, repositories=tiers)
     folders = extra_folders_instruction(folders=extra_folders)
     return with_frame(frame, instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)
 

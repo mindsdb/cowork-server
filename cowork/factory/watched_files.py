@@ -18,6 +18,20 @@ FileRead = bytes | Literal["missing", "link", "too_large", "not_regular"]
 
 # Project ids are UUIDs. This key identifies the operator tier in the slot-version table.
 MANAGED_PROJECT_KEY = "managed"
+#: A repository tier's key in the slot-version table: this prefix, then the
+#: lowercased host and repository path (cowork.factory.repository_memory).
+REPOSITORY_KEY_PREFIX = "repo:"
+
+
+def memory_slot_key(*, scope: str, project_id: str, repo: str | None = None) -> str:
+    """The slot-version key of a memory scope: empty for global, the project's id, or a repository tier's key."""
+    if scope == "repository":
+        if not repo:
+            raise ValueError("A repository memory item needs its repository")
+        return REPOSITORY_KEY_PREFIX + repo
+    if scope == "managed":
+        return MANAGED_PROJECT_KEY
+    return project_id if scope == "project" else ""
 
 
 def is_link(*, info: os.stat_result) -> bool:
@@ -45,6 +59,9 @@ def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextM
     root = directory.parent.parent if project_key else directory
     if project_key == MANAGED_PROJECT_KEY:
         root = directory.parent
+    elif project_key.startswith(REPOSITORY_KEY_PREFIX):
+        # <global tier>/repositories/<host>/<path>: check every folder below the global tier.
+        root = directory.parents[len(project_key.removeprefix(REPOSITORY_KEY_PREFIX).split("/"))]
     return named_folder(base=root.parent, parts=directory.relative_to(root.parent).parts, host_root=True)
 
 

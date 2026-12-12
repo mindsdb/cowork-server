@@ -200,6 +200,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
+    ("/api/v1/factory/memory/repositories", ("GET",)): (
+        "read every repository fact with the agent, work item and command each came from"),
+    ("/api/v1/factory/memory/repositories/remove", ("POST",)): (
+        "remove a repository fact that later agents read, as a new version of its file"),
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
@@ -1003,7 +1007,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # every agent of the Project can write.
     # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
     # that a box took back a closed record's words, which drops them.
-    assert len(proof_routes) <= 221, (
+    # Memories' repository facts list and their Remove add two.
+    assert len(proof_routes) <= 223, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

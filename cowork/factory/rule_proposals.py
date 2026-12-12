@@ -27,7 +27,14 @@ RuleKind = Literal["always", "never", "when"]
 
 
 class RuleRefusal(Exception):
-    """A code an agent can act on."""
+    """A code an agent can act on. ``str()`` stays the bare code; ``hint`` tells the agent what to do instead."""
+
+    def __init__(self, code: str, *, hint: str | None = None) -> None:
+        super().__init__(code)
+        self.hint = hint
+
+    def agent_text(self) -> str:
+        return f"{self}: {self.hint}" if self.hint else str(self)
 
 
 def valid_rule_text(*, text: str) -> str:
@@ -43,12 +50,18 @@ def valid_rule_text(*, text: str) -> str:
 class RuleProposalInput(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    slot: MemorySlot
-    scope: Literal["global", "project", "managed"]
+    slot: MemorySlot | None = Field(default=None, description="Required, except for a repository fact, which is a lesson.")
+    scope: Literal["global", "project", "managed", "repository"]
     kind: RuleKind | None = None
     text: str = Field(min_length=1, max_length=2048)
-    quote: str | None = Field(default=None, max_length=2048)
-    replaces: str | None = Field(default=None, min_length=1, max_length=2048, description="Exact existing rule to replace in the same scope.")
+    quote: str | None = Field(default=None, max_length=2048, description="The user's exact typed words. Never for a repository fact.")
+    replaces: str | None = Field(default=None, min_length=1, max_length=2048, description="Exact existing rule or fact to replace in the same scope.")
+    repo: str | None = Field(default=None, min_length=1, max_length=512, description=(
+        "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path. Optional "
+        "when the work item has one repository."))
+    evidence: str | None = Field(default=None, max_length=8192, description=(
+        "Repository scope only: the foreground call that established the fact, a simple command or one chained only "
+        "with &&: the exact command you ran, including any cd prefix."))
 
     @field_validator("text", "replaces")
     @classmethod
@@ -64,8 +77,14 @@ class RuleProposalInput(BaseModel):
 
     @model_validator(mode="after")
     def _slot_kind(self) -> Self:
-        if self.replaces is not None and self.slot != "rules":
-            raise ValueError("Only a changed rule can replace another rule")
+        if self.scope == "repository":
+            if self.slot not in (None, "lessons") or self.quote is not None:
+                raise ValueError("A repository fact is a lesson that cites evidence, not a quote")
+            self.slot = "lessons"
+        elif self.slot is None or self.repo is not None or self.evidence is not None:
+            raise ValueError("Only a repository fact names a repository and evidence")
+        if self.replaces is not None and self.slot != "rules" and self.scope != "repository":
+            raise ValueError("Only a changed rule or repository fact can replace another")
         if (self.slot == "rules") != (self.kind is not None):
             raise ValueError("Only a rule takes a kind")
         return self
@@ -128,29 +147,22 @@ def _find_quote(*, db: Session, scope: SessionScope, turn: FactoryEventRow,
     return None
 
 
-def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RuleProposalInput,
-             at: datetime, enabled: bool, launch: FactoryEventRow) -> tuple[dict, TypedQuote | None]:
-    from cowork.factory.memory_versions import rule_kinds, saved_rule_exists
-
-    if not enabled:
-        return {"error": "memory_off"}, None
-    if (args.scope == "managed" or (args.scope == "project" and args.slot == "profile")
-            or (args.scope == "global" and args.slot == "lessons")):
-        return {"error": "read_only_scope"}, None
-    if args.quote is None or not args.quote.strip():
-        return {"error": "missing_quote"}, None
-
-    source = "hook" if scope.harness == "claude_code" else "engine"
-    session_events = select(FactoryEventRow).where(
+def _session_events(*, scope: SessionScope, session_id: str):
+    return select(FactoryEventRow).where(
         FactoryEventRow.user_id == scope.user_id, FactoryEventRow.project_id == scope.project_id,
         FactoryEventRow.session_id == session_id, FactoryEventRow.harness == scope.harness,
         FactoryEventRow.seq > scope.launch_seq,
     )
-    boundaries = session_events.where(FactoryEventRow.source == source)
-    turn = db.exec(boundaries.where(FactoryEventRow.kind == "turn.started")
+
+
+def _open_turn(*, db: Session, scope: SessionScope, session_id: str) -> FactoryEventRow | None:
+    """The caller's newest native turn in this launch, unless it has already ended."""
+    source = "hook" if scope.harness == "claude_code" else "engine"
+    session_events = _session_events(scope=scope, session_id=session_id)
+    turn = db.exec(session_events.where(FactoryEventRow.source == source, FactoryEventRow.kind == "turn.started")
                    .order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if turn is None:
-        return {"error": "quote_not_typed"}, None
+        return None
     ended = session_events.where(
         FactoryEventRow.seq > turn.seq,
         col(FactoryEventRow.data)["turn_index"].as_integer() == turn.data["turn_index"],
@@ -160,7 +172,27 @@ def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RulePro
     if turn.harness_session_id:
         ended = ended.where(col(FactoryEventRow.harness_session_id).is_(None) |
                             (FactoryEventRow.harness_session_id == turn.harness_session_id))
-    if db.exec(ended.limit(1)).first() is not None:
+    return turn if db.exec(ended.limit(1)).first() is None else None
+
+
+def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RuleProposalInput,
+             at: datetime, enabled: bool, launch: FactoryEventRow) -> tuple[dict, TypedQuote | None]:
+    from cowork.factory.memory_versions import rule_kinds, saved_rule_exists
+
+    if not enabled:
+        return {"error": "memory_off"}, None
+    if args.scope == "repository":
+        return _collect_fact(db=db, scope=scope, session_id=session_id, args=args, at=at, launch=launch), None
+    if (args.scope == "managed" or (args.scope == "project" and args.slot == "profile")
+            or (args.scope == "global" and args.slot == "lessons")):
+        return {"error": "read_only_scope"}, None
+    if args.quote is None or not args.quote.strip():
+        return {"error": "missing_quote"}, None
+
+    source = "hook" if scope.harness == "claude_code" else "engine"
+    boundaries = _session_events(scope=scope, session_id=session_id).where(FactoryEventRow.source == source)
+    turn = _open_turn(db=db, scope=scope, session_id=session_id)
+    if turn is None:
         return {"error": "quote_not_typed"}, None
     quoted = _find_quote(db=db, scope=scope, turn=turn, boundaries=boundaries, quote=args.quote)
     if quoted is None:
@@ -187,25 +219,82 @@ def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RulePro
         return {"error": error.body["detail"]}, quoted
     if duplicate is not None:
         return {"state": "duplicate", "date": duplicate.isoformat()}, quoted
-
-    draft = db.get(FactoryRuleTurn, turn.seq)
-    if draft is None:
-        open_cards = db.exec(select(func.count()).select_from(AskRow).where(
-            AskRow.user_id == scope.user_id, AskRow.session_id == session_id, AskRow.kind == "rule_proposal",
-            AskRow.state == "open",
-        )).one()
-        # A later turn can start before the previous end is delivered. Its
-        # predecessor already has a promised card and uses one of the slots.
-        pending_cards = db.exec(select(func.count()).select_from(FactoryRuleTurn).where(
-            FactoryRuleTurn.launch_seq == scope.launch_seq, func.json_array_length(FactoryRuleTurn.items) > 0,
-        )).one()
-        if open_cards + pending_cards >= 3:
-            return {"error": "too_many_proposals"}, quoted
-        draft = FactoryRuleTurn(turn_seq=turn.seq, ask_id=f"rule-{turn.event_id}", user_id=scope.user_id,
-                                session_id=session_id, launch_seq=scope.launch_seq, items=[])
     item = RuleItem(slot=args.slot, scope=args.scope, text=args.text, rule_kind=args.kind,
                     quote=args.quote, quote_turn_id=quoted.turn_id, quote_at=quoted.at,
                     replaces=replaces, replaces_kind=replaces_kind)
+    return _join_card(db=db, scope=scope, session_id=session_id, turn=turn, launch=launch, item=item, at=at), quoted
+
+
+def _collect_fact(*, db: Session, scope: SessionScope, session_id: str, args: RuleProposalInput,
+                  at: datetime, launch: FactoryEventRow) -> dict:
+    """Check a repository fact's repository and evidence, then add it to its turn's card like a lesson."""
+    from cowork.factory.memory_versions import slot_entry_texts
+    from cowork.factory.repository_facts import (
+        OPEN_TURN_HINT, EvidenceMissing, find_evidence, normalized_fact, refresh_fact_date,
+    )
+    from cowork.factory.repository_memory import matching_tier, repository_hint, work_item_repository_tiers
+
+    if args.evidence is None or not args.evidence.strip():
+        return {"error": "missing_evidence"}
+    tiers = work_item_repository_tiers(session=db, owner_user_id=scope.user_id, project_id=scope.project_id,
+                                       work_item_id=scope.work_item_id)
+    tier = matching_tier(repo=args.repo, tiers=tiers)
+    if tier is None:
+        return {"error": "invalid_argument", "hint": repository_hint(tiers=tiers)}
+    turn = _open_turn(db=db, scope=scope, session_id=session_id)
+    if turn is None:
+        return {"error": "evidence_not_found", "hint": OPEN_TURN_HINT}
+    found = find_evidence(db=db, harness=scope.harness, session_events=_session_events(scope=scope, session_id=session_id),
+                          evidence=args.evidence)
+    if isinstance(found, EvidenceMissing):
+        return {"error": "evidence_not_found", "hint": found.hint}
+    if db.get(FactoryDroppedRule, (scope.user_id, rule_text_hash(text=args.text))) is not None:
+        return {"error": "dropped_before"}
+    try:
+        saved = slot_entry_texts(session=db, key=tier.key, slot="lessons")
+    except AskError as error:
+        return {"error": error.body["detail"]}
+    by_normal = {normalized_fact(text): text for text in saved}
+    replaces = None
+    if args.replaces is not None:
+        replaces = by_normal.get(normalized_fact(args.replaces))
+        if replaces is None:
+            return {"error": "invalid_argument"}
+    if normalized_fact(args.text) in by_normal and replaces in (None, by_normal[normalized_fact(args.text)]):
+        refresh_fact_date(session=db, key=tier.key, text=args.text, at=at)
+        return {"state": "duplicate", "date": at.isoformat()}
+    item = RuleItem(slot="lessons", scope="repository", text=args.text, replaces=replaces, repo=tier.path,
+                    repo_name=tier.name, command=found.command, evidence_seq=found.event.seq)
+    return _join_card(db=db, scope=scope, session_id=session_id, turn=turn, launch=launch, item=item, at=at)
+
+
+def _holds(items: list[dict], *, facts: bool) -> bool:
+    """Whether a card's items hold a repository fact, or with ``facts`` false a quoted item: a rule, profile line
+    or lesson."""
+    return any((RuleItem.model_validate(item).scope == "repository") == facts for item in items)
+
+
+def _join_card(*, db: Session, scope: SessionScope, session_id: str, turn: FactoryEventRow, launch: FactoryEventRow,
+               item: RuleItem, at: datetime) -> dict:
+    """Add the item to its turn's card, which opens when the turn ends."""
+    draft = db.get(FactoryRuleTurn, turn.seq)
+    if draft is None:
+        open_cards = db.exec(select(AskRow.rules).where(
+            AskRow.user_id == scope.user_id, AskRow.session_id == session_id, AskRow.kind == "rule_proposal",
+            AskRow.state == "open",
+        )).all()
+        # A later turn can start before the previous end is delivered. Its
+        # predecessor already has a promised card and uses one of the slots.
+        pending_cards = db.exec(select(FactoryRuleTurn.items).where(
+            FactoryRuleTurn.launch_seq == scope.launch_seq, func.json_array_length(FactoryRuleTurn.items) > 0,
+        )).all()
+        # Quoted items and facts each have three slots, so facts never use up a rule's. A card holding both
+        # counts for both.
+        facts = item.scope == "repository"
+        if sum(_holds(items, facts=facts) for items in [*open_cards, *pending_cards]) >= 3:
+            return {"error": "too_many_proposals"}
+        draft = FactoryRuleTurn(turn_seq=turn.seq, ask_id=f"rule-{turn.event_id}", user_id=scope.user_id,
+                                session_id=session_id, launch_seq=scope.launch_seq, items=[])
     data = item.model_dump(mode="json")
     if data not in draft.items:
         items = [*draft.items, data]
@@ -213,10 +302,10 @@ def _collect(*, db: Session, scope: SessionScope, session_id: str, args: RulePro
         # and the event stream share the redactor's bounded display representation.
         card = _card(draft=draft, launch=launch, items=items, at=at)
         if not _fits_opening(card=card, launch=launch):
-            return {"error": "too_many_proposals"}, quoted
+            return {"error": "too_many_proposals"}
         draft.items = items
         db.add(draft)
-    return {"state": "pending", "ask_id": draft.ask_id}, quoted
+    return {"state": "pending", "ask_id": draft.ask_id}
 
 
 def propose(*, scope: SessionScope, session_id: str, args: RuleProposalInput) -> dict:
@@ -242,7 +331,7 @@ def propose(*, scope: SessionScope, session_id: str, args: RuleProposalInput) ->
         ))
     notifier_for(db_uri=scope.db_uri).publish()
     if "error" in result:
-        raise RuleRefusal(result["error"])
+        raise RuleRefusal(result["error"], hint=result.get("hint"))
     return result
 
 
@@ -288,12 +377,27 @@ def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None
         _open_draft(session=session, draft=draft, launch=launch, at=end.at)
 
 
+def _counted(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _card_summary(*, agent: str, rules: list[RuleItem]) -> str:
+    """The card's heading, counting rules, lessons and repository facts apart, as the desktop's rule card heading
+    does: a fact is a repository item, a lesson any other item of the lessons slot, and the rest are rules."""
+    facts = sum(rule.scope == "repository" for rule in rules)
+    lessons = sum(rule.scope != "repository" and rule.slot == "lessons" for rule in rules)
+    parts = [_counted(count, noun) for count, noun in
+             ((len(rules) - facts - lessons, "rule"), (lessons, "lesson"), (facts, "fact")) if count]
+    counted = parts[0] if len(parts) == 1 else (
+        " and ".join(parts) if len(parts) == 2 else f"{', '.join(parts[:-1])}, and {parts[-1]}")
+    return f"{agent} wants to remember {counted}"
+
+
 def _card(*, draft: FactoryRuleTurn, launch: FactoryEventRow, items: list[dict], at: datetime) -> Ask:
     rules = [RuleItem.model_validate(item) for item in items]
     return Ask(ask_id=draft.ask_id, kind="rule_proposal", session_id=launch.session_id, work_item_id=launch.work_item_id,
-               harness=launch.harness, summary=f"{launch.data['name']} wants to remember {len(rules)} "
-               f"{'rule' if len(rules) == 1 else 'rules'}", rules=rules, messages_unchecked=launch.harness == "claude_code",
-               answerable_in=["inbox"], opened_at=at)
+               harness=launch.harness, summary=_card_summary(agent=launch.data["name"], rules=rules), rules=rules,
+               messages_unchecked=launch.harness == "claude_code", answerable_in=["inbox"], opened_at=at)
 
 
 def _fits_opening(*, card: Ask, launch: FactoryEventRow) -> bool:

@@ -2,7 +2,9 @@
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
 
-A Project that lists no extra folders launches every agent as the base did, and its configs name no extra folders. A
+The fixture predates repository facts, so each base launch first gains their memory line and instruction
+(``_with_repository_facts``). A Project that lists no extra folders then launches every agent as the base did, and its
+configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
 instructions as one paragraph before the memory proposal instruction, to the macOS profile as each folder's .claude
 and .git read-only entries, and, on a turn that writes, as a writable folder in the profile and on Linux.
@@ -31,9 +33,33 @@ BASE = ExtraFolderRuns.model_validate_json(
 )
 
 
+#: The memory proposal instruction as the base launched it, before repository facts joined it.
+BASE_PROPOSAL_INSTRUCTION = MEMORY_PROPOSAL_INSTRUCTION.split(" Before you run a repository's checks")[0]
+#: The memory line a work item on the test's one repository adds, with no fact saved yet.
+REPOSITORY_LINE = (
+    'Repository facts: example/parser (0). Read them with memory_read (scope "repository", repo as listed here) '
+    "before you run checks."
+)
+
+
+def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with what repository facts add to every engine launch: the memory line that names the work
+    item's repository, and the proposal instruction's sentences on reading and proposing facts."""
+    def added(text: str) -> str:
+        assert text.count(BASE_PROPOSAL_INSTRUCTION) == 1
+        return text.replace(BASE_PROPOSAL_INSTRUCTION, f"{REPOSITORY_LINE}\n\n{MEMORY_PROPOSAL_INSTRUCTION}")
+
+    thread = launch.thread_params["developerInstructions"]
+    return launch.model_copy(update={
+        "developer_instructions": added(launch.developer_instructions),
+        "thread_params": {**launch.thread_params, "developerInstructions": added(thread)},
+    })
+
+
 def _base(mode: PermissionMode) -> EngineLaunches:
+    """The base's launches in ``mode``, with repository facts' additions, which the fixture predates."""
     run, = (run for run in BASE.runs if run.project_mode == mode)
-    return run
+    return run.model_copy(update={"launches": [_with_repository_facts(launch) for launch in run.launches]})
 
 
 async def _run(

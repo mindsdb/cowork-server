@@ -94,14 +94,19 @@ def _default_branch(resource: RepositoryResource) -> str:
     return default_branch
 
 
-def _project_repositories(
-    *, session: Session, project_id: str, require_checkout: bool,
-) -> dict[str, RepositoryResource]:
+def project_repository_resources(*, session: Session, project_id: str) -> dict[str, RepositoryResource]:
+    """The Project's repositories by resource id. Raises ``WorkItemProjectNotFound``."""
     project = local_project_in_transaction(session=session, project_id=project_id)
-    resources = {
+    return {
         row.id: row for row in ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).list_resources(project)
         if isinstance(row, RepositoryResource)
     }
+
+
+def _project_repositories(
+    *, session: Session, project_id: str, require_checkout: bool,
+) -> dict[str, RepositoryResource]:
+    resources = project_repository_resources(session=session, project_id=project_id)
     if require_checkout and any(not resource.local_path for resource in resources.values()):
         raise WorkItemRepositoryError("Clone this repository to start an agent on it.")
     return resources

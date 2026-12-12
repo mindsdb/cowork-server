@@ -55,7 +55,9 @@ AskKind = Literal[
 #: or cancels in the Inbox (``cowork.factory.session_end``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
 MemorySlot = Literal["profile", "rules", "lessons"]
-MemoryScope = Literal["global", "project"]
+#: A repository item is a fact an agent learned about one of its work item's
+#: repositories; it lives in that repository's ``lessons`` slot.
+MemoryScope = Literal["global", "project", "repository"]
 
 
 class Grant(BaseModel):
@@ -165,11 +167,29 @@ class RuleItem(BaseModel):
     replaces: str | None = None
     replaces_kind: Literal["always", "never", "when"] | None = Field(default=None, exclude_if=lambda value: value is None)
     learned_by_anton: bool = False
+    #: A repository fact's tier: the host and repository path, such as ``github.com/mindsdb/cowork-server``.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The repository path's last segment, such as ``cowork-server``.
+    repo_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The command the fact's evidence ran, as Cowork displays it.
+    command: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sequence of the ``tool.used`` event the fact cites; a Save copies that event beside the fact.
+    evidence_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _repository(self) -> Self:
+        if (self.scope == "repository") != (self.repo is not None) or (self.repo is None) != (self.repo_name is None):
+            raise ValueError("Only a repository fact names its repository")
+        if self.scope == "repository" and self.slot != "lessons":
+            raise ValueError("A repository fact is a lesson")
+        return self
 
 
 class MemoryChange(BaseModel):
     slot: MemorySlot
-    scope: Literal["global", "project", "managed"]
+    scope: Literal["global", "project", "managed", "repository"]
+    #: The repository tier's host and path, for the repository scope only.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
     external_version_id: str
     diff: str
     initial_snapshot: bool = False

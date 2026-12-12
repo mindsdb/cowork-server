@@ -18,9 +18,11 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.library import _sqlite_busy
 from cowork.factory.memory_change_versions import recover_memory_change_asks
 from cowork.factory.memory_versions import capture_slot_file, changed_slot_file
-from cowork.factory.watched_files import MANAGED_PROJECT_KEY, memory_tier_folder
+from cowork.factory.models import MemorySlotVersion
+from cowork.factory.repository_memory import repository_store, repository_tier_keys, tier_of
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, REPOSITORY_KEY_PREFIX, memory_tier_folder
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
-from cowork.harnesses.memory.registry import SLOT_REGISTRY
+from cowork.harnesses.memory.registry import SLOT_REGISTRY, MemorySlot
 from cowork.harnesses.memory.store import PROJECT_SLOTS, GlobalMemoryStore, ProjectMemoryStore
 from cowork.managed import managed_folder
 from cowork.models.project import Project
@@ -44,6 +46,14 @@ def _targets(*, session: Session) -> dict[Path, tuple[str, str]]:
             directory = ProjectMemoryStore(Path(path)).root.absolute()
             for slot in PROJECT_SLOTS:
                 files[directory / SLOT_REGISTRY[slot].filename] = (str(project_id), slot.value)
+    # A repository tier on disk, and one Cowork versioned whose folder is gone, so its removal is seen.
+    versioned = session.exec(select(MemorySlotVersion.project_key).distinct().where(
+        col(MemorySlotVersion.project_key).startswith(REPOSITORY_KEY_PREFIX, autoescape=True),
+    )).all()
+    for key in sorted({*repository_tier_keys(), *versioned}):
+        if tier_of(key=key) is not None:
+            files[repository_store(key=key).root.absolute() / SLOT_REGISTRY[MemorySlot.LESSONS].filename] = (
+                key, MemorySlot.LESSONS.value)
     return files
 
 
@@ -112,6 +122,14 @@ def capture_outside_slots(*, db_uri: str) -> None:
 def _project_changed(mapper, connection, project: Project) -> None:
     session = object_session(project)
     if session is not None and connection.engine.url in _project_listeners:
+        transaction = session.get_nested_transaction() or session.get_transaction()
+        session.info.setdefault(_PROJECT_CHANGES, set()).add(transaction)
+
+
+def watch_repository_tiers(*, session: Session) -> None:
+    """Refresh the watched files after ``session`` commits, as a Project change does. A repository tier's first
+    saved fact makes a file the watcher's targets don't name yet."""
+    if session.get_bind().engine.url in _project_listeners:
         transaction = session.get_nested_transaction() or session.get_transaction()
         session.info.setdefault(_PROJECT_CHANGES, set()).add(transaction)
 

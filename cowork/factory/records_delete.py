@@ -306,6 +306,7 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "factory_launch_cancellations": "the go a cancelled launch can no longer use, which the work item's flow reads",
     "asks": "the person's asks and answers stay, hand-off asks included",
     "factory_memory_rule_quotes": "memory stays, with the turns its rules quote",
+    "factory_memory_repository_facts": "memory stays, with the command each repository fact cites",
     "factory_mail": "mail stays, with the agents that sent and received it",
     "library_pages": "Library pages stay, with the agent that wrote them",
     "library_tray_sends": (

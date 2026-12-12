@@ -66,6 +66,7 @@ from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
@@ -122,7 +123,10 @@ def launch_memory(*, db_uri: str, ask_id: str) -> str:
         if row is None:
             return ""
         project_path = memory_project_path(session=db, project_id=row.project_id)
-    return FactoryLaunchMemory().compose(project_path=project_path)
+        tiers = work_item_repository_tiers(
+            session=db, owner_user_id=row.user_id, project_id=row.project_id, work_item_id=row.work_item_id,
+        )
+    return FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
 
 
 def plugin_skills(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> list[PluginSkill]:

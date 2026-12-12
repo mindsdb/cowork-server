@@ -28,7 +28,7 @@ from cowork.factory.library_contracts import PAGE_KINDS, PageKind
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.watch_inventory import FileStamp, child_stamp, directory_count, directory_stamp
-from cowork.factory.watched_files import MANAGED_PROJECT_KEY, memory_tier_folder, named_folder
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, REPOSITORY_KEY_PREFIX, memory_tier_folder, named_folder
 from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
@@ -138,7 +138,7 @@ class LibraryWatcher:
         if owner:
             owners.update({project: owner for project, user in rows if user == owner})
             for project, _ in slots.values():
-                if project and project != MANAGED_PROJECT_KEY:
+                if project and project != MANAGED_PROJECT_KEY and not project.startswith(REPOSITORY_KEY_PREFIX):
                     owners.setdefault(project, owner)
         self.owners = owners
         self.pages, self.slots = pages, slots

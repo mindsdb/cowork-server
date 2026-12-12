@@ -229,6 +229,11 @@ def _remote_location(*, source_url: str) -> tuple[str, str, str]:
     return normalized, host, path.lstrip("/")
 
 
+def remote_host(*, source_url: str) -> str:
+    """The host a remote URL names, as ``same_repository`` compares it; empty for a local path."""
+    return _remote_location(source_url=source_url)[1]
+
+
 def same_repository(*, first: str, second: str) -> bool:
     """Whether two Git sources name the same repository.
 

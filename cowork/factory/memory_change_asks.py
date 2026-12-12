@@ -19,7 +19,7 @@ from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import AskUpdated, AskUpdatedData
 from cowork.factory.models import AskRow, FactorySessionRow, MemorySlotVersion, PageBlobRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.watched_files import MANAGED_PROJECT_KEY
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, REPOSITORY_KEY_PREFIX, memory_slot_key
 from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
 
@@ -50,10 +50,18 @@ def stale_change() -> AskError:
     return AskError(status_code=409, body={"detail": "memory_change_updated"})
 
 
-def _scope(key: str) -> Literal["managed", "global", "project"]:
+def _scope(key: str) -> Literal["managed", "global", "project", "repository"]:
     if key == MANAGED_PROJECT_KEY:
         return "managed"
+    if key.startswith(REPOSITORY_KEY_PREFIX):
+        return "repository"
     return "project" if key else "global"
+
+
+def change_slot_key(*, row: AskRow) -> str:
+    """The slot-version key of the tier a memory change card reviews."""
+    change = row.memory_change
+    return memory_slot_key(scope=change["scope"], project_id=row.project_id, repo=change.get("repo"))
 
 
 def open_slot_card(*, session: Session, owner: str | None, slot: str, key: str) -> AskRow | None:
@@ -67,6 +75,8 @@ def open_slot_card(*, session: Session, owner: str | None, slot: str, key: str) 
     )
     if scope == "project":
         query = query.where(AskRow.project_id == key)
+    elif scope == "repository":
+        query = query.where(payload["repo"].as_string() == key.removeprefix(REPOSITORY_KEY_PREFIX))
     return session.exec(query).one_or_none()
 
 
@@ -208,6 +218,7 @@ def upsert_memory_change(*, session: Session, external: MemorySlotVersion, row: 
     if row is None:
         row = open_slot_card(session=session, owner=owner, slot=external.slot, key=key)
     scope = _scope(key)
+    repo = key.removeprefix(REPOSITORY_KEY_PREFIX) if scope == "repository" else None
     project_id = row.project_id if row else (key if scope == "project" else _active_project(session))
     if not project_id:
         return False
@@ -226,7 +237,7 @@ def upsert_memory_change(*, session: Session, external: MemorySlotVersion, row: 
             withdraw_memory_change(session=session, row=row, reason="Memory slot removed")
         return True
     change = MemoryChange(
-        scope=scope, slot=external.slot, external_version_id=str(external.version),
+        scope=scope, repo=repo, slot=external.slot, external_version_id=str(external.version),
         initial_snapshot=base.version == 1 and base.actor["kind"] == "external",
         suspected_writer=name, changed_at=external.created_at, removed=removed,
         diff=_diff(before=before, after=session.get_one(PageBlobRow, external.sha256).body, preview=True),
@@ -234,7 +245,9 @@ def upsert_memory_change(*, session: Session, external: MemorySlotVersion, row: 
     if row is None:
         identity = "\0".join([owner, key, external.slot, str(external.version)])
         ask_id = "memory-change-" + sha256(identity.encode()).hexdigest()
-        card = Ask(ask_id=ask_id, kind="memory_change", summary=f"Your {external.slot} changed outside Cowork",
+        summary = (f"Facts about {repo.rsplit('/', 1)[-1]} changed outside Cowork" if repo
+                   else f"Your {external.slot} changed outside Cowork")
+        card = Ask(ask_id=ask_id, kind="memory_change", summary=summary,
                    opened_at=external.created_at, memory_change=change, answerable_in=["inbox"])
         _, opened = record_opening_in_transaction(db=session, ask=card, user_id=owner, project_id=project_id,
                                                    source="sidecar")
@@ -310,7 +323,7 @@ def read_diff(*, db_uri: str, owner: str, ask_id: str, external_version_id: str)
         if (row.state != "open" or change.external_version_id != external_version_id
                 or not external_version_id.isdecimal() or not 0 < len(external_version_id) <= 19):
             raise stale_change()
-        key = {"project": row.project_id, "global": "", "managed": MANAGED_PROJECT_KEY}[change.scope]
+        key = change_slot_key(row=row)
         external = session.get(MemorySlotVersion, (key, change.slot, int(external_version_id)))
         if external is None:
             raise stale_change()
