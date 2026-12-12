@@ -923,8 +923,9 @@ class UserSettings(Settings):
         title="Enable Claude Code in the Harness Picker",
         description="Offer Claude Code as a per-task harness choice in Coding Mode.",
     )
+    # A mode someone picked is a stored row; with no row, the default applies.
     memory_mode: Annotated[str, PINNED] = Field(
-        default="off",
+        default="autopilot",
         title="Memory Mode",
         description="How memory is managed: autopilot, copilot or off.",
     )

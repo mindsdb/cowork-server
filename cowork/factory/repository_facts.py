@@ -4,16 +4,17 @@ import json
 import logging
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Self
 from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
 
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import RuleItem
 from cowork.factory.claude_permission_grants import displayable_tool_command
+from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.memory_versions import _head, entry_texts, publish_rule_slots, read_slot, stage_removal
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactorySessionRow, FactoryWorkItemRow, MemoryRepositoryFact, MemorySlotVersion,
@@ -163,18 +164,27 @@ def refresh_fact_date(*, session: Session, key: str, text: str, at: datetime) ->
         session.add(source)
 
 
-def save_fact_source(*, session: Session, ask: AskRow, key: str, item: RuleItem, at: datetime) -> None:
-    """Keep where a fact the user saved came from, with a copy of its evidence event when that event remains."""
+def save_fact_source(*, session: Session, key: str, item: RuleItem, saved_by: Literal["card", "automatically"],
+                     session_id: str | None, work_item_id: str | None, harness: str | None, at: datetime) -> None:
+    """Keep where a saved fact or project lesson came from, saved on a card or by Autopilot. A fact keeps a copy of its evidence
+    event when that event remains."""
     event = session.get(FactoryEventRow, item.evidence_seq) if item.evidence_seq is not None else None
-    if event is not None and (event.session_id != ask.session_id or event.kind != "tool.used"):
+    if event is not None and (event.session_id != session_id or event.kind != "tool.used"):
         event = None
-    agent = session.get(FactorySessionRow, ask.session_id) if ask.session_id else None
+    agent = session.get(FactorySessionRow, session_id) if session_id else None
+    if event is not None:
+        source = event.source
+    elif item.scope == "repository":
+        source = _SOURCES.get(harness or "")
+    else:
+        # A lesson cites no command.
+        source = None
     session.merge(MemoryRepositoryFact(
-        project_key=key, text_hash=fact_id(item.text), saved_by="card",
+        project_key=key, text_hash=fact_id(item.text), saved_by=saved_by,
         agent=agent.projection.get("name") if agent is not None else None,
-        work_item_id=ask.work_item_id, session_id=ask.session_id, at=at, command=item.command,
+        work_item_id=work_item_id, session_id=session_id, at=at, command=item.command,
         tool_use_id=event.data.get("tool_use_id") if event is not None else None,
-        source=event.source if event is not None else _SOURCES.get(ask.harness or ""),
+        source=source,
         evidence=dict(event.data) if event is not None else None,
     ))
 
@@ -208,15 +218,35 @@ class RepositoryFacts(BaseModel):
     facts: list[RepositoryFact]
 
 
+class ProjectLessons(BaseModel):
+    """The lessons in one project's ``lessons.md`` that Cowork saved with a source, on a card or by Autopilot, each
+    in a fact's shape."""
+
+    project_id: str
+    #: The newest version Cowork recorded of the project's ``lessons.md``.
+    version: int | None
+    lessons: list[RepositoryFact]
+
+
 class RepositoryFactList(BaseModel):
     repositories: list[RepositoryFacts]
+    projects: list[ProjectLessons]
 
 
 class RepositoryFactRemoval(BaseModel):
+    """One fact by its repository's ``key``, or one project lesson by its ``project_id``."""
+
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    key: str = Field(min_length=1, max_length=512)
+    key: str | None = Field(default=None, min_length=1, max_length=512)
+    project_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
     fact_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _one_tier(self) -> Self:
+        if (self.key is None) == (self.project_id is None):
+            raise ValueError("Name either a repository's key or a project's id")
+        return self
 
 
 class RepositoryFactRemoved(BaseModel):
@@ -252,8 +282,10 @@ def _source(*, session: Session, owner: str, row: MemoryRepositoryFact | None,
 
 
 def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
-    """Every repository tier under the memory root with a ``lessons.md``, and each fact it holds once."""
+    """Every repository tier under the memory root with a ``lessons.md``, and each fact it holds once. Then each
+    project whose ``lessons.md`` still holds a lesson saved with a source, and those lessons once."""
     repositories = []
+    projects = []
     with read_transaction(db_uri=db_uri) as db:
         for key in repository_tier_keys():
             tier = tier_of(key=key)
@@ -272,19 +304,47 @@ def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
                 facts.setdefault(identity, RepositoryFact(id=identity, text=text, source=_source(
                     session=db, owner=owner, row=sources.get(identity), added_at=first_held.get(identity))))
             repositories.append(RepositoryFacts(key=tier.path, name=tier.name, version=version, facts=list(facts.values())))
-    return RepositoryFactList(repositories=repositories)
+        saved = db.exec(select(MemoryRepositoryFact).where(
+            ~col(MemoryRepositoryFact.project_key).startswith(REPOSITORY_KEY_PREFIX, autoescape=True),
+        ).order_by(MemoryRepositoryFact.project_key)).all()
+        by_project: dict[str, dict[str, MemoryRepositoryFact]] = {}
+        for row in saved:
+            by_project.setdefault(row.project_key, {})[row.text_hash] = row
+        for project_id, sources in by_project.items():
+            try:
+                markdown, version = read_slot(session=db, key=project_id, slot="lessons")
+            except AskError as error:
+                logger.warning("Could not read a project's lessons", extra={"reason": error.body["detail"]})
+                continue
+            lessons = {}
+            for text in entry_texts(markdown=markdown, slot="lessons"):
+                identity = fact_id(text)
+                if identity in sources:
+                    # A listed lesson always has its source row, so it needs no first-held time.
+                    lessons.setdefault(identity, RepositoryFact(id=identity, text=text, source=_source(
+                        session=db, owner=owner, row=sources[identity], added_at=None)))
+            if lessons:
+                projects.append(ProjectLessons(project_id=project_id, version=version, lessons=list(lessons.values())))
+    return RepositoryFactList(repositories=repositories, projects=projects)
 
 
 def remove_repository_fact(*, db_uri: str, owner: str, removal: RepositoryFactRemoval) -> RepositoryFactRemoved:
-    """Write a version of the tier's ``lessons.md`` without the fact. Raises ``AskError``: 404 for an unknown
-    repository or fact, 409 when the file changed before the new version reached it."""
-    tier = tier_of(key=REPOSITORY_KEY_PREFIX + removal.key)
-    if tier is None or tier.path != removal.key:
-        raise AskError(status_code=404, body={"detail": "repository_not_found"})
+    """Write a version of the tier's ``lessons.md`` without the fact or lesson. Raises ``AskError``: 404 for an
+    unknown repository, project or fact, 409 when the file changed before the new version reached it."""
+    if removal.project_id is not None:
+        key = removal.project_id
+    else:
+        assert removal.key is not None
+        tier = tier_of(key=REPOSITORY_KEY_PREFIX + removal.key)
+        if tier is None or tier.path != removal.key:
+            raise AskError(status_code=404, body={"detail": "repository_not_found"})
+        key = tier.key
     change_id = f"memory-remove-{uuid4().hex}"
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
-            staged = stage_removal(session=db, key=tier.key, slot="lessons", user_id=owner, change_id=change_id,
+            if removal.project_id is not None and memory_project_path(session=db, project_id=key) is None:
+                raise AskError(status_code=404, body={"detail": "project_not_found"})
+            staged = stage_removal(session=db, key=key, slot="lessons", user_id=owner, change_id=change_id,
                                    at=datetime.now(UTC), removed=lambda text: fact_id(text) == removal.fact_id)
             if staged is None:
                 raise AskError(status_code=404, body={"detail": "fact_not_found"})
@@ -292,10 +352,10 @@ def remove_repository_fact(*, db_uri: str, owner: str, removal: RepositoryFactRe
         publish_rule_slots(db_uri=db_uri, ask_id=change_id)
         with write_transaction(db_uri=db_uri) as db:
             # An outside edit that landed first becomes the head instead, and keeps its bytes.
-            head = _head(session=db, key=tier.key, slot="lessons")
+            head = _head(session=db, key=key, slot="lessons")
             if head is None or head.version != version or head.publish_from is not None:
                 raise AskError(status_code=409, body={"detail": "memory_slot_changed"})
-            if (source := db.get(MemoryRepositoryFact, (tier.key, removal.fact_id))) is not None:
+            if (source := db.get(MemoryRepositoryFact, (key, removal.fact_id))) is not None:
                 db.delete(source)
     notifier_for(db_uri=db_uri).publish()
     return RepositoryFactRemoved(version=version)

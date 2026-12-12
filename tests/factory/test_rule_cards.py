@@ -174,9 +174,9 @@ async def test_refused_origins_and_capacity(socket_caller, enabled, monkeypatch)
     assert await call(private, token) == "quote_not_typed"
     boundary(scope, start=False, index=7)
     assert not state(scope).open_asks
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: False)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: None)
     assert await call(private, token) == "memory_off"
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: True)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     for index in range(8, 11):
         boundary(scope, start=True, index=index)
         assert (await call(private, token, text=f"Rule {index}"))["state"] == "pending"

@@ -172,7 +172,7 @@ def test_proposals_rule_cards_and_a_reply_about_waiting_never_request_attention(
     uri = factory_home.db_uri
     broker = get_ask_broker(db_uri=uri)
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, scope["user_id"])
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: True)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     quote = "Run unit tests before handoff"
     turn = append_event(db_uri=uri, event=ev.TurnStarted(**scope, source="hook", data=ev.TurnStartedData(
         turn_index=0, opened_by="user", prompt=quote, spans=[ev.PromptSpan(start=0, end=len(quote), origin="typed")],
