@@ -37,6 +37,7 @@ from pydantic import (
 )
 
 from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
+from cowork.factory.contract import LaunchMode as LaunchMode
 from cowork.factory.contract import RelaunchIntent, StopHow
 from cowork.factory.library_contracts import PageActorKind, PageId, PageKind
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
@@ -61,7 +62,6 @@ class NoData(EventData):
     """The ``data`` of a kind that has nothing to add: an empty object."""
 
 
-LaunchMode = Literal["own_login", "mindshub"]
 MemoryLevel = Literal["normal", "warning", "critical"]
 
 #: Who proposed the start that launched an agent: the user, from the Start box

@@ -96,6 +96,7 @@ def refresh_inference_key(token: str, organization_id: str) -> None:
 
 
 def _refresh(token: str, organization_id: str, deadline: float) -> None:
+    owner = runtime_credential.turn_key_owner(token)
     current = runtime_credential.get_inference_key()
     workspace_id = desktop_workspace_pick()
     now = datetime.now(timezone.utc)
@@ -163,22 +164,9 @@ def _refresh(token: str, organization_id: str, deadline: float) -> None:
         expires_at=expires_at,
         workspace_id=workspace_id,
     )
-    # Sign-out doesn't wait for this lock, so the hand-over may be gone by now.
-    if (
-        not runtime_credential.get_minds_credential()
-        or runtime_credential.get_organization() != organization_id
-    ):
-        revoke_inference_key(token, minted)
-        return
+    # Track it before installation so a simultaneous sign-out can revoke every live key.
     _installed[minted.instance_id] = minted
-    runtime_credential.set_inference_key(minted)
-    # Sign-out and a manual-key swap don't take this lock either: one that cleared or
-    # unpinned the hand-over meanwhile may have missed this key, so revoke it here.
-    if (
-        not runtime_credential.get_minds_credential()
-        or runtime_credential.get_organization() != organization_id
-    ):
-        runtime_credential.set_inference_key(None)
+    if not runtime_credential.install_inference_key(minted, owner=owner):
         revoke_inference_key(token, minted)
         return
     _reset_retry_backoff()

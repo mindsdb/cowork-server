@@ -18,6 +18,8 @@ from cowork.factory.go_records import (
 )
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow
+from cowork.factory.permission_setting import claude_mindshub_skips_asks
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.write_path import read_transaction
 
 SCOPE = {"user_id": "owner", "project_id": "project"}
@@ -119,6 +121,53 @@ def test_auto_never_records_a_go_on_the_users_own_sign_in(db_uri, pick):
     # The user's click records the same pick.
     record_go(db_uri=db_uri, ask_id="next", pick=pick, start_line="Build wi_1", go_by="click")
     assert _row(db_uri).go_by == "click"
+
+
+@pytest.mark.parametrize(("contents", "skips"), [
+    (None, False), ("   ", False), ('\ufeff{"permissions":{"defaultMode":"manual"}}', False),
+    ('{"permissions":{"defaultMode":"dontAsk"}}', True),
+    ('{"permissions":{"defaultMode":"bypassPermissions"}}', True),
+    ('{"permissions":{"defaultMode":"unknown"}}', None), ("{", None), ('{"permissions":[]}', None),
+    ('{"permissions":{"disableAutoMode":null}}', None), ('{"enabledPlugins":7}', None),
+])
+def test_hosted_claude_permission_mark_and_auto_use_the_projects_own_settings(db_uri, factory_home, contents, skips):
+    other = factory_home.home / "claude-mindshub" / "another-project"
+    other.mkdir(parents=True)
+    (other / "settings.json").write_text('{"permissions":{"defaultMode":"dontAsk"}}')
+    folder = other.parent / SCOPE["project_id"]
+    if contents is not None:
+        folder.mkdir()
+        (folder / "settings.json").write_text(contents, encoding="utf-8")
+    _open(db_uri)
+    _open(db_uri, ask_id="unrelated", kind="permission")
+    state = read_factory_state(db_uri=db_uri, owner_user_id=SCOPE["user_id"])
+    marks = {ask.ask_id: ask.claude_mindshub_skips_asks for ask in state.open_asks}
+    assert marks == {"next": skips, "unrelated": None}
+    pick = PICK.model_copy(update={"launch_mode": "mindshub"})
+    if skips is False:
+        record_go(db_uri=db_uri, ask_id="next", pick=pick, start_line="Build", go_by="auto")
+        assert _row(db_uri).go_by == "auto"
+    else:
+        with pytest.raises(AutoGoNeedsClick, match="go_auto_skips_asks"):
+            record_go(db_uri=db_uri, ask_id="next", pick=pick, start_line="Build", go_by="auto")
+        _unchanged(db_uri)
+        record_go(db_uri=db_uri, ask_id="next", pick=pick, start_line="Build", go_by="click")
+        assert _row(db_uri).go_by == "click"
+
+
+def test_hosted_claude_auto_needs_a_click_when_the_pick_skips_asks(db_uri):
+    _open(db_uri)
+    pick = PICK.model_copy(update={"launch_mode": "mindshub", "permission_mode": "dontAsk"})
+    with pytest.raises(AutoGoNeedsClick, match="go_auto_skips_asks"):
+        record_go(db_uri=db_uri, ask_id="next", pick=pick, start_line="Build", go_by="auto")
+    _unchanged(db_uri)
+
+
+def test_hosted_claude_settings_directory_cannot_redirect_the_read(factory_home):
+    folder = factory_home.home / "claude-mindshub"
+    folder.mkdir()
+    (folder / "project").symlink_to(factory_home.home, target_is_directory=True)
+    assert claude_mindshub_skips_asks(project_id="project") is None
 
 
 def test_a_go_answers_the_ask_with_start_and_keeps_the_clicked_pick(db_uri):

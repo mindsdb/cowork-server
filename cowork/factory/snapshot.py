@@ -35,7 +35,7 @@ from cowork.factory.event_stream import read_stream_position
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission, engine_permission
-from cowork.factory.permission_setting import project_permission_mode
+from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
     INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, FactoryState, SnapshotSessionRow, SnapshotWorkItem,
@@ -188,10 +188,16 @@ class _AskSettings:
         self._session = session
         self._modes: dict[str, PermissionMode | None] = {}
         self._folders = AgentFolders(session)
+        self._claude_skips: dict[str, bool | None] = {}
         #: The Projects this snapshot couldn't read, each logged once.
         self._unreadable: set[str] = set()
         #: The Projects with a folder this snapshot couldn't search, each logged once.
         self._unsearchable: set[str] = set()
+
+    def claude_skips_asks(self, *, project_id: str) -> bool | None:
+        if project_id not in self._claude_skips:
+            self._claude_skips[project_id] = claude_mindshub_skips_asks(project_id=project_id)
+        return self._claude_skips[project_id]
 
     def permission(self, *, row: AskRow, flow_agent: FlowAgent) -> EnginePermission | None:
         """The agent's setting on the Codex engine, from its Code Project's mode."""
@@ -325,6 +331,9 @@ def _open_asks(
             repeatedly_asking_until=fold_deadlines.get(agent),
             page_title=titles.get(row.page_id) if row.page_id is not None else None,
             permission=permission, agent_folder=agent_folder,
+            claude_mindshub_skips_asks=(
+                settings.claude_skips_asks(project_id=row.project_id) if row.kind == "next_agent" else None
+            ),
         ))
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):

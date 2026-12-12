@@ -65,7 +65,7 @@ class TestStore:
         token = capability_tokens.mint(purpose="hooks", session_id="session-1", scope=scope)
 
         assert capability_tokens.lookup(token=token, db_uri=scope.db_uri).anthropic_tab is None
-        assert capability_tokens.has_anthropic_tab(session_id="session-1") is False
+        assert capability_tokens.anthropic_status(session_id="session-1", db_uri=scope.db_uri, generation=1) == (True, True)
         assert capability_tokens.revoke_session(session_id="session-1", db_uri=scope.db_uri) == 1
         assert capability_tokens.lookup(token=token, db_uri=scope.db_uri) is None
 

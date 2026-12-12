@@ -428,6 +428,8 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         ("cowork/factory/hook_listener.py", "start_hook_listener.home", "cowork_home()"),
         # The launch puts back the account's cowork-mcp, the one the hook listener installs and each mcp.json names.
         ("cowork/factory/launches.py", "reinstall_mcp_shim_if_missing.home", "cowork_home()"),
+        # Desktop keeps the hosted Claude config under the account home, keyed by the active Project's ID.
+        ("cowork/factory/permission_setting.py", "claude_mindshub_skips_asks", "cowork_home()"),
         # Each engine's token sits beside the account's socket; the registry binds it to its issuing store.
         ("cowork/factory/engine_mcp.py", "_mcp_file.home", "cowork_home()"),
         # Agents' worktrees check out the account's own repositories, each under its session's unique ID.

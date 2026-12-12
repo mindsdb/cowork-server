@@ -91,7 +91,6 @@ def store(factory_home, factory_work_item_project, monkeypatch) -> Store:
     monkeypatch.setattr(app_secret, "_handoff", HANDOFF)
     monkeypatch.setattr(caps, "_records", {})
     monkeypatch.setattr(caps, "_hosted_launches", {})
-    monkeypatch.setattr(caps, "_denied_hosted_inference", set())
     get_app_settings.cache_clear()
     run_factory_migrations(db_uri=factory_home.db_uri)
     item = create_work_item(
@@ -170,6 +169,28 @@ async def check(
         **({"expected_opened_seq": expected_opened_seq} if expected_opened_seq is not None else {}),
         **({"shell_effort_override": shell_effort_override} if shell_effort_override is not None else {}),
     })
+
+
+@pytest.mark.parametrize(("contents", "skips"), [('{"permissions":{"defaultMode":"dontAsk"}}', True), ("{", None)])
+async def test_changed_hosted_claude_permissions_reopen_the_auto_go_for_a_person(store, contents, skips):
+    open_next_agent(store)
+    pick = PICK.model_copy(update={"launch_mode": "mindshub"})
+    record_go(db_uri=store.db_uri, ask_id=ASK, pick=pick, start_line=START_LINE, go_by="auto")
+    old_opening = stored_ask(store).opened_seq
+    folder = store.home / "claude-mindshub" / store.project_id
+    folder.mkdir(parents=True)
+    (folder / "settings.json").write_text(contents)
+    async with _client() as client:
+        refused = await check(client, session_id=_session(), expected_opened_seq=old_opening)
+        assert (refused.status_code, refused.json()) == (409, {"detail": "go_auto_skips_asks"})
+        assert_nothing_used(store)
+        (card,) = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+        assert card.opened_seq > old_opening
+        assert card.claude_mindshub_skips_asks is skips
+        assert card.proposal.launch_mode == "mindshub"
+        assert stored_ask(store).go_by is None
+        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+        assert (await check(client, session_id=_session(), expected_opened_seq=card.opened_seq)).status_code == 200
 
 
 def plant_memory(store: Store) -> None:
@@ -408,15 +429,28 @@ async def test_no_recorded_go_answers_404_and_writes_nothing(store, case):
     (PICK, "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"launch_mode": None}), "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"harness": "codex_tab", "launch_mode": None, "ultracode": False}), "click", "go_unsupported"),
-    (PICK.model_copy(update={"launch_mode": "mindshub"}), "click", "go_unsupported"),
-    (PICK.model_copy(update={"launch_mode": "mindshub"}), "auto", "go_unsupported"),
-], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab", "mindshub_click", "mindshub_auto"])
+], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab"])
 async def test_a_go_this_launch_must_not_start_answers_409_and_writes_nothing(store, pick, go_by, detail):
     store_go_directly(store, pick=pick, go_by=go_by)
     async with _client() as client:
         response = await check(client, session_id=_session())
     assert (response.status_code, response.json()) == (409, {"detail": detail})
     assert_nothing_used(store)
+
+
+@pytest.mark.parametrize("go_by", ["click", "auto"])
+async def test_held_hosted_go_reopens_the_ask_without_launching(store, go_by):
+    store_go_directly(store, pick=PICK.model_copy(update={"launch_mode": "mindshub"}), go_by=go_by)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+        assert (response.status_code, response.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        row = stored_ask(store)
+        assert (row.state, row.proposal["launch_mode"], row.go_recorded_at) == ("open", "mindshub", None)
+        assert row.launch_failure_reason == "mindshub_cost_records_pending"
+        assert_nothing_used(store)
+        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+        personal = await check(client, session_id=_session())
+        assert (personal.status_code, personal.json()["launch_mode"]) == (200, "own_login")
 
 
 @pytest.mark.parametrize(("flow_agent", "on_work_item", "allowed"), [

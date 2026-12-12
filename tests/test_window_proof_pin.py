@@ -272,7 +272,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "make a branch in each of the person's repositories with an environment it chose, and fix the work "
         "item's branch and repositories"
     ),
-    ("/api/v1/coding/anthropic/tokens", ("POST",)): "spend the person's paid Claude grant outside their task",
+    ("/api/v1/coding/anthropic/tokens", ("POST",)): "spend the active organization's MindsHub credits outside the tab",
     ("/api/v1/coding/anthropic/tokens/{session_id}", ("DELETE",)): "end another Claude tab's access",
     # Code mode: answer for the person, or widen a task's own sandbox.
     ("/api/v1/coding/sessions/{session_id}/approvals/{approval_id}", ("POST",)): (
@@ -682,7 +682,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/otlp/v1/metrics", ("POST",)): FACTORY_TELEMETRY_EXPORTER,
     ("/api/v1/factory/sessions/{session_id}/tokens", ("PUT",)): (
         "desktop main registers its capability hashes using the loopback bearer for an existing "
-        "hosted launch in this store, including on restart when there is no window gesture"
+        "hosted launch in this store; adding an inference hash also requires the window proof"
     ),
     ("/api/v1/factory/sessions/{session_id}/tokens", ("DELETE",)): (
         "desktop main revokes the session's capabilities when its process exits"

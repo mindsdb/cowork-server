@@ -7,6 +7,8 @@ import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -15,7 +17,9 @@ from fastapi.responses import JSONResponse
 
 from cowork import app_secret
 from cowork import capability_tokens as caps
-from cowork.api.v1.endpoints import coding
+from cowork.api.v1.endpoints import coding, coding_anthropic, runtime_credential as runtime_endpoint
+from cowork.coding import anthropic_access
+from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import events, token_routes
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
@@ -29,15 +33,16 @@ SESSION = "hosted-build"
 REGISTRATION = f"/api/v1/factory/sessions/{SESSION}/tokens"
 TEST_HANDOFF = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
 BEARER = {"Authorization": f"Bearer {TEST_HANDOFF.auth_token}"}
-PURPOSES = ("hooks", "mcp", "telemetry", "inference")
+MAIN = {**BEARER, app_secret.WINDOW_PROOF_HEADER: TEST_HANDOFF.window_proof}
 
 
 def _hash(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _hashes(session: str = SESSION) -> dict[str, str]:
-    return {p: _hash(f"{session}-{p}") for p in PURPOSES}
+def _hashes(session: str = SESSION, *, inference: bool = False) -> dict[str, str]:
+    purposes = ("hooks", "mcp", "telemetry", "inference") if inference else ("hooks", "mcp", "telemetry")
+    return {p: _hash(f"{session}-{p}") for p in purposes}
 
 
 def _launch(db_uri, *, session=SESSION, source="launcher", launch_mode="mindshub", harness="claude_code"):
@@ -56,7 +61,8 @@ def _client(app: FastAPI) -> httpx.AsyncClient:
 @pytest.fixture(autouse=True)
 def empty_registry(monkeypatch):
     monkeypatch.setattr(caps, "_records", {})
-    monkeypatch.setattr(caps, "_denied_hosted_inference", set())
+    monkeypatch.setattr(caps, "_known_anthropic_sessions", set())
+    monkeypatch.setattr(caps, "_pending_anthropic_closes", {})
     monkeypatch.setattr(caps, "_hosted_launches", {})
 
 
@@ -66,6 +72,10 @@ def db_uri(factory_home, monkeypatch):
     monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
     monkeypatch.setattr(app_secret, "_handoff", TEST_HANDOFF)
     get_app_settings.cache_clear()
+    access = anthropic_access.ClaudeAccess()
+    monkeypatch.setattr(anthropic_access, "desktop_access", access)
+    monkeypatch.setattr(runtime_credential, "_minds_credential", "mdb_fixture")
+    access.handoff(account_id="owner", active_org="team", key_changed=True)
     run_factory_migrations(db_uri=factory_home.db_uri)
     _launch(factory_home.db_uri)
     return factory_home.db_uri
@@ -89,7 +99,7 @@ async def test_registration_and_both_transports(db_uri, factory_home):
     async with _client(tcp) as main, _client(_socket_app(db_uri)) as unix:
         assert (await main.put(REGISTRATION, json=_hashes())).status_code == 401
         assert (await main.delete(REGISTRATION)).status_code == 401
-        assert (await main.put(REGISTRATION, json=_hashes(), headers=BEARER)).status_code == 204
+        assert (await main.put(REGISTRATION, json=_hashes(inference=True), headers=MAIN)).status_code == 204
 
         hooks = {"X-Cowork-Hook-Token": f"{SESSION}-hooks"}
         response = await unix.post(HOOKS_PATH, headers=hooks)
@@ -113,7 +123,7 @@ async def test_registration_and_both_transports(db_uri, factory_home):
         inference_token = f"{SESSION}-inference"
         restored = caps.lookup(token=inference_token, db_uri=db_uri)
         assert restored and restored.session_id == SESSION and restored.purpose == "inference"
-        # Saved-task Messages requires the per-tab token minted after an entitlement read.
+        # Claude Code sends its tab token as the bearer credential.
         from_factory = await main.post("/api/v1/coding/anthropic/v1/messages", headers={"x-api-key": inference_token})
         assert from_factory.status_code == 401
         assert from_factory.json()["error"]["type"] == "authentication_error"
@@ -134,7 +144,7 @@ async def test_registration_and_both_transports(db_uri, factory_home):
     for path in factory_home.home.rglob("*"):
         if path.is_file():
             content = path.read_bytes()
-            for digest in _hashes().values():
+            for digest in _hashes(inference=True).values():
                 assert digest.encode() not in content
                 assert bytes.fromhex(digest) not in content
 
@@ -146,7 +156,7 @@ async def test_registration_uses_only_trusted_launch_in_this_store(db_uri):
         for session in ("missing", "from-hook"):
             result = await main.put(f"/api/v1/factory/sessions/{session}/tokens", json=_hashes(), headers=BEARER)
             assert result.status_code == 404
-        refused = await main.put("/api/v1/factory/sessions/own-login/tokens", json=_hashes(), headers=BEARER)
+        refused = await main.put("/api/v1/factory/sessions/own-login/tokens", json=_hashes(inference=True), headers=MAIN)
         assert refused.status_code == 403
         assert not caps._records
         for invalid in ({"hooks": "raw-value"}, {"raw-value": _hash("otherwise-valid")}, ["raw-value"]):
@@ -301,41 +311,105 @@ async def test_only_an_open_launch_can_restore_its_hashes(db_uri, end_source, en
         assert caps.lookup(token="new-launch-hooks", db_uri=db_uri).session_id == SESSION
 
 
-async def test_restart_reregistration_and_definitive_entitlement_denial(db_uri):
+async def test_inference_registration_needs_proof_and_a_billing_key(db_uri, monkeypatch):
     async with _client(create_app()) as main:
+        mixed = _hashes(inference=True)
+        refused = await main.put(REGISTRATION, json=mixed, headers=BEARER)
+        assert refused.status_code == 403
+        assert refused.json()["detail"] == "window_proof_required"
+        assert refused.headers["X-Cowork-Reason"] == "window_proof_required"
+        assert not caps._records
         assert (await main.put(REGISTRATION, json=_hashes(), headers=BEARER)).status_code == 204
-        caps._records.clear()  # A new process has no hashes; the launch is still in the database.
-        caps._hosted_launches.clear()
-    async with _client(create_app()) as restarted:
-        assert (await restarted.put(REGISTRATION, json=_hashes(), headers=BEARER)).status_code == 204
-        row = caps.lookup(token=f"{SESSION}-inference", db_uri=db_uri)
-        scope = replace(row.scope, harness="codex_engine", launch_mode=None)
-        engine = caps.mint(purpose="inference", session_id="engine", scope=scope)
-        caps.set_hosted_inference_entitlement(db_uri=db_uri, user_id="owner", enabled=False)
+        monkeypatch.setattr(runtime_credential, "_minds_credential", None)
+        assert (await main.put(REGISTRATION, json=mixed, headers=MAIN)).status_code == 403
         assert caps.lookup(token=f"{SESSION}-inference", db_uri=db_uri) is None
-        assert caps.lookup(token=f"{SESSION}-telemetry", db_uri=db_uri).purpose == "telemetry"
-        assert caps.lookup(token=engine, db_uri=db_uri).scope.harness == "codex_engine"
-        # A different running tab restores all four hashes after the denial.
-        _launch(db_uri, session="second")
-        second = "/api/v1/factory/sessions/second/tokens"
-        hashes = _hashes("second")
-        conflict = {**hashes, "inference": _hash(f"{SESSION}-hooks")}
-        assert (await restarted.put(second, json=conflict, headers=BEARER)).status_code == 409
-        assert caps.lookup(token="second-hooks", db_uri=db_uri) is None
-        result = await restarted.put(second, json=hashes, headers=BEARER)
-        assert result.status_code == 200
-        assert result.json() == {
-            "registered": ["hooks", "mcp", "telemetry"],
-            "denied": {"inference": "hosted inference is unavailable"},
+
+
+@pytest.mark.parametrize("change", ["sign-out", "account", "organization", "saved-key"])
+@pytest.mark.parametrize("restart", [False, True], ids=["initial-process", "after-restore"])
+async def test_minted_and_restored_hashes_authorize_only_their_session_and_store(db_uri, monkeypatch, change, restart):
+    route = "/api/v1/coding/anthropic"
+    session_id = str(uuid4())
+    _launch(db_uri, session=session_id)
+    registration = f"/api/v1/factory/sessions/{session_id}/tokens"
+    upstream = AsyncMock(return_value=JSONResponse({"ok": True}))
+    monkeypatch.setattr(coding_anthropic, "forward_anthropic", upstream)
+    monkeypatch.setattr(runtime_endpoint, "revoke_all_inference_keys", lambda *_: None)
+    monkeypatch.setattr(runtime_endpoint, "_send_due_build_turns", lambda: None)
+    for field in ("_organization_id", "_inference_key"):
+        monkeypatch.setattr(runtime_credential, field, None)
+    async with _client(create_app()) as main:
+        minted = await main.post(f"{route}/tokens", headers=MAIN, json={"sessionId": session_id, "taskId": session_id})
+        assert minted.status_code == 201
+        token = minted.json()["token"]
+        hashes = {**_hashes(session_id), "inference": _hash(token)}
+        headers = {"Authorization": f"Bearer {token}"}
+        for restored in ([False, True] if restart else [False]):
+            if restored:
+                caps._records.clear()
+                caps._hosted_launches.clear()
+                caps._known_anthropic_sessions.clear()
+                assert (await main.get(f"{route}/tokens/{session_id}", headers=BEARER)).json()["unknown"]
+            assert (await main.put(registration, headers=MAIN, json=hashes)).status_code == 204
+            assert caps.anthropic_tab(token=token, db_uri="another-store") is None
+            assert (await main.get(f"{route}/tokens/{session_id}", headers=BEARER)).json() == {
+                "unknown": False, "revoked": False,
+            }
+            for path in ("v1/messages", "v1/messages/count_tokens"):
+                assert (await main.post(f"{route}/{path}", headers=headers)).status_code == 200
+                assert upstream.await_args.kwargs["task_id"] == session_id
+            assert (await main.get("/api/v1/coding/inference/models", headers=headers)).status_code == 401
+        engine = caps.mint(purpose="inference", session_id="engine")
+        identity = {"value": "mdb_fixture", "accountId": "owner", "activeOrganizationId": "team"}
+        changed = {
+            "sign-out": {"value": "", "accountId": None, "activeOrganizationId": None},
+            "account": {**identity, "accountId": "second-owner"},
+            "organization": {**identity, "activeOrganizationId": "second-team"},
+            "saved-key": {**identity, "value": "mdb_replacement"},
+        }[change]
+        for body in (changed, identity):
+            result = await main.put("/api/v1/runtime-credential/minds", headers=MAIN, json=body)
+            assert result.status_code == 200
+            assert (await main.post(f"{route}/v1/messages", headers=headers)).status_code == 401
+        assert (await main.get(f"{route}/tokens/{session_id}", headers=BEARER)).json() == {
+            "unknown": False, "revoked": True,
         }
-        assert caps.lookup(token="second-inference", db_uri=db_uri) is None
-        for purpose in ("hooks", "mcp", "telemetry"):
-            assert caps.lookup(token=f"second-{purpose}", db_uri=db_uri).purpose == purpose
-        caps.set_hosted_inference_entitlement(db_uri=db_uri, user_id="owner", enabled=True)
+        assert (await main.post(f"{route}/v1/messages", headers=headers)).status_code == 401
+        assert (await main.put(registration, headers=MAIN, json=hashes)).status_code == 403
+        assert (await main.delete(f"{route}/tokens/{session_id}", headers=MAIN)).status_code == 204
+        assert (await main.put(registration, headers=MAIN, json=hashes)).status_code == 403
+        assert caps.lookup(token=token, db_uri=db_uri) is None
+        assert caps.lookup(token=f"{session_id}-mcp", db_uri=db_uri).purpose == "mcp"
+        assert caps.verify(token=engine, purpose="inference") is not None
+
+
+async def test_a_relaunch_cannot_rebind_an_expired_inference_hash(db_uri, monkeypatch):
+    clock = SimpleNamespace(monotonic=lambda: 5.0)
+    monkeypatch.setattr(caps, "time", clock)
+    async with _client(create_app()) as main:
+        hashes = _hashes(inference=True)
+        assert (await main.put(REGISTRATION, json=hashes, headers=MAIN)).status_code == 204
+        assert (await main.delete(REGISTRATION, headers=BEARER)).status_code == 204
+        clock.monotonic = lambda: 16.0
+        seq = _launch(db_uri)
+        headers = {**MAIN, "X-Cowork-Launch-Seq": str(seq)}
+        assert (await main.put(REGISTRATION, json=hashes, headers=headers)).status_code == 403
         assert caps.lookup(token=f"{SESSION}-inference", db_uri=db_uri) is None
-        # The existing RuntimeManager close call revokes its scoped engine tokens, too.
-        caps.revoke_session(session_id="engine")
-        assert caps.lookup(token=engine, db_uri=db_uri) is None
+
+
+async def test_conditional_close_arriving_before_a_restart_registration_retires_its_digest(db_uri):
+    session_id = str(uuid4())
+    _launch(db_uri, session=session_id)
+    hashes = {**_hashes(session_id), "inference": _hash("closed")}
+    registration = f"/api/v1/factory/sessions/{session_id}/tokens"
+    async with _client(create_app()) as main:
+        close = await main.delete(f"/api/v1/coding/anthropic/tokens/{session_id}", headers={
+            **MAIN, "If-Match": f'"{hashes["inference"]}"',
+        })
+        assert close.status_code == 412
+        assert (await main.put(registration, headers=MAIN, json=hashes)).status_code == 403
+        current = {**hashes, "inference": _hash("still-running")}
+        assert (await main.put(registration, headers=MAIN, json=current)).status_code == 204
 
 
 async def test_no_bearer_middleware_never_registers_hashes(db_uri):
@@ -360,21 +434,6 @@ async def test_wrong_purpose_requires_a_factory_identity_for_the_audit(db_uri, f
     assert factory_home.rows(sql="SELECT session_id FROM factory_events WHERE kind = 'security.denied'") == [
         ("factory-engine",)
     ]
-
-
-async def test_hosted_mint_and_reregistration_share_the_entitlement_check(db_uri):
-    async with _client(create_app()) as main:
-        hooks = f"{SESSION}-hooks"
-        assert (await main.put(REGISTRATION, json={"hooks": _hash(hooks)}, headers=BEARER)).status_code == 204
-        scope = caps.lookup(token=hooks, db_uri=db_uri).scope
-        minted = caps.mint(purpose="inference", session_id=SESSION, scope=scope)
-        assert (await main.put(REGISTRATION, json={"inference": _hash(minted)}, headers=BEARER)).status_code == 204
-        assert caps.lookup(token=minted, db_uri=db_uri).scope == scope
-        caps.set_hosted_inference_entitlement(db_uri=db_uri, user_id=scope.user_id, enabled=False)
-        assert caps.lookup(token=minted, db_uri=db_uri) is None
-        with pytest.raises(PermissionError, match="hosted inference is unavailable"):
-            caps.mint(purpose="inference", session_id=SESSION, scope=scope)
-        assert (await main.put(REGISTRATION, json={"inference": _hash(minted)}, headers=BEARER)).status_code == 403
 
 
 async def test_scoped_engine_token_works_only_on_its_stores_codex_proxy(db_uri, monkeypatch):
