@@ -24,6 +24,8 @@ class EngineData(BaseModel):
     command: Literal["compact"] | None = None
     #: On the contextCompaction item of a /compact's turn. Codex's own compaction has none.
     trigger: Literal["manual", "auto"] | None = None
+    #: On the "Agent started" of a turn Code ran on a Stop's wrap-up text (``cowork.factory.engine_wrap_up``).
+    wrap_up_attempt: str | None = Field(default=None, alias="factory_wrap_up_attempt")
     initial_mode: PermissionMode | None = Field(default=None, alias="factory_initial_mode")
     initial_model: str | None = Field(default=None, alias="factory_initial_model")
     terminal_status: SessionStatus | None = Field(default=None, alias="factory_terminal_status")
@@ -167,15 +169,15 @@ def project_engine_event(
     if raw.phase == "started" and raw.turn_id:
         if cursor.turn_open and cursor.turn_id == raw.turn_id:
             return
-        started = EngineData.model_validate({k: v for k, v in raw.data.items() if k == "command"})
+        started = EngineData.model_validate({k: v for k, v in raw.data.items() if k in {"command", "factory_wrap_up_attempt"}})
         if not cursor.turn_open or cursor.turn_id is not None:
             cursor.turn_index += 1
             cursor.cancel_requested = False
         cursor.turn_open = True
         cursor.turn_id = raw.turn_id
+        opened_by = "wrap_up" if started.wrap_up_attempt else ("start_line" if cursor.turn_index == 1 else "user")
         yield events.TurnStarted(**envelope, at=raw.timestamp, data=events.TurnStartedData(
-            turn_index=cursor.turn_index, opened_by="start_line" if cursor.turn_index == 1 else "user",
-            engine_turn_id=raw.turn_id, command=started.command,
+            turn_index=cursor.turn_index, opened_by=opened_by, engine_turn_id=raw.turn_id, command=started.command,
         ))
         return
     if raw.title == STOPPING_TASK:

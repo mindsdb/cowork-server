@@ -44,7 +44,7 @@ def agent(uri, name, *, owner="owner", state="working", harness="claude_code"):
     ))
     if state == "starting":
         return scope
-    source = "engine" if harness == "codex_engine" else "hook"
+    source = events.STREAM_SOURCES.get(harness, "hook")
     append_event(db_uri=uri, event=events.TurnStarted(
         **scope, source=source, harness_session_id="conversation",
         data=events.TurnStartedData(turn_index=1, prompt="work", opened_by="user",
@@ -57,10 +57,11 @@ def agent(uri, name, *, owner="owner", state="working", harness="claude_code"):
     return scope
 
 
-def observe(client, command, outcome, *, at=None):
+def observe(client, command, outcome, *, at=None, reason=None):
+    reasons = {"reason": reason} if reason is not None else {}
     return client.post(STOP_OBSERVATION_PATH, headers=HEADERS, json={
         "session_id": command["session_id"], "attempt_id": command["attempt_id"],
-        "outcome": outcome, "at": at or datetime.now(UTC).isoformat(),
+        "outcome": outcome, "at": at or datetime.now(UTC).isoformat(), **reasons,
     })
 
 

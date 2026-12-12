@@ -41,18 +41,15 @@ from cowork.factory.send_record_contracts import (
 )
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.tray import (
-    NO_TYPING_READS,
     TRAY_SENDING_TIMEOUT,
-    TypingReads,
     count_send_now,
     hex_id_key,
     launch_writer_answer,
     queue_outcome,
     queued_tray_sends,
-    typing_reads,
 )
 from cowork.factory.tray_message import submitted_positions, submitted_text
-from cowork.factory.tray_turns import UNSTORED_SEQ, launch_of
+from cowork.factory.tray_turns import NO_TYPING_READS, UNSTORED_SEQ, TypingReads, launch_of, typing_reads
 from cowork.factory.write_path import write_transaction
 
 #: The harnesses whose hosted tab a text send types into.

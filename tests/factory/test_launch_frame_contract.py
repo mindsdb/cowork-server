@@ -16,7 +16,7 @@ from tests.factory.test_launch_frame import HARNESSES, TOOL_NAME, work_item
 
 #: Tools the sidecar does not serve to a work-item agent, so no frame names them.
 UNSERVED_TOOLS = (
-    "resume_card_write", "work_item_note_append", "linear_issue_create", "pr_create_draft", "part_set", "estimate_set",
+    "work_item_note_append", "linear_issue_create", "pr_create_draft", "part_set", "estimate_set",
 )
 WORK_AGENTS: tuple[FlowAgent, ...] = tuple(agent for agent in AGENT_SKILLS if agent != "coordinator")
 #: A numbered step in a job skill, such as "1. **Picks.** `picks`." or "2. **Verify** on a Debug work item. `verify`."

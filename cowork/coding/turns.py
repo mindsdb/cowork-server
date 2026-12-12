@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -21,6 +22,8 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.runtime import RuntimeManager
 from cowork.coding.store import CodingStore
+
+logger = logging.getLogger(__name__)
 
 _TERMINAL_STATUSES = {
     "completed": SessionStatus.completed,
@@ -173,6 +176,7 @@ class TurnExecutor:
         factory_db_uri: str | None = None,
         hold_factory_plan: Callable[[str], None] | None = None,
         send_factory_build: Callable[[str, EngineCredentials], None] | None = None,
+        withdraw_wrap_up: Callable[[str], object] | None = None,
     ) -> None:
         self._runtimes = runtimes
         self._store = store
@@ -185,6 +189,7 @@ class TurnExecutor:
         self._factory_db_uri = factory_db_uri
         self._hold_factory_plan = hold_factory_plan
         self._send_factory_build = send_factory_build
+        self._withdraw_wrap_up = withdraw_wrap_up
 
     def execute(
         self,
@@ -229,7 +234,8 @@ class TurnExecutor:
             if factory_input and self._factory_db_uri:
                 save_engine_input(db_uri=self._factory_db_uri, session_id=session_id, submission=factory_input,
                                   turn_id=turn_id, prompt=prompt)
-            cancel_requested, pending_steers = self._activate_turn(session, turn_id, compaction=compaction)
+            cancel_requested, pending_steers = self._activate_turn(session, turn_id, compaction=compaction,
+                                                                   factory_input=factory_input)
             if cancel_requested:
                 engine_session.cancel(turn_id)
             else:
@@ -302,15 +308,25 @@ class TurnExecutor:
                 # after the desktop's next MindsHub credential push holds or sends it
                 # (cowork.factory.engine_plan_go.send_due_build_turns).
                 shutdown = reservation is not None and reservation.interruption_requested
+            # A Factory Stop's wrap-up turn is the agent's last: neither a go nor the queue runs after it, and the
+            # go stays for the agent's Resume.
+            wrap_up_turn = factory_input is not None and factory_input.wrap_up_attempt_id is not None
+            if finished_status != SessionStatus.completed:
+                # Factory drops a Stop's wrap-up when the turn it waits on fails, is interrupted or is stopped
+                # (cowork.factory.session_wrap_up.follow, on the row session_state makes of such an engine turn's
+                # end), so its queued text goes too.
+                self._withdraw_queued_wrap_up(session_id)
             if not shutdown and self._hold_factory_plan is not None:
                 # A plan the writer revised during this turn moves its task back to plan before a queued instruction
                 # runs, so that instruction runs read-only.
                 self._continue_factory_plan(session_id, partial(self._hold_factory_plan, session_id))
-            if not shutdown and self._send_factory_build is not None:
+            if (not shutdown and self._send_factory_build is not None and not wrap_up_turn
+                    and not self._wrap_up_queued_next(session_id)):
                 # A go that came while this turn ran starts the writer's build turn, however the turn ended. It goes
-                # before the queue, so an instruction queued after the go runs in build, at that turn's end.
+                # before the queue, so an instruction queued after the go runs in build, at that turn's end. A Stop's
+                # wrap-up text at the queue's head goes before the go, which then waits for Resume.
                 self._continue_factory_plan(session_id, partial(self._send_factory_build, session_id, credentials))
-            if finished_status == SessionStatus.completed:
+            if finished_status == SessionStatus.completed and not wrap_up_turn:
                 self._continue_queue(session_id, credentials)
 
     def interrupt(self, session_ids: list[str]) -> int:
@@ -348,6 +364,7 @@ class TurnExecutor:
         session: CodingSession,
         turn_id: str,
         *, compaction: bool,
+        factory_input: EngineSubmission | None,
     ) -> tuple[bool, list[tuple[str, tuple[EngineInputReference, ...], EngineSubmission | None]]]:
         def activate(current: CodingSession) -> None:
             record_active_turn(current, turn_id)
@@ -362,9 +379,12 @@ class TurnExecutor:
             if session.factory_owned:
                 # Some engines return the turn ID without sending turn/started.
                 # Stop now must see the same ID that cancel() will validate.
+                data: dict[str, str] = {"command": "compact"} if compaction else {}
+                if factory_input and factory_input.wrap_up_attempt_id:
+                    # Factory reads this turn as a Stop's wrap-up (cowork.factory.engine_event_map).
+                    data["factory_wrap_up_attempt"] = factory_input.wrap_up_attempt_id
                 self._store.append_event(session.id, CodingEvent(
-                    type=EventType.session, title="Agent started", phase="started", turn_id=turn_id,
-                    data={"command": "compact"} if compaction else {},
+                    type=EventType.session, title="Agent started", phase="started", turn_id=turn_id, data=data,
                 ), activate)
             else:
                 self._store.update_session(session.id, activate)
@@ -456,6 +476,23 @@ class TurnExecutor:
             from cowork.factory.engine_plan_go import log_build_turn_failure
 
             log_build_turn_failure(session_id=session_id, error=error)
+
+    def _wrap_up_queued_next(self, session_id: str) -> bool:
+        """Whether a Factory Stop's wrap-up text is at the head of the task's queue."""
+        try:
+            queue = self._get_session(session_id).queued_instructions
+        except Exception:  # noqa: BLE001 - a task that can't be read has no queue to run.
+            return False
+        return bool(queue) and queue[0].wrap_up_attempt_id is not None
+
+    def _withdraw_queued_wrap_up(self, session_id: str) -> None:
+        if self._withdraw_wrap_up is None:
+            return
+        try:
+            self._withdraw_wrap_up(session_id)
+        except Exception as error:  # noqa: BLE001 - the queue's run checks the wrap-up again before its text runs.
+            logger.warning("Could not withdraw a Stop's queued wrap-up text from its engine agent",
+                           extra={"session_id": session_id, "error_type": type(error).__name__})
 
     def _continue_queue(self, session_id: str, credentials: EngineCredentials) -> None:
         try:

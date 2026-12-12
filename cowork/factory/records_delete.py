@@ -204,12 +204,12 @@ STORE_DATABASE = "cowork.db"
 MIGRATED_COPY = STORE_DATABASE + MIGRATED_COPY_SUFFIX
 
 #: The agent's event kinds a delete keeps, beside every ``ask.*`` kind: they
-#: belong to the pull requests, Library reports and Library tray sends that
-#: stay. A tray send's change event holds its ids, state and note count, and
-#: the window reloads the page's tray on it, so the change events of the
-#: sends the delete itself closes stay too, and a delete applied again finds
-#: nothing of the agent's left.
-KEPT_EVENT_KINDS = frozenset({"pr.state", "ci.state", "report.written", "tray_send.changed"})
+#: belong to the pull requests, Library reports, resume cards and Library tray
+#: sends that stay. A tray send's change event holds its ids, state and note
+#: count, and the window reloads the page's tray on it, so the change events
+#: of the sends the delete itself closes stay too, and a delete applied again
+#: finds nothing of the agent's left.
+KEPT_EVENT_KINDS = frozenset({"pr.state", "ci.state", "report.written", "resume_card.written", "tray_send.changed"})
 
 #: The tables with a ``session_id`` column whose rows for the agent go, apart
 #: from the three ``delete_session_records`` treats on their own:

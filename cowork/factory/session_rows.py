@@ -14,6 +14,7 @@ from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHost
 from cowork.factory.session_launches import latest_findings_page_ids_in_transaction, open_session_ids_in_transaction
 from cowork.factory.session_state import SessionProjection, SessionRow, SessionState, reduce_session
 from cowork.factory.session_stops import confirmation, forget_stop, signal_attempt
+from cowork.factory.session_wrap_up import confirmation as wrap_up_confirmation
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
 
@@ -65,11 +66,16 @@ def _ignored(*, row: FactoryEventRow) -> SessionEffects:
 
 def _stop_effects(session: Session, current: SessionProjection, updated: SessionProjection,
                   row: FactoryEventRow) -> tuple[SessionProjection, SessionEffects]:
-    if row.kind.startswith("stop.") or row.kind == "stopped":
+    stop_kind = row.kind.startswith("stop.") or row.kind == "stopped"
+    wrap_up = current.stop_attempt if current.stop_attempt is not None and current.stop_attempt.how == "wrap_up" else None
+    if wrap_up is not None and not stop_kind:
+        # A Stop's wrap-up ends with the turn its text opened (``session_wrap_up``), never on a key's evidence.
+        return updated, SessionEffects(stopped=wrap_up_confirmation(current=current, reduced=updated, event=row, attempt=wrap_up))
+    if stop_kind:
         attempt = current.stop_by_id(row.data.get("attempt_id"))
     else:
         attempt = signal_attempt(current, row)
-    if attempt is None:
+    if attempt is None or attempt.how == "wrap_up":
         return updated, SessionEffects()
 
     retained = updated.stop_by_id(attempt.id)

@@ -30,7 +30,7 @@ from cowork.db import session as db_session
 from cowork.factory import ask_routes, engine_events, engine_plan_go
 from cowork.factory.ask_broker import record_opening_in_transaction
 from cowork.factory.ask_records import Ask, Handoff
-from cowork.factory.contract import GO_CHECK_PATH, SESSION_END_PATH
+from cowork.factory.contract import GO_CHECK_PATH, SESSION_END_PATH, STOP_NOW_PATH
 from cowork.factory.engine_mcp import engine_scope
 from cowork.factory.engine_plan_go import (
     build_line, build_turn_allowed, plan_holds_build, send_build_turn, send_due_build_turns, writers_with_plans,
@@ -851,6 +851,31 @@ async def test_the_sweep_sends_a_go_whose_claim_outlived_its_process(
     assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) not in (None, stranded.used_at)
 
 
+async def test_a_go_for_a_writer_factory_stopped_waits_for_its_resume(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """Stop on a writer that waits on its Plan ask holds the wrap-up on the ask. The plan's go then closes the ask,
+    and the row waits for its turn's end to write its note. The go starts no build turn, from the answer's reconcile,
+    the sweep or a send: it stays due for the agent's Resume."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+        plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service,
+                                       session_id=session_id, flow_agent="build")
+        await asyncio.to_thread(service.engine_events.drain, session_id=session_id)
+        stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id, "how": "wrap_up"})
+        assert stopped.status_code == 200, stopped.text
+        sent = len(engine.prompts)
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(send_due_build_turns, db_uri=factory_home.db_uri)
+    row, = [row for row in read_factory_state(db_uri=factory_home.db_uri).sessions if row.session_id == session_id]
+    assert (row.state, row.line_code) == ("stopping", "stopping_wrap_up")
+    assert send_build_turn(db_uri=factory_home.db_uri, session_id=session_id, service=service, credentials=CREDS) is False
+    assert (service.get_session(session_id).task_mode, engine.prompts[sent:]) == ("plan", [])
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is None
+
+
 async def test_a_refused_build_send_clears_its_claim_so_a_later_reconcile_sends(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
 ):
@@ -1171,7 +1196,7 @@ async def test_the_sweep_moves_only_the_desktops_own_code_tasks(caller, factory_
         return CREDS
 
     monkeypatch.setattr(coding_service, "get_coding_service", code_service)
-    monkeypatch.setattr(engine_plan_go, "_desktop_credentials", credentials)
+    monkeypatch.setattr(engine_plan_go, "desktop_credentials", credentials)
     with caplog.at_level(logging.WARNING):
         # A Code service that keeps another Factory store reads no task and no key for this one, from the sweep or
         # from a route's reconcile.
@@ -1199,7 +1224,7 @@ async def test_the_sweep_passes_over_a_writer_whose_code_task_was_deleted(
 
     monkeypatch.setattr(coding_service, "get_coding_service",
                         lambda: SimpleNamespace(factory_db_uri=writer.db_uri, get_session=deleted))
-    monkeypatch.setattr(engine_plan_go, "_desktop_credentials", lambda: CREDS)
+    monkeypatch.setattr(engine_plan_go, "desktop_credentials", lambda: CREDS)
     with caplog.at_level(logging.WARNING):
         send_due_build_turns(db_uri=writer.db_uri)
     # The hold and the send each looked for the task, and neither had anything to move.

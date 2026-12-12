@@ -505,6 +505,14 @@ STOP_ALL_NOW_PATH = "/api/v1/factory/agents/stop-all"
 STOP_READY_PATH = "/api/v1/factory/agents/stop-ready"
 STOP_OBSERVATION_PATH = "/api/v1/factory/agents/stop-observation"
 STOP_SESSION_ID_MAX_CHARS = 255
+#: How a stop ends the agent: "now" sends the stop key at once, without a note, and "wrap_up" (Stop) lets the
+#: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
+#: src/shared/factory-contract.ts.
+StopHow = Literal["now", "wrap_up"]
+#: The fixed text Stop types into an agent once its running turn ends, and queues for a Code mode engine agent.
+#: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
+#: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
+WRAP_UP_TEXT = "Write your resume card, then stop."
 
 # --- Claude Code's agent list -------------------------------------------------
 #

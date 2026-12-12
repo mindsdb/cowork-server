@@ -30,7 +30,7 @@ from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.events import Harness, ReportWritten, ReportWrittenData
+from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, ResumeCardWritten, ResumeCardWrittenData
 from cowork.factory.library_contracts import (
     ANALYSIS_KINDS,
     DELETABLE_KINDS,
@@ -930,6 +930,53 @@ def write_page(
         notifier_for(db_uri=db_uri).publish_state_change()
     publish_pending_page(db_uri=db_uri, page_id=result.page_id)
     return result
+
+
+#: Every resume card's title. A session has one card, so the title names nothing more.
+RESUME_CARD_TITLE = "Resume card"
+
+
+def write_resume_card(
+    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, flow_agent: FlowAgent, harness: Harness,
+    work_item_id: str | None, markdown: str,
+) -> ResumeCardWrittenData:
+    """Save ``markdown`` as the next version of the session's own resume card.
+
+    A session has one ``resume`` page in its project, which its first call
+    creates at version 1. A later call first keeps an edit made to the card's
+    file outside Cowork as its own version, as a ``library_write`` save does,
+    and then saves on that head. The save appends ``resume_card.written`` and
+    no ``report.written``, since the card is no report the user reads in the
+    Library.
+    """
+    body = _body_bytes(markdown=markdown)
+    with write_transaction(db_uri=db_uri) as session:
+        page = session.exec(select(LibraryPageRow).where(
+            LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.project_id == project_id,
+            LibraryPageRow.writer_session_id == session_id, LibraryPageRow.kind == "resume", listed(),
+        )).first()
+        at = datetime.now(UTC)
+        base_version = None
+        if page is None:
+            page = _new_page(
+                owner_user_id=owner_user_id, project_id=project_id, work_item_id=work_item_id, title=RESUME_CARD_TITLE,
+                kind="resume", at=at, writer_session_id=session_id, writer_flow_agent=flow_agent,
+            )
+        else:
+            _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+            base_version = page.head_version
+        saved = _save_version(
+            session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
+            base_version=base_version, at=at,
+        )
+        written = ResumeCardWrittenData(page_id=page.page_id, version=saved.version)
+        append_in_transaction(session=session, event=ResumeCardWritten(
+            user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
+            work_item_id=work_item_id, data=written,
+        ))
+    notifier_for(db_uri=db_uri).publish()
+    publish_pending_page(db_uri=db_uri, page_id=written.page_id)
+    return written
 
 
 def page_writer_name() -> ColumnElement[str]:

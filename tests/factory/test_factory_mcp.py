@@ -59,6 +59,7 @@ TOOL_FIELDS = {
     "step_done": {"agent_step", "summary", "next", "findings", "parts"},
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
+    "resume_card_write": {"markdown"},
     "tray_read": {"send_id", "cursor"},
     "github_issue_get": {"repo", "number"},
     "github_pr_status": {"repo", "number"},
@@ -168,7 +169,9 @@ async def test_handshake_and_typed_tool(caller):
     tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
     assert tools.keys() == TOOL_FIELDS.keys()
     for name, fields in TOOL_FIELDS.items():
-        if name in {"library_write", "session_close", "ask_user", "step_done", "memory_propose"} or name in MAIL_WRITES:
+        if name in {
+            "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose",
+        } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
         elif name in {"mail_read", "mail_who", "mail_wait", "session_list"}:
             assert tools[name]["annotations"] == {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}

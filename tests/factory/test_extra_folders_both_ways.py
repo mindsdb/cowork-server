@@ -1,6 +1,7 @@
 """Both ways for a Project's extra folders on a Codex · MindsHub agent: Start work, Build and Review in each Code
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
+Each hand-off line there also names `resume_card_write`, which the launch frame adds once Cowork serves that tool.
 
 A Project that lists no extra folders launches every agent as the base did, and its configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
