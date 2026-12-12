@@ -13,7 +13,7 @@ from cowork.factory.work_item_contracts import WorkItem
 #: it relies on any other factory route. cowork's
 #: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
 #: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 47
+FACTORY_API_VERSION = 55
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -159,8 +159,8 @@ class FactoryState(BaseModel):
     #: saw the close's event, so this list is how it shows the card closed.
     recent_restarted_asks: list[OpenAsk] = Field(default_factory=list)
     sessions: list[SnapshotSessionRow] = Field(default_factory=list)
-    #: The signed-in owner's work items, open and closed, in number order;
-    #: empty when no owner is signed in.
+    #: The signed-in owner's work items, open and closed, oldest first by
+    #: creation time and then by ID; empty when no owner is signed in.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)
     #: The cost of each of the signed-in owner's agents in ``sessions`` that
     #: has a session record; empty when no owner is signed in.

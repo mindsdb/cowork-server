@@ -38,6 +38,7 @@ from cowork.factory.work_item_contracts import (
     SourceLink,
     WorkItemCreate,
     WorkItemPatch,
+    short_work_item_id,
 )
 from cowork.factory.work_items import WorkItemNotFound, create_work_item, get_work_item, patch_work_item, record_branch
 from cowork.models.setting import Setting
@@ -46,7 +47,6 @@ from tests._launch_handoff import PROOF, SECRET, TOKEN
 from tests.factory.branch_fakes import GitHub
 
 TITLE = "Fix the flaky login test"
-NAME = "jdoe/wi-1-fix-the-flaky-login-test"
 DESKTOP_ENV = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/"), "GIT_TERMINAL_PROMPT": "1"}
 
 
@@ -55,6 +55,12 @@ def git(repo: Path, *args: str) -> str:
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
         cwd=repo, check=True, capture_output=True, text=True,
     ).stdout.strip()
+
+
+def branch_name(work_item_id: str, *, prefix: str = "jdoe") -> str:
+    """The name a start proposes for the work item: its prefix, then ``wi-``, its short ID and its title."""
+    name = f"wi-{short_work_item_id(work_item_id=work_item_id)}-fix-the-flaky-login-test"
+    return f"{prefix}/{name}" if prefix else name
 
 
 def snapshot(repo: Path) -> dict[str, str]:
@@ -204,10 +210,11 @@ def api(factory_home, factory_work_item_project, add_work_item_project_resources
 
 def test_the_check_proposes_the_name_and_finds_it_free(api):
     api.repository("server")
-    response = api.check(api.work_item())
+    item = api.work_item()
+    response = api.check(item)
     assert response.status_code == 200, response.text
     assert response.json() == {
-        "name": NAME, "own": False, "refusal": None, "startable": True,
+        "name": branch_name(item), "own": False, "refusal": None, "startable": True,
         "repositories": [{"resource_id": "server", "repo": "example/server", "state": "free", "git": None}],
     }
 
@@ -220,13 +227,14 @@ def test_a_linear_source_gives_the_ticket_id(api):
 
 def test_a_name_the_remote_holds_is_taken_and_creation_makes_nothing(api):
     server = api.repository("server")
-    server.push_remote_branch(NAME)
     item = api.work_item()
+    name = branch_name(item)
+    server.push_remote_branch(name)
     before = local_branches(server.checkout)
 
     [repository] = api.check(item).json()["repositories"]
     assert (repository["state"], repository["resource_id"]) == ("taken", "server")
-    assert f"refs/heads/{NAME}" in repository["git"]
+    assert f"refs/heads/{name}" in repository["git"]
     assert api.check(item).json()["startable"] is False
 
     position = stream_position(db_uri=api.db_uri)
@@ -238,7 +246,7 @@ def test_a_name_the_remote_holds_is_taken_and_creation_makes_nothing(api):
     assert api.item(item).branch is None
     assert api.events_since(position) == []
 
-    edited = api.check(item, name="jdoe/wi-1-login-flake").json()
+    edited = api.check(item, name=f"jdoe/wi-{short_work_item_id(work_item_id=item)}-login-flake").json()
     assert (edited["startable"], edited["repositories"][0]["state"]) == (True, "free")
 
 
@@ -252,15 +260,17 @@ def test_a_branch_at_a_leading_path_of_the_name_on_the_remote_blocks_it(api):
 
 def test_a_branch_under_the_name_blocks_it(api):
     server = api.repository("server")
-    server.push_remote_branch(f"{NAME}/part-a")
-    [repository] = api.check(api.work_item()).json()["repositories"]
+    item = api.work_item()
+    server.push_remote_branch(f"{branch_name(item)}/part-a")
+    [repository] = api.check(item).json()["repositories"]
     assert repository["state"] == "taken"
 
 
 def test_a_local_branch_that_differs_only_in_case_is_taken(api):
     server = api.repository("server")
-    git(server.checkout, "branch", "JDoe/wi-1-Fix-The-Flaky-Login-Test", "staging")
-    [repository] = api.check(api.work_item()).json()["repositories"]
+    item = api.work_item()
+    git(server.checkout, "branch", branch_name(item).upper(), "staging")
+    [repository] = api.check(item).json()["repositories"]
     assert repository["state"] == "taken"
     assert "already exists" in repository["git"]
 
@@ -294,6 +304,7 @@ def test_creation_makes_the_branch_at_the_remote_base_with_no_checkout_and_no_up
     remote_staging = server.advance_remote_staging()
     assert local_staging != remote_staging
     item = api.work_item()
+    name = branch_name(item)
     before = snapshot(server.checkout)
     position = stream_position(db_uri=api.db_uri)
 
@@ -301,33 +312,34 @@ def test_creation_makes_the_branch_at_the_remote_base_with_no_checkout_and_no_up
 
     assert created.status_code == 200, created.text
     assert created.json() == {
-        "branch": NAME, "repositories": [{"resource_id": "server", "repo": "example/server", "state": "created", "git": None}],
+        "branch": name, "repositories": [{"resource_id": "server", "repo": "example/server", "state": "created", "git": None}],
     }
     assert snapshot(server.checkout) == before
-    assert git(server.checkout, "rev-parse", NAME) == remote_staging
+    assert git(server.checkout, "rev-parse", name) == remote_staging
     assert git(server.checkout, "rev-parse", "staging") == local_staging
-    unset = subprocess.run(["git", "config", "--get", f"branch.{NAME}.merge"], cwd=server.checkout, capture_output=True)
+    unset = subprocess.run(["git", "config", "--get", f"branch.{name}.merge"], cwd=server.checkout, capture_output=True)
     assert unset.returncode == 1
     [(kind, data)] = api.events_since(position)
     assert kind == "work_item.changed"
-    assert data["branch"] == {"old": None, "new": NAME}
+    assert data["branch"] == {"old": None, "new": name}
     [repository] = data["repositories"]["new"]
     assert repository["branch_created_at"] is not None
     record = api.item(item)
-    assert record.branch == NAME and record.repositories[0].branch_created_at is not None
+    assert record.branch == name and record.repositories[0].branch_created_at is not None
 
 
 def test_the_work_items_own_branch_passes_and_a_later_start_makes_nothing(api):
     server = api.repository("server")
     item = api.work_item()
+    name = branch_name(item)
     assert api.create(item).status_code == 200
     # The branch is pushed, as Build's work goes up for review.
-    git(server.checkout, "push", "-q", "origin", NAME)
+    git(server.checkout, "push", "-q", "origin", name)
     position = stream_position(db_uri=api.db_uri)
 
     checked = api.check(item, name="jdoe/another-name").json()
     assert checked == {
-        "name": NAME, "own": True, "refusal": None, "startable": True,
+        "name": name, "own": True, "refusal": None, "startable": True,
         "repositories": [{"resource_id": "server", "repo": "example/server", "state": "own", "git": None}],
     }
     again = api.create(item, name="jdoe/another-name")
@@ -348,8 +360,8 @@ def test_a_base_the_second_repository_cant_fetch_makes_no_branch_in_either(api):
 
     assert failed.status_code == 503, failed.text
     assert (failed.json()["error"], failed.json()["resource_id"]) == ("git_failed", "second")
-    assert NAME not in local_branches(first.checkout)
-    assert NAME not in local_branches(second.checkout)
+    assert branch_name(item) not in local_branches(first.checkout)
+    assert branch_name(item) not in local_branches(second.checkout)
     assert api.item(item).branch is None
     assert api.events_since(position) == []
 
@@ -369,8 +381,8 @@ def test_one_start_makes_the_branch_in_every_repository_in_one_change(api):
 
     assert created.status_code == 200, created.text
     assert [repository["state"] for repository in created.json()["repositories"]] == ["created", "created"]
-    assert git(first.checkout, "rev-parse", NAME) == tips["first"]
-    assert git(second.checkout, "rev-parse", NAME) == tips["second"]
+    assert git(first.checkout, "rev-parse", branch_name(item)) == tips["first"]
+    assert git(second.checkout, "rev-parse", branch_name(item)) == tips["second"]
     [(kind, data)] = api.events_since(position)
     assert kind == "work_item.changed"
     assert [repository["branch_created_at"] is not None for repository in data["repositories"]["new"]] == [True, True]
@@ -379,8 +391,9 @@ def test_one_start_makes_the_branch_in_every_repository_in_one_change(api):
 
 def test_a_retry_after_git_branch_failed_in_the_second_repository_keeps_the_first_as_its_own(api):
     item, second, _ = _failed_in_second(api)
+    name = branch_name(item)
     record = api.item(item)
-    assert record.branch == NAME
+    assert record.branch == name
     assert [repository.branch_created_at is not None for repository in record.repositories] == [True, False]
 
     checked = api.check(item).json()
@@ -388,9 +401,9 @@ def test_a_retry_after_git_branch_failed_in_the_second_repository_keeps_the_firs
     position = stream_position(db_uri=api.db_uri)
     retried = api.create(item, name="jdoe/ignored")
     assert retried.status_code == 200, retried.text
-    assert retried.json()["branch"] == NAME
+    assert retried.json()["branch"] == name
     assert [repository["state"] for repository in retried.json()["repositories"]] == ["own", "created"]
-    assert NAME in local_branches(second.checkout)
+    assert name in local_branches(second.checkout)
     assert all(repository.branch_created_at is not None for repository in api.item(item).repositories)
     assert len(api.events_since(position)) == 1
 
@@ -420,7 +433,7 @@ def test_a_repository_added_to_the_project_later_lets_the_work_item_start(api):
     position = stream_position(db_uri=api.db_uri)
     created = api.create(item)
     assert created.status_code == 200, created.text
-    assert NAME in local_branches(server.checkout)
+    assert branch_name(item) in local_branches(server.checkout)
     [repository] = api.item(item).repositories
     assert (repository.resource_id, repository.base_branch) == ("server", "staging")
     assert repository.branch_created_at is not None
@@ -450,8 +463,9 @@ def test_an_agent_outside_the_code_first_agents_runs_no_git(api, flow_agent, mon
 
 def test_debug_makes_the_branch_too(api):
     server = api.repository("server")
-    assert api.create(api.work_item(), flow_agent="debug").status_code == 200
-    assert NAME in local_branches(server.checkout)
+    item = api.work_item()
+    assert api.create(item, flow_agent="debug").status_code == 200
+    assert branch_name(item) in local_branches(server.checkout)
 
 
 def test_an_invalid_name_is_refused(api):
@@ -497,7 +511,7 @@ def test_a_single_branch_clone_branches_at_the_remotes_base(api):
     created = api.create(item)
 
     assert created.status_code == 200, created.text
-    assert git(server.checkout, "rev-parse", NAME) == remote_staging
+    assert git(server.checkout, "rev-parse", branch_name(item)) == remote_staging
 
 
 def test_git_works_in_the_checkout_whatever_repository_the_environment_names(api, tmp_path):
@@ -515,7 +529,7 @@ def test_git_works_in_the_checkout_whatever_repository_the_environment_names(api
     created = api.create(item, environment=environment)
 
     assert created.status_code == 200, created.text
-    assert NAME in local_branches(server.checkout)
+    assert branch_name(item) in local_branches(server.checkout)
     assert local_branches(elsewhere) == ["main"]
 
 
@@ -534,7 +548,7 @@ def test_git_works_in_the_checkout_whatever_repository_the_sidecars_own_environm
     assert created.status_code == 200, created.text
     monkeypatch.delenv("GIT_DIR")
     monkeypatch.delenv("GIT_WORK_TREE")
-    assert NAME in local_branches(server.checkout)
+    assert branch_name(item) in local_branches(server.checkout)
     assert local_branches(elsewhere) == ["main"]
 
 
@@ -556,11 +570,13 @@ def test_each_git_command_runs_with_its_timeout(api, monkeypatch):
     assert all(timeout == (FETCH_TIMEOUT_SECONDS if command == "fetch" else GIT_TIMEOUT_SECONDS) for command, timeout in timeouts)
 
 
-@pytest.mark.parametrize("held", ["jdoe", f"{NAME}/part-a"])
+@pytest.mark.parametrize("held", ["jdoe", "{name}/part-a"])
 def test_a_local_branch_at_a_leading_path_of_the_name_or_under_it_is_taken(api, held):
     server = api.repository("server")
+    item = api.work_item()
+    held = held.format(name=branch_name(item))
     git(server.checkout, "branch", held, "staging")
-    [repository] = api.check(api.work_item()).json()["repositories"]
+    [repository] = api.check(item).json()["repositories"]
     assert repository["state"] == "taken"
     assert f"'refs/heads/{held}' exists" in repository["git"]
 
@@ -647,7 +663,7 @@ def test_a_repository_with_no_remote_checks_and_branches_locally(api, monkeypatc
     created = api.create(item)
 
     assert created.status_code == 200, created.text
-    assert git(server.checkout, "rev-parse", NAME) == local_staging
+    assert git(server.checkout, "rev-parse", branch_name(item)) == local_staging
     assert "fetch" not in commands and "ls-remote" not in commands
 
 
@@ -655,11 +671,12 @@ def test_a_branch_a_linked_worktree_holds_is_taken(api, tmp_path):
     server = api.repository("server")
     linked = tmp_path / "linked"
     git(server.checkout, "worktree", "add", "-q", "--detach", str(linked), "staging")
+    item = api.work_item()
     # A worktree on a branch with no commit yet: Git lists the branch, and refs/heads has none.
-    git(linked, "symbolic-ref", "HEAD", f"refs/heads/{NAME}")
-    assert NAME not in local_branches(server.checkout)
+    git(linked, "symbolic-ref", "HEAD", f"refs/heads/{branch_name(item)}")
+    assert branch_name(item) not in local_branches(server.checkout)
 
-    [repository] = api.check(api.work_item()).json()["repositories"]
+    [repository] = api.check(item).json()["repositories"]
 
     assert repository["state"] == "taken"
     assert "already used by worktree" in repository["git"]
@@ -693,7 +710,7 @@ def test_a_missing_checkout_or_repository_keeps_start_off_and_creation_makes_not
     assert refused.status_code == 409
     assert refused.json()["error"] == "repository_missing"
     assert [repository["state"] for repository in refused.json()["repositories"]] == ["free", "missing"]
-    assert NAME not in local_branches(first.checkout)
+    assert branch_name(item) not in local_branches(first.checkout)
     assert api.item(item).branch is None
     assert api.events_since(position) == []
 
@@ -704,11 +721,11 @@ def _failed_in_second(api) -> tuple[str, Repository, str]:
     api.repository("first")
     second = api.repository("second")
     staging = git(second.seed, "rev-parse", "staging")
+    item = api.work_item()
     # Git holds this lock while it writes the ref, so ``git branch`` fails and the check sees nothing.
-    lock = second.checkout / ".git" / "refs" / "heads" / f"{NAME}.lock"
+    lock = second.checkout / ".git" / "refs" / "heads" / f"{branch_name(item)}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text("")
-    item = api.work_item()
     failed = api.create(item)
     assert (failed.status_code, failed.json()["resource_id"]) == (503, "second"), failed.text
     lock.unlink()
@@ -718,7 +735,7 @@ def _failed_in_second(api) -> tuple[str, Repository, str]:
 def test_the_work_items_own_branch_left_unrecorded_in_a_repository_is_taken_as_its_own(api):
     item, second, staging = _failed_in_second(api)
     # A retry made the branch here, and the sidecar stopped before it recorded it.
-    git(second.checkout, "branch", "--no-track", NAME, "origin/staging")
+    git(second.checkout, "branch", "--no-track", branch_name(item), "origin/staging")
 
     checked = api.check(item).json()
     assert (checked["startable"], [repository["state"] for repository in checked["repositories"]]) == (
@@ -729,7 +746,7 @@ def test_the_work_items_own_branch_left_unrecorded_in_a_repository_is_taken_as_i
 
     assert created.status_code == 200, created.text
     assert [repository["state"] for repository in created.json()["repositories"]] == ["own", "created"]
-    assert git(second.checkout, "rev-parse", NAME) == staging
+    assert git(second.checkout, "rev-parse", branch_name(item)) == staging
     assert all(repository.branch_created_at is not None for repository in api.item(item).repositories)
     assert len(api.events_since(position)) == 1
 
@@ -737,10 +754,11 @@ def test_the_work_items_own_branch_left_unrecorded_in_a_repository_is_taken_as_i
 @pytest.mark.parametrize("held", ["unrelated", "tracking"])
 def test_a_branch_with_the_work_items_name_that_it_did_not_make_stays_taken(api, held):
     item, second, _ = _failed_in_second(api)
+    name = branch_name(item)
     if held == "unrelated":
-        git(second.checkout, "branch", NAME, git(second.checkout, "commit-tree", "HEAD^{tree}", "-m", "unrelated"))
+        git(second.checkout, "branch", name, git(second.checkout, "commit-tree", "HEAD^{tree}", "-m", "unrelated"))
     else:
-        git(second.checkout, "branch", "--track", NAME, "origin/staging")
+        git(second.checkout, "branch", "--track", name, "origin/staging")
 
     checked = api.check(item).json()
 
@@ -766,30 +784,31 @@ def test_a_failed_record_answers_git_failed_after_git_made_the_branch(api, monke
     assert (failed.status_code, failed.json()) == (503, {
         "error": "git_failed", "resource_id": "server", "repo": "example/server", "git": NOT_RECORDED,
     })
-    assert NAME not in local_branches(server.checkout)
+    assert branch_name(item) not in local_branches(server.checkout)
     assert api.item(item).branch is None
     assert api.events_since(position) == []
     monkeypatch.setattr(work_item_branch, "record_branch", record_branch)
     assert api.create(item).status_code == 200
-    assert NAME in local_branches(server.checkout)
+    assert branch_name(item) in local_branches(server.checkout)
 
 
 def test_a_failed_record_keeps_a_branch_that_moved_on_meanwhile(api, monkeypatch):
     server = api.repository("server")
     item = api.work_item()
+    name = branch_name(item)
 
     def committed_meanwhile(**_):
         # Another tool commits on the new branch before Cowork's record fails.
-        tree = git(server.checkout, "rev-parse", f"{NAME}^{{tree}}")
-        moved = git(server.checkout, "commit-tree", tree, "-p", NAME, "-m", "work")
-        git(server.checkout, "update-ref", f"refs/heads/{NAME}", moved)
+        tree = git(server.checkout, "rev-parse", f"{name}^{{tree}}")
+        moved = git(server.checkout, "commit-tree", tree, "-p", name, "-m", "work")
+        git(server.checkout, "update-ref", f"refs/heads/{name}", moved)
         raise RuntimeError("database is locked")
 
     monkeypatch.setattr(work_item_branch, "record_branch", committed_meanwhile)
     failed = api.create(item)
 
     assert (failed.status_code, failed.json()["git"]) == (503, NOT_RECORDED_KEPT)
-    assert NAME in local_branches(server.checkout)
+    assert name in local_branches(server.checkout)
 
 
 def test_repositories_changed_while_git_ran_record_nothing(api, monkeypatch):
@@ -815,7 +834,7 @@ def test_repositories_changed_while_git_ran_record_nothing(api, monkeypatch):
     assert record.branch is None
     assert [repository.resource_id for repository in record.repositories] == ["second"]
     assert record.repositories[0].branch_created_at is None
-    assert NAME not in local_branches(first.checkout)
+    assert branch_name(item) not in local_branches(first.checkout)
 
 
 def test_the_first_build_session_record_carries_the_branch(api):
@@ -842,21 +861,22 @@ def test_the_first_build_session_record_carries_the_branch(api):
     })
 
     assert checked.status_code == 200, checked.text
-    assert read_session_record(db_uri=api.db_uri, session_id=session).branch == NAME
+    assert read_session_record(db_uri=api.db_uri, session_id=session).branch == branch_name(item)
 
 
 def test_the_base_branchs_configured_remote_is_the_one_checked(api, tmp_path):
     server = api.repository("server")
     upstream = tmp_path / "upstream.git"
     git(tmp_path, "clone", "-q", "--bare", str(server.remote), str(upstream))
-    git(server.seed, "push", "-q", str(upstream), f"staging:refs/heads/{NAME}")
+    item = api.work_item()
+    git(server.seed, "push", "-q", str(upstream), f"staging:refs/heads/{branch_name(item)}")
     git(server.checkout, "remote", "add", "upstream", str(upstream))
     git(server.checkout, "config", "branch.staging.remote", "upstream")
 
-    [repository] = api.check(api.work_item()).json()["repositories"]
+    [repository] = api.check(item).json()["repositories"]
 
     assert repository["state"] == "taken"
-    assert repository["git"].startswith(f"upstream has refs/heads/{NAME}")
+    assert repository["git"].startswith(f"upstream has refs/heads/{branch_name(item)}")
 
 
 def test_a_lone_remote_not_named_origin_is_checked_and_branched_from(api):
@@ -876,23 +896,24 @@ def test_a_lone_remote_not_named_origin_is_checked_and_branched_from(api):
 
     assert created.status_code == 200, created.text
     assert git(server.checkout, "rev-parse", "refs/remotes/fork/staging") == remote_staging
-    assert git(server.checkout, "rev-parse", NAME) == remote_staging
+    assert git(server.checkout, "rev-parse", branch_name(item)) == remote_staging
 
 
 def test_a_new_prefix_names_new_work_and_leaves_a_made_branch_alone(api):
     server = api.repository("server")
     first = api.work_item()
+    name = branch_name(first)
     assert api.create(first).status_code == 200
-    made = git(server.checkout, "rev-parse", NAME)
+    made = git(server.checkout, "rev-parse", name)
 
     api.prefix("jd")
     second = api.work_item()
 
-    assert api.check(second).json()["name"] == "jd/wi-2-fix-the-flaky-login-test"
+    assert api.check(second).json()["name"] == branch_name(second, prefix="jd")
     checked = api.check(first).json()
-    assert (checked["name"], checked["own"]) == (NAME, True)
-    assert api.item(first).branch == NAME
-    assert git(server.checkout, "rev-parse", NAME) == made
+    assert (checked["name"], checked["own"]) == (name, True)
+    assert api.item(first).branch == name
+    assert git(server.checkout, "rev-parse", name) == made
     assert [branch for branch in local_branches(server.checkout) if branch.startswith("jd/")] == []
 
 
@@ -910,9 +931,9 @@ def test_a_start_never_waits_on_a_prefix(api, factory_home, monkeypatch):
     created = api.create(item)
 
     assert created.status_code == 200, created.text
-    assert created.json()["branch"] == "wi-1-fix-the-flaky-login-test"
+    assert created.json()["branch"] == branch_name(item, prefix="")
     assert github.calls == []
-    assert "wi-1-fix-the-flaky-login-test" in local_branches(server.checkout)
+    assert branch_name(item, prefix="") in local_branches(server.checkout)
 
 
 def test_the_branch_routes_409_is_a_blocked_no_repository_or_changed_ask_refusal(api):

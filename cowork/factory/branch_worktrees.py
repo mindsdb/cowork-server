@@ -23,6 +23,7 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
 from cowork.factory import worktrees as wt
 from cowork.factory.ask_records import Proposal
+from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.git_worktree_list import checked_out_branches
 from cowork.factory.go_records import GoPick
 from cowork.factory.engine_branch_use import engine_branch_busy, engine_transfer, park_idle_engine
@@ -35,7 +36,7 @@ from cowork.factory.records import confirm_session_worktrees
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.stop_commands import StopRequest, claim_stop
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, WRITERS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository, public_work_item_id,
+    CODE_FIRST_AGENTS, WRITERS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository,
 )
 from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch
 from cowork.factory.worktree_ports import acquire_ports, preview_ports, release_ports, saved_preview_ports, session_ports
@@ -268,7 +269,7 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None)
         leases = branch_leases(session=session, session_id=session_id)
         if not leases or leases[0].folder.owner_user_id != owner:
             raise wt.SessionNotFound
-        item = public_work_item_id(leases[0].tree.work_item_id)
+        item = leases[0].tree.work_item_id
     with branch_operation_lock(db_uri=db_uri, work_item_id=item):
         with read_transaction(db_uri=db_uri) as reader:
             _, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner)
@@ -296,7 +297,7 @@ def _resumable_leases(*, session: Session, session_id: str, owner: str) -> tuple
         # it and is never stopped for it.
         raise EngineRecordsDeleted()
     item = get_work_item_in_transaction(session=session, owner_user_id=owner,
-                                        work_item_id=public_work_item_id(leases[0].tree.work_item_id))
+                                        work_item_id=leases[0].tree.work_item_id)
     if item.state not in {"draft", "in_progress"}:
         raise WorktreeHeld("worktree_not_available")
     return row, leases
@@ -315,7 +316,7 @@ def _reacquire_in_transaction(*, session: Session, db_uri: str, session_id: str,
             acquire_ports(session=session, code=wt._project(session, project_id=row.project_id).code,
                           session_id=session_id, ask_id=None, opened_seq=None)
         confirm(session=session, session_id=session_id, owner=owner, project_id=row.project_id,
-                work_item_id=public_work_item_id(leases[0].tree.work_item_id), reacquired=True)
+                work_item_id=leases[0].tree.work_item_id, reacquired=True)
 
 
 def confirm(*, session: Session, session_id: str, owner: str, project_id: str, work_item_id: str,
@@ -437,7 +438,7 @@ def _trees(*, session: Session, item: WorkItem, branch: str | None, repos: list[
     pairs = session.exec(
         select(FactoryBranchWorktree, FactoryWorktree)
         .join(FactoryWorktree, FactoryBranchWorktree.worktree_id == FactoryWorktree.id)
-        .where(FactoryBranchWorktree.work_item_id == wt._row_number(item), FactoryBranchWorktree.branch == branch,
+        .where(FactoryBranchWorktree.work_item_id == item.id, FactoryBranchWorktree.branch == branch,
                col(FactoryBranchWorktree.resource_id).in_([repo.resource_id for repo in repos]))
     ).all()
     return {tree.resource_id: (tree, row) for tree, row in pairs}
@@ -524,10 +525,18 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
     if not info.repository_root:
         raise wt.WorktreeRefused("checkout_failed", "The selected Project folder is not a Git checkout")
     source = Path(info.repository_root)
-    # This private identity is stable even if the sidecar exits after git worktree add
-    # but before its row commits. A retry verifies and adopts only that exact checkout.
-    key = "bw_" + hashlib.sha256("\0".join((db_uri, item.owner_user_id, item.id, resource.id, branch)).encode()).hexdigest()
     root = wt._workspaces_root(manager.root)
+    if removed is None:
+        # This private identity is stable even if the sidecar exits after git worktree add
+        # but before its row commits. A retry verifies and adopts only that exact checkout.
+        key = "bw_" + hashlib.sha256("\0".join((db_uri, item.owner_user_id, item.id, resource.id, branch)).encode()).hexdigest()
+    else:
+        # A removed folder comes back under the key and path its row recorded, never
+        # a new hash, so a folder made before its work item's ID changed comes back
+        # where it was.
+        key = removed.session_id
+        if not is_factory_branch_key(key) or Path(removed.path) != root / key / resource.id:
+            raise wt.WorktreeRefused("checkout_failed", "The branch's recorded checkout has moved")
     wt._private_folders(manager.root, "workspaces", key)
     folder = root / key / resource.id
     if not wt.is_child_name(resource.id) or folder.parent.resolve() != root / key:
@@ -536,11 +545,11 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
     if revision.returncode:
         raise wt.WorktreeRefused("base_branch_missing", wt.git_failure(revision))
     row = FactoryWorktree(public_id=wt._new_public_id(), owner_user_id=item.owner_user_id, session_id=key,
-                          work_item_id=wt._row_number(item), position=position, kind="worktree", resource_id=resource.id,
+                          work_item_id=item.id, position=position, kind="worktree", resource_id=resource.id,
                           source_path=str(source), path=str(folder), root_path=str(manager.root), commit=revision.stdout.strip(),
                           base_branch=repository.base_branch, created_at=datetime.now(UTC))
     if removed is not None:
-        if row.path != removed.path or removed.session_id != key or row.source_path != removed.source_path:
+        if row.source_path != removed.source_path:
             raise wt.WorktreeRefused("checkout_failed", "The branch's recorded checkout has moved")
         row.public_id, row.id = removed.public_id, removed.id
     result = Checkout(manager=manager, resource=resource, repository=repository, row=row, branch=branch, source_dirty=info.dirty)
@@ -618,7 +627,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     raise wt.WorktreeRefused("checkout_failed", "The session already uses a detached workspace")
                 if leases and (len(leases) != len(repos) or any(
                     entry.lease.ask_id != ask_id or entry.lease.opened_seq != opened_seq or entry.tree.branch != branch
-                    or entry.folder.work_item_id != wt._row_number(item) or entry.folder.resource_id != repo.resource_id
+                    or entry.folder.work_item_id != item.id or entry.folder.resource_id != repo.resource_id
                     for entry, repo in zip(leases, repos, strict=True)
                 )):
                     raise wt.WorktreeRefused("checkout_failed", "The session's workspace selection has changed")
@@ -670,7 +679,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                         if row.id is None:
                             session.add(row)
                             session.flush()
-                            session.add(FactoryBranchWorktree(worktree_id=row.id, work_item_id=wt._row_number(item),
+                            session.add(FactoryBranchWorktree(worktree_id=row.id, work_item_id=item.id,
                                                              resource_id=checkout.resource.id, branch=branch,
                                                              holder_session_id=session_id))
                             session.flush()
@@ -748,8 +757,8 @@ def restored_folders(*, db_uri: str, owner: str, session_id: str) -> wt.Prepared
     return wt.PreparedFolders(ports=ports, setup=None, worktrees=entries)
 
 
-def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: int) -> bool:
-    with branch_operation_lock(db_uri=db_uri, work_item_id=public_work_item_id(item_id)):
+def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: str) -> bool:
+    with branch_operation_lock(db_uri=db_uri, work_item_id=item_id):
         with read_transaction(db_uri=db_uri) as session:
             row = session.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == worktree_id)).one_or_none()
             if not row or row.owner_user_id != owner:

@@ -26,6 +26,7 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryWorkItemRow
 from cowork.factory.records import LibraryUpdateSessionRecord, StartBoxSessionRecord, read_session_record
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.work_item_contracts import canonical_work_item_id, short_work_item_id
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction
 from cowork.server import create_app
@@ -88,7 +89,8 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
         assert posted.status_code == replay.status_code == 201, posted.text
         receipt = posted.json()
         assert replay.json() == receipt
-        assert set(receipt) == {"id", "number", "proposal_ask_id"}
+        assert set(receipt) == {"id", "proposal_ask_id"}
+        assert canonical_work_item_id(work_item_id=receipt["id"]) == receipt["id"]
         assert [event.kind for event in _events(home=factory_home)] == ["work_item.created", "ask.opened", "ask.answered"]
         answered = _events(home=factory_home)[-1].data
         assert answered["memory_level"] == "warning"
@@ -97,7 +99,8 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
         assert (different.status_code, different.json()["reason"]) == (409, "start_request_conflict")
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
-        line = (f"{label} on work item 1 ({kind.replace('_', ' ')}). Read it with work_item_get for wi_1, "
+        line = (f"{label} on work item {short_work_item_id(receipt['id'])} ({kind.replace('_', ' ')}). "
+                f"Read it with work_item_get for {receipt['id']}, "
                 f"{SKILLS_LINE[kind]}. Then save your findings with library_write.{APPROVAL_LINE[kind]}")
         assert [skill["name"] for skill in launch.json()["plugin_skills"]] == skills
         assert launch.json()["start_line"] == line
@@ -387,7 +390,8 @@ async def test_failed_go_rolls_back_draft_ask_and_note(api, body, factory_home, 
         assert factory_home.rows(sql="SELECT count(*) FROM library_pages") == [(0,)]
         assert factory_home.rows(sql="SELECT count(*) FROM asks") == [(0,)]
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
-        assert (posted.status_code, posted.json()["number"]) == (201, 1)
+        assert posted.status_code == 201
+        assert factory_home.rows(sql="SELECT id FROM factory_work_items") == [(posted.json()["id"],)]
 
 
 async def test_editing_a_draft_kind_requires_a_new_click_and_dispatches_its_agent(api, body, factory_home, monkeypatch):
@@ -434,7 +438,7 @@ async def test_editing_a_draft_kind_requires_a_new_click_and_dispatches_its_agen
         launch = await check(client, session_id=session_id, ask_id=ask, expected_opened_seq=opening["opened_seq"])
         assert launch.status_code == 200
         assert (launch.json()["flow_agent"], launch.json()["model"]) == ("pr_review", "sonnet")
-        assert launch.json()["start_line"].startswith("PR review on work item 1 (pr review).")
+        assert launch.json()["start_line"].startswith(f"PR review on work item {short_work_item_id(created['id'])} (pr review).")
         assert (await client.get(status_path, headers=START)).json() == {**approved, "state": "used", "session_id": session_id}
         assert (await check(client, session_id=str(uuid4()), ask_id=ask)).json()["detail"] == "go_used"
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=created["id"])
@@ -483,7 +487,7 @@ async def test_dispatch_repairs_a_draft_edited_before_openings_tracked_kind_chan
         ask = receipt["proposal_ask_id"]
         # An older sidecar allowed this edit without updating the already approved proposal.
         with write_transaction(db_uri=factory_home.db_uri) as session:
-            row = session.get(FactoryWorkItemRow, int(receipt["id"].removeprefix("wi_")))
+            row = session.get(FactoryWorkItemRow, receipt["id"])
             row.work_kind = "pr_review"
         refusal = await check(client, session_id=str(uuid4()), ask_id=ask)
         assert (refusal.status_code, refusal.json()["detail"]) == (409, "go_changed")
@@ -526,7 +530,8 @@ async def test_a_start_that_names_a_page_lets_its_first_agent_update_that_page(a
     # The start line sends the agent to the page, so it saves a version there rather than a new page.
     label = "PR review" if kind == "pr_review" else "Start work"
     assert launch.json()["start_line"] == (
-        f"{label} on work item 1 ({kind.replace('_', ' ')}). Read it with work_item_get for wi_1, {SKILLS_LINE[kind]}. "
+        f"{label} on work item {short_work_item_id(receipt['id'])} ({kind.replace('_', ' ')}). "
+        f"Read it with work_item_get for {receipt['id']}, {SKILLS_LINE[kind]}. "
         f"Then update Library page {page_id}: read it with library_read, and save a new "
         "version with library_write, its page_id and the "
         f"base_version you read.{APPROVAL_LINE[kind]}"
@@ -549,14 +554,17 @@ async def test_one_request_id_with_and_without_a_page_is_a_conflict(api, body, f
     with_page = _naming(body, page_id)
     without_page = {key: value for key, value in with_page.items() if key != "update_page_id"}
     retried = str(uuid4())
+    created = []
     async with api as client:
         for first, second in ((with_page, without_page), ({**without_page, "request_id": retried},
                                                           {**with_page, "request_id": retried})):
-            assert (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=first)).status_code == 201
+            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=first)
+            assert posted.status_code == 201
+            created.append(posted.json()["id"])
             conflict = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=second)
             assert (conflict.status_code, conflict.json()["reason"]) == (409, "start_request_conflict")
     stored = factory_home.rows(sql="SELECT work_item_id, update_page_id FROM asks ORDER BY opened_seq")
-    assert stored == [("wi_1", page_id), ("wi_2", None)]
+    assert stored == [(created[0], page_id), (created[1], None)]
 
 
 @pytest.mark.parametrize("target", [

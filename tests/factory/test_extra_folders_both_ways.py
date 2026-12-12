@@ -17,6 +17,7 @@ from cowork.coding.contracts import PermissionMode
 from cowork.factory.contract import FACTORY_PROJECT_EXTRA_FOLDERS_PATH
 from cowork.factory.launch_memory import extra_folders_instruction
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.work_item_contracts import short_work_item_id
 from tests.factory import test_engine_launch
 from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
@@ -47,10 +48,23 @@ async def _run(
             path = FACTORY_PROJECT_EXTRA_FOLDERS_PATH.format(project_id=body["project_id"])
             saved = await client.put(path, headers=START, json={"folders": list(map(str, listed))})
             assert saved.status_code == 200, saved.text
-        return await run_extra_folder_agents(
+        launches = await run_extra_folder_agents(
             client=client, body=body, local_engine=local_engine, factory_home=factory_home, tmp_path=tmp_path,
             add_resources=add_resources, monkeypatch=monkeypatch, mode=mode,
         )
+    return _with_base_ids(launches, factory_home=factory_home)
+
+
+def _with_base_ids(launches: EngineLaunches, *, factory_home) -> EngineLaunches:
+    """``launches`` with each work item named as the base named it. The base numbered the owner's work items from 1
+    in the order it created them, and wrote ``wi_<number>`` and ``work item <number>``, where the head writes the
+    work item's UUID and its short ID."""
+    created = factory_home.rows(sql="SELECT work_item_id FROM factory_events WHERE kind = 'work_item.created' ORDER BY seq")
+    text = launches.model_dump_json()
+    for number, (work_item_id,) in enumerate(created, start=1):
+        text = text.replace(work_item_id, f"wi_{number}")
+        text = text.replace(f"work item {short_work_item_id(work_item_id)} ", f"work item {number} ")
+    return EngineLaunches.model_validate_json(text)
 
 
 def _with_folders(launch: EngineLaunch) -> EngineLaunch:

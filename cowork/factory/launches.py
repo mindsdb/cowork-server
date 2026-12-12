@@ -83,7 +83,7 @@ from cowork.factory.start_box import (
     notify_proposer_in_transaction,
 )
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind, short_work_item_id
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
@@ -146,16 +146,20 @@ def reinstall_mcp_shim_if_missing() -> None:
     install_mcp_shim(home=home)
 
 
-def _launch_names(*, flow_agent: FlowAgent, number: int) -> list[str]:
-    """Names to try in order: ``build-12``, then ``build-12b`` to ``build-12z``, then ``build-12-27`` on."""
-    base = f"{flow_agent.replace('_', '-')}-{number}"
-    letters = [f"{base}{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"]
+def _launch_names(*, flow_agent: FlowAgent, work_item_id: str) -> list[str]:
+    """Names to try in order: the agent and the work item's short ID, ``build-3f9a1c2e``, then
+    ``build-3f9a1c2e-b`` to ``build-3f9a1c2e-z``, then ``build-3f9a1c2e-27`` on. The letter keeps its hyphen:
+    ``b`` to ``f`` are hex digits, so a bare letter would read as a longer ID."""
+    base = f"{flow_agent.replace('_', '-')}-{short_work_item_id(work_item_id=work_item_id)}"
+    letters = [f"{base}-{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"]
     return [base, *letters]
 
 
-def unique_launch_name(*, session: Session, user_id: str, project_id: str, flow_agent: FlowAgent, number: int) -> str:
+def unique_launch_name(
+    *, session: Session, user_id: str, project_id: str, flow_agent: FlowAgent, work_item_id: str,
+) -> str:
     """The first name no open launch in the project holds, read under the write lock."""
-    candidates = _launch_names(flow_agent=flow_agent, number=number)
+    candidates = _launch_names(flow_agent=flow_agent, work_item_id=work_item_id)
     taken = taken_launch_names(session=session, user_id=user_id, project_id=project_id, prefix=candidates[0])
     for name in candidates:
         if name not in taken:
@@ -446,7 +450,7 @@ def use_go_in_transaction(
     else:
         name = unique_launch_name(
             session=session, user_id=row.user_id, project_id=row.project_id,
-            flow_agent=pick.flow_agent, number=work_item.number,
+            flow_agent=pick.flow_agent, work_item_id=work_item.id,
         )
     approved = HarnessPick.model_validate(pick.model_dump())
     launched_pick = approved

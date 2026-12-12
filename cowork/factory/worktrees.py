@@ -219,7 +219,7 @@ class _RowOwner:
     or the coordinator's project when the session works on no work item.
     ``of_work_item`` and ``of_project`` make one."""
 
-    work_item_id: int | None
+    work_item_id: str | None
     project_id: str | None
 
     def __post_init__(self) -> None:
@@ -228,7 +228,7 @@ class _RowOwner:
 
     @classmethod
     def of_work_item(cls, item: WorkItem) -> _RowOwner:
-        return cls(work_item_id=_row_number(item), project_id=None)
+        return cls(work_item_id=item.id, project_id=None)
 
     @classmethod
     def of_project(cls, project_id: str) -> _RowOwner:
@@ -771,10 +771,6 @@ def _prepare(
     return setup
 
 
-def _row_number(item: WorkItem) -> int:
-    return int(item.id.removeprefix("wi_"))
-
-
 def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorkspace], *, db_uri: str | None = None) -> tuple[str, ...]:
     """Read grants for the Factory-owned directories in the saved task preparation."""
     if not folders or is_factory_branch_key(session_id):
@@ -845,7 +841,7 @@ def engine_workspaces(
     project: _ProjectFolders | None = None
     result = []
     for row in rows:
-        if row.work_item_id != _row_number(item) or row.removed_at is not None or row.prepared_at is None:
+        if row.work_item_id != item.id or row.removed_at is not None or row.prepared_at is None:
             raise WorktreeRefused("checkout_failed", "The Factory workspace is unavailable")
         path = Path(row.path)
         if row.kind == "project_folder":
@@ -967,7 +963,7 @@ def prepare_worktrees(
             project = _project(session, project_id=item.project_id)
         root = preparation.enter_context(folder_at_start(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id))
         if existing:
-            if any(row.work_item_id != _row_number(item) for row in existing):
+            if any(row.work_item_id != item.id for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
             if _reuse_preparation(db_uri=db_uri, session_id=session_id, rows=existing, item=item, project=project):
                 return _restore_locked(

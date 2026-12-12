@@ -23,7 +23,7 @@ from cowork.factory.models import FactoryWorkItemRow, LibrarySourceRequestRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.source_page_body import SourceBodyTooLarge, SourceTitleInvalid, build_source_markdown, normalize_source_title
 from cowork.factory.source_text import SourceThreadEmpty
-from cowork.factory.work_item_contracts import work_item_row_id
+from cowork.factory.work_item_contracts import canonical_work_item_id
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
 from cowork.services.projects import ProjectNotFoundError, ProjectService
@@ -97,7 +97,7 @@ def attachment_available(*, db_uri: str, project_id: UUID, name: str) -> bool:
 def _project(*, session: Session, intent: LibrarySourceRequestRow) -> Project:
     project = _selected_project(session=session, project_id=UUID(intent.project_id))
     if intent.work_item_id is not None:
-        key = work_item_row_id(work_item_id=intent.work_item_id)
+        key = canonical_work_item_id(work_item_id=intent.work_item_id)
         item = session.get(FactoryWorkItemRow, key) if key is not None else None
         if item is None or item.owner_user_id != intent.owner_user_id or item.project_id != intent.project_id:
             raise LibraryError("work_item_not_found")
