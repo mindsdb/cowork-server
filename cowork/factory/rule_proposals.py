@@ -382,10 +382,14 @@ def _counted(count: int, noun: str) -> str:
 
 
 def _card_summary(*, agent: str, rules: list[RuleItem]) -> str:
-    """The card's heading, counting repository facts apart from rules, as the desktop's rule card heading does."""
+    """The card's heading, counting rules, lessons and repository facts apart, as the desktop's rule card heading
+    does: a fact is a repository item, a lesson any other item of the lessons slot, and the rest are rules."""
     facts = sum(rule.scope == "repository" for rule in rules)
-    others = len(rules) - facts
-    counted = " and ".join(_counted(count, noun) for count, noun in ((others, "rule"), (facts, "fact")) if count)
+    lessons = sum(rule.scope != "repository" and rule.slot == "lessons" for rule in rules)
+    parts = [_counted(count, noun) for count, noun in
+             ((len(rules) - facts - lessons, "rule"), (lessons, "lesson"), (facts, "fact")) if count]
+    counted = parts[0] if len(parts) == 1 else (
+        " and ".join(parts) if len(parts) == 2 else f"{', '.join(parts[:-1])}, and {parts[-1]}")
     return f"{agent} wants to remember {counted}"
 
 
