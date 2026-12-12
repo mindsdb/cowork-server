@@ -3,7 +3,11 @@ from datetime import UTC, datetime
 
 import pytest
 
-from cowork.factory.otlp_observations import Observation, decode_logs
+from cowork.factory.otlp_observations import (
+    Observation,
+    codex_conversation_start,
+    decode_logs,
+)
 
 
 def _attributes(values: dict) -> list[dict]:
@@ -86,6 +90,28 @@ def test_query_source_uses_the_first_matching_category(version, source, agent, e
     record = _record("api_request", model="claude", query_source=source, **agent)
     observed, = decode_logs(payload={"resourceLogs": [_group(record, version=version)]})
     assert observed.attributes["query_source"] == expected
+
+
+def test_each_record_reads_the_version_of_its_own_resource_group():
+    record = _record("api_request", model="claude", query_source="agent:custom:helper")
+    older, newer, older_again = decode_logs(payload={"resourceLogs": [
+        _group(record, version="2.1.299"), _group(record, version="2.1.310"), _group(record, version="2.1.309"),
+    ]})
+    assert [observed.attributes["query_source"] for observed in (older, newer, older_again)] == [
+        "subagent", "other", "subagent",
+    ]
+
+
+def test_codex_conversation_start_reads_the_first_valid_start_in_any_group():
+    conversation = "0199a2b4-7c1d-7e2f-8a3b-4c5d6e7f8091"
+    starts = {"resourceLogs": [
+        _group(_record("codex.conversation_starts", **{"conversation.id": "not-a-conversation-id"})),
+        _group(_record("codex.api_request", **{"conversation.id": conversation}),
+               _record("codex.conversation_starts", **{"conversation.id": conversation})),
+    ]}
+    assert codex_conversation_start(payload=starts) == conversation
+    assert codex_conversation_start(payload={"resourceLogs": starts["resourceLogs"][:1]}) is None
+    assert codex_conversation_start(payload={"resourceLogs": "not-a-list"}) is None
 
 
 @pytest.mark.parametrize("version", ["2.1.309", "2.1.310"])

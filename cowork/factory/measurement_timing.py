@@ -114,7 +114,8 @@ def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: d
         "conversation_index": clock.conversation_index, "opened_by": clock.opened_by, "source": clock.source,
         "began_at": clock.began_at, "ended_at": ended, "working_seconds": max(0, clock.working),
         "waiting_on_person_seconds": max(0, clock.waiting), "idle_gap_seconds": max(0, clock.idle),
-        "complete": consistent and event.kind not in {"session.ended", "session.launching"},
+        # A session's end, a new launch or the next turn's start ends a turn whose own end never came.
+        "complete": consistent and event.kind not in {"session.ended", "session.launching", "turn.started"},
         "interrupted": event.kind in {"stopped", "interrupted"} or (event.kind == "turn.ended" and event.data.reason == "interrupt"),
         "compactions": clock.compactions,
     })
@@ -153,6 +154,20 @@ def observe_claude_tool(session: Session, session_id: str, turn_index: int, at: 
         observe_claude_activity(session, clock, (at,), now)
 
 
+def _close_unended(session: Session, event: TurnStarted, at: datetime, close_turn: CloseTurn) -> None:
+    """Close, as incomplete, each earlier turn whose end never came, at the new turn's start.
+
+    A Codex tab runs one turn at a time, and the user's next prompt opens the
+    next one. A Stop that fired while no sidecar listened is lost for good,
+    so the earlier turn ended unseen before this prompt."""
+    clocks = session.exec(select(MeasurementClock).where(
+        MeasurementClock.session_id == event.session_id, col(MeasurementClock.ended_at).is_(None),
+        MeasurementClock.turn_index < event.data.turn_index, MeasurementClock.began_at <= at,
+    ).order_by(MeasurementClock.began_at)).all()
+    for clock in clocks:
+        _close(session, clock, event, at, close_turn)
+
+
 def _turn_boundary(session: Session, event: FactoryEvent, at: datetime, close_turn: CloseTurn,
                    add_background: Background | None) -> int | None:
     key = (event.session_id, event.data.turn_index)
@@ -162,6 +177,8 @@ def _turn_boundary(session: Session, event: FactoryEvent, at: datetime, close_tu
             _close(session, clock, event, at, close_turn)
         return clock.turn_index
     if event.kind == "turn.started":
+        if event.harness == "codex_tab":
+            _close_unended(session, event, at, close_turn)
         clock = _open(session, event, at, add_background)
         if clock is None:
             return None

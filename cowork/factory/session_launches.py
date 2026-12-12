@@ -52,16 +52,41 @@ def registered_on(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> b
     return tab is not None and tab.launch_seq == launch.seq
 
 
+def trust_step_in_place(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+    """Whether desktop main ran Codex's trust step in place of the process ``launch`` asked for, as it does while
+    Codex doesn't trust Cowork's hooks: in place of a restore's, Resume's or Reopen's ``codex resume``, or of a
+    Start again's start line. The process that registered on the launch (``registered_on``, with ``tab`` the
+    session's hosted-tab row) said so in its spawn record (``FactoryHostedTab.trust_step``), and the launch didn't
+    open the trust step itself (``opened_the_trust_step``). That process runs no agent. In place of a resume the
+    launch owes no start line, so desktop main's Start again resumes the agent; in place of a Start again it still
+    owes one (``owes_start_line``), so Start again sends it.
+    """
+    if launch.harness != "codex_tab" or tab is None or not registered_on(launch=launch, tab=tab):
+        return False
+    return tab.trust_step and not opened_the_trust_step(launch=launch)
+
+
+def runs_the_trust_step(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+    """Whether the process of the Codex tab launch ``launch`` runs Codex's trust step, which runs no agent: the
+    launch opened it (``opened_the_trust_step``), or desktop main opened it in place of the process the launch
+    asked for (``trust_step_in_place``). Its own exit, whatever its code, leaves the agent Stopped with its
+    folders kept; a quit leaves it, as any quit does, for the next start's restore."""
+    return opened_the_trust_step(launch=launch) or trust_step_in_place(launch=launch, tab=tab)
+
+
 def owes_start_line(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
     """Whether the Codex tab launch ``launch`` still owes the agent its go's start line, which Start again sends:
-    the launch opened the trust step (``opened_the_trust_step``), or it is a Start again that no process
-    registered on (``registered_on``, with ``tab`` the session's hosted-tab row), as when desktop main lost the
-    relaunch's answer or a step before its spawn failed. End agent doesn't change it; the relaunch reads End
-    agent on its own (``ended_by_user_in_transaction``)."""
+    the launch opened the trust step (``opened_the_trust_step``), or it is a Start again whose start line no
+    process received. Either no process registered on it (``registered_on``, with ``tab`` the session's
+    hosted-tab row), as when desktop main lost the relaunch's answer or a step before its spawn failed, or the
+    process that registered ran Codex's trust step in place of it (``trust_step_in_place``), as desktop main does
+    while Codex doesn't trust Cowork's hooks. End agent doesn't change it; the relaunch reads End agent on its own
+    (``ended_by_user_in_transaction``)."""
     if opened_the_trust_step(launch=launch):
         return True
-    return (launch.harness == "codex_tab" and not registered_on(launch=launch, tab=tab)
-            and SessionLaunchingData.model_validate(launch.data).relaunch == "start_again")
+    if launch.harness != "codex_tab" or SessionLaunchingData.model_validate(launch.data).relaunch != "start_again":
+        return False
+    return not registered_on(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
 
 
 def start_lines_owed_in_transaction(*, session: Session, rows: Collection[SessionRow]) -> set[str]:

@@ -3,15 +3,15 @@
 import re
 from datetime import UTC, datetime
 
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, or_, select
 
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
-    AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded,
-    SessionLaunchingData, SessionStarted,
+    TRUST_STEP_REASON, AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData,
+    SessionEnded, SessionLaunchingData, SessionStarted,
 )
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation,
@@ -19,7 +19,8 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    after_launch, ended_by_user_in_transaction, launch_for_sequence, opened_the_trust_step, session_boundary,
+    after_launch, ended_by_user_in_transaction, launch_for_sequence, runs_the_trust_step, session_boundary,
+    trust_step_in_place,
 )
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_state import SessionProjection
@@ -66,6 +67,13 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     with reason ``sideload_flags`` once per launch, which names the cause on
     the agent's row (``session_state.ToolsCause``). The tab row keeps no
     ``cowork_tools``.
+
+    A Codex tab's spawn that runs Codex's trust step in place of the process
+    its launch asked for (``session_launches.trust_step_in_place``)
+    appends the launcher's ``adapter.degraded`` with reason
+    ``events.TRUST_STEP_REASON`` once per launch, so the agent's row, which
+    the reducer derives from events alone, knows that the process runs no
+    agent (``session_state.SessionRow.trust_step``).
     """
     tab_fields = spawned.model_dump(exclude={"cowork_tools"})
     published_start = False
@@ -137,6 +145,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
             for field, value in tab_fields.items():
                 setattr(row, field, value)
             row.exit_code = None
+            row.spawned_at = datetime.now(UTC)
         else:
             first_registration = row is None
             picks = SessionLaunchingData.model_validate(launch.data)
@@ -148,7 +157,8 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 tab_id=session_id, launch_seq=launch.seq, user_id=launch.user_id, project_id=launch.project_id, harness=launch.harness,
                 name=picks.name, flow_agent=picks.flow_agent, work_item_id=launch.work_item_id,
                 launch_mode=picks.launch_mode if launch.harness == "claude_code" else "own_login",
-                ultracode=picks.ultracode, opened_at=launch.at, state=state,
+                ultracode=picks.ultracode, opened_at=launch.at, spawned_at=datetime.now(UTC), state=state,
+                approved_plan_seq=row.approved_plan_seq if row and picks.relaunch in ("restore", "resume") else None,
                 tab_open=row.tab_open if row else True,
                 # A relaunch's new process keeps the mode the last hook reported until its own hooks report one.
                 closed_at=None, exit_code=None, permission_mode=row.permission_mode if row else None,
@@ -169,6 +179,12 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
                 work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
                 source_event_id=f"sideload_flags:{launch.seq}", data=AdapterDegradedData(reason="sideload_flags"),
+            )).stored or published_start
+        if trust_step_in_place(launch=launch, tab=row):
+            published_start = append_in_transaction(session=db, event=AdapterDegraded(
+                user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
+                work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
+                source_event_id=f"{TRUST_STEP_REASON}:{launch.seq}", data=AdapterDegradedData(reason=TRUST_STEP_REASON),
             )).stored or published_start
         # A hook can reach the socket before the desktop confirms the spawn, even after a /clear.
         hook_state = db.get(FactoryClaudeHookState, session_id)
@@ -196,6 +212,39 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
             row.harness_session_id = hook_state.harness_session_id
     if published_start:
         notifier_for(db_uri=db_uri).publish()
+    elif launch.harness == "codex_tab" and initial_registration:
+        notifier_for(db_uri=db_uri).publish_deadline()
+
+
+def _reached_harness(*, db: Session, launch: FactoryEventRow) -> bool:
+    """Whether this launch's process reached its harness, so that its exit code alone says whether it failed.
+
+    A start or turn event after the launch shows it did, and so does any
+    event a hook stored, since only the harness runs hooks, and a records
+    delete that removed them and seeded the session's record. A Codex tab
+    whose own ``[otel]`` table keeps Cowork's telemetry out
+    (``user_exporter``) may run with no hook and no telemetry, so its exit
+    code decides. Any other process that ends before its first event, as at
+    a declined trust prompt, failed to start even when its CLI returned 0.
+    ``_project_exit`` and ``_releases`` both read it, so a row that reads
+    Done gives up its folders and one that reads Failed keeps them.
+    """
+    stored = db.get(FactorySessionRow, launch.session_id)
+    row = SessionProjection.model_validate(stored.projection) if stored is not None else None
+    # A row still in a start state never reached the harness, so the delete removed no start there, and neither
+    # did a Stopped row that its resume keeps Stopped until the new process's first start
+    # (``awaiting_relaunch_start``).
+    reseeded = row is not None and row.reseeded_launch_seq == launch.seq and not row.starting and not (
+        row.state == "stopped" and row.awaiting_relaunch_start
+    )
+    if reseeded:
+        return True
+    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
+        return True
+    return db.exec(after_launch(launch=launch).where(or_(
+        col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
+        FactoryEventRow.source == "hook",
+    )).limit(1)).first() is not None
 
 
 def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> bool:
@@ -204,8 +253,10 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
     End agent is the agent's end, even when its exit posts while Cowork
     quits. Otherwise a quit keeps them for the restore. A hosted process,
     Claude Code's or Codex's, that ends alone with a code other than 0, or
-    with none, keeps them for Resume, as the desktop's page offers it; exit 0
-    is the agent's end.
+    with none, keeps them for Resume, as the desktop's page offers it, and
+    so does one that exits 0 before it reached its harness, which reads
+    Failed (``_reached_harness``). Any other exit 0 is the agent's end,
+    except a Codex trust step's (``session_launches.runs_the_trust_step``).
     """
     if ended_by_user_in_transaction(session=db, launch=launch):
         return True
@@ -213,10 +264,10 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
         return False
     if launch.harness not in HOSTED_HARNESSES:
         return True
-    if opened_the_trust_step(launch=launch):
+    if runs_the_trust_step(launch=launch, tab=db.get(FactoryHostedTab, launch.session_id)):
         # The user's Start again after Codex's trust step runs the agent on them.
         return False
-    return receipt.exit_code == 0
+    return receipt.exit_code == 0 and _reached_harness(db=db, launch=launch)
 
 
 def _apply_exit(row: FactoryHostedTab, receipt: FactoryHostedExit) -> None:
@@ -227,7 +278,8 @@ def _apply_exit(row: FactoryHostedTab, receipt: FactoryHostedExit) -> None:
 
 
 def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> list[str]:
-    """Confirm a pending hook end only on process exit. A quit leaves the session restorable."""
+    """Confirm a pending hook end only on process exit. A quit leaves the session restorable, a quit of Codex's
+    trust step included (``session_launches.runs_the_trust_step``), so the next start's restore relaunches it."""
     scope = dict(user_id=launch.user_id, project_id=launch.project_id, session_id=launch.session_id,
                  work_item_id=launch.work_item_id, harness=launch.harness, source="launcher", at=receipt.at)
     events = after_launch(launch=launch)
@@ -253,12 +305,6 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         stopped = row is not None and row.state == "stopped"
     else:
         stopped = tab.state == "stopped"
-    # A records delete that kept this launch removed its start and turn events, and seeded its record. A row still
-    # in a start state never reached the harness, so the delete removed no start there, and neither did a Stopped
-    # row that its resume keeps Stopped until the new process's first start (``awaiting_relaunch_start``).
-    reseeded = row is not None and row.reseeded_launch_seq == launch.seq and not row.starting and not (
-        row.state == "stopped" and row.awaiting_relaunch_start
-    )
     if receipt.quitting:
         if stopped:
             return []
@@ -287,16 +333,11 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             return []
         event = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
     else:
-        # A process that never reached the harness (for example a declined
-        # trust prompt) also failed to start even if its CLI returned zero. A
-        # Codex tab reports no event to Cowork yet, so only its exit code says
-        # whether it failed.
-        observed = reseeded or launch.harness == "codex_tab" or db.exec(events.where(
-            col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
-        ).limit(1)).first() is not None
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
-        failed = receipt.exit_code != 0 or (last_end is None and hook_end is None and not observed)
-        if failed and not opened_the_trust_step(launch=launch):
+        failed = receipt.exit_code != 0 or (
+            last_end is None and hook_end is None and not _reached_harness(db=db, launch=launch)
+        )
+        if failed and not runs_the_trust_step(launch=launch, tab=tab):
             append_in_transaction(session=db, event=Failed(**scope, data=FailedData(
                 reason="process_exit", exit_code=receipt.exit_code,
             )))
@@ -309,7 +350,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         else:
             event = SessionEnded(**scope, data=ReasonData(reason="process_exit"))
     append_in_transaction(session=db, event=event)
-    return withdraw_for_session_event(session=db, event=event)
+    return withdraw_for_session_event(session=db, event=event, ran_no_agent=runs_the_trust_step(launch=launch, tab=tab))
 
 
 def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected_seq: int | None = None) -> None:

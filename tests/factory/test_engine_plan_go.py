@@ -40,7 +40,7 @@ from cowork.factory.handoffs import PLAN_STEPS, WRITER_PLANS, StepDoneInput, ste
 from cowork.factory.models import AskRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent, WorkItemCreate
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.skills import BUILTIN_SKILLS_DIR
@@ -90,6 +90,50 @@ def _agent(caller, project, *, role, harness, kind="feature"):
     start_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id,
                     session_id=name, flow_step=role, launch_id=name, start_line="Read the work item")
     return item, scope, name, token, client
+
+
+@pytest.mark.parametrize(("role", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
+async def test_a_hosted_codex_writer_can_submit_and_approve_an_unsplit_plan(
+    caller, factory_work_item_project, api, monkeypatch, role, kind,
+):
+    """No go reaches a Codex tab, so the approval sends no build turn. The restore that takes the write setting from
+    the go, with a registered tab for each writer, is in ``test_codex_tab_handoffs.py``."""
+    sent = []
+    monkeypatch.setattr(ask_routes, "reconcile_writer_now", lambda **call: sent.append(call))
+    _, scope, _, token, client = _agent(caller, factory_work_item_project, role=role, harness="codex_tab", kind=kind)
+    receipt = await mcp.library_call(client, token, "step_done", agent_step=PLAN_STEPS[role], summary=PLAN)
+    plan, = asks(scope)
+    assert (plan.ask_id, plan.harness, plan.plan, plan.parts) == (receipt["gate_ask_id"], "codex_tab", PLAN, [])
+    async with api as web:
+        response = await approve_plan(web, plan)
+        assert response.status_code == 200, response.text
+    assert sent == []
+
+
+async def test_a_codex_tab_writer_is_told_to_read_its_plans_go_with_work_item_get(
+    caller, factory_work_item_project, api,
+):
+    """A Codex tab start line carries no frame, so step_done's description is the writer's only word on the go. It
+    tells the writer to read the decision under plan_review with work_item_get, which shows it, and keeps the
+    engine's own words for Code."""
+    item, scope, _, token, client = _agent(caller, factory_work_item_project, role="build", harness="codex_tab")
+    tools = {tool["name"]: tool for tool in (await mcp.rpc(client, token, "tools/list"))["result"]["tools"]}
+    description = tools["step_done"]["description"]
+    assert ("In a Codex tab in the person's terminal, the person approves the plan in Cowork's Inbox and then tells "
+            "you to go on, so read plan_review with work_item_get before you build: the decision approve_review_edits "
+            "is the go.") in description
+    assert "In Code, the go starts your build turn, and Code refuses a move to build until then." in description
+
+    async def plan_review() -> dict:
+        return (await mcp.library_call(client, token, "work_item_get", work_item_id=item.id))["plan_review"]
+
+    receipt = await mcp.library_call(client, token, "step_done", agent_step="plan", summary=PLAN)
+    assert (await plan_review())["state"] == "open"
+    plan, = asks(scope)
+    async with api as web:
+        assert (await approve_plan(web, plan)).status_code == 200
+    decided = await plan_review()
+    assert (decided["gate_ask_id"], decided["state"], decided["decision"]) == (receipt["gate_ask_id"], "answered", APPROVE)
 
 
 @pytest.mark.parametrize(("role", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
@@ -1248,8 +1292,9 @@ async def test_a_launch_that_does_not_read_as_one_keeps_its_task_in_plan(caller,
 
 
 def test_every_agent_that_writes_code_has_a_plan_step():
-    """The desktop pairs its writer set with NO_CODE_AGENTS, so this table covers exactly the agents outside it."""
-    assert set(PLAN_STEPS) == set(WRITER_PLANS) == set(get_args(FlowAgent)) - NO_CODE_AGENTS
+    """The desktop pairs its writer set with NO_CODE_AGENTS, so this table covers exactly the agents outside it, and
+    so does WRITERS, which the branch folders and the relaunch contract read."""
+    assert set(PLAN_STEPS) == set(WRITER_PLANS) == WRITERS == set(get_args(FlowAgent)) - NO_CODE_AGENTS
 
 
 async def test_only_a_plan_go_sends_a_build_turn(caller, factory_work_item_project, api, monkeypatch):
