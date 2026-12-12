@@ -203,7 +203,7 @@ def test_only_the_whole_short_or_full_id_matches_a_work_item_and_its_agents(
     assert _search(client=library_api, q=new_work_item_id()) == []
 
 
-@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.usefixtures("handoff_held", "work_item_ids_against_creation_order")
 def test_items_with_one_updated_at_fall_back_to_the_newest_created(
     factory_home, factory_work_item_project, write_report, library_api,
 ):

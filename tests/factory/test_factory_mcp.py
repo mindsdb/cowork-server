@@ -1452,6 +1452,7 @@ async def test_session_list_keeps_every_open_agent_and_the_newest_ended_ones(cal
     assert len(reads) == 1, "one findings read for every listed agent"
 
 
+@pytest.mark.usefixtures("work_item_ids_against_creation_order")
 async def test_work_item_list_reads_the_project_newest_first_with_open_asks(
     caller, factory_work_item_project, add_factory_project,
 ):

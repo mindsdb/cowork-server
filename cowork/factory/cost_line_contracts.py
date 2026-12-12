@@ -93,8 +93,10 @@ class WorkItemCost(_Fields):
     schema_version: Literal[1] = 1
     #: ``cost_line_key`` of the work item's first session id, so lines pooled
     #: from several files count each work item once. A work item with no
-    #: session record keeps the key its saved line has, and a line never saved
-    #: takes ``cost_line_key`` of the work item's ID.
+    #: session record keeps the key its saved line has. With no saved line it
+    #: takes the work item's ``line_key``, which the UUID revision set from the
+    #: old ``wi_<n>`` ID of a work item made before it, and otherwise
+    #: ``cost_line_key`` of its ID (``work_item_cost._line_key``).
     key: str
     work_item_id: str
     kind: WorkKind | None

@@ -199,6 +199,7 @@ def new_work_item_id() -> str:
     return str(uuid.uuid4())
 
 
+# Mirrored as WORK_ITEM_ID_PATTERN in cowork's src/shared/factory-worktree.ts.
 def canonical_work_item_id(*, work_item_id: str) -> str | None:
     """``work_item_id`` when it is exactly a canonical lowercase UUID version 4,
     or None for any other text. Uppercase, braced and ``urn:`` spellings return
@@ -213,6 +214,8 @@ def canonical_work_item_id(*, work_item_id: str) -> str | None:
     return work_item_id
 
 
+#: The characters of a work item's ID that people read. Mirrored as SHORT_WORK_ITEM_ID_CHARS, which
+#: shortWorkItemId slices by, in cowork's src/shared/factory-worktree.ts.
 SHORT_WORK_ITEM_ID_CHARS = 8
 
 

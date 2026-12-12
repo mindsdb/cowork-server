@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import shutil
 import socket
 import sqlite3
@@ -33,6 +34,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import connection_rules, lineage, write_path
+from cowork.factory.models import FactoryWorkItemRow
 from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository
 from cowork.models.setting import Setting
@@ -201,6 +203,15 @@ def add_work_item_project_resources(factory_home, factory_work_item_project):
                 service.add_resource(project, resource)
 
     return add
+
+
+@pytest.fixture
+def work_item_ids_against_creation_order(monkeypatch) -> None:
+    """Give each work item the test creates an ID that sorts before the IDs of the items made before it, where
+    creation draws a random one. A read that orders by ID alone then reads the items in the opposite order to a read
+    by creation time, so a test of that order fails on every run, not by chance, when the read loses ``created_at``."""
+    ids = (f"{number:08x}-0000-4000-8000-000000000000" for number in itertools.count(0xFFFFFFFF, -1))
+    monkeypatch.setattr(FactoryWorkItemRow.model_fields["id"], "default_factory", lambda: next(ids))
 
 
 class LineageCopy:

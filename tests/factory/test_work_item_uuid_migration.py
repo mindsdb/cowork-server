@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import Any, get_args
 
 import pytest
@@ -186,12 +187,13 @@ def _used_go(connection: sa.Connection, ask_id: str, *, item: SeedItem, harness:
 
 
 def _hosted_tab(connection: sa.Connection, tab_id: str, *, item: SeedItem, harness: StartHarness,
-                launch_seq: int) -> None:
-    """The tab row of the process that registered on the launch at ``launch_seq``."""
+                launch_seq: int, trust_step: bool = False) -> None:
+    """The tab row of the process that registered on the launch at ``launch_seq``, which ran Codex's trust step
+    when ``trust_step`` says so."""
     insert(
         connection, "factory_hosted_tabs", tab_id=tab_id, launch_seq=launch_seq, user_id=item.owner,
         project_id=PROJECT, harness=harness, name=tab_id, flow_agent="start_work", work_item_id=item.public_id,
-        cwd="/factory", extra_dirs=[],
+        cwd="/factory", extra_dirs=[], trust_step=trust_step,
     )
 
 
@@ -798,3 +800,31 @@ def test_a_trust_step_go_resumed_since_keeps_its_line(factory_home):
     seed_and_upgrade(factory_home, also=_seed_resumed_since_the_trust_step)
     docs = item_ids(factory_home)[WRITE_DOCS.title]
     assert ask(factory_home, "go-resumed") == kept_go(WRITE_DOCS, item_id=docs, harness="codex_tab")
+
+
+def _seed_registered_start_again(connection: sa.Connection, *, trust_step_in_place: bool) -> None:
+    """A Codex tab's trust step, and a Start again whose process registered. That process ran the trust step in place
+    of the go's line when ``trust_step_in_place`` says so, and received the line otherwise."""
+    _used_go(connection, "go-registered", item=WRITE_DOCS, harness="codex_tab", session_id="s-registered",
+             launch_seq=15, launch_data={"trust_step": True})
+    _event(connection, 16, kind="session.launching", work_item_id=WRITE_DOCS.public_id, session_id="s-registered",
+           harness="codex_tab", data={"relaunch": "start_again", "trust_step": False})
+    _hosted_tab(connection, "s-registered", item=WRITE_DOCS, harness="codex_tab", launch_seq=16,
+                trust_step=trust_step_in_place)
+    _advance_stream(connection, last_seq=16)
+
+
+def test_a_registered_start_again_keeps_its_line(factory_home):
+    """The process that registered on the Start again received the go's line, so the launch owes none and the line
+    is history."""
+    seed_and_upgrade(factory_home, also=partial(_seed_registered_start_again, trust_step_in_place=False))
+    docs = item_ids(factory_home)[WRITE_DOCS.title]
+    assert ask(factory_home, "go-registered") == kept_go(WRITE_DOCS, item_id=docs, harness="codex_tab")
+
+
+def test_a_start_again_whose_process_ran_the_trust_step_reads_its_new_ids(factory_home):
+    """Desktop main ran Codex's trust step in place of the Start again's line, so the launch still owes the line and
+    the next Start again sends it."""
+    seed_and_upgrade(factory_home, also=partial(_seed_registered_start_again, trust_step_in_place=True))
+    docs = item_ids(factory_home)[WRITE_DOCS.title]
+    assert ask(factory_home, "go-registered") == launchable_go(WRITE_DOCS, item_id=docs, harness="codex_tab")

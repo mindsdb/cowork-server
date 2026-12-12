@@ -151,6 +151,7 @@ async def test_the_snapshot_answers_the_newest_seq_and_the_epoch(stream_server):
     assert today == {"usd_priced": 0, "unpriced_requests": 0, "working_seconds": 0}
 
 
+@pytest.mark.usefixtures("work_item_ids_against_creation_order")
 async def test_the_snapshot_answers_the_owners_work_items_at_its_seq(stream_server, factory_work_item_project, monkeypatch):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner-1")
     db_uri = stream_server.db_uri

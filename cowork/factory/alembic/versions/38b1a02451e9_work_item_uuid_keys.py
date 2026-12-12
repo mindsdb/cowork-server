@@ -38,7 +38,8 @@ change. The lines rewritten are:
   reopen copies onto the card. It is also a go whose launch is still open with no hosted tab, hosted exit or
   cancellation recorded for it, which a failed launch reopens with that line. A Codex engine launch whose agent
   started a turn isn't one: the engine reopens a go only before the agent's workspace is ready. And it is a go whose
-  session's newest launch is a Codex tab's trust step or Start again, whose next Start again sends that line.
+  session's newest launch still owes that line: a Codex tab's trust step, or a Start again whose line no process
+  received. The next Start again sends it.
 
 Orphans. A value that is exactly ``wi_`` and a decimal row id with no leading zero, but names no item in the store,
 names nothing after the upgrade either. It becomes NULL where the column or field may be empty. Its row goes where
@@ -59,8 +60,11 @@ UUID, and numbers per owner in that same order; each owner's counter holds its l
 ``wi_<id>`` back, and a line's head names the number again. A UUID that names no item stays as it is. ``line_key``
 goes. The build before the rekey keys a branch's folder by a hash of its item's ``wi_<id>``, and refuses a removed
 folder recorded under another key, so the downgrade deletes each removed branch worktree's records first and that
-build checks the branch out into a new folder. A live branch worktree stays. An upgrade after a downgrade mints new
-UUIDs.
+build checks the branch out into a new folder. A branch worktree still in place keeps its records, but its key comes
+from the UUID, or from the item's ``wi_<id>`` before the upgrade, which the new id need not match. So once that build
+removes it, that build refuses to restore it ("The branch's recorded checkout has moved"). Before the downgrade,
+remove each branch folder no agent holds, so the downgrade drops its records too. An upgrade after a downgrade mints
+new UUIDs.
 """
 
 import json
@@ -119,8 +123,11 @@ _LATER_TURN = """EXISTS (
 
 #: The goes a launch can still send the start line of. ``cowork.factory.launches.fail_launch`` reopens a used go
 #: whose launch is open with no tab, exit or cancellation recorded, and with no turn for a Codex engine launch.
-#: ``cowork.factory.relaunch``'s Start again sends the go of a session whose newest launch is a Codex tab's trust
-#: step or Start again.
+#: ``cowork.factory.relaunch``'s Start again sends the go of a session whose newest launch is a Codex tab launch that
+#: still owes its start line (``cowork.factory.session_launches.owes_start_line``): one that opened the trust step, or
+#: a Start again that no process registered on or whose process ran the trust step in its place. A process registers
+#: by moving the session's hosted-tab row onto the launch, and the row's ``trust_step`` says whether it ran the trust
+#: step, so only a row on the launch with ``trust_step`` false received the line.
 _LAUNCHABLE_GOES = f"""
 SELECT a.ask_id FROM asks AS a WHERE a.go_start_line IS NOT NULL AND (
     a.go_used_at IS NULL
@@ -140,7 +147,12 @@ SELECT a.ask_id FROM asks AS a WHERE a.go_start_line IS NOT NULL AND (
         SELECT 1 FROM factory_events AS l
         WHERE l.session_id = a.launch_session_id AND l.kind = 'session.launching' AND l.source = 'launcher'
           AND l.harness = 'codex_tab'
-          AND (json_extract(l.data, '$.trust_step') = 1 OR json_extract(l.data, '$.relaunch') = 'start_again')
+          AND (json_extract(l.data, '$.trust_step') = 1 OR (
+              json_extract(l.data, '$.relaunch') = 'start_again' AND NOT EXISTS (
+                  SELECT 1 FROM factory_hosted_tabs AS t
+                  WHERE t.tab_id = l.session_id AND t.launch_seq = l.seq AND NOT t.trust_step
+              )
+          ))
           AND l.seq = (
               SELECT max(n.seq) FROM factory_events AS n
               WHERE n.session_id = l.session_id AND n.kind = 'session.launching' AND n.source = 'launcher'
