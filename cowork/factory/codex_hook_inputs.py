@@ -1,0 +1,136 @@
+"""Wire shapes of the observational command hooks of a hosted Codex CLI."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Annotated, Literal
+
+from pydantic import Field, JsonValue, TypeAdapter, field_validator
+
+from cowork.factory.contract import CodexConversationIdText
+from cowork.factory.hook_inputs import HookInput
+
+
+class CodexHookInput(HookInput):
+    session_id: CodexConversationIdText
+    model: str | None = None
+    turn_id: str | None = Field(default=None, max_length=255)
+
+
+class SessionStart(CodexHookInput):
+    hook_event_name: Literal["SessionStart"]
+    source: str
+
+
+class Prompt(CodexHookInput):
+    hook_event_name: Literal["UserPromptSubmit"]
+    prompt: str
+    turn_id: str = Field(min_length=1, max_length=255)
+
+
+class Tool(CodexHookInput):
+    tool_name: str
+    tool_use_id: str = Field(min_length=1, max_length=512)
+
+
+class BeforeTool(Tool):
+    hook_event_name: Literal["PreToolUse"]
+    # Only this observational matcher belongs here. Permission decisions use MCP.
+    tool_name: Literal["request_user_input"]
+
+
+class AfterTool(Tool):
+    hook_event_name: Literal["PostToolUse"]
+    tool_input: dict[str, JsonValue]
+    tool_response: JsonValue = None
+
+    @field_validator("tool_input", mode="before")
+    @classmethod
+    def _object_input(cls, value: JsonValue) -> JsonValue:
+        """Codex's schema lets a tool's input be any JSON value. Every recorded
+        0.173.0 tool sent an object; any other value is kept under ``input``,
+        so an unexpected shape never costs the hook its event."""
+        return value if isinstance(value, dict) else {"input": value}
+
+
+class ModelRequest(CodexHookInput):
+    request_id: str = Field(min_length=1, max_length=255)
+    attempt_number: int = Field(ge=0)
+    thread_id: CodexConversationIdText
+    kind: str = Field(max_length=128)
+
+
+class BeforeRequest(ModelRequest):
+    hook_event_name: Literal["PreModelRequest"]
+
+
+class AfterRequest(ModelRequest):
+    hook_event_name: Literal["PostModelRequest"]
+    #: ``completed``, ``failed`` or ``cancelled`` on 0.173.0. The adapter maps
+    #: only the first two, so a status it doesn't know stores no event.
+    status: str
+    error: str | None = None
+
+
+class Compact(CodexHookInput):
+    hook_event_name: Literal["PreCompact"]
+    trigger: str
+
+
+class Subagent(CodexHookInput):
+    hook_event_name: Literal["SubagentStart"]
+    agent_id: str
+    agent_type: str | None = None
+
+
+class Stop(CodexHookInput):
+    hook_event_name: Literal["Stop"]
+    last_assistant_message: str | None = None
+    #: Whether a Stop hook that blocked already continued this turn.
+    stop_hook_active: bool | None = None
+
+
+class Interrupt(CodexHookInput):
+    hook_event_name: Literal["Interrupt"]
+
+
+class SessionEnd(CodexHookInput):
+    hook_event_name: Literal["SessionEnd"]
+    reason: str
+
+
+CodexHook = Annotated[
+    SessionStart | Prompt | BeforeTool | AfterTool | BeforeRequest | AfterRequest | Compact | Subagent
+    | Stop | Interrupt | SessionEnd,
+    Field(discriminator="hook_event_name"),
+]
+CODEX_HOOK_INPUT = TypeAdapter(CodexHook)
+
+
+def hook_key(*, payload: CodexHook, launch_seq: int) -> str:
+    """Stable across HTTP retries. Only protocol identifiers participate, never the prompt or an answer."""
+    identity = [str(launch_seq), payload.session_id, payload.hook_event_name, payload.turn_id, payload.agent_id]
+    if isinstance(payload, Tool):
+        identity.append(payload.tool_use_id)
+    elif isinstance(payload, ModelRequest):
+        identity.extend((payload.thread_id, payload.request_id, str(payload.attempt_number)))
+        if isinstance(payload, AfterRequest):
+            identity.append(payload.status)
+    elif isinstance(payload, Stop):
+        # A user's own Stop hook can block, and Codex then continues the same turn
+        # under the same turn_id, so the continuation's Stop needs its own key. A
+        # body without the relay's mark still tells the two Stops apart.
+        identity.append(payload.started_at.isoformat() if payload.started_at else payload.stop_hook_active)
+    elif isinstance(payload, (SessionStart, Compact, SessionEnd)):
+        # These can repeat within the same conversation. The relay marks each invocation
+        # once, before either the warm or cold transport posts it.
+        identity.append(payload.started_at.isoformat() if payload.started_at else None)
+        match payload:
+            case SessionStart():
+                identity.append(payload.source)
+            case Compact():
+                identity.append(payload.trigger)
+            case SessionEnd():
+                identity.append(payload.reason)
+    return "codex:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()

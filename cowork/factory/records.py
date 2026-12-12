@@ -359,6 +359,33 @@ def record_redirect(*, db_uri: str, session_id: str, at: datetime, source: Event
         return add_redirect(session=session, session_id=session_id, at=at, source=source)
 
 
+def record_send_now(*, db_uri: str, session_id: str, at: datetime) -> bool:
+    """Count the user's Send now that desktop main typed into the session's
+    tab at ``at`` as one ``redirect``, in its own transaction.
+
+    Desktop main types a Send now whatever the writer does, except into a
+    dialog, so unlike ``record_redirect`` it counts while no turn runs and
+    checks no ask the session waits on. It counts on the session's latest
+    turn that started at or before ``at``, running or ended
+    (``_latest_turn``), and on no turn, with ``turn_index`` None, before the
+    session's first turn. A time later than now counts as now. Writes
+    nothing, and answers False, when the session has no record. Call it
+    from a worker thread, never on the event loop.
+    """
+    at = min(at.astimezone(UTC), datetime.now(UTC))
+    with write_transaction(db_uri=db_uri) as session:
+        record = session.get(FactorySessionRecordRow, session_id)
+        if record is None:
+            return False
+        _add_intervention(
+            session=session, record=record, kind="redirect", actor="user", at=at, source="window",
+            turn_index=_latest_turn(session=session, session_id=session_id, at=at),
+        )
+        _touch(record=record, at=at)
+        session.add(record)
+        return True
+
+
 def count_engine_steer(*, db_uri: str | None, session_id: str) -> None:
     """Count a steer the Code mode engine took, on a desktop with a factory store.
 
@@ -793,6 +820,16 @@ def _latest_open_turn(*, session: Session, session_id: str, through, order, engi
 def _open_turn(*, session: Session, session_id: str, before_seq: int) -> int | None:
     return _latest_open_turn(session=session, session_id=session_id, through=FactoryEventRow.seq < before_seq,
                              order=(col(FactoryEventRow.seq).desc(),))
+
+
+def _latest_turn(*, session: Session, session_id: str, at: datetime) -> int | None:
+    """The index of the session's latest turn that started at or before ``at``, whether it still runs or ended;
+    None before its first turn."""
+    opener = session.exec(select(FactoryEventRow.data).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started", FactoryEventRow.at <= at,
+    ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
+    turn_index = None if opener is None else opener.get("turn_index")
+    return turn_index if type(turn_index) is int else None
 
 
 def _turn_at(*, session: Session, session_id: str, at: datetime, engine_turn_id: str | None = None) -> int | None:

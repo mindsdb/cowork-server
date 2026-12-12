@@ -330,6 +330,11 @@ class AskRow(FactoryModel, table=True):
     #: The Library page version that wrote this page question's Inbox answer under its item.
     answer_version: int | None = None
     waited_seconds: float | None = None
+    #: Two kinds of id, told apart by the row's harness and source. On an Anton ask, Cowork's chat id, which
+    #: ``question_id`` completes (``cowork.factory.anton_asks``). On a Codex tab writer's sidecar Plan ask, the
+    #: Codex conversation the plan was reported in, which its approval and a restore's write access must match
+    #: (``cowork.factory.handoffs.hosted_plan_approved``). NULL on every other ask, and on a Plan ask reported
+    #: before the tab's conversation reached Cowork.
     conversation_id: str | None = None
     question_id: str | None = None
     refused_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
@@ -444,8 +449,29 @@ class FactoryHostedTab(FactoryModel, table=True):
     permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
     permission_pick: str | None = None
+    #: Opening of the hosted Codex writer plan approved in the Inbox.
+    approved_plan_seq: int | None = None
+    #: The Codex home the tab's process runs with, as desktop main resolved it
+    #: from the tab's login shell; NULL for Claude Code. The rollout reader
+    #: finds a usage limit's reset time under it.
+    codex_home: str | None = None
     state: str
     opened_at: datetime = Field(sa_type=UTCDateTime)
+    #: When ``hosted_tabs.record_spawned`` registered this launch's process, by
+    #: the sidecar's clock. A Codex tab's ten seconds to its first hook or
+    #: telemetry count from it (``codex_trust``), so a worktree's setup before
+    #: the spawn doesn't count. NULL on a row registered before the column
+    #: existed, whose ten seconds count from ``opened_at``.
+    spawned_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Whether this launch's process runs Codex's trust step, as its spawn
+    #: record says (``HostedTabSpawned.trust_step``). Desktop main opens the
+    #: trust step in place of a resume or a Start again's start line when Codex
+    #: doesn't trust Cowork's hooks, which the launch's own data doesn't say,
+    #: so the trust watcher reads it here, and so do the process's exit and the
+    #: owed start line (``session_launches.trust_step_in_place``). The agent's row learns it
+    #: from the launcher's ``adapter.degraded`` with reason
+    #: ``events.TRUST_STEP_REASON``, which the spawn's registration stores.
+    trust_step: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
     #: Whether an editor tab shows the agent; closing the tab changes nothing else.
     tab_open: bool
     closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
@@ -1225,6 +1251,10 @@ class LibraryTraySendRow(FactoryModel, table=True):
     reason: str | None = None
     #: ``idle`` or ``working`` on a send that answered ``to_type``.
     writer_state: str | None = None
+    #: The attempt id of the release that moved the send to ``sending``
+    #: (``TrayRelease.attempt_id``), so a repeat of that release, whose answer
+    #: desktop main never got, answers ``to_type`` again.
+    release_attempt_id: str | None = None
     inline: bool
     #: The notes the send carried when it was made. A note the user removes
     #: from the tray later takes its ``library_tray_send_notes`` row with it,
@@ -1287,6 +1317,61 @@ class LibraryTraySendNoteRow(FactoryModel, table=True):
     position: int
     resolved_version: int
     line: int
+
+
+class FactorySendRecordRow(FactoryModel, table=True):
+    """One text send, the user's text from Chat or the coordinator's panel
+    that desktop main keeps in a hosted tab's queue, and what became of it
+    (``send_records``). A records delete of the session deletes its rows,
+    except a ``queued`` one while the session's launch is open, which it
+    closes with ``records_deleted_at``."""
+
+    __tablename__ = "factory_send_records"
+    __table_args__ = (
+        sa.Index("ix_factory_send_records_owner", "owner_user_id", "state", "created_at"),
+        sa.Index("ix_factory_send_records_session", "session_id", "state"),
+    )
+
+    #: Desktop main's id, ``SEND_RECORD_ID_PATTERN``.
+    record_id: str = Field(primary_key=True)
+    owner_user_id: str
+    project_id: str
+    session_id: str
+    agent_name: str
+    harness: str
+    box: str
+    state: str
+    reason: str | None = None
+    #: The text, kept while the record is ``queued`` and, on a record that
+    #: closed ``tab_gone`` or ``removed``, until a box takes the words back
+    #: (``taken_at``).
+    text: str | None = None
+    #: The lowercase hex SHA-256 of the UTF-8 of the text's comparison form
+    #: (``send_records._comparison_form``) and that form's length in code
+    #: points, kept from the move to ``written`` for the typed mark.
+    text_sha256: str | None = None
+    text_length: int | None = None
+    #: ``idle`` or ``working`` from the latest ``to_type`` answer, which a
+    #: written record keeps; None while the writer's state holds the record.
+    writer_state: str | None = None
+    #: The seq of the session's launch the latest answer read, or that was
+    #: newest when the record moved to ``written``.
+    launch_seq: int
+    #: When a turn's prompt took the text as typed; a record marks one turn at most.
+    typed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a box took back the words of a record that closed unsent, which
+    #: drops its text, so no later start read returns them again.
+    taken_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When desktop main pressed Cowork's Enter on the text.
+    written_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a records delete closed the record while it was ``queued`` and
+    #: the session's launch was open. The record stays ``removed``, with no
+    #: text, digest or writer state, so desktop main's next write of it gets
+    #: ``send_record_closed`` rather than making it again
+    #: (``send_records.close_send_records_at_records_delete``).
+    records_deleted_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
 class MemorySlotVersion(FactoryModel, table=True):

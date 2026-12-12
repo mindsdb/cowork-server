@@ -610,8 +610,11 @@ STEP_DONE = Tool(
         "Only the user's Start can launch the proposed agent. "
         "A Codex writer opens its Plan ask with agent_step set to its plan step and summary, and omits next. Keep that "
         f"summary under {MAX_SANITIZED_STRING_CHARS:,} characters and leave credential-shaped name: value or "
-        "name=value text out of it: Cowork opens only a plan it can show in full. The go starts your build turn, and "
-        "Code refuses a move to build until then."
+        "name=value text out of it: Cowork opens only a plan it can show in full. Then end your turn. In Code, the go "
+        "starts your build turn, and Code refuses a move to build until then. In a Codex tab in the person's "
+        "terminal, the person approves the plan in Cowork's Inbox and then tells you to go on, so read plan_review "
+        "with work_item_get before you build: the decision approve_review_edits is the go. While you wait for the go, "
+        "a plan_review whose state is withdrawn, as after Cowork restores your tab, needs the same report again."
     ),
     allowed_agents=frozenset(get_args(FlowAgent)) - {"coordinator"},
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_step_done,
