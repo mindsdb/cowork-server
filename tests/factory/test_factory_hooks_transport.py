@@ -1380,3 +1380,43 @@ async def test_stop_releases_its_own_prompt_when_the_adapters_opener_was_missed(
             await _open_asks(server, 1)
             assert (await server.hooks.post(HOOKS_PATH, json={**STOP, "prompt_id": prompt})).json() == {}
             await _open_asks(server, 0)
+
+
+async def test_a_plans_keep_planning_goes_to_its_hook_not_to_a_hand_off(sidecar, factory_home, monkeypatch):
+    """``send_back`` also names a hand-off's answer. The route reads the stored ask first, so a Claude Code
+    plan's Keep planning reaches the held hook, and a plan body on a question is refused."""
+    from cowork.factory import claude_permission_asks
+
+    monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    plan = {"plan": "# Plan\n\n1. Split the parser."}
+    async with sidecar() as server, asyncio.timeout(10):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", tool_name="ExitPlanMode", tool_input=plan)))
+            ask, = await _open_asks(server, 1)
+            assert (ask["kind"], ask["plan"], ask["answerable_in"]) == ("plan_review", plan["plan"], ["inbox", "tab"])
+            answer_url = f"/api/v1/factory/asks/{ask['ask_id']}/answer"
+            assert (await server.api.post(answer_url, headers=WINDOW, json={"decision": "send_back", "opened_seq": 1})).status_code == 422
+            answer = await server.api.post(answer_url, headers=WINDOW, json={"decision": "send_back", "note": "Split it out."})
+            assert answer.status_code == 200 and answer.json()["sent_at"]
+            assert (await request).json()["hookSpecificOutput"]["decision"] == {"behavior": "deny", "message": "Split it out."}
+            question = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", tool_name="AskUserQuestion", prompt_id="second",
+                tool_input={"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]})))
+            # The next prompt's hook ends the plan's dialog. With no transcript to read, its sent answer is unconfirmed.
+            asked, = await _open_asks(server, 1)
+            while asked["kind"] != "question":
+                await asyncio.sleep(0.01)
+                asked, = await _open_asks(server, 1)
+            refused = await server.api.post(f"/api/v1/factory/asks/{asked['ask_id']}/answer", headers=WINDOW,
+                                            json={"decision": "plan_accepted"})
+            assert refused.status_code == 422
+            await server.api.post(f"/api/v1/factory/asks/{asked['ask_id']}/answer", headers=WINDOW,
+                                  json={"answers": [{"index": 0, "values": ["streaming"]}]})
+            assert (await question).json()["hookSpecificOutput"]["decision"]["updatedInput"]["answers"] == {
+                "Which parser?": "streaming"}
+    # With no transcript to read, the later prompt closes the plan's sent answer as unconfirmed, as it does a
+    # permission's sent deny. The question's answer waits for a hook that reads it.
+    rows = factory_home.rows(sql="SELECT kind, state, decision FROM asks ORDER BY opened_seq")
+    assert rows == [("plan_review", "withdrawn", None), ("question", "open", "streaming")]

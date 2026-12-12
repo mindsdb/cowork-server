@@ -192,6 +192,19 @@ TRAY_TYPED_MAX_CHARS = 16_000
 #: src/shared/factory-contract.ts.
 TRAY_NOTE_MAX_CHARS = 4_000
 
+#: The most code points in the input a person adds to an agent's plan ask,
+#: with Keep planning or Approve plan. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+PLAN_NOTE_MAX_CHARS = 4_000
+
+#: The most characters of a Claude Code agent's own plan (its ExitPlanMode)
+#: an ask shows. The person reads the plan whole before the go, and Claude
+#: Code 2.1.337 sends a 60-step plan of 13,010 characters, past the 8,192
+#: any other display string keeps. A longer plan's ask points to the
+#: Terminal. Cowork's own plan asks keep the 8,192 their step_done summary
+#: states.
+ASK_PLAN_MAX_CHARS = 32_768
+
 #: The most notes one send carries. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 TRAY_SEND_MAX_NOTES = 200

@@ -7,11 +7,12 @@ import shlex
 from pathlib import PurePosixPath
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from cowork.coding.command_approvals import literal_command_prefix
-from cowork.coding.redaction import REDACTED, sanitize
+from cowork.coding.redaction import REDACTED, redact_text, sanitize
 from cowork.factory.ask_records import Ask, AskQuestion, Grant
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS, PLAN_NOTE_MAX_CHARS
 
 
 class AskError(Exception):
@@ -48,7 +49,27 @@ class QuestionAnswer(_Body):
     answers: list[AnswerItem] = Field(min_length=1)
 
 
-WindowAnswer = PermissionAnswer | QuestionAnswer
+class PlanAnswer(_Body):
+    """A person's answer to a Claude Code agent's plan (its ExitPlanMode): Approve plan, or Keep planning.
+
+    ``note`` is the input the person added. Keep planning sends it to the agent with the deny, and the
+    desktop types it into the agent's Terminal after an approval, so only its length is stored."""
+
+    decision: Literal["plan_accepted", "send_back"]
+    note: str | None = Field(default=None, max_length=PLAN_NOTE_MAX_CHARS)
+
+    @field_validator("note")
+    @classmethod
+    def _note_has_words(cls, value: str | None) -> str | None:
+        if value is not None:
+            if not value.strip() or "\x00" in value:
+                raise ValueError("A note needs words")
+            # A lone surrogate from the JSON decoder can't be stored or sent to the hook.
+            value.encode("utf-8")
+        return value
+
+
+WindowAnswer = PermissionAnswer | QuestionAnswer | PlanAnswer
 
 
 class ValidAnswer(NamedTuple):
@@ -126,6 +147,12 @@ _DISPLAY_FIELDS = {
 }
 
 
+def _hook_plan(*, ask: Ask) -> bool:
+    """Whether ``ask`` is a Claude Code agent's own plan, its ExitPlanMode. Cowork's own plan asks carry a
+    hand-off and take their answer on the hand-off route (``cowork.factory.handoff_answers``)."""
+    return ask.kind == "plan_review" and ask.harness == "claude_code" and ask.handoff is None
+
+
 def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     """Bound and redact the durable display, preserving identity and the separately owned answer fields."""
     grant = ask.grant
@@ -133,7 +160,13 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
         grant = grant.model_copy(update={"tool_name": tool_name})
         ask = ask.model_copy(update={"grant": grant})
     original = ask.model_dump(mode="json", include=_DISPLAY_FIELDS)
-    display = sanitize(original)
+    if _hook_plan(ask=ask) and original["plan"] is not None:
+        # A Claude Code agent's own plan is one text the person reads whole before the go. Cowork's own plan asks
+        # keep the bound their step_done summary states.
+        display = sanitize({key: value for key, value in original.items() if key != "plan"})
+        display["plan"] = redact_text(original["plan"])[:ASK_PLAN_MAX_CHARS]
+    else:
+        display = sanitize(original)
     identity = ask.model_dump(exclude=_DISPLAY_FIELDS)
     try:
         safe = Ask.model_validate({**identity, **display})
@@ -146,7 +179,11 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
         safe.kind == "permission" and (
             not actionable_grant(safe.grant) or original["grant"] != display.get("grant")
         )
-    ) or (safe.kind == "question" and original["questions"] != display.get("questions")):
+    ) or (safe.kind == "question" and original["questions"] != display.get("questions")) or (
+        # A Claude Code agent's own plan is answered only when it shows whole: redaction or the length cut
+        # changed none of it.
+        _hook_plan(ask=safe) and (not safe.plan or original["plan"] != display.get("plan"))
+    ):
         safe.answerable_in = ["tab"]
         if safe.grant is not None:
             safe.grant.remember = None
@@ -170,6 +207,9 @@ def validate_answer(*, ask: Ask, body: object) -> ValidAnswer:
             elif permission.rule is not None:
                 raise invalid_answer()
             return ValidAnswer(permission, permission.decision, None, None)
+        if _hook_plan(ask=ask) and not ask.secret:
+            plan = PlanAnswer.model_validate(body)
+            return ValidAnswer(plan, plan.decision, len(plan.note) if plan.note is not None else None, None)
         if ask.kind != "question" or ask.secret:
             raise invalid_answer()
         question = QuestionAnswer.model_validate(body)

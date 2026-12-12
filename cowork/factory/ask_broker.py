@@ -183,6 +183,14 @@ def refuse_chat_answers(*, db_uri: str, ask_id: str) -> None:
         raise _in_chat()
 
 
+def hook_ask(*, db_uri: str, ask_id: str) -> bool:
+    """Whether a harness hook opened the ask, such as a Claude Code agent's own plan. The broker takes its
+    answer whatever decision the body names, ``send_back`` included, which also names a hand-off's answer."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+    return row is not None and row.source == "hook"
+
+
 TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
 
 
@@ -965,7 +973,7 @@ class AskBroker:
                 for row in rows:
                     if _from_page(row=row) or row.handoff is not None:
                         continue
-                    if row.harness == "claude_code" and row.source == "hook" and row.kind in ("permission", "question"):
+                    if row.harness == "claude_code" and row.source == "hook" and row.kind in ("permission", "question", "plan_review"):
                         if row.answerable_in == ["tab"] or row.sent_at is not None:
                             # Claude Code may have applied a sent answer already. Its transcript says which
                             # answer it applied, and the conversation's next hook reads it

@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "b4e7d2a91c06"
+FACTORY_HEAD = "3c5e9a7d1f20"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -480,6 +480,41 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
         engine.dispose()
 
 
+def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades_again(factory_home):
+    """Rolling back the hosted tab's start mode revision drops ``factory_hosted_tabs.start_permission_mode`` and
+    nothing else, and the next upgrade adds it again, empty, so Approve plan then returns a writer that passed
+    no flag to ``default``."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+
+    def tab_columns(connection) -> set[str]:
+        return {column["name"] for column in inspect(connection).get_columns("factory_hosted_tabs")}
+
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            head_tables = set(inspect(connection).get_table_names())
+            head_columns = tab_columns(connection)
+            assert "start_permission_mode" in head_columns
+            command.downgrade(config, "b4e7d2a91c06")
+            assert lineage.factory_heads(connection=connection) == ("b4e7d2a91c06",)
+            assert set(inspect(connection).get_table_names()) == head_tables
+            assert tab_columns(connection) == head_columns - {"start_permission_mode"}
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert tab_columns(connection) == head_columns
+    finally:
+        engine.dispose()
+
+
 def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone_and_upgrades_again(factory_home):
     """Rolling back the send records revision drops ``factory_send_records``
     and ``library_tray_sends.release_attempt_id`` and nothing else, and the
@@ -505,7 +540,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert {"taken_at", "typed_at", "text"} <= {
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
-            command.downgrade(config, "b4e7d2a91c06@-1")
+            command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == head_tables - {"factory_send_records"}
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}

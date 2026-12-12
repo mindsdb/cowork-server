@@ -112,8 +112,9 @@ def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> st
                  "plan_review with `work_item_get` until it records the decision. For one item, ")
     enter = "if" if split else "If"
     return (f"Before you edit a file, get the plan go. {split}{enter} you are not in plan mode, call EnterPlanMode, "
-            "then present the plan with ExitPlanMode and wait for the answer in the tab. An ExitPlanMode error is "
-            "never a go.")
+            "then present the plan with ExitPlanMode and wait for the answer, from the Inbox or the tab. An "
+            "ExitPlanMode error is never a go. Plan mode asks the user before each of Cowork's tools that write, such as "
+            "`library_write` and `step_done`, so call them before EnterPlanMode or after the go.")
 
 
 def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from abc import abstractmethod
 import json
 import logging
 import re
@@ -21,19 +22,24 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import sanitize
-from cowork.factory.ask_answers import PermissionAnswer, WindowAnswer, prepare_opening
+from cowork.factory.ask_answers import PermissionAnswer, PlanAnswer, QuestionAnswer, WindowAnswer, prepare_opening
 from cowork.factory.ask_broker import AskBroker, AskHold, HoldLost, finish_in_transaction, get_ask_broker, record_opening_in_transaction
-from cowork.factory.ask_records import Ask, AskKind, Grant, HookMatch, TerminalReason
+from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
+from cowork.factory.claude_hook_decisions import (
+    DIALOG_TOOLS, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision,
+)
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
+from cowork.factory.go_records import GoPick
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit,
 )
-from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow
+from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
 from cowork.factory.notifier import notifier_for
+from cowork.factory.work_item_contracts import WRITERS, FlowAgent
 
 if TYPE_CHECKING:
     from sqlmodel.sql.expression import SelectOfScalar
@@ -87,7 +93,9 @@ class ClaudePermissions:
         *, exact_prompt_only: bool = False,
     ) -> None:
         scope = hook.capability.scope
-        if (scope is None or scope.db_uri != self.db_uri or scope.launch_seq != launch.seq or not scope.work_item_id
+        # The coordinator joins no work item. Only its own questions and plans open asks (``_observe_hook``).
+        if (scope is None or scope.db_uri != self.db_uri or scope.launch_seq != launch.seq
+                or not (scope.work_item_id or scope.flow_agent == "coordinator")
                 or (launch.user_id, launch.project_id, launch.harness, launch.work_item_id) != (
                     scope.user_id, scope.project_id, scope.harness, scope.work_item_id)):
             return
@@ -103,7 +111,7 @@ class PermissionChanges:
     closed: list[str] = field(default_factory=list)
     opened: bool = False
     enriched: bool = False
-    wait: PermissionWait | None = None
+    wait: HookWait | None = None
 
     def after_commit(self, db_uri: str, *, observed: bool) -> None:
         """Publish only changes that survived the transaction, under the writer lock."""
@@ -140,24 +148,29 @@ def _changes_asks(payload: ClaudeHook) -> bool:
     ))
 
 
-class PermissionWait(AskHold):
-    """The broker delivers or releases on a worker. Only the original HTTP call awaits this future."""
+class HookWait(AskHold):
+    """One held PermissionRequest. The broker delivers or releases on a worker. Only the original HTTP call
+    awaits this future."""
 
-    def __init__(self, broker: AskBroker, ask_id: str, grant: Grant,
-                 observer: ClaudePermissions, key: tuple[int, str]):
+    def __init__(self, broker: AskBroker, ask_id: str, observer: ClaudePermissions, key: tuple[int, str]):
         self.observer = observer
         self.key = key
         self.broker = broker
         self.ask_id = ask_id
-        self.grant = grant
         self.released = Event()
         self.response: Future[dict[str, JsonValue]] = Future()
 
+    @abstractmethod
+    def _decide(self, answer: WindowAnswer) -> HookAnswer | None:
+        """The hook's answer for ``answer``, or None to leave the dialog to the terminal. Raises ``HoldLost``
+        for an answer this hold can't send."""
+
     def deliver(self, *, answer: WindowAnswer) -> None:
-        if self.response.done() or not isinstance(answer, PermissionAnswer):
+        if self.response.done():
             raise HoldLost
+        decided = self._decide(answer)
         self.observer.sent_answer(self.key, self.ask_id)
-        self.response.set_result(hook_decision(self.grant, answer))
+        self.response.set_result({} if decided is None else decided.body())
 
     def release(self) -> None:
         self.observer.clear_sent(self.key, self.ask_id)
@@ -173,6 +186,67 @@ class PermissionWait(AskHold):
         await asyncio.to_thread(self.broker.release, ask_id=self.ask_id)
 
 
+class PermissionWait(HookWait):
+    """A tool's permission dialog, answered within the displayed grant."""
+
+    def __init__(self, broker: AskBroker, ask_id: str, grant: Grant,
+                 observer: ClaudePermissions, key: tuple[int, str]):
+        super().__init__(broker, ask_id, observer, key)
+        self.grant = grant
+
+    def _decide(self, answer: WindowAnswer) -> HookAnswer | None:
+        if not isinstance(answer, PermissionAnswer):
+            raise HoldLost
+        return hook_decision(self.grant, answer)
+
+
+class QuestionWait(HookWait):
+    """An AskUserQuestion dialog: the allow carries the original input with the answers."""
+
+    def __init__(self, broker: AskBroker, ask_id: str, tool_input: dict[str, JsonValue],
+                 observer: ClaudePermissions, key: tuple[int, str]):
+        super().__init__(broker, ask_id, observer, key)
+        self.tool_input = tool_input
+
+    def _decide(self, answer: WindowAnswer) -> HookAnswer:
+        decided = question_decision(tool_input=self.tool_input, answer=answer) if isinstance(answer, QuestionAnswer) else None
+        if decided is None:
+            raise HoldLost
+        return decided
+
+
+class PlanWait(HookWait):
+    """An ExitPlanMode dialog: Approve plan ends plan mode in ``go_mode``, and Keep planning denies with the
+    person's input."""
+
+    def __init__(self, broker: AskBroker, ask_id: str, tool_input: dict[str, JsonValue], go_mode: GoMode,
+                 observer: ClaudePermissions, key: tuple[int, str]):
+        super().__init__(broker, ask_id, observer, key)
+        self.tool_input = tool_input
+        self.go_mode = go_mode
+
+    def _decide(self, answer: WindowAnswer) -> HookAnswer:
+        if not isinstance(answer, PlanAnswer):
+            raise HoldLost
+        return plan_decision(tool_input=self.tool_input, answer=answer, go_mode=self.go_mode)
+
+
+def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
+    """The mode Approve plan sets. An agent that writes no code, and a writer whose go picked Ask in the Inbox,
+    go on in ``default``, where each edit and command still asks. Any other writer goes on in the mode it
+    started in, when that was ``acceptEdits``: ``plan`` would keep it planning, Claude Code ignores
+    ``bypassPermissions`` unless the launch allowed it, and an unknown mode reads as ``default``."""
+    if flow_agent not in WRITERS:
+        return "default"
+    pick = db.exec(select(AskRow.go_pick).where(AskRow.launch_session_id == session_id)).first()
+    if pick is not None and GoPick.model_validate(pick).ask_first:
+        return "default"
+    tab = db.get(FactoryHostedTab, session_id)
+    # The flag the go passed, or with none the user's own setting, as the agent's first hook reported it.
+    started = (tab.permission_pick or tab.start_permission_mode) if tab is not None else None
+    return "acceptEdits" if started == "acceptEdits" else "default"
+
+
 def _digest(value: str | None) -> str | None:
     return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest() if value is not None else None
 
@@ -182,10 +256,14 @@ def _input_key(payload: ToolHook) -> str:
 
 
 def _tool_key(name: str, fields: dict[str, JsonValue]) -> str:
-    # The native question dialog adds answers after the opening. Its original
-    # questions survive both observations, and the user's answer stays private.
+    # The native question dialog adds answers and other fields after the
+    # opening. Its original questions survive every observation, and the
+    # user's answer stays private. ExitPlanMode's hook input carries the plan,
+    # which its transcript call leaves out, so its name alone keys it.
     if name == "AskUserQuestion":
-        fields = {key: value for key, value in fields.items() if key != "answers"}
+        fields = {"questions": fields.get("questions")}
+    elif name == "ExitPlanMode":
+        fields = {}
     canonical = json.dumps([name, fields], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
@@ -308,6 +386,18 @@ def _interrupt_list_closed(db: Session, owned: SelectOfScalar[AskRow], payload: 
 Verdict = Literal["applied", "terminal", "pending", "unknown"]
 
 
+def _sent_behavior(row: AskRow) -> Literal["allow", "deny"] | None:
+    """What the hold sent Claude Code for the window's answer, or None before an answer was sent. A question's
+    answer is always an allow, whether it picked options or typed text, and Keep planning is a deny."""
+    if row.sent_at is None:
+        return None
+    if row.kind == "question":
+        return "allow"
+    if row.decision is None:
+        return None
+    return "deny" if row.decision in ("deny", "send_back") else "allow"
+
+
 class _Transcript:
     """The hook's transcript, read at most once per hook and only when a sent ask needs it."""
 
@@ -356,7 +446,8 @@ def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bo
     "applied": the hook's decision won, and it is the one the window sent after it was sent.
     "terminal": the person answered Claude Code's own dialog. "pending": the tool's result
     isn't written yet. "unknown": nothing will tell, so the card must not claim either."""
-    if mark.agent or mark.input is None or row.decision is None or row.sent_at is None:
+    behavior = _sent_behavior(row)
+    if mark.agent or mark.input is None or behavior is None or row.sent_at is None:
         return "unknown"
     try:
         calls = transcript.calls(mark.conversation)
@@ -382,7 +473,7 @@ def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bo
         return "unknown"
     result, decided = calls.results[ids[0]], calls.hook_decisions.get(ids[0])
     permission = result.permission
-    denied = row.decision == "deny"
+    denied = behavior == "deny"
     if (decided is not None and permission is not None and permission.source == "hook"
             and decided.decision == ("deny" if denied else "allow")
             and permission.decision == ("reject" if denied else "accept")
@@ -422,7 +513,8 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
                             and (mark.prompt == prompt or (payload.agent_id is not None and _owners(row, payload)))
                             and mark.agent == (payload.agent_id is not None)
                             and mark.reported_tool_id in (None, report_id)
-                            and not (sent[row.ask_id] and row.decision == "deny" and not _no_transcript(transcript, mark))),
+                            and not (sent[row.ask_id] and _sent_behavior(row) == "deny"
+                                     and not _no_transcript(transcript, mark))),
                            None)
     elif isinstance(payload, Notification) and payload.notification_type == "elicitation_response":
         matched = _response_target(rows, payload)
@@ -455,7 +547,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             if report_id is not None:
                 mark = mark.model_copy(update={"reported_tool_id": report_id})
                 row.hook_match = mark.model_dump(mode="json")
-            if not sent[row.ask_id] or row.decision == "deny":
+            if not sent[row.ask_id] or _sent_behavior(row) == "deny":
                 # The tool ran before the window answered or, with no transcript to tell, despite its denial.
                 verdict = "terminal"
             else:
@@ -463,7 +555,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
                 verdict = _verdict(row, mark, transcript, twins=twins)
                 if verdict == "pending":
                     continue
-        elif sent[row.ask_id] and (row.decision == "deny" or mark.reported_tool_id is not None):
+        elif sent[row.ask_id] and (_sent_behavior(row) == "deny" or mark.reported_tool_id is not None):
             turn_ended = ends_turn and _ends_with_turn(row, payload)
             if turn_ended and isinstance(payload, Interrupt):
                 _interrupted(row)
@@ -541,6 +633,13 @@ def _still_asks(*, db: Session, session_id: str, tool: str) -> bool:
     return any(HookMatch.model_validate(mark).tool == tool for mark in marks)
 
 
+def _requires_user_interaction(payload: PermissionRequest) -> bool:
+    """Whether the tool is an MCP tool whose server marks it ``requiresUserInteraction``, which a hook's allow never
+    approves: Claude Code 2.1.337 keeps its prompt on screen. The mark reaches neither the hook nor the transcript,
+    and only such a tool's request offers an empty list of suggestions, where an unmarked MCP tool's offers a rule."""
+    return payload.tool_name.startswith("mcp__") and payload.permission_suggestions == []
+
+
 def _receipt_key(payload: ClaudeHook) -> tuple[str, str] | None:
     if isinstance(payload, (PostToolUse, PostToolUseFailure)):
         return "tool", payload.tool_use_id
@@ -609,24 +708,39 @@ def _observe_hook(
     unresolved_notice = any(row.state != "open" and row.hook_match.get("permission_notice") and row.sent_at is None
                             for row in rows)
     rows = [row for row in rows if row.state == "open"]
+    if not scope.work_item_id and not (isinstance(payload, PermissionRequest) and payload.tool_name in DIALOG_TOOLS):
+        # The coordinator's own questions and plans open asks. Its permissions and forms stay in its tab.
+        return
     kind: AskKind = "permission"
     grant = None
     actionable = False
     tool = None
+    questions: list[AskQuestion] = []
+    plan = None
     terminal_reason: TerminalReason | None = None
     origin = payload.hook_event_name
     if isinstance(payload, PermissionRequest):
         name = payload.tool_name
         tool = name if name.isprintable() and name == sanitize(name) else None
         summary = tool or "Permission"
+        # A question or a plan is answered in the Inbox only when every answer can key on what the hook
+        # showed, and only the writer's own turn's: a subagent's or a teammate's report never settles it.
+        dialog_answers = (payload.agent_id is None and bool(payload.prompt_id)
+                          and inbox_answers(launch.data.get("harness_version")))
         if tool == "AskUserQuestion":
             kind = "question"
+            questions = ask_questions(payload.tool_input) or []
+            actionable = dialog_answers and bool(questions)
         elif tool == "ExitPlanMode":
             kind = "plan_review"
+            plan = plan_text(payload.tool_input)
+            actionable = dialog_answers and plan is not None
         else:
             grant = permission_grant(payload)
-            if tool is not None and _still_asks(db=db, session_id=session_id, tool=tool):
-                # An Inbox allow for this tool left the prompt showing (cowork.factory.claude_agent_view).
+            if tool is not None and (_still_asks(db=db, session_id=session_id, tool=tool)
+                                     or _requires_user_interaction(payload)):
+                # An Inbox allow for this tool left the prompt showing (cowork.factory.claude_agent_view), or
+                # would leave it.
                 terminal_reason = "still_asks"
             actionable = (tool is not None and grant is not None and bool(payload.prompt_id) and terminal_reason is None
                           and inbox_answers(launch.data.get("harness_version")))
@@ -672,11 +786,18 @@ def _observe_hook(
     ask = Ask(
         ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at,
-        answerable_in=["inbox", "tab"] if actionable else ["tab"],
+        questions=questions, plan=plan, answerable_in=["inbox", "tab"] if actionable else ["tab"],
     )
     hold = None
-    if actionable and grant is not None:
-        hold = PermissionWait(broker, ask.ask_id, grant, observer, (scope.launch_seq, payload.session_id))
+    if actionable and isinstance(payload, PermissionRequest):
+        key = (scope.launch_seq, payload.session_id)
+        if grant is not None:
+            hold = PermissionWait(broker, ask.ask_id, grant, observer, key)
+        elif kind == "question":
+            hold = QuestionWait(broker, ask.ask_id, payload.tool_input, observer, key)
+        elif kind == "plan_review":
+            mode = go_mode(db=db, session_id=session_id, flow_agent=scope.flow_agent)
+            hold = PlanWait(broker, ask.ask_id, payload.tool_input, mode, observer, key)
     mark = HookMatch(
         launch=scope.launch_seq, conversation=_digest(payload.session_id), prompt=_digest(payload.prompt_id),
         form=_digest(getattr(payload, "elicitation_id", None)),
@@ -698,6 +819,8 @@ def _observe_hook(
         placeholder.kind = prepared.kind
         placeholder.summary = prepared.summary
         placeholder.grant = prepared.grant.model_dump(mode="json") if prepared.grant else None
+        placeholder.questions = [question.model_dump(mode="json") for question in prepared.questions]
+        placeholder.plan = prepared.plan
         placeholder.answerable_in = prepared.answerable_in
         placeholder.hook_match = mark.model_copy(update={"enriched": True}).model_dump(mode="json")
         if receipt is not None:

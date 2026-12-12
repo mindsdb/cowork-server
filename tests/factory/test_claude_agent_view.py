@@ -378,7 +378,7 @@ def test_a_restart_marks_the_unwatched_gap_of_each_running_tab_once(home):
 
 
 @pytest.mark.parametrize(("tool", "kind", "answerable_in"), [
-    ("Bash", "permission", ["inbox", "tab"]), ("ExitPlanMode", "plan_review", ["tab"]),
+    ("Bash", "permission", ["inbox", "tab"]), ("ExitPlanMode", "plan_review", ["inbox", "tab"]),
 ])
 def test_a_row_that_moves_on_closes_the_ask_a_waiting_row_showed(home, tool, kind, answerable_in):
     seq = launch(home)
@@ -571,6 +571,37 @@ def test_a_hooked_session_waits_a_poll_for_its_hook_and_a_later_hook_report_take
     answered, = [data for kind, _, data in stored(home) if kind == "ask.answered"]
     assert (answered["ask_id"], answered["display_kind"], answered["display_summary"]) == (ask.ask_id, "permission", "Bash")
     assert projection(home).state == "working"
+
+
+@pytest.mark.parametrize(("tool", "tool_input", "kind", "body"), [
+    ("AskUserQuestion", {"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]}, "question",
+     {"answers": [{"index": 0, "values": ["streaming"]}]}),
+    ("ExitPlanMode", {"plan": "# Plan\n\n1. Split the parser."}, "plan_review", {"decision": "plan_accepted"}),
+])
+def test_a_dialogs_hook_takes_over_the_lists_card_with_its_questions_or_plan_and_its_hold(home, tool, tool_input,
+                                                                                          kind, body):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    card, = asks(home)
+    assert (card.source, card.answerable_in, card.questions, card.plan) == ("agent_view", ["tab"], [], None)
+    hook(home, seq, 11, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name=tool,
+         tool_input=tool_input)
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.kind, adopted.answerable_in) == (
+        card.ask_id, "hook", kind, ["inbox", "tab"],
+    )
+    if kind == "question":
+        assert [(question["text"], question["is_other"]) for question in adopted.questions] == [("Which parser?", True)]
+    else:
+        assert adopted.plan == tool_input["plan"]
+    broker = get_ask_broker(db_uri=home.db_uri)
+    assert broker.holding(ask_id=card.ask_id)
+    assert broker.answer(ask_id=card.ask_id, body=body).sent_at is not None
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened", "ask.sent"]
 
 
 def test_an_allow_that_leaves_the_prompt_showing_sends_the_tool_back_to_the_terminal(home, monkeypatch):
