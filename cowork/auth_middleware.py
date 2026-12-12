@@ -1,7 +1,7 @@
 """Bearer-token auth middleware for the Cowork server.
 
 When COWORK_REQUIRE_AUTH is true the server validates every request (except
-OPTIONS preflight and the /health endpoint) against a shared secret token
+the /health endpoint; CORS answers preflights before this layer) against a shared secret token
 stored in ~/.cowork/.env as COWORK_AUTH_TOKEN.  If no token is set, one is
 auto-generated at startup and written back to that file so a client started
 from a terminal, or a desktop app that predates the launch hand-off, can read
@@ -40,7 +40,7 @@ from cowork.common.paths import open_fd
 
 logger = logging.getLogger(__name__)
 
-# Paths that are always accessible without a token (health probe + CORS preflight).
+# Paths that are always accessible without a token (health probe).
 _EXEMPT_PATHS = frozenset({
     "/api/v1/health", "/api/v1/health/",
     "/api/v1/health/live",
@@ -64,19 +64,10 @@ class BearerTokenMiddleware(BaseHTTPMiddleware):
         self._exempt_paths = exempt_paths
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
-        # Let a CORS preflight through: the browser sends OPTIONS before the
-        # real request and never includes an Authorization header. Only a
-        # genuine one, carrying Origin and Access-Control-Request-Method
-        # together, as TrustedHeaderMiddleware requires: an OPTIONS without
-        # them is an ordinary request, and passing it here would let it name
-        # a person in the identity headers with no token.
-        if (
-            request.method == "OPTIONS"
-            and request.headers.get("origin")
-            and request.headers.get("access-control-request-method")
-        ):
-            return await call_next(request)
-
+        # No CORS preflight reaches this layer: CORSMiddleware sits outside it
+        # and answers every OPTIONS that carries Origin and
+        # Access-Control-Request-Method itself. So no request header, Origin
+        # included, decides whether a token is needed.
         if request.url.path in _EXEMPT_PATHS or request.url.path in self._exempt_paths:
             return await call_next(request)
 

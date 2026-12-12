@@ -210,6 +210,23 @@ def test_options_with_request_method_but_no_origin_still_needs_identity():
     assert res.status_code == 401
 
 
+def test_origin_never_waives_identity_at_this_layer():
+    """Without CORS in front, a request shaped like a preflight is an ordinary
+    request: Origin and Access-Control-Request-Method do not skip identity."""
+    app = FastAPI()
+
+    @app.options("/api/v1/explicit-options")
+    def explicit_options():
+        return {"ok": True}
+
+    app.add_middleware(TrustedHeaderMiddleware, exempt_paths=set(), enforce=True, personal_partitions=False)
+    res = TestClient(app).options(
+        "/api/v1/explicit-options",
+        headers={"Origin": ORIGIN, "Access-Control-Request-Method": "GET"},
+    )
+    assert res.status_code == 401
+
+
 def test_bare_options_with_identity_reaches_the_route():
     res = _client().options("/api/v1/explicit-options", headers=IDENTITY)
     assert res.status_code == 200
