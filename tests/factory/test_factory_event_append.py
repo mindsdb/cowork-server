@@ -307,6 +307,10 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.SessionStarted(**SESSION, source="hook", data=ev.SessionStartedData(
         cwd="/tmp/wt", model="opus", permission_mode="default")),
     ev.SessionTrustPending(**SESSION, source="agent_view"),
+    ev.ModelRequestObserved(**{**SESSION, "harness": "codex_tab"}, data=ev.ModelRequestObservedData(
+        phase="completed", request_id="r-1", attempt_number=1, model="test-model", kind="sampling", thread_id="t-1")),
+    ev.ToolRequested(**{**SESSION, "harness": "codex_tab"}, data=ev.ToolRequestedData(
+        tool_name="request_user_input", tool_use_id="call-1")),
     ev.ConversationEnded(**SESSION, source="hook", data=ev.ReasonData(reason="clear")),
     ev.ConversationStarted(**SESSION, source="hook", data=ev.ConversationStartedData(
         opened_by="clear", previous_harness_session_id="h-0")),

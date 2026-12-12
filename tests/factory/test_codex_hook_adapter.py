@@ -1,0 +1,727 @@
+"""Replay Codex 0.173.0 command hooks and conversation-start telemetry through the private receivers.
+
+The ``codex_0_173_*.jsonl`` fixtures hold the hook inputs Codex 0.173.0 sent
+in the ENG-4503 test runs, one hook per line in the order Codex sent them.
+Each line keeps only the hook's own input, with its folders replaced by
+example paths and the encrypted fork a subagent spawn carries left out. The
+tests replay them whole, or change one recorded payload to make a case that
+no run produced.
+"""
+
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.factory import codex_hook_adapter, codex_rollout, events, hosted_tabs
+from cowork.factory.codex_hook_adapter import request_failure
+from cowork.factory.codex_hook_adapter import store_hook as store_codex_hook
+from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
+from cowork.factory.codex_rollout import reset_time
+from cowork.factory.contract import HostedTabExit, HostedTabSpawned
+from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH
+from cowork.factory.event_stream import append_event
+from cowork.factory.hooks import ReceivedHook
+from cowork.factory.records import launch_pick
+from tests.factory.test_claude_hook_integration import rows
+from tests.factory.test_codex_tab import CODEX_CONVERSATION, PID, codex_spawn
+from tests.factory.test_factory_hooks_transport import sidecar as desktop_sidecar
+from tests.factory.test_otlp_receiver import _attribute, _export, _register, _token
+
+sidecar = desktop_sidecar
+pytestmark = pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Unix desktop hook socket")
+
+SESSION = "codex-hook-replay"
+NEXT = "019a1111-1111-7111-a111-111111111111"
+TURN = "019a2222-2222-7222-a222-222222222222"
+FIXTURES = Path(__file__).with_name("fixtures")
+USAGE_LIMIT = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro)"
+
+
+def launch(home, *, trust_step=False, model=None, telemetry="cowork"):
+    pick = events.HarnessPick(harness="codex_tab", mode="manual", model=model)
+    return append_event(db_uri=home.db_uri, event=events.SessionLaunching(
+        user_id="owner", project_id="project", session_id=SESSION, work_item_id="item",
+        harness="codex_tab", source="launcher", data=events.SessionLaunchingData(
+            name="Codex replay", mode="manual", flow_agent="build", telemetry=telemetry, trust_step=trust_step,
+            model=model, harness_version="0.173.0", launch=launch_pick(launched=pick), started_by="user",
+        ),
+    )).row.seq
+
+
+def capture(name):
+    """The hook inputs of one recorded Codex 0.173.0 run, in the order Codex sent them."""
+    return [json.loads(line) for line in (FIXTURES / f"codex_0_173_{name}.jsonl").read_text().splitlines()]
+
+
+def batch(conversation, *, name="codex.conversation_starts"):
+    return {"resourceLogs": [{"scopeLogs": [{"logRecords": [{
+        "body": {"stringValue": "not-for-the-journal"},
+        "attributes": [_attribute(key="event.name", value=name), _attribute(key="conversation.id", value=conversation),
+                       _attribute(key="workspace", value="not-for-the-journal")],
+    }]}]}]}
+
+
+async def post(server, payload):
+    response = await server.hooks.post(
+        HOOKS_PATH, headers={HOOK_TOKEN_HEADER: _token(session=SESSION, purpose="hooks")}, json=payload,
+    )
+    assert (response.status_code, response.json()) == (200, {}), response.text
+
+
+async def replay(server, payloads):
+    for payload in payloads:
+        await post(server, payload)
+
+
+async def hook(server, name, *, conversation=CODEX_CONVERSATION, **fields):
+    await post(server, {"session_id": conversation, "hook_event_name": name, **fields})
+
+
+def tab_id(home):
+    return home.rows(sql="SELECT harness_session_id FROM factory_hosted_tabs WHERE tab_id=?", parameters=(SESSION,))
+
+
+def recorded(home):
+    return rows(home=home, session_id=SESSION)
+
+
+def kinds(home):
+    return [kind for kind, _, _ in recorded(home)]
+
+
+def projection(home):
+    (stored,), = home.rows(sql="SELECT projection FROM factory_session_rows WHERE session_id=?", parameters=(SESSION,))
+    return json.loads(stored)
+
+
+def register_tab(home, seq, **spawned):
+    hosted_tabs.record_spawned(db_uri=home.db_uri, session_id=SESSION, expected_seq=seq,
+                               spawned=HostedTabSpawned.model_validate({**codex_spawn(), **spawned}))
+
+
+async def test_conversation_start_before_registration_hooks_new_compact_and_stale_export(sidecar, factory_home):
+    seq = launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        for export in (batch("malformed"), batch(NEXT, name="codex.api_request")):
+            await _export(server=server, session=SESSION, batch=export)
+        assert not recorded(factory_home)
+        await _export(server=server, session=SESSION, batch=batch(CODEX_CONVERSATION))
+        register_tab(factory_home, seq)
+        assert tab_id(factory_home) == [(CODEX_CONVERSATION,)]
+        await hook(server, "SessionStart", source="startup", model="gpt-5.5")
+        await hook(server, "SessionStart", source="startup", model="gpt-5.5")
+        await hook(server, "PreCompact", turn_id=TURN, trigger="manual")
+        await hook(server, "SessionStart", source="compact")
+        await hook(server, "SessionEnd", reason="new")
+        await hook(server, "SessionStart", source="startup", conversation=NEXT)
+        await _export(server=server, session=SESSION, batch=batch(CODEX_CONVERSATION))
+        await hook(server, "Stop", turn_id=TURN)
+        assert tab_id(factory_home) == [(NEXT,)]
+    journal = recorded(factory_home)
+    assert [kind for kind, _, _ in journal] == [
+        "session.started", "session.started", "compacted", "conversation.ended", "conversation.started",
+    ]
+    assert journal[-1][2] == {"opened_by": "startup", "previous_harness_session_id": CODEX_CONVERSATION}
+    assert "not-for-the-journal" not in str(journal)
+
+
+async def test_recorded_plan_session_maps_every_hook_and_keeps_question_answers_as_lengths(sidecar, factory_home):
+    session = capture("plan_and_tools")
+    conversation = session[0]["session_id"]
+    launch(factory_home, model="gpt-6.1-terra")
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await replay(server, session)
+    journal = recorded(factory_home)
+    requests = ["model_request.observed"] * 2
+    assert [kind for kind, _, _ in journal] == [
+        "session.started", "turn.started", *requests, "turn.ended",
+        "turn.started", *requests, "turn.ended",
+        # The recorded run switched to gpt-6-luna with /model before this prompt.
+        "turn.started", "model.changed", "model_request.observed", "tool.requested", "model_request.observed",
+        "tool.used", *requests, "turn.ended",
+        "turn.started", *requests, "tool.used", *requests, "turn.ended",
+    ]
+    assert {conversation_id for _, conversation_id, _ in journal} == {conversation}
+    assert [data["turn_index"] for kind, _, data in journal if kind == "turn.ended"] == [1, 2, 3, 4]
+    changed, = [data for kind, _, data in journal if kind == "model.changed"]
+    assert changed == {"from_model": "gpt-6.1-terra", "to_model": "gpt-6-luna", "by": "tab"}
+    question, shell = [data for kind, _, data in journal if kind == "tool.used"]
+    assert question["tool_name"] == "request_user_input"
+    assert question["input"] == {"answer_chars": []}
+    assert json.loads(question["output"]) == {"answer_chars": [len("Adds two numbers.")]}
+    assert "Which wording" not in str(journal) and "Names the returned expression" not in str(journal)
+    assert (shell["tool_name"], shell["input"], shell["output"]) == ("Bash", {"command": "echo v >> probe-v.txt"}, "")
+    row = projection(factory_home)
+    assert (row["state"], row["watch_level"], row["pick"]["model"]) == ("idle", "full", "gpt-6-luna")
+
+
+async def test_recorded_subagent_network_failures_and_compaction_open_no_limit_and_no_writer_turn(sidecar, factory_home):
+    session = capture("subagent_and_compact")
+    launch(factory_home, model="gpt-6-luna")
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await replay(server, session)
+    journal = recorded(factory_home)
+    # Must stay free: a dropped proxy or connection is a failure Codex retries, not a limit or a spend cap.
+    assert not {"limit.reached", "failed", "model.changed"} & {kind for kind, _, _ in journal}
+    failed = [data for kind, _, data in journal if kind == "model_request.observed" and data["phase"] == "failed"]
+    assert len(failed) == 12 and "Proxy connection" not in str(journal)
+    assert [data["turn_index"] for kind, _, data in journal if kind == "turn.started"] == [1, 2]
+    subagent = [data for kind, _, data in journal if kind == "subagent.started"]
+    assert subagent == [{"agent_id": "01a23654-889b-72f2-835a-3b267769964a", "agent_type": "default"}]
+    assert [data.get("from_agent", False) for kind, _, data in journal if kind == "tool.used"] == [False, True, False]
+    assert kinds(factory_home)[-3:] == ["compacted", "model_request.observed", "model_request.observed"]
+    assert [data["kind"] for kind, _, data in journal[-2:]] == ["foreground_compaction"] * 2
+
+
+async def test_recorded_interrupt_ends_the_turn_and_session_end_waits_for_the_exit(sidecar, factory_home):
+    launch(factory_home, model="gpt-6-luna")
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await replay(server, capture("interrupt"))
+    journal = recorded(factory_home)
+    assert [kind for kind, _, _ in journal] == [
+        "session.started", "turn.started", "model_request.observed", "model_request.observed", "turn.ended",
+    ]
+    assert (journal[-1][2]["turn_index"], journal[-1][2]["reason"]) == (1, "interrupt")
+
+
+async def test_tools_model_retries_turns_and_interrupt(sidecar, factory_home):
+    launch(factory_home)
+    model = dict(turn_id=TURN, request_id="request", thread_id=CODEX_CONVERSATION, model="gpt-5.5",
+                 kind="sampling", attempt_number=1)
+    answer = "use the staging bucket"
+    shell = next(payload for payload in capture("plan_and_tools") if payload.get("tool_name") == "Bash")
+    shell = {**shell, "session_id": CODEX_CONVERSATION, "model": "gpt-5.5"}
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="List the directory")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="List the directory")
+        await hook(server, "PreModelRequest", **model)
+        await hook(server, "PostModelRequest", **model, status="failed", error="private connection error")
+        await hook(server, "PostModelRequest", **{**model, "attempt_number": 2}, status="completed")
+        await hook(server, "PreToolUse", turn_id=TURN, tool_name="request_user_input", tool_use_id="question",
+                   tool_input={"questions": [{"question": answer}]})
+        # The native MCP PostToolUse capture's shape, with example IDs, paths and ask text.
+        fixture = FIXTURES / "codex_tab_mcp_result.json"
+        reply = await server.hooks.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: _token(session=SESSION, purpose="hooks")},
+                                        content=fixture.read_bytes())
+        assert (reply.status_code, reply.json()) == (200, {})
+        # Codex reports every shell call as Bash with a string command: a long output keeps its first 8 KiB.
+        await post(server, {**shell, "turn_id": TURN, "tool_use_id": "ls", "tool_response": "界" * 3500})
+        await hook(server, "SubagentStart", turn_id=TURN, agent_id=NEXT, agent_type="explorer")
+        await hook(server, "Interrupt", turn_id=TURN)
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="continue")
+        await hook(server, "Stop", turn_id=NEXT, last_assistant_message="done")
+        await post(server, {**shell, "turn_id": NEXT, "tool_use_id": "sensitive",
+                            "tool_input": {"command": "sample --password fixture-value"}, "tool_response": "fixture-value"})
+    journal = recorded(factory_home)
+    assert [kind for kind, _, _ in journal] == [
+        "session.started", "turn.started", "model_request.observed", "model_request.observed", "model_request.observed",
+        "tool.requested", "tool.used", "tool.used", "subagent.started", "turn.ended", "turn.started", "turn.ended", "tool.used",
+    ]
+    assert [journal[i][2]["phase"] for i in (2, 3, 4)] == ["started", "failed", "completed"]
+    assert answer not in str(journal) and "private connection error" not in str(journal)
+    assert journal[6][2]["input"] == {"answer_chars": []}
+    assert json.loads(journal[6][2]["output"]) == {"answer_chars": [22]}
+    assert journal[7][2]["input"] == {"command": "echo v >> probe-v.txt"}
+    assert journal[7][2]["output"] == "界" * (8192 // 3)
+    assert journal[-1][2]["input"] == {"command": "[redacted]"} and journal[-1][2]["output"] == "[redacted]"
+    assert "fixture-value" not in str(journal)
+    assert [(journal[i][2]["turn_index"], journal[i][2]["reason"]) for i in (9, 11)] == [(1, "interrupt"), (2, "stop")]
+
+
+async def test_unexpected_tool_input_and_request_status_cost_only_their_own_field(sidecar, factory_home):
+    launch(factory_home)
+    request = {"turn_id": TURN, "request_id": "request", "thread_id": CODEX_CONVERSATION, "kind": "sampling",
+               "attempt_number": 1}
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "PostToolUse", turn_id=TURN, tool_name="apply_patch", tool_use_id="patch",
+                   tool_input="*** Begin Patch", tool_response="Done")
+        for status in ("cancelled", "incomplete"):
+            await hook(server, "PostModelRequest", **request, status=status)
+    journal = recorded(factory_home)
+    assert [kind for kind, _, _ in journal] == ["session.started", "tool.used"]
+    assert journal[-1][2]["input"] == {"input": "*** Begin Patch"}
+
+
+async def test_first_hook_names_the_conversation_and_a_later_new_moves_the_row(sidecar, factory_home):
+    """Hooks trusted mid-session in /hooks send no SessionStart: the recorded run's first hook is its prompt."""
+    session = capture("trusted_mid_session")
+    first = session[0]["session_id"]
+    seq = launch(factory_home, model="gpt-6-luna", telemetry="user_exporter")
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        register_tab(factory_home, seq)
+        await replay(server, session)
+        assert tab_id(factory_home) == [(first,)]
+        await hook(server, "SessionEnd", conversation=first, reason="other")
+        await hook(server, "SessionStart", conversation=NEXT, source="startup", model="gpt-6-luna")
+        await hook(server, "UserPromptSubmit", conversation=NEXT, turn_id=TURN, prompt="go on", model="gpt-6-luna")
+        # Must stay free: the earlier conversation's late hook belongs to no row any more.
+        await hook(server, "Stop", conversation=first, turn_id=session[0]["turn_id"], model="gpt-6-luna")
+        assert tab_id(factory_home) == [(NEXT,)]
+    journal = recorded(factory_home)
+    assert [kind for kind, _, _ in journal][-4:] == [
+        "turn.ended", "conversation.ended", "conversation.started", "turn.started",
+    ]
+    assert journal[-2][2] == {"opened_by": "startup", "previous_harness_session_id": first}
+    row = projection(factory_home)
+    assert (row["harness_session_id"], row["conversation_count"], row["state"]) == (NEXT, 2, "working")
+
+
+async def test_the_first_hook_of_an_unseen_conversation_moves_the_row_after_a_lost_new(sidecar, factory_home):
+    """A /new whose SessionStart never reached Cowork, as in a sidecar restart, followed by the hooks Codex 0.173.0
+    sends in the new conversation: a prompt, then a /compact, which sends PreCompact and its compaction requests
+    and no SessionStart (ENG-4503's a06 and a07 recordings). The new conversation's first hook moves the row."""
+    seq = launch(factory_home, model="gpt-5.5")
+    compaction = {"thread_id": NEXT, "kind": "foreground_compaction", "attempt_number": 1, "model": "gpt-5.5"}
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        register_tab(factory_home, seq)
+        await hook(server, "SessionStart", source="startup", model="gpt-5.5")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="first", model="gpt-5.5")
+        await hook(server, "Stop", turn_id=TURN, model="gpt-5.5")
+        await hook(server, "SessionEnd", reason="other")
+        # The /new's SessionStart never reached Cowork.
+        await hook(server, "UserPromptSubmit", conversation=NEXT, turn_id=NEXT, prompt="second", model="gpt-5.5")
+        await hook(server, "Stop", conversation=NEXT, turn_id=NEXT, model="gpt-5.5")
+        await hook(server, "PreCompact", conversation=NEXT, turn_id="compact-turn", trigger="manual", model="gpt-5.5")
+        await hook(server, "PreModelRequest", conversation=NEXT, turn_id="compact-turn", request_id="compact",
+                   **compaction)
+        await hook(server, "PostModelRequest", conversation=NEXT, turn_id="compact-turn", request_id="compact",
+                   status="completed", **compaction)
+        # Must stay free: a late hook of the conversation the tab left belongs to no row any more, and a retry
+        # of the new conversation's first hook opens it only once.
+        await hook(server, "Stop", turn_id=TURN, model="gpt-5.5")
+        await hook(server, "UserPromptSubmit", conversation=NEXT, turn_id=NEXT, prompt="second", model="gpt-5.5")
+        assert tab_id(factory_home) == [(NEXT,)]
+    journal = recorded(factory_home)
+    assert [kind for kind, _, _ in journal] == [
+        "session.started", "turn.started", "turn.ended", "conversation.ended", "conversation.started",
+        "turn.started", "turn.ended", "compacted", "model_request.observed", "model_request.observed",
+    ]
+    assert journal[4][2] == {"opened_by": "startup", "previous_harness_session_id": CODEX_CONVERSATION}
+    assert [conversation for _, conversation, _ in journal[3:]] == [CODEX_CONVERSATION, *[NEXT] * 6]
+    row = projection(factory_home)
+    assert (row["harness_session_id"], row["conversation_count"], row["state"]) == (NEXT, 2, "idle")
+
+
+async def test_coverage_start_names_the_hooks_own_conversation_once(sidecar, factory_home):
+    launch(factory_home)
+    stamp = datetime(2026, 12, 11, 9, 0, tzinfo=UTC).isoformat()
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        # A sidecar gap lost the start, so the tab's first hook to land is its end.
+        await hook(server, "SessionEnd", reason="other", started_at=stamp)
+        await hook(server, "SessionEnd", reason="other", started_at=stamp)
+    starts = factory_home.rows(
+        sql="SELECT harness_session_id, source_event_id FROM factory_events WHERE session_id=? AND kind='session.started'",
+        parameters=(SESSION,),
+    )
+    assert len(starts) == 1 and starts[0][0] == CODEX_CONVERSATION and starts[0][1].endswith(":coverage")
+    assert projection(factory_home)["watch_level"] == "full"
+
+
+@pytest.mark.parametrize(("exit_code", "state", "released"), [
+    # Must hold: the hooks show the process reached Codex, so its exit 0 is the agent's end, which gives up its
+    # folders as the Done row says.
+    (0, "done", True),
+    # Must stay free: a failed exit keeps them for Resume.
+    (1, "failed", False),
+])
+async def test_an_exit_after_hooks_with_no_start_reads_and_releases_as_one(
+    sidecar, factory_home, monkeypatch, exit_code, state, released,
+):
+    """A sidecar gap lost SessionStart and the prompt, so the first hooks to land are a request and a tool, then
+    the conversation's SessionEnd, and Codex exits with no Stop. The row's end and the folders' release agree."""
+    releases = []
+    monkeypatch.setattr(hosted_tabs.branch_worktrees, "release_in_transaction",
+                        lambda *, session, session_id, owner: releases.append(session_id))
+    seq = launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        register_tab(factory_home, seq)
+        await hook(server, "PreModelRequest", turn_id=TURN, request_id="request", thread_id=CODEX_CONVERSATION,
+                   kind="sampling", attempt_number=1)
+        await hook(server, "PostToolUse", turn_id=TURN, tool_name="Bash", tool_use_id="ls",
+                   tool_input={"command": "ls"}, tool_response="")
+        await hook(server, "SessionEnd", reason="other")
+    assert not {"session.started", "turn.started"} & set(kinds(factory_home))
+    hosted_tabs.record_exit(db_uri=factory_home.db_uri, session_id=SESSION, expected_seq=seq,
+                            exited=HostedTabExit(quitting=False, exit_code=exit_code, pid=PID))
+    assert projection(factory_home)["state"] == state
+    assert releases == ([SESSION] if released else [])
+
+
+async def test_a_blocked_stop_continues_the_turn_and_its_second_stop_ends_it(sidecar, factory_home):
+    launch(factory_home)
+    first, second = (datetime(2026, 12, 11, 9, 0, second, tzinfo=UTC).isoformat() for second in (1, 9))
+    shell = next(payload for payload in capture("plan_and_tools") if payload.get("tool_name") == "Bash")
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="go")
+        await hook(server, "Stop", turn_id=TURN, stop_hook_active=False, started_at=first)
+        # The user's own Stop hook blocked, so Codex went on in the same turn.
+        await post(server, {**shell, "session_id": CODEX_CONVERSATION, "turn_id": TURN, "model": None})
+        assert projection(factory_home)["state"] == "working"
+        await hook(server, "Stop", turn_id=TURN, stop_hook_active=True, started_at=second)
+        # Must stay free: a retry of the same invocation stores nothing new.
+        await hook(server, "Stop", turn_id=TURN, stop_hook_active=True, started_at=second)
+        # A body without the relay's mark still tells the two Stops of a turn apart.
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="again")
+        await hook(server, "Stop", turn_id=NEXT, stop_hook_active=False)
+        await hook(server, "Stop", turn_id=NEXT, stop_hook_active=True)
+        await hook(server, "Stop", turn_id=NEXT, stop_hook_active=True)
+    ends = [data["turn_index"] for kind, _, data in recorded(factory_home) if kind == "turn.ended"]
+    assert ends == [1, 1, 2, 2]
+    assert projection(factory_home)["state"] == "idle"
+
+
+async def test_a_subagents_prompt_and_compaction_open_no_writer_turn(sidecar, factory_home):
+    launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="spawn a helper")
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="helper task", agent_id="helper", agent_type="default")
+        await hook(server, "PreCompact", turn_id=NEXT, trigger="auto", agent_id="helper")
+        await hook(server, "Stop", turn_id=TURN, last_assistant_message="done")
+    journal = recorded(factory_home)
+    assert [kind for kind, _, _ in journal] == ["session.started", "turn.started", "turn.ended"]
+    assert [data["turn_index"] for _, _, data in journal[1:]] == [1, 1]
+    assert projection(factory_home)["state"] == "idle"
+
+
+async def test_model_changed_follows_the_conversations_own_model(sidecar, factory_home):
+    launch(factory_home)
+    request = {"turn_id": TURN, "request_id": "request", "thread_id": CODEX_CONVERSATION, "attempt_number": 1}
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        # The go left the model to Codex, so the first model a hook names is no change.
+        await hook(server, "SessionStart", source="startup", model="gpt-6-luna")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="go", model="gpt-6-luna")
+        # Must stay free: a subagent and a compaction request can run another model.
+        await hook(server, "PreModelRequest", **{**request, "thread_id": NEXT}, kind="sampling", model="gpt-5.6-luna",
+                   agent_id=NEXT, agent_type="default")
+        await hook(server, "PostToolUse", turn_id=TURN, tool_name="Bash", tool_use_id="helper-ls",
+                   tool_input={"command": "ls"}, tool_response="", model="gpt-5.6-luna", agent_id=NEXT)
+        await hook(server, "PreModelRequest", **{**request, "request_id": "compact"}, kind="foreground_compaction",
+                   model="gpt-5.6-terra")
+        await hook(server, "Stop", turn_id=TURN, model="gpt-6-luna")
+        # Must hold: the user's /model shows on the next hook, and only once.
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="go on", model="gpt-6.1-terra")
+        await hook(server, "PreModelRequest", **{**request, "turn_id": NEXT}, kind="sampling", model="gpt-6.1-terra")
+        await hook(server, "Stop", turn_id=NEXT, model="gpt-6.1-terra")
+    changes = [data for kind, _, data in recorded(factory_home) if kind == "model.changed"]
+    assert changes == [{"from_model": "gpt-6-luna", "to_model": "gpt-6.1-terra", "by": "tab"}]
+    assert projection(factory_home)["pick"]["model"] == "gpt-6.1-terra"
+
+
+@pytest.mark.parametrize(("next_model", "changes"), [
+    # Must stay free: Codex switches back by itself "because ordinary usage is available again".
+    ("gpt-6.1-terra", []),
+    # Must hold: the user's /model while the fallback runs.
+    ("gpt-5.6-sol", [{"from_model": "gpt-6.1-terra", "to_model": "gpt-5.6-sol", "by": "tab"}]),
+])
+async def test_codexs_own_switch_at_a_usage_limit_is_no_model_change(sidecar, factory_home, next_model, changes):
+    """Codex 0.173.0 switches the model by itself at a usage limit ("Automatically switched to <model> due to usage
+    limits.") and retries on it. That retry arrives while the row reads LimitReached, so neither it nor the
+    fallback's later hooks move the pick, which Start again and a resume through Codex's picker pass as ``-m``."""
+    launch(factory_home, model="gpt-6.1-terra")
+    request = {"thread_id": CODEX_CONVERSATION, "kind": "sampling"}
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup", model="gpt-6.1-terra")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="go", model="gpt-6.1-terra")
+        await hook(server, "PreModelRequest", **request, turn_id=TURN, request_id="first", attempt_number=1,
+                   model="gpt-6.1-terra")
+        await hook(server, "PostModelRequest", **request, turn_id=TURN, request_id="first", attempt_number=1,
+                   model="gpt-6.1-terra", status="failed", error=USAGE_LIMIT)
+        assert projection(factory_home)["state"] == "limit_reached"
+        for name, fields in (("PreModelRequest", {}), ("PostModelRequest", {"status": "completed"})):
+            await hook(server, name, **request, turn_id=TURN, request_id="fallback", attempt_number=1,
+                       model="gpt-6-luna", **fields)
+        await hook(server, "Stop", turn_id=TURN, model="gpt-6-luna")
+        assert projection(factory_home)["state"] == "idle"
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="go on", model=next_model)
+        await hook(server, "PreModelRequest", **request, turn_id=NEXT, request_id="next", attempt_number=1,
+                   model=next_model)
+    assert [data for kind, _, data in recorded(factory_home) if kind == "model.changed"] == changes
+    assert projection(factory_home)["pick"]["model"] == next_model
+
+
+@pytest.mark.parametrize(("error", "failure"), [
+    # Must hold: Codex's own texts, with either apostrophe.
+    (USAGE_LIMIT, "limit"),
+    ("You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits", "limit"),
+    ("You hit your spend cap set by the owner of your workspace. Ask an owner to increase it.", "spend_cap"),
+    ("Your API key has reached its spend limit.", "spend_cap"),
+    ("Your API project has reached its spend limit.", "spend_cap"),
+    ("Your API organization has reached its spend limit.", "spend_cap"),
+    ("Your workspace is out of credits. Add credits to continue.", "out_of_credit"),
+    # Must stay free: a network failure, a text that only carries a prefix inside it, and near misses.
+    ("stream disconnected before completion: URL error: Proxy connection failed", None),
+    ("Connection failed: error sending request", None),
+    ("Error: You’ve hit your usage limit.", None),
+    ("You've reached your usage limit. Increase your limits to continue using codex.", None),
+    ("Your API usage has reached its spend limit.", None),
+    ("", None),
+    (None, None),
+])
+def test_request_failure_reads_only_the_start_of_codexs_own_texts(error, failure):
+    assert request_failure(error) == failure
+
+
+async def test_a_subagents_limit_and_spend_cap_leave_the_writer_working(sidecar, factory_home):
+    launch(factory_home)
+    request = {"turn_id": TURN, "thread_id": NEXT, "kind": "sampling", "agent_id": NEXT, "agent_type": "default"}
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="go")
+        for attempt, error in enumerate((USAGE_LIMIT, "Your API key has reached its spend limit."), 1):
+            await hook(server, "PostModelRequest", **request, request_id=f"helper-{attempt}", attempt_number=attempt,
+                       status="failed", error=error)
+    assert not {"limit.reached", "failed"} & set(kinds(factory_home))
+    assert projection(factory_home)["state"] == "working"
+
+
+def rollout(home):
+    folder = home / "sessions" / "2026" / "12" / "01"
+    folder.mkdir(parents=True)
+    return folder / f"rollout-2026-12-01T16-05-00-{CODEX_CONVERSATION}.jsonl"
+
+
+def token_count(primary, secondary=None):
+    return json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+        "primary": primary, "secondary": secondary,
+    }}})
+
+
+def test_only_the_latest_token_count_and_scoped_owned_regular_file_can_supply_the_reset(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = rollout(tmp_path)
+    old = token_count({"used_percent": 100, "resets_at": 400})
+    new = token_count({"used_percent": 100, "resets_at": 330}, {"used_percent": 102, "resets_at": 360})
+    path.write_text(old + "\n" + new)
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION) == datetime.fromtimestamp(360, UTC)
+    assert reset_time(transcript_path=str(path), conversation=NEXT) is None
+    path.write_text(old + "\n" + token_count({"used_percent": 90, "resets_at": 330}, "malformed") + "\n")
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION) is None
+    other = tmp_path / "other"
+    path.rename(other)
+    path.symlink_to(other)
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION) is None
+    path.unlink()
+    path.write_text(old)
+    actual = tmp_path / "elsewhere"
+    path.parent.rename(actual)
+    path.parent.symlink_to(actual, target_is_directory=True)
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION) is None
+
+
+def test_the_tabs_own_codex_home_and_its_real_path_are_trusted(tmp_path, monkeypatch):
+    real = tmp_path / "dotfiles" / "codex"
+    path = rollout(real)
+    path.write_text(token_count({"used_percent": 100, "resets_at": 330}) + "\n")
+    linked = tmp_path / ".codex"
+    linked.symlink_to(real, target_is_directory=True)
+    reset = datetime.fromtimestamp(330, UTC)
+    # The sidecar's environment names another home than the tab's login shell does.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "sidecar-home"))
+    # Codex can name the rollout under the linked home or under its real path.
+    through_link = str(linked / path.relative_to(real))
+    for home, transcript in ((linked, through_link), (linked, str(path)), (real, str(path))):
+        assert reset_time(transcript_path=transcript, conversation=CODEX_CONVERSATION, codex_home=str(home)) == reset
+    # Must stay free: the sidecar's own home, a relative home, and a file outside the home.
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION) is None
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION, codex_home="dotfiles/codex") is None
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION,
+                      codex_home=str(tmp_path / "sidecar-home")) is None
+    # Below the trusted home, a link still refuses the read.
+    actual = tmp_path / "moved-day"
+    path.parent.rename(actual)
+    path.parent.symlink_to(actual, target_is_directory=True)
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION, codex_home=str(linked)) is None
+
+
+def test_the_backward_scan_finds_the_newest_line_across_chunks_within_its_bound(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_rollout, "_CHUNK_BYTES", 64)
+    monkeypatch.setattr(codex_rollout, "_TAIL_BYTES", 4096)
+    path = rollout(tmp_path)
+    filler = "\n".join(json.dumps({"type": "response_item", "n": n}) for n in range(40))
+    newest = token_count({"used_percent": 100, "resets_at": 330})
+    path.write_text(token_count({"used_percent": 100, "resets_at": 400}) + "\n" + newest + "\n" + filler + "\n")
+    assert len(newest) > 64 and path.stat().st_size < 4096
+    reset = reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION, codex_home=str(tmp_path))
+    assert reset == datetime.fromtimestamp(330, UTC)
+    # Must stay free: a line before the bound, and a newest line still being written, give no older reset.
+    path.write_text(newest + "\n" + filler * 4 + "\n")
+    assert path.stat().st_size > 4096
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION, codex_home=str(tmp_path)) is None
+    path.write_text(newest + "\n" + newest[:-20])
+    assert reset_time(transcript_path=str(path), conversation=CODEX_CONVERSATION, codex_home=str(tmp_path)) is None
+
+
+async def test_quota_late_reset_on_the_next_hook_and_terminal_credit_failures(sidecar, factory_home, tmp_path, monkeypatch):
+    """Codex runs no Stop after a failed turn, so the user's next prompt is the next hook."""
+    launch(factory_home)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = rollout(tmp_path)
+    request = dict(turn_id=TURN, request_id="request", thread_id=CODEX_CONVERSATION, model="gpt-5.5",
+                   kind="sampling", attempt_number=1, transcript_path=str(path))
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup", transcript_path=str(path))
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="continue", transcript_path=str(path))
+        await hook(server, "PostModelRequest", **request, status="failed", error=USAGE_LIMIT)
+        assert recorded(factory_home)[-1][2].get("resets_at") is None
+        assert projection(factory_home)["state"] == "limit_reached"
+        path.write_text(token_count({"used_percent": 100, "resets_at": 330}) + "\n")
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="try again", transcript_path=str(path))
+        # Must stay free: with the time known and the row Working, a later hook reads nothing again.
+        path.write_text(token_count({"used_percent": 100, "resets_at": 990}) + "\n")
+        await hook(server, "PreModelRequest", **{**request, "turn_id": NEXT, "request_id": "next"})
+        for n, error in enumerate(("You hit your spend cap set by your workspace.", "Your workspace is out of credits."), 2):
+            await hook(server, "PostModelRequest", **{**request, "turn_id": NEXT, "request_id": "next", "attempt_number": n},
+                       status="failed", error=error)
+    journal = recorded(factory_home)
+    limits = [data.get("resets_at") for kind, _, data in journal if kind == "limit.reached"]
+    assert len(limits) == 2 and limits[0] is None
+    assert datetime.fromisoformat(limits[1]) == datetime.fromtimestamp(330, UTC)
+    _, filled = [index for index, (kind, _, _) in enumerate(journal) if kind == "limit.reached"]
+    assert [kind for kind, _, _ in journal][filled:filled + 2] == ["limit.reached", "turn.started"]
+    assert [data["reason"] for kind, _, data in journal if kind == "failed"] == ["spend_cap", "out_of_credit"]
+
+
+@pytest.mark.parametrize(("spawn_home", "rollout_home", "until"), [
+    # The tab's login shell sets its own CODEX_HOME, and its spawn record names it.
+    ("tab", "tab", datetime.fromtimestamp(330, UTC)),
+    # Must stay free: a tab registered without a home reads only under the sidecar's own home.
+    (None, "tab", None),
+    # Must stay free: the sidecar's own home is no base for a tab whose spawn named another.
+    ("tab", "sidecar", None),
+])
+async def test_a_limit_reads_its_reset_under_the_codex_home_the_tabs_spawn_named(
+    sidecar, factory_home, tmp_path, monkeypatch, spawn_home, rollout_home, until,
+):
+    homes = {"tab": tmp_path / "tab-home", "sidecar": tmp_path / "sidecar-home"}
+    monkeypatch.setenv("CODEX_HOME", str(homes["sidecar"]))
+    path = rollout(homes[rollout_home])
+    path.write_text(token_count({"used_percent": 100, "resets_at": 330}) + "\n")
+    seq = launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        register_tab(factory_home, seq, codex_home=str(homes[spawn_home]) if spawn_home else None)
+        await hook(server, "SessionStart", source="startup", transcript_path=str(path))
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="continue", transcript_path=str(path))
+        await hook(server, "PostModelRequest", turn_id=TURN, request_id="request", thread_id=CODEX_CONVERSATION,
+                   kind="sampling", attempt_number=1, transcript_path=str(path), status="failed", error=USAGE_LIMIT)
+    row = projection(factory_home)
+    assert row["state"] == "limit_reached"
+    assert (datetime.fromisoformat(row["line_args"]["until"]) if row["line_args"].get("until") else None) == until
+
+
+async def test_a_late_reset_never_puts_a_tab_that_went_on_back_at_its_limit(
+    sidecar, factory_home, tmp_path, monkeypatch,
+):
+    """A hook's rollout read decides on a late fill before the writer lock. When Codex's completed retry lands in
+    between, it ends the limit, so the fill must not reach a row that reads Working by the time the hook writes."""
+    seq = launch(factory_home)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = rollout(tmp_path)
+    request = {"turn_id": TURN, "thread_id": CODEX_CONVERSATION, "kind": "sampling", "transcript_path": str(path)}
+    scope = SessionScope(db_uri=factory_home.db_uri, user_id="owner", project_id="project", work_item_id="item",
+                         harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+    retry = ReceivedHook(
+        capability=CapabilityRecord(purpose="hooks", session_id=SESSION, scope=scope),
+        payload=CODEX_HOOK_INPUT.validate_python({
+            "session_id": CODEX_CONVERSATION, "hook_event_name": "PostModelRequest", **request,
+            "request_id": "retry", "attempt_number": 2, "status": "completed",
+        }),
+        received_at=datetime.now(UTC),
+    )
+    reads = []
+
+    def retry_lands_during_the_read(**kwargs):
+        reads.append(kwargs)
+        if len(reads) > 1:
+            # The retry's own read, before Codex writes the token count.
+            return None
+        assert store_codex_hook(hook=retry)
+        return reset_time(**kwargs)
+
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup", transcript_path=str(path))
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="continue", transcript_path=str(path))
+        await hook(server, "PostModelRequest", **request, request_id="first", attempt_number=1, status="failed",
+                   error=USAGE_LIMIT)
+        assert projection(factory_home)["state"] == "limit_reached"
+        path.write_text(token_count({"used_percent": 100, "resets_at": 330}) + "\n")
+        monkeypatch.setattr(codex_hook_adapter, "reset_time", retry_lands_during_the_read)
+        await hook(server, "PreToolUse", turn_id=TURN, tool_name="request_user_input", tool_use_id="call",
+                   transcript_path=str(path))
+    assert len(reads) == 2
+    assert projection(factory_home)["state"] == "working"
+    assert [data.get("resets_at") for kind, _, data in recorded(factory_home) if kind == "limit.reached"] == [None]
+
+
+@pytest.mark.parametrize(("written", "until"), [
+    # Must hold: Codex wrote the token count line before the tab ended, so its SessionEnd fills the reset.
+    (True, datetime.fromtimestamp(330, UTC)),
+    # Must stay free: no line yet when the tab ended, so nothing fills.
+    (False, None),
+])
+async def test_the_tabs_session_end_fills_a_limit_still_waiting_on_its_reset(
+    sidecar, factory_home, tmp_path, monkeypatch, written, until,
+):
+    """Codex runs no Stop after a failed turn, so when the user quits at the limit, the conversation's one
+    SessionEnd is its next hook."""
+    launch(factory_home)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = rollout(tmp_path)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup", transcript_path=str(path))
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="continue", transcript_path=str(path))
+        await hook(server, "PostModelRequest", turn_id=TURN, request_id="request", thread_id=CODEX_CONVERSATION,
+                   kind="sampling", attempt_number=1, transcript_path=str(path), status="failed", error=USAGE_LIMIT)
+        if written:
+            path.write_text(token_count({"used_percent": 100, "resets_at": 330}) + "\n")
+        await hook(server, "SessionEnd", reason="other", transcript_path=str(path),
+                   started_at=datetime(2026, 12, 11, 9, 0, tzinfo=UTC).isoformat())
+    row = projection(factory_home)
+    assert row["state"] == "limit_reached"
+    assert (datetime.fromisoformat(row["line_args"]["until"]) if row["line_args"].get("until") else None) == until
+    assert [data.get("resets_at") is not None for kind, _, data in recorded(factory_home)
+            if kind == "limit.reached"] == [False, *([True] if written else [])]
+
+
+async def test_trust_setup_and_displaced_capability_do_not_observe_an_agent(sidecar, factory_home):
+    launch(factory_home, trust_step=True)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await _export(server=server, session=SESSION, batch=batch(CODEX_CONVERSATION))
+        assert not recorded(factory_home)
+        launch(factory_home)
+        await hook(server, "SessionStart", source="startup")
+        await _export(server=server, session=SESSION, batch=batch(CODEX_CONVERSATION))
+        assert not recorded(factory_home)
+        invalid = await server.hooks.post(
+            HOOKS_PATH, headers={HOOK_TOKEN_HEADER: _token(session=SESSION, purpose="hooks")},
+            json={"hook_event_name": "PermissionRequest", "session_id": CODEX_CONVERSATION, "tool_input": {}, "tool_name": "Read"},
+        )
+        assert invalid.status_code == 422

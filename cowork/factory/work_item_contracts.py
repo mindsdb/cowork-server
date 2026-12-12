@@ -17,6 +17,9 @@ FLOW_AGENT_LABELS: dict[FlowAgent, str] = {
 #: The agents that write no code: each starts in a detached worktree, so its session has no branch.
 #: Mirrored as NO_CODE_FLOW_AGENTS in cowork's src/shared/factory-contract.ts.
 NO_CODE_AGENTS: frozenset[FlowAgent] = frozenset({"start_work", "answer", "pr_review", "coordinator"})
+#: The agents that write code on the work item's branch: every flow agent outside NO_CODE_AGENTS. Each plans
+#: before it builds. cowork's writesCode (src/shared/factory-worktree.ts) takes the same three.
+WRITERS: frozenset[FlowAgent] = frozenset({"build", "debug", "review"})
 #: The agents whose first start makes the work item's branch. cowork's
 #: CODE_FIRST_FLOW_AGENTS (src/shared/factory-contract.ts) holds the same two.
 CODE_FIRST_AGENTS: frozenset[FlowAgent] = frozenset({"build", "debug"})

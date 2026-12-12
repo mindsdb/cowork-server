@@ -10,7 +10,7 @@ from sqlmodel import Session, col, select
 from cowork.factory import handoffs, worktrees
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import settle_in_transaction
-from cowork.factory.ask_records import Ask, Handoff, Proposal, ask_from_row, proposal_of
+from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Proposal, ask_from_row, proposal_of
 from cowork.factory.contract import ASK_ID_MAX_CHARS
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
@@ -19,12 +19,13 @@ from cowork.factory.go_records import (
     codex_shell_line, engine_go_holds, record_go_in_transaction,
 )
 from cowork.factory.library_update import update_page_of
-from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactorySessionRecordRow
+from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
 )
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, WRITERS, FlowAgent, WorkItem
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, proposal_matches_checkouts
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -242,16 +243,29 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
     if handoff.kind == "plan":
-        # The sidecar opens a Plan ask for a Build plan with parts, and for any Codex · MindsHub writer's plan
-        # (cowork.factory.handoffs._engine_plan).
+        # A split Build plan, or either Codex harness's unsplit writer plan.
         if row.source != "sidecar" or not (
             handoff.flow_agent == "build" and row.parts
-            or row.harness == "codex_engine" and handoff.flow_agent in handoffs.PLAN_STEPS
+            or row.harness in CODEX_HARNESSES and handoff.flow_agent in handoffs.PLAN_STEPS
         ):
             raise _invalid_answer()
         approval = FactoryPlanAnswer.model_validate(body)
         if row.opened_seq != approval.opened_seq:
             raise AskError(status_code=409, body={"reason": "ask_reopened"})
+        if row.harness == "codex_tab":
+            assert row.session_id is not None
+            launch = active_launch_in_transaction(session=session, session_id=row.session_id)
+            current = handoffs.latest_writer_plan(session=session, item=item, session_id=row.session_id)
+            if (launch is None or launch.harness != "codex_tab" or launch.seq >= row.opened_seq
+                    or current is None or current.opened_seq != row.opened_seq):
+                raise AskError(status_code=409, body={"reason": "go_changed"})
+            tab = session.get(FactoryHostedTab, row.session_id)
+            if tab is not None and tab.launch_seq == launch.seq:
+                # A plan from another conversation is withdrawn when the tab moves
+                # (handoffs.withdraw_hosted_plan_on_conversation_change); this refuses one that is still open.
+                if row.conversation_id and row.conversation_id != tab.harness_session_id:
+                    raise AskError(status_code=409, body={"reason": "go_changed"})
+                tab.approved_plan_seq = row.opened_seq
         settle_in_transaction(session=session, row=row, decision=approval.decision, source="window", answered_in="inbox")
         return ask_from_row(row=row)
 
@@ -281,7 +295,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         case "sign_off", "send_back" if handoff.flow_agent == "start_work":
             next_agent = "start_work"
             redo_of = row.session_id
-        case "sign_off", "send_back" if handoff.flow_agent in ("build", "debug", "review"):
+        case "sign_off", "send_back" if handoff.flow_agent in WRITERS:
             next_agent = "debug" if item.work_kind == "debug" else "build"
             redo_of = _redo_predecessor(session=session, item=item, role=next_agent)
         case "ended", "rerun":

@@ -27,9 +27,9 @@ def store(measurement_store):
     return measurement_store
 
 
-def emit(store, event_kind, seconds, *, source="hook", **data):
+def emit(store, event_kind, seconds, *, source="hook", harness="claude_code", **data):
     event = EVENT.validate_python({
-        "user_id": "owner", "project_id": "project", "session_id": "tab", "harness": "claude_code",
+        "user_id": "owner", "project_id": "project", "session_id": "tab", "harness": harness,
         "source": source, "kind": event_kind, "at": when(seconds), "data": data,
     })
     append_event(db_uri=store.db_uri, event=event)
@@ -89,6 +89,26 @@ def test_only_turn_intersecting_reported_gap_is_incomplete(store):
     assert store.rows(sql="SELECT turn_index, complete FROM factory_turn_records ORDER BY turn_index") == [
         (0, 1), (1, 0), (2, 1),
     ]
+
+
+@pytest.mark.parametrize(("harness", "first_stop", "records"), [
+    ("codex_tab", None, [(1, 0), (2, 1)]),
+    ("codex_tab", 20, [(1, 1), (2, 1)]),
+    ("claude_code", None, [(2, 1)]),
+])
+def test_a_codex_tabs_next_prompt_ends_the_turn_whose_stop_never_came(store, harness, first_stop, records):
+    """A Codex tab runs one turn at a time, so its next prompt closes an earlier turn whose Stop was lost as
+    incomplete, at the prompt. A turn whose Stop came keeps its own complete record. A Claude Code turn can stay
+    open under a later one, as a queued prompt's does, so the later prompt closes nothing."""
+    emit(store, "turn.started", 0, harness=harness, turn_index=1, opened_by="user")
+    if first_stop is not None:
+        emit(store, "turn.ended", first_stop, harness=harness, turn_index=1, reason="stop")
+    emit(store, "turn.started", 30, harness=harness, turn_index=2, opened_by="user")
+    emit(store, "turn.ended", 40, harness=harness, turn_index=2, reason="stop")
+    assert store.rows(sql="SELECT turn_index, complete FROM factory_turn_records ORDER BY turn_index") == records
+    if harness == "codex_tab":
+        ((ended,),) = store.rows(sql="SELECT ended_at FROM factory_turn_records WHERE turn_index = 1")
+        assert datetime.fromisoformat(ended).replace(tzinfo=UTC) == when(first_stop or 30)
 
 
 def test_late_call_gets_only_previously_unassigned_time_even_when_the_worker_runs_late(store):
