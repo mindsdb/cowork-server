@@ -1074,7 +1074,7 @@ async def model_value_rejection(
 
         if provider_attr is not None and getattr(settings, provider_attr, None) != Provider.MINDS_CLOUD:
             return None
-        from cowork.common.settings.user_settings import inference_api_key_str
+        from cowork.common.settings.user_settings import inference_api_key_str, mindshub_url_configured
 
         # The key turns bill with, so validation answers for the billed organization.
         api_key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
@@ -1089,7 +1089,7 @@ async def model_value_rejection(
             listing = await fetch_org_model_catalog(
                 org_id=org_id, user_id=user_id, bearer_token=bearer_token
             )
-        elif api_key and settings.minds_url:
+        elif api_key and settings.minds_url and mindshub_url_configured(settings):
             listing = await fetch_minds_models(settings.minds_url, api_key, mindshub=True)
         else:
             return None
@@ -1432,11 +1432,11 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
 
     scope = scope if scope is not None else LOCAL_SCOPE
     s = SettingService(session, scope).load()
-    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 
     # The key turns bill with, so the stored map is the billed organization's.
     minds_key = inference_api_key_str(s, Provider.MINDS_CLOUD)
-    if not minds_key or not s.minds_url:
+    if not minds_key or not s.minds_url or not mindshub_url_configured(s):
         return False
     listing = await fetch_minds_models(s.minds_url, minds_key, mindshub=True)
     changed = persist_enabled_model_map(
@@ -1594,8 +1594,11 @@ def _probe_denial(*, response: httpx.Response) -> GatewayDenial | None:
         return None
 
 
-async def ping_provider(p: dict[str, Any]) -> ProviderPing:
-    """Ping a single provider and return its :class:`ProviderPing`."""
+async def ping_provider(p: dict[str, Any], *, minds_fallback_url: str | None = None) -> ProviderPing:
+    """Ping a single provider and return its :class:`ProviderPing`.
+
+    A minds-cloud card with no ``mindsUrl`` goes to ``minds_fallback_url``, the
+    default MindsHub host when it is None, and fails when it is ""."""
     ptype = p.get("type")
     key = (p.get("apiKey") or "").strip()
     timeout = httpx.Timeout(12.0)
@@ -1678,7 +1681,10 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
         if ptype == "minds-cloud":
             if not key:
                 return ProviderPing(status="fail", detail="missing API key")
-            base = (p.get("mindsUrl") or default_minds_api_host()).rstrip("/")
+            fallback = default_minds_api_host() if minds_fallback_url is None else minds_fallback_url
+            if not p.get("mindsUrl") and not fallback:
+                return ProviderPing(status="fail", detail="missing MindsHub URL: set MINDS_URL")
+            base = (p.get("mindsUrl") or fallback).rstrip("/")
             chat_url = minds_chat_base_url(base)
             # Probe with a UNIVERSALLY-CALLABLE model, never the configured/
             # default one. This is a connectivity + auth check for the provider,
@@ -1709,9 +1715,14 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
     return ProviderPing(status="fail", detail="unknown provider type")
 
 
-async def ping_providers(providers: list[dict[str, Any]]) -> ProviderPingResults:
+async def ping_providers(
+    providers: list[dict[str, Any]], *, minds_fallback_url: str | None = None
+) -> ProviderPingResults:
     """Ping multiple providers in parallel. Returns their results keyed by type."""
-    results = await asyncio.gather(*[ping_provider(p) for p in providers], return_exceptions=True)
+    results = await asyncio.gather(
+        *[ping_provider(p, minds_fallback_url=minds_fallback_url) for p in providers],
+        return_exceptions=True,
+    )
     statuses: dict[str, str] = {}
     details: dict[str, str] = {}
     denials: dict[str, GatewayDenial] = {}
@@ -1846,12 +1857,19 @@ async def validate_openai_compatible(api_key: str, base_url: str = "https://api.
 
 async def validate_provider(provider: str, api_key: str,
                             base_url: str | None = None,
-                            model: str | None = None) -> dict[str, Any]:
-    """Validate credentials for a given provider type."""
+                            model: str | None = None,
+                            *, minds_fallback_url: str | None = None) -> dict[str, Any]:
+    """Validate credentials for a given provider type.
+
+    ``minds`` with no ``base_url`` goes to ``minds_fallback_url``, the default
+    MindsHub host when it is None, and is refused when it is ""."""
     if provider == "anthropic":
         return await validate_anthropic(api_key, model or "claude-sonnet-4-6")
     if provider == "minds":
-        return await validate_minds(api_key, base_url or default_minds_api_host())
+        fallback = default_minds_api_host() if minds_fallback_url is None else minds_fallback_url
+        if not base_url and not fallback:
+            return {"ok": False, "error": "missing MindsHub URL: set MINDS_URL"}
+        return await validate_minds(api_key, base_url or fallback)
     if provider == "openai-compatible":
         resolved_base = base_url or "https://api.openai.com/v1"
         # A caller that omits the model against a MindsHub host gets the free

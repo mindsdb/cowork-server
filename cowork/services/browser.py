@@ -672,12 +672,13 @@ async def desktop_organization_off() -> bool:
     before each turn and on each status read. A desktop with no MindsHub
     credential (the person's own model key) has no organization and asks
     nothing. ``not_permitted`` doesn't apply here: ``browser.use`` governs
-    the web only. When MindsHub can't answer, the last answer stands."""
+    the web only. When MindsHub can't answer, the last answer stands.
+    A self-hosted server never asks MindsHub."""
     global _desktop_organization_off
     from cowork.services.mindshub_teams import fetch_mindshub_permissions
 
     credential = get_minds_credential()
-    if not credential:
+    if not credential or get_app_settings().deployment_kind == "self-hosted":
         _desktop_organization_off = False
         return False
     try:

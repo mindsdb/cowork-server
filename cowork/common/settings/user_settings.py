@@ -123,6 +123,15 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
 
 
+def mindshub_url_configured(settings: "UserSettings") -> bool:
+    """Whether ``minds_url`` may be used as a MindsHub fallback. A self-hosted
+    server uses it only when the operator set it (``MINDS_URL`` or a stored row),
+    never the default MindsHub host."""
+    if get_app_settings().deployment_kind != "self-hosted":
+        return True
+    return "minds_url" in settings.model_fields_set and bool(settings.minds_url.strip())
+
+
 def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
 
@@ -1484,6 +1493,9 @@ class UserSettings(Settings):
         # stored; else a fresh org resolves to the pod's ambient ANTHROPIC key.
         if p is Provider.MINDS_CLOUD and get_app_settings().tenancy_mode == "org":
             return True
+        # A self-hosted server always holds a MindsHub key, so the key alone is no opt-in.
+        if p is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return False
         # An openai-compatible endpoint's credential is its base URL — a local
         # model server usually wants no key at all, and the Settings UI lets one
         # be saved that way. Judged keyless, the resolver below walks straight
@@ -1530,6 +1542,9 @@ class UserSettings(Settings):
         ):
             if self._has_key(p):
                 return p
+        # Unkeyed, MindsHub would still run on the default host; the local default fails closed instead.
+        if preferred is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return _default_provider()
         return preferred
 
     @property
@@ -1720,7 +1735,9 @@ class UserSettings(Settings):
         needs_base = oc in (p, self.resolved_coding_provider)
         has_base = bool(self.openai_base_url) if needs_base else True
         label = p.label
-        if not has_key:
+        if not has_key and self.planning_provider is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            error = "Set MINDS_URL to use MindsHub, or configure another provider."
+        elif not has_key:
             error = f"Configure an API key for {label}."
         elif not planning_model:
             error = f"Select a model for {label}."

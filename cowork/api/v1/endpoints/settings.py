@@ -72,12 +72,14 @@ from cowork.common.settings.app_settings import (
     RECOMMENDED_MODELS,
     RECOMMENDED_PAIR,
     default_minds_api_host,
+    get_app_settings,
 )
 from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
     inference_api_key_str,
     minds_role_start_models,
+    mindshub_url_configured,
     provider_api_key_str,
     setting_is_org_scoped,
 )
@@ -620,6 +622,15 @@ def _origin(url: object) -> str:
     return f"{parts.scheme.lower()}://{hostname}{suffix}"
 
 
+def _minds_fallback_url(settings: UserSettings) -> str | None:
+    """Where a minds-cloud probe with no URL goes: None keeps the default
+    MindsHub host. A self-hosted server uses only the ``minds_url`` its
+    operator set, and "" refuses when there is none."""
+    if get_app_settings().deployment_kind != "self-hosted":
+        return None
+    return settings.minds_url.strip() if mindshub_url_configured(settings) else ""
+
+
 def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     """Every ping target this deployment has actually stored for ``ptype``.
 
@@ -628,7 +639,13 @@ def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     hold several. The scalar ``openai_base_url``/``minds_url`` settings are
     included too, since a config written before the cards existed only has
     those.
+
+    On a self-hosted server minds-cloud has only the ``minds_url`` its operator
+    set: the renderer stores a card naming the default host there, which the
+    operator never chose.
     """
+    if ptype == "minds-cloud" and (fallback := _minds_fallback_url(settings)) is not None:
+        return {_origin(fallback)} - {""}
     origins = set()
     try:
         cards = json.loads(settings.providers_json or "[]")
@@ -697,6 +714,7 @@ async def test_providers(
     still subscript the result by its wire keys.
     """
     s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+    minds_fallback_url = _minds_fallback_url(s)
 
     if body and body.providers is not None:
         providers = list(body.providers)
@@ -707,7 +725,7 @@ async def test_providers(
             providers.append(ProviderProbeCard(type="anthropic", api_key=""))
         if s.openai_api_key is not None:
             providers.append(ProviderProbeCard(type="openai", api_key=""))
-        if s.minds_api_key is not None:
+        if s.minds_api_key is not None and minds_fallback_url != "":
             providers.append(ProviderProbeCard(type="minds-cloud", api_key="", minds_url=s.minds_url))
 
     pingable: list[ProviderProbeCard] = []
@@ -738,7 +756,9 @@ async def test_providers(
         pingable.append(card)
 
     # ping_provider still reads the card's wire keys from a plain dict.
-    results = await ping_providers([card.model_dump(by_alias=True) for card in pingable])
+    results = await ping_providers(
+        [card.model_dump(by_alias=True) for card in pingable], minds_fallback_url=minds_fallback_url
+    )
     statuses, details = results.statuses, results.details
     for ptype, reason in refused.items():
         # setdefault, not update: ping_providers keys by type, so two cards of
@@ -768,7 +788,9 @@ def _foreign_ping_url_field(settings: UserSettings, provider: ProviderProbeCard)
     sends working: ``ping_provider`` then sends a minds-cloud probe to the
     vendor host, and answers ``missing base URL`` for an openai-compatible one
     rather than reaching for the stored value. A URL that is present but names
-    no host is refused, since there is nothing to compare.
+    no host is refused, since there is nothing to compare. On a self-hosted
+    server a minds-cloud key has one host, the operator's ``minds_url``
+    (``_minds_fallback_url``): an omitted URL goes there, or is refused without it.
     """
     ptype = provider.type.replace("_", "-")
     field = _BODY_SUPPLIED_URL_FIELD.get(ptype)
@@ -847,16 +869,22 @@ class _ValidateProviderBody(CamelRequest):
     model: Optional[str] = None
 
 
-# AuthenticatedInOrgMode, not OpenByDesign: it is true that this reads no
-# stored value, but that answers the wrong question. The route makes the
+# AuthenticatedInOrgMode, not OpenByDesign: it reads no stored value beyond a
+# self-hosted server's `minds_url`, but that answers the wrong question. The route makes the
 # server issue a request to a caller-supplied base_url with a caller-supplied
 # Authorization header and returns the upstream status, so from inside an org
 # pod an anonymous caller could use it to probe cluster-internal addresses
 # they cannot reach directly. OpenByDesign's bar is "would this be a problem
 # with no layer in front of it", and this would.
 @router.post("/validate-provider", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def validate_provider_endpoint(body: _ValidateProviderBody):
-    return await validate_provider_svc(body.provider, body.api_key, body.base_url, body.model)
+async def validate_provider_endpoint(body: _ValidateProviderBody, scope: ScopeDep):
+    minds_fallback_url = None
+    if body.provider == "minds" and not body.base_url and get_app_settings().deployment_kind == "self-hosted":
+        s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+        minds_fallback_url = _minds_fallback_url(s)
+    return await validate_provider_svc(
+        body.provider, body.api_key, body.base_url, body.model, minds_fallback_url=minds_fallback_url
+    )
 
 
 def _fill_missing(target: dict, extra: dict, *, skip: Optional[set[str]] = None) -> None:
@@ -1000,7 +1028,7 @@ async def recommended_models(
                 org_id=scope.org_id, user_id=scope.user_id, bearer_token=token,
                 refresh=refresh,
             )
-    elif (minds_key := inference_api_key_str(s, Provider.MINDS_CLOUD)) and s.minds_url:
+    elif (minds_key := inference_api_key_str(s, Provider.MINDS_CLOUD)) and s.minds_url and mindshub_url_configured(s):
         # Desktop / BYOK: the key turns bill with (the pinned turn key on a
         # desktop), so the listing answers for the organization being billed.
         listing = await fetch_minds_models(s.minds_url, minds_key, force_refresh=refresh, mindshub=True)

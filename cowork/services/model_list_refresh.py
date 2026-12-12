@@ -20,6 +20,7 @@ import time
 from functools import partial
 from uuid import uuid4
 
+from cowork.common.settings.user_settings import mindshub_url_configured
 from cowork.db.scoped import ScopedSession, TenantScope, unsafe_unscoped_session
 from cowork.services.providers import (
     MindsModelListing,
@@ -111,7 +112,7 @@ async def _refresh(scope: TenantScope) -> None:
     # Org mode always runs on MindsHub (UserSettings._resolve_provider).
     if scope.org_mode:
         listing = await _org_listing(scope, workspace_id=prior.hub_workspace_id or None)
-    elif prior.minds_api_key is not None and prior.minds_url:
+    elif prior.minds_api_key is not None and prior.minds_url and mindshub_url_configured(prior):
         listing = await fetch_minds_models(
             prior.minds_url, prior.minds_api_key.get_secret_value(), force_refresh=True, mindshub=True,
         )

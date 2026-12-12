@@ -124,9 +124,10 @@ from cowork.coding.workspace_models import (
     WorkspaceResourcePage,
     WorkspaceSearchPage,
 )
-from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
+from cowork.services.mindshub_zdr import self_hosted_skips_zdr
 from cowork.services.providers import cached_minds_models
 from cowork.services.settings import SettingService
 from cowork.services.skills import CodeSkillService
@@ -179,9 +180,13 @@ def _settings(session: Session, scope: TenantScope):
 
 
 def _credentials(settings) -> EngineCredentials:
+    # A self-hosted server without MINDS_URL gives Code mode no MindsHub key or URL, as it does the agent.
+    if not mindshub_url_configured(settings):
+        return EngineCredentials(minds_url="", minds_api_key="")
     return EngineCredentials(
         minds_url=settings.minds_url,
         minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        reads_zdr=not self_hosted_skips_zdr(settings),
     )
 
 

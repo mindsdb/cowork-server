@@ -28,7 +28,7 @@ from cowork.coding.runtime_protocol import (
     RuntimeLeaseRequest,
 )
 from cowork.coding.service import get_coding_service
-from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session as get_db_session
 from cowork.services.settings import SettingService
@@ -293,8 +293,12 @@ async def runtime_inference_proxy(
     except RuntimeAuthenticationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     settings = SettingService(session, scope).load()
-    credentials = EngineCredentials(
-        minds_url=settings.minds_url,
-        minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
-    )
+    if not mindshub_url_configured(settings):
+        # A self-hosted server without MINDS_URL: the proxy refuses rather than reach MindsHub.
+        credentials = EngineCredentials(minds_url="", minds_api_key="")
+    else:
+        credentials = EngineCredentials(
+            minds_url=settings.minds_url,
+            minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        )
     return await proxy_inference(request, path, credentials)

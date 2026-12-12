@@ -126,6 +126,9 @@ def get_inference_credential() -> str | None:
 
 def missing_minds_key_message() -> str:
     """Why a MindsHub call has no key: signed out, or a pinned desktop whose turn key couldn't be minted."""
+    if get_app_settings().deployment_kind == "self-hosted":
+        # Its MINDS_API_KEY is always set: MindsHub stays off until the operator sets MINDS_URL.
+        return "MindsHub is not connected. Set MINDS_URL on this server to use MindsHub."
     if get_organization() and get_minds_credential():
         return "The MindsHub credential for this organization is not available. Reconnect and try again."
     return "MindsHub is not connected. Sign in or configure a MindsHub API key first."

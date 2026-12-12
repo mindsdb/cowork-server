@@ -7,7 +7,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import cowork.services.comments_proxy as cp
+from cowork.common.settings.app_settings import default_minds_url, get_app_settings
+from cowork.common.settings.user_settings import UserSettings
 from cowork.server import app
+from _self_hosted import enable_self_hosted
 
 client = TestClient(app)
 BASE = "https://api.staging.mindshub.ai/v1"
@@ -243,3 +246,55 @@ def test_upstream_url_percent_encodes_segments():
     # A '?' inside a segment must not open a query string on the upstream.
     url = cp._upstream_url(BASE, "alice", "rep123", "th?x", "")
     assert url == f"{BASE}/artifact-comments/alice/rep123/th%3Fx"
+
+
+# --- a self-hosted server with no MindsHub URL ------------------------------
+
+
+@pytest.fixture()
+def real_resolver(monkeypatch):
+    monkeypatch.setattr(cp, "resolve_inference_endpoint", _resolve_inference_endpoint)
+    monkeypatch.delenv("MINDS_URL", raising=False)
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    get_app_settings.cache_clear()
+    resp = httpx.Response(200, json={"threads": []}, headers={"content-type": "application/json"})
+    fake = _FakeClient(response=resp)
+    monkeypatch.setattr(cp, "get_proxy_client", lambda: fake)
+    yield fake
+    get_app_settings.cache_clear()
+
+
+def _self_hosted(monkeypatch, **settings):
+    enable_self_hosted(monkeypatch)
+    get_app_settings.cache_clear()
+    monkeypatch.setattr(cp, "get_user_settings", lambda: UserSettings(minds_api_key="mdb_legacy", **settings))
+
+
+def test_self_hosted_with_no_minds_url_refuses_and_sends_nothing(monkeypatch, real_resolver):
+    _self_hosted(monkeypatch)
+    r = client.get("/api/v1/artifact-comments/alice/rep123/threads")
+    assert r.status_code == 503
+    assert real_resolver.calls == {}
+
+
+def test_self_hosted_with_minds_url_forwards_there(monkeypatch, real_resolver):
+    monkeypatch.setenv("MINDS_URL", "https://hub.example.com")
+    _self_hosted(monkeypatch)
+    r = client.get("/api/v1/artifact-comments/alice/rep123/threads")
+    assert r.status_code == 200
+    assert real_resolver.calls["rest"]["url"] == "https://hub.example.com/v1/artifact-comments/alice/rep123/threads"
+
+
+def test_self_hosted_with_a_mindshub_openai_base_url_forwards_there(monkeypatch, real_resolver):
+    _self_hosted(monkeypatch, openai_base_url="https://api.staging.mindshub.ai/v1")
+    r = client.get("/api/v1/artifact-comments/alice/rep123/threads")
+    assert r.status_code == 200
+    assert real_resolver.calls["rest"]["url"].startswith("https://api.staging.mindshub.ai/v1/")
+
+
+def test_desktop_with_no_minds_url_still_forwards_to_the_default(monkeypatch, real_resolver):
+    monkeypatch.setattr(cp, "get_user_settings", lambda: UserSettings(minds_api_key="mdb_legacy"))
+    r = client.get("/api/v1/artifact-comments/alice/rep123/threads")
+    assert r.status_code == 200
+    assert real_resolver.calls["rest"]["url"].startswith(default_minds_url())

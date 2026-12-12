@@ -280,7 +280,10 @@ def hub_credential_for(request: Request | None, *, org_mode: bool, org_id: str |
     ``X-MindsHub-Authorization``, which may name another org of the caller's
     than the one the request is scoped to. Local server: that header, which
     the desktop app sends with its hub calls (``mindshub_credential``); this
-    server's own ``Authorization`` is never forwarded. Empty without one."""
+    server's own ``Authorization`` is never forwarded. Empty without one,
+    and always empty on a self-hosted server, which forwards nothing to MindsHub."""
+    if get_app_settings().deployment_kind == "self-hosted":
+        return ""
     if org_mode:
         return caller_bearer(request) if org_id else ""
     return mindshub_credential(request)
@@ -360,8 +363,10 @@ def mindshub_credential(request: Request | None) -> str:
     origin so it can't leak elsewhere" is supposed to prevent. Empty is the right
     answer instead: the caller has no MindsHub credential, and the surfaces this
     feeds are all fail-closed.
+
+    A self-hosted server forwards no credential to MindsHub: always empty there.
     """
-    if request is None:
+    if request is None or get_app_settings().deployment_kind == "self-hosted":
         return ""
     explicit = request.headers.get(HEADER_HUB_CREDENTIAL, "")
     if explicit.lower().startswith("bearer "):

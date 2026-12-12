@@ -28,7 +28,12 @@ from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import Provider, current_settings_scope, effective_turn_limits
+from cowork.common.settings.user_settings import (
+    Provider,
+    current_settings_scope,
+    effective_turn_limits,
+    mindshub_url_configured,
+)
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
@@ -306,6 +311,12 @@ def _apply_user_credentials(anton_settings, user) -> None:
         db_val = getattr(user, attr, None)
         if db_val:
             setattr(anton_settings, attr, db_val)
+
+    # A self-hosted server without MINDS_URL gives anton no MindsHub key or URL: its mandatory
+    # MINDS_API_KEY and anton's own default host are no opt-in.
+    if not mindshub_url_configured(user):
+        anton_settings.minds_api_key = None
+        anton_settings.minds_url = ""
 
     # Routing & summarization role → anton's router_* fields. The LLM
     # client is actually built by build_llm_client (which reads the
