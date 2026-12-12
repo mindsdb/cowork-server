@@ -314,13 +314,17 @@ def test_look_for_new_files_lists_only_the_new_ones(folder_api, factory_home, fa
     _put(folder=notes, path="one.md", body=b"# One\n")
     assert _save(folder_api, project_id=factory_work_item_project, folder=notes).json()["listed"] == 1
     _put(folder=notes, path="later/two.md", body=b"# Two\n")
-    # Another spelling of a listed file is the same file on APFS.
+    # Another spelling of a listed file is the same file on a volume that folds case, as APFS does by default. A
+    # volume that tells case apart, as ext4 does, opens it as another file, as after any rename.
     (notes / "one.md").rename(notes / "ONE.md")
+    folds_case = (notes / "one.md").exists()
 
     response = _look(folder_api, project_id=factory_work_item_project)
 
-    assert (response.status_code, response.json()["listed"]) == (200, 1)
-    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == ["later/two.md", "one.md"]
+    assert (response.status_code, response.json()["listed"]) == (200, 1 if folds_case else 2)
+    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == (
+        ["later/two.md", "one.md"] if folds_case else ["ONE.md", "later/two.md", "one.md"]
+    )
 
 
 def test_a_saved_folder_that_is_gone_refuses_a_listing(folder_api, factory_home, factory_work_item_project, notes):

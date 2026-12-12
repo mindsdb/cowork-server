@@ -863,7 +863,9 @@ def _a_case_only_rename_of_the_folder(scene: Scene) -> Pick:
 
 def _a_case_only_rename_of_a_note(scene: Scene) -> Pick:
     (scene.notes / "people" / "Sam.md").rename(scene.notes / "people" / "sam.md")
-    # The page keeps its path's key, so no second page lists.
+    # On a volume that folds case, as APFS does by default, the page keeps its path's key, so no second page lists.
+    # One that tells case apart lists the new spelling, as after any rename, which the table's folded keys count as
+    # the same row (test_library_folder_volume_names.py covers that volume).
     return Pick(folder=scene.notes, listed=tuple(NOTES))
 
 

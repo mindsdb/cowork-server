@@ -436,8 +436,9 @@ def test_the_library_folder_rollback_marks_each_page_cowork_made_in_an_own_folde
         with engine.begin() as connection:
             run = connection.exec_driver_sql
             run(
-                "INSERT INTO factory_project_library_folders (project_id, owner_user_id, folder, saved_at) "
-                "VALUES (?, 'owner', '/notes', '2026-12-04')", (UUID(factory_work_item_project).hex,),
+                "INSERT INTO factory_project_library_folders (project_id, owner_user_id, folder, saved_at, "
+                "folds_case, folds_normalization) VALUES (?, 'owner', '/notes', '2026-12-04', 1, 1)",
+                (UUID(factory_work_item_project).hex,),
             )
             for row in (page("pg_moved", factory_work_item_project), page("pg_store", "another-project")):
                 run(

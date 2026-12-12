@@ -38,6 +38,7 @@ from cowork.factory.library_contracts import (
     DELETABLE_KINDS,
     PAGE_KINDS,
     LibraryPage,
+    NameFolding,
     PageActor,
     PageDetail,
     PageFileState,
@@ -47,7 +48,6 @@ from cowork.factory.library_contracts import (
     PageWriteResult,
     description_markdown,
     initial_path,
-    path_key,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_section import read_needs_your_word, with_answer
@@ -125,10 +125,13 @@ def _original_request(*, asked: str | None) -> str | None:
 def _new_page(
     *, owner_user_id: str, project_id: str, work_item_id: str | None, title: str, kind: str, at: datetime,
     writer_session_id: str | None = None, writer_flow_agent: FlowAgent | None = None, path: str | None = None,
-    file_origin: PageFileOrigin = "cowork",
+    file_origin: PageFileOrigin = "cowork", names: NameFolding = NameFolding(),
 ) -> LibraryPageRow:
     """A new page row, not yet added. Its path is ``path``, else the one
-    ``initial_path`` makes from the title, the day and the new page id."""
+    ``initial_path`` makes from the title, the day and the new page id, and
+    its key is the path under ``names``, its Library folder's rule. A path
+    ``initial_path`` makes is lowercase ASCII, which every rule keys as
+    itself, so a page Cowork names needs no folder's rule."""
     if not is_child_name(project_id):
         raise LibraryError("invalid_argument")
     page_id = f"pg_{uuid4().hex}"
@@ -136,7 +139,7 @@ def _new_page(
         path = initial_path(title=title, kind=kind, day=at.date(), page_id=page_id)
     return LibraryPageRow(
         page_id=page_id, owner_user_id=owner_user_id, project_id=project_id, kind=kind, title=title,
-        path=path, path_key=path_key(path=path), file_origin=file_origin, writer_session_id=writer_session_id,
+        path=path, path_key=names.key(path=path), file_origin=file_origin, writer_session_id=writer_session_id,
         writer_flow_agent=writer_flow_agent, work_item_id=work_item_id, head_version=0, pending_version=None,
         created_at=at, updated_at=at,
     )
@@ -2045,9 +2048,14 @@ def list_folder_file_in_transaction(
     folder can't hold (``folder_page_location``) and a path or title that
     isn't valid Unicode; ``page_file_too_large`` and ``page_file_not_text``
     for a body no version keeps; and ``page_path_taken``, naming the path,
-    when a page of the project, one in the Trash too, has the path's key
-    (``path_key``), or a purged listed page left the file unlisted
-    (``record_unlisted_file_in_transaction``).
+    when a page of the project, one in the Trash too, has the path's key,
+    or a purged listed page left the file unlisted
+    (``record_unlisted_file_in_transaction``). The key is the path under the
+    rule the folder's Save learned from its volume (``NameFolding.of``), so
+    two names the volume opens as two files are two pages, as ``Both.md``
+    and ``both.md`` are on a case-sensitive volume, and two spellings it
+    opens as one file are one page where they differ only in the case or
+    the normalization the key folds (``NameFolding.key``).
     """
     if kind not in PAGE_KINDS:
         raise LibraryError("invalid_argument", kinds=list(PAGE_KINDS))
@@ -2068,7 +2076,8 @@ def list_folder_file_in_transaction(
         raise LibraryError("page_file_too_large", max_bytes=LIBRARY_MAX_BODY_BYTES)
     if not _is_text(body=body):
         raise LibraryError("page_file_not_text")
-    key = path_key(path=path)
+    names = NameFolding.of(folder)
+    key = names.key(path=path)
     taken = session.exec(select(LibraryPageRow.page_id).where(
         LibraryPageRow.project_id == project_id, LibraryPageRow.path_key == key,
     ).limit(1)).first()
@@ -2079,7 +2088,7 @@ def list_folder_file_in_transaction(
         raise LibraryError("page_path_taken", path=path)
     page = _new_page(
         owner_user_id=owner_user_id, project_id=project_id, work_item_id=None, title=title, kind=kind, at=changed_at,
-        path=path, file_origin="folder",
+        path=path, file_origin="folder", names=names,
     )
     _save_version(
         session=session, page=page, body=body, actor=PageActor(kind="external", id=None), base_version=None,

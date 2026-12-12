@@ -1119,6 +1119,11 @@ class FactoryProjectLibraryFolder(FactoryModel, table=True):
     over_limit: LibraryFolderLimit | None = Field(default=None, sa_type=sa.String)  # type: ignore[call-overload]
     #: When a listing of the folder last ended.
     listed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: Whether the folder's volume opens a name in another case as the same
+    #: file, as the Save found it (``cowork.factory.library_contracts.NameFolding``).
+    folds_case: bool = True
+    #: Whether the folder's volume opens a name in NFC and in NFD as the same file, as the Save found it.
+    folds_normalization: bool = True
 
 
 #: Where a page's file came from. ``cowork``: Cowork wrote it. ``folder``: a
@@ -1147,7 +1152,16 @@ class LibraryPageRow(FactoryModel, table=True):
     title: str
     #: The file's path in the project's Library folder, in the spelling the file has on disk.
     path: str
-    #: ``cowork.factory.library_contracts.path_key`` of ``path``, the key two spellings of one file share on APFS.
+    #: ``path`` under the rule of the project's Library folder's volume
+    #: (``cowork.factory.library_contracts.NameFolding.key``): where the
+    #: volume folds normalization, each character composed in place with the
+    #: one before it wherever Unicode 3.2 composes the two, so a name in NFC
+    #: and in NFD share a key in any script; where it folds case, each ASCII
+    #: letter and each Latin-1 letter from À to Þ, but ×, of that in
+    #: lowercase. So two files never share a key. One file can answer to two
+    #: keys, as on APFS to marks in another order, to Č and č, or to the
+    #: Kelvin sign and K, so a rename between them outside Cowork lists the
+    #: file again as a new page.
     path_key: str
     file_origin: PageFileOrigin = Field(  # type: ignore[call-overload]
         default="cowork", sa_type=sa.String, sa_column_kwargs={"server_default": "cowork"},
@@ -1187,7 +1201,7 @@ class LibraryUnlistedFile(FactoryModel, table=True):
     __tablename__ = "library_unlisted_files"
 
     project_id: str = Field(primary_key=True)
-    #: ``cowork.factory.library_contracts.path_key`` of ``path``.
+    #: The key the page had: ``path`` under its Library folder's rule (``NameFolding.key``).
     path_key: str = Field(primary_key=True)
     path: str
     unlisted_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]

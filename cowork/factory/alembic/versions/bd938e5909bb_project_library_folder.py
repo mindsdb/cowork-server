@@ -1,7 +1,7 @@
-"""Let a Project name its own Library folder, mark where each page's file came
-from, key each page's path as APFS compares names, name the hidden file a
-purge moves a page's file to, and remember the files whose listed page was
-purged."""
+"""Let a Project name its own Library folder and remember how its volume
+compares names, mark where each page's file came from, key each page's path
+as its volume compares names, name the hidden file a purge moves a page's
+file to, and remember the files whose listed page was purged."""
 
 import errno
 import os
@@ -28,7 +28,9 @@ depends_on = None
 def _path_key(*, path: str) -> str:
     """``cowork.factory.library_contracts.path_key`` as this revision ships
     it, kept here so the backfill stays the same when a later build changes
-    the module."""
+    the module. Every page's path before this revision is the lowercase
+    ASCII path ``initial_path`` makes, which this key and every volume's
+    page key (``NameFolding.key``) keep as it is."""
     return "/".join(
         unicodedata.normalize("NFC", unicodedata.normalize("NFD", part).casefold()) for part in path.split("/")
     )
@@ -49,6 +51,8 @@ def upgrade() -> None:
         sa.Column("over_limit_at", sa.DateTime(timezone=True)),
         sa.Column("over_limit", sa.String()),
         sa.Column("listed_at", sa.DateTime(timezone=True)),
+        sa.Column("folds_case", sa.Boolean(), nullable=False),
+        sa.Column("folds_normalization", sa.Boolean(), nullable=False),
     )
     op.add_column(
         "library_pages", sa.Column("file_origin", sa.String(), nullable=False, server_default="cowork"),

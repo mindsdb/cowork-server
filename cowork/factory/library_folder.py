@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import threading
+import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -27,7 +28,15 @@ from uuid import UUID, uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlmodel import Session, col, select
 
-from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_open, dir_scandir, dir_unlink, open_pinned_child
+from cowork.common.paths import (
+    O_NOFOLLOW,
+    PinnedDir,
+    dir_lstat,
+    dir_open,
+    dir_scandir,
+    dir_unlink,
+    open_pinned_child,
+)
 from cowork.common.private_stores import app_data_roots
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
@@ -53,7 +62,7 @@ from cowork.factory.library import (
     list_folder_file_in_transaction,
     store_library_folder,
 )
-from cowork.factory.library_contracts import PageKind, created_page_id, path_key
+from cowork.factory.library_contracts import NameFolding, PageKind, created_page_id, path_key
 from cowork.factory.library_watcher import refresh_watch_targets
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile
 from cowork.factory.notifier import notifier_for
@@ -232,7 +241,9 @@ class FolderWalk:
 
     #: The Markdown files a page may hold (``folder_page_location``), sorted by path.
     files: list[FolderFile] = field(default_factory=list)
-    #: The ``path_key`` of every Markdown file counted.
+    #: The ``path_key`` of every Markdown file counted. A Save counts the
+    #: copies it adds by them before it learns the folder's rule, which
+    #: matters only for a file a Cowork page's path names in another case.
     keys: set[str] = field(default_factory=set)
     #: The Markdown files counted, up to ``LIBRARY_FOLDER_FILE_LIMIT`` + 1.
     markdown_files: int = 0
@@ -536,16 +547,29 @@ def _picked_folder(*, picked: str) -> Path:
     return Path(os.path.realpath(path.parent)) / path.name
 
 
+def _one_folder(*, left: Path, right: Path) -> bool:
+    """Whether two spellings ``folder_key`` takes as one folder open one
+    folder, which two names in different case don't on a case-sensitive
+    volume. A spelling that no longer opens counts as that folder, as its
+    key does, such as the saved spelling of a folder renamed in case only."""
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return True
+
+
 def _saved_setting(*, session: Session, project_id: UUID, folder: Path) -> ProjectLibraryFolder | None:
     """The project's setting when it already has ``folder`` as its Library
     folder, compared by ``folder_key`` as the overlaps compare folders, so
-    another spelling of the same folder counts. None while the project has
-    no folder of its own. Refuses ``library_folder_already_set`` when it has
-    another folder, which a Save can't change or clear."""
+    another spelling of the same folder counts, while the volume opens the
+    two spellings as one folder (``_one_folder``). None while the project
+    has no folder of its own. Refuses ``library_folder_already_set`` when it
+    has another folder, which a Save can't change or clear."""
     row = session.get(FactoryProjectLibraryFolder, project_id)
     if row is None:
         return None
-    if folder_key(folder=folder) != folder_key(folder=Path(row.folder)):
+    saved = Path(row.folder)
+    if folder_key(folder=folder) != folder_key(folder=saved) or not _one_folder(left=folder, right=saved):
         raise LibraryFolderError(code="library_folder_already_set")
     return _answer(project_id=project_id, row=row)
 
@@ -620,17 +644,62 @@ def _refuse_too_large(*, walk: FolderWalk, page_keys: Iterable[str]) -> None:
         raise LibraryFolderError(code="library_folder_too_large", limit=LIBRARY_FOLDER_FILE_LIMIT)
 
 
-def _refuse_unwritable(*, folder: Path) -> None:
+def _opens(*, pinned: PinnedDir, name: str) -> bool:
+    """Whether the volume finds an entry named ``name`` in ``pinned``. Only
+    ENOENT reads as no: a spelling the volume can't even look up holds no
+    file of its own, so it counts as folded."""
+    try:
+        dir_lstat(pinned, name)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _volume_names(*, pinned: PinnedDir, name: str) -> NameFolding:
+    """How the folder's volume compares names, asked of the volume itself,
+    since a Mac can hold a case-sensitive APFS volume and a Linux machine a
+    case-folding one: whether it finds ``name``, the write check's new file,
+    whose name is lowercase with a random part, under that name in
+    capitals, and whether it finds a second new file, named with an accent
+    in NFC, under that name in capitals and under its NFD spelling. No other
+    spelling names a file of its own, so a volume that finds it opens the new
+    file by it. The rule folds case only where the volume finds both names
+    in capitals, since the key folds the case of Latin-1's accented letters
+    too (``NameFolding.key``), which Linux's vfat with ``utf8`` keeps apart
+    while it folds ASCII's. A volume that refuses the accented name holds no
+    name with an accent or in NFD, so its rule folds normalization, which no
+    name it holds can tell apart, and case as its ASCII name answers."""
+    case = _opens(pinned=pinned, name=name.upper())
+    accented = unicodedata.normalize("NFC", f"{name}-\u00e9")
+    try:
+        os.close(dir_open(pinned, accented, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
+    except OSError:
+        return NameFolding(case=case)
+    try:
+        case = case and _opens(pinned=pinned, name=accented.upper())
+        normalization = _opens(pinned=pinned, name=unicodedata.normalize("NFD", accented))
+    finally:
+        dir_unlink(pinned, accented)
+    return NameFolding(case=case, normalization=normalization)
+
+
+def _write_check(*, folder: Path) -> NameFolding:
     """Refuse ``library_folder_unwritable`` for a folder Cowork may not add a
     file to, such as a read-only folder or one on a read-only volume, since
-    every page Cowork makes for the project is written there. The check
-    makes an empty file with a hidden name in the folder, opened following
-    no link, and removes it at once."""
+    every page Cowork makes for the project is written there, and answer how
+    the folder's volume compares names (``_volume_names``). The check makes
+    an empty file with a hidden name in the folder, opened following no
+    link, and removes it at once."""
     name = f".cowork-write-check-{uuid4().hex}"
     try:
         with _page_folder(folder=_own_folder(folder=folder), create=False) as pinned:
             os.close(dir_open(pinned, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
-            dir_unlink(pinned, name)
+            try:
+                return _volume_names(pinned=pinned, name=name)
+            finally:
+                dir_unlink(pinned, name)
     except OSError as error:
         refusal = _folder_refusal(error=error, writing=True)
         if refusal is None:
@@ -667,7 +736,8 @@ def save_library_folder(
     ``library_folder_file_exists``. The walk runs before the write, with no
     lock held; the write checks the setting, the overlaps and the folder's
     own path again under the writer lock, checks that Cowork may add a file
-    to the folder (``_refuse_unwritable``), then saves the folder's row and
+    to the folder and learns how its volume compares names
+    (``_write_check``), then saves the folder's row with that rule and
     copies each earlier page's head into the folder
     (``copy_pages_into_folder_in_transaction``), after it keeps any edit in
     the page's file in the store as a version, in the same transaction, so a
@@ -703,9 +773,10 @@ def save_library_folder(
             # check: the write check and the copy then write nothing.
             if _picked_folder(picked=str(folder)) != folder:
                 raise LibraryFolderError(code="library_folder_not_found")
-            _refuse_unwritable(folder=folder)
+            names = _write_check(folder=folder)
             session.add(FactoryProjectLibraryFolder(
                 project_id=project_id, owner_user_id=owner_user_id, folder=str(folder), saved_at=at,
+                folds_case=names.case, folds_normalization=names.normalization,
             ))
             session.flush()
             try:
@@ -769,11 +840,11 @@ def _listing(*, db_uri: str, project_id: UUID, listed: int) -> ProjectLibraryFol
 class _Known(NamedTuple):
     """What the store already holds for a listing's files."""
 
-    #: The ``path_key`` of each page of the project, those in the Trash
-    #: included, and of each file a purge left unlisted.
+    #: The key of each page of the project, those in the Trash included, and
+    #: of each file a purge left unlisted, under the folder's rule.
     project_keys: set[str]
-    #: The ``path_key`` of every page in the store, for the files the walk
-    #: found in Cowork's own file name pattern.
+    #: The key of every page in the store, for the files the walk found in
+    #: Cowork's own file name pattern.
     created_keys: set[str]
 
 
@@ -787,13 +858,17 @@ def _chunks[T](items: list[T], size: int) -> Iterator[list[T]]:
         yield items[start:start + size]
 
 
-def _cowork_named(*, key: str) -> bool:
-    """Whether a file's ``path_key`` is in Cowork's own file name pattern
-    (``created_page_id``). The pattern is matched on the key, since APFS
-    opens ``Findings/...-pg_<id>.md``, the spelling a walk reports in a
-    user's ``Findings/`` folder, as the ``findings/`` file Cowork wrote;
-    every part of the pattern is lowercase ASCII, which the key keeps."""
-    return created_page_id(path=key) is not None
+def _created_key(*, path: str) -> str | None:
+    """A file's ``path_key`` when it is in Cowork's own file name pattern
+    (``created_page_id``), else None. The pattern is matched on that key,
+    folded in case and normalization on every volume, since Cowork writes
+    its own files in lowercase and APFS puts one in a person's ``Findings/``
+    folder in that folder's spelling, which a git checkout or a sync carries
+    to a volume that tells case apart. Every part of the pattern is lowercase
+    ASCII, which the key keeps, and which a page Cowork names has as its key
+    under every rule."""
+    key = path_key(path=path)
+    return key if created_page_id(path=key) is not None else None
 
 
 def _known(*, session: Session, project_id: UUID, walk: FolderWalk) -> _Known:
@@ -802,7 +877,7 @@ def _known(*, session: Session, project_id: UUID, walk: FolderWalk) -> _Known:
     project_keys.update(session.exec(
         select(LibraryUnlistedFile.path_key).where(LibraryUnlistedFile.project_id == project)
     ))
-    created = [key for key in (path_key(path=file.path) for file in walk.files) if _cowork_named(key=key)]
+    created = [key for key in (_created_key(path=file.path) for file in walk.files) if key is not None]
     created_keys: set[str] = set()
     for chunk in _chunks(created, _LOOKUP_CHUNK):
         created_keys.update(session.exec(
@@ -811,17 +886,23 @@ def _known(*, session: Session, project_id: UUID, walk: FolderWalk) -> _Known:
     return _Known(project_keys=project_keys, created_keys=created_keys)
 
 
-def _new_files(*, walk: FolderWalk, known: _Known) -> list[FolderFile]:
-    """The files a listing adds pages for: each one no page of the project
-    holds, a purge didn't leave unlisted, and that isn't in Cowork's own file
-    name pattern with no page in this store, which another store or an older
-    database made and deletes at its own purge."""
+def _new_files(*, walk: FolderWalk, known: _Known, names: NameFolding) -> list[FolderFile]:
+    """The files a listing adds pages for: each one whose key under the
+    folder's rule (``names``) no page of the project holds and a purge didn't
+    leave unlisted, and that isn't in Cowork's own file name pattern with no
+    page in this store (``_created_key``), which another store or an older
+    database made and deletes at its own purge. No two files on the folder's
+    volume share a key, so a name that volume tells apart from a page's, such
+    as one in a folder renamed in case only on a volume that tells case
+    apart, is a new file, as after any rename. One file can have two keys,
+    such as ``Čas.md`` and ``čas.md`` on APFS (``NameFolding.key``), so a
+    file renamed that way lists as a new page too."""
     new = []
     for file in walk.files:
-        key = path_key(path=file.path)
-        if key in known.project_keys:
+        if names.key(path=file.path) in known.project_keys:
             continue
-        if _cowork_named(key=key) and key not in known.created_keys:
+        created = _created_key(path=file.path)
+        if created is not None and created not in known.created_keys:
             continue
         new.append(file)
     return new
@@ -903,6 +984,8 @@ def _list_batch(
 class _FolderRow(NamedTuple):
     folder: Path
     owner_user_id: str
+    #: How the folder's volume compares names, as its Save found it.
+    names: NameFolding
 
 
 def _saved_folder(*, db_uri: str, project_id: UUID, owner_user_id: str) -> _FolderRow:
@@ -910,7 +993,7 @@ def _saved_folder(*, db_uri: str, project_id: UUID, owner_user_id: str) -> _Fold
         row = session.get(FactoryProjectLibraryFolder, project_id)
         if row is None or row.owner_user_id != owner_user_id:
             raise LibraryFolderProjectNotFound(str(project_id))
-        return _FolderRow(folder=Path(row.folder), owner_user_id=row.owner_user_id)
+        return _FolderRow(folder=Path(row.folder), owner_user_id=row.owner_user_id, names=NameFolding.of(row))
 
 
 def _still_saved(*, session: Session, project_id: UUID, saved: _FolderRow) -> FactoryProjectLibraryFolder | None:
@@ -954,7 +1037,8 @@ def list_library_folder(
     if walk.over_limit is None:
         with read_transaction(db_uri=db_uri) as session:
             known = _known(session=session, project_id=project_id, walk=walk)
-        for batch in _read_batches(folder=saved.folder, files=_new_files(walk=walk, known=known), count=count):
+        new_files = _new_files(walk=walk, known=known, names=saved.names)
+        for batch in _read_batches(folder=saved.folder, files=new_files, count=count):
             if stop is not None and stop.is_set():
                 break
             with write_transaction(db_uri=db_uri) as session:

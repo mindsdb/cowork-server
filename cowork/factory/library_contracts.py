@@ -4,13 +4,13 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Literal, Self, get_args
+from typing import Annotated, Literal, NamedTuple, Self, get_args
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, model_validator
 
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
-from cowork.factory.models import PageFileOrigin
+from cowork.factory.models import FactoryProjectLibraryFolder, PageFileOrigin
 from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.work_item_contracts import FlowAgent
 
@@ -68,13 +68,132 @@ def created_page_id(*, path: str) -> str | None:
     return match["page_id"]
 
 
+#: The case pairs that every case-folding volume Cowork supports opens as one
+#: name: each ASCII letter and each Latin-1 letter from À to Þ, but ×, with
+#: its lowercase letter. APFS, HFS+, exFAT and NTFS fold many more, but FAT32
+#: on macOS folds case only within Latin-1, and none folds Python's full case
+#: folding's extra pairs, such as ß and ss, ﬁ and fi, the Kelvin sign and K,
+#: or ς and σ, which HFS+ and FAT32 keep as two files.
+_FOLDED_CASE = str.maketrans({
+    chr(upper): chr(upper + 0x20) for upper in (*range(0x41, 0x5B), *range(0xC0, 0xDF)) if upper != 0xD7
+})
+
+
+def _composing_pairs() -> dict[tuple[str, str], str]:
+    """Each two characters that every volume that folds normalization opens
+    as one precomposed character, with that character: the canonical
+    decomposition of each character of Unicode 3.2 that NFC composes, all
+    in the BMP. Unicode 3.2 is the version HFS+ decomposes by, and Python
+    keeps it (``unicodedata.ucd_3_2_0``), so a newer Python never changes a
+    stored key. Left out: a singleton, such as the Kelvin and Ångström
+    signs, the combining tone marks U+0340, U+0341 and U+0343, and Greek's
+    letters with oxia; a composition exclusion, such as U+0344 and
+    Devanagari's letters with nukta; a character from U+2000 to U+2FFF or
+    from U+F900 to U+FAFF, such as ≠, which HFS+ never decomposes; and a
+    character Unicode added later, such as Balinese's. HFS+, exFAT or FAT32
+    keep each of those apart from its decomposition. Hangul's syllables
+    compose by rule (``_composed_pair``)."""
+    pairs = {}
+    for code in range(0x10000):
+        character = chr(code)
+        mapping = unicodedata.ucd_3_2_0.decomposition(character).split()
+        if (len(mapping) != 2 or mapping[0].startswith("<")
+                or unicodedata.ucd_3_2_0.normalize("NFC", character) != character
+                or 0x2000 <= code < 0x3000 or 0xF900 <= code < 0xFB00):
+            continue
+        pairs[chr(int(mapping[0], 16)), chr(int(mapping[1], 16))] = character
+    return pairs
+
+
+_COMPOSES = _composing_pairs()
+
+
+def _composed_pair(first: str, second: str) -> str | None:
+    """The one character ``first`` and ``second`` compose, or None: a pair
+    in ``_COMPOSES``, a Hangul leading consonant and vowel, or a Hangul
+    syllable with no final consonant and a final consonant."""
+    composed = _COMPOSES.get((first, second))
+    if composed is not None:
+        return composed
+    lead, follow = ord(first), ord(second)
+    if 0x1100 <= lead <= 0x1112 and 0x1161 <= follow <= 0x1175:
+        return chr(0xAC00 + ((lead - 0x1100) * 21 + follow - 0x1161) * 28)
+    if 0xAC00 <= lead <= 0xD7A3 and (lead - 0xAC00) % 28 == 0 and 0x11A8 <= follow <= 0x11C2:
+        return chr(lead + follow - 0x11A7)
+    return None
+
+
+def _composed(part: str) -> str:
+    """``part`` with each character joined to the one right before it
+    wherever the two compose (``_composed_pair``), left to right and in
+    place: no mark moves past another, and a precomposed character never
+    decomposes. So two spellings are one when each character's own full
+    canonical decomposition, in order, is the same, such as a name in NFC
+    and in NFD in any script. Two that differ in the order of their marks,
+    or in which marks a precomposed character holds, are two, as exFAT and
+    FAT32 on macOS keep ``Việt.md`` in NFC apart from ``Viê`` with a
+    combining dot below and ``t.md``."""
+    characters: list[str] = []
+    for character in part:
+        composed = _composed_pair(characters[-1], character) if characters else None
+        if composed is None:
+            characters.append(character)
+        else:
+            characters[-1] = composed
+    return "".join(characters)
+
+
+class NameFolding(NamedTuple):
+    """How a Library folder's volume compares two spellings of one name:
+    whether it opens a name in another case as the same file (``case``), as
+    APFS and HFS+ by default, NTFS, exFAT and FAT32 do and ext4 and
+    case-sensitive APFS don't, and whether it opens a name in NFC and in NFD
+    as the same file (``normalization``), as APFS in both variants, HFS+ and
+    macOS's exFAT and FAT32 do and ext4 and NTFS don't. A Save learns it
+    from the folder's volume (``cowork.factory.library_folder``). The
+    default folds both, as APFS does by default, and is the rule of the
+    store's Library folder, whose paths are lowercase ASCII that every rule
+    keys as itself."""
+
+    case: bool = True
+    normalization: bool = True
+
+    @classmethod
+    def of(cls, folder: FactoryProjectLibraryFolder) -> Self:
+        """The rule the folder's Save learned."""
+        return cls(case=folder.folds_case, normalization=folder.folds_normalization)
+
+    def key(self, *, path: str) -> str:
+        """The key of a file's path in the folder, so that two names the
+        volume opens as two files are two keys: each part with each
+        character composed with the one before it, in place, when the volume
+        folds normalization (``_composed``), then with each ASCII letter and
+        each Latin-1 letter from À to Þ, but ×, in lowercase when it folds
+        case (``_FOLDED_CASE``). The case rule reads the composed part, so a
+        letter whose marks compose it into a letter outside Latin-1, as C
+        and a combining caron compose Č, keeps its case. The rule folds only
+        what every volume that folds at all folds, so two spellings a volume
+        opens as one file that differ in another way are two keys: Č and č,
+        marks in another order, a precomposed character that holds other
+        marks, or a character ``_COMPOSES`` leaves out, such as the Kelvin
+        sign and K, all of which APFS opens as one file."""
+        return "/".join(self._part(part) for part in path.split("/"))
+
+    def _part(self, part: str) -> str:
+        if self.normalization:
+            part = _composed(part)
+        return part.translate(_FOLDED_CASE) if self.case else part
+
+
 def path_key(*, path: str) -> str:
-    """The key two spellings of one file's path share: each part case-folded
-    and in one Unicode normalization. macOS's APFS compares names case- and
-    normalization-insensitively, so ``Findings/x.md`` and ``findings/x.md``,
-    or a name in NFC and the same name in NFD, open the same file there.
-    Each part is decomposed before it is folded and composed after, since
-    folding a composed character can leave it decomposed."""
+    """The key every spelling that APFS opens as one file by default shares:
+    each part case-folded in full and in NFC, so ``Findings/x.md`` and
+    ``findings/x.md``, or a name in NFC and in NFD, share it. It folds more
+    than any volume's page key (``NameFolding.key``), such as ß and ss, so
+    it is never a page's key: its callers confirm a match against the
+    volume, as the watcher's alias check and the folder overlap checks do,
+    or match Cowork's own lowercase ASCII names, as the listing's check of
+    Cowork's file name pattern does."""
     return "/".join(
         unicodedata.normalize("NFC", unicodedata.normalize("NFD", part).casefold()) for part in path.split("/")
     )

@@ -1,0 +1,644 @@
+"""A project's own Library folder on a volume that tells names apart.
+
+A Save asks the folder's volume how it compares names, and the listing keys
+each page's path by that rule (``NameFolding``), so two names the volume
+opens as two files are two pages, and two spellings that differ only in an
+ASCII or Latin-1 letter's case or in a name's normalization, in any script,
+are one page where the volume opens them as one file, as on APFS by default.
+
+The rows that ask each case-folding volume which spellings it opens as one
+file run on the test's own volume, and on each folder that
+``FOLDING_VOLUMES_VAR`` names, such as mounted APFS, HFS+, exFAT and FAT32
+disk images on a Mac.
+
+The case rows need a volume that tells case apart, as every Linux runner's
+ext4 does and as a case-sensitive APFS disk image gives a Mac
+(``CASE_SENSITIVE_VOLUME_VAR``); elsewhere they skip. No volume a Mac mounts
+keeps a name in NFC apart from the same name in NFD, as ext4 does: APFS in
+both variants, HFS+, exFAT and FAT32 all open the two as one file. So the
+normalization rows run on such a volume where the tests find one, and on a
+stand-in for it elsewhere (``_NormalizationKeepingVolume``).
+"""
+
+import errno
+import os
+import shutil
+import unicodedata
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+
+from cowork.factory import library, library_contracts, library_folder, library_purge
+from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
+from cowork.factory.library_contracts import TRASH_RETENTION, path_key
+from cowork.factory.library_folder import list_library_folder
+from cowork.factory.models import FactoryProjectLibraryFolder
+from cowork.factory.write_path import read_transaction
+from tests.factory.test_library_folder import _pages, _save, folder_api  # noqa: F401  (a fixture)
+from tests.factory.test_library_own_folder_files import FOLDING_VOLUMES_VAR
+from tests.factory.test_library_project_folder import OWNER
+
+#: A writable folder on a volume that tells case apart, such as a mounted
+#: case-sensitive APFS disk image, for the case rows on a Mac.
+CASE_SENSITIVE_VOLUME_VAR = "COWORK_TEST_CASE_SENSITIVE_VOLUME"
+NFC = unicodedata.normalize("NFC", "Résumé.md")
+NFD = unicodedata.normalize("NFD", "Résumé.md")
+
+
+def _write(file: Path, body: bytes) -> None:
+    """Write a file through ``os``, as the person's editor would, so the
+    stand-in volume sees the name too."""
+    os.makedirs(file.parent, exist_ok=True)
+    fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, body)
+    finally:
+        os.close(fd)
+
+
+def _read(file: Path) -> bytes:
+    fd = os.open(file, os.O_RDONLY)
+    try:
+        return os.read(fd, 1 << 20)
+    finally:
+        os.close(fd)
+
+
+def _tells_case_apart(folder: Path) -> bool:
+    probe = folder / f"Case-{uuid4().hex}"
+    _write(probe, b"")
+    try:
+        return not os.path.lexists(folder / probe.name.lower())
+    finally:
+        os.unlink(probe)
+
+
+def _tells_normalization_apart(folder: Path) -> bool:
+    probe = folder / unicodedata.normalize("NFC", f"é-{uuid4().hex}")
+    _write(probe, b"")
+    try:
+        return not os.path.lexists(folder / unicodedata.normalize("NFD", probe.name))
+    finally:
+        os.unlink(probe)
+
+
+def _notes_in(place: Path, request: pytest.FixtureRequest) -> Path:
+    """A new folder of notes in ``place``, removed after the test unless it
+    sits in the test's own ``tmp_path``."""
+    folder = place / f"notes-{uuid4().hex[:8]}"
+    folder.mkdir()
+    if not folder.is_relative_to(request.getfixturevalue("tmp_path")):
+        def remove() -> None:
+            for entry in sorted(folder.rglob("*"), key=lambda path: len(path.parts), reverse=True):
+                entry.rmdir() if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+            folder.rmdir()
+        request.addfinalizer(remove)
+    return folder
+
+
+def _case_sensitive_place(tmp_path: Path) -> Path | None:
+    """A place on a volume that tells case apart: the folder
+    ``CASE_SENSITIVE_VOLUME_VAR`` names, else ``tmp_path`` where its own
+    volume does, else None."""
+    named = os.environ.get(CASE_SENSITIVE_VOLUME_VAR)
+    if named:
+        place = Path(os.path.realpath(named))
+        assert _tells_case_apart(place), f"{CASE_SENSITIVE_VOLUME_VAR} names a folder on a case-folding volume"
+        return place
+    return tmp_path if _tells_case_apart(tmp_path) else None
+
+
+@pytest.fixture
+def case_sensitive(tmp_path, request) -> Path:
+    """A folder of notes on a volume that tells case apart."""
+    place = _case_sensitive_place(tmp_path)
+    if place is None:
+        pytest.skip(f"needs a volume that tells case apart; name a folder on one in {CASE_SENSITIVE_VOLUME_VAR}")
+    return _notes_in(place, request)
+
+
+class _ShownEntry:
+    """A scan's entry under the name the stand-in shows for it."""
+
+    def __init__(self, entry: os.DirEntry, *, scanned: object) -> None:
+        self._entry = entry
+        self.name = _NormalizationKeepingVolume.shown(entry.name)
+        self.path = self.name if isinstance(scanned, int) else os.path.join(os.fspath(scanned), self.name)
+
+    def __getattr__(self, name: str):
+        return getattr(self._entry, name)
+
+
+class _ShownScan:
+    def __init__(self, scan, *, scanned: object) -> None:
+        self._scan = scan
+        self._scanned = scanned
+
+    def __enter__(self) -> "_ShownScan":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._scan.close()
+
+    def __iter__(self) -> Iterator[_ShownEntry]:
+        return (_ShownEntry(entry, scanned=self._scanned) for entry in self._scan)
+
+    def close(self) -> None:
+        self._scan.close()
+
+
+class _NormalizationKeepingVolume:
+    """A stand-in for a volume that keeps a name in NFC apart from the same
+    name in NFD, as ext4 does, on a volume that opens the two as one file,
+    as APFS does.
+
+    The real volume holds each name that isn't in NFC under ``MARK`` and its
+    NFC spelling, and every call through ``os`` that names a file, a folder
+    or a link (open, stat, lstat, unlink, rename, replace, link, mkdir,
+    rmdir, listdir and scandir, which the server's pinned folder helpers and
+    the tests' own writes use, ``dir_fd`` included) takes and shows that
+    name in its own spelling. So the server's code runs unchanged over two
+    files the real volume would fold into one, and the volume's case rule
+    stays the real one: ext4's on a volume that tells case apart, NTFS's on
+    APFS by default. ``open()`` and ``pathlib``'s reads and writes go past
+    it, so the tests write and read through ``os`` (``_write``, ``_read``).
+    """
+
+    MARK = "nfd~"
+    _ONE_NAME = ("open", "stat", "lstat", "unlink", "mkdir", "rmdir", "listdir")
+    _TWO_NAMES = ("rename", "replace", "link")
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in self._ONE_NAME:
+            monkeypatch.setattr(os, name, self._one(name, getattr(os, name)))
+        for name in self._TWO_NAMES:
+            monkeypatch.setattr(os, name, self._two(getattr(os, name)))
+        real_scandir = os.scandir
+        monkeypatch.setattr(os, "scandir", lambda path=".": _ShownScan(real_scandir(self.disk(path)), scanned=path))
+
+    @classmethod
+    def _on_disk(cls, part: str) -> str:
+        if unicodedata.is_normalized("NFC", part):
+            return part
+        return cls.MARK + unicodedata.normalize("NFC", part)
+
+    @classmethod
+    def shown(cls, name: str) -> str:
+        if name.startswith(cls.MARK):
+            return unicodedata.normalize("NFD", name[len(cls.MARK):])
+        return name
+
+    @classmethod
+    def disk(cls, path: object) -> object:
+        """The spelling the real volume holds ``path`` under: a descriptor
+        or bytes as they are, and each part of a path that isn't in NFC
+        under ``MARK``."""
+        if isinstance(path, (int, bytes)):
+            return path
+        spelled = os.sep.join(cls._on_disk(part) for part in os.fspath(path).split(os.sep))
+        return Path(spelled) if isinstance(path, Path) else spelled
+
+    def _one(self, name: str, real):
+        def call(path, *args, **kwargs):
+            answer = real(self.disk(path), *args, **kwargs)
+            return [self.shown(entry) for entry in answer] if name == "listdir" else answer
+        return call
+
+    def _two(self, real):
+        def call(source, destination, *args, **kwargs):
+            return real(self.disk(source), self.disk(destination), *args, **kwargs)
+        return call
+
+
+@pytest.fixture
+def normalization_keeping(tmp_path, monkeypatch, request) -> Path:
+    """A folder of notes on a volume that keeps a name in NFC apart from the
+    same name in NFD: ``tmp_path``'s where its volume does, as ext4 does,
+    else the stand-in (``_NormalizationKeepingVolume``) over a volume that
+    tells case apart where the tests have one, which then compares names as
+    ext4 does, else over ``tmp_path``'s."""
+    if _tells_normalization_apart(tmp_path):
+        return _notes_in(tmp_path, request)
+    place = _case_sensitive_place(tmp_path) or tmp_path
+    folder = _notes_in(place, request)
+    _NormalizationKeepingVolume(monkeypatch)
+    # The stand-in holds both spellings as two files, each with its own bytes.
+    _write(folder / NFC, b"nfc")
+    _write(folder / NFD, b"nfd")
+    assert (_read(folder / NFC), _read(folder / NFD)) == (b"nfc", b"nfd")
+    assert sorted(os.listdir(folder)) == sorted([NFC, NFD])
+    assert not os.path.samestat(os.lstat(folder / NFC), os.lstat(folder / NFD))
+    for name in (NFC, NFD):
+        os.unlink(folder / name)
+    assert os.listdir(folder) == []
+    return folder
+
+
+def _rule(*, db_uri: str, project_id: str) -> tuple[bool, bool]:
+    """How the project's folder's Save found its volume to compare names:
+    whether it folds case, and whether it folds Unicode normalization."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(FactoryProjectLibraryFolder, UUID(project_id))
+        return row.folds_case, row.folds_normalization
+
+
+def _bodies(*, db_uri: str, project_id: str) -> dict[str, tuple[str, str]]:
+    """Each page's path, with the body it reads and its file's state."""
+    bodies = {}
+    for path, page in _pages(db_uri=db_uri, project_id=project_id).items():
+        detail = library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page.page_id)
+        bodies[path] = (detail.body_markdown, detail.file_state)
+    return bodies
+
+
+def _look(*, db_uri: str, project_id: str) -> int:
+    return list_library_folder(db_uri=db_uri, project_id=UUID(project_id), owner_user_id=OWNER)
+
+
+def _window_save(client, *, page_id: str, base_version: int, markdown: str):
+    return client.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions", json={
+        "base_version": base_version, "body_markdown": markdown, "save_id": str(uuid4()),
+    })
+
+
+def _purge_after_the_trash(*, db_uri: str, page_id: str) -> None:
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    assert library_purge.purge_trash(db_uri=db_uri, now=datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)) == 1
+
+
+# --- The rule ------------------------------------------------------------------
+
+
+def test_each_rule_keys_a_path_as_its_volume_opens_names():
+    rule = library_contracts.NameFolding
+    upper, lower = "Notes/Both.md", "notes/both.md"
+    nfc, nfd = f"notes/{NFC}", f"notes/{NFD}"
+    folded = unicodedata.normalize("NFC", "notes/résumé.md")
+    # APFS by default, HFS+ and macOS's exFAT open both spellings as one file, as path_key has always keyed.
+    apfs = rule()
+    assert apfs.key(path=upper) == apfs.key(path=lower) == path_key(path=upper) == lower
+    assert apfs.key(path=nfd) == apfs.key(path=nfc) == path_key(path=nfd) == folded
+    # Case-sensitive APFS opens a name in each case as its own file, and a name in NFC and in NFD as one.
+    case_sensitive = rule(case=False)
+    assert (case_sensitive.key(path=upper), case_sensitive.key(path=lower)) == (upper, lower)
+    assert case_sensitive.key(path=nfd) == case_sensitive.key(path=nfc) == nfc
+    # ext4 opens only the exact name.
+    ext4 = rule(case=False, normalization=False)
+    assert (ext4.key(path=upper), ext4.key(path=nfd), ext4.key(path=nfc)) == (upper, nfd, nfc)
+    # NTFS opens a name in any case as one file, and a name in NFC and in NFD as two.
+    ntfs = rule(normalization=False)
+    assert ntfs.key(path=upper) == ntfs.key(path=lower) == lower
+    assert ntfs.key(path=nfc) == ntfs.key(path=unicodedata.normalize("NFC", "NOTES/RÉSUMÉ.md")) == folded
+    assert ntfs.key(path=nfd) == unicodedata.normalize("NFD", folded) != folded
+    # A path Cowork names is lowercase ASCII, which every rule keys as itself.
+    created = f"findings/2026-12-11-login-flake-pg_{'a' * 32}.md"
+    assert {each.key(path=created) for each in (apfs, case_sensitive, ext4, ntfs)} == {created}
+    # A name in NFC and in NFD is one key in any script wherever the volume folds normalization, and that key is
+    # the name in NFC, as for a Latin name.
+    for name in _ANY_SCRIPT:
+        composed, decomposed = unicodedata.normalize("NFC", name), unicodedata.normalize("NFD", name)
+        assert decomposed != composed
+        assert case_sensitive.key(path=decomposed) == case_sensitive.key(path=composed) == composed
+        assert apfs.key(path=decomposed) == apfs.key(path=composed)
+        assert ext4.key(path=decomposed) != ext4.key(path=composed)
+    # Only what every case-folding volume folds: some volume keeps each of these pairs as two files, though
+    # path_key and APFS fold them all.
+    for one, other in _APART_SOMEWHERE:
+        assert path_key(path=one) == path_key(path=other)
+        assert apfs.key(path=one) != apfs.key(path=other) and ntfs.key(path=one) != ntfs.key(path=other)
+
+
+#: Names in other scripts than Latin, alone and beside Latin, that change
+#: between NFC and NFD.
+_ANY_SCRIPT = ("한글메모.md", "データ.md", "Новый план.md", "café 日本.md", "σημείωση ά.md", "Việt.md")
+
+
+#: Two spellings that APFS opens as one file by default, and that every
+#: volume that folds at all opens as one file too.
+_EVERYDAY = (
+    ("Both.md", "both.md"), (NFC, NFD), (NFC, unicodedata.normalize("NFD", "RÉSUMÉ.md")),
+    ("Åsa Øre.md", "åsa øre.md"),
+    *((unicodedata.normalize("NFC", name), unicodedata.normalize("NFD", name)) for name in _ANY_SCRIPT),
+)
+#: Two spellings that APFS opens as one file by default, and that some
+#: other volume that folds case keeps as two. HFS+, exFAT and FAT32 keep
+#: Straße and Strasse, ﬁ and fi, µ and μ, and the Ångström sign and Å
+#: apart. HFS+ and FAT32 keep ß and ẞ, ς and σ, and the Kelvin sign and K
+#: apart. FAT32 keeps Č and č, ÿ and Ÿ, U+0340 and U+0300, and Ā and ā
+#: with a combining grave apart. exFAT and FAT32 keep the spellings with
+#: several marks apart: Việt in NFC and with ê and a combining dot below,
+#: Ǭ and O with a combining macron and ogonek, a with a combining grave and
+#: dot below in either order, and İ and i with a combining dot above, each
+#: with a combining dot below.
+_APART_SOMEWHERE = (
+    ("Straße.md", "Strasse.md"), ("\ufb01le.md", "file.md"), ("µ.md", "\u03bc.md"), ("\u212bngstrom.md", "Ångstrom.md"),
+    ("ß.md", "\u1e9e.md"), ("\u03c2.md", "\u03c3.md"), ("\u212aelvin.md", "Kelvin.md"),
+    ("Čas.md", "čas.md"), ("ÿ.md", "Ÿ.md"), ("\u0340.md", "\u0300.md"), ("\u0100\u0300.md", "\u0101\u0300.md"),
+    ("Vi\u1ec7t.md", "Vi\u00ea\u0323t.md"), ("\u01ec.md", "O\u0304\u0328.md"), ("a\u0300\u0323.md", "a\u0323\u0300.md"),
+    ("\u0130\u0323.md", "i\u0307\u0323.md"),
+)
+
+
+def _folding_places() -> list[str]:
+    return [place for place in os.environ.get(FOLDING_VOLUMES_VAR, "").split(os.pathsep) if place]
+
+
+def _notes_on(place: str, *, tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    """A new folder of notes in ``tmp_path``, or on the volume ``place``
+    names, removed after the test as far as that volume lets it be: macOS's
+    exFAT and FAT32 list a file's metadata as ``._`` names that can't be
+    removed on their own, and list a name in NFD that only its NFC spelling
+    removes."""
+    if place == "tmp_path":
+        return _notes_in(tmp_path, request)
+    folder = Path(place) / f"notes-{uuid4().hex[:8]}"
+    folder.mkdir()
+    request.addfinalizer(lambda: shutil.rmtree(folder, ignore_errors=True))
+    return folder
+
+
+def _opens_as_one(folder: Path, one: str, other: str) -> bool | None:
+    """Whether the volume opens ``other`` as the file ``one``, asked in a new
+    folder that is removed again; None for a name the volume can't hold."""
+    pair = folder / f"pair-{uuid4().hex[:8]}"
+    pair.mkdir()
+    try:
+        try:
+            _write(pair / one, b"")
+        except OSError:
+            return None
+        found = os.path.lexists(pair / other)
+        os.unlink(pair / one)
+        return found
+    finally:
+        pair.rmdir()
+
+
+@pytest.mark.parametrize("place", ["tmp_path", *_folding_places()])
+def test_two_names_the_volume_opens_as_two_files_are_two_keys(tmp_path, request, place):
+    """The rule a Save learns from a volume keys two names apart wherever that volume keeps them as two files, and
+    keys the everyday spellings it opens as one file alike."""
+    folder = _notes_on(place, tmp_path=tmp_path, request=request)
+    rule = library_folder._write_check(folder=folder)
+    for one, other in (*_EVERYDAY, *_APART_SOMEWHERE):
+        one_file = _opens_as_one(folder, one, other)
+        if one_file is False:
+            assert rule.key(path=one) != rule.key(path=other), (one, other)
+        if one_file and (one, other) in _EVERYDAY:
+            assert rule.key(path=one) == rule.key(path=other), (one, other)
+
+
+@pytest.mark.parametrize("place", ["tmp_path", *_folding_places()])
+def test_two_names_a_case_folding_volume_keeps_as_two_files_list_as_two_pages(
+    folder_api, factory_home, factory_work_item_project, tmp_path, request, place,
+):
+    """On HFS+, exFAT and FAT32, ``Straße.md`` and ``Strasse.md``, and a name with the Kelvin sign and the same name
+    with K, are two files. Each lists as its own page, so none hides behind the other's key."""
+    project = factory_work_item_project
+    notes = _notes_on(place, tmp_path=tmp_path, request=request)
+    written = []
+    for one, other in (("Straße.md", "Strasse.md"), ("\u212aelvin.md", "Kelvin.md"), ("Čas.md", "čas.md")):
+        for name in (one, other):
+            if not os.path.lexists(notes / name):
+                _write(notes / name, f"# {name}\n".encode())
+                written.append(name)
+    answer = _save(folder_api, project_id=project, folder=notes)
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["listed"] == len(written)
+    # HFS+, exFAT and FAT32 on macOS list a name in NFD, whichever spelling made it.
+    listed = _pages(db_uri=factory_home.db_uri, project_id=project)
+    assert sorted(unicodedata.normalize("NFC", path) for path in listed) == sorted(
+        unicodedata.normalize("NFC", name) for name in written
+    )
+
+
+@pytest.mark.parametrize("title", ["한글메모", "データ", "Новый план", "café 日本"])
+@pytest.mark.parametrize("place", ["tmp_path", *_folding_places()])
+def test_a_name_rewritten_from_nfd_to_nfc_stays_one_page_where_the_volume_opens_both_as_one_file(
+    folder_api, factory_home, factory_work_item_project, tmp_path, request, place, title,
+):
+    """Finder names a file in NFD, and ``git pull`` writes it back in NFC (``core.precomposeunicode``), in any
+    script. The volume opens both spellings as one file, so the file stays one page, which reads the pull's line,
+    and after a purge the file stays unlisted under either spelling."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    notes = _notes_on(place, tmp_path=tmp_path, request=request)
+    if _tells_normalization_apart(notes):
+        pytest.skip("the volume keeps a name in NFC apart from the same name in NFD")
+    decomposed, composed = (unicodedata.normalize(form, f"{title}.md") for form in ("NFD", "NFC"))
+    _write(notes / decomposed, b"# plan\n")
+    assert _save(folder_api, project_id=project, folder=notes).json()["listed"] == 1
+    [page] = _pages(db_uri=db, project_id=project).values()
+    os.unlink(notes / decomposed)
+    pulled = b"# plan\n\nA line from the pull.\n"
+    _write(notes / composed, pulled)
+
+    assert _look(db_uri=db, project_id=project) == 0
+    assert list(_bodies(db_uri=db, project_id=project).values()) == [(pulled.decode(), "ok")]
+    _purge_after_the_trash(db_uri=db, page_id=page.page_id)
+    assert _look(db_uri=db, project_id=project) == 0
+    assert _pages(db_uri=db, project_id=project) == {}
+
+
+@pytest.mark.parametrize("place", ["tmp_path", *_folding_places()])
+def test_two_spellings_with_several_marks_list_as_one_page_per_file_the_volume_holds(
+    folder_api, factory_home, factory_work_item_project, tmp_path, request, place,
+):
+    """``Việt.md`` typed on a Mac is in NFC, and the same name as Windows code page 1258 spells it holds ê and a
+    combining dot below. APFS and HFS+ open the two as one file, and exFAT and FAT32 on macOS keep them as two. Each
+    file the volume holds lists as its own page and reads its own bytes, so none hides behind the other's key."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    notes = _notes_on(place, tmp_path=tmp_path, request=request)
+    for name, body in (("Vi\u1ec7t.md", b"# typed on a Mac\n"), ("Vi\u00ea\u0323t.md", b"# code page 1258\n")):
+        if not os.path.lexists(notes / name):
+            _write(notes / name, body)
+    files = sorted(name for name in os.listdir(notes) if not name.startswith("."))
+
+    answer = _save(folder_api, project_id=project, folder=notes)
+
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["listed"] == len(files)
+    bodies = _bodies(db_uri=db, project_id=project)
+    assert sorted(bodies) == files
+    assert {path: (_read(notes / path).decode(), "ok") for path in files} == bodies
+
+
+def test_a_volume_that_folds_only_asciis_case_keys_case_as_told_apart(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """Linux's vfat with ``utf8`` opens ``NOTES.md`` as ``notes.md`` but keeps ``é.md`` and ``É.md`` as two files. The
+    key folds the case of Latin-1's accented letters, so such a volume's rule keeps case."""
+    project = factory_work_item_project
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    opens = library_folder._opens
+
+    def ascii_case_only(*, pinned, name):
+        return "\u00c9" not in name and opens(pinned=pinned, name=name)
+
+    monkeypatch.setattr(library_folder, "_opens", ascii_case_only)
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    assert os.listdir(notes) == []
+    assert _rule(db_uri=factory_home.db_uri, project_id=project) == (False, not _tells_normalization_apart(notes))
+
+
+def test_a_save_asks_the_folders_volume_how_it_compares_names_and_leaves_nothing_there(
+    folder_api, factory_home, factory_work_item_project, tmp_path,
+):
+    project = factory_work_item_project
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    assert os.listdir(notes) == []
+    assert _rule(db_uri=factory_home.db_uri, project_id=project) == (
+        not _tells_case_apart(notes), not _tells_normalization_apart(notes),
+    )
+
+
+def test_a_volume_that_refuses_a_name_with_an_accent_keeps_its_rule_folding_normalization(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """Such a volume holds no name in NFD either, so no two names it holds differ only in normalization."""
+    project = factory_work_item_project
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    real = library_folder.dir_open
+
+    def refusing(pinned, name, *args, **kwargs):
+        if not name.isascii():
+            raise OSError(errno.EILSEQ, "Illegal byte sequence")
+        return real(pinned, name, *args, **kwargs)
+
+    monkeypatch.setattr(library_folder, "dir_open", refusing)
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    assert os.listdir(notes) == []
+    assert _rule(db_uri=factory_home.db_uri, project_id=project) == (not _tells_case_apart(notes), True)
+
+
+# --- A volume that tells case apart --------------------------------------------
+
+
+def test_two_names_in_another_case_list_as_two_pages_where_the_volume_tells_case_apart(
+    folder_api, factory_home, factory_work_item_project, case_sensitive,
+):
+    db, project = factory_home.db_uri, factory_work_item_project
+    _write(case_sensitive / "Both.md", b"# Upper\n")
+    _write(case_sensitive / "both.md", b"# Lower\n")
+    answer = _save(folder_api, project_id=project, folder=case_sensitive)
+    assert answer.status_code == 200, answer.text
+
+    assert answer.json()["listed"] == 2
+    assert _bodies(db_uri=db, project_id=project) == {"Both.md": ("# Upper\n", "ok"), "both.md": ("# Lower\n", "ok")}
+    assert _look(db_uri=db, project_id=project) == 0
+    assert _rule(db_uri=db, project_id=project)[0] is False
+
+
+def test_a_case_only_rename_of_a_listed_files_folder_lists_its_new_spelling_as_any_rename_does(
+    folder_api, factory_home, factory_work_item_project, case_sensitive,
+):
+    """The volume opens ``reports/q4.md`` as another file than ``Reports/q4.md`` once the person renames the
+    folder, as it would ``archive/q4.md``, so "Look for new files" lists it with the person's new line, and the
+    page of the old spelling finds no file there. A save of that page from the window writes its own path, as
+    after any rename, and leaves the person's file as they left it."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    _write(case_sensitive / "Reports" / "q4.md", b"# Q4\n")
+    assert _save(folder_api, project_id=project, folder=case_sensitive).status_code == 200
+    old = _pages(db_uri=db, project_id=project)["Reports/q4.md"]
+    os.rename(case_sensitive / "Reports", case_sensitive / "reports")
+    theirs = b"# Q4\n\nThe person's new line.\n"
+    _write(case_sensitive / "reports" / "q4.md", theirs)
+
+    assert _look(db_uri=db, project_id=project) == 1
+    assert _bodies(db_uri=db, project_id=project) == {
+        "Reports/q4.md": ("# Q4\n", "missing"), "reports/q4.md": (theirs.decode(), "ok"),
+    }
+    saved = _window_save(folder_api, page_id=old.page_id, base_version=1, markdown="# Q4\n\nFrom the window.\n")
+    assert saved.status_code == 201, saved.text
+    assert _read(case_sensitive / "Reports" / "q4.md") == b"# Q4\n\nFrom the window.\n"
+    assert _read(case_sensitive / "reports" / "q4.md") == theirs
+    assert _look(db_uri=db, project_id=project) == 0
+
+
+def test_a_purged_listed_page_leaves_only_its_own_spelling_unlisted_where_the_volume_tells_case_apart(
+    folder_api, factory_home, factory_work_item_project, case_sensitive,
+):
+    """A purge records the listed page's path so no listing lists the file again, and that record holds the
+    page's own file only: after a case-only rename of its folder, the file under the new spelling lists."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    _write(case_sensitive / "Reports" / "q4.md", b"# Q4\n")
+    assert _save(folder_api, project_id=project, folder=case_sensitive).status_code == 200
+    page = _pages(db_uri=db, project_id=project)["Reports/q4.md"]
+    os.rename(case_sensitive / "Reports", case_sensitive / "reports")
+
+    _purge_after_the_trash(db_uri=db, page_id=page.page_id)
+
+    assert factory_home.rows(sql="SELECT path_key, path FROM library_unlisted_files") == [
+        ("Reports/q4.md", "Reports/q4.md"),
+    ]
+    assert _look(db_uri=db, project_id=project) == 1
+    assert _bodies(db_uri=db, project_id=project) == {"reports/q4.md": ("# Q4\n", "ok")}
+
+
+def test_a_save_of_another_folder_named_in_another_case_is_refused_where_the_volume_tells_case_apart(
+    folder_api, factory_home, factory_work_item_project, case_sensitive,
+):
+    """``Notes`` and ``notes`` are two folders here, so the project that has ``notes`` refuses ``Notes`` as it
+    refuses any other folder, rather than answering its setting as for a Save of ``notes`` again."""
+    project = factory_work_item_project
+    lower, upper = case_sensitive / "notes", case_sensitive / "Notes"
+    lower.mkdir()
+    upper.mkdir()
+    assert _save(folder_api, project_id=project, folder=lower).status_code == 200
+
+    refused = _save(folder_api, project_id=project, folder=upper)
+    assert (refused.status_code, refused.json()) == (409, {"detail": {"error": "library_folder_already_set"}})
+    again = _save(folder_api, project_id=project, folder=lower)
+    assert (again.status_code, again.json()["listed"]) == (200, 0)
+    assert again.json()["folder"] == str(Path(os.path.realpath(case_sensitive)) / "notes")
+
+
+# --- A volume that keeps a name in NFC apart from the same name in NFD ---------
+
+
+def test_a_name_in_nfc_and_in_nfd_list_as_two_pages_where_the_volume_keeps_them_apart(
+    folder_api, factory_home, factory_work_item_project, normalization_keeping,
+):
+    db, project = factory_home.db_uri, factory_work_item_project
+    notes = normalization_keeping
+    _write(notes / NFC, b"# Composed\n")
+    _write(notes / NFD, b"# Decomposed\n")
+    answer = _save(folder_api, project_id=project, folder=notes)
+    assert answer.status_code == 200, answer.text
+
+    assert answer.json()["listed"] == 2
+    assert _bodies(db_uri=db, project_id=project) == {NFC: ("# Composed\n", "ok"), NFD: ("# Decomposed\n", "ok")}
+    assert _look(db_uri=db, project_id=project) == 0
+    decomposed = _pages(db_uri=db, project_id=project)[NFD]
+    saved = _window_save(folder_api, page_id=decomposed.page_id, base_version=1, markdown="# Decomposed\n\nSaved.\n")
+    assert saved.status_code == 201, saved.text
+    assert (_read(notes / NFC), _read(notes / NFD)) == (b"# Composed\n", b"# Decomposed\n\nSaved.\n")
+    assert _rule(db_uri=db, project_id=project)[1] is False
+
+
+def test_a_purged_page_named_in_nfd_leaves_the_same_name_in_nfc_listable_where_the_volume_keeps_them_apart(
+    folder_api, factory_home, factory_work_item_project, normalization_keeping,
+):
+    db, project = factory_home.db_uri, factory_work_item_project
+    notes = normalization_keeping
+    _write(notes / "people" / NFD, b"# Sam\n")
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    page = _pages(db_uri=db, project_id=project)[f"people/{NFD}"]
+
+    _purge_after_the_trash(db_uri=db, page_id=page.page_id)
+    _write(notes / "people" / NFC, b"# Sam, by the other machine\n")
+
+    assert _look(db_uri=db, project_id=project) == 1
+    assert _bodies(db_uri=db, project_id=project) == {f"people/{NFC}": ("# Sam, by the other machine\n", "ok")}
+    case, normalization = _rule(db_uri=db, project_id=project)
+    rule = library_contracts.NameFolding(case=case, normalization=normalization)
+    assert factory_home.rows(sql="SELECT path_key, path FROM library_unlisted_files") == [
+        (rule.key(path=f"people/{NFD}"), f"people/{NFD}"),
+    ]
+    assert rule.key(path=f"people/{NFD}") != rule.key(path=f"people/{NFC}")
