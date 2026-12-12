@@ -102,7 +102,7 @@
   },
   "find-and-fix": {
     "current": "4cb6412e1feb2047ca98b70fb9c37aca4a92853596e8750bfe725f9e91af73d8",
-    "introduced": 18,
+    "introduced": 11,
     "shipped": [
       "0e580d1c505ed4556c06c2081e5f2c0e190b17914cc1aa70f034038e308b6698",
       "1937c4acdb45daa3d68ccdc544357bc71cbc33c62a0a7e40f6c4988850b29dc9",
@@ -170,7 +170,7 @@
   },
   "kickoff-ticket": {
     "current": "8268017d5dcd2179b0aa7437d208657b32cdf353bebca0fc5dc3c3834ba768c5",
-    "introduced": 18,
+    "introduced": 11,
     "shipped": [
       "0fb2626a4881438108ddc33d519541e4dcc9d58436cb3ddb1203d44f980f2082",
       "2f9fbca24241fe52018476d2c6586e2577dbdb1a4f31eb107f61105c61babebd",
@@ -246,7 +246,7 @@
   },
   "review-own-pr": {
     "current": "19808d67431f54e98620154e92813af8f642118c5727d7393eac44cb4b370b90",
-    "introduced": 18,
+    "introduced": 11,
     "shipped": [
       "19808d67431f54e98620154e92813af8f642118c5727d7393eac44cb4b370b90",
       "2f5cc7cfe5bbf15eb4856d855033e912b862261724e0f238bbf75bb512be728d",
