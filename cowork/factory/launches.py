@@ -467,8 +467,7 @@ def use_go_in_transaction(
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
     ))
     if pick.harness == "claude_code":
-        # The engine reads its frame when its runtime opens, and nothing reads a Codex tab's memory.md yet, so only
-        # Claude Code's memory.md takes it here.
+        # The engine reads its frame when its runtime opens. A Codex tab receives the memory slots on SessionStart.
         memory_md = with_frame(agent_frame(
             item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
             part_label=proposal.part_label if proposal is not None else None,

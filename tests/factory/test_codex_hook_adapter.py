@@ -1,11 +1,12 @@
 """Replay Codex 0.173.0 command hooks and conversation-start telemetry through the private receivers.
 
-The ``codex_0_173_*.jsonl`` fixtures hold the hook inputs Codex 0.173.0 sent
-in the ENG-4503 test runs, one hook per line in the order Codex sent them.
-Each line keeps only the hook's own input, with its folders replaced by
-example paths and the encrypted fork a subagent spawn carries left out. The
-tests replay them whole, or change one recorded payload to make a case that
-no run produced.
+The ``codex_0_173_*.jsonl`` fixtures hold hook inputs from Codex 0.173.0, one
+per line in arrival order. The memory_session_starts pair came through Cowork's
+cold hook shim on a fresh session's first turn and its next turn after /compact,
+with a loopback Responses provider. Its conversation id and paths are examples.
+The other captures replace folders with example paths and omit the encrypted
+fork a subagent spawn carries. A test may adapt a recorded input for another
+conversation or for a case no run produced.
 """
 
 import json
@@ -65,11 +66,12 @@ def batch(conversation, *, name="codex.conversation_starts"):
     }]}]}]}
 
 
-async def post(server, payload):
+async def post(server, payload, *, context=None):
     response = await server.hooks.post(
         HOOKS_PATH, headers={HOOK_TOKEN_HEADER: _token(session=SESSION, purpose="hooks")}, json=payload,
     )
-    assert (response.status_code, response.json()) == (200, {}), response.text
+    expected = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}} if context else {}
+    assert (response.status_code, response.json()) == (200, expected), response.text
 
 
 async def replay(server, payloads):
@@ -101,6 +103,68 @@ def projection(home):
 def register_tab(home, seq, **spawned):
     hosted_tabs.record_spawned(db_uri=home.db_uri, session_id=SESSION, expected_seq=seq,
                                spawned=HostedTabSpawned.model_validate({**codex_spawn(), **spawned}))
+
+
+def write_launch_memory(home, session_id, text):
+    path = home / "factory" / "sessions" / session_id / "memory.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+async def test_session_start_and_compaction_return_the_authenticated_launch_snapshot(sidecar, factory_home):
+    start, compact = capture("memory_session_starts")
+    markdown = "Global profile\n" + "- Use the project’s naming rules.\n" * 800 + "Project’s final rule.\n"
+    launch(factory_home)
+    # The Codex conversation id in the payload is independent of the Cowork session id on the credential.
+    write_launch_memory(factory_home.home, start["session_id"], "Another session’s memory")
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await post(server, start)
+        file = write_launch_memory(factory_home.home, SESSION, "")
+        await post(server, start)
+        file.write_text(markdown, encoding="utf-8")
+        await post(server, start, context=markdown)
+        await post(server, start, context=markdown)
+        assert kinds(factory_home) == ["session.started"]
+        precompact = next(row for row in capture("subagent_and_compact") if row["hook_event_name"] == "PreCompact")
+        await post(server, {**precompact, "session_id": start["session_id"], "model": start["model"]})
+        await post(server, compact, context=markdown)
+        # The relaunched session uses the same folder. An earlier process may retry while its token still exists.
+        launch(factory_home)
+        file.write_text("Private to the next launch.", encoding="utf-8")
+        await post(server, start)
+    assert kinds(factory_home) == ["session.started", "compacted"]
+    assert "Project’s final rule" not in str(recorded(factory_home))
+
+
+@pytest.mark.parametrize("bad_file", ["symlink", "hardlink", "linked_folder", "public", "oversize", "invalid_utf8"])
+async def test_session_start_ignores_unreadable_or_nonprivate_memory(sidecar, factory_home, bad_file):
+    from cowork.factory.hooks import MAX_HOOK_BYTES
+
+    launch(factory_home)
+    root = factory_home.home
+    other = write_launch_memory(root, NEXT, "Only for the other session")
+    memory = other.parent.parent / SESSION / "memory.md"
+    if bad_file == "linked_folder":
+        memory.parent.symlink_to(other.parent, target_is_directory=True)
+    else:
+        memory.parent.mkdir()
+        if bad_file == "symlink":
+            memory.symlink_to(other)
+        elif bad_file == "hardlink":
+            memory.hardlink_to(other)
+        else:
+            memory.write_bytes(b"\xff" if bad_file == "invalid_utf8" else b"Memory")
+            memory.chmod(0o644 if bad_file == "public" else 0o600)
+            if bad_file == "oversize":
+                with memory.open("ab") as stream:
+                    stream.truncate(MAX_HOOK_BYTES + 1)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await post(server, capture("plan_and_tools")[0])
+    assert kinds(factory_home) == ["session.started"]
 
 
 async def test_conversation_start_before_registration_hooks_new_compact_and_stale_export(sidecar, factory_home):
@@ -711,6 +775,7 @@ async def test_the_tabs_session_end_fills_a_limit_still_waiting_on_its_reset(
 
 async def test_trust_setup_and_displaced_capability_do_not_observe_an_agent(sidecar, factory_home):
     launch(factory_home, trust_step=True)
+    write_launch_memory(factory_home.home, SESSION, "Private launch memory")
     async with sidecar() as server:
         await _register(server=server, session=SESSION)
         await hook(server, "SessionStart", source="startup")
