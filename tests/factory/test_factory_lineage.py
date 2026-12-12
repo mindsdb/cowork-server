@@ -482,8 +482,9 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
 
 def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone_and_upgrades_again(factory_home):
     """Rolling back the send records revision drops ``factory_send_records``
-    and ``library_tray_sends.release_attempt_id`` and nothing else, and the
-    next upgrade adds them again, the record's ``taken_at`` included."""
+    and ``library_tray_sends.release_attempt_id``, beside the repository facts'
+    table above it, and nothing else, and the next upgrade adds them again, the
+    record's ``taken_at`` included."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -505,9 +506,11 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert {"taken_at", "typed_at", "text"} <= {
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
-            command.downgrade(config, "b4e7d2a91c06@-1")
+            # The repository facts' revision sits above the send records', so the same downgrade drops its table.
+            command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
-            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_send_records"}
+            assert set(inspect(connection).get_table_names()) == head_tables - {
+                "factory_send_records", "factory_memory_repository_facts"}
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
