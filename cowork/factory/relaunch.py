@@ -485,7 +485,7 @@ def _relaunch_in_transaction(
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        # Only Claude Code reads memory.md today, so only its relaunch takes the frame.
+        # Claude Code takes its frame before the slots. Codex's SessionStart hook reads the slots.
         memory_md=memory_md if codex else with_frame(agent_frame(
             item=item, flow_agent=started.flow_agent, harness="claude_code",
             part_label=launch_part_label(session=session, session_id=session_id),
