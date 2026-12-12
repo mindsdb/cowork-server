@@ -298,6 +298,7 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session.
 StartHarness = Literal["claude_code", "codex_engine", "codex_tab"]
+LaunchMode = Literal["own_login", "mindshub"]
 
 #: The harnesses desktop main runs in a hosted tab, which the spawn, exit,
 #: restore and relaunch routes take. Mirrored in cowork's
@@ -310,6 +311,16 @@ def start_launch_mode(*, harness: str) -> Literal["own_login"] | None:
     """The launch mode a Start's pick names on ``harness``: the user's own login on Claude Code. A Codex tab runs
     on the user's own Codex sign-in and a Codex engine session on MindsHub, and neither names a launch mode."""
     return "own_login" if harness == "claude_code" else None
+
+
+def supports_launch_mode(*, harness: str, mode: LaunchMode | None) -> bool:
+    """Only Claude picks a billing path. Codex names its path with the harness."""
+    return mode in ("own_login", "mindshub") if harness == "claude_code" else mode is None
+
+
+def waiting_for_served_model_records(*, mode: LaunchMode | None) -> bool:
+    """Factory can start this billing path once it records the release that served each request."""
+    return mode == "mindshub"
 
 
 #: Effort values supported by the hosted Claude Start box, mirrored in cowork src/shared/factory-contract.ts.
@@ -673,6 +684,8 @@ GoRefusal = Literal[
     "go_used",
     # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's.
     "go_auto_own_login",
+    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings.
+    "go_auto_skips_asks",
     # 409: the go's pick is a harness or launch mode this build can't launch.
     "go_unsupported",
     "go_invalid_origin",
@@ -693,6 +706,7 @@ GoRefusal = Literal[
     # 409: one of the Project's extra folders is missing, can't be read, or
     # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
     "extra_folder_unavailable",
+    "mindshub_cost_records_pending",
 ]
 
 #: The ``detail`` of a Start's 422 refusals for the Library page it names as
@@ -971,8 +985,10 @@ class GoCheckAnswer(BaseModel):
     #: None only for the coordinator, which runs for its Cowork project and on no work item.
     work_item_id: str | None
     harness: StartHarness
-    #: ``own_login`` on Claude Code, and None on Codex.
-    launch_mode: Literal["own_login"] | None
+    #: The approved Claude billing path. A Codex harness determines its own path.
+    launch_mode: LaunchMode | None
+    #: The project owning the Claude config directory, absent on older answers.
+    project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     model: str | None
     effort: str | None
     ultracode: bool
@@ -1182,6 +1198,7 @@ RelaunchRefusal = Literal[
     # 409: one of the Project's extra folders is missing, can't be read, or
     # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
     "extra_folder_unavailable",
+    "mindshub_cost_records_pending",
 ]
 
 
@@ -1224,6 +1241,8 @@ class RelaunchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     intent: RelaunchIntent
+    #: Only a user-initiated resume may switch a hosted conversation to their personal login.
+    launch_mode: Literal["own_login"] | None = None
     #: As ``GoCheckRequest`` takes them, for the new ``session.launching``.
     harness_version: HarnessVersionText | None
     telemetry: TelemetryChoice
@@ -1273,6 +1292,8 @@ class ClaudeRelaunchAnswer(_RelaunchAnswerFields):
     src/shared/factory-contract.ts."""
 
     harness: Literal["claude_code"]
+    launch_mode: LaunchMode = "own_login"
+    project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The session ``claude --resume <id>`` reopens.
     harness_session_id: SessionIdText
     effort: ClaudeStartEffort | None

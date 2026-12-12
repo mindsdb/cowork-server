@@ -228,17 +228,21 @@ def test_engine_project_default_precedes_user_default_only_after_a_launchable_ki
         assert resolve("tests") == kind
 
 
-def test_unsupported_project_override_falls_through_to_user_row(picks, factory_home, factory_work_item_project):
+@pytest.mark.parametrize(("effort", "mode", "model"), [
+    ("high", "mindshub", "other-model"),
+    ("turbo", "own_login", "claude-sonnet-5-5"),
+])
+def test_project_claude_override_and_unsupported_fallback(picks, factory_home, factory_work_item_project, effort, mode, model):
     project = factory_work_item_project
     with write_transaction(db_uri=factory_home.db_uri) as session:
         session.add(KindOfWorkRow(id=str(uuid4()), owner_user_id="alex", project_id=project, work_kind="docs",
-                                  harness="claude_code", launch_mode="mindshub", model="other-model", effort="high",
+                                  harness="claude_code", launch_mode="mindshub", model="other-model", effort=effort,
                                   ultracode=False, mode="manual"))
     reply = picks.get(FACTORY_START_PREFILL_PATH, headers={"Authorization": f"Bearer {TOKEN}"},
                       params={"project_id": project, "work_kind": "docs", "harness": "claude_code"})
     assert reply.status_code == 200
     assert reply.json()["prefill_source"] == "kind_of_work_table"
-    assert (reply.json()["prefill"]["model"], reply.json()["prefill"]["launch_mode"]) == ("claude-sonnet-5-5", "own_login")
+    assert (reply.json()["prefill"]["model"], reply.json()["prefill"]["launch_mode"]) == (model, mode)
 
 
 def test_unrecognized_stored_harness_skips_only_its_row(picks, factory_home, factory_work_item_project, caplog):

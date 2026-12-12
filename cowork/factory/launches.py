@@ -46,7 +46,8 @@ from cowork.factory.contract import (
     PluginSkill,
     SideloadAnswer,
     StartHarness,
-    start_launch_mode,
+    supports_launch_mode,
+    waiting_for_served_model_records,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -61,7 +62,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
-from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, engine_go_holds
+from cowork.factory.go_records import GO_DECISION, GoPick, auto_claude_needs_click, auto_may_start, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
@@ -224,7 +225,7 @@ def _coordinator_name(*, session: Session, row: AskRow) -> str:
 
 #: A go check's refusal whose write commits before its caller raises it: the
 #: go's ask closes, or the Start box's card reopens for a changed kind.
-CommittedRefusal = Literal["go_changed", "go_work_item_closed"]
+CommittedRefusal = Literal["go_changed", "go_work_item_closed", "mindshub_cost_records_pending"]
 
 
 def _first_agent_refused(
@@ -271,10 +272,10 @@ class CheckoutChanged(GoRefused):
 
 
 class PermissionChanged(GoRefused):
-    """The Code Project no longer holds the permission mode a Codex engine go would run in."""
+    """An unused go needs a fresh card showing the current permissions."""
 
-    def __init__(self, opened_seq: int):
-        super().__init__(status_code=409, detail="go_changed")
+    def __init__(self, opened_seq: int, *, detail: GoRefusal = "go_changed"):
+        super().__init__(status_code=409, detail=detail)
         self.opened_seq = opened_seq
 
 
@@ -308,7 +309,9 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
                 or row.go_pick is None or row.launch_session_id is not None):
             return
-        if engine_go_holds(session=db, project_id=row.project_id, pick=GoPick.model_validate(row.go_pick)):
+        pick = GoPick.model_validate(row.go_pick)
+        if (engine_go_holds(session=db, project_id=row.project_id, pick=pick)
+                and not (row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick))):
             return
         reopen_launch_ask(session=db, row=row, reason="permission_changed")
     notifier_for(db_uri=db_uri).publish()
@@ -332,6 +335,8 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
         raise GoRefused(status_code=409, detail="go_invalid_origin")
     if row.go_by == "auto" and not auto_may_start(pick=pick):
         raise GoRefused(status_code=409, detail="go_auto_own_login")
+    if row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick):
+        raise PermissionChanged(row.opened_seq, detail="go_auto_skips_asks")
     # The go's pick names the harness the request launches: Claude Code with
     # the user's own login, a Codex tab on the user's own Codex sign-in, or a
     # Codex engine session; neither Codex path has a launch mode. The
@@ -339,7 +344,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # other agent joins one.
     coordinator = pick.flow_agent == "coordinator"
     # Only a Codex tab opens Codex's trust step before its agent starts.
-    if (pick.harness != request.harness or pick.launch_mode != start_launch_mode(harness=request.harness)
+    if (pick.harness != request.harness or not supports_launch_mode(harness=request.harness, mode=pick.launch_mode)
             or coordinator != (row.work_item_id is None) or (coordinator and pick.harness not in HOSTED_HARNESSES)
             or (request.trust_step and pick.harness != "codex_tab")):
         raise GoRefused(status_code=409, detail="go_unsupported")
@@ -396,6 +401,9 @@ def use_go_in_transaction(
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits."""
     row, pick, work_item = approved_launch(session=session, request=request)
+    if waiting_for_served_model_records(mode=pick.launch_mode):
+        reopen_launch_ask(session=session, row=row, reason="mindshub_cost_records_pending")
+        return "mindshub_cost_records_pending"
     proposal = proposal_of(row=row)
     if work_item is not None:
         refused = _first_agent_refused(session=session, row=row, proposal=proposal, pick=pick, item=work_item)
@@ -476,6 +484,7 @@ def use_go_in_transaction(
     return GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
+        project_id=row.project_id if pick.launch_mode == "mindshub" else None,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
         memory_md=memory_md, extra_folders=extra_folders,

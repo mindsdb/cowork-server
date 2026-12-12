@@ -3,14 +3,16 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import Field
 
 from cowork import capability_tokens
 from cowork.api.v1.permissions import WindowProof, require
-from cowork.coding import anthropic_grant
+from cowork.coding import anthropic_access
 from cowork.coding.anthropic_proxy import anthropic_error, forward_anthropic
 from cowork.coding.inference_proxy import read_inference_body
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.runtime_credential import missing_minds_key_message
 from cowork.schemas.base import CamelRequest, CamelResponse
 
 router = APIRouter()
@@ -21,12 +23,9 @@ AGENT_PATHS = frozenset(f"/api/v1/coding/anthropic/{path}" for path in (MESSAGES
 MAX_MESSAGES_BODY_BYTES = 32 * 1024 * 1024
 
 
-class GrantResponse(CamelResponse):
-    state: anthropic_grant.GrantState
-    # Both are present only for a session_id. A sidecar holding no tab record for
-    # the session, as after a restart, says unknown, and then revoked too.
-    revoked: bool | None = None
-    unknown: bool | None = None
+class TokenStatus(CamelResponse):
+    revoked: bool
+    unknown: bool
 
 
 class MintRequest(CamelRequest):
@@ -38,52 +37,42 @@ class MintResponse(CamelResponse):
     token: str
 
 
-@router.get("/grant", response_model_exclude_none=True)
-async def grant(session_id: UUID | None = None) -> GrantResponse:
-    desktop = anthropic_grant.is_desktop_sidecar()
-    grants = anthropic_grant.desktop_grant
-    state = grants.state if desktop else "hidden"
-    if session_id is None:
-        return GrantResponse(state=state)
-    unknown = not capability_tokens.has_anthropic_tab(session_id=str(session_id))
-    return GrantResponse(
-        state=state,
-        revoked=not desktop or unknown or not grants.has_live_token(str(session_id)),
-        unknown=unknown,
+@router.get("/tokens/{session_id}")
+async def token_status(session_id: UUID) -> TokenStatus:
+    revoked, unknown = capability_tokens.anthropic_status(
+        session_id=str(session_id), db_uri=get_app_settings().database.uri,
+        generation=anthropic_access.desktop_access.generation,
     )
+    return TokenStatus(revoked=revoked, unknown=unknown)
 
 
 @router.post("/tokens", dependencies=[Depends(require(WindowProof))], response_model=MintResponse, status_code=201)
 async def mint(body: MintRequest) -> MintResponse | Response:
-    token = None
-    if anthropic_grant.is_desktop_sidecar():
-        token = await anthropic_grant.desktop_grant.mint(session_id=str(body.session_id), task_id=body.task_id)
-    if not token:
-        return anthropic_error(403, "permission_error", "MindsHub access could not be confirmed.")
+    tab = anthropic_access.desktop_access.tab(body.task_id)
+    if tab is None:
+        return anthropic_error(403, "permission_error", missing_minds_key_message())
+    token = capability_tokens.mint(purpose="inference", session_id=str(body.session_id), anthropic_tab=tab)
     return MintResponse(token=token)
 
 
 @router.delete("/tokens/{session_id}", dependencies=[Depends(require(WindowProof))], status_code=204)
-async def revoke(session_id: UUID) -> Response:
-    if not anthropic_grant.is_desktop_sidecar():
+async def revoke(session_id: UUID, if_match: Annotated[str | None, Header()] = None) -> Response:
+    if not anthropic_access.is_desktop_sidecar():
         return anthropic_error(403, "permission_error", "Desktop session required.")
-    anthropic_grant.desktop_grant.close(str(session_id))
+    if not capability_tokens.revoke_anthropic_tab(session_id=str(session_id), if_match=if_match):
+        return Response(status_code=412)
     return Response(status_code=204)
 
 
 def _authorization(token: str | None) -> tuple[str, str] | Response:
-    record = capability_tokens.verify(
-        token=token, purpose="inference", anthropic=True,
-    )
-    if record is None or record.anthropic_tab is None:
-        return anthropic_error(401, "authentication_error", "Invalid session token.")
-    credential = anthropic_grant.current_credential()
-    status = anthropic_grant.desktop_grant.status_for(record.anthropic_tab)
-    if not anthropic_grant.is_desktop_sidecar() or not credential or status == 403:
-        return anthropic_error(403, "permission_error", "MindsHub access ended.")
-    if status == 401:
-        return anthropic_error(401, "authentication_error", "This session token has been revoked.")
-    return credential, record.anthropic_tab.task_id
+    tab = capability_tokens.anthropic_tab(token=token, db_uri=get_app_settings().database.uri)
+    access = anthropic_access.desktop_access
+    if tab is None or tab.generation != access.generation:
+        return anthropic_error(401, "authentication_error", "Invalid or revoked session token.")
+    credential = access.credential()
+    if not anthropic_access.is_desktop_sidecar() or not credential:
+        return anthropic_error(403, "permission_error", missing_minds_key_message())
+    return credential, tab.task_id
 
 
 async def _forward(request: Request, path: str) -> Response:

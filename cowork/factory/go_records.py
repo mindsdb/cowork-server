@@ -22,7 +22,7 @@ from cowork.factory.events import Effort, HarnessPick, MemoryLevel
 from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.permission_contracts import engine_mode
-from cowork.factory.permission_setting import project_permission_mode
+from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
 from cowork.factory.write_path import write_transaction
 
@@ -112,6 +112,13 @@ class AutoGoNeedsClick(GoNotRecorded, ValueError):
     waits for the user's click: Cowork never starts an agent on a personal
     login by itself.
     """
+
+
+def auto_claude_needs_click(*, project_id: str, pick: GoPick) -> bool:
+    """Auto requires a hosted Claude setting and permission pick that both allow asks."""
+    return (pick.harness == "claude_code" and pick.launch_mode == "mindshub"
+            and (pick.permission_mode in ("bypassPermissions", "dontAsk")
+                 or claude_mindshub_skips_asks(project_id=project_id) is not False))
 
 
 def auto_may_start(*, pick: GoPick) -> bool:
@@ -243,6 +250,8 @@ def record_go_in_transaction(
     # The broker's own test for an ask the window can still answer.
     if row.state != "open" or row.sent_at is not None:
         raise GoAskClosed("the ask is not open")
+    if go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick):
+        raise AutoGoNeedsClick("go_auto_skips_asks")
     if not engine_go_holds(session=db, project_id=row.project_id, pick=pick):
         raise GoPermissionChanged("the Code Project's permission mode is not the one the ask showed")
     row.memory_level = memory_level

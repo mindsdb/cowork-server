@@ -9,7 +9,7 @@ from cowork.coding.contracts import PermissionMode, ReasoningEffort
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import Proposal
 from cowork.factory.contract import (
-    ClaudeStartEffort, CodexEffort, FirstAgent, ModelId, StartHarness, start_launch_mode,
+    ClaudeStartEffort, CodexEffort, FirstAgent, LaunchMode, ModelId, StartHarness, start_launch_mode, supports_launch_mode,
 )
 from cowork.factory.go_records import GoPick
 from cowork.factory.kind_of_work import resolve_start_prefill
@@ -30,6 +30,8 @@ class FactoryStartPick(BaseModel):
     effort: ReasoningEffort | None
     ultracode: StrictBool
     harness: StartHarness = "claude_code"
+    # Keep the original request digest for personal-login Claude and both Codex paths.
+    launch_mode: LaunchMode | None = Field(default=None, exclude_if=lambda value: value != "mindshub")
     # Both permission fields are left out at their defaults, so a click from an
     # older window still hashes to its stored digest and reads back unchanged.
     #: "Ask in the Inbox for this agent".
@@ -40,6 +42,10 @@ class FactoryStartPick(BaseModel):
 
     @model_validator(mode="after")
     def validate_harness_pick(self) -> "FactoryStartPick":
+        if self.launch_mode is None:
+            self.launch_mode = start_launch_mode(harness=self.harness)
+        if not supports_launch_mode(harness=self.harness, mode=self.launch_mode):
+            raise ValueError("Only Claude Code takes a launch mode")
         if self.harness == "claude_code" and self.effort is not None and self.effort not in get_args(ClaudeStartEffort):
             raise ValueError("Unsupported Claude effort")
         if self.harness == "codex_tab" and self.effort is not None and self.effort not in get_args(CodexEffort):
@@ -49,10 +55,6 @@ class FactoryStartPick(BaseModel):
         if self.harness != "codex_engine" and self.engine_permission_mode is not None:
             raise ValueError("The engine permission mode is a Codex engine setting")
         return self
-
-    @property
-    def launch_mode(self) -> Literal["own_login"] | None:
-        return start_launch_mode(harness=self.harness)
 
     def go_pick(self, *, flow_agent: FlowAgent) -> GoPick:
         """The go this click records for ``flow_agent``. Ask in the Inbox starts Claude Code with
@@ -139,7 +141,7 @@ def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: st
     return Proposal(
         work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent, start_line=lines[pick.harness],
         start_line_heads=lines, launch_mode=pick.launch_mode, repositories=item.repositories,
-        working_folder="", **pick.model_dump(),
+        working_folder="", **pick.model_dump(exclude={"launch_mode"}),
     )
 
 

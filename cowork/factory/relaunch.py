@@ -78,6 +78,7 @@ from cowork.factory.contract import (
     RestorableTab,
     RestorableTabs,
     SessionIdText,
+    waiting_for_served_model_records,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -430,6 +431,15 @@ def _relaunch_in_transaction(
     tab, projection = newest.tab, newest.projection
     assert tab is not None and projection is not None
     codex = launch.harness == "codex_tab"
+    started = newest.data
+    # A crash before registration leaves the tab row on its previous launch.
+    launch_mode = None if codex else (started.launch_mode or tab.launch_mode or "own_login")
+    if request.launch_mode is not None:
+        if codex or request.intent != "resume" or tab.launch_mode != "mindshub":
+            raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
+        launch_mode = request.launch_mode
+    if waiting_for_served_model_records(mode=launch_mode):
+        raise RelaunchRefused(status_code=409, detail="mindshub_cost_records_pending")
     # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
     # keeps a Codex tab's flags.
     go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first() if codex else None
@@ -443,7 +453,6 @@ def _relaunch_in_transaction(
     # trust step again; Start again leaves it.
     trust_step = newest.owes_start_line and start_line is None
     item = _work_item(session=session, owner=owner, work_item_id=launch.work_item_id)
-    started = newest.data
     plan_approved = False
     if (codex and ask_first and request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
             and item is not None and item.flow_step == started.flow_agent and item.flow_step in handoffs.PLAN_STEPS
@@ -462,16 +471,21 @@ def _relaunch_in_transaction(
             session=session, user_id=launch.user_id, project_id=launch.project_id, flow_agent=started.flow_agent,
             number=item.number,
         )
+    mode = "manual" if request.launch_mode is not None else pick.mode
+    launch_pick = started.launch
+    if launch_pick is not None and request.launch_mode is not None:
+        personal = launch_pick.launched.model_copy(update={"launch_mode": launch_mode, "mode": mode})
+        launch_pick = launch_pick.model_copy(update={"launched": personal, "took": "own_pick"})
     event = SessionLaunching(
         user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
         work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
         data=SessionLaunchingData(
-            name=name, flow_agent=started.flow_agent, launch_mode=pick.launch_mode, model=pick.model,
+            name=name, flow_agent=started.flow_agent, launch_mode=launch_mode, model=pick.model,
             # The effort the user's shell exports overrides a Claude Code pick, as at the go.
             effort=(None if codex else request.shell_effort_override) or pick.effort, ultracode=pick.ultracode,
-            mode=pick.mode,
+            mode=mode,
             # An agent started to update a Library page keeps that page, as a run again of it does.
-            launch=started.launch, started_by=started.started_by, update_page_id=started.update_page_id,
+            launch=launch_pick, started_by=started.started_by, update_page_id=started.update_page_id,
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
@@ -509,7 +523,8 @@ def _relaunch_in_transaction(
     else:
         assert tab.harness_session_id is not None
         answer = ClaudeRelaunchAnswer(
-            **common, harness="claude_code", harness_session_id=tab.harness_session_id,
+            **common, harness="claude_code", harness_session_id=tab.harness_session_id, launch_mode=launch_mode,
+            project_id=launch.project_id if "mindshub" in (launch_mode, tab.launch_mode) else None,
             effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
             resume_effort=_known(adapter=_CLAUDE_EFFORT, value=tab.resume_effort),
             resume_model=_known(adapter=_MODEL_ID, value=_model_picked_since_turn(

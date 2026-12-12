@@ -28,7 +28,7 @@ from cowork.factory.contract import (
     CodexEffort,
     ModelId,
     StartHarness,
-    start_launch_mode,
+    supports_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line
 from cowork.factory.events import MemoryLevel
@@ -110,7 +110,7 @@ class FactoryStartRequest(BaseModel):
         if value is not None:
             pick = value.prefill
             if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
-                    or pick.launch_mode != start_launch_mode(harness=pick.harness)):
+                    or not supports_launch_mode(harness=pick.harness, mode=pick.launch_mode)):
                 raise ValueError("the opening must be a supported first Start pick")
             displayed_pick(pick.model_dump())
         return value
@@ -375,7 +375,7 @@ def _record_click(
     coordinator = proposal.flow_agent == "coordinator"
     by_coordinator = proposal.proposed_by_session_id is not None
     if (proposal.flow_agent not in _STARTABLE_AGENTS or proposal.harness not in get_args(StartHarness)
-            or proposal.launch_mode != start_launch_mode(harness=proposal.harness)
+            or not supports_launch_mode(harness=proposal.harness, mode=proposal.launch_mode)
             or (coordinator and (proposal.harness not in HOSTED_HARNESSES or pick.harness != proposal.harness))
             or (by_coordinator and (proposal.harness, pick.harness) != ("claude_code", "claude_code"))
             or _coordinator_proposal_refused(session=session, row=row, proposal=proposal)):
@@ -561,7 +561,7 @@ def start_coordinator(
             check_coordinator_repositories(session=session, project_id=project.project_id)
             proposal = Proposal(
                 flow_agent="coordinator", start_line=coordinator_start_line(label=project.label),
-                launch_mode=request.pick.launch_mode, working_folder="", **request.pick.model_dump(),
+                launch_mode=request.pick.launch_mode, working_folder="", **request.pick.model_dump(exclude={"launch_mode"}),
             )
             row = _open_proposal(
                 session=session, ask_id=ask_id, owner=owner, project_id=project.project_id, proposal=proposal,

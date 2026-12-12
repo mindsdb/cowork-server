@@ -546,9 +546,10 @@ def test_the_launch_routes_and_codes():
     assert contract.HOSTED_TAB_EXIT_PATH == "/api/v1/factory/hosted-tabs/{session_id}/exit"
     assert contract.SESSION_END_PATH == "/api/v1/factory/sessions/{session_id}/end"
     assert get_args(contract.GoRefusal) == (
-        "go_not_found", "go_used", "go_auto_own_login", "go_unsupported", "go_invalid_origin",
+        "go_not_found", "go_used", "go_auto_own_login", "go_auto_skips_asks", "go_unsupported", "go_invalid_origin",
         "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
+        "mindshub_cost_records_pending",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     assert get_args(contract.LaunchFailedReason) == (
@@ -629,7 +630,7 @@ def test_the_launch_bodies():
         "harness", "allow_failed_setup", "shell_effort_override", "trust_step",
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
-        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "model",
+        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md", "extra_folders",
         "plugin_skills", "sideload_locked",
     ]
@@ -699,7 +700,7 @@ def test_the_relaunch_routes_and_values():
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
-        "extra_folder_unavailable",
+        "extra_folder_unavailable", "mindshub_cost_records_pending",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -714,9 +715,9 @@ def test_the_relaunch_bodies():
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
-        "intent", "harness_version", "telemetry", "shell_effort_override",
+        "intent", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
     ]
-    # Both harnesses' answers name the same fields, so desktop main reads one shape and narrows it on ``harness``.
+    # Only Claude needs a billing path and the project owning its config.
     fields = sorted([
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
@@ -724,7 +725,8 @@ def test_the_relaunch_bodies():
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
-        assert sorted(model.model_fields) == fields
+        extra = ["launch_mode", "project_id"] if model is contract.ClaudeRelaunchAnswer else []
+        assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
@@ -733,7 +735,7 @@ def test_the_relaunch_bodies():
     claude = RELAUNCH_ANSWER.validate_python(CLAUDE_ANSWER)
     assert (type(claude), claude.resume_effort) == (contract.ClaudeRelaunchAnswer, "xhigh")
     assert RELAUNCH_ANSWER.dump_python(claude, mode="json") == {
-        **CLAUDE_ANSWER, "ports": {}, "extra_folders": [], "start_line": None, "trust_step": False, "ask_first": False,
+        **CLAUDE_ANSWER, "launch_mode": "own_login", "ports": {}, "extra_folders": [], "start_line": None, "trust_step": False, "ask_first": False,
         "plan_approved": False, "pick_hint": None,
     }
     codex = RELAUNCH_ANSWER.validate_python(CODEX_ANSWER)
@@ -858,7 +860,7 @@ def test_the_start_pick_and_engine_permission():
     from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 
     assert list(FactoryStartPick.model_fields) == [
-        "model", "effort", "ultracode", "harness", "ask_first", "engine_permission_mode",
+        "model", "effort", "ultracode", "harness", "launch_mode", "ask_first", "engine_permission_mode",
     ]
     assert list(EnginePermission.model_fields) == ["engine_mode", "skips_asks"]
     assert list(AgentFolder.model_fields) == ["path", "base_ref"]
@@ -866,7 +868,12 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-2:] == ["permission", "agent_folder"]
+    assert list(OpenAsk.model_fields)[-3:] == ["permission", "agent_folder", "claude_mindshub_skips_asks"]
+    legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
+    own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")
+    assert legacy.model_dump() == own.model_dump()
+    assert legacy.launch_mode == "own_login" and "launch_mode" not in own.model_dump()
+    assert FactoryStartPick(**legacy.model_dump(), launch_mode="mindshub").model_dump()["launch_mode"] == "mindshub"
     plain = FactoryStartPick(model="gpt", effort=None, ultracode=False, harness="codex_engine")
     assert plain.model_dump(mode="json") == {"model": "gpt", "effort": None, "ultracode": False, "harness": "codex_engine"}
     shown = FactoryStartPick.model_validate({**plain.model_dump(), "ask_first": True, "engine_permission_mode": "full_access"})

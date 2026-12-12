@@ -135,6 +135,24 @@ async def test_ask_in_the_inbox_starts_claude_code_in_its_default_permission_mod
         assert launch.json()["permission_mode"] == permission_mode
 
 
+async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(api, body, factory_home):
+    async with api as client:
+        request = {**body, "pick": {**PICK, "launch_mode": "mindshub"}}
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert (replay.status_code, replay.json()) == (201, posted.json())
+        personal = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert (personal.status_code, personal.json()["reason"]) == (409, "start_request_conflict")
+        ask = posted.json()["proposal_ask_id"]
+        held = await check(client, session_id=str(uuid4()), ask_id=ask)
+        assert (held.status_code, held.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        assert (card.ask_id, card.proposal.launch_mode, card.proposal.model) == (ask, "mindshub", PICK["model"])
+        assert card.launch_failure_reason == "mindshub_cost_records_pending"
+        assert not any(event.kind == "session.launching" for event in _events(home=factory_home))
+
+
 async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(api, body, factory_home, monkeypatch):
     async with api as client:
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)

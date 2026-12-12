@@ -165,7 +165,7 @@ def resolve_start_prefill(
         if pick.model is not None and re.fullmatch(MODEL_ID_PATTERN, pick.model) is None:
             return False
         if pick.harness == "claude_code":
-            return pick.launch_mode == "own_login" and (pick.effort is None or pick.effort in get_args(ClaudeStartEffort))
+            return pick.launch_mode in ("own_login", "mindshub") and (pick.effort is None or pick.effort in get_args(ClaudeStartEffort))
         if pick.harness == "codex_engine" and not engine_efforts.offers(pick.model, pick.effort):
             return False
         if pick.harness == "codex_tab" and pick.effort is not None and pick.effort not in get_args(CodexEffort):
