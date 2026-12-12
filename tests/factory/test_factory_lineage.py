@@ -645,13 +645,14 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
 
 
 def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone_and_upgrades_again(factory_home):
-    """Rolling back the send records revision, once the work item UUID and
-    standards revisions above it are rolled back, drops ``factory_send_records``
-    and ``library_tray_sends.release_attempt_id`` and nothing else of its own.
-    The UUID revision's downgrade brings back ``factory_work_item_counters``, and
-    the standards revision's drops ``factory_memory_folders``. The next upgrade
-    adds them again, the record's ``taken_at`` included, and drops the counters
-    again."""
+    """Rolling back the send records revision, once the work item UUID,
+    standards and repository facts' revisions above it are rolled back, drops
+    ``factory_send_records`` and ``library_tray_sends.release_attempt_id`` and
+    nothing else of its own. The UUID revision's downgrade brings back
+    ``factory_work_item_counters``, the standards revision's drops
+    ``factory_memory_folders``, and the repository facts' revision's drops
+    their table. The next upgrade adds them again, the record's ``taken_at``
+    included, and drops the counters again."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -673,6 +674,8 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert {"taken_at", "typed_at", "text"} <= {
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
+            # The UUID and repository facts' revisions sit above the send records', so the same downgrade drops
+            # the facts' table and brings back the work item counters.
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
