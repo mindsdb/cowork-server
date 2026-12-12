@@ -13,6 +13,8 @@ from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 from cowork.factory.work_item_contracts import FlowAgent, WorkItemRepository, WorkKind
 
 Harness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
+#: The two Codex harnesses: Codex · MindsHub on Code's engine, and a Codex tab in the user's terminal.
+CODEX_HARNESSES: frozenset[Harness] = frozenset({"codex_engine", "codex_tab"})
 #: The efforts each harness offers. A Codex engine's entry is None: it takes
 #: the levels its model advertises in MindsHub's model listing, such as
 #: ``none`` on some GPT models, so any effort of the ``ReasoningEffort`` shape
@@ -223,6 +225,8 @@ class AskOpening(BaseModel):
     page_id: str | None = None
     line: int | None = Field(default=None, ge=1)
     item_key: str | None = None
+    #: Anton's chat id on an Anton ask, and the Codex conversation a Codex tab writer's Plan ask opened in
+    #: (``AskRow.conversation_id``).
     conversation_id: str | None = None
     question_id: str | None = None
 

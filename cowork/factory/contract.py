@@ -17,13 +17,14 @@ without a mirror.
 
 from collections.abc import Mapping
 from enum import StrEnum
+from pathlib import PurePath
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_item_contracts import WRITERS, FlowAgent
 
 # The Factory MCP question hold and the Codex engine's cowork tool timeout.
 ASK_USER_TIMEOUT_SECONDS = 600
@@ -840,6 +841,29 @@ SessionIdText = Annotated[str, StringConstraints(pattern=SESSION_ID_PATTERN)]
 CODEX_CONVERSATION_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 CodexConversationIdText = Annotated[str, StringConstraints(pattern=CODEX_CONVERSATION_ID_PATTERN)]
 
+#: The longest Codex home a spawn record names, in characters: Linux's
+#: PATH_MAX, which is longer than macOS's. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+CODEX_HOME_MAX_CHARS = 4096
+
+
+def _absolute_path(value: str) -> str:
+    """Refuse a path that isn't absolute on the platform the sidecar runs on, or that holds a NUL.
+
+    On Windows a path is absolute only with a drive and a root (``C:\\codex``) or as a UNC share
+    (``\\\\server\\share\\codex``). A rooted path with no drive (``\\codex``) or a drive-relative one
+    (``C:codex``) resolves against each process's current drive, so it is refused, though Node's
+    ``path.isAbsolute`` takes the first. A spawn that names one gets 422 and its tab never registers, so desktop
+    main's ``spawnCodex`` (cowork's src/main/factory/launcher.ts) leaves such a home out."""
+    if "\0" in value or not PurePath(value).is_absolute():
+        raise ValueError("must be an absolute path")
+    return value
+
+
+CodexHomeText = Annotated[
+    str, StringConstraints(min_length=1, max_length=CODEX_HOME_MAX_CHARS), AfterValidator(_absolute_path),
+]
+
 #: The longest ask id the go check takes. Desktop main refuses a longer one
 #: before it asks. Mirrored in cowork's src/shared/factory-contract.ts.
 ASK_ID_MAX_CHARS = 256
@@ -1047,6 +1071,23 @@ class HostedTabSpawned(BaseModel):
     #: The tab row keeps none of it. ``none`` names the agent's missing tools
     #: on its Agents row (``hosted_tabs.record_spawned``).
     cowork_tools: CoworkTools
+    #: The Codex home a Codex tab's process runs with: ``$CODEX_HOME`` as the
+    #: tab's login shell sets it to an absolute path, else ``~/.codex``. None
+    #: on Claude Code. The rollout reader finds a usage limit's reset time
+    #: under it, since the sidecar's own environment may name another home.
+    codex_home: CodexHomeText | None = None
+    #: True when the process runs Codex's trust step, as a launch that opened
+    #: the trust step does, and as desktop main does in place of a restore's,
+    #: Resume's or Reopen's ``codex resume``, or of a Start again's start line,
+    #: while its read of the user's Codex config says Codex doesn't trust
+    #: Cowork's hooks. That launch's own data says nothing of it, and the trust
+    #: step carries no hook or telemetry token, so the trust watcher
+    #: (``codex_trust``) reads this to count its ten seconds, and the sidecar
+    #: reads it to leave the agent Stopped, with its folders, at the process's
+    #: own exit, whatever its code (``hosted_tabs.record_exit``). A quit's
+    #: receipt leaves the launch open for the next start's restore, as for any
+    #: other process. False on Claude Code.
+    trust_step: bool = Field(default=False, strict=True)
 
 
 class HostedTabExit(BaseModel):
@@ -1246,6 +1287,7 @@ class ClaudeRelaunchAnswer(_RelaunchAnswerFields):
     trust_step: Literal[False] = False
     #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.
     ask_first: Literal[False] = False
+    plan_approved: Literal[False] = False
     pick_hint: None = None
 
 
@@ -1261,8 +1303,9 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
     #: and opens Codex's picker.
     harness_session_id: CodexConversationIdText | None
     effort: CodexEffort | None
-    #: The effort a resume passes; None once the agent reported another level,
-    #: or when the recorded value is not one of Codex's efforts.
+    #: The effort a resume through Codex's picker passes, with ``model``
+    #: beside it. A resume by id passes none. None once the agent reported
+    #: another level, or when the recorded value is not one of Codex's efforts.
     resume_effort: CodexEffort | None
     #: The go's start line on Start again, which starts the agent with it as
     #: a first launch does. None on every relaunch that resumes a
@@ -1275,12 +1318,22 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
     #: The go's Ask in the Inbox, as the go check answered it, so the new
     #: process gets the same Codex flags.
     ask_first: bool = False
+    #: Resume the writer settings for the current conversation and its approved plan.
+    plan_approved: bool = False
     #: The go's start line on a relaunch that opens Codex's picker: no
     #: conversation id, no start line and no trust step. Codex shows each
     #: conversation by its first message, so the user picks the one that
     #: starts with it, or pastes it when none does. None otherwise.
     pick_hint: str | None = None
-    #: Codex's resume keeps the conversation's own model and takes no Claude Code flag.
+    #: Codex's resume takes no Claude Code flag. ``model`` is the agent's
+    #: current model, which ``/model`` in the tab moves (``model.changed``).
+    #: ``codex resume <id>`` with no ``-m`` and no override of the model, the
+    #: provider or the reasoning effort restores the conversation's saved
+    #: model and effort. Any one of them makes Codex take the rest from the
+    #: user's config. So desktop main's ``buildCodexResumeArgs`` (cowork's
+    #: src/main/factory/codex-args.ts) passes neither ``-m`` nor an effort on
+    #: a resume by id, and passes ``model`` as ``-m`` only beside
+    #: ``resume_effort`` through Codex's picker.
     ultracode: Literal[False] = False
     resume_model: None = None
     permission_pick: None = None
@@ -1288,6 +1341,11 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
 
     @model_validator(mode="after")
     def _one_way_to_start(self) -> Self:
+        if self.plan_approved and (
+            not self.ask_first or self.flow_agent not in WRITERS
+            or self.harness_session_id is None or self.start_line is not None or self.trust_step
+        ):
+            raise ValueError("an approved Codex plan requires a writer resuming its conversation with Ask in the Inbox")
         if self.start_line is not None and self.trust_step:
             raise ValueError("Start again leaves the trust step, so it opens no trust step")
         if self.pick_hint is not None and (

@@ -128,6 +128,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("9983229dba77", set()),
     ("275d68f0a48c", set()),
     ("af65798f277f", set()),
+    ("63ab4ed912fc", set()),
     ("b4e7d2a91c06", set()),
 ]
 
@@ -505,7 +506,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
             command.downgrade(config, "b4e7d2a91c06@-1")
-            assert lineage.factory_heads(connection=connection) == ("af65798f277f",)
+            assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == head_tables - {"factory_send_records"}
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
@@ -1378,8 +1379,8 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
             )
             with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
                 command.downgrade(config, "9983229dba77")
-            # The send records' and Project extra folders' revisions sit above the worktree folders', so they
-            # downgrade before the refusal, and the refused step stays.
+            # The Project extra folders', hosted Codex plan approval's and send records' revisions sit above the
+            # worktree folders', so they downgrade before the refusal, and the chosen-root revision stays applied.
             assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
     finally:
