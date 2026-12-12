@@ -44,7 +44,7 @@ PREVIEW_SUITE_GROUP = {
 }
 # Every variable the terminal step reads, as a passing fresh run on a PR into staging sets them.
 PR_TESTS_ENV = dict(
-    BASE="staging", ORDINARY="false", ORDINARY_RESULT="skipped", ORDINARY_URL="", SUPERSEDED="",
+    BASE="staging", FACTORY_CONTRACT="skipped", ORDINARY="false", ORDINARY_RESULT="skipped", ORDINARY_URL="", SUPERSEDED="",
     REUSE="false", PROMOTION_RESULT="skipped", STAGING_URL="", AGGREGATE_URL="",
     UNITS="success", SERVICES="success", WHEELS="success", CODEQL="success", LINT="success", FINAL_LOCK="skipped",
 )
@@ -81,6 +81,9 @@ def run_shell(script, env):
         ({"UNITS": "cancelled"}, False),
         ({"SERVICES": "skipped"}, False),
         ({"WHEELS": "failure"}, False),
+        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "success"}, True),
+        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "failure"}, False),
+        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "skipped"}, False),
         ({"BASE": "main", "FINAL_LOCK": "skipped"}, False),
         ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "AGGREGATE_URL": "aggregate",
           "PROMOTION_RESULT": "success"}, True),
