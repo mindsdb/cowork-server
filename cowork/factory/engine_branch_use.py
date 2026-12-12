@@ -34,7 +34,7 @@ def register_engine_service(service: "CodingService") -> None:
 
 
 @contextmanager
-def _branch_use(*, db_uri: str, session_id: str) -> Iterator[None]:
+def branch_workspace_use(*, db_uri: str, session_id: str) -> Iterator[None]:
     """Count one operation, then check the session still holds its branch.
 
     A hand-off marks its holder before its last busy check and clears the mark
@@ -67,7 +67,7 @@ def engine_workspace_use(*, db_uri: str | None, task: "CodingSession") -> Iterat
     if not task.factory_owned or not db_uri:
         yield
         return
-    with _branch_use(db_uri=db_uri, session_id=task.id):
+    with branch_workspace_use(db_uri=db_uri, session_id=task.id):
         yield
 
 
@@ -98,7 +98,7 @@ def guard_engine_operation(operation):
         if not service.factory_db_uri:
             return operation(service, session_id, *args, **kwargs)
         # The Factory database answers for any task, so this never loads the Code task.
-        with _branch_use(db_uri=service.factory_db_uri, session_id=session_id):
+        with branch_workspace_use(db_uri=service.factory_db_uri, session_id=session_id):
             return operation(service, session_id, *args, **kwargs)
 
     return guarded

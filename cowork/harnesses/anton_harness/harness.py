@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -78,6 +79,7 @@ from cowork.streaming.liveness import ModelWaitTicker
 from cowork.streaming.preview_checks import preview_checks
 
 if TYPE_CHECKING:
+    from cowork.factory.anton_launch import AntonTurnWorkspace
     from anton.core.browser.config import BrowserConfig
     from anton.core.session import ChatSession
 
@@ -1369,6 +1371,9 @@ class AntonHarness:
 
         async def record_turn_cleanup():
             nonlocal new_slugs, touched_slugs, turn_scope, skill_drafts, turn_revisions
+            if factory_store is not None and (factory_workspace is None or session is None):
+                # Acquisition may have completed on the worker just as this turn was cancelled.
+                await run_on_unit_threads(lease.close)
             # The live-app stops the turn's prompt told go back unless the
             # turn finished, so the person's next turn tells them. Here, so
             # the same shield covers it and its failure skips nothing.
@@ -1439,9 +1444,20 @@ class AntonHarness:
                 )
             skill_drafts = finalize_turn_skill_drafts(project_path, before_drafts, before_strays)
 
+        from cowork.factory.anton_events import registered_anton_store
+        from cowork.factory.anton_launch import anton_turn_workspace
+
+        factory_store = registered_anton_store()
+        lease = ExitStack()
+        factory_workspace = None
         try:
+            if factory_store is not None:
+                workspace = anton_turn_workspace(db_uri=factory_store, conversation_id=str(conv_id),
+                                                 project_id=str(conv_project_id))
+                factory_workspace = await run_on_unit_threads(partial(lease.enter_context, workspace))
             built = await self._build_chat_session(
                 conversation,
+                **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
                 model=model,
                 reasoning_effort=reasoning_effort,
                 disabled_connections=disabled_connections or [],
@@ -1547,6 +1563,19 @@ class AntonHarness:
             turn_history = _captured_turn_history(session=session, seed_len=seed_len, compacted=compacted)
             turn_finished = True
         finally:
+            # Keep the worktree lease until the last process that could write
+            # it exits, even if the turn itself is cancelled.
+            if session is not None:
+                if factory_workspace is not None:
+                    async def stop_backends_and_release():
+                        await session.close_worktree_backends()
+                        await run_on_unit_threads(lease.close)
+
+                    close_session_scratchpads(
+                        session, owner=f"conversation {conv_id}", after_close=stop_backends_and_release,
+                    )
+                else:
+                    close_session_scratchpads(session, owner=f"conversation {conv_id}")
             if addon_channel is not None:
                 addons.close(str(conv_id), addon_channel)
             # A preview check still open when the turn ends resolves to "no
@@ -1556,10 +1585,6 @@ class AntonHarness:
                 model_wait.detach()
             if turn_scratch_dir:
                 shutil.rmtree(turn_scratch_dir, ignore_errors=True)
-            if session is not None:
-                # Before the steps below, so none of them raising can skip it.
-                # Scheduled rather than awaited; see close_session_scratchpads.
-                close_session_scratchpads(session, owner=f"conversation {conv_id}")
             # Every exit records its artifacts. Repeated Stop/shutdown cancels
             # wait for this step, while each database wait runs off the loop.
             await run_to_completion(record_turn_cleanup())
@@ -1798,6 +1823,7 @@ class AntonHarness:
         docs: bool = False,
         zdr: ZdrState | None = None,
         scheduled: bool = False,
+        factory_workspace: "AntonTurnWorkspace | None" = None,
     ) -> BuiltChatSession:
         """Build the same core runtime the Anton CLI uses, scoped to one project
         (_build_turn_session). The live-app stops its prompt tells ride on the
@@ -1820,6 +1846,7 @@ class AntonHarness:
                 interactive=interactive,
                 ui_locale=ui_locale,
                 live_app_notices=notices,
+                **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
                 docs=docs,
                 zdr=zdr,
                 scheduled=scheduled,
@@ -1855,6 +1882,7 @@ class AntonHarness:
         docs: bool,
         zdr: ZdrState | None = None,
         scheduled: bool = False,
+        factory_workspace: "AntonTurnWorkspace | None" = None,
     ) -> BuiltChatSession:
         """_build_chat_session's work. ``live_app_notices`` gets the launch
         records whose stop the turn's prompt tells, which the turn claimed
@@ -1952,7 +1980,7 @@ class AntonHarness:
         elicitor = build_elicitor(
             str(conversation.id),
             interactive=interactive,
-            write_approval=anton_settings.write_approval is True,
+            write_approval=factory_workspace is not None or anton_settings.write_approval is True,
         )
         # Asks the user's open preview whether an edited artifact runs. Only
         # where the cowork app tails the turn: a scheduled run or a channel
@@ -1985,6 +2013,8 @@ class AntonHarness:
         else:
             workspace.initialize()
         workspace_env_overlay = _load_workspace_env_if_safe(workspace)
+        if factory_workspace is not None:
+            workspace_env_overlay.update({name: str(port) for name, port in factory_workspace.ports.items()})
 
         overlay_kwargs = supported_kwargs(
             ChatSessionConfig, workspace_env_overlay=workspace_env_overlay
@@ -2075,6 +2105,8 @@ class AntonHarness:
             backends_rule = _live_apps_rule(turn_apps)
         elif sandboxed:
             backends_rule = _SANDBOXED_BACKENDS_RULE
+        elif factory_workspace is not None:
+            backends_rule = "Artifact backends started by this turn stop when your reply ends."
         else:
             backends_rule = "For a service that must keep running, build a full-stack artifact and start it with `launch_backend`."
         # The desktop app's own browser, when it registered one and the
@@ -2096,7 +2128,7 @@ class AntonHarness:
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
             + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
-            f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
+            f"Your scratchpad's working directory is {factory_workspace.folders[0] if factory_workspace else base}. Bare relative paths resolve there."
             # Each turn's scratchpad processes are killed when the turn ends
             # (close_session_scratchpads), with their whole process group.
             " Processes and threads a scratchpad cell starts are stopped when your reply ends: "
@@ -2234,6 +2266,9 @@ class AntonHarness:
             )
 
         try:
+            if factory_workspace is not None:
+                from .factory_tools import confirm_connector_writes
+                mcp_tool_defs = confirm_connector_writes(tools=mcp_tool_defs)
             # Google Drive: Picker-granted files are per-project connection data
             # (ConnectionsService.picked_files_by_project), so they are rendered
             # here rather than from the connector spec.
@@ -2445,6 +2480,7 @@ class AntonHarness:
             seatbelt_sandbox = None if cell_sandbox is not None else await asyncio.to_thread(
                 build_seatbelt_sandbox, project_dir=base, read_only_dirs=read_only_dirs,
                 attachment_dirs=attachment_dirs,
+                **({"worktree_dirs": factory_workspace.folders} if factory_workspace is not None else {}),
             )
             # None with live apps off, for a turn that names nobody with an
             # email, or on a comparison side, and then not passed at all.
@@ -2496,6 +2532,7 @@ class AntonHarness:
                     ),
                 ),
                 workspace=workspace,
+                **({"cell_working_directory": factory_workspace.folders[0]} if factory_workspace is not None else {}),
                 data_vault=data_vault,
                 # Dropped, not raised, on an anton that predates the field: the
                 # uv.lock pin and the anton-agent floor must include it, or the

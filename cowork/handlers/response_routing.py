@@ -844,6 +844,7 @@ def ineligible_reason(
     has_attachments: bool,
     has_disabled_connections: bool,
     is_comparison_side: bool = False,
+    is_factory_anton: bool = False,
     is_pinned_schedule: bool = False,
     has_doc: bool = False,
 ) -> str | None:
@@ -859,6 +860,8 @@ def ineligible_reason(
     put the rewrite in the chat and leave the doc as it was. A doc that is
     merely open does not count: the gate decides, told by DOC_OPEN_MARKER.
     """
+    if is_factory_anton:
+        return "factory_anton"
     if is_comparison_side:
         return "comparison_side"
     if is_pinned_schedule:

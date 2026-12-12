@@ -19,15 +19,15 @@ CODEX_HARNESSES: frozenset[Harness] = frozenset({"codex_engine", "codex_tab"})
 #: the levels its model advertises in MindsHub's model listing, such as
 #: ``none`` on some GPT models, so any effort of the ``ReasoningEffort`` shape
 #: fits it here, and the engine task's creation checks the level against that
-#: listing (``cowork.coding.reasoning.resolve_reasoning_effort``). Anton has
-#: no effort set in this build, so it takes none. Mirrored in cowork's
+#: listing (``cowork.coding.reasoning.resolve_reasoning_effort``). Anton also uses the chosen model's
+#: effort levels. Mirrored in cowork's
 #: harnessOffers (src/shared/factory-contract.ts), which parseAskProposal
 #: uses to refuse the same pairs.
 _HARNESS_EFFORTS: dict[Harness, frozenset[str] | None] = {
     "claude_code": frozenset(get_args(ClaudeStartEffort)),
     "codex_tab": frozenset(get_args(CodexEffort)),
     "codex_engine": None,
-    "anton": frozenset(),
+    "anton": None,
 }
 _REASONING_EFFORT: TypeAdapter[str] = TypeAdapter(ReasoningEffort)
 

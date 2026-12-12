@@ -1524,11 +1524,17 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
             # Keep this check inside the same session lock as prepare and restore. A retry
             # cannot remove folders the replacement process has already acquired.
             launch = launch_for_sequence(session=session, session_id=session_id, expected_seq=expected_seq)
-            if expected_seq is None and launch is not None and launch.harness == "codex_engine":
+            if expected_seq is None and launch is not None and launch.harness in ("codex_engine", "anton"):
                 # An engine prepare may have queued this release before its go
                 # committed. Only the confirmed launch can release it now.
                 if active_launch_in_transaction(session=session, session_id=session_id) is not None:
                     raise LaunchSequenceError(status_code=428, detail="X-Cowork-Launch-Seq is required for the active engine launch")
+            if launch is not None and launch.harness == "anton":
+                from cowork.factory.engine_branch_use import engine_branch_busy
+
+                if (engine_branch_busy(db_uri=db_uri, session_id=session_id)
+                        or active_launch_in_transaction(session=session, session_id=session_id) is not None):
+                    raise LaunchSequenceError(status_code=409, detail="The Anton agent is still using its working folders.")
             if release_in_transaction(session=session, session_id=session_id, owner=owner_user_id):
                 return []
             if not rows:

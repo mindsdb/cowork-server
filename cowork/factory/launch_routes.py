@@ -14,7 +14,10 @@ secret, get 403.
 import hmac
 import time
 from collections.abc import Callable, Coroutine
+from functools import partial
 from typing import Any
+
+import anyio
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -27,6 +30,7 @@ from cowork.factory.contract import (
     EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
     GO_CHECK_PATH,
+    HOSTED_HARNESSES,
     HOSTED_TAB_EXIT_PATH,
     HOSTED_TAB_PATH,
     HOSTED_TAB_RELAUNCH_PATH,
@@ -56,6 +60,9 @@ from cowork.factory.stop_commands import (
     WRAP_UP_UNSUPPORTED, InvalidObservation, NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation,
     StopRequest, WrapUpUnsupported, observe_stop, request_stops,
 )
+from cowork.factory.anton_launch import (
+    ANTON_INSTALLED_HEADER, ANTON_REQUIRED_HEADER, ANTON_REQUIRED_VERSION, AntonTooOld, installed_anton_version, launch_anton,
+)
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
     HostedTabNotFound, LaunchEnded, SessionIdMissing, record_exit, record_spawned, set_visibility,
@@ -71,6 +78,7 @@ from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_s
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore
 from cowork.factory.work_items import WorkItemNotFound
+from cowork.schemas.responses import ResponsesRequest
 
 #: Where ``cowork.api.v1.router`` mounts the factory's router.
 FACTORY_PREFIX = "/api/v1/factory"
@@ -123,8 +131,6 @@ router = APIRouter(route_class=LaunchRoute, dependencies=[
 
 
 def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
-    from functools import partial
-
     from cowork.api.v1.endpoints.coding import create_coding_task
     from cowork.coding.service import get_coding_service
     from cowork.common.settings.user_settings import get_user_settings
@@ -136,6 +142,21 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
     return partial(create_coding_task, service=service, scope=LOCAL_SCOPE, settings=get_user_settings(LOCAL_SCOPE))
 
 
+async def start_anton_turn(body: ResponsesRequest) -> None:
+    """Start the normal interactive producer on the server event loop. The desktop tails the same conversation."""
+    from cowork.handlers.responses import ResponsesHandler
+
+    # The go uses a local app bearer; the interactive turn uses its normal desktop credentials.
+    handler = ResponsesHandler()
+    stream = await handler.handle(body)
+    if handler.last_run_handle is None:
+        raise RuntimeError("The first Anton turn did not start.")
+    # handle() starts the producer before returning this independent reader.
+    await stream.aclose()
+    if not await handler.last_run_handle.wait_for_saved_question():
+        raise RuntimeError("The first Anton turn ended before saving its question.")
+
+
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
@@ -144,14 +165,29 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
     )},
     503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
 })
-def check_go(body: GoCheckRequest, db_uri: RegistrationStore) -> GoCheckAnswer:
+def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) -> GoCheckAnswer:
     """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
     try:
+        if body.harness == "anton":
+            from cowork.agent_warmup import wait_for_request_agent_runtime
+            from cowork.harnesses.base import available_harness_ids
+
+            anyio.from_thread.run(wait_for_request_agent_runtime, request)
+            if "anton" not in available_harness_ids():
+                installed_anton_version()
+                raise GoRefused(status_code=409, detail="go_unsupported")
+            return launch_anton(db_uri=db_uri, request=body,
+                                start_turn=partial(anyio.from_thread.run, start_anton_turn),
+                                deadline=time.monotonic() + GO_CHECK_BUDGET_SECONDS)
         if body.harness == "codex_engine":
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
             refuse_code_mode_in_sandbox()
             return launch_engine(db_uri=db_uri, request=body, create_task=engine_task_creator(db_uri=db_uri), deadline=deadline)
         return use_go(db_uri=db_uri, request=body)
+    except AntonTooOld as refusal:
+        raise HTTPException(status_code=409, detail=refusal.detail, headers={
+            ANTON_INSTALLED_HEADER: refusal.installed, ANTON_REQUIRED_HEADER: ANTON_REQUIRED_VERSION,
+        }) from None
     except CheckoutChanged as refusal:
         refresh_changed_checkout(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
@@ -177,7 +213,8 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
     """End the open launch a go check made for the session, and reopen the ask for a new go."""
     try:
         fail_launch(db_uri=db_uri, session_id=session_id, reason=body.reason, ask_id=body.ask_id,
-                    expected_opened_seq=body.expected_opened_seq)
+                    expected_opened_seq=body.expected_opened_seq,
+                    harnesses=(*HOSTED_HARNESSES, "anton") if body.reason == "go_check_unanswered" else HOSTED_HARNESSES)
     except LaunchNotFound:
         raise HTTPException(status_code=404, detail="launch_not_found") from None
     return Response(status_code=204)

@@ -296,8 +296,8 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
-#: engine session.
-StartHarness = Literal["claude_code", "codex_engine", "codex_tab"]
+#: engine session, or an Anton conversation.
+StartHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
 
 #: The harnesses desktop main runs in a hosted tab, which the spawn, exit,
 #: restore and relaunch routes take. Mirrored in cowork's
@@ -680,6 +680,9 @@ GoRefusal = Literal[
     "go_cancelled",
     "mcp_shim_unavailable",
     "go_changed",
+    "anton_too_old",
+    "anton_worktree_not_ready",
+    "anton_start_failed",
     "engine_worktree_not_ready",
     "engine_start_failed",
     # 409: another agent is working in one of the Codex engine's in-place

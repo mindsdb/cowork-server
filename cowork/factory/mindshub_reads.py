@@ -112,10 +112,8 @@ def _no_recorded_ids(session: Session, record: FactorySessionRecordRow) -> list[
 
 #: Each MindsHub-served harness, by ``FactorySessionRecordRow.agent``. Codex
 #: engine agents always run on MindsHub. A Claude Code tab does on the
-#: "Claude · MindsHub" launch only. Anton is absent: Factory starts no Anton
-#: agent and records no MindsHub-or-key choice for one, so a key-paid Anton
-#: agent is never read. A Codex tab always runs on the user's own sign-in, so
-#: it is absent too.
+#: "Claude · MindsHub" launch only. An Anton launch records no MindsHub-or-key
+#: choice, so it cannot be attributed here. A Codex tab uses its own sign-in.
 MINDSHUB_SOURCES: dict[str, MindshubSource] = {
     "codex_engine": MindshubSource(served=lambda record: True, ids=_engine_ids),
     "claude_code": MindshubSource(served=lambda record: _launch_mode(record=record) == "mindshub", ids=_no_recorded_ids),
