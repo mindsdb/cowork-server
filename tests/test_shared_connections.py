@@ -1036,14 +1036,14 @@ async def test_hosted_org_tenancy_keeps_every_connections_route(hosted, monkeypa
     assert refused.value.status_code == 501
 
     # Called directly: over HTTP, /save refuses org mode before this runs. The
-    # save and the picked-file untag still use the org's vault, unlayered and
-    # unstamped.
+    # save and the picked-file untag still use the member's own vault in the
+    # org, unlayered and unstamped.
     saved = connections_ep.save_connection_direct(
         DirectSaveRequest(connector_id="postgres", name="erp", values=dict(ERP)), ORG
     )
     vault = vault_for_scope(ORG)
     assert not isinstance(vault, LayeredDataVault)
-    assert Path(vault._dir) == hosted / "shared" / ORG_ID / "data-vault"
+    assert Path(vault._dir) == hosted / "shared" / ORG_ID / "data-vault" / "users" / "org-user"
     assert CREATED_BY_FIELD not in vault.read_record("postgres", saved["name"])["fields"]
     ConnectionsService(ORG).merge_picked_files("postgres", "erp", [{"id": "f1", "projects": ["p"]}])
     assert (await connections_ep.delete_picked_file("postgres", "erp", "f1", "p", ORG))["ok"] is True
