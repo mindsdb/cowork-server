@@ -209,18 +209,22 @@ async def test_an_accepted_fact_joins_its_turn_card_and_save_keeps_its_source(ag
     assert refreshed.tool_use_id == "toolu_1"
 
 
-@pytest.mark.parametrize(("rules", "facts", "summary"), [
-    (1, 0, "Build wants to remember 1 rule"),
-    (2, 0, "Build wants to remember 2 rules"),
-    (0, 1, "Build wants to remember 1 fact"),
-    (0, 3, "Build wants to remember 3 facts"),
-    (2, 1, "Build wants to remember 2 rules and 1 fact"),
-    (1, 2, "Build wants to remember 1 rule and 2 facts"),
+@pytest.mark.parametrize(("rules", "lessons", "facts", "summary"), [
+    (1, 0, 0, "Build wants to remember 1 rule"),
+    (2, 0, 0, "Build wants to remember 2 rules"),
+    (0, 1, 0, "Build wants to remember 1 lesson"),
+    (0, 0, 1, "Build wants to remember 1 fact"),
+    (0, 0, 3, "Build wants to remember 3 facts"),
+    (2, 0, 1, "Build wants to remember 2 rules and 1 fact"),
+    (1, 0, 2, "Build wants to remember 1 rule and 2 facts"),
+    (0, 2, 1, "Build wants to remember 2 lessons and 1 fact"),
+    (2, 1, 1, "Build wants to remember 2 rules, 1 lesson, and 1 fact"),
 ])
-def test_the_card_summary_counts_facts_apart_from_rules(rules, facts, summary):
+def test_the_card_summary_counts_rules_lessons_and_facts_apart(rules, lessons, facts, summary):
     from cowork.factory.ask_records import RuleItem
 
     items = [RuleItem(slot="rules", scope="project", text=f"Rule {n}.", rule_kind="always") for n in range(rules)]
+    items += [RuleItem(slot="lessons", scope="project", text=f"Lesson {n}.", quote="typed") for n in range(lessons)]
     items += [RuleItem(slot="lessons", scope="repository", text=f"Fact {n}.", repo=SERVER, repo_name="cowork-server",
                        command="make test", evidence_seq=1) for n in range(facts)]
     assert rule_proposals._card_summary(agent="Build", rules=items) == summary
