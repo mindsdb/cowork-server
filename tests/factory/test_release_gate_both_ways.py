@@ -6,8 +6,9 @@ own ``writer_answer`` on each row and its ``send_notes`` on a new tray send, end
 column runs this checkout's ``writer_answer`` (``launch_writer_answer`` for an event row, which also reads the
 writer's launch and tab) and ``queue_outcome``.
 
-A row is one writer's Agents row. The grid crosses every Agents state with watch level, a blocking ask, watch
-cause, the screen's read and the terminal. Event rows come from real events through the store's reducers: a trust
+A row is one writer's Agents row. The grid crosses every Agents state with the base's watch levels, a blocking
+ask, watch cause, the screen's read and the terminal. The ``telemetry`` level came after the base, so its rows have
+no base column, and each answers as the same row at ``none``. Event rows come from real events through the store's reducers: a trust
 or approval prompt, a permission ask from the hooks or from the agent list, a sidecar restart, and exits. A cell is
 a row with Send now off or on. Every cell whose outcome changed names its reason in ``EXPLAINED``, every reason
 there still names a changed cell, and no cell the base held for a dialog types at the head, with or without Send
@@ -88,6 +89,10 @@ BASE = BaseRun.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
 PID = 4242
 DIALOG_STATES = frozenset({"waiting_on_trust", "waiting_on_approval", "needs_you"})
+#: The watch levels at the base's commit. ``telemetry``, a hosted Codex tab's level when only its telemetry reaches
+#: Cowork, came after it, so the grid crosses these and ``test_a_telemetry_row_answers_as_the_same_row_at_none``
+#: covers the new one.
+BASE_LEVELS: tuple[WatchLevel, ...] = ("full", "agent_list", "none")
 CELLS: list[dict[str, object]] = []
 
 
@@ -305,11 +310,12 @@ def _grid_projection(row: GateRow) -> SessionProjection:
 
 def test_the_base_ran_the_whole_grid_and_every_event_row():
     assert BASE.commit.startswith(FIXTURE.stem.rsplit("_", 1)[-1])
+    # A level this list doesn't name needs its own check, as ``telemetry`` has.
+    assert set(get_args(WatchLevel)) - set(BASE_LEVELS) == {"telemetry"}
     grid = {
         _grid_id(state=state, level=level, asks=asks, cause=cause, screen=screen, terminal=terminal)
         for state, level, asks, cause, screen, terminal in product(
-            get_args(SessionState), get_args(WatchLevel), (0, 1), (None, "sidecar_restarted"), (None, "idle"),
-            (True, False),
+            get_args(SessionState), BASE_LEVELS, (0, 1), (None, "sidecar_restarted"), (None, "idle"), (True, False),
         )
     }
     ids = [row.id for row in BASE.rows]
@@ -335,6 +341,25 @@ def test_every_changed_grid_cell_has_its_reason_and_no_dialog_types():
         cells += [Cell(row=row, send_now=send_now, head=head_outcome(answer=answer, send_now=send_now))
                   for send_now in (False, True)]
     _check(cells=cells, classes=GRID_CLASSES)
+
+
+def test_a_telemetry_row_answers_as_the_same_row_at_none():
+    """The gate reads every level below full watch alike, so each ``telemetry`` row answers a send as the same row
+    at ``none``, whose changes the grid's reasons explain. A dialog or an open ask still never types."""
+    rows = [row for row in BASE.rows if row.kind == "grid" and row.watch_level == "none"]
+    assert rows
+    for row in rows:
+        telemetry = row.model_copy(update={"watch_level": "telemetry"})
+        answers = [
+            tray.writer_answer(projection=_grid_projection(each), terminal_running=each.terminal_running,
+                               screen=each.screen)
+            for each in (row, telemetry)
+        ]
+        assert answers[1] == answers[0], row.id
+        for send_now in (False, True):
+            head = head_outcome(answer=answers[1], send_now=send_now)
+            dialog = row.state in DIALOG_STATES or row.blocking_asks > 0
+            assert not (dialog and head.startswith("type")), (row.id, send_now)
 
 
 def _hooks(db_uri: str, seq: int, *kinds: str) -> None:
