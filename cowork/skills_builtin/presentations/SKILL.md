@@ -36,6 +36,25 @@ A new presentation is a **web presentation** unless the user asks for a file:
   the same story and outline, and the file rules in section 5.
 - **Google Slides.** When the user asks for Google Slides, use the
   google-slides skill.
+- **A copy of a web presentation.** When the user asks for a PowerPoint or
+  Google Slides copy of a web presentation that already exists (the viewer's
+  Export asks this way), it is a copy, not a new deck: skip sections 2 to 4.
+  Read the deck's HTML and reproduce it as an editable .pptx in a new
+  `document` artifact named after the deck: the same slides in the same
+  order, the same titles and text word for word, the deck's own colours
+  (the hex values in its CSS), fonts, layout and images, and its hidden
+  speaker notes as the slides' notes. Text stays text: never a screenshot of
+  a slide. Add nothing, cut nothing, restyle nothing. For Google Slides, make
+  that .pptx first, then upload it with the Google Drive connection as a new
+  file with `mimeType` `application/vnd.google-apps.presentation`, so Drive
+  converts it, and give the user the new file's link. If Drive isn't
+  connected or the upload fails, deliver the .pptx and say what happened.
+  PowerPoint draws fonts wider than the browser, so a title that took two
+  lines in the deck can take three in the copy, and it doesn't shrink text
+  when it opens a file. Allow about 0.6 × the font size per character: where
+  a text needs more lines than its box holds, lower its font size until it
+  fits. Never set a box to resize to its text (python-pptx
+  `SHAPE_TO_FIT_TEXT`), which grows it over the text below.
 
 ## 2. Classify the request
 
@@ -145,7 +164,9 @@ only concrete defects, in one pass: text that overflows or is cut off, a
 slide taller than the screen (each slide must fit the window's height, so
 nobody scrolls up or down to read it; split a slide that doesn't fit rather
 than shrink its text), navigation or print that doesn't work, data that is
-wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds. Then tell the user
+wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds.
+For a .pptx, check each slide's text boxes the same way: at 0.6 × the font
+size per character, every text fits its box at the size written in the file. Then tell the user
 what you assumed, any fact you couldn't confirm, and where you cut detail.
 
 ## Editing an existing deck
