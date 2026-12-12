@@ -13,6 +13,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -139,8 +140,23 @@ async def test_session_start_and_compaction_return_the_authenticated_launch_snap
     assert "Project’s final rule" not in str(recorded(factory_home))
 
 
-@pytest.mark.parametrize("bad_file", ["symlink", "hardlink", "linked_folder", "public", "oversize", "invalid_utf8"])
-async def test_session_start_ignores_unreadable_or_nonprivate_memory(sidecar, factory_home, bad_file):
+async def test_session_start_retry_after_new_only_returns_memory_to_the_current_conversation(sidecar, factory_home):
+    first, _ = capture("memory_session_starts")
+    next_start = capture("plan_and_tools")[0]
+    launch(factory_home)
+    memory = "Private launch rules"
+    write_launch_memory(factory_home.home, SESSION, memory)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await post(server, first, context=memory)
+        await post(server, next_start, context=memory)
+        await post(server, first)
+        await post(server, next_start, context=memory)
+    assert projection(factory_home)["harness_session_id"] == next_start["session_id"]
+
+
+@pytest.mark.parametrize("bad_file", ["symlink", "hardlink", "linked_folder", "public", "wrong_owner", "oversize", "invalid_utf8"])
+async def test_session_start_ignores_unreadable_or_nonprivate_memory(sidecar, factory_home, bad_file, monkeypatch):
     from cowork.factory.hooks import MAX_HOOK_BYTES
 
     launch(factory_home)
@@ -158,6 +174,12 @@ async def test_session_start_ignores_unreadable_or_nonprivate_memory(sidecar, fa
         else:
             memory.write_bytes(b"\xff" if bad_file == "invalid_utf8" else b"Memory")
             memory.chmod(0o644 if bad_file == "public" else 0o600)
+            if bad_file == "wrong_owner":
+                # Only the snapshot reader sees a different uid. The private listener still verifies its real peer.
+                reader_os = Mock(wraps=codex_hook_adapter.os)
+                reader_os.name = codex_hook_adapter.os.name
+                reader_os.geteuid.return_value = memory.stat().st_uid + 1
+                monkeypatch.setattr(codex_hook_adapter, "os", reader_os)
             if bad_file == "oversize":
                 with memory.open("ab") as stream:
                     stream.truncate(MAX_HOOK_BYTES + 1)
