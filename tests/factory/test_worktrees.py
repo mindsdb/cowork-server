@@ -2274,7 +2274,7 @@ def test_a_reader_uses_the_work_items_branch_only_where_the_branch_step_made_it(
     made = datetime.now(UTC)
     # The branch step made the branch in api, then failed in web.
     item = WorkItem(
-        id="wi_1", number=1, title="Partial branch", project_id="project", owner_user_id="owner", branch="feat/x",
+        id="3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f", title="Partial branch", project_id="project", owner_user_id="owner", branch="feat/x",
         created_at=made, updated_at=made, repositories=[
             WorkItemRepository(resource_id="api", repo="example/api", base_branch="main", branch_created_at=made),
             WorkItemRepository(resource_id="web", repo="example/web", base_branch="staging"),

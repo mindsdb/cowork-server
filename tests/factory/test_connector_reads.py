@@ -719,7 +719,7 @@ def test_preserves_manual_other_repository_and_prelinked_draft_even_after_a_take
     w = pr_work
     w.launch(name="review", started=3, effective=4)
     with write_transaction(db_uri=w.db_uri) as session:
-        row = session.get(FactoryWorkItemRow, w.item_number)
+        row = session.get(FactoryWorkItemRow, w.item_id)
         row.prs = [
             PullRequestRef(repo=repo, number=number, branch=branch, linked_by=linked,
                            session_id="build", merge_after=[], state="draft", ci="none").model_dump()
@@ -749,7 +749,7 @@ def test_preserves_manual_other_repository_and_prelinked_draft_even_after_a_take
 def test_worker_catches_a_legacy_merge_only_after_its_recorded_session_started(pr_work):
     work = pr_work
     with write_transaction(db_uri=work.db_uri) as session:
-        item = session.get(FactoryWorkItemRow, work.item_number)
+        item = session.get(FactoryWorkItemRow, work.item_id)
         item.branch = None
         for repo in session.exec(select(FactoryWorkItemRepositoryRow).where(
             FactoryWorkItemRepositoryRow.work_item_id == item.id

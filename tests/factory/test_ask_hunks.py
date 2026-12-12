@@ -22,7 +22,7 @@ from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_questions import QuestionInput
 from cowork.factory.models import FactoryHostedTab, FactoryWorktree
-from cowork.factory.work_item_contracts import WorkItemCreate, work_item_row_id
+from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import write_transaction
 from cowork.server import create_app
@@ -139,7 +139,7 @@ def test_removed_primary_keeps_only_absolute_secondary_reads(api, factory_home, 
               work_item_id=item.id)
     with write_transaction(db_uri=factory_home.db_uri) as db:
         now = datetime.now(UTC)
-        db.add(FactoryWorktree(owner_user_id="owner", session_id="agent", work_item_id=work_item_row_id(work_item_id=item.id),
+        db.add(FactoryWorktree(owner_user_id="owner", session_id="agent", work_item_id=item.id,
                                position=0, kind="worktree", path=str(primary), resource_id=None, source_path=str(primary),
                                commit=None, created_at=now, removed_at=now))
     response = api.get(HUNKS, headers=WINDOW)

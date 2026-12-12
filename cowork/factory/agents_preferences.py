@@ -10,6 +10,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.library_routes import library_owner
 from cowork.factory.models import AgentsViewRow
 from cowork.factory.session_state import AgentHarness
+from cowork.factory.work_items import stored_work_item_id
 from cowork.factory.write_path import read_transaction, write_transaction
 
 router = APIRouter(prefix="/agents/preferences")
@@ -44,11 +45,16 @@ def read_agents_preferences() -> AgentsPreferences:
 
 @router.patch("")
 def save_agents_preferences(*, patch: AgentsPreferences) -> AgentsPreferences:
-    """Change the fields the body names and keep the others."""
+    """Change the fields the body names and keep the others. A work item
+    filter is kept only on a work item the store holds, so a window restored
+    with an ID the store no longer holds clears the filter rather than saving
+    that ID back. The list also shows another account's agents on this Mac,
+    so the filter may name that account's work item."""
     owner = library_owner()
     with write_transaction(db_uri=get_app_settings().database.uri) as session:
-        saved = _saved(session=session, owner=owner).model_copy(
-            update=patch.model_dump(include=patch.model_fields_set),
-        )
+        update = patch.model_dump(include=patch.model_fields_set)
+        if patch.work_item_id is not None:
+            update["work_item_id"] = stored_work_item_id(session=session, work_item_id=patch.work_item_id)
+        saved = _saved(session=session, owner=owner).model_copy(update=update)
         session.merge(AgentsViewRow(owner_user_id=owner, **saved.model_dump()))
         return saved

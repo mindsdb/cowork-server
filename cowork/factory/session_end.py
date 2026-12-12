@@ -285,8 +285,8 @@ def keep_running(*, db_uri: str, session_id: str) -> None:
 def request_close(*, scope: SessionScope, session_id: str) -> CloseRequest | None:
     """Open the agent's ``session_close`` request in the Inbox, once, and
     answer with the asks End withdraws. Its summary names the agent's kind
-    alone, such as "End Build?" for ``build-12``, ``build-12b`` and
-    ``build-12-27``: a handle's suffix tells same-named launches apart
+    alone, such as "End Build?" for ``build-3f9a1c2e``, ``build-3f9a1c2e-b``
+    and ``build-3f9a1c2e-27``: a handle's suffix tells same-named launches apart
     (``launches._launch_names``) and is no part of the agent's title. None
     when the store no longer admits an opening for this launch."""
     broker = get_ask_broker(db_uri=scope.db_uri)

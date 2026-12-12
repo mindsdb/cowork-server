@@ -297,7 +297,7 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         model="opus", began_at=datetime(2026, 12, 1, tzinfo=UTC), working_seconds=1, status="ok",
         tokens={"output": 10}, usd_list=5, price_source="vendor_estimate", source="otel")),
     ev.WorkItemCreated(user_id="user-1", project_id="proj-1", work_item_id="wi_1", data=ev.WorkItem(
-        id="wi_1", number=1, title="Ship", owner_user_id="user-1", project_id="proj-1",
+        id="wi_1", title="Ship", owner_user_id="user-1", project_id="proj-1",
         created_at=datetime(2026, 12, 1, tzinfo=UTC), updated_at=datetime(2026, 12, 1, tzinfo=UTC))),
     ev.WorkItemChanged(user_id="user-1", project_id="proj-1", work_item_id="wi_1",
                        data=ev.WorkItemChanges({"priority": ev.WorkItemFieldChange(old=0, new=2)})),

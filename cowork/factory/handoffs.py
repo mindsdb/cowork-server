@@ -30,7 +30,9 @@ from cowork.factory.session_launches import (
     trust_step_in_place,
 )
 from cowork.factory.starter_skills import approval_instruction, skills_instruction
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, work_item_row_id
+from cowork.factory.work_item_contracts import (
+    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
+)
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -148,7 +150,7 @@ def current_flow_session(*, session: Session, item: WorkItem) -> str | None:
         return current
     # Earlier stores recorded the first go on the work item itself.
     first = session.exec(select(FactoryWorkItemRow.first_session_id).where(
-        FactoryWorkItemRow.id == work_item_row_id(work_item_id=item.id),
+        FactoryWorkItemRow.id == item.id,
         col(FactoryWorkItemRow.first_session_id).not_in(cancelled),
     )).first()
     if first is None:
@@ -224,8 +226,9 @@ def _start_line_head(*, item: WorkItem, next_agent: FlowAgent, harness: Harness,
     if kind is None:
         raise HandoffError("invalid_argument")
     skills = skills_instruction(kind, next_agent, harness=harness)
+    short_id = short_work_item_id(work_item_id=item.id)
     head = (
-        f"{FLOW_AGENT_LABELS[next_agent]} on work item {item.number} ({kind.replace('_', ' ')}). "
+        f"{FLOW_AGENT_LABELS[next_agent]} on work item {short_id} ({kind.replace('_', ' ')}). "
         f"Read it with work_item_get for {item.id}" + (f", and {skills}." if skills else ".")
     )
     if update_page_id:

@@ -9,6 +9,7 @@ from cowork.factory.work_item_contracts import Part, WorkItem, WorkItemRepositor
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 BRANCH = "work/Feature"
+ITEM_ID = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
 
 
 def at(*, minute: int) -> datetime:
@@ -17,7 +18,7 @@ def at(*, minute: int) -> datetime:
 
 def item(*, members=(), branch=BRANCH, floor=START, parts=()) -> WorkItem:
     return WorkItem(
-        id="wi_12", number=12, title="Feature", owner_user_id="owner", project_id="project",
+        id=ITEM_ID, title="Feature", owner_user_id="owner", project_id="project",
         branch=branch, created_at=START, updated_at=START, parts=list(parts), session_ids=list(members),
         repositories=[
             WorkItemRepository(resource_id="a", repo="Org/Alpha", base_branch="main", branch_created_at=floor),
@@ -28,7 +29,7 @@ def item(*, members=(), branch=BRANCH, floor=START, parts=()) -> WorkItem:
 
 def session(
     *, name, minute=1, repo="org/alpha", branch=BRANCH, confirmed=None,
-    work_item_id="wi_12", owner="owner", project="project",
+    work_item_id=ITEM_ID, owner="owner", project="project",
 ) -> FactorySessionRecordRow:
     return FactorySessionRecordRow(
         session_id=name, started_at=at(minute=minute), user_id=owner, project_id=project,
@@ -73,7 +74,7 @@ def test_resumed_build_owns_only_prs_opened_after_it_reclaimed_the_worktree():
 def test_empty_assignments_and_unrelated_or_incomplete_legacy_records_prove_no_owner():
     rows = [
         session(name="failed-checkout", confirmed=[]),
-        session(name="other-item", work_item_id="wi_13"),
+        session(name="other-item", work_item_id="0be4d771-25c3-4f0e-8a6d-1c2b3a4f5e6d"),
         session(name="other-user", owner="another"),
         session(name="other-project", project="another"),
         session(name="detached", branch=None),

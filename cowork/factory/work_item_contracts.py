@@ -1,6 +1,6 @@
 """Factory work-item records and the fields callers can set."""
 
-import re
+import uuid
 from datetime import date
 from typing import Annotated, Literal, get_args
 
@@ -122,7 +122,6 @@ class SavedPrompt(WorkItemFields):
 
 class WorkItem(WorkItemFields):
     id: str
-    number: int
     item_type: Literal["work_item", "todo"] = "work_item"
     title: NonemptyText
     state: WorkItemState = "draft"
@@ -156,7 +155,6 @@ class WorkItemSummary(WorkItemFields):
     """One line of a coordinator's work-item list."""
 
     id: str
-    number: int
     title: str
     state: WorkItemState
     flow_step: FlowAgent | None
@@ -196,15 +194,28 @@ class WorkItemPatch(WorkItemFields):
         return value
 
 
-def public_work_item_id(row_id: int) -> str:
-    """The public ID of the work item stored under ``row_id``."""
-    return f"wi_{row_id}"
+def new_work_item_id() -> str:
+    """A fresh work item ID: a random UUID version 4 in canonical lowercase form."""
+    return str(uuid.uuid4())
 
 
-def work_item_row_id(*, work_item_id: str) -> int | None:
-    """The row key in a canonical public ID, ``wi_<integer>``, or None for any
-    other text. The bound keeps the number inside SQLite's signed integer key."""
-    match = re.fullmatch(r"wi_([1-9][0-9]{0,18})", work_item_id)
-    if match is None or (row_id := int(match[1])) > 2**63 - 1:
+def canonical_work_item_id(*, work_item_id: str) -> str | None:
+    """``work_item_id`` when it is exactly a canonical lowercase UUID version 4,
+    or None for any other text. Uppercase, braced and ``urn:`` spellings return
+    None rather than being normalized, so every exact comparison and lock key
+    sees one form."""
+    try:
+        parsed = uuid.UUID(work_item_id)
+    except ValueError:
         return None
-    return row_id
+    if str(parsed) != work_item_id or parsed.version != 4:
+        return None
+    return work_item_id
+
+
+SHORT_WORK_ITEM_ID_CHARS = 8
+
+
+def short_work_item_id(work_item_id: str) -> str:
+    """The short ID people read: the first 8 hex characters of the UUID."""
+    return work_item_id[:SHORT_WORK_ITEM_ID_CHARS]

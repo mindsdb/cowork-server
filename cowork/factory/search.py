@@ -4,7 +4,7 @@ from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import CTE, Integer, String, and_, case, cast, func, literal, or_, select, tuple_
+from sqlalchemy import CTE, and_, case, func, or_, select, tuple_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session
 
@@ -21,7 +21,9 @@ from cowork.factory.models import (
 )
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.start_routes import start_owner
-from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, FlowAgent, WorkItemState, WorkKind
+from cowork.factory.work_item_contracts import (
+    CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, WorkItemState, WorkKind,
+)
 from cowork.factory.write_path import read_transaction
 
 # The desktop mirrors the route and these four hit kinds.
@@ -40,7 +42,6 @@ class _Hit(BaseModel):
 
 class WorkItemHit(_Hit):
     type: Literal["work_item"] = "work_item"
-    number: int
     item_type: Literal["work_item", "todo"]
     state: WorkItemState
     work_kind: WorkKind | None
@@ -94,7 +95,6 @@ def _contains(*, field: ColumnElement, needle: str) -> ColumnElement[bool]:
 
 
 _items = FactoryWorkItemRow.__table__.c
-_item_id = literal("wi_") + cast(_items.id, String)
 _sessions = FactorySessionRow.__table__
 _members = FactoryWorkItemMember.__table__
 _RUNNING_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) in {"working", "needs_you"})
@@ -103,14 +103,19 @@ _NEEDS_YOU_STATES = tuple(state for state in get_args(SessionState) if state_gro
 
 
 def _item_link(*, owner: str, project: ColumnElement, item_id: ColumnElement, include_membership: bool = False):
-    # The INTEGER PRIMARY KEY is the lookup. Verify the complete public ID as SQLite
-    # casts malformed and overflowing strings to integers instead of rejecting them.
-    row_id = cast(func.substr(item_id, 4), Integer)
-    canonical = _item_id == item_id
+    # The stored ID is the work item's primary key. An agent whose projection names no work item takes its
+    # membership row's.
     if include_membership:
-        row_id = case((item_id.is_(None), _members.c.work_item_id), else_=row_id)
-        canonical = or_(item_id.is_(None), canonical)
-    return and_(_items.id == row_id, canonical, _items.owner_user_id == owner, _items.project_id == project)
+        item_id = case((item_id.is_(None), _members.c.work_item_id), else_=item_id)
+    return and_(_items.id == item_id, _items.owner_user_id == owner, _items.project_id == project)
+
+
+def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
+    """Whether ``needle`` is exactly the work item's full ID or its short ID. No other prefix matches, so a
+    query such as ``3`` finds work items by their titles alone."""
+    if len(needle) == SHORT_WORK_ITEM_ID_CHARS:
+        return func.substr(item_id, 1, SHORT_WORK_ITEM_ID_CHARS) == needle
+    return item_id == needle
 
 
 def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHit]:
@@ -127,7 +132,7 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
         ask.c.user_id == owner, ask.c.state == "open", ask_item_id.is_not(None),
         ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS),
     )
-    blocking = tuple_(item.project_id, _item_id).in_(waits)
+    blocking = tuple_(item.project_id, item.id).in_(waits)
     # Build account-scoped lists of projected and joined items, then match each work
     # item by project and ID without scanning its agents again.
     agent_state = agent.projection["state"].as_string()
@@ -143,7 +148,7 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
 
     def has_agent(*, agents: CTE) -> ColumnElement[bool]:
         return or_(
-            tuple_(item.project_id, _item_id).in_(select(agents.c.project_id, agents.c.projected_id).where(agents.c.projected_id.is_not(None))),
+            tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.projected_id).where(agents.c.projected_id.is_not(None))),
             tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.joined_id).where(agents.c.joined_id.is_not(None))),
         )
 
@@ -151,14 +156,16 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     # cowork's src/renderer/cowork/factory/inbox/inboxModel.ts holds the side bar's copy of this rule in
     # buildEntries and workItemStanding: change both together.
     needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents))
-    exact_number = cast(item.number, String) == needle.removeprefix("#")
+    exact_id = _id_match(item_id=item.id, needle=needle)
     query = select(
-        _item_id.label("id"), item.project_id, item.title, item.number, item.item_type, item.state, item.work_kind,
+        item.id, item.project_id, item.title, item.item_type, item.state, item.work_kind,
         item.flow_step, item.agent_step, item.created_at, item.updated_at, item.snoozed_until,
         needs_you.label("needs_you"), has_agent(agents=active).label("running"),
     ).where(item.owner_user_id == owner, or_(
-        _contains(field=item.title, needle=needle), exact_number,
-    )).order_by(exact_number.desc(), item.updated_at.desc(), item.id.desc()).limit(_GROUP_LIMIT)
+        _contains(field=item.title, needle=needle), exact_id,
+    )).order_by(
+        exact_id.desc(), item.updated_at.desc(), item.created_at.desc(), item.id.desc(),
+    ).limit(_GROUP_LIMIT)
     return [WorkItemHit.model_validate(row) for row in session.execute(query).mappings()]
 
 
@@ -174,7 +181,7 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
         owner=owner, project=agent.project_id, item_id=projection["work_item_id"].as_string(), include_membership=True,
     ))).where(agent.user_id == owner, or_(
         _contains(field=name, needle=needle), _contains(field=_items.title, needle=needle),
-        cast(_items.number, String) == needle.removeprefix("#"),
+        _id_match(item_id=_items.id, needle=needle),
     )).order_by(projection["last_signal_at"].as_string().desc(), agent.session_id).limit(_GROUP_LIMIT)
     return [AgentHit(**row, group=state_group(state=row["state"])) for row in session.execute(query).mappings()]
 

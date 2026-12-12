@@ -40,7 +40,7 @@ from cowork.factory.handoffs import PLAN_STEPS, WRITER_PLANS, StepDoneInput, ste
 from cowork.factory.models import AskRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItemCreate
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.skills import BUILTIN_SKILLS_DIR
@@ -84,7 +84,7 @@ def _agent(caller, project, *, role, harness, kind="feature"):
     original, _, client = caller
     item = create_work_item(db_uri=original.db_uri, owner_user_id=original.user_id, project_id=project,
                             item=WorkItemCreate(title="Retry the sync job", work_kind=kind))
-    name = f"{role}-{item.number}"
+    name = f"{role}-{short_work_item_id(item.id)}"
     scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role, harness=harness)
     token = mcp.agent_token(scope, name)
     start_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id,

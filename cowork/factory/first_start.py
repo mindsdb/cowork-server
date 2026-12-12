@@ -16,7 +16,7 @@ from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.starter_skills import approval_instruction, skills_instruction
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, short_work_item_id
 
 FIRST_AGENT_LABELS: dict[FirstAgent, str] = {agent: FLOW_AGENT_LABELS[agent] for agent in get_args(FirstAgent)}
 
@@ -125,7 +125,8 @@ def _first_start_line(*, item: WorkItem, agent: FirstAgent, harness: StartHarnes
     then = update_page_instruction(update_page_id) if update_page_id else "save your findings with library_write."
     skills = skills_instruction(item.work_kind, agent, harness=harness)
     read = f"Read it with work_item_get for {item.id}" + (f", {skills}" if skills else "")
-    return (f"{FIRST_AGENT_LABELS[agent]} on work item {item.number} ({kind}). {read}. Then {then}"
+    short_id = short_work_item_id(work_item_id=item.id)
+    return (f"{FIRST_AGENT_LABELS[agent]} on work item {short_id} ({kind}). {read}. Then {then}"
             f"{approval_instruction(agent, harness=harness)}")
 
 

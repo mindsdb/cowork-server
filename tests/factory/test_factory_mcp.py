@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import json
+import re
 import socket
 import sys
 from dataclasses import replace
@@ -40,7 +41,13 @@ from cowork.factory.handoff_answers import answer_gate
 from cowork.factory.ask_broker import get_ask_broker, withdraw_in_transaction
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.models import AskRow, FactoryWorkItemRow
-from cowork.factory.work_item_contracts import FlowAgent, SourceLink, WorkItemCreate
+from cowork.factory.work_item_contracts import (
+    FlowAgent,
+    SourceLink,
+    WorkItemCreate,
+    canonical_work_item_id,
+    short_work_item_id,
+)
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item, start_work_item
 from cowork.factory.write_path import write_transaction
 from cowork.schemas.connectors import ConnectionSummaryResponse
@@ -412,7 +419,9 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
     assert await read(credential("unjoined", work_item_id=item.id), item.id) == refused
     assert await read(credential("outside", project_id="other-project", flow_agent="coordinator"), item.id) == refused
     assert await read(credential("other-owner", user_id="another-user", flow_agent="coordinator"), item.id) == refused
-    assert await read(coordinator, "wi_999") == refused
+    # Only the canonical full ID names a work item: no number, short ID or other spelling.
+    for text in ("wi_999", "wi_3", "3", short_work_item_id(item.id), item.id.upper(), "{" + item.id + "}"):
+        assert await read(coordinator, text) == refused, text
     end(scope, "member")
     assert await read(member, item.id) == (True, "unknown_session")
 
@@ -611,9 +620,10 @@ async def test_library_window_lists_filters_and_reads_database_head(
         assert [row["page_id"] for row in listed] == [page_id, later["page_id"]]
         assert [(row["asked"], row["read_at"]) for row in listed] == [(asked, None), (None, None)]
         assert all("body_markdown" not in row for row in listed)
-        assert (listed[0]["head_version"], listed[0]["work_item_title"], listed[0]["work_item_number"]) == (
-            2, item.title, item.number,
+        assert (listed[0]["head_version"], listed[0]["work_item_title"], listed[0]["work_item_id"]) == (
+            2, item.title, item.id,
         )
+        assert "work_item_number" not in listed[0]
         assert [row["page_id"] for row in await pages(writer_session_id="writer")] == [page_id]
         assert await pages(project_id="another-project", writer_session_id="writer") == []
         per_item = {row["page_id"]: row for row in await pages(work_item_id=item.id)}
@@ -1328,6 +1338,26 @@ async def test_the_coordinators_tool_schemas(caller):
     assert "no kind of work" in propose["properties"]["work_kind"]["description"]
 
 
+#: Any UUID spelling, upper or lower case, so an example the store wouldn't read is still found and checked.
+UUID_TEXT = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
+
+
+def test_tool_definitions_give_a_work_item_id_as_a_canonical_uuid():
+    """An agent copies the example a tool's schema gives, so work_item_get and session_propose each show a work item
+    ID as a canonical UUID, the only spelling the store reads. No tool in the registry describes the old ``wi_`` form
+    in its description or its input schema."""
+    definitions = {name: tool.definition() for name, tool in mcp_tools.TOOLS.items()}
+    for name in ("work_item_get", "session_propose"):
+        description = definitions[name]["inputSchema"]["properties"]["work_item_id"]["description"]
+        examples = UUID_TEXT.findall(description)
+        assert examples, (name, description)
+        assert [example for example in examples if canonical_work_item_id(work_item_id=example) != example] == [], name
+    assert [
+        name for name, definition in definitions.items()
+        if "wi_" in definition["description"] or "wi_" in json.dumps(definition["inputSchema"])
+    ] == []
+
+
 async def test_session_list_names_every_agent_in_the_project_and_nothing_private(caller):
     scope, token, client = caller
     peer_scope = replace(scope, flow_agent="review", work_item_id="private-work", harness="claude_code",
@@ -1434,6 +1464,10 @@ async def test_work_item_list_reads_the_project_newest_first_with_open_asks(
         )
         for title, kind, priority in (("First", "docs", 1), ("Second", None, 0), ("Third", "small_fix", 3))
     ]
+    # Newest first by creation time, which a coarse clock could tie.
+    with write_transaction(db_uri=scope.db_uri) as db:
+        for minutes, item in enumerate(items):
+            db.get(FactoryWorkItemRow, item.id).created_at = datetime(2026, 12, 1, tzinfo=UTC) + timedelta(minutes=minutes)
     create_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=add_factory_project(name="beta"),
                      item=WorkItemCreate(title="Elsewhere"))
     create_work_item(db_uri=scope.db_uri, owner_user_id="other-owner", project_id=scope.project_id,
@@ -1459,7 +1493,7 @@ async def test_work_item_list_reads_the_project_newest_first_with_open_asks(
     listed = (await call(client, coordinator, "work_item_list"))["work_items"]
     assert [row["title"] for row in listed] == ["Third", "Second", "First"]
     assert listed[2] == {
-        "id": items[0].id, "number": items[0].number, "title": "First", "state": "in_progress",
+        "id": items[0].id, "title": "First", "state": "in_progress",
         "flow_step": "start_work", "agent_step": "code", "work_kind": "docs", "priority": 1, "open_asks": 2,
     }
     assert [row["open_asks"] for row in listed[:2]] == [0, 0]
@@ -1655,7 +1689,7 @@ async def test_session_propose_takes_only_an_open_work_item_and_its_own_kind(cal
 
 def _set_agent_step(db_uri: str, work_item_id: str, agent_step: str) -> None:
     with write_transaction(db_uri=db_uri) as db:
-        db.get(FactoryWorkItemRow, int(work_item_id.removeprefix("wi_"))).agent_step = agent_step
+        db.get(FactoryWorkItemRow, work_item_id).agent_step = agent_step
 
 
 async def test_a_repeated_proposal_answers_the_open_one(caller, factory_work_item_project):

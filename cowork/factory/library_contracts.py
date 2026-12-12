@@ -187,7 +187,6 @@ class PageListItem(LibraryPage):
     writer_name: str | None
     answered_at: AwareDatetime | None = None
     work_item_title: str | None
-    work_item_number: int | None
     project_name: str | None
     body_markdown: str | None = None
     #: The list and detail distinguish an absent file from a refused link.

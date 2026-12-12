@@ -47,7 +47,7 @@ def scope(factory_home, factory_work_item_project, add_work_item_project_resourc
     args = dict(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project)
     item = create_work_item(**args, item=WorkItemCreate(title="Track PRs"))
     with write_transaction(db_uri=factory_home.db_uri) as session:
-        session.get(FactoryWorkItemRow, int(item.id[3:])).branch = BRANCH
+        session.get(FactoryWorkItemRow, item.id).branch = BRANCH
     return {**args, "work_item_id": item.id}
 
 
@@ -167,7 +167,7 @@ def test_explicit_link_preserves_session_and_manual_branch_and_skips_a_changed_h
     explicit = PullRequestRef(repo="other/manual", branch="another", number=12, state="open", ci="none",
                               session_id="review", linked_by="user", merge_after=["sample/app#1"])
     with write_transaction(db_uri=scope["db_uri"]) as session:
-        session.get(FactoryWorkItemRow, int(scope["work_item_id"][3:])).prs = [explicit.model_dump()]
+        session.get(FactoryWorkItemRow, scope["work_item_id"]).prs = [explicit.model_dump()]
     snap = _pr(repo=explicit.repo, number=12, state="merged").model_copy(update={"branch": "another"})
     apply_pr_observations(**scope, observations=[snap])
     applied = get_work_item(**{key: val for key, val in scope.items() if key != "project_id"}).prs
@@ -252,7 +252,7 @@ def test_another_items_unpolled_explicit_link_reserves_a_pr(scope):
     explicit = PullRequestRef(repo=REPO.upper(), number=2, branch=BRANCH, session_id="another",
                               linked_by="user", merge_after=[], state="draft", ci="none")
     with write_transaction(db_uri=scope["db_uri"]) as session:
-        session.get(FactoryWorkItemRow, int(other.id[3:])).prs = [explicit.model_dump()]
+        session.get(FactoryWorkItemRow, other.id).prs = [explicit.model_dump()]
     apply_pr_observations(**scope, observations=[_pr(number=2), _pr(number=3)])
     assert {e.data["number"] for e in _events(scope=scope)} == {3}
 
@@ -263,7 +263,7 @@ def _next_generation(*, scope, started, project_id=None):
         args["project_id"] = project_id
     item = create_work_item(**args, item=WorkItemCreate(title="Reuse the work branch"))
     with write_transaction(db_uri=scope["db_uri"]) as session:
-        item_id = int(item.id[3:])
+        item_id = item.id
         session.get(FactoryWorkItemRow, item_id).branch = BRANCH
         session.get(FactoryWorkItemRepositoryRow, (item_id, 0)).branch_created_at = started
     return {**args, "work_item_id": item.id}
@@ -275,7 +275,7 @@ def test_branch_recreation_scopes_ownership_before_either_worker_poll(scope):
     later = START + timedelta(minutes=5)
     reused = _next_generation(scope=scope, started=later)
     with write_transaction(db_uri=scope["db_uri"]) as session:
-        session.get(FactoryWorkItemRow, int(scope["work_item_id"][3:])).state = "done"
+        session.get(FactoryWorkItemRow, scope["work_item_id"]).state = "done"
 
     first = _pr(number=1, minute=4, opened=3, state="merged")
     boundary = _pr(number=2, minute=5, opened=5)
@@ -295,7 +295,7 @@ def test_branch_recreation_scopes_ownership_before_either_worker_poll(scope):
     explicit = PullRequestRef(repo=REPO, number=4, branch=BRANCH, session_id="build",
                               linked_by="user", merge_after=[], state="draft", ci="none")
     with write_transaction(db_uri=scope["db_uri"]) as session:
-        row = session.get(FactoryWorkItemRow, int(scope["work_item_id"][3:]))
+        row = session.get(FactoryWorkItemRow, scope["work_item_id"])
         row.prs = [*row.prs, explicit.model_dump()]
     manually_linked = new.model_copy(update={"number": 4})
     apply_pr_observations(**reused, observations=[manually_linked])
@@ -348,7 +348,7 @@ def _explicit(*, scope, who, number):
     ref = PullRequestRef(repo=REPO, number=number, branch=BRANCH, session_id=who, linked_by="user",
                          merge_after=[], state="open", ci="none")
     with write_transaction(db_uri=scope["db_uri"]) as session:
-        session.get(FactoryWorkItemRow, int(scope["work_item_id"][3:])).prs = [ref.model_dump(mode="json")]
+        session.get(FactoryWorkItemRow, scope["work_item_id"]).prs = [ref.model_dump(mode="json")]
 
 
 @pytest.mark.parametrize("enterprise_first", [False, True])
@@ -365,7 +365,7 @@ def test_unpolled_explicit_links_on_distinct_hosts_keep_both_owners(scope, enter
         for target, who, pr in pending:
             row = session.get(FactoryPullRequestRow, ("owner", pr.origin, REPO, 7))
             assert row is not None
-            assert (row.work_item_id, row.session_id, row.state) == (int(target["work_item_id"][3:]), who, pr.state)
+            assert (row.work_item_id, row.session_id, row.state) == (target["work_item_id"], who, pr.state)
     assert {(e.session_id, e.data["linked_by"]) for e in _events(scope=scope) if e.kind == "pr.state"} == {
         ("build", "user"), ("enterprise-build", "user"),
     }
@@ -406,5 +406,8 @@ def test_upgrade_preserves_an_old_sessions_primary_repo_and_distinguishes_missin
     with read_transaction(db_uri=scope["db_uri"]) as session:
         row = session.get(FactorySessionRecordRow, "build")
         assert (row.repo, row.branch, row.confirmed_worktrees) == (REPO, BRANCH, None)
+    # An upgrade after a downgrade gives the work item a new ID, which its session's record carries.
+    assert row.work_item_id != scope["work_item_id"]
+    scope = {**scope, "work_item_id": row.work_item_id}
     apply_pr_observations(**scope, observations=[_pr(), _pr(repo=SECOND)])
     assert {(e.data["repo"], e.session_id) for e in _events(scope=scope)} == {(REPO, "build")}

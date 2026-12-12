@@ -25,7 +25,7 @@ from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
 from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow, MailMessage
 from cowork.factory.search import FACTORY_SEARCH_PATH, SEARCH_BLOCKING_ASK_KINDS, _agents, _work_items
-from cowork.factory.work_item_contracts import WorkItemCreate, work_item_row_id
+from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id, short_work_item_id
 from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.conversations import ConversationService
@@ -56,7 +56,7 @@ def _search(*, client, q):
 
 
 def _change_item(*, db, item, **changes):
-    row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item.id))
+    row = db.get(FactoryWorkItemRow, item.id)
     for field, value in changes.items():
         setattr(row, field, value)
 
@@ -86,8 +86,7 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
     trash_page(db_uri=uri, owner_user_id="owner", page_id=trash.page_id)
 
     with write_transaction(db_uri=uri) as db:
-        _change_item(db=db, item=item, number=12, state="in_progress", flow_step="review", agent_step="fix_plan")
-        _change_item(db=db, item=foreign, number=12)
+        _change_item(db=db, item=item, state="in_progress", flow_step="review", agent_step="fix_plan")
         # Its agent determines the work item when the ask carries no explicit item ID.
         db.add(ask_row(ask=Ask(ask_id="ask-a", kind="question", session_id="agent-a", summary="Ready?",
                                answerable_in=["inbox"]), user_id="owner", project_id=project, source="sidecar"))
@@ -107,8 +106,9 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
     assert [(hit["project_id"], hit["project_name"]) for hit in hits] == [
         (project, "alpha"), (project, "alpha"), (other_project, "another"), (project, "alpha"),
     ]
-    assert (work["number"], work["work_kind"], work["flow_step"], work["agent_step"], work["needs_you"], work["running"]) == (
-        12, "small_fix", "review", "fix_plan", True, True,
+    assert "number" not in work
+    assert (work["work_kind"], work["flow_step"], work["agent_step"], work["needs_you"], work["running"]) == (
+        "small_fix", "review", "fix_plan", True, True,
     )
     assert (agent["work_item_title"], agent["harness"], agent["effort"], agent["model"], agent["group"]) == (
         item.title, "claude_code", "high", "test-model", "working",
@@ -118,16 +118,18 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
         "Login flake fixture", "agent-a", "Start agent", "user", item.title,
     )
     assert datetime.fromisoformat(mail["created_at"]).tzinfo is not None
-    for number in ("12", "#12"):
-        assert [hit["id"] for hit in _search(client=library_api, q=number)] == [item.id, "agent-a"]
+    for needle in (short_work_item_id(item.id), item.id, short_work_item_id(item.id).upper()):
+        assert [hit["id"] for hit in _search(client=library_api, q=needle)] == [item.id, "agent-a"]
+    assert _search(client=library_api, q=short_work_item_id(foreign.id)) == []
     assert [hit["id"] for hit in _search(client=library_api, q="Start agent")] == ["agent-a"]
     assert _search(client=library_api, q="Old recipient")[0]["recipient_name"] is None
     for negative in ("zebra", "start_work", "in the Trash", "private", "%", "_", "  "):
         assert _search(client=library_api, q=negative) == []
 
-    # The same window with a different active sidecar owner sees that account's copy of number 12.
+    # The same window with a different active sidecar owner finds that account's work item by its ID.
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "other")
-    assert [hit["id"] for hit in _search(client=library_api, q="#12")] == [foreign.id, "agent-b"]
+    assert [hit["id"] for hit in _search(client=library_api, q=short_work_item_id(foreign.id))] == [foreign.id, "agent-b"]
+    assert _search(client=library_api, q=short_work_item_id(item.id)) == []
     assert [hit["id"] for hit in _search(client=library_api, q="Login flake") if hit["type"] == "message"] == ["mail-b"]
 
 
@@ -159,20 +161,58 @@ def test_running_uses_own_agents_and_search_filters_before_its_limit(
     assert len(_search(client=library_api, q="Frequent result")) == 25
 
 
-@pytest.mark.usefixtures("handoff_held")
-def test_an_exact_number_precedes_newer_title_matches(factory_home, factory_work_item_project, write_report, library_api):
-    def create(title):
-        return create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project,
-                                item=WorkItemCreate(title=title))
+def _create(factory_home, project, title, *, owner="owner"):
+    return create_work_item(db_uri=factory_home.db_uri, owner_user_id=owner, project_id=project,
+                            item=WorkItemCreate(title=title))
 
-    original = create("Original")
+
+@pytest.mark.usefixtures("handoff_held")
+def test_an_exact_id_precedes_newer_title_matches(factory_home, factory_work_item_project, write_report, library_api):
+    original = _create(factory_home, factory_work_item_project, "Original")
     for index in range(26):
-        create(f"Follow up #{original.number} in project {index}")
-    for query in (str(original.number), f"#{original.number}"):
+        _create(factory_home, factory_work_item_project, f"Follow up {original.id} in project {index}")
+    for query in (short_work_item_id(original.id), original.id):
         hits = _search(client=library_api, q=query)
         assert len(hits) == 25
         assert hits[0]["id"] == original.id
-        assert all(f"#{original.number}" in hit["title"] for hit in hits[1:])
+        assert all(original.id in hit["title"] for hit in hits[1:])
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_only_the_whole_short_or_full_id_matches_a_work_item_and_its_agents(
+    factory_home, factory_work_item_project, write_report, library_api,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    item = _create(factory_home, project, "Plain title")
+    titled = _create(factory_home, project, "Retry 3 times")
+    _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id="launched", name="Plain agent")
+    _launch(db_uri=uri, owner="owner", project=project, item=None, session_id="joined", name="Joined agent")
+    join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id="joined")
+    short = short_work_item_id(item.id)
+    for needle in (short, item.id):
+        work, *agents = _search(client=library_api, q=needle)
+        assert (work["type"], work["id"]) == ("work_item", item.id)
+        assert sorted((hit["type"], hit["id"], hit["work_item_title"]) for hit in agents) == [
+            ("agent", "joined", item.title), ("agent", "launched", item.title),
+        ]
+    # A digit finds titles alone, as no work item has a number.
+    assert [hit["id"] for hit in _search(client=library_api, q="3") if hit["type"] == "work_item"] == [titled.id]
+    # A prefix shorter or longer than the short ID, or any other cut of the full ID, matches nothing.
+    for needle in (short[:7], item.id[:9], item.id[:-1], item.id[1:], f"wi_{short}", f"#{short}"):
+        assert _search(client=library_api, q=needle) == [], needle
+    assert _search(client=library_api, q=new_work_item_id()) == []
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_items_with_one_updated_at_fall_back_to_the_newest_created(
+    factory_home, factory_work_item_project, write_report, library_api,
+):
+    tied = datetime(2026, 12, 1, tzinfo=UTC)
+    items = [_create(factory_home, factory_work_item_project, f"Tied result {index}") for index in range(3)]
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        for index, item in enumerate(items):
+            _change_item(db=db, item=item, updated_at=tied, created_at=tied + timedelta(minutes=index))
+    assert [hit["id"] for hit in _search(client=library_api, q="Tied result")] == [item.id for item in reversed(items)]
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -352,6 +392,7 @@ def test_standalone_sidecar_needs_a_window_even_with_an_owner(library_api):
     assert response.status_code == 403
     assert response.headers["X-Cowork-Reason"] == "window_proof_required"
 
+
 @pytest.mark.usefixtures("handoff_held")
 def test_work_item_labels_require_a_canonical_id_in_the_same_account_and_project(
     factory_home, factory_work_item_project, add_factory_project, write_report, library_api,
@@ -363,8 +404,8 @@ def test_work_item_labels_require_a_canonical_id_in_the_same_account_and_project
     own = make_item(owner="owner", project_id=project, title="Available")
     foreign = make_item(owner="other", project_id=project, title="Other account")
     elsewhere = make_item(owner="owner", project_id=other_project, title="Other project")
-    key = work_item_row_id(work_item_id=own.id)
-    refs = [own.id, foreign.id, elsewhere.id, f"wi_0{key}", f"xx_{key}", own.id + "tail", "wi_99999999999999999999999"]
+    refs = [own.id, foreign.id, elsewhere.id, own.id.upper(), "{" + own.id + "}", f"urn:uuid:{own.id}",
+            own.id + "tail", short_work_item_id(own.id), "wi_1"]
     for index, ref in enumerate(refs):
         _launch(db_uri=uri, owner="owner", project=project, item=ref, session_id=f"probe-{index}", name=f"Probe {index}")
     with write_transaction(db_uri=uri) as db:
@@ -394,5 +435,7 @@ def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueri
         def plan(*, query):
             statement, parameters = query
             return [row[-1] for row in connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)]
-        assert any("SEARCH factory_work_items USING INTEGER PRIMARY KEY" in step for step in plan(query=agent_query))
+        # The work item's ID is its TEXT primary key, which SQLite looks up through the key's own index.
+        assert any(step.startswith("SEARCH factory_work_items USING ") and "(id=?)" in step
+                   for step in plan(query=agent_query)), plan(query=agent_query)
         assert all("CORRELATED" not in step for step in plan(query=item_query))
