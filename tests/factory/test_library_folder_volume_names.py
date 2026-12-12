@@ -23,21 +23,43 @@ stand-in for it elsewhere (``_NormalizationKeepingVolume``).
 import errno
 import os
 import shutil
+import tempfile
 import unicodedata
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from sqlmodel import Session
 
-from cowork.factory import library, library_contracts, library_folder, library_purge
+from cowork.coding.project_models import LocalFolderResource
+from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory import library, library_contracts, library_folder, library_purge, worktree_folder_settings
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.library_contracts import TRASH_RETENTION, path_key
-from cowork.factory.library_folder import list_library_folder
+from cowork.factory.library_folder import (
+    folders_overlap,
+    list_library_folder,
+    overlaps_a_folder,
+    real_folder,
+    same_folder,
+)
 from cowork.factory.models import FactoryProjectLibraryFolder
+from cowork.factory.worktree_roots import WorktreeFolderError
 from cowork.factory.write_path import read_transaction
-from tests.factory.test_library_folder import _pages, _save, folder_api  # noqa: F401  (a fixture)
+from cowork.services.project_repositories import ProjectResourceConflictError
+from cowork.services.projects import ProjectService
+from tests.factory.test_library_folder import (  # noqa: F401  (folder_api is a fixture)
+    _add_project,
+    _list_in,
+    _pages,
+    _save,
+    _set_folder,
+    folder_api,
+)
 from tests.factory.test_library_own_folder_files import FOLDING_VOLUMES_VAR
 from tests.factory.test_library_project_folder import OWNER
 
@@ -597,6 +619,130 @@ def test_a_save_of_another_folder_named_in_another_case_is_refused_where_the_vol
     again = _save(folder_api, project_id=project, folder=lower)
     assert (again.status_code, again.json()["listed"]) == (200, 0)
     assert again.json()["folder"] == str(Path(os.path.realpath(case_sensitive)) / "notes")
+
+
+def _desk(place: Path, db_uri: str) -> SimpleNamespace:
+    """Another project ``work`` made from ``desk/work``, and the project
+    ``team`` whose Library folder is ``shelf/team``, beside a folder of the
+    same name in other case on a volume that tells case apart."""
+    shelf, desk = place / "shelf", place / "desk"
+    for folder in (shelf / "team" / "sub", shelf / "Team" / "sub", place / "SHELF", desk / "work" / "docs"):
+        folder.mkdir(parents=True)
+    (desk / "Work").mkdir()
+    _add_project(db_uri=db_uri, name="work", path=desk / "work")
+    team = _add_project(db_uri=db_uri, name="team", path=place / "team project")
+    _set_folder(db_uri=db_uri, project_id=team, folder=shelf / "team")
+    return SimpleNamespace(place=place, shelf=shelf, desk=desk)
+
+
+@pytest.mark.parametrize(("picked", "detail"), [
+    pytest.param("shelf/Team", None, id="the-library-folders-name-in-another-case"),
+    pytest.param("shelf/Team/sub", None, id="inside-the-library-folders-name-in-another-case"),
+    pytest.param("SHELF", None, id="its-parents-name-in-another-case"),
+    pytest.param("desk/Work", None, id="the-project-folders-name-in-another-case"),
+    pytest.param("shelf/team", {"error": "library_folder_in_use", "project_name": "team"}, id="the-library-folder"),
+    pytest.param("shelf/team/sub", {"error": "library_folder_in_use", "project_name": "team"}, id="inside-it"),
+    pytest.param("shelf", {"error": "library_folder_in_use", "project_name": "team"}, id="holding-it"),
+    pytest.param("desk/work/docs", {"error": "library_folder_project_folder", "project_name": "work"},
+                 id="inside-the-project-folder"),
+])
+def test_a_save_refuses_only_a_folder_that_is_holds_or_sits_inside_another_where_the_volume_tells_case_apart(
+    folder_api, factory_home, factory_work_item_project, case_sensitive, picked, detail,
+):
+    """``Team`` and ``team`` are two folders here, so another project's Library folder ``team`` refuses only itself,
+    its folders and the folders that hold it, and a project's folder ``work`` only itself, its folders and theirs."""
+    desk = _desk(case_sensitive, factory_home.db_uri)
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=desk.place / picked)
+
+    if detail is None:
+        assert response.status_code == 200, response.text
+        assert response.json()["folder"] == str(Path(os.path.realpath(desk.place)) / picked)
+    else:
+        assert (response.status_code, response.json()) == (409, {"detail": detail})
+
+
+@pytest.mark.parametrize(("picked", "refused"), [
+    pytest.param("shelf/Team", False, id="the-library-folders-name-in-another-case"),
+    pytest.param("SHELF", False, id="its-parents-name-in-another-case"),
+    pytest.param("shelf/team/sub", True, id="inside-the-library-folder"),
+    pytest.param("shelf", True, id="holding-it"),
+])
+def test_a_project_refuses_only_a_folder_over_a_library_folder_where_the_volume_tells_case_apart(
+    factory_home, factory_work_item_project, case_sensitive, picked, refused,
+):
+    """A project made from a folder, a folder a project lists, and a worktrees folder each compare their folder with
+    each project's Library folder as the volume opens them (``overlapping_library_folder_project`` and
+    ``overlaps_a_folder``)."""
+    desk = _desk(case_sensitive, factory_home.db_uri)
+    folder = desk.place / picked
+    overlap = f"'{folder}' is the Library folder of the project 'team', sits inside it, or holds it."
+    overlap += " Choose another folder."
+
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        service = ProjectService(ScopedSession(session, LOCAL_SCOPE))
+        if refused:
+            with pytest.raises(ValueError) as refusal:
+                service.create_project("adopted", path=folder)
+            assert str(refusal.value) == overlap.replace(str(folder), str(folder.resolve()))
+        else:
+            assert Path(service.create_project("adopted", path=folder).path) == folder.resolve()
+
+    listed = LocalFolderResource(id="listed", name="listed", path=str(folder), computer_id="this-mac")
+    if refused:
+        with pytest.raises(ProjectResourceConflictError) as refusal:
+            _list_in(db_uri=factory_home.db_uri, project_id=factory_work_item_project, resources=[listed])
+        assert str(refusal.value) == overlap
+    else:
+        _list_in(db_uri=factory_home.db_uri, project_id=factory_work_item_project, resources=[listed])
+
+    # A worktrees folder's own folder overlaps the Library folder only where the pick is that folder or sits in it.
+    worktrees = desk.shelf / ("team" if refused else "Team")
+    if refused:
+        with pytest.raises(WorktreeFolderError) as refusal:
+            worktree_folder_settings.save_setting(
+                db_uri=factory_home.db_uri, owner=OWNER, project=None, folder=str(worktrees),
+            )
+        assert refusal.value.code == "worktrees_folder_library"
+    else:
+        setting = worktree_folder_settings.save_setting(
+            db_uri=factory_home.db_uri, owner=OWNER, project=None, folder=str(worktrees),
+        )
+        assert setting.default_folder == str(worktrees.resolve())
+
+
+def test_folders_compare_as_the_volume_opens_them_where_it_tells_case_apart(case_sensitive):
+    """Two folders whose names differ only in case are two folders here. A folder that doesn't open, such as a
+    project's Library folder on a volume that isn't mounted, compares by its key, as APFS opens names by default."""
+    for folder in ("Notes/x", "notes"):
+        (case_sensitive / folder).mkdir(parents=True)
+    notes, upper = real_folder(folder=case_sensitive / "notes"), real_folder(folder=case_sensitive / "Notes")
+    assert notes.key == upper.key
+    assert not same_folder(left=notes, right=upper)
+    assert not folders_overlap(left=notes, right=real_folder(folder=case_sensitive / "Notes" / "x"))
+    assert folders_overlap(left=notes, right=real_folder(folder=case_sensitive / "notes" / "y"))
+    gone = real_folder(folder=case_sensitive / "gone")
+    assert folders_overlap(left=gone, right=real_folder(folder=case_sensitive / "GONE" / "x"))
+    assert not overlaps_a_folder(folder=case_sensitive / "Notes", folders=[case_sensitive / "notes"])
+
+
+@pytest.mark.skipif(_tells_case_apart(Path(tempfile.gettempdir())), reason="needs a volume that folds case")
+def test_another_spelling_of_a_folder_is_that_folder_where_the_volume_folds_case(
+    folder_api, factory_home, factory_work_item_project, tmp_path,
+):
+    """APFS by default opens ``shelf/TEAM`` as ``shelf/team``, so the Save refuses it, and the folders inside it and
+    the folders that hold it in any case, as another project's Library folder."""
+    shelf = tmp_path / "shelf"
+    (shelf / "team" / "sub").mkdir(parents=True)
+    team = _add_project(db_uri=factory_home.db_uri, name="team", path=tmp_path / "team project")
+    _set_folder(db_uri=factory_home.db_uri, project_id=team, folder=shelf / "team")
+
+    for picked in (shelf / "TEAM", shelf / "Team" / "SUB", tmp_path / "SHELF"):
+        response = _save(folder_api, project_id=factory_work_item_project, folder=picked)
+        assert (response.status_code, response.json()) == (
+            409, {"detail": {"error": "library_folder_in_use", "project_name": "team"}},
+        ), picked
+    assert folders_overlap(left=real_folder(folder=shelf / "TEAM"), right=real_folder(folder=shelf / "team" / "sub"))
 
 
 # --- A volume that keeps a name in NFC apart from the same name in NFD ---------

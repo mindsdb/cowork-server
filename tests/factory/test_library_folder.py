@@ -41,7 +41,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.library_contracts import initial_path
-from cowork.factory.library_folder import folder_key, folders_overlap, markdown_title
+from cowork.factory.library_folder import folders_overlap, markdown_title, real_folder
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, PageVersionRow
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
@@ -869,8 +869,8 @@ def test_a_save_of_the_folder_the_project_has_spelled_another_way_on_apfs_answer
 ):
     """The Save keeps the picked folder's own name as the user spelled it,
     so the saved folder and a Save of it in another case, or in NFD, differ
-    as strings. They are one folder by ``folder_key``, as the overlaps
-    compare folders, so the Save answers the setting."""
+    as strings. APFS opens them as one folder (``same_folder``), as the
+    overlaps compare folders, so the Save answers the setting."""
     project = factory_work_item_project
     notes = tmp_path / unicodedata.normalize("NFC", "Équipe notes")
     notes.mkdir()
@@ -980,13 +980,14 @@ def test_a_folder_whose_parent_is_a_link_is_saved_by_its_real_parent(
 
 
 def test_folder_keys_compare_case_and_normalization_as_apfs_does(tmp_path):
+    """Folders that don't exist yet compare by their keys alone, as APFS opens names by default."""
     base = tmp_path / "keys"
     nfc, nfd = unicodedata.normalize("NFC", "Résumé"), unicodedata.normalize("NFD", "Résumé")
-    assert folder_key(folder=base / "Notes" / nfc) == folder_key(folder=base / "notes" / nfd)
-    assert folders_overlap(left=folder_key(folder=base / "Notes"), right=folder_key(folder=base / "NOTES" / "x"))
-    assert folders_overlap(left=folder_key(folder=base / "notes" / "x"), right=folder_key(folder=base / "Notes"))
-    assert not folders_overlap(left=folder_key(folder=base / "notes"), right=folder_key(folder=base / "notes2"))
-    assert not folders_overlap(left=folder_key(folder=base / "a" / "notes"), right=folder_key(folder=base / "b" / "notes"))
+    assert real_folder(folder=base / "Notes" / nfc).key == real_folder(folder=base / "notes" / nfd).key
+    assert folders_overlap(left=real_folder(folder=base / "Notes"), right=real_folder(folder=base / "NOTES" / "x"))
+    assert folders_overlap(left=real_folder(folder=base / "notes" / "x"), right=real_folder(folder=base / "Notes"))
+    assert not folders_overlap(left=real_folder(folder=base / "notes"), right=real_folder(folder=base / "notes2"))
+    assert not folders_overlap(left=real_folder(folder=base / "a" / "notes"), right=real_folder(folder=base / "b" / "notes"))
 
 
 @pytest.mark.parametrize(("case", "refused"), [
@@ -1030,7 +1031,7 @@ def test_each_part_of_cowork_s_data_folder_refuses_on_its_own(tmp_path, monkeypa
         get_app_settings.cache_clear()
 
     overlapping = [folder for folder in data if folders_overlap(
-        left=folder_key(folder=picked), right=folder_key(folder=folder),
+        left=real_folder(folder=picked), right=real_folder(folder=folder),
     )]
     assert len(overlapping) == (1 if refused else 0), overlapping
 
@@ -1063,7 +1064,7 @@ def test_only_desktop_main_s_variable_makes_the_shared_home_cowork_s_data(tmp_pa
         get_app_settings.cache_clear()
 
     overlapping = [folder for folder in data if folders_overlap(
-        left=folder_key(folder=clients / "notes"), right=folder_key(folder=folder),
+        left=real_folder(folder=clients / "notes"), right=real_folder(folder=folder),
     )]
     assert overlapping == ([clients] if refused else []), overlapping
 

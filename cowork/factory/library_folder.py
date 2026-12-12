@@ -175,33 +175,62 @@ class LibraryFolderProjectNotFound(LookupError):
 
 # --- Comparing folders -------------------------------------------------------
 
-#: A folder's real path, each part as ``path_key`` folds it (``folder_key``).
-FolderKey = tuple[str, ...]
+class RealFolder(NamedTuple):
+    """A folder as the overlap checks compare it: its real path, resolved as
+    far as it exists (``path``), and each part of that path as ``path_key``
+    folds it (``key``). Every spelling that APFS opens as the folder by
+    default shares the key, ``~/Notes`` and ``~/notes``, or a name in NFC and
+    in NFD. The key folds more than other volumes do, so a key two folders
+    share is a candidate that the volume confirms (``_one_folder``): a
+    case-sensitive volume keeps ``Notes`` and ``notes`` as two folders, and
+    HFS+ keeps ``ſ`` and ``s`` apart."""
+
+    path: Path
+    key: tuple[str, ...]
 
 
-def folder_key(*, folder: Path) -> FolderKey:
-    """The key two spellings of one folder share: its real path, each part
-    case-folded and in one Unicode normalization (``path_key``), since APFS
-    opens ``~/Notes`` and ``~/notes``, or a name in NFC and in NFD, as one
-    folder. A path that doesn't exist resolves as far as it does."""
-    return tuple(path_key(path=part) for part in Path(os.path.realpath(folder)).parts)
+def real_folder(*, folder: Path) -> RealFolder:
+    """``folder`` as the overlap checks compare it (``RealFolder``)."""
+    real = Path(os.path.realpath(folder))
+    return RealFolder(path=real, key=tuple(path_key(path=part) for part in real.parts))
 
 
-def folders_overlap(*, left: FolderKey, right: FolderKey) -> bool:
+def _one_folder(*, left: Path, right: Path) -> bool:
+    """Whether two spellings whose keys match open one folder, as the volume
+    that holds them answers. A spelling that doesn't open, or that the volume
+    can't compare, counts as that folder, as its key does, such as the saved
+    spelling of a folder renamed in case only, or a folder on a volume that
+    isn't mounted."""
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return True
+
+
+def same_folder(*, left: RealFolder, right: RealFolder) -> bool:
+    """Whether ``left`` and ``right`` are one folder: their keys match and
+    the volume opens both as one folder (``_one_folder``)."""
+    return left.key == right.key and _one_folder(left=left.path, right=right.path)
+
+
+def _within(*, folder: RealFolder, root: RealFolder) -> bool:
+    """Whether ``folder`` is ``root`` or sits inside it: its key starts with
+    ``root``'s, and the volume opens its folder at ``root``'s depth as
+    ``root`` (``_one_folder``)."""
+    depth = len(root.key)
+    return folder.key[:depth] == root.key and _one_folder(left=Path(*folder.path.parts[:depth]), right=root.path)
+
+
+def folders_overlap(*, left: RealFolder, right: RealFolder) -> bool:
     """Whether two folders are one folder, or one holds the other."""
-    shared = min(len(left), len(right))
-    return left[:shared] == right[:shared]
-
-
-def _within(*, folder: FolderKey, root: FolderKey) -> bool:
-    """Whether ``folder`` is ``root`` or sits inside it."""
-    return folder[:len(root)] == root
+    shorter, longer = sorted((left, right), key=lambda each: len(each.key))
+    return _within(folder=longer, root=shorter)
 
 
 def overlaps_a_folder(*, folder: Path, folders: Iterable[Path]) -> bool:
     """Whether ``folder`` equals, sits inside or holds any of ``folders``."""
-    key = folder_key(folder=folder)
-    return any(folders_overlap(left=key, right=folder_key(folder=other)) for other in folders)
+    real = real_folder(folder=folder)
+    return any(folders_overlap(left=real, right=real_folder(folder=other)) for other in folders)
 
 
 def _data_folders(*, db_uri: str) -> tuple[Path, ...]:
@@ -547,29 +576,17 @@ def _picked_folder(*, picked: str) -> Path:
     return Path(os.path.realpath(path.parent)) / path.name
 
 
-def _one_folder(*, left: Path, right: Path) -> bool:
-    """Whether two spellings ``folder_key`` takes as one folder open one
-    folder, which two names in different case don't on a case-sensitive
-    volume. A spelling that no longer opens counts as that folder, as its
-    key does, such as the saved spelling of a folder renamed in case only."""
-    try:
-        return os.path.samefile(left, right)
-    except OSError:
-        return True
-
-
 def _saved_setting(*, session: Session, project_id: UUID, folder: Path) -> ProjectLibraryFolder | None:
     """The project's setting when it already has ``folder`` as its Library
-    folder, compared by ``folder_key`` as the overlaps compare folders, so
-    another spelling of the same folder counts, while the volume opens the
-    two spellings as one folder (``_one_folder``). None while the project
-    has no folder of its own. Refuses ``library_folder_already_set`` when it
-    has another folder, which a Save can't change or clear."""
+    folder, compared as the overlaps compare folders (``same_folder``), so
+    another spelling of the same folder counts while the volume opens the
+    two spellings as one folder. None while the project has no folder of its
+    own. Refuses ``library_folder_already_set`` when it has another folder,
+    which a Save can't change or clear."""
     row = session.get(FactoryProjectLibraryFolder, project_id)
     if row is None:
         return None
-    saved = Path(row.folder)
-    if folder_key(folder=folder) != folder_key(folder=saved) or not _one_folder(left=folder, right=saved):
+    if not same_folder(left=real_folder(folder=folder), right=real_folder(folder=Path(row.folder))):
         raise LibraryFolderError(code="library_folder_already_set")
     return _answer(project_id=project_id, row=row)
 
@@ -610,20 +627,20 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     its own worktrees setting. The original root sits in Cowork's data
     folder, so a folder in it hears of the worktrees, and a folder that holds
     both hears of the data folder."""
-    key = folder_key(folder=folder)
-    worktrees = [folder_key(folder=root) for root in all_worktree_roots(session)]
-    if _WORKTREES_FOLDER_KEY in key or any(_within(folder=key, root=root) for root in worktrees):
+    real = real_folder(folder=folder)
+    worktrees = [real_folder(folder=root) for root in all_worktree_roots(session)]
+    if _WORKTREES_FOLDER_KEY in real.key or any(_within(folder=real, root=root) for root in worktrees):
         raise LibraryFolderError(code="library_folder_worktrees_folder")
-    if any(folders_overlap(left=key, right=folder_key(folder=data)) for data in _data_folders(db_uri=db_uri)):
+    if any(folders_overlap(left=real, right=real_folder(folder=data)) for data in _data_folders(db_uri=db_uri)):
         raise LibraryFolderError(code="library_folder_data_folder")
-    if any(folders_overlap(left=key, right=root) for root in worktrees):
+    if any(folders_overlap(left=real, right=root) for root in worktrees):
         raise LibraryFolderError(code="library_folder_worktrees_folder")
     # The files an agent works on there would list as pages, as a worktree's would.
     for project, folders in _in_place_folders(session=session):
-        if any(folders_overlap(left=key, right=folder_key(folder=other)) for other in folders):
+        if any(folders_overlap(left=real, right=real_folder(folder=other)) for other in folders):
             raise LibraryFolderError(code="library_folder_project_folder", project_name=display_label(project))
     for row in session.exec(select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)):
-        if folders_overlap(left=key, right=folder_key(folder=Path(row.folder))):
+        if folders_overlap(left=real, right=real_folder(folder=Path(row.folder))):
             owner = session.get(Project, row.project_id)
             raise LibraryFolderError(
                 code="library_folder_in_use", project_name=display_label(owner) if owner else str(row.project_id),
@@ -717,10 +734,10 @@ def save_library_folder(
     """Save ``picked`` as the project's Library folder, copy the project's
     earlier pages into it, and list it.
 
-    A Save of the folder the project already has, in any spelling
-    ``folder_key`` takes as that folder, answers the setting with ``listed``
-    0 and changes nothing: it copies no page, lists nothing and keeps
-    ``saved_at`` (``_saved_setting``). So does a Save that finds, under the
+    A Save of the folder the project already has, in any spelling the
+    folder's volume opens as that folder (``same_folder``), answers the
+    setting with ``listed`` 0 and changes nothing: it copies no page, lists
+    nothing and keeps ``saved_at`` (``_saved_setting``). So does a Save that finds, under the
     writer lock, the same folder saved while it walked.
 
     The refusals come in this order: ``library_folder_not_found``,

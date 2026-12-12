@@ -210,18 +210,20 @@ def overlapping_library_folder_project(session: ScopedSession, *, path: Path) ->
     each folder it lists and each checkout with no remote, so the files they
     work on would list as the project's pages, as a worktree's would. A
     project refuses such a folder, and the Library folder's Save refuses the
-    same overlap from its side (`cowork.factory.library_folder`)."""
-    from cowork.factory.library_folder import folder_key, folders_overlap
+    same overlap from its side (`cowork.factory.library_folder`). Both
+    compare folders as their volume opens them (`folders_overlap`), so on a
+    volume that tells case apart `Notes` neither is nor holds `notes`."""
+    from cowork.factory.library_folder import folders_overlap, real_folder
     from cowork.factory.models import FactoryProjectLibraryFolder
 
     if not session.has_table(FactoryProjectLibraryFolder):
         return None
-    key = folder_key(folder=path)
+    real = real_folder(folder=path)
     rows = session.exec(
         session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
     ).all()
     for row in rows:
-        if folders_overlap(left=key, right=folder_key(folder=Path(row.folder))):
+        if folders_overlap(left=real, right=real_folder(folder=Path(row.folder))):
             owner = session.get(Project, row.project_id)
             return display_label(owner) if owner else str(row.project_id)
     return None
