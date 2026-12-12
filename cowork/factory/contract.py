@@ -2,11 +2,12 @@
 
 The suffixes, ``FACTORY_NEWER_REFUSAL``, ``RestoreMarker``, the redirect
 route's path and its two bodies, the Library size limits, both
-Library creation paths, End agent's close check and keep paths, the tray's
-routes and limits, the records routes with their refusals' statuses, their
-cleanup failure's detail and their marker, the store layout's folder names,
-the quarantine bucket's prefix and the variable that names the process's own
-bucket are mirrored, under the same names, in cowork's
+Library creation paths, End agent's close check and keep paths, the session
+events route's path, page limits and kinds, the tray's routes and limits, the
+records routes with their refusals' statuses, their cleanup failure's detail
+and their marker, the store layout's folder names, the quarantine bucket's
+prefix and the variable that names the process's own bucket are mirrored,
+under the same names, in cowork's
 ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
@@ -440,6 +441,26 @@ SESSION_RESUME_RECEIPT_PATH = SESSION_RESUME_PATH + "/receipt"
 #: The user's Cancel on an agent's own request to end: the agent keeps running.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
+
+#: What an agent's Chat reads: the session's stored events of
+#: ``SESSION_EVENT_KINDS`` after ``?after=<seq>``, up to ``?limit=`` of them,
+#: as ``cowork.factory.event_stream.SessionEventsPage``. Each item is the body the
+#: stream's frame carries for the event. It answers 401
+#: ``signed_in_account_required`` while the Factory desktop's window is signed
+#: out, and 404 ``session_not_found`` for a session that isn't one of the
+#: signed-in account's agents. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SESSION_EVENTS_PATH = "/api/v1/factory/sessions/{session_id}/events"
+
+#: The page size ``SESSION_EVENTS_PATH`` serves when ``?limit=`` is left out,
+#: and the largest ``?limit=`` it takes. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SESSION_EVENTS_DEFAULT_LIMIT = 200
+SESSION_EVENTS_MAX_LIMIT = 500
+
+#: The event kinds ``SESSION_EVENTS_PATH`` serves. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SESSION_EVENT_KINDS = ("turn.started", "turn.ended", "tool.used", "compacted", "conversation.started")
 
 #: More time on an Anton question's card: Anton waits five more minutes, and
 #: the ask's ``expires_at`` moves with it. Answers the new deadline, or 409

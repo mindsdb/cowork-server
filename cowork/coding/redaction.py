@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 REDACTED = "[redacted]"
 MAX_SANITIZED_CHARS = 128 * 1024
@@ -30,6 +31,33 @@ def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
     return _SENSITIVE_TEXT.sub(lambda match: match.group(1) + REDACTED, safe)
 
 
+class SanitizedValue(NamedTuple):
+    """What ``sanitize`` returns for a value, and where its bounds cut it."""
+
+    value: Any
+    #: Whether a bound cut the value anywhere: a string past 8,192 characters
+    #: or past the redactor's input limit, a list or dict past 100 items, a
+    #: key past 256 characters, a value nested too deep, or the payload
+    #: budget. Redaction alone never sets it.
+    cut: bool
+    #: For a dict, its keys whose values a bound cut, and the keys the item
+    #: cap or the budget dropped. Empty for any other value.
+    cut_keys: frozenset[str]
+
+
+@dataclass
+class _Cuts:
+    """Where ``_sanitize``'s bounds cut the value it walks."""
+
+    cut: bool = False
+    keys: set[str] = field(default_factory=set)
+
+    def note(self, *, under: str | None) -> None:
+        self.cut = True
+        if under is not None:
+            self.keys.add(under)
+
+
 def sanitize(value: object) -> Any:
     """Bound and redact untrusted engine payloads before persistence or UI."""
     sanitized, _ = sanitize_with_remaining_budget(value)
@@ -39,43 +67,81 @@ def sanitize(value: object) -> Any:
 def sanitize_with_remaining_budget(value: object) -> tuple[Any, int]:
     """Return the normal redacted payload and its unused aggregate budget."""
     budget = [MAX_SANITIZED_CHARS]
-    result = _sanitize(value, 0, budget)
+    result = _sanitize(value=value, depth=0, budget=budget)
     return result, budget[0]
 
 
-def _sanitize(value: object, depth: int, budget: list[int]) -> Any:
+def sanitize_reporting_cuts(*, value: object) -> SanitizedValue:
+    """``sanitize``'s payload, with whether and where its bounds cut it."""
+    budget = [MAX_SANITIZED_CHARS]
+    cuts = _Cuts()
+    result = _sanitize(value=value, depth=0, budget=budget, cuts=cuts)
+    return SanitizedValue(value=result, cut=cuts.cut, cut_keys=frozenset(cuts.keys))
+
+
+def _sanitize(
+    *, value: object, depth: int, budget: list[int], cuts: _Cuts | None = None, under: str | None = None,
+) -> Any:
+    """``value`` bounded and redacted. ``cuts``, when given, records each bound
+    that cut it, under the top-level key it sits beneath (``under``)."""
     if budget[0] <= 0:
+        if cuts is not None:
+            cuts.note(under=under)
         return "[truncated]"
     # Charge every node, not only leaf text. This keeps deeply nested arrays of
     # empty containers from bypassing the shared payload budget.
     budget[0] -= 16
     if depth > 5:
+        if cuts is not None:
+            cuts.note(under=under)
         return "[truncated]"
     if isinstance(value, dict):
         output: dict[str, Any] = {}
-        for key, item in list(value.items())[:MAX_SANITIZED_ITEMS]:
+        entries = list(value.items())
+        kept = 0
+        for key, item in entries[:MAX_SANITIZED_ITEMS]:
             if budget[0] <= 0:
                 break
+            kept += 1
             safe_key = str(key)[:256]
+            # A top-level key names every cut below it.
+            child = under if depth else str(key)
+            if cuts is not None and len(safe_key) < len(str(key)):
+                cuts.note(under=child)
             budget[0] -= len(safe_key)
             sensitive = _SENSITIVE_KEY.search(safe_key) and not _is_token_count(safe_key, item)
-            output[safe_key] = REDACTED if sensitive else _sanitize(item, depth + 1, budget)
+            output[safe_key] = REDACTED if sensitive else _sanitize(
+                value=item, depth=depth + 1, budget=budget, cuts=cuts, under=child,
+            )
+        if cuts is not None:
+            for key, _ in entries[kept:]:
+                cuts.note(under=under if depth else str(key))
         return output
     if isinstance(value, list):
         output = []
         for item in value[:MAX_SANITIZED_ITEMS]:
             if budget[0] <= 0:
                 break
-            output.append(_sanitize(item, depth + 1, budget))
+            output.append(_sanitize(value=item, depth=depth + 1, budget=budget, cuts=cuts, under=under))
+        if cuts is not None and len(output) < len(value):
+            cuts.note(under=under)
         return output
     if isinstance(value, str):
-        safe = redact_text(value)[: min(MAX_SANITIZED_STRING_CHARS, budget[0])]
+        redacted = redact_text(value)
+        safe = redacted[: min(MAX_SANITIZED_STRING_CHARS, budget[0])]
+        # redact_text reads only the input's start, so a longer input is cut
+        # even when the text it kept fits.
+        if cuts is not None and (len(safe) < len(redacted) or len(value) > MAX_REDACTION_INPUT_CHARS):
+            cuts.note(under=under)
         budget[0] -= len(safe)
         return safe
     if isinstance(value, (int, float, bool)) or value is None:
         budget[0] -= 8
         return value
-    safe = str(value)[: min(MAX_SANITIZED_STRING_CHARS, budget[0])]
+    text = str(value)
+    safe = text[: min(MAX_SANITIZED_STRING_CHARS, budget[0])]
+    if cuts is not None and len(safe) < len(text):
+        cuts.note(under=under)
     budget[0] -= len(safe)
     return safe
 

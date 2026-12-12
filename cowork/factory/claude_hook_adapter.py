@@ -479,6 +479,8 @@ def _store_in_transaction(
             notify_mail_permission_change(db, session_id=session_id)
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
+    # The fields of the mapped event's data that the mapping already cut: a tool step's output.
+    cut_fields: frozenset[str] = frozenset()
     if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):
         pending = db.get(FactoryPromptSubmission, (scope.launch_seq, "next"))
         if pending is not None:
@@ -508,7 +510,7 @@ def _store_in_transaction(
                 opened_by = "wrap_up"
             state.turn_index += 1
             turn_index = state.turn_index
-        event = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
+        event, cut_fields = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
         if event is not None and _answered_hook(hook=hook):
             event = event.model_copy(update={"at": answered})
         if isinstance(event, events.TurnEnded) and _ended_by_agent_list(
@@ -556,7 +558,8 @@ def _store_in_transaction(
     observations = observe_tray_turns(session=db, observations=observations, relayed_at=hook.answered_at())
     stored = False
     for observation in observations:
-        if append_in_transaction(session=db, event=observation).stored:
+        # The append marks only the fields each kind can mark, so only the tool step takes the cut.
+        if append_in_transaction(session=db, event=observation, cut_fields=cut_fields).stored:
             stored = True
     accepted = current and (stored or not observations)
     if permissions is not None and not settled_first:

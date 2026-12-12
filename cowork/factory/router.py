@@ -27,17 +27,30 @@ from cowork.factory.checkout import read_checkout_revision
 from cowork.factory.contract import (
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
     FACTORY_SIGNED_IN_HEADER,
+    SESSION_EVENTS_DEFAULT_LIMIT,
+    SESSION_EVENTS_MAX_LIMIT,
+    SESSION_EVENTS_PATH,
     ExtraFolders,
     ExtraFoldersWrite,
+    SessionIdText,
 )
-from cowork.factory.environment import factory_owner_user_id, require_factory_owner
-from cowork.factory.event_stream import event_frames, parse_after, parse_event_id, stream_position
+from cowork.factory.environment import factory_desktop_owner, factory_owner_user_id, require_factory_owner
+from cowork.factory.event_stream import (
+    SessionEventsPage,
+    UnknownSession,
+    event_frames,
+    parse_after,
+    parse_event_id,
+    read_session_events,
+    stream_position,
+)
 from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
 from cowork.factory.launch_routes import factory_route, router as launch_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.mail_history import MailHistory, read_history
+from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.new_work_coordinator import router as new_work_coordinator_router
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
 from cowork.factory.note_continuation import router as note_continuation_router
@@ -269,3 +282,37 @@ async def stream_factory_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get(
+    factory_route(SESSION_EVENTS_PATH), response_model=SessionEventsPage,
+    responses={
+        401: {"description": "signed_in_account_required: the Factory desktop's window is signed out"},
+        404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
+    },
+)
+async def get_session_events(
+    *,
+    session_id: SessionIdText,
+    # SQLite can't bind a larger integer, and no seq passes it.
+    after: int = Query(default=0, ge=0, le=SQLITE_MAX),
+    limit: int = Query(default=SESSION_EVENTS_DEFAULT_LIMIT, ge=1, le=SESSION_EVENTS_MAX_LIMIT),
+) -> SessionEventsPage:
+    """One page of an agent's stored chat events, for its Chat to load
+    before it follows the stream. It writes nothing, so it needs no window
+    proof.
+
+    In the Factory desktop it serves only the signed-in account's own agent,
+    and only that account's events of it. Outside the desktop, with no owner
+    in the launch environment, it serves every event of the session, as the
+    stream sends every event in full there.
+    """
+    owner = factory_desktop_owner()
+    if owner == "":
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    try:
+        return await asyncio.to_thread(
+            read_session_events, db_uri=_db_uri(), session_id=session_id, owner=owner, after=after, limit=limit,
+        )
+    except UnknownSession:
+        raise HTTPException(status_code=404, detail="session_not_found") from None

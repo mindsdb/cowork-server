@@ -278,6 +278,35 @@ async def test_recorded_interrupt_ends_the_turn_and_session_end_waits_for_the_ex
     assert (journal[-1][2]["turn_index"], journal[-1][2]["reason"]) == (1, "interrupt")
 
 
+def tool_marks(home):
+    """Each stored tool step's id and its ``partial_fields`` column, in ``seq`` order."""
+    return home.rows(sql="""
+        SELECT json_extract(data, '$.tool_use_id'), partial_fields FROM factory_events
+        WHERE session_id=? AND kind='tool.used' ORDER BY seq
+    """, parameters=(SESSION,))
+
+
+async def test_a_tool_output_the_mapping_or_the_append_cuts_is_marked(sidecar, factory_home):
+    """The mapping keeps 100 of 150 file names in a structured response, whose JSON the append then stores
+    whole, so only the mapping's cut can mark it."""
+    launch(factory_home)
+    names = [f"file-{index}.txt" for index in range(150)]
+    shell = next(payload for payload in capture("plan_and_tools") if payload.get("tool_name") == "Bash")
+    shell = {**shell, "session_id": CODEX_CONVERSATION, "turn_id": TURN, "model": "gpt-5.5"}
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="List the files")
+        await post(server, {**shell, "tool_use_id": "listed", "tool_name": "mcp__files__list",
+                            "tool_input": {"pattern": "*.txt"}, "tool_response": {"files": names}})
+        await post(server, {**shell, "tool_use_id": "short", "tool_name": "mcp__files__list",
+                            "tool_input": {"pattern": "*.md"}, "tool_response": {"files": names[:3]}})
+        await post(server, {**shell, "tool_use_id": "long", "tool_response": "界" * 3500})
+    assert tool_marks(factory_home) == [("listed", '["output"]'), ("short", "[]"), ("long", '["output"]')]
+    listed = next(data for kind, _, data in recorded(factory_home) if kind == "tool.used")
+    assert json.loads(listed["output"]) == {"files": names[:100]}
+
+
 async def test_tools_model_retries_turns_and_interrupt(sidecar, factory_home):
     launch(factory_home)
     model = dict(turn_id=TURN, request_id="request", thread_id=CODEX_CONVERSATION, model="gpt-5.5",

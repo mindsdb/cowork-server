@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from cowork.coding.redaction import redact_text
 
 
@@ -30,3 +32,66 @@ def test_credentials_named_like_token_counts_are_still_redacted() -> None:
 
     assert sanitize(payload) == {"accessTokens": "[redacted]", "refresh_tokens": "[redacted]",
                                  "token": "[redacted]", "apiKeyTokens": "[redacted]"}
+
+
+class _LongText:
+    """A value that is no JSON type, whose text runs past the string cut."""
+
+    def __str__(self) -> str:
+        return "z" * 9_000
+
+
+def _cut_cases() -> dict[str, tuple[object, bool, frozenset[str]]]:
+    """Each case's value, whether a bound cuts it, and the top-level keys it names."""
+    from cowork.coding.redaction import MAX_REDACTION_INPUT_CHARS, MAX_SANITIZED_ITEMS, MAX_SANITIZED_STRING_CHARS
+
+    nested = {"level": 0}
+    for level in range(1, 8):
+        nested = {"level": level, "inner": nested}
+    return {
+        "redaction-alone": ({"output": "Authorization: Bearer sk-test-123", "token": "ghp_live"}, False, frozenset()),
+        "string-at-the-cut": ({"prompt": "x" * MAX_SANITIZED_STRING_CHARS}, False, frozenset()),
+        "string-past-the-cut": ({"prompt": "x" * (MAX_SANITIZED_STRING_CHARS + 1), "kept": "y"}, True,
+                                frozenset({"prompt"})),
+        # Redaction shrinks the text the redactor read to a few characters,
+        # but it never read the tail past its input limit.
+        "past-the-redactor-input": ({"reply": "password=" + "x" * MAX_REDACTION_INPUT_CHARS + " tail"}, True,
+                                    frozenset({"reply"})),
+        "list-past-the-cap": ({"input": {"files": [f"f{index}" for index in range(MAX_SANITIZED_ITEMS + 1)]}}, True,
+                              frozenset({"input"})),
+        "top-level-keys-past-the-cap": ({f"k{index:03}": index for index in range(MAX_SANITIZED_ITEMS + 2)}, True,
+                                        frozenset({"k100", "k101"})),
+        "nested-keys-past-the-cap": ({"input": {f"k{index}": index for index in range(MAX_SANITIZED_ITEMS + 1)}},
+                                     True, frozenset({"input"})),
+        "long-key": ({"input": {"k" * 300: 1}}, True, frozenset({"input"})),
+        "too-deep": ({"input": nested}, True, frozenset({"input"})),
+        # Twenty full strings spend the budget, so the key after them is dropped.
+        "budget": ({"output": ["x" * MAX_SANITIZED_STRING_CHARS] * 20, "after": "y"}, True,
+                   frozenset({"output", "after"})),
+        # The fill keeps every string whole and leaves 100 characters, which
+        # the key's own charge spends, so its value starts with none left.
+        "key-spends-the-budget": ({"fill": ["x" * MAX_SANITIZED_STRING_CHARS] * 15 + ["x" * 7_800], "k" * 200: "v"},
+                                  True, frozenset({"k" * 200})),
+        "no-json-type": ({"input": _LongText()}, True, frozenset({"input"})),
+        "top-level-list": ([str(index) for index in range(MAX_SANITIZED_ITEMS + 1)], True, frozenset()),
+    }
+
+
+@pytest.mark.parametrize("name", list(_cut_cases()))
+def test_the_reporting_form_returns_what_sanitize_returns_and_names_each_cut(name: str) -> None:
+    from cowork.coding.redaction import sanitize, sanitize_reporting_cuts
+
+    value, cut, keys = _cut_cases()[name]
+    report = sanitize_reporting_cuts(value=value)
+
+    assert report.value == sanitize(value)
+    assert (report.cut, report.cut_keys) == (cut, keys)
+
+
+def test_redaction_alone_is_no_cut() -> None:
+    from cowork.coding.redaction import sanitize_reporting_cuts
+
+    report = sanitize_reporting_cuts(value={"output": "Authorization: Bearer sk-test-123", "api_key": "sk-live"})
+
+    assert report.value == {"output": "Authorization: Bearer [redacted]", "api_key": "[redacted]"}
+    assert (report.cut, report.cut_keys) == (False, frozenset())

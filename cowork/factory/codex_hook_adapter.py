@@ -47,6 +47,15 @@ _FAILURE_PREFIXES: tuple[tuple[str, RequestFailure], ...] = (
 )
 
 
+class _MappedHook(NamedTuple):
+    """The events one Codex hook maps to, with the fields of their data the
+    mapping already cut (``claude_hook_mapping.MappedToolUse``), which the
+    append marks."""
+
+    observations: list[events.FactoryEvent]
+    cut_fields: frozenset[str] = frozenset()
+
+
 class _RolloutReset(NamedTuple):
     """A reset time read from the conversation's rollout, and the stored
     ``limit.reached`` it fills when that limit went out with no time."""
@@ -292,7 +301,7 @@ def _session_start(*, db: Session, state: FactoryClaudeHookState, payload: input
 
 
 def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHook, envelope: HookEnvelope,
-         key: str, reset: datetime | None) -> list[events.FactoryEvent]:
+         key: str, reset: datetime | None) -> _MappedHook:
     if state.harness_session_id is None and not isinstance(payload, inputs.SessionStart):
         # A Codex tab takes the first id that reaches Cowork (Agents §3.4), from
         # whichever hook brings it. When the user trusts the hooks mid-session in
@@ -300,15 +309,15 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
         _remember(db=db, state=state, conversation=payload.session_id)
     match payload:
         case inputs.SessionStart():
-            return _session_start(db=db, state=state, payload=payload, envelope=envelope, key=key)
+            return _MappedHook(_session_start(db=db, state=state, payload=payload, envelope=envelope, key=key))
         case inputs.SessionEnd():
             # The next noncompact start or the PTY exit determines what ended.
             state.pending_end_reason = redact_text(payload.reason)[:256]
-            return []
+            return _MappedHook([])
         case inputs.Prompt():
             if payload.agent_id is not None:
                 # A subagent's prompt starts no turn of the writer's.
-                return []
+                return _MappedHook([])
             state.turn_index += 1
             event = events.TurnStarted(**envelope, source_event_id=key, data=events.TurnStartedData(
                 turn_index=state.turn_index, opened_by="user", prompt=payload.prompt,
@@ -321,20 +330,21 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             ))
         case inputs.AfterTool():
             success = not (isinstance(payload.tool_response, dict) and payload.tool_response.get("isError") is True)
-            event = events.ToolUsed(**envelope, source_event_id=key, data=tool_used_data(
+            tool = tool_used_data(
                 tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
                 response=payload.tool_response, success=success, from_agent=payload.agent_id is not None,
-            ))
+            )
+            return _MappedHook([events.ToolUsed(**envelope, source_event_id=key, data=tool.data)], tool.cut_fields)
         case inputs.BeforeTool():
             event = events.ToolRequested(**envelope, source_event_id=key, data=events.ToolRequestedData(
                 tool_name=payload.tool_name, tool_use_id=payload.tool_use_id,
             ))
         case inputs.BeforeRequest() | inputs.AfterRequest():
-            return _request_events(payload=payload, envelope=envelope, key=key, reset=reset)
+            return _MappedHook(_request_events(payload=payload, envelope=envelope, key=key, reset=reset))
         case inputs.Compact():
             if payload.agent_id is not None:
                 # A subagent's compaction leaves the writer's conversation as it was.
-                return []
+                return _MappedHook([])
             event = events.Compacted(**envelope, source_event_id=key, data=events.CompactedData(trigger=payload.trigger))
         case inputs.Subagent():
             event = events.SubagentStarted(**envelope, source_event_id=key, data=events.SubagentStartedData(
@@ -342,7 +352,7 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             ))
         case _:
             assert_never(payload)
-    return [event]
+    return _MappedHook([event])
 
 
 def _main_model(payload: inputs.CodexHook) -> str | None:
@@ -421,6 +431,8 @@ def store_hook(*, hook: ReceivedHook) -> bool:
         envelope = _scope(launch=launch, conversation=payload.session_id, at=hook.received_at, source="hook",
                           prompt_id=payload.turn_id)
         observations: list[events.FactoryEvent] = []
+        # The fields of the mapped event's data that the mapping already cut: a tool step's output.
+        cut_fields: frozenset[str] = frozenset()
         if seen is None:
             if payload.agent_id is None and payload.permission_mode is not None:
                 tab = db.get(FactoryHostedTab, launch.session_id)
@@ -434,7 +446,9 @@ def store_hook(*, hook: ReceivedHook) -> bool:
                 # a sidecar gap. Compaction keeps the conversation's id.
                 observations = _conversation_change(db=db, state=state, envelope=envelope, key=f"{key}:conversation",
                                                     opened_by="startup")
-            observations += _map(db=db, state=state, payload=payload, envelope=envelope, key=key, reset=rollout.resets_at)
+            mapped = _map(db=db, state=state, payload=payload, envelope=envelope, key=key, reset=rollout.resets_at)
+            observations += mapped.observations
+            cut_fields = mapped.cut_fields
             # After the hook's own events, so a /new's conversation.started moves the row first.
             change = _model_change(db=db, launch=launch, projection=projection, payload=payload, envelope=envelope, key=key)
             if change is not None:
@@ -457,7 +471,8 @@ def store_hook(*, hook: ReceivedHook) -> bool:
             ))
         state.last_accepted_at = hook.received_at
         for observation in observations:
-            append_in_transaction(session=db, event=observation)
+            # The append marks only the fields each kind can mark, so only the tool step takes the cut.
+            append_in_transaction(session=db, event=observation, cut_fields=cut_fields)
     if observations:
         notifier_for(db_uri=db_uri).publish()
     return seen is None
