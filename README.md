@@ -102,6 +102,8 @@ Initializes the database and validates configuration.
 
 ### Testing
 
+A PR into `factory-m0` runs [Cowork's paired Factory contract](https://github.com/mindsdb/cowork/blob/factory-m0/src/shared/factory-contract.test.ts) against the PR's head and the other repository's `factory-m0`. To reproduce the check from a Cowork checkout, install its Node 22 dependencies with `npm ci --ignore-scripts`, run `uv sync --locked` in the server checkout with Python 3.12, then run `FACTORY_SIDECAR_CHECKOUT=/absolute/path/to/cowork-server npm test -- src/shared/factory-contract.test.ts` from Cowork.
+
 The existing CI jobs retain case inventories, phase timings and JUnit results. See [test evidence and execution cohorts](docs/testing.md) for collection, comparison and preservation checks.
 
 On a release PR from this repository's `staging` to `main`, the `PR tests` check can link a successful staging run for the same tested Git tree, and that run's `unit-tests / unit-tests` aggregate job. It verifies the broad collection, every shard, the coverage aggregate, both native OS jobs, and the service tests. A failed or canceled publish, image, or deploy job in that staging run does not void a passing test group. The PR still checks the builtin skills manifest against its own base, the final release lock, wheel availability, workflow lint, and CodeQL. Migration freshness runs separately. The PR runs the tests itself when it cannot verify a staging result within 20 minutes. It also runs them when the staging run is more than seven days old, or when that run has created no jobs after two minutes because it waits behind an earlier staging run.
