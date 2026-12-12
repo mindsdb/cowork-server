@@ -12,6 +12,8 @@ When the organization's managed settings turn on `disableSideloadFlags`, Claude 
 
 A Factory Codex tab with trusted hooks reads your global profile and rules, followed by the Cowork project's rules and lessons. Its first turn and the turn after `/compact` receive the launch's copy alongside your own Codex instructions. A relaunch refreshes the copy from the project, including when the agent works in a worktree.
 
+Claude Code, Codex tabs and the Codex engine can also call `memory_read` during a Factory session. For example, `{"scope":"project","slot":"rules"}` returns the current project's rules as Markdown and their recorded version. The tool can also read personal and managed memory. With Memory enabled, these reads work in Off mode.
+
 When a Codex engine agent reconnects, its chat shows the notice. Factory keeps the agent in its current state and leaves its open asks available. If you quit Cowork mid-turn, the agent shows Interrupted when you reopen Cowork. Send a follow-up to resume it.
 
 Anton agents that Factory starts show in Agents, and their questions reach the Inbox. Factory records each turn of the agent's chat from its stream, so the row shows Starting, Working, Needs you, Idle, Stopped, Interrupted, Failed or Ended, and the model and effort each turn runs on. An answer in the Inbox reaches Anton through the chat's own answer route, and Factory stores only the typed answer's length. More time (`POST /api/v1/factory/asks/{ask_id}/more-time`) gives a waiting question five more minutes. Deleting the agent's chat ends the agent.

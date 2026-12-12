@@ -1,4 +1,4 @@
-"""Read saved project rules through the MCP capability each Factory harness receives."""
+"""Read saved memory through the MCP capability each Factory harness receives."""
 
 from hashlib import sha256
 from uuid import uuid4
@@ -7,6 +7,7 @@ import httpx
 import pytest
 from sqlmodel import select
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.contract import HOSTED_TAB_PATH
 from cowork.factory.engine_mcp import engine_mcp_server
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
@@ -25,12 +26,15 @@ from tests.factory.test_hosted_tab_relaunch import seq_headers
 from tests.factory.test_otlp_receiver import LOGS
 
 store = go.store
+caller = mcp.caller
 
 
 def _slot_versions(db_uri):
     with read_transaction(db_uri=db_uri) as db:
-        return sorted(db.exec(select(MemorySlotVersion.project_key, MemorySlotVersion.slot,
-                                     MemorySlotVersion.version, MemorySlotVersion.sha256)).all())
+        return sorted(db.exec(select(
+            MemorySlotVersion.project_key, MemorySlotVersion.slot, MemorySlotVersion.version,
+            MemorySlotVersion.sha256, MemorySlotVersion.publish_from,
+        )).all())
 
 
 @pytest.fixture
@@ -49,7 +53,7 @@ def saved_rules(store, add_factory_project):
         assert rule in path.read_text(encoding="utf-8")
         slots.append(path)
     before = _slot_versions(store.db_uri)
-    heads = [version for project, slot, version, _digest in before if (project, slot) == (store.project_id, "rules")]
+    heads = [row.version for row in before if (row.project_key, row.slot) == (store.project_id, "rules")]
     files = [(path.read_bytes(), path.stat().st_mtime_ns) for path in slots]
     yield {"markdown": files[0][0].decode("utf-8"), "version": max(heads)}, other
     assert _slot_versions(store.db_uri) == before
@@ -120,3 +124,82 @@ async def test_engine_reads_its_project_rule_from_a_worktree_with_different_rule
         assert server is not None
         token = engine._read_bundle(store.home / "factory" / "sessions" / task.id / "tokens.json")["mcp"]
         await _check_reads(store, token, saved_rules)
+
+
+async def test_memory_mode_off_reads_unversioned_global_and_managed_slots_without_publishing(
+    caller, store, tmp_path, monkeypatch,
+):
+    scope, _, client = caller
+    token = mcp.agent_token(scope, "reader", project_id=store.project_id, work_item_id=store.work_item_id)
+    personal, operator = tmp_path / "personal", tmp_path / "operator"
+    monkeypatch.setenv("COWORK_MEMORY_DIR", str(personal))
+    monkeypatch.setenv("COWORK_MANAGED_DIR", str(operator))
+    monkeypatch.setenv("MEMORY_ENABLED", "true")
+    monkeypatch.setenv("MEMORY_MODE", "off")
+    get_app_settings.cache_clear()
+    slots = {
+        "global": (personal / "profile.md", "# My profile\r\nI write SQL.\r\n"),
+        "managed": (operator / "memory" / "profile.md", "# Équipe\nWe review changes in pairs.\n"),
+    }
+    for path, text in slots.values():
+        path.parent.mkdir(parents=True)
+        path.write_bytes(text.encode("utf-8"))
+    mtimes = {path: path.stat().st_mtime_ns for path, _ in slots.values()}
+    before = _slot_versions(store.db_uri)
+    for tier, (_path, text) in slots.items():
+        assert await mcp.library_call(client, token, "memory_read", scope=tier, slot="profile") == {
+            "markdown": text, "version": None,
+        }
+        assert await mcp.library_call(client, token, "memory_read", scope=tier, slot="lessons") == {
+            "markdown": "", "version": None,
+        }
+    assert _slot_versions(store.db_uri) == before
+    for path, text in slots.values():
+        assert set(path.parent.iterdir()) == {path}
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == (text.encode("utf-8"), mtimes[path])
+
+
+async def test_agent_without_a_work_item_can_read_until_memory_is_disabled(caller, store, tmp_path, monkeypatch):
+    scope, _, client = caller
+    path = tmp_path / "personal" / "rules.md"
+    path.parent.mkdir()
+    path.write_text("Review migrations.\n", encoding="utf-8")
+    monkeypatch.setenv("COWORK_MEMORY_DIR", str(path.parent))
+    monkeypatch.setenv("MEMORY_MODE", "autopilot")
+    monkeypatch.setenv("MEMORY_ENABLED", "true")
+    get_app_settings.cache_clear()
+    token = mcp.agent_token(scope, "standalone", project_id=store.project_id, work_item_id=None)
+    listing = (await mcp.rpc(client, token, "tools/list"))["result"]["tools"]
+    assert "memory_read" in {tool["name"] for tool in listing}
+    assert await mcp.library_call(client, token, "memory_read", scope="global", slot="rules") == {
+        "markdown": "Review migrations.\n", "version": None,
+    }
+    monkeypatch.setenv("MEMORY_ENABLED", "false")
+    assert await mcp.library_call(client, token, "memory_read", scope="global", slot="rules") == "memory_off"
+
+
+async def test_memory_read_reports_pending_publication_until_the_saved_rule_is_on_disk(caller, store):
+    scope, _, client = caller
+    token = mcp.agent_token(scope, "reader", project_id=store.project_id, work_item_id=store.work_item_id)
+    slot = store.home / "projects" / "alpha" / ".anton" / "memory" / "rules.md"
+    slot.parent.mkdir(parents=True)
+    original = b"## Always\n- Keep the tests green.\n"
+    slot.write_bytes(original)
+    ask = versions._ask(project=store.project_id, ask_id="pending-rule")
+    versions._save(store.db_uri, ask, [versions._item(text="Review migrations.")])
+    staged = _slot_versions(store.db_uri)
+    head = staged[-1]
+    assert (head.project_key, head.slot, head.publish_from) == (store.project_id, "rules", sha256(original).hexdigest())
+    mtime = slot.stat().st_mtime_ns
+
+    during_save = await mcp.library_call(client, token, "memory_read", scope="project", slot="rules")
+    assert during_save == "memory_publication_pending"
+    assert (slot.read_bytes(), slot.stat().st_mtime_ns) == (original, mtime)
+    assert _slot_versions(store.db_uri) == staged
+
+    publish_rule_slots(db_uri=store.db_uri, ask_id=ask.ask_id)
+    published = slot.read_text(encoding="utf-8")
+    assert "Review migrations." in published
+    assert await mcp.library_call(client, token, "memory_read", scope="project", slot="rules") == {
+        "markdown": published, "version": head.version,
+    }
