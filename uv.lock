@@ -142,7 +142,7 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.7.1"
+version = "2.26.12.10.1rc4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -165,9 +165,9 @@ dependencies = [
     { name = "truststore" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/55/38/028fb4438d196d25dd73283a095d81dedda97cef40cc5fe00ff425209618/anton_agent-2.26.12.7.1.tar.gz", hash = "sha256:a61862df0e6b5bca234a41657e055367d4519b6729aaf81885157a73af7039f8", size = 8030718, upload-time = "2026-12-07T00:43:25.037Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/17/7c/58e436d39321e07a0e6a4d2fda2aaab1fcd26fb3a5a9bb8f7ab17f5734f4/anton_agent-2.26.12.10.1rc4.tar.gz", hash = "sha256:d029a3aee1b84d825b6352cbd82f903fe13ecc0c7ed51feb19616021c2f258e5", size = 8173337, upload-time = "2026-12-10T14:42:54.507Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/14/a5/c9a66f2fb8558ef79176027661b59706e07283c526d924252f7968453a86/anton_agent-2.26.12.7.1-py3-none-any.whl", hash = "sha256:92de641bc8470b459e1cca19536de15d916e1c2b89c3c44e61b25c989ed79305", size = 4717765, upload-time = "2026-12-07T00:43:23.254Z" },
+    { url = "https://files.pythonhosted.org/packages/87/25/1784852627020acb4c341873335ccc9ede1dff32f3708afbc399b5795d34/anton_agent-2.26.12.10.1rc4-py3-none-any.whl", hash = "sha256:5350f9b01cd079e3b3dc1dee22c000a0d782b35ee63d0af67b1fb2123d6e4ef9", size = 4781954, upload-time = "2026-12-10T14:42:51.797Z" },
 ]
 
 [[package]]
@@ -454,6 +454,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
+    { name = "pytest-timeout" },
     { name = "pytest-xdist" },
 ]
 
@@ -462,7 +463,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'channels'", specifier = ">=3.9.0" },
     { name = "alembic", specifier = ">=1.17.0" },
-    { name = "anton-agent", specifier = ">=2.26.12.7.1,<3" },
+    { name = "anton-agent", specifier = ">=2.26.12.10.1rc4,<3" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "cryptography", specifier = ">=48.0.0,<51" },
@@ -507,6 +508,7 @@ dev = [
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-asyncio", specifier = ">=0.25.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
+    { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
 ]
 
@@ -1673,6 +1675,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b1/51/a849f96e117386044471c8ec2bd6cfebacda285da9525c9106aeb28da671/pytest_cov-7.1.0.tar.gz", hash = "sha256:30674f2b5f6351aa09702a9c8c364f6a01c27aae0c1366ae8016160d1efc56b2", size = 55592, upload-time = "2026-03-21T20:11:16.284Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9d/7a/d968e294073affff457b041c2be9868a40c1c71f4a35fcc1e45e5493067b/pytest_cov-7.1.0-py3-none-any.whl", hash = "sha256:a0461110b7865f9a271aa1b51e516c9a95de9d696734a2f71e3e78f46e1d4678", size = 22876, upload-time = "2026-03-21T20:11:14.438Z" },
+]
+
+[[package]]
+name = "pytest-timeout"
+version = "2.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ac/82/4c9ecabab13363e72d880f2fb504c5f750433b2b6f16e99f4ec21ada284c/pytest_timeout-2.4.0.tar.gz", hash = "sha256:7e68e90b01f9eff71332b25001f85c75495fc4e3a836701876183c4bcfd0540a", size = 17973, upload-time = "2025-05-05T19:44:34.99Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fa/b6/3127540ecdf1464a00e5a01ee60a1b09175f6913f0644ac748494d9c4b21/pytest_timeout-2.4.0-py3-none-any.whl", hash = "sha256:c42667e5cdadb151aeb5b26d114aff6bdf5a907f176a007a30b940d3d865b5c2", size = 14382, upload-time = "2025-05-05T19:44:33.502Z" },
 ]
 
 [[package]]

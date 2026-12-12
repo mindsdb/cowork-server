@@ -649,17 +649,27 @@ class ConnectorSettings(Settings):
     )
 
 
+def _desktop_connector_secrets() -> dict[str, str]:
+    from cowork.app_secret import held_handoff
+
+    handoff = held_handoff()
+    if handoff is None:
+        return {}
+    return {name: value.get_secret_value() for name, value in handoff.connector_secrets.items()}
+
+
 class OAuthSettings(Settings):
     @classmethod
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
-        # Explicit values, process env (live, then as captured at launch), and
+        # Explicit values, the private desktop handoff, process env (live, then captured), and
         # the isolated COWORK_HOME dotenv all win. The fixed developer file is
         # a narrow fallback and returns only the validation aliases for the
         # two coding connectors.
         return (
             init_settings,
+            _desktop_connector_secrets,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
             dotenv_settings,
@@ -952,6 +962,16 @@ class TurnQueueSettings(Settings):
             "per-PR / non-standard envs whose host the slug logic cannot derive. Empty = derive."
         ),
     )  # COWORK_TURN_MINDS_BASE_URL
+    memory_compaction_enabled: bool = Field(
+        default=False,
+        description=(
+            "Compact a person's or a project's memory on the server after a remote turn "
+            "saved to it, once it holds more than 20 rules and lessons and grew by 10 since "
+            "the last attempt (cowork.services.memory_compaction). One coding-model call per "
+            "file (rules, lessons), on a turn key minted for that person. Off by default "
+            "while it rolls out: a compaction deletes entries for good."
+        ),
+    )  # COWORK_TURN_MEMORY_COMPACTION_ENABLED
     jev_route_model: str = Field(
         default="jev",
         description="MindsHub catalog alias of the Jev model the route gate asks ('/v1/decisions').",
@@ -1474,6 +1494,20 @@ class AppSettings(Settings):
             return None
         return value
 
+    desktop_sandbox: Literal["off", "on"] = Field(
+        default="off",
+        validation_alias=AliasChoices("COWORK_DESKTOP_SANDBOX"),
+        description=(
+            "Whether the agent's code runs under macOS Seatbelt on a single-user "
+            "desktop (cowork.desktop_sandbox). 'on' starts every cell, install, "
+            "health check, app backend and verifier check through sandbox-exec, "
+            "denied Cowork's data homes, Electron's user data, the login keychains "
+            "and ~/.anton, and writing only the project and a private folder. It "
+            "turns no feature off. Ignored off macOS, in org tenancy, and with "
+            "COWORK_CODE_SANDBOX=landlock. The desktop app sets it; 'off' is the "
+            "support switch."
+        ),
+    )
     code_sandbox: Literal["off", "landlock"] = Field(
         default="off",
         validation_alias=AliasChoices("COWORK_CODE_SANDBOX"),

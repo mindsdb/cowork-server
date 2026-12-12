@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -88,16 +89,27 @@ that analyzes data, connects to services, runs code, and builds things for the
 user. Answer the latest user message directly only when it can be answered from
 this conversation or stable general knowledge. Do not use tools, browse, access
 files, retrieve data, create or modify anything, calculate, verify facts that may
-be stale, or plan multiple steps. A line like "[ran tool: ...]" in the
-conversation means the answer next to it came from live work; a follow-up about
-that answer usually needs the same work again, so delegate it. Also delegate any
-question about the assistant itself — which model or provider is running, what
-it is configured to do, what it can access — you do not have that information.
-Delegate any question about Cowork the product too — what it is, who makes it,
-whether there is a desktop app, how to install, update or remove it, which
-platforms or editions exist, where a setting or feature lives, what it costs.
-You do not have that information either, and answering from general knowledge
-describes some other company's product.
+be stale, or plan multiple steps. Delegate any calculation: any work over data
+the user pasted (a table, CSV rows, a list of records or values), any arithmetic
+beyond adding or subtracting a few small numbers, and any property of a specific
+number, such as whether it is prime, its factors, or what divides it. This covers
+totals, averages, percentages, converting a value between units, date spans, and
+sorting or comparing the values the user pasted, such as which is largest.
+Delegate these even when the answer looks obvious; never work them out yourself.
+Adding or subtracting a few small numbers is not a calculation, and neither is a
+greeting or a remark about the user's work that includes no data and asks for
+nothing; answer those directly unless another rule here says to delegate. Do not
+ask the user clarifying questions, such as where their data is or what format
+they want: when you would need to ask one, call the delegate tool instead. A line
+like "[ran tool: ...]" in the conversation means the answer next to it came from
+live work; a follow-up about that answer usually needs the same work again, so
+delegate it. Also delegate any question about the assistant itself — which model
+or provider is running, what it is configured to do, what it can access — you do
+not have that information. Delegate any question about Cowork the product too —
+what it is, who makes it, whether there is a desktop app, how to install, update
+or remove it, which platforms or editions exist, where a setting or feature
+lives, what it costs. You do not have that information either, and answering
+from general knowledge describes some other company's product.
 Delegate any request to change, send, confirm or approve something, and any
 reply to a question asked earlier in this conversation.
 A line "[a doc is open beside the chat]" means the user is looking at a doc you
@@ -276,6 +288,39 @@ _GATE_TOOL_RE = re.compile(
     % (re.escape(_DELEGATE_TOOL["name"]), "|".join(_TEXT_TOOL_CALL_MARKERS)),
     re.IGNORECASE,
 )
+
+
+# An answer that asks the user something: on a request to build or look up
+# something, the gate asks where the data is or what it should look like
+# instead of delegating, and the turn ends with no work done. The prompt forbids
+# it and the gate still does it, so this delegates a long answer with a
+# question mark in Latin, full-width, Spanish or Arabic script. Short answers
+# are exempt: the haiku gate's greetings ("Hi! I'm Cowork... What would you
+# like to do today?") are 140-170 columns wide, its clarifying answers 460 and
+# up. Width, not length: a CJK character is two columns and carries about as
+# much as two Latin ones, so a Japanese clarifying answer is not exempt for
+# being written in fewer characters. Code and links are skipped, since `?`
+# there is syntax (`(?:`, `a ? b : c`, a query string), not a question.
+_QUESTION_RE = re.compile(r"[?？؟¿]")
+# A link ends before trailing punctuation, so "Is it at https://x.com?" still asks.
+_NOT_PROSE_RE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|\bhttps?://\S*[^\s?.,!:;)\]]", re.DOTALL)
+_SHORT_REPLY_COLUMNS = 300
+
+
+def _columns(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
+
+
+def asks_user_question(text: str) -> str | None:
+    """The question mark in ``text`` when it asks the user something, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    text = (text or "").strip()
+    if _columns(text) <= _SHORT_REPLY_COLUMNS:
+        return None
+    match = _QUESTION_RE.search(_NOT_PROSE_RE.sub(" ", text))
+    return match.group(0) if match else None
 
 
 class _RejectedAnswer(Exception):
@@ -501,6 +546,9 @@ def answer_rejection(
 
     The evidence is a slice of the model's answer for the last two, which no
     scrubber has seen, so callers log only the reason.
+
+    The gate also delegates a long answer that asks the user a question
+    (`asks_user_question`); the direct answer does not, see `_gate`.
     """
     if names_gate_tool(answer) is not None:
         return _RejectedAnswer("router_answer_named_gate_tool", "gate tool")
@@ -526,7 +574,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     denying that our own product can be identified or exists (ENG-2423): also
     delegations, but raised rather than returned as None so the decision can
     carry its own reason instead of reporting that the model declined, which it
-    did not. An answer naming the gate's own tool raises it the same way.
+    did not. An answer naming the gate's own tool, or a long one asking the
+    user a question, raises it the same way.
 
     Streaming is what makes the budget meetable: the delegate decision is the
     first event, so the ~100% delegate path pays only
@@ -594,6 +643,12 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     if not answer:
         return None
     rejection = answer_rejection(answer)
+    # The question check is the gate's own, not in `answer_rejection`: the
+    # direct answer on the user's own model checks a 300-character opening,
+    # and a question there can be fine.
+    question = asks_user_question(answer) if rejection is None else None
+    if question is not None:
+        rejection = _RejectedAnswer("router_answer_asked_question", question)
     if rejection is not None:
         logger.info("[gate] discarding a direct answer; delegating", extra={"reason": rejection.reason})
         raise rejection
@@ -881,6 +936,7 @@ async def decide_route(
     binding: RouterBinding | None = None,
     binding_factory: Callable[[], RouterBinding | None] | None = None,
     jev: Callable[[list[dict]], Awaitable[JevRoute]] | None = None,
+    jev_may_fall_back: Callable[[], Awaitable[bool]] | None = None,
     ui_locale: str | None = None,
 ) -> RouteDecision:
     """Choose a direct answer or safe delegation.
@@ -905,6 +961,8 @@ async def decide_route(
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
     request's lazy `binding_factory`. Resolve only after the eligibility checks.
+    `jev_may_fall_back`, asked only when Jev fails, says whether the LLM gate
+    may decide instead (None: it may).
     Gate/provider failures intentionally fail open to Anton.  This boundary must
     never make a chat turn unavailable because the optional fast path is down.
     A database pool that freed no connection in time is not a gate failure: it
@@ -955,9 +1013,11 @@ async def decide_route(
                 p_direct=result.p_direct,
                 needs_search=result.needs_search,
             )
-        if not result.falls_back_to_llm_gate:
-            # Jev ran out the gate's time: asking the LLM gate now would only
-            # make the agent start later.
+        if not result.falls_back_to_llm_gate or (
+            jev_may_fall_back is not None and not await jev_may_fall_back()
+        ):
+            # Jev ran out the gate's time, or the LLM gate would run on a model
+            # ZDR refuses: the turn goes straight to the agent.
             return RouteDecision(
                 route=DELEGATED_AGENTIC, reason=f"jev_{result.error}", provider="jev",
                 model=result.model or None, fallback=True,

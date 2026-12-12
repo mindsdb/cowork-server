@@ -803,7 +803,7 @@ def memory_write_fakes(monkeypatch):
     monkeypatch.setattr(responses_mod, "ConversationService", FakeConversationService)
     monkeypatch.setattr(responses_mod, "apply_turn_memory", fake_apply)
     monkeypatch.setattr(shared_resources, "SharedResourceAccess", FakeAccess)
-    return SimpleNamespace(session=FakeSession(), written=written)
+    return SimpleNamespace(session=FakeSession(), written=written, project_id=project_id)
 
 
 @pytest.mark.parametrize(
@@ -852,6 +852,75 @@ def test_a_failed_settings_read_writes_nothing(monkeypatch, memory_write_fakes):
     ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object())
 
     assert memory_write_fakes.written == []
+
+
+def test_persist_turn_memory_reports_where_the_entries_went(monkeypatch, memory_write_fakes):
+    from cowork.services.memory import TurnMemoryWrite
+
+    monkeypatch.setattr(
+        responses_mod, "get_user_settings",
+        lambda scope=None: SimpleNamespace(memory_enabled=True, memory_mode="autopilot"),
+    )
+    entries = [
+        {"text": "Reply briefly", "kind": "always", "scope": "global"},
+        {"text": "Use the shared style", "kind": "always", "scope": "project"},
+        {"text": "not a memory"},
+    ]
+
+    written = ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object())
+
+    assert written == TurnMemoryWrite(project_id=memory_write_fakes.project_id, personal=1, project=1)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_a_saved_turn_memory_starts_compaction_only_when_switched_on(monkeypatch, enabled):
+    from cowork.services.memory import TurnMemoryWrite
+
+    monkeypatch.setenv("COWORK_TURN_MEMORY_COMPACTION_ENABLED", "true" if enabled else "false")
+    project_id = uuid4()
+
+    async def unit(fn, *, scope):
+        return TurnMemoryWrite(project_id, 2, 1)
+
+    monkeypatch.setattr(responses_mod, "run_efs_unit", unit)
+    started = []
+    monkeypatch.setattr(responses_mod, "start_compaction", lambda **kwargs: started.append(kwargs))
+    principal = object()
+
+    await responses_mod.save_turn_memory(
+        conv_id=uuid4(), entries=[{"text": "remember"}], principal=principal,
+        scope=_FakeScope(), request_id="turn-1",
+    )
+
+    if not enabled:
+        assert started == []
+        return
+    assert len(started) == 1
+    assert started[0]["principal"] is principal
+    assert started[0]["project_id"] == project_id
+    assert (started[0]["personal_entries"], started[0]["project_entries"]) == (2, 1)
+    assert started[0]["turn_correlation_id"] == "turn-1"
+
+
+@pytest.mark.parametrize("outcome", ["nothing-written", "raised"])
+async def test_a_failed_memory_save_starts_no_compaction(monkeypatch, outcome):
+    monkeypatch.setenv("COWORK_TURN_MEMORY_COMPACTION_ENABLED", "true")
+
+    async def unit(fn, *, scope):
+        if outcome == "raised":
+            raise RuntimeError("store down")
+        return None
+
+    monkeypatch.setattr(responses_mod, "run_efs_unit", unit)
+    started = []
+    monkeypatch.setattr(responses_mod, "start_compaction", lambda **kwargs: started.append(kwargs))
+
+    await responses_mod.save_turn_memory(
+        conv_id=uuid4(), entries=[{"text": "remember"}], principal=None,
+        scope=_FakeScope(), request_id="turn-1",
+    )
+
+    assert started == []
 
 
 def _units_on_the_test_database(monkeypatch, *, scope=None):
@@ -1808,6 +1877,25 @@ async def test_produce_remote_failure_carries_the_required_tier(monkeypatch):
     expected = {
         "type": "response.failed", "code": "model_not_in_tier", "error": message,
         "required_tier": "pro", "request_id": "corr-reset-at",
+    }
+    assert frame == expected
+    assert events[-1] == expected
+
+
+@pytest.mark.asyncio
+async def test_produce_remote_failure_carries_balance_use_off(monkeypatch):
+    # ENG-4707: the hosted card points at the Billing setting, on the frame and on reload.
+    message = (
+        "Your plan doesn't include this model. Upgrade, or turn on balance use in Billing "
+        "(and add funds if your balance is empty) to use it at API rates."
+    )
+    frame, events = await _remote_failure_frames(monkeypatch, {
+        "error": "ModelNotInTierError: not covered", "code": "model_not_in_tier",
+        "message": message, "required_tier": "pro", "balance_use": "off",
+    })
+    expected = {
+        "type": "response.failed", "code": "model_not_in_tier", "error": message,
+        "required_tier": "pro", "balance_use": "off", "request_id": "corr-reset-at",
     }
     assert frame == expected
     assert events[-1] == expected
