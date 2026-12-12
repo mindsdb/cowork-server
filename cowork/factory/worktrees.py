@@ -72,7 +72,7 @@ from cowork.factory.session_launches import (
     launch_for_sequence,
 )
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, NO_CODE_AGENTS, FlowAgent, WorkItem, WorkItemRepository, WorkKind,
+    CODE_FIRST_AGENTS, NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItem, WorkItemRepository, WorkKind,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
@@ -831,7 +831,7 @@ def engine_workspaces(
     *, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
 ) -> tuple[TaskWorkspace, ...]:
     """Read only the folders prepared for this owner, workspace reservation and work item."""
-    from cowork.factory.branch_worktrees import WRITERS, session_folders, verify_folder
+    from cowork.factory.branch_worktrees import session_folders, verify_folder
 
     branch_rows = session_folders(session=session, session_id=session_id, owner=owner)
     for entry in branch_rows:
@@ -930,8 +930,6 @@ def _setup_deadline() -> float:
 
 def worktree_role_supported(*, flow_agent: FlowAgent) -> bool:
     """Whether this build can supply the working folders this role needs."""
-    from cowork.factory.branch_worktrees import WRITERS
-
     return flow_agent in NO_CODE_AGENTS or flow_agent in WRITERS
 
 

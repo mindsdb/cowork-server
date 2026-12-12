@@ -1,5 +1,7 @@
 """Read Factory launch memory from the owning Cowork project."""
 
+import json
+from collections.abc import Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -60,11 +62,30 @@ def _engine_frame(*, session: Session, session_id: str) -> str:
 
 def engine_memory_instructions(
     *, db_uri: str, session_id: str, project_id: str | None, instructions: str | None,
+    extra_folders: Sequence[str] = (),
 ) -> str:
     """Read the frame and the tiers once when opening an authenticated Factory engine runtime. The frame comes
-    first, then the session's own instructions, the memory and the proposal instruction."""
+    first, then the session's own instructions, the memory, the Project's extra folders and the proposal
+    instruction."""
     with read_transaction(db_uri=db_uri) as session:
         frame = _engine_frame(session=session, session_id=session_id)
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
     memory = FactoryLaunchMemory().compose(project_path=path)
-    return with_frame(frame, instructions, memory, MEMORY_PROPOSAL_INSTRUCTION)
+    folders = extra_folders_instruction(folders=extra_folders)
+    return with_frame(frame, instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)
+
+
+#: The line breaks JSON leaves as they are, which a model may still read as new lines.
+_UNESCAPED_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
+
+
+def extra_folders_instruction(*, folders: Sequence[str]) -> str:
+    """The paragraph that names an engine agent's extra folders, or "" for none. Each path is JSON-quoted, with
+    every line break escaped, so a path can't add a line of its own."""
+    if not folders:
+        return ""
+    listed = "\n".join(f"- {json.dumps(folder, ensure_ascii=False).translate(_UNESCAPED_BREAKS)}" for folder in folders)
+    return (
+        "The Project lists these extra folders outside your working folders. You can read them, and change files "
+        f"in them when your task may write:\n{listed}"
+    )

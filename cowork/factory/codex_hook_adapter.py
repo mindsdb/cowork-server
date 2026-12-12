@@ -1,0 +1,424 @@
+"""Map one authenticated Codex observation at a time into its launch's event journal."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
+
+from sqlmodel import Session, and_, col, or_, select
+
+from cowork.capability_tokens import CapabilityRecord
+from cowork.coding.redaction import redact_text
+from cowork.factory import codex_hook_inputs as inputs
+from cowork.factory import events
+from cowork.factory.claude_hook_mapping import HookEnvelope, tool_used_data
+from cowork.factory.codex_rollout import reset_time
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.handoffs import withdraw_hosted_plan_on_conversation_change
+from cowork.factory.measurement_boundaries import last_turn_index
+from cowork.factory.models import FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactorySessionRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import after_launch, last_launch_state_in_transaction, runs_the_trust_step
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.write_path import read_transaction, write_transaction
+
+if TYPE_CHECKING:
+    from cowork.factory.hooks import ReceivedHook
+
+#: What a failed request's ``error`` says about the row: a usage limit it may
+#: wait out, or a spend cap or credit balance only the user can change.
+RequestFailure = Literal["limit", "spend_cap", "out_of_credit"]
+
+#: The starts of Codex's own failed-request texts that say why, as the 0.175.0
+#: binary writes them. Codex writes the apostrophe as U+2019, which
+#: ``request_failure`` reads as the ASCII one here. Codex may retry any other
+#: failed request, so its row stays Working.
+_FAILURE_PREFIXES: tuple[tuple[str, RequestFailure], ...] = (
+    ("You've hit your usage limit", "limit"),
+    ("You hit your spend cap set ", "spend_cap"),
+    ("Your API key has reached its spend limit.", "spend_cap"),
+    ("Your API project has reached its spend limit.", "spend_cap"),
+    ("Your API organization has reached its spend limit.", "spend_cap"),
+    ("Your workspace is out of credits.", "out_of_credit"),
+)
+
+
+class _RolloutReset(NamedTuple):
+    """A reset time read from the conversation's rollout, and the stored
+    ``limit.reached`` it fills when that limit went out with no time."""
+
+    resets_at: datetime | None = None
+    missing_seq: int | None = None
+
+
+def _launch(*, db: Session, capability: CapabilityRecord) -> FactoryEventRow | None:
+    scope = capability.scope
+    if scope is None or scope.harness != "codex_tab" or scope.launch_seq is None:
+        return None
+    latest = last_launch_state_in_transaction(session=db, session_id=capability.session_id)
+    if latest is None or not latest[1]:
+        return None
+    launch = latest[0]
+    if ((launch.seq, launch.user_id, launch.project_id, launch.work_item_id, launch.harness)
+            != (scope.launch_seq, scope.user_id, scope.project_id, scope.work_item_id, scope.harness)
+            or runs_the_trust_step(launch=launch, tab=db.get(FactoryHostedTab, capability.session_id))):
+        return None
+    exited = db.get(FactoryHostedExit, capability.session_id)
+    return None if exited is not None and exited.launch_seq == launch.seq else launch
+
+
+def _receipt(*, db: Session, launch: FactoryEventRow, at: datetime) -> FactoryClaudeHookState:
+    # This is the hosted tab receipt that record_spawned and _project_exit consume.
+    # Its existing table name comes from the original Claude adapter.
+    state = db.get(FactoryClaudeHookState, launch.session_id)
+    if state is None or state.launch_seq != launch.seq:
+        state = db.merge(FactoryClaudeHookState(
+            session_id=launch.session_id, launch_seq=launch.seq, last_received_at=at,
+            turn_index=last_turn_index(db=db, session_id=launch.session_id) or 0,
+        ))
+        state.harness_session_id = None
+        state.last_accepted_at = None
+        state.pending_end_reason = None
+        state.expected_restore_id = None
+    state.last_received_at = max(state.last_received_at, at)
+    return state
+
+
+def _remember(*, db: Session, state: FactoryClaudeHookState, conversation: str) -> None:
+    state.harness_session_id = conversation
+    tab = db.get(FactoryHostedTab, state.session_id)
+    if tab is not None and tab.launch_seq == state.launch_seq:
+        tab.harness_session_id = conversation
+
+
+def _scope(*, launch: FactoryEventRow, conversation: str, at: datetime, source: Literal["hook", "otel"],
+           prompt_id: str | None = None) -> HookEnvelope:
+    return HookEnvelope(
+        session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
+        work_item_id=launch.work_item_id, harness="codex_tab", harness_session_id=conversation, at=at,
+        source=source, prompt_id=prompt_id,
+    )
+
+
+def _projection(*, db: Session, session_id: str) -> SessionProjection | None:
+    stored = db.get(FactorySessionRow, session_id)
+    return SessionProjection.model_validate(stored.projection) if stored is not None else None
+
+
+def store_conversation_start(*, capability: CapabilityRecord, conversation: str) -> None:
+    """Only the first telemetry ID can name the tab. A late batch cannot unwind a hook's /new."""
+    if capability.purpose != "telemetry" or capability.scope is None:
+        return
+    db_uri = capability.scope.db_uri
+    with write_transaction(db_uri=db_uri) as db:
+        launch = _launch(db=db, capability=capability)
+        if launch is None or events.SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
+            return
+        now = datetime.now(UTC)
+        state = _receipt(db=db, launch=launch, at=now)
+        if state.harness_session_id is not None:
+            return
+        _remember(db=db, state=state, conversation=conversation)
+        event = events.SessionStarted(**_scope(launch=launch, conversation=conversation, at=now, source="otel"),
+                                      source_event_id=f"codex:telemetry:{launch.seq}",
+                                      data=events.SessionStartedData(cwd=""))
+        append_in_transaction(session=db, event=event)
+    notifier_for(db_uri=db_uri).publish()
+
+
+def _current_turn(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHook) -> int:
+    if payload.turn_id:
+        index = db.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+            FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
+            FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == payload.turn_id,
+        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+        if index is not None:
+            return index
+    return state.turn_index
+
+
+def request_failure(error: str | None) -> RequestFailure | None:
+    """What a failed request's ``error`` says, read from its start; None for any
+    other failure. Codex writes the apostrophe as U+2019, and an ASCII one reads the same."""
+    text = (error or "").replace("’", "'")
+    return next((failure for prefix, failure in _FAILURE_PREFIXES if text.startswith(prefix)), None)
+
+
+def _main_failure(payload: inputs.CodexHook) -> RequestFailure | None:
+    """``request_failure`` of a failed request on the conversation's own thread.
+    A subagent's failed request leaves the writer's row alone."""
+    if not isinstance(payload, inputs.AfterRequest) or payload.status != "failed" or payload.thread_id != payload.session_id:
+        return None
+    return request_failure(payload.error)
+
+
+def _request_events(*, payload: inputs.ModelRequest, envelope: HookEnvelope, key: str,
+                    reset: datetime | None) -> list[events.FactoryEvent]:
+    phase = payload.status if isinstance(payload, inputs.AfterRequest) else "started"
+    if phase not in ("started", "completed", "failed"):
+        return []
+    result: list[events.FactoryEvent] = [events.ModelRequestObserved(
+        **envelope, source_event_id=key, data=events.ModelRequestObservedData(
+            phase=phase, request_id=payload.request_id, attempt_number=payload.attempt_number, model=payload.model,
+            kind=payload.kind, thread_id=payload.thread_id,
+        ),
+    )]
+    match _main_failure(payload):
+        case "limit":
+            result.append(events.LimitReached(**envelope, source_event_id=f"{key}:limit", data=events.LimitReachedData(
+                resets_at=reset,
+            )))
+        case "spend_cap" | "out_of_credit" as reason:
+            result.append(events.Failed(**envelope, source_event_id=f"{key}:failed", data=events.FailedData(reason=reason)))
+        case None:
+            pass
+    return result
+
+
+def _waiting_on_reset(*, projection: SessionProjection | None, conversation: str) -> bool:
+    """Whether the row waits on a usage limit of ``conversation`` whose reset time it doesn't know yet."""
+    return (projection is not None and projection.state == "limit_reached" and projection.line_args.until is None
+            and projection.harness_session_id == conversation)
+
+
+def _rollout_reset(*, capability: CapabilityRecord, payload: inputs.CodexHook) -> _RolloutReset:
+    """Authorize a read of the conversation's rollout and name the limit a late reset fills, then release the
+    store before the file I/O. A usage-limit request reads it. Codex runs no Stop after a failed turn, so any
+    later hook of the conversation reads it again while its row reads LimitReached with no time.
+
+    The rollout sits under the Codex home the tab's process runs with, which its spawn record names
+    (``FactoryHostedTab.codex_home``). A tab registered without one reads under the sidecar's own home."""
+    if not payload.transcript_path:
+        return _RolloutReset()
+    limit = _main_failure(payload) == "limit"
+    with read_transaction(db_uri=capability.scope.db_uri) as db:
+        projection = _projection(db=db, session_id=capability.session_id)
+        waiting = _waiting_on_reset(projection=projection, conversation=payload.session_id)
+        if not limit and not waiting:
+            return _RolloutReset()
+        launch = _launch(db=db, capability=capability)
+        state = db.get(FactoryClaudeHookState, capability.session_id)
+        if (launch is None or state is None or state.launch_seq != launch.seq
+                or state.harness_session_id not in (None, payload.session_id)):
+            return _RolloutReset()
+        tab = db.get(FactoryHostedTab, capability.session_id)
+        codex_home = tab.codex_home if tab is not None and tab.launch_seq == launch.seq else None
+        missing_seq = db.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == capability.session_id, FactoryEventRow.source == "hook",
+            FactoryEventRow.kind == "limit.reached", FactoryEventRow.harness_session_id == payload.session_id,
+        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first() if waiting else None
+    resets_at = reset_time(transcript_path=payload.transcript_path, conversation=payload.session_id, codex_home=codex_home)
+    return _RolloutReset(resets_at=resets_at, missing_seq=missing_seq)
+
+
+def _known_conversation(*, db: Session, launch: FactoryEventRow, conversation: str) -> bool:
+    """Whether this launch already stored an event of ``conversation``, which every conversation the tab took has:
+    its start, a hook's own event, or the coverage start."""
+    return db.exec(after_launch(launch=launch).where(
+        FactoryEventRow.harness_session_id == conversation,
+    ).limit(1)).first() is not None
+
+
+def _conversation_change(*, db: Session, state: FactoryClaudeHookState, envelope: HookEnvelope, key: str,
+                         opened_by: events.ConversationOpener) -> list[events.FactoryEvent]:
+    """Move the tab to the envelope's conversation: end the earlier one when its SessionEnd came, open this one, and
+    withdraw the open plan another conversation reported."""
+    previous = state.harness_session_id
+    conversation = envelope["harness_session_id"]
+    pending_end = state.pending_end_reason
+    state.pending_end_reason = None
+    result: list[events.FactoryEvent] = []
+    if pending_end is not None:
+        result.append(events.ConversationEnded(**{**envelope, "harness_session_id": previous},
+            source_event_id=f"{key}:previous", data=events.ReasonData(reason=pending_end)))
+    result.append(events.ConversationStarted(**envelope, source_event_id=key,
+        data=events.ConversationStartedData(opened_by=opened_by, previous_harness_session_id=previous)))
+    if previous != conversation:
+        # The Inbox approves a plan only in the conversation that reported it, so an earlier one's open plan
+        # could never be approved and would hold the agent's hand-off.
+        withdraw_hosted_plan_on_conversation_change(session=db, session_id=state.session_id, conversation=conversation)
+    _remember(db=db, state=state, conversation=conversation)
+    return result
+
+
+def _session_start(*, db: Session, state: FactoryClaudeHookState, payload: inputs.SessionStart, envelope: HookEnvelope,
+                   key: str) -> list[events.FactoryEvent]:
+    previous = state.harness_session_id
+    first_hook = state.last_accepted_at is None
+    if payload.source == "compact" and previous == payload.session_id:
+        # Compaction keeps the conversation.
+        state.pending_end_reason = None
+        return []
+    if previous is not None and (previous != payload.session_id or not first_hook):
+        opened_by = payload.source if payload.source in {"resume", "fork", "clear"} else "startup"
+        return _conversation_change(db=db, state=state, envelope=envelope, key=key, opened_by=opened_by)
+    state.pending_end_reason = None
+    _remember(db=db, state=state, conversation=payload.session_id)
+    return [events.SessionStarted(**envelope, source_event_id=key, data=events.SessionStartedData(
+        cwd=payload.cwd or "", model=payload.model, permission_mode=payload.permission_mode,
+    ))]
+
+
+def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHook, envelope: HookEnvelope,
+         key: str, reset: datetime | None) -> list[events.FactoryEvent]:
+    if state.harness_session_id is None and not isinstance(payload, inputs.SessionStart):
+        # A Codex tab takes the first id that reaches Cowork (Agents §3.4), from
+        # whichever hook brings it. When the user trusts the hooks mid-session in
+        # /hooks, or a sidecar gap loses the SessionStart, another hook comes first.
+        _remember(db=db, state=state, conversation=payload.session_id)
+    match payload:
+        case inputs.SessionStart():
+            return _session_start(db=db, state=state, payload=payload, envelope=envelope, key=key)
+        case inputs.SessionEnd():
+            # The next noncompact start or the PTY exit determines what ended.
+            state.pending_end_reason = redact_text(payload.reason)[:256]
+            return []
+        case inputs.Prompt():
+            if payload.agent_id is not None:
+                # A subagent's prompt starts no turn of the writer's.
+                return []
+            state.turn_index += 1
+            event = events.TurnStarted(**envelope, source_event_id=key, data=events.TurnStartedData(
+                turn_index=state.turn_index, opened_by="user", prompt=payload.prompt,
+            ))
+        case inputs.Stop() | inputs.Interrupt():
+            stop = isinstance(payload, inputs.Stop)
+            event = events.TurnEnded(**envelope, source_event_id=key, data=events.TurnEndedData(
+                turn_index=_current_turn(db=db, state=state, payload=payload),
+                reason="stop" if stop else "interrupt", reply=payload.last_assistant_message if stop else None,
+            ))
+        case inputs.AfterTool():
+            success = not (isinstance(payload.tool_response, dict) and payload.tool_response.get("isError") is True)
+            event = events.ToolUsed(**envelope, source_event_id=key, data=tool_used_data(
+                tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
+                response=payload.tool_response, success=success, from_agent=payload.agent_id is not None,
+            ))
+        case inputs.BeforeTool():
+            event = events.ToolRequested(**envelope, source_event_id=key, data=events.ToolRequestedData(
+                tool_name=payload.tool_name, tool_use_id=payload.tool_use_id,
+            ))
+        case inputs.BeforeRequest() | inputs.AfterRequest():
+            return _request_events(payload=payload, envelope=envelope, key=key, reset=reset)
+        case inputs.Compact():
+            if payload.agent_id is not None:
+                # A subagent's compaction leaves the writer's conversation as it was.
+                return []
+            event = events.Compacted(**envelope, source_event_id=key, data=events.CompactedData(trigger=payload.trigger))
+        case inputs.Subagent():
+            event = events.SubagentStarted(**envelope, source_event_id=key, data=events.SubagentStartedData(
+                agent_id=payload.agent_id, agent_type=payload.agent_type,
+            ))
+        case _:
+            assert_never(payload)
+    return [event]
+
+
+def _main_model(payload: inputs.CodexHook) -> str | None:
+    """The model a hook says the conversation's own thread runs on. A subagent
+    can run another model, and only a sampling request names the turn's model."""
+    if payload.agent_id is not None:
+        return None
+    if isinstance(payload, inputs.ModelRequest) and (payload.thread_id != payload.session_id or payload.kind != "sampling"):
+        return None
+    return payload.model
+
+
+def _last_reported_model(*, db: Session, launch: FactoryEventRow) -> str | None:
+    """The newest model this launch's hooks stored for the conversation's own thread: a SessionStart's, or a
+    sampling request's."""
+    model = col(FactoryEventRow.data)["model"].as_string()
+    return db.exec(select(model).where(
+        FactoryEventRow.session_id == launch.session_id, FactoryEventRow.seq > launch.seq,
+        FactoryEventRow.source == "hook", model.is_not(None),
+        or_(FactoryEventRow.kind == "session.started", and_(
+            FactoryEventRow.kind == "model_request.observed",
+            col(FactoryEventRow.data)["kind"].as_string() == "sampling",
+            col(FactoryEventRow.data)["thread_id"].as_string() == FactoryEventRow.harness_session_id,
+        )),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def _model_change(*, db: Session, launch: FactoryEventRow, projection: SessionProjection | None,
+                  payload: inputs.CodexHook, envelope: HookEnvelope, key: str) -> events.ModelChanged | None:
+    """``model.changed`` for a hook whose model differs from both the row's pick, which the go set and each
+    ``model.changed`` moves, and the newest model the hooks reported, as after ``/model`` in the tab. After a go
+    that left the model to Codex, the first model the hooks report is no change. Codex hooks name no source of a
+    change.
+
+    Codex 0.173.0 also switches the model by itself: "Automatically switched to <model> due to usage limits", and
+    back "because ordinary usage is available again". A hook that arrives while the row reads LimitReached, as
+    Codex's own retry on the fallback model does, is no change of the user's. Its model becomes the newest one the
+    hooks reported, so its later hooks are no change either, and the switch back lands on the pick."""
+    model = _main_model(payload)
+    if model is None or (projection is not None and projection.state == "limit_reached"):
+        return None
+    picked = projection.pick.model if projection is not None else None
+    reported = _last_reported_model(db=db, launch=launch)
+    last = picked or reported
+    if last is None or model in (picked, reported):
+        return None
+    return events.ModelChanged(**envelope, source_event_id=f"{key}:model", data=events.ModelChangedData(
+        from_model=last, to_model=model, by="tab",
+    ))
+
+
+def store_hook(*, hook: ReceivedHook) -> bool:
+    payload = hook.payload
+    capability = hook.capability
+    if (not isinstance(payload, inputs.CodexHookInput) or capability.scope is None
+            or capability.scope.harness != "codex_tab" or capability.scope.launch_seq is None or capability.purpose != "hooks"):
+        return False
+    db_uri = capability.scope.db_uri
+    rollout = _rollout_reset(capability=capability, payload=payload)
+    with write_transaction(db_uri=db_uri) as db:
+        launch = _launch(db=db, capability=capability)
+        if launch is None:
+            return False
+        key = inputs.hook_key(payload=payload, launch_seq=launch.seq)
+        seen = db.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == launch.session_id, FactoryEventRow.source == "hook",
+            FactoryEventRow.source_event_id == key,
+        ).limit(1)).first()
+        state = _receipt(db=db, launch=launch, at=hook.received_at)
+        new_conversation = (state.harness_session_id is not None and payload.session_id != state.harness_session_id
+                            and not isinstance(payload, inputs.SessionStart))
+        if new_conversation and _known_conversation(db=db, launch=launch, conversation=payload.session_id):
+            # A late hook of a conversation the tab has left belongs to no row any more.
+            return False
+        projection = _projection(db=db, session_id=launch.session_id)
+        envelope = _scope(launch=launch, conversation=payload.session_id, at=hook.received_at, source="hook",
+                          prompt_id=payload.turn_id)
+        observations: list[events.FactoryEvent] = []
+        if seen is None:
+            if new_conversation:
+                # A conversation this launch never saw, whose SessionStart never reached Cowork, as after a /new in
+                # a sidecar gap. Codex 0.173.0 sends no SessionStart at a /compact, so nothing else would name it.
+                observations = _conversation_change(db=db, state=state, envelope=envelope, key=f"{key}:conversation",
+                                                    opened_by="startup")
+            observations += _map(db=db, state=state, payload=payload, envelope=envelope, key=key, reset=rollout.resets_at)
+            # After the hook's own events, so a /new's conversation.started moves the row first.
+            change = _model_change(db=db, launch=launch, projection=projection, payload=payload, envelope=envelope, key=key)
+            if change is not None:
+                observations.append(change)
+        if not observations and projection is not None and projection.watch_level != "full":
+            # A first compact/end, or a callback retried just after a sidecar gap,
+            # can establish hook coverage without opening a new conversation. It
+            # names the hook's own conversation, which the guard above matched.
+            observations.append(events.SessionStarted(
+                **envelope, source_event_id=f"{key}:coverage", data=events.SessionStartedData(cwd=payload.cwd or ""),
+            ))
+        # Checked again under the writer lock: a completed request or limit.resumed may have moved the row on
+        # since the read, and a late limit.reached would put a working row back at LimitReached.
+        if (rollout.resets_at is not None and rollout.missing_seq is not None
+                and _waiting_on_reset(projection=projection, conversation=payload.session_id)
+                and not any(event.kind == "limit.reached" for event in observations)):
+            observations.insert(0, events.LimitReached(
+                **envelope, source_event_id=f"codex:limit_reset:{rollout.missing_seq}",
+                data=events.LimitReachedData(resets_at=rollout.resets_at),
+            ))
+        state.last_accepted_at = hook.received_at
+        for observation in observations:
+            append_in_transaction(session=db, event=observation)
+    if observations:
+        notifier_for(db_uri=db_uri).publish()
+    return seen is None

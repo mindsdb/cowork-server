@@ -1,10 +1,13 @@
 """A Codex tab (``codex_tab``) through the real app: its go check, its tab row and exit, Codex's trust step
 and Start again, and its relaunch. Claude Code's own paths stay as their own tests check them."""
 
+import asyncio
+import contextlib
 import io
 import json
 import os
 import subprocess
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -12,9 +15,13 @@ import pytest
 from pydantic import ValidationError
 from sqlmodel import select
 
-from cowork.factory import hook_listener, hosted_tabs, mcp_bridge
+from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.factory import codex_trust, hook_listener, hosted_tabs, mcp_bridge
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, Proposal
+from cowork.factory.claude_agent_view import record_sidecar_restart
+from cowork.factory.codex_hook_adapter import store_conversation_start
+from cowork.factory.codex_trust import report_quiet_codex_tabs
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH,
     FACTORY_WORK_ITEMS_PATH,
@@ -23,13 +30,16 @@ from cowork.factory.contract import (
     HOSTED_TAB_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
+    STOP_NOW_PATH,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
-from cowork.factory.event_stream import events_after
+from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.events import ModelChanged, ModelChangedData, SessionStarted, TurnEnded, TurnStarted
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryTurnRecordRow
 from cowork.factory.records import read_session_record
+from cowork.factory.session_state import SessionProjection, reduce_session
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import AgentProposal, FactoryCoordinatorStartRequest, propose_agent
 from cowork.factory.work_item_contracts import WorkItemCreate
@@ -42,6 +52,7 @@ from tests.factory.test_launch_go import (
 )
 from tests.factory.test_start_box import PICK as CLAUDE_START_PICK
 from tests.factory.test_start_box import START
+from tests.factory.test_session_end import interventions_of
 
 store = test_launch_go.store
 api = test_start_box.api
@@ -96,6 +107,32 @@ async def exit_tab(client: httpx.AsyncClient, *, session_id: str, seq: int, quit
 def agent_row(store: Store, session_id: str):
     (row,) = [row for row in read_factory_state(db_uri=store.db_uri).sessions if row.session_id == session_id]
     return row
+
+
+def spawned_at(store: Store, session_id: str) -> datetime:
+    """When the sidecar registered the tab's process (``FactoryHostedTab.spawned_at``)."""
+    with read_transaction(db_uri=store.db_uri) as db:
+        return db.get(FactoryHostedTab, session_id).spawned_at
+
+
+def setup_took(store: Store, *, seq: int, seconds: int) -> None:
+    """A worktree's setup ran ``seconds`` between the go check, which stored the launch, and the spawn: the launch
+    reads as stored that much earlier."""
+    with write_transaction(db_uri=store.db_uri) as db:
+        launch = db.get(FactoryEventRow, seq)
+        launch.at -= timedelta(seconds=seconds)
+        db.add(launch)
+
+
+def telemetry_started(store: Store, *, session_id: str, seq: int) -> None:
+    """Codex's authenticated ``codex.conversation_starts``, as ``codex_hook_adapter.store_conversation_start``
+    stores it, with no hook before it."""
+    launch = next(launch for launch in launches_of(store) if launch.seq == seq)
+    append_event(db_uri=store.db_uri, event=SessionStarted(
+        user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id, session_id=session_id,
+        harness="codex_tab", harness_session_id=CODEX_CONVERSATION, source="otel",
+        source_event_id=f"codex:telemetry:{seq}", data={"cwd": ""},
+    ))
 
 
 def kinds_after(store: Store, seq: int) -> list[str]:
@@ -236,6 +273,30 @@ async def test_a_claude_code_spawn_needs_its_session_id_and_a_codex_tab_register
     assert (tab.harness, tab.harness_session_id, tab.pid) == ("codex_tab", None, PID)
 
 
+@pytest.mark.parametrize(("codex_home", "stored"), [
+    ("/Users/someone/.codex", True), ("/Users/someone/dotfiles/codex home", True), (None, True),
+    ("relative/.codex", False), ("~/.codex", False), ("", False), ("/Users/someone/\0/.codex", False),
+    ("/" + "a" * 4096, False),
+])
+async def test_a_codex_tab_registers_the_codex_home_its_process_runs_with(store, codex_home, stored):
+    """The rollout reader finds a usage limit's reset under the Codex home the tab's login shell set, so the tab
+    row keeps it. A home that isn't an absolute path, holds a NUL or runs past ``CODEX_HOME_MAX_CHARS`` is
+    refused with the spawn, and no row is made."""
+    recorded_go(store, pick=CODEX_PICK)
+    session_id = str(uuid4())
+    async with _client() as client:
+        seq = (await codex_check(client, session_id=session_id)).json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json={**codex_spawn(), "codex_home": codex_home})
+    assert put.status_code == (204 if stored else 422), put.text
+    with read_transaction(db_uri=store.db_uri) as db:
+        tab = db.get(FactoryHostedTab, session_id)
+    if stored:
+        assert (tab.codex_home, tab.pid) == (codex_home, PID)
+    else:
+        assert tab is None
+
+
 @pytest.fixture
 def releases(monkeypatch) -> list[str]:
     """The sessions whose exit gave up their branch folders."""
@@ -245,16 +306,257 @@ def releases(monkeypatch) -> list[str]:
     return released
 
 
-@pytest.mark.parametrize(("exit_code", "state", "released"), [(0, "done", True), (1, "failed", False)])
-async def test_a_codex_tab_exit_alone_reads_as_its_exit_code_says(store, releases, exit_code, state, released):
-    """A Codex tab reports no event yet, so exit 0 ends the agent and gives up its folders, and any other
-    code fails it and keeps them for Resume, as for Claude Code."""
+@pytest.mark.parametrize(("telemetry", "exit_code", "state", "released"), [
+    ("cowork", 0, "failed", False), ("cowork", 1, "failed", False),
+    ("user_exporter", 0, "done", True), ("user_exporter", 1, "failed", False),
+])
+async def test_a_codex_tab_that_exits_before_any_event_fails_unless_its_own_telemetry_keeps_coworks_out(
+    store, releases, telemetry, exit_code, state, released,
+):
+    """With Cowork's telemetry, a tab that sent no hook and no telemetry never reached Codex, as when the user quits
+    at a startup prompt, so it reads Failed with its code, 0 included, with Open Terminal, and keeps its folders for
+    Resume. A tab whose own ``[otel]`` table keeps Cowork's telemetry out may run with neither, so its exit code
+    decides, as for Claude Code."""
     async with _client() as client:
-        session_id, seq = await codex_launched(client, store)
+        session_id, seq = await codex_launched(client, store, telemetry=telemetry)
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=exit_code)
     row = agent_row(store, session_id)
     assert (row.state, row.owes_start_line) == (state, False)
+    if state == "failed":
+        assert (row.line_code, row.line_args.exit_code, row.action_code) == ("failed_exit", exit_code, "open_terminal")
     assert releases == ([session_id] if released else [])
+
+
+@pytest.mark.parametrize(("exit_code", "state", "line"), [(0, "done", "done"), (1, "failed", "failed_exit")])
+async def test_a_telemetry_only_codex_tab_ends_as_its_exit_code_says(store, releases, exit_code, state, line):
+    """At watch level ``telemetry`` no hook reports the end, so the exit code decides: Done on 0, which gives up
+    the folders, and "Failed: it exited with code 1" on 1, which keeps them for Resume."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+        telemetry_started(store, session_id=session_id, seq=seq)
+        row = agent_row(store, session_id)
+        assert (row.state, row.watch_level, row.watch_cause) == ("working", "telemetry", "no_hooks")
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=exit_code)
+    row = agent_row(store, session_id)
+    assert (row.state, row.line_code) == (state, line)
+    assert row.line_args.exit_code == (1 if state == "failed" else None)
+    assert releases == ([session_id] if exit_code == 0 else [])
+
+
+async def test_a_codex_tabs_ten_seconds_count_from_its_spawn_not_its_go_check(store):
+    """A Build go's worktree setup ran for 30 seconds between the go check and the spawn. The watcher, woken by
+    the spawn, finds the tab quiet for no time at all, so it stays Starting; ten seconds after its spawn it reads
+    WaitingOnTrust."""
+    recorded_go(store, pick=CODEX_PICK)
+    session_id = str(uuid4())
+    async with _client() as client:
+        seq = (await codex_check(client, session_id=session_id)).json()["launch_seq"]
+        setup_took(store, seq=seq, seconds=30)
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json=codex_spawn())
+        assert put.status_code == 204, put.text
+    spawned = spawned_at(store, session_id)
+    (launch,) = launches_of(store)
+    assert spawned - launch.at >= timedelta(seconds=30)
+    for now in (spawned + timedelta(milliseconds=100), spawned + timedelta(seconds=9, milliseconds=999)):
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=now)
+        assert agent_row(store, session_id).state == "starting"
+    assert codex_trust._next_deadline(db_uri=store.db_uri) == spawned + timedelta(seconds=10)
+    report_quiet_codex_tabs(db_uri=store.db_uri, now=spawned + timedelta(seconds=10))
+    row = agent_row(store, session_id)
+    assert (row.state, row.state_since, row.action_code) == ("waiting_on_trust", spawned + timedelta(seconds=10),
+                                                             "open_terminal")
+
+
+@pytest.mark.parametrize("relaunched", [False, True])
+async def test_the_trust_watcher_reports_a_quiet_codex_tab_ten_seconds_after_its_spawn(store, monkeypatch, relaunched):
+    """The watcher runs as the sidecar runs it, waiting when the spawn registers. Only the spawn's deadline publish
+    wakes it, on a first launch and on Start again, and nothing after the spawn does. The time counts from the
+    spawn, though the go check came 30 seconds before it."""
+    monkeypatch.setattr(codex_trust, "TRUST_TIMEOUT", timedelta(milliseconds=200))
+    async with _client() as client:
+        if relaunched:
+            session_id, first = await codex_launched(client, store, trust_step=True)
+            await exit_tab(client, session_id=session_id, seq=first, quitting=False, exit_code=0)
+            answer = await relaunch(client=client, session_id=session_id, intent="start_again", seq=first)
+            assert answer.status_code == 200, answer.text
+            seq = answer.json()["launch_seq"]
+        else:
+            recorded_go(store, pick=CODEX_PICK)
+            session_id = str(uuid4())
+            seq = (await codex_check(client, session_id=session_id)).json()["launch_seq"]
+        setup_took(store, seq=seq, seconds=30)
+        watcher = asyncio.create_task(codex_trust.watch_codex_trust(db_uri=store.db_uri))
+        try:
+            # Let the watcher read that no tab is quiet yet and wait for a wake.
+            await asyncio.sleep(0.3)
+            put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                                   json=codex_spawn())
+            assert put.status_code == 204, put.text
+            assert agent_row(store, session_id).state == "starting"
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if agent_row(store, session_id).state == "waiting_on_trust":
+                    break
+        finally:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+    row = agent_row(store, session_id)
+    assert (row.state, row.state_since) == ("waiting_on_trust", spawned_at(store, session_id) + timedelta(milliseconds=200))
+    assert kinds_after(store, seq).count("session.trust_pending") == 1
+
+
+@pytest.mark.parametrize(("relaunched", "trust_step", "intent", "quitting", "exit_code", "spawn_trust_step", "waits"), [
+    # Must hold: Start again starts Codex with the go's start line, and a relaunch of the trust step shows its
+    # trust prompt again.
+    ("start_again", True, "start_again", False, 0, False, True),
+    ("trust_step", True, "restore", True, None, True, True),
+    # Must hold: while Codex doesn't trust Cowork's hooks, desktop main runs the trust step in place of a
+    # restore's resume, and only its spawn says so.
+    ("restore", False, "restore", True, None, True, True),
+    # Must stay free: a restore, Resume or Reopen runs `codex resume` with no start line, and Codex runs no hook
+    # there until the user's first prompt.
+    ("restore", False, "restore", True, None, False, False),
+    ("resume", False, "resume", False, 1, False, False),
+    ("reopen", False, "reopen", False, 1, False, False),
+])
+async def test_only_a_relaunch_with_a_start_line_or_the_trust_step_waits_on_a_quiet_codex_tab(
+    store, relaunched, trust_step, intent, quitting, exit_code, spawn_trust_step, waits,
+):
+    async with _client() as client:
+        session_id, first = await codex_launched(client, store, trust_step=trust_step)
+        await exit_tab(client, session_id=session_id, seq=first, quitting=quitting, exit_code=exit_code)
+        answer = await relaunch(client=client, session_id=session_id, intent=intent, seq=first)
+        assert answer.status_code == 200, answer.text
+        seq = answer.json()["launch_seq"]
+        assert answer.json()["trust_step"] is (relaunched == "trust_step")
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json={**codex_spawn(), "trust_step": spawn_trust_step})
+        assert put.status_code == 204, put.text
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.get(FactoryHostedTab, session_id).trust_step is spawn_trust_step
+    due = spawned_at(store, session_id) + codex_trust.TRUST_TIMEOUT
+    assert codex_trust._next_deadline(db_uri=store.db_uri) == (due if waits else None)
+    report_quiet_codex_tabs(db_uri=store.db_uri, now=due + timedelta(minutes=5))
+    row = agent_row(store, session_id)
+    assert row.state == ("waiting_on_trust" if waits else "starting")
+    assert kinds_after(store, seq).count("session.trust_pending") == int(waits)
+
+
+async def test_a_restored_codex_tab_reads_idle_at_its_conversations_telemetry_start(store):
+    """The D6 live checks q3-b and q3-c, replayed: after Cowork quit with an Idle Codex tab, the restore runs
+    ``codex resume <id>``, which sends ``codex.conversation_starts`` at once and runs no hook until the user's
+    first prompt. The row reads Idle with no direction to trust the hooks, and the trust watcher leaves it."""
+    async with _client() as client:
+        session_id, first = await codex_launched(client, store)
+        (launch,) = launches_of(store)
+        scope = {"user_id": OWNER, "project_id": store.project_id, "work_item_id": launch.work_item_id,
+                 "session_id": session_id, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION,
+                 "source": "hook"}
+        append_event(db_uri=store.db_uri, event=SessionStarted(**scope, data={"cwd": "/work/wt"}))
+        append_event(db_uri=store.db_uri, event=TurnStarted(**scope, data={"turn_index": 1, "opened_by": "user"}))
+        append_event(db_uri=store.db_uri, event=TurnEnded(**scope, data={"turn_index": 1, "reason": "stop"}))
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(FactoryHostedTab, session_id).harness_session_id = CODEX_CONVERSATION
+        assert (agent_row(store, session_id).state, agent_row(store, session_id).watch_level) == ("idle", "full")
+        await exit_tab(client, session_id=session_id, seq=first, quitting=True, exit_code=None)
+        answer = await relaunch(client=client, session_id=session_id, intent="restore", seq=first)
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["harness_session_id"] == CODEX_CONVERSATION
+        seq = answer.json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json={**codex_spawn(), "harness_session_id": CODEX_CONVERSATION})
+        assert put.status_code == 204, put.text
+    assert agent_row(store, session_id).state == "starting"
+    store_conversation_start(capability=CapabilityRecord(purpose="telemetry", session_id=session_id, scope=SessionScope(
+        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
+        harness="codex_tab", flow_agent=launch.data["flow_agent"], launch_mode=None, launch_seq=seq,
+    )), conversation=CODEX_CONVERSATION)
+    report_quiet_codex_tabs(db_uri=store.db_uri, now=spawned_at(store, session_id) + timedelta(minutes=5))
+    row = agent_row(store, session_id)
+    assert (row.state, row.watch_level, row.watch_cause, row.harness_session_id) == ("idle", "none", None,
+                                                                                     CODEX_CONVERSATION)
+    assert kinds_after(store, seq) == ["session.started"]
+
+
+@pytest.mark.parametrize("trust_step", [False, True])
+async def test_codex_waits_after_ten_seconds_without_a_signal_then_user_end_wins(store, trust_step):
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store, trust_step=trust_step)
+        spawned = spawned_at(store, session_id)
+        before = spawned + timedelta(seconds=9, milliseconds=999)
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=before)
+        assert agent_row(store, session_id).state == "starting"
+        due = spawned + timedelta(seconds=10)
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=due)
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=due + timedelta(seconds=1))
+        row = agent_row(store, session_id)
+        assert (row.state, row.state_since, row.action_code) == ("waiting_on_trust", due, "open_terminal")
+        assert kinds_after(store, seq).count("session.trust_pending") == 1
+        assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+    assert (agent_row(store, session_id).group, agent_row(store, session_id).line_code) == ("ended", "ended_by_user")
+    assert interventions_of(store, session_id) == [("end", "user")]
+
+
+async def test_a_sidecar_restart_during_a_codex_turn_marks_just_that_turn_incomplete(store):
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+    launch, = launches_of(store)
+    scope = dict(user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
+                 session_id=session_id, harness="codex_tab", harness_session_id=CODEX_CONVERSATION, source="hook")
+    append_event(db_uri=store.db_uri, event=SessionStarted(**scope, data={"cwd": "/work/wt"}))
+    append_event(db_uri=store.db_uri, event=TurnStarted(**scope, data={"turn_index": 1, "opened_by": "user"}))
+    latest = events_after(db_uri=store.db_uri, after=seq)[-1].received_at
+    restored = latest + timedelta(seconds=60)
+    record_sidecar_restart(db_uri=store.db_uri, now=restored)
+    row = agent_row(store, session_id)
+    assert (row.state, row.watch_level, row.watch_cause) == ("working", "none", "sidecar_restarted")
+    gap, = [e for e in events_after(db_uri=store.db_uri, after=seq) if e.kind == "adapter.degraded"]
+    assert [datetime.fromisoformat(time) for time in gap.data["gap"]] == [latest, restored]
+    for event_type, seconds, data in [
+        (TurnEnded, 1, {"turn_index": 1, "reason": "stop"}),
+        (TurnStarted, 2, {"turn_index": 2, "opened_by": "user"}),
+        (TurnEnded, 3, {"turn_index": 2, "reason": "stop"}),
+    ]:
+        append_event(db_uri=store.db_uri, event=event_type(**scope, at=restored + timedelta(seconds=seconds), data=data))
+    assert agent_row(store, session_id).watch_level == "full"
+    with read_transaction(db_uri=store.db_uri) as db:
+        turns = db.exec(select(FactoryTurnRecordRow).where(FactoryTurnRecordRow.session_id == session_id)
+                        .order_by(FactoryTurnRecordRow.turn_index)).all()
+    assert [(turn.turn_index, turn.complete) for turn in turns] == [(1, False), (2, True)]
+
+
+async def test_a_codex_turn_whose_stop_fired_in_a_sidecar_outage_ends_incomplete_at_the_next_prompt(store):
+    """Turn 1 ended while no sidecar listened, so the relay dropped its Stop. Turn 2's prompt closes turn 1's
+    record as incomplete, before the session ends, and turn 2 completes on its own Stop."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+    launch, = launches_of(store)
+    scope = {"user_id": OWNER, "project_id": store.project_id, "work_item_id": launch.work_item_id,
+             "session_id": session_id, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION,
+             "source": "hook"}
+    append_event(db_uri=store.db_uri, event=SessionStarted(**scope, data={"cwd": "/work/wt"}))
+    append_event(db_uri=store.db_uri, event=TurnStarted(**scope, data={"turn_index": 1, "opened_by": "user"}))
+    latest = events_after(db_uri=store.db_uri, after=seq)[-1].received_at
+    restored = latest + timedelta(seconds=60)
+    record_sidecar_restart(db_uri=store.db_uri, now=restored)
+
+    def turn_records() -> list[tuple[int, bool]]:
+        with read_transaction(db_uri=store.db_uri) as db:
+            turns = db.exec(select(FactoryTurnRecordRow).where(FactoryTurnRecordRow.session_id == session_id)
+                            .order_by(FactoryTurnRecordRow.turn_index)).all()
+        return [(turn.turn_index, turn.complete) for turn in turns]
+
+    assert turn_records() == []
+    append_event(db_uri=store.db_uri, event=TurnStarted(**scope, at=restored + timedelta(seconds=2),
+                                                        data={"turn_index": 2, "opened_by": "user"}))
+    assert turn_records() == [(1, False)]
+    append_event(db_uri=store.db_uri, event=TurnEnded(**scope, at=restored + timedelta(seconds=3),
+                                                      data={"turn_index": 2, "reason": "stop"}))
+    assert turn_records() == [(1, False), (2, True)]
+    assert agent_row(store, session_id).state == "idle"
 
 
 # Codex's trust step and Start again.
@@ -475,6 +777,398 @@ async def test_a_relaunch_of_the_trust_step_opens_the_trust_step_again(store, in
     assert agent_row(store, session_id).state == "starting"
 
 
+async def test_a_quit_during_a_gos_trust_step_stores_no_end_and_leaves_it_to_the_restore(store, releases):
+    """Must stay free: the launch opened the trust step, and a quit during it leaves the row and the launch for
+    the restore, which opens the trust step again."""
+    recorded_go(store, pick=CODEX_PICK)
+    session_id = str(uuid4())
+    async with _client() as client:
+        seq = (await codex_check(client, session_id=session_id, trust_step=True)).json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json={**codex_spawn(), "trust_step": True})
+        assert put.status_code == 204, put.text
+        report_quiet_codex_tabs(db_uri=store.db_uri, now=spawned_at(store, session_id) + timedelta(seconds=10))
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
+        row = agent_row(store, session_id)
+        assert (row.state, row.trust_step, row.owes_start_line) == ("waiting_on_trust", True, True)
+        assert kinds_after(store, seq) == ["session.trust_pending"]
+        assert [tab["session_id"] for tab in await restorable(client=client)] == [session_id]
+    assert releases == []
+
+
+# Codex's trust step in place of a relaunch's resume.
+
+
+def telemetry_capability(store: Store, *, session_id: str, seq: int) -> CapabilityRecord:
+    """The telemetry capability of launch ``seq``, as Codex's exporter presents it."""
+    launch = next(launch for launch in launches_of(store) if launch.seq == seq)
+    return CapabilityRecord(purpose="telemetry", session_id=session_id, scope=SessionScope(
+        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
+        harness="codex_tab", flow_agent=launch.data["flow_agent"], launch_mode=None, launch_seq=seq,
+    ))
+
+
+async def restored_idle_codex_tab(client: httpx.AsyncClient, store: Store, *, trust_step: bool,
+                                  telemetry: str = "cowork") -> tuple[str, int]:
+    """A Codex tab whose finished turn left it Idle on ``CODEX_CONVERSATION``, then Cowork quit, and its restore's
+    process registered: desktop main's trust step in place of ``codex resume`` when ``trust_step``, as while Codex
+    doesn't trust Cowork's hooks. The restore records ``telemetry``. The session id and the restore's launch seq."""
+    session_id, first = await codex_launched(client, store)
+    (launch,) = launches_of(store)
+    scope = {"user_id": OWNER, "project_id": store.project_id, "work_item_id": launch.work_item_id,
+             "session_id": session_id, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION,
+             "source": "hook"}
+    append_event(db_uri=store.db_uri, event=SessionStarted(**scope, data={"cwd": "/work/wt"}))
+    append_event(db_uri=store.db_uri, event=TurnStarted(**scope, data={"turn_index": 1, "opened_by": "user"}))
+    append_event(db_uri=store.db_uri, event=TurnEnded(**scope, data={"turn_index": 1, "reason": "stop"}))
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryHostedTab, session_id).harness_session_id = CODEX_CONVERSATION
+    assert agent_row(store, session_id).state == "idle"
+    await exit_tab(client, session_id=session_id, seq=first, quitting=True, exit_code=None)
+    answer = await relaunch(client=client, session_id=session_id, intent="restore", seq=first, telemetry=telemetry)
+    assert answer.status_code == 200, answer.text
+    assert (answer.json()["trust_step"], answer.json()["harness_session_id"]) == (False, CODEX_CONVERSATION)
+    seq = answer.json()["launch_seq"]
+    put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq), json={
+        **codex_spawn(), "harness_session_id": CODEX_CONVERSATION, "trust_step": trust_step,
+    })
+    assert put.status_code == 204, put.text
+    return session_id, seq
+
+
+def replayed_row(store: Store, session_id: str) -> tuple[SessionProjection | None, SessionProjection]:
+    """The agent's row reduced again from its stored events alone, as an upgrade's replay reduces it, beside the
+    stored row."""
+    with read_transaction(db_uri=store.db_uri) as db:
+        row = None
+        for event in db.exec(select(FactoryEventRow).where(FactoryEventRow.session_id == session_id)
+                             .order_by(FactoryEventRow.seq)).all():
+            row = reduce_session(row, event)
+        stored = SessionProjection.model_validate(db.get(FactorySessionRow, session_id).projection)
+    return row, stored
+
+
+def asks_of(store: Store, session_id: str) -> list[tuple[str, str, str]]:
+    with read_transaction(db_uri=store.db_uri) as db:
+        return sorted((ask.kind, ask.state, ask.summary or "")
+                      for ask in db.exec(select(AskRow).where(AskRow.session_id == session_id)).all())
+
+
+async def resume_in_place_exit(client: httpx.AsyncClient, store: Store, *, session_id: str, seq: int,
+                               restarted: bool) -> int:
+    """Desktop main's Start again on an in-place trust step's Stopped row: intent ``resume`` on the row's
+    ``launch_seq``, which after a restart is the only launch desktop main knows. Its process resumes the
+    conversation, and the row reads Idle at its telemetry start. The Start again's launch seq."""
+    row = agent_row(store, session_id)
+    assert (row.harness, row.state, row.group, row.action_code) == ("codex_tab", "stopped", "stopped", "resume")
+    assert (row.trust_step, row.owes_start_line, row.launch_seq) == (True, False, seq)
+    if restarted:
+        record_sidecar_restart(db_uri=store.db_uri, now=datetime.now(UTC))
+    refused = await relaunch(client=client, session_id=session_id, intent="start_again", seq=row.launch_seq)
+    assert (refused.status_code, refused.json()["detail"]) == (409, "not_startable_again")
+    response = await relaunch(client=client, session_id=session_id, intent="resume", seq=row.launch_seq)
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert (answer["trust_step"], answer["start_line"], answer["harness_session_id"]) == (False, None, CODEX_CONVERSATION)
+    again = answer["launch_seq"]
+    row = agent_row(store, session_id)
+    assert (row.state, row.trust_step, row.launch_seq) == ("starting", False, again)
+    put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=again),
+                           json={**codex_spawn(), "harness_session_id": CODEX_CONVERSATION})
+    assert put.status_code == 204, put.text
+    store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=again),
+                             conversation=CODEX_CONVERSATION)
+    row = agent_row(store, session_id)
+    assert (row.state, row.harness_session_id, row.conversation_count) == ("idle", CODEX_CONVERSATION, 1)
+    return again
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("waited", [False, True])
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+async def test_a_trust_step_in_place_of_a_restores_resume_that_exits_alone_ends_stopped_and_start_again_resumes(
+    store, releases, exit_code, waited, restarted,
+):
+    """While Codex doesn't trust Cowork's hooks, desktop main runs Codex's trust step in place of the restore's
+    ``codex resume``, and only its spawn says so. Its exit alone, as when the user trusts the hooks and quits
+    Codex, whatever its code, leaves the agent Stopped with Resume, keeps its folders, stores no Failed, opens no
+    ended card and ends the launch, and the row reads so from its stored events alone. Desktop main's Start again
+    relaunches with intent ``resume`` on the row's ``launch_seq``, while it still holds the exited tab and after a
+    restart when it holds none, and the relaunch brings the agent back as a restore does."""
+    async with _client() as client:
+        session_id, seq = await restored_idle_codex_tab(client, store, trust_step=True)
+        row = agent_row(store, session_id)
+        assert (row.state, row.trust_step, row.owes_start_line) == ("starting", True, False)
+        if waited:
+            report_quiet_codex_tabs(db_uri=store.db_uri, now=spawned_at(store, session_id) + timedelta(seconds=10))
+            assert agent_row(store, session_id).state == "waiting_on_trust"
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=exit_code)
+        row = agent_row(store, session_id)
+        assert (row.state, row.group, row.line_code, row.action_code) == ("stopped", "stopped", "stopped", "resume")
+        assert (row.trust_step, row.owes_start_line, row.launch_seq) == (True, False, seq)
+        assert releases == []
+        assert kinds_after(store, seq) == [
+            "adapter.degraded", *(["session.trust_pending"] if waited else []), "session.ended",
+        ]
+        assert asks_of(store, session_id) == []
+        replayed, stored = replayed_row(store, session_id)
+        assert replayed == stored
+        assert await restorable(client=client) == []
+        await resume_in_place_exit(client, store, session_id=session_id, seq=seq, restarted=restarted)
+    assert releases == []
+
+
+@pytest.mark.parametrize("intent", ["restore", "resume"])
+@pytest.mark.parametrize("trusted", [False, True])
+@pytest.mark.parametrize("waited", [False, True])
+@pytest.mark.parametrize("exit_code", [None, 0, 1])
+async def test_a_quit_during_a_trust_step_in_place_stores_no_end_and_leaves_it_to_the_restore(
+    store, releases, exit_code, waited, trusted, intent,
+):
+    """Cowork quits while the trust step desktop main opened in place of the restore's ``codex resume`` runs. As
+    for any other quit, the sidecar stores no end, keeps the folders and leaves the launch open, so the next
+    start's restore relaunches the agent: desktop main opens the trust step in place again while Codex still
+    doesn't trust the hooks, whose own exit then reads Stopped, or resumes the conversation once it does.
+    Desktop main's Start again on the live tab stops it as a quit does, then relaunches with intent ``resume``,
+    which the quit's receipt lets through as well."""
+    async with _client() as client:
+        session_id, seq = await restored_idle_codex_tab(client, store, trust_step=True)
+        if waited:
+            report_quiet_codex_tabs(db_uri=store.db_uri, now=spawned_at(store, session_id) + timedelta(seconds=10))
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=exit_code)
+        row = agent_row(store, session_id)
+        assert (row.state, row.trust_step, row.owes_start_line) == (
+            "waiting_on_trust" if waited else "starting", True, False,
+        )
+        assert kinds_after(store, seq) == ["adapter.degraded", *(["session.trust_pending"] if waited else [])]
+        assert releases == []
+        replayed, stored = replayed_row(store, session_id)
+        assert replayed == stored
+        if intent == "restore":
+            record_sidecar_restart(db_uri=store.db_uri, now=datetime.now(UTC))
+        (listed,) = await restorable(client=client)
+        assert (listed["session_id"], listed["launch_seq"], listed["harness_session_id"]) == (
+            session_id, seq, CODEX_CONVERSATION,
+        )
+        response = await relaunch(client=client, session_id=session_id, intent=intent, seq=seq)
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        assert (answer["trust_step"], answer["start_line"], answer["harness_session_id"]) == (False, None, CODEX_CONVERSATION)
+        again = answer["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=again), json={
+            **codex_spawn(), "harness_session_id": CODEX_CONVERSATION, "trust_step": not trusted,
+        })
+        assert put.status_code == 204, put.text
+        if trusted:
+            store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=again),
+                                     conversation=CODEX_CONVERSATION)
+            row = agent_row(store, session_id)
+            assert (row.state, row.trust_step, row.harness_session_id) == ("idle", False, CODEX_CONVERSATION)
+        else:
+            assert (agent_row(store, session_id).state, agent_row(store, session_id).trust_step) == ("starting", True)
+            await exit_tab(client, session_id=session_id, seq=again, quitting=False, exit_code=exit_code)
+            await resume_in_place_exit(client, store, session_id=session_id, seq=again, restarted=True)
+    assert releases == []
+
+
+@pytest.mark.parametrize("quitting", [False, True])
+async def test_a_trust_step_in_place_of_a_stopped_agents_resume_leaves_resume_on_its_row(store, releases, quitting):
+    """Stop now leaves the row Stopped, and its Resume keeps it Stopped until the new process's first start. While
+    Codex doesn't trust Cowork's hooks, that Resume's process runs the trust step in place. Its exit alone, or a
+    quit that leaves no tab of it, keeps the row Stopped with Resume, and the relaunch accepts intent ``resume``
+    on the row's ``launch_seq``."""
+    async with _client() as client:
+        session_id, first = await restored_idle_codex_tab(client, store, trust_step=False)
+        store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=first),
+                                 conversation=CODEX_CONVERSATION)
+        stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id})
+        assert stopped.status_code == 200, stopped.text
+        await exit_tab(client, session_id=session_id, seq=first, quitting=True, exit_code=None)
+        response = await relaunch(client=client, session_id=session_id, intent="resume", seq=first)
+        assert response.status_code == 200, response.text
+        seq = response.json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq), json={
+            **codex_spawn(), "harness_session_id": CODEX_CONVERSATION, "trust_step": True,
+        })
+        assert put.status_code == 204, put.text
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=quitting, exit_code=None if quitting else 0)
+        assert "failed" not in kinds_after(store, seq)
+        replayed, stored = replayed_row(store, session_id)
+        assert replayed == stored
+        assert await restorable(client=client) == []
+        await resume_in_place_exit(client, store, session_id=session_id, seq=seq, restarted=quitting)
+    assert releases == []
+
+
+async def failed_resume(client: httpx.AsyncClient, store: Store) -> tuple[str, int]:
+    """A restored Codex tab that exited alone with code 1, which reads Failed, then its Resume."""
+    session_id, first = await restored_idle_codex_tab(client, store, trust_step=False)
+    store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=first),
+                             conversation=CODEX_CONVERSATION)
+    await exit_tab(client, session_id=session_id, seq=first, quitting=False, exit_code=1)
+    assert agent_row(store, session_id).state == "failed"
+    response = await relaunch(client=client, session_id=session_id, intent="resume", seq=first)
+    assert response.status_code == 200, response.text
+    return session_id, response.json()["launch_seq"]
+
+
+async def reopen_after_end_agent(client: httpx.AsyncClient, store: Store) -> tuple[str, int]:
+    """A restored Codex tab that End agent ended, then its Reopen."""
+    session_id, first = await restored_idle_codex_tab(client, store, trust_step=False)
+    assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204
+    await exit_tab(client, session_id=session_id, seq=first, quitting=False, exit_code=0)
+    response = await relaunch(client=client, session_id=session_id, intent="reopen", seq=first)
+    assert response.status_code == 200, response.text
+    return session_id, response.json()["launch_seq"]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("relaunched", [failed_resume, reopen_after_end_agent])
+async def test_a_trust_step_in_place_of_a_resume_or_a_reopen_ends_stopped_and_start_again_resumes(
+    store, releases, relaunched, restarted,
+):
+    """The trust step desktop main opens in place of a Resume's or a Reopen's ``codex resume`` ends as one in place
+    of a restore's does: Stopped with Resume at its exit alone, no Failed, no new ended card, no folders given up,
+    and Start again resumes the conversation, with or without a restart."""
+    async with _client() as client:
+        session_id, seq = await relaunched(client, store)
+        released = list(releases)
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq), json={
+            **codex_spawn(), "harness_session_id": CODEX_CONVERSATION, "trust_step": True,
+        })
+        assert put.status_code == 204, put.text
+        asks, before = asks_of(store, session_id), kinds_after(store, seq)
+        assert before[-1] == "adapter.degraded"
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=0)
+        assert kinds_after(store, seq) == [*before, "session.ended"]
+        assert (releases, asks_of(store, session_id)) == (released, asks)
+        replayed, stored = replayed_row(store, session_id)
+        assert replayed == stored
+        await resume_in_place_exit(client, store, session_id=session_id, seq=seq, restarted=restarted)
+
+
+@pytest.mark.parametrize("quitting", [False, True])
+async def test_a_trust_step_in_place_of_a_start_again_still_owes_the_start_line(store, releases, quitting):
+    """Must stay free: a go's trust step keeps its Start again. Desktop main's Start again on a stopped trust step
+    after a restart reads no hook trust first, and while Codex still doesn't trust Cowork's hooks its process runs
+    the trust step in place of the start line. The start line stays owed, so the row's Start again sends it, and
+    the next start's restore after a quit opens the trust step again."""
+    async with _client() as client:
+        session_id, first = await codex_launched(client, store, trust_step=True)
+        await exit_tab(client, session_id=session_id, seq=first, quitting=False, exit_code=0)
+        response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=first)
+        assert (response.status_code, response.json()["start_line"]) == (200, START_LINE)
+        seq = response.json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json={**codex_spawn(), "trust_step": True})
+        assert put.status_code == 204, put.text
+        row = agent_row(store, session_id)
+        assert (row.state, row.trust_step, row.owes_start_line) == ("starting", True, True)
+        assert codex_trust._next_deadline(db_uri=store.db_uri) == spawned_at(store, session_id) + codex_trust.TRUST_TIMEOUT
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=quitting, exit_code=None if quitting else 0)
+        assert "failed" not in kinds_after(store, seq)
+        assert (releases, asks_of(store, session_id)) == ([], [])
+        row = agent_row(store, session_id)
+        assert (row.trust_step, row.owes_start_line, row.launch_seq) == (True, True, seq)
+        if quitting:
+            assert row.state == "starting"
+            (listed,) = await restorable(client=client)
+            assert listed["launch_seq"] == seq
+            restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+            assert restored.status_code == 200, restored.text
+            assert (restored.json()["trust_step"], restored.json()["start_line"]) == (True, None)
+        else:
+            assert (row.state, row.action_code) == ("stopped", "resume")
+            again = await relaunch(client=client, session_id=session_id, intent="start_again", seq=row.launch_seq)
+            assert (again.status_code, again.json()["start_line"]) == (200, START_LINE)
+
+
+@pytest.mark.parametrize("ended", ["stop_now", "failed_resume"])
+async def test_an_ordinary_stopped_or_failed_codex_row_reads_no_trust_step(store, ended):
+    """Must stay free: a Stopped or Failed row whose process ran the agent reads ``trust_step`` false and owes no
+    start line, so the window's Start again for a trust step's row never shows on it."""
+    async with _client() as client:
+        if ended == "stop_now":
+            session_id, seq = await restored_idle_codex_tab(client, store, trust_step=False)
+            store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
+                                     conversation=CODEX_CONVERSATION)
+            stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id})
+            assert stopped.status_code == 200, stopped.text
+            await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
+        else:
+            session_id, seq = await failed_resume(client, store)
+            put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq), json={
+                **codex_spawn(), "harness_session_id": CODEX_CONVERSATION,
+            })
+            assert put.status_code == 204, put.text
+            store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
+                                     conversation=CODEX_CONVERSATION)
+            await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+    row = agent_row(store, session_id)
+    assert (row.state, row.group, row.trust_step, row.owes_start_line) == (
+        "stopped" if ended == "stop_now" else "failed", "stopped", False, False,
+    )
+
+
+@pytest.mark.parametrize(("trust_step", "state", "released"), [
+    # Must hold: a trust step's exit 0 keeps the folders for Start again.
+    (True, "stopped", False),
+    # Must stay free: the exit code decides for a process whose own exporter keeps Cowork's telemetry out.
+    (False, "done", True),
+])
+async def test_a_trust_step_in_place_keeps_its_folders_where_its_own_exporter_lets_exit_0_end_the_agent(
+    store, releases, trust_step, state, released,
+):
+    """With ``user_exporter`` a Codex tab may run with no hook and no telemetry, so an exit 0 alone reads as the
+    agent's end, which gives up its folders (``hosted_tabs._reached_harness``). The trust step runs no agent."""
+    async with _client() as client:
+        session_id, seq = await restored_idle_codex_tab(client, store, trust_step=trust_step, telemetry="user_exporter")
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=0)
+    assert agent_row(store, session_id).state == state
+    assert releases == ([session_id] if released else [])
+
+
+@pytest.mark.parametrize("trust_step", [True, False])
+async def test_telemetry_from_a_trust_step_in_place_of_a_resume_moves_nothing(store, trust_step):
+    """Must hold: the trust step carries no telemetry token and runs no agent, so a telemetry start under the
+    launch's token stores nothing, as for a launch that opened the trust step. Must stay free: a restore that runs
+    ``codex resume`` reads Idle at it."""
+    async with _client() as client:
+        session_id, seq = await restored_idle_codex_tab(client, store, trust_step=trust_step)
+    store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
+                             conversation=CODEX_CONVERSATION)
+    row = agent_row(store, session_id)
+    assert (row.state, row.trust_step) == (("starting", True) if trust_step else ("idle", False))
+    assert kinds_after(store, seq) == (["adapter.degraded"] if trust_step else ["session.started"])
+
+
+@pytest.mark.parametrize(("quitting", "exit_code", "state", "ended"), [
+    # Cowork quits an Idle restored tab: the row stays Idle, and the next start restores it.
+    (True, None, "idle", False),
+    # The restored tab exits 0 alone after it reached Codex: the agent's end, which gives up its folders and opens
+    # the ended card that the trust step's exit leaves closed.
+    (False, 0, "done", True),
+])
+async def test_a_restore_with_no_trust_step_keeps_its_quit_and_its_clean_exit(
+    store, releases, quitting, exit_code, state, ended,
+):
+    """Must stay free: a restore whose process runs ``codex resume`` ends as it always did."""
+    async with _client() as client:
+        session_id, seq = await restored_idle_codex_tab(client, store, trust_step=False)
+        store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
+                                 conversation=CODEX_CONVERSATION)
+        assert agent_row(store, session_id).state == "idle"
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=quitting, exit_code=exit_code)
+        row = agent_row(store, session_id)
+        assert (row.state, row.trust_step) == (state, False)
+        assert kinds_after(store, seq) == ["session.started", *(["session.ended", "ask.opened"] if ended else [])]
+        with read_transaction(db_uri=store.db_uri) as db:
+            cards = db.exec(select(AskRow.kind, AskRow.summary).where(AskRow.session_id == session_id)).all()
+        assert cards == ([("next_agent", "Start work ended without a hand-off.")] if ended else [])
+        assert [tab["session_id"] for tab in await restorable(client=client)] == ([] if ended else [session_id])
+    assert releases == ([session_id] if ended else [])
+
+
 # The relaunch of a Codex tab that ran.
 
 
@@ -501,6 +1195,25 @@ async def test_a_codex_tab_resumes_with_its_codex_pick_and_no_claude_fields(stor
     assert answer["pick_hint"] == START_LINE
     first, second = launches_of(store)
     assert (second.data["effort"], "trust_step" in second.data) == ("ultra", False)
+
+
+async def test_a_codex_tabs_relaunch_answers_the_model_the_user_picked_in_the_tab(store):
+    """The answer's model is the one ``/model`` in the tab last picked, which the hook adapter stores as
+    ``model.changed``. Start again passes it as ``-m``, and so does a resume through Codex's picker, beside the
+    row's resume effort. ``codex resume <id>`` passes neither, since Codex then restores the conversation's saved
+    model and effort."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+        (launch,) = launches_of(store)
+        append_event(db_uri=store.db_uri, event=ModelChanged(
+            user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id, session_id=session_id,
+            harness="codex_tab", harness_session_id=CODEX_CONVERSATION, source="hook",
+            data=ModelChangedData(from_model="gpt-5.5", to_model="gpt-6-luna", by="tab"),
+        ))
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+        response = await relaunch(client=client, session_id=session_id, intent="resume", seq=seq)
+    assert response.status_code == 200, response.text
+    assert (response.json()["model"], response.json()["resume_model"]) == ("gpt-6-luna", None)
 
 
 async def test_a_codex_tab_whose_go_has_no_start_line_resumes_with_no_pick_hint(store):

@@ -14,11 +14,12 @@ from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_engine
 from cowork.db.units import unit_session
-from cowork.factory.ask_records import Ask, AskKind, ask_row
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Ask, AskKind, Grant, ask_row
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
-from cowork.factory.events import SessionLaunching, SessionLaunchingData
+from cowork.factory.events import SessionLaunching, SessionLaunchingData, SessionTrustPending
 from cowork.factory.library import trash_page, write_page
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
@@ -189,28 +190,58 @@ def test_work_item_needs_you_matches_the_inbox_ask_kinds(factory_home, factory_w
     }
 
 
-def _item_with_agent(*, uri, project, item_state, agent_owner="owner", agent_state, joined=False):
+def _item_with_agent(*, uri, project, item_state, agent_owner="owner", agent_state=None, joined=False):
+    # Without agent_state, the agent keeps the state its events reduce to.
     item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project, item=WorkItemCreate(title="Agent standing"))
     _launch(db_uri=uri, owner=agent_owner, project=project, item=None if joined else item.id, session_id="agent", name="Build")
     if joined:
         join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id="agent")
     with write_transaction(db_uri=uri) as db:
         _change_item(db=db, item=item, state=item_state)
-        _set_agent_state(db=db, session_id="agent", state=agent_state)
+        if agent_state is not None:
+            _set_agent_state(db=db, session_id="agent", state=agent_state)
     return item
 
 
 @pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("item_state", ["draft", "in_progress"])
 @pytest.mark.parametrize("joined", [False, True], ids=["launched", "joined"])
-@pytest.mark.parametrize("agent_state", ["waiting_on_trust", "waiting_on_approval", "needs_you"])
-def test_an_agent_waiting_on_the_user_puts_its_work_item_in_needs_you_without_an_ask(
-    factory_home, factory_work_item_project, write_report, library_api, agent_state, joined,
+@pytest.mark.parametrize("wait", ["trust_signal", "waiting_on_approval"])
+def test_an_agent_waiting_on_the_user_puts_its_work_item_in_needs_you_beside_a_working_agent(
+    factory_home, factory_work_item_project, write_report, library_api, wait, joined, item_state,
 ):
-    # No ask names the item or its agent, so only the agent's own state can raise needs_you.
-    item = _item_with_agent(uri=factory_home.db_uri, project=factory_work_item_project, item_state="in_progress",
-                            agent_state=agent_state, joined=joined)
+    uri, project = factory_home.db_uri, factory_work_item_project
+    item = _item_with_agent(uri=uri, project=project, item_state=item_state, joined=joined,
+                            agent_state=None if wait == "trust_signal" else wait)
+    if wait == "trust_signal":
+        # The agent list's observer reports a launch that shows its folder-trust prompt (claude_agent_view).
+        append_event(db_uri=uri, event=SessionTrustPending(
+            user_id="owner", project_id=project, session_id="agent", work_item_id=None if joined else item.id,
+            harness="claude_code", source="agent_view",
+        ))
+    # A second agent on the same item keeps working, so one waiting agent is enough.
+    _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id="busy", name="Busy")
+    with write_transaction(db_uri=uri) as db:
+        _set_agent_state(db=db, session_id="busy", state="working")
+    # No ask names the item or its agents, so only an agent's own state can raise needs_you.
     work = _search(client=library_api, q="Agent standing")[0]
     assert (work["id"], work["needs_you"], work["running"]) == (item.id, True, True)
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_an_agent_that_opens_a_permission_ask_puts_its_work_item_in_needs_you_with_the_agent_needs_you(
+    factory_home, factory_work_item_project, write_report, library_api,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    item = _item_with_agent(uri=uri, project=project, item_state="in_progress")
+    # The agent's needs_you state comes from the ask it opens, on its own work item, as the hook opens one.
+    get_ask_broker(db_uri=uri).open(ask=Ask(
+        ask_id="permission", kind="permission", summary="Run the tests?", grant=Grant(type="command", command="make test"),
+        session_id="agent", harness="claude_code", work_item_id=item.id, answerable_in=["inbox", "tab"],
+    ), user_id="owner", project_id=project, source="hook", tool_name="Bash")
+    hits = _search(client=library_api, q="Agent standing")
+    assert [(hit["id"], hit["state"]) for hit in hits if hit["type"] == "agent"] == [("agent", "needs_you")]
+    assert [(hit["id"], hit["needs_you"], hit["running"]) for hit in hits if hit["type"] == "work_item"] == [(item.id, True, True)]
 
 
 @pytest.mark.usefixtures("handoff_held")

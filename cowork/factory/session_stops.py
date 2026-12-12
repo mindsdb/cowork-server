@@ -318,7 +318,12 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
                 and (not attempt.tool_use_id or event.data.get("tool_use_id") == attempt.tool_use_id)
                 and (not attempt.tool_name or event.data.get("tool_name") == attempt.tool_name)):
             return _phase(row=reduced, attempt=attempt, phase="ready", event=event)
-        if attempt.phase == "pending_limit" and event.kind == "limit.resumed" and event.source == "hook" and reduced.state == "working":
+        # A Codex tab's completed sampling request ends its limit as limit.resumed does
+        # (``session_state._codex_model_request``), so it releases the held key too.
+        limit_passed = event.kind == "limit.resumed" or (
+            event.kind == "model_request.observed" and current.state == "limit_reached"
+        )
+        if attempt.phase == "pending_limit" and limit_passed and event.source == "hook" and reduced.state == "working":
             return _phase(row=reduced, attempt=attempt, phase="ready", event=event)
         if reduced.state in {"needs_you", "limit_reached"} and reduced.state != current.state:
             phase = "pending_ask" if reduced.state == "needs_you" else "pending_limit"

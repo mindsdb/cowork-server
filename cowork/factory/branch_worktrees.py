@@ -35,7 +35,7 @@ from cowork.factory.records import confirm_session_worktrees
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.stop_commands import StopRequest, claim_stop
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository, public_work_item_id,
+    CODE_FIRST_AGENTS, WRITERS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository, public_work_item_id,
 )
 from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch
 from cowork.factory.worktree_ports import acquire_ports, preview_ports, release_ports, saved_preview_ports, session_ports
@@ -43,7 +43,6 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
 
-WRITERS = frozenset({"build", "debug", "review"})
 #: A holder in one of these states is between turns, so Start can stop it and take its folder.
 _TRANSFERABLE = frozenset({"idle", "stopped", "interrupted", "failed"})
 #: The most changed files the Start box lists for one repository.

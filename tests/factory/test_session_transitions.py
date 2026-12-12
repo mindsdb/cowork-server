@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 from cowork.factory import contract
 from cowork.factory.ask_records import AskKind
-from cowork.factory.events import FactoryEvent, HarnessPick
+from cowork.factory.events import FactoryEvent
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.session_state import (
     _GROUPS, _LAUNCH_FAILURE_REASONS, SessionProjection, SessionState, reduce_session,
@@ -278,13 +278,344 @@ RESET = datetime(2026, 12, 1, 15, tzinfo=UTC)
 
 
 def codex_tab_agent():
-    # A hosted Codex row is supplied by its adapter once those launches exist.
-    agent = Agent()
+    agent = Agent("codex_tab", mode=None)
     agent.working()
-    pick = HarnessPick(harness="codex_tab", mode="manual")
-    agent.row = agent.row.model_copy(update={"harness": "codex_tab", "pick": pick})
-    agent.harness = "codex_tab"
     return agent
+
+
+def test_codex_working_launch_accepts_the_first_id_once_and_never_downgrades_hooks_to_telemetry():
+    agent = Agent("codex_tab", mode=None)
+    waiting = agent.apply("session.trust_pending", "sidecar")
+    assert (waiting.state, waiting.group, waiting.action_code) == ("waiting_on_trust", "needs_you", "open_terminal")
+    telemetry = agent.apply("session.started", "otel", harness_id="thread")
+    assert (telemetry.state, telemetry.watch_level, telemetry.watch_cause) == ("working", "telemetry", "no_hooks")
+    assert telemetry.watch_codes == ["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
+    assert telemetry.watch_action_code == "open_terminal"
+    watched = agent.working(harness_id="thread")
+    assert (watched.watch_level, watched.watch_codes, watched.harness_session_id, watched.conversation_count) == (
+        "full", [], "thread", 1,
+    )
+    assert agent.apply("session.started", "otel", harness_id="thread") is watched
+    assert agent.apply("session.started", "otel", harness_id="other") is watched
+    next_conversation = agent.apply("conversation.started", harness_id="second", opened_by="startup")
+    assert (next_conversation.harness_session_id, next_conversation.conversation_count) == ("second", 2)
+
+
+def test_setup_stays_at_the_trust_prompt_until_start_again():
+    agent = Agent("codex_tab", mode=None)
+    agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual", trust_step=True)
+    pending = agent.apply("session.trust_pending", "sidecar")
+    assert pending.watch_level == "none" and "cost_unavailable" in pending.watch_codes
+    assert agent.apply("session.started", "otel", harness_id="setup") is pending
+    assert agent.working(harness_id="setup") is pending
+    assert agent.apply("session.ended", "launcher", reason="process_exit").state == "stopped"
+    agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual", relaunch="start_again")
+    first = agent.working(harness_id="working")
+    assert (first.state, first.conversation_count, first.harness_session_id) == ("working", 1, "working")
+
+
+@pytest.mark.parametrize(("kind", "fields", "state"), [
+    ("model_request.observed", {"phase": "completed"}, "working"),
+    ("tool.used", {}, "working"),
+    ("turn.started", {"turn_index": 2, "opened_by": "user"}, "working"),
+    ("turn.ended", {"turn_index": 1, "reason": "stop"}, "idle"),
+    ("turn.ended", {"turn_index": 1, "reason": "interrupt"}, "idle"),
+])
+def test_codex_retry_notice_lasts_until_the_next_observed_result_or_turn(kind, fields, state):
+    agent = codex_tab_agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    row = agent.apply("model_request.observed", phase="failed", harness_id="thread")
+    assert (row.state, row.line_code) == ("working", "model_request_failed")
+    row = agent.apply("model_request.observed", phase="started", harness_id="thread", at=START + timedelta(hours=1))
+    assert row.line_code == "model_request_failed"
+    row = agent.apply("model_request.observed", phase="completed", harness_id="thread", thread_id="child")
+    assert row.line_code == "model_request_failed"
+    row = agent.apply(kind, **fields)
+    assert (row.state, row.line_code) == (state, state)
+
+
+#: A Codex conversation's own thread, and a subagent's thread inside it.
+THREAD, CHILD = "thread", "child"
+
+
+def codex_turn():
+    """A Codex tab with hooks, inside its first turn on ``THREAD``."""
+    agent = Agent("codex_tab", mode=None)
+    agent.working(harness_id=THREAD)
+    agent.apply("turn.started", harness_id=THREAD, turn_index=1, opened_by="user")
+    return agent
+
+
+@pytest.mark.parametrize(("kind", "fields"), [
+    ("model_request.observed", {"phase": "failed", "kind": "sampling", "thread_id": CHILD}),
+    ("model_request.observed", {"phase": "started", "kind": "sampling", "thread_id": THREAD}),
+    ("model_request.observed", {"phase": "completed", "kind": "sampling", "thread_id": THREAD}),
+    ("tool.requested", {"tool_name": "request_user_input", "tool_use_id": "call"}),
+    ("compacted", {"trigger": "auto"}),
+    ("subagent.started", {"agent_id": CHILD}),
+])
+def test_codex_retry_notice_needs_a_failed_request_on_the_conversations_own_thread(kind, fields):
+    """Only a failed request of the conversation's own thread says Codex may retry. A subagent's failure, a
+    request that starts or completes, a question the agent asks, a compaction, and a subagent's start leave the
+    Working row's line as it was."""
+    agent = codex_turn()
+    row = agent.apply(kind, harness_id=THREAD, **fields)
+    assert (row.state, row.line_code) == ("working", "working")
+    row = agent.apply("model_request.observed", harness_id=THREAD, phase="failed", kind="sampling", thread_id=THREAD)
+    assert (row.state, row.line_code) == ("working", "model_request_failed")
+
+
+@pytest.mark.parametrize(("kind", "fields"), [
+    ("model_request.observed", {"phase": "failed", "kind": "sampling", "thread_id": THREAD}),
+    ("model_request.observed", {"phase": "completed", "kind": "sampling", "thread_id": CHILD}),
+    ("tool.requested", {"tool_name": "request_user_input", "tool_use_id": "call"}),
+    ("compacted", {"trigger": "auto"}),
+    ("subagent.started", {"agent_id": CHILD}),
+])
+def test_codex_retry_notice_stays_through_what_shows_no_result(kind, fields):
+    """Another failure, a subagent's completed request, a question the agent asks, a compaction, and a subagent's
+    start show no result of the failed request, so the notice stays (a completed request, PostToolUse, Stop or
+    prompt clears it, as ``test_codex_retry_notice_lasts_until_the_next_observed_result_or_turn`` checks)."""
+    agent = codex_turn()
+    agent.apply("model_request.observed", harness_id=THREAD, phase="failed", kind="sampling", thread_id=THREAD)
+    row = agent.apply(kind, harness_id=THREAD, **fields)
+    assert (row.state, row.line_code) == ("working", "model_request_failed")
+
+
+@pytest.mark.parametrize(("fields", "state", "line"), [
+    ({"phase": "started", "kind": "sampling", "thread_id": THREAD}, "working", "working"),
+    ({"phase": "failed", "kind": "sampling", "thread_id": THREAD}, "working", "model_request_failed"),
+    ({"phase": "started", "kind": "foreground_compaction", "thread_id": THREAD}, "idle", "idle"),
+    ({"phase": "completed", "kind": "foreground_compaction", "thread_id": THREAD}, "idle", "idle"),
+    ({"phase": "failed", "kind": "foreground_compaction", "thread_id": THREAD}, "idle", "idle"),
+    ({"phase": "started", "kind": "sampling", "thread_id": CHILD}, "idle", "idle"),
+])
+def test_only_a_sampling_request_on_the_conversations_thread_wakes_an_idle_codex_tab(fields, state, line):
+    """Codex sends no Stop after a request outside a turn, so only a sampling request of the conversation's own
+    thread, which a turn makes, moves an Idle row to Working."""
+    agent = codex_turn()
+    idle = agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="stop")
+    row = agent.apply("model_request.observed", harness_id=THREAD, **fields)
+    assert (row.state, row.line_code) == (state, line)
+    if state == "idle":
+        assert row.state_since == idle.state_since
+
+
+def test_a_compact_in_an_idle_codex_tab_leaves_it_idle():
+    """The events Codex 0.173.0's hooks for a ``/compact`` after a finished turn map to, in the order it sent
+    them (ENG-4503's a06 and a07 recordings): PreCompact, a foreground compaction request on the conversation's
+    own thread, and nothing more until SessionEnd. No Stop follows, so the row stays Idle throughout."""
+    agent = codex_turn()
+    for fields in ({"phase": "started"}, {"phase": "completed"}):
+        agent.apply("model_request.observed", harness_id=THREAD, kind="sampling", thread_id=THREAD, **fields)
+    idle = agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="stop")
+    assert idle.state == "idle"
+    for kind, fields in [
+        ("compacted", {"trigger": "manual"}),
+        ("model_request.observed", {"phase": "started", "kind": "foreground_compaction", "thread_id": THREAD}),
+        ("model_request.observed", {"phase": "completed", "kind": "foreground_compaction", "thread_id": THREAD}),
+    ]:
+        row = agent.apply(kind, harness_id=THREAD, **fields)
+        assert (row.state, row.line_code, row.state_since, row.conversation_count) == ("idle", "idle", idle.state_since, 1)
+
+
+def relaunched_codex_tab(relaunch):
+    """A Codex tab whose finished turn left it Idle on ``THREAD``, relaunched: a restore after Cowork quit runs
+    ``codex resume <id>``, and Start again starts Codex with the go's start line."""
+    agent = codex_turn()
+    agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="stop")
+    row = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual", relaunch=relaunch)
+    assert (row.state, row.watch_level, row.awaiting_relaunch_start) == ("starting", "none", relaunch != "start_again")
+    return agent
+
+
+@pytest.mark.parametrize(("relaunch", "state", "watch"), [
+    # Must hold: the resumed conversation's telemetry start says the tab sits at its prompt.
+    ("restore", "idle", ("none", None)),
+    # Must stay free: a fresh start's telemetry with no hook still directs the user to trust the hooks.
+    ("start_again", "working", ("telemetry", "no_hooks")),
+])
+def test_a_restored_codex_tab_reads_idle_at_its_telemetry_start_with_no_hooks_direction(relaunch, state, watch):
+    """The D6 live checks q3-b and q3-c (Codex 0.173.0): ``codex resume <id>`` sends ``codex.conversation_starts``
+    about 1.4 seconds after it starts, and runs no hook, SessionStart included, until the user's first prompt.
+    Desktop main resumes only while Codex trusts Cowork's hooks, so the restored row takes the conversation and
+    reads Idle with no ``no_hooks`` cause, and the first hook, the SessionStart at that prompt, moves it to
+    ``full``."""
+    agent = relaunched_codex_tab(relaunch)
+    row = agent.apply("session.started", "otel", harness_id=THREAD)
+    assert (row.state, (row.watch_level, row.watch_cause), row.harness_session_id, row.conversation_count) == (
+        state, watch, THREAD, 1,
+    )
+    hooked = agent.working(harness_id=THREAD)
+    assert (hooked.state, hooked.watch_level, hooked.watch_cause, hooked.conversation_count) == (state, "full", None, 1)
+
+
+def test_a_compact_before_a_restored_codex_tabs_first_prompt_opens_no_work():
+    """A restored tab reads Starting until its first hook, and a ``/compact`` typed there before any prompt sends
+    PreCompact and its compaction requests on the conversation's own thread, and no Stop after them, as the a06
+    and a07 recordings show after a turn. None of them opens work; the turn's first sampling request does."""
+    agent = relaunched_codex_tab("restore")
+    for kind, fields in [
+        ("compacted", {"trigger": "manual"}),
+        ("model_request.observed", {"phase": "started", "kind": "foreground_compaction", "thread_id": THREAD}),
+        ("model_request.observed", {"phase": "completed", "kind": "foreground_compaction", "thread_id": THREAD}),
+    ]:
+        row = agent.apply(kind, harness_id=THREAD, **fields)
+        assert (row.state, row.watch_level) == ("starting", "full")
+    row = agent.apply("model_request.observed", harness_id=THREAD, phase="started", kind="sampling", thread_id=THREAD)
+    assert row.state == "working"
+
+
+#: The launcher's ``adapter.degraded`` that the spawn of a trust step in place of a resume stores.
+TRUST_STEP_IN_PLACE = {"reason": "trust_step"}
+
+
+@pytest.mark.parametrize("waited", [False, True])
+def test_a_trust_step_in_place_of_a_restores_resume_ignores_hooks_and_its_exit_leaves_the_agent_stopped(waited):
+    """Desktop main runs Codex's trust step in place of a restore's ``codex resume`` while Codex doesn't trust
+    Cowork's hooks, and only its spawn says so. The row takes ``trust_step`` from the launcher's event, so a hook or
+    telemetry changes nothing, its exit leaves the agent Stopped with Resume, and the Start again that resumes it
+    reads Idle at the conversation's telemetry start, as a restore does."""
+    agent = relaunched_codex_tab("restore")
+    row = agent.apply("adapter.degraded", "launcher", **TRUST_STEP_IN_PLACE)
+    assert (row.state, row.trust_step, row.watch_level) == ("starting", True, "none")
+    if waited:
+        row = agent.apply("session.trust_pending", "sidecar")
+        assert (row.state, row.action_code) == ("waiting_on_trust", "open_terminal")
+    for kind, source, fields in [
+        ("session.started", "otel", {}), ("session.started", "hook", {"cwd": "/work"}),
+        ("model_request.observed", "hook", {"phase": "started", "kind": "sampling", "thread_id": THREAD}),
+        ("turn.started", "hook", {"turn_index": 2, "opened_by": "user"}),
+    ]:
+        assert agent.apply(kind, source, harness_id=THREAD, **fields) is row
+    stopped = agent.apply("session.ended", "launcher", reason="process_exit")
+    assert (stopped.state, stopped.group, stopped.line_code, stopped.action_code) == (
+        "stopped", "stopped", "stopped", "resume",
+    )
+    start = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
+                        relaunch="resume")
+    assert (start.state, start.trust_step, start.restoring, start.awaiting_relaunch_start) == (
+        "starting", False, True, True,
+    )
+    row = agent.apply("session.started", "otel", harness_id=THREAD)
+    assert (row.state, row.watch_level, row.harness_session_id, row.conversation_count) == ("idle", "none", THREAD, 1)
+
+
+@pytest.mark.parametrize(("degraded", "state"), [
+    # Must stay free: a restore with no trust step, and the launcher's other reason, still end Done.
+    (None, "done"),
+    ({"reason": "sideload_flags"}, "done"),
+    # Must hold.
+    (TRUST_STEP_IN_PLACE, "stopped"),
+])
+def test_only_the_launchers_trust_step_event_makes_a_restores_exit_a_stop(degraded, state):
+    agent = relaunched_codex_tab("restore")
+    if degraded is not None:
+        agent.apply("adapter.degraded", "launcher", **degraded)
+    assert agent.apply("session.ended", "launcher", reason="process_exit").state == state
+
+
+def test_a_trust_step_in_place_of_a_stopped_agents_resume_keeps_it_stopped():
+    """A Resume of a Stopped agent keeps the row Stopped, the trust step desktop main runs in its place included,
+    so its exit has nothing to change. The Start again after it brings the agent back as a restore does, since
+    no agent ran in the trust step."""
+    agent = codex_turn()
+    assert agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="stop").state == "idle"
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
+    resumed = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
+                          relaunch="resume")
+    assert (resumed.state, resumed.action_code) == ("stopped", "resume")
+    row = agent.apply("adapter.degraded", "launcher", **TRUST_STEP_IN_PLACE)
+    assert (row.state, row.trust_step) == ("stopped", True)
+    assert agent.apply("session.trust_pending", "sidecar") is row
+    start = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
+                        relaunch="resume")
+    assert (start.state, start.restoring) == ("starting", True)
+    assert agent.apply("session.started", "otel", harness_id=THREAD).state == "idle"
+
+
+@pytest.mark.parametrize(("fields", "state"), [
+    ({"phase": "completed", "kind": "sampling", "thread_id": THREAD}, "working"),
+    ({"phase": "failed", "kind": "sampling", "thread_id": THREAD}, "limit_reached"),
+    ({"phase": "started", "kind": "sampling", "thread_id": THREAD}, "limit_reached"),
+    ({"phase": "completed", "kind": "foreground_compaction", "thread_id": THREAD}, "limit_reached"),
+    ({"phase": "completed", "kind": "sampling", "thread_id": CHILD}, "limit_reached"),
+])
+def test_a_completed_sampling_request_ends_a_codex_tabs_usage_limit(fields, state):
+    """A completed sampling request of the conversation's own thread shows the limit has passed, as
+    ``limit.resumed`` does. A failed or started request, a compaction, and a subagent's completed request show no
+    such thing."""
+    agent = codex_turn()
+    agent.apply("limit.reached", harness_id=THREAD, resets_at=RESET.isoformat())
+    row = agent.apply("model_request.observed", harness_id=THREAD, **fields)
+    if state == "working":
+        assert (row.state, row.line_code, row.line_args.until) == ("working", "working", None)
+    else:
+        assert (row.state, row.line_code, row.line_args.until) == ("limit_reached", "limit_reached", RESET)
+
+
+def test_codex_limit_can_gain_its_reset_and_an_out_of_credit_failure_stays_failed():
+    agent = codex_tab_agent()
+    assert agent.apply("limit.reached").line_args.until is None
+    assert agent.apply("limit.reached", resets_at=RESET.isoformat()).line_args.until == RESET
+    assert agent.apply("failed", reason="spend_cap").state == "failed"
+    assert agent.apply("model_request.observed", phase="completed", kind="sampling").state == "failed"
+
+
+@pytest.mark.parametrize(("start", "state", "watch"), [
+    ("telemetry", "working", ("telemetry", "no_hooks")),
+    ("hooks", "working", ("none", "sidecar_restarted")),
+    ("trust_pending", "waiting_on_trust", ("none", "sidecar_restarted")),
+    ("launch", "starting", ("none", "sidecar_restarted")),
+])
+def test_a_sidecar_restart_keeps_a_codex_tabs_state_and_only_a_telemetry_tab_its_watch(start, state, watch):
+    """A telemetry-level tab keeps its level, its cause and its /hooks direction, since Codex sends a
+    conversation's telemetry start only once and its hooks still don't reach Cowork. A tab with hooks reads
+    ``none`` until its next hook, and a tab that reaches ``none`` before its first event stays where it was."""
+    agent = Agent("codex_tab", mode=None)
+    if start == "telemetry":
+        agent.apply("session.started", "otel", harness_id=THREAD)
+    elif start == "hooks":
+        agent.working(harness_id=THREAD)
+    elif start == "trust_pending":
+        agent.apply("session.trust_pending", "sidecar")
+    row = agent.apply("adapter.degraded", "sidecar", reason="sidecar_restarted", watch_level="none",
+                      gap=[START.isoformat(), (START + timedelta(minutes=1)).isoformat()])
+    assert (row.state, (row.watch_level, row.watch_cause)) == (state, watch)
+    if start == "telemetry":
+        assert (row.watch_action_code, row.watch_codes) == (
+            "open_terminal", ["asks_in_terminal", "chat_unavailable", "cost_unavailable"],
+        )
+    if start == "trust_pending":
+        assert (row.group, row.line_code, row.action_code) == ("needs_you", "waiting_on_trust", "open_terminal")
+    row = agent.working(harness_id=THREAD)
+    assert (row.state, row.watch_level, row.watch_cause) == ("working", "full", None)
+
+
+@pytest.mark.parametrize("watch", ["none", "telemetry", "full"])
+def test_codex_explicit_end_owns_the_line_through_hook_and_process_exit(watch):
+    agent = Agent("codex_tab", mode=None)
+    if watch == "none":
+        agent.apply("session.trust_pending", "sidecar")
+    else:
+        agent.apply("session.started", "otel" if watch == "telemetry" else "hook", harness_id="thread")
+    assert agent.row.watch_level == watch
+    row = agent.apply("session.ended", "launcher", reason="end_agent")
+    assert (row.state, row.group, row.line_code) == ("done", "ended", "ended_by_user")
+    assert agent.apply("session.ended", reason="exit") is row
+    assert agent.apply("failed", "launcher", reason="process_exit", exit_code=1) is row
+
+
+def test_codex_error_exit_after_an_early_hook_end_or_before_the_first_event():
+    agent = Agent("codex_tab", mode=None)
+    agent.apply("session.trust_pending", "sidecar")
+    row = agent.apply("failed", "launcher", reason="process_exit", exit_code=1)
+    assert (row.line_code, row.line_args.exit_code, row.action_code) == ("failed_exit", 1, "open_terminal")
+    agent = codex_tab_agent()
+    assert agent.apply("session.ended", reason="exit").state == "done"
+    row = agent.apply("failed", "launcher", reason="process_exit", exit_code=2)
+    assert (row.state, row.line_code, row.line_args.exit_code) == ("failed", "failed_exit", 2)
 
 
 @pytest.mark.parametrize("resets_at", [RESET, None])
@@ -305,6 +636,27 @@ def test_a_codex_tab_limit_holds_a_stop_until_it_resumes():
     assert (row.state, row.line_code, row.stop_attempt.phase) == ("limit_reached", "stop_pending_limit", "pending_limit")
     row = agent.apply("limit.resumed", "hook")
     assert (row.state, row.stop_attempt.phase, row.line_args.until) == ("working", "ready", None)
+
+
+@pytest.mark.parametrize(("fields", "phase"), [
+    ({"phase": "completed", "kind": "sampling", "thread_id": "thread"}, "ready"),
+    # Must stay free: none of these shows the limit has passed, so the key stays held.
+    ({"phase": "failed", "kind": "sampling", "thread_id": "thread"}, "pending_limit"),
+    ({"phase": "started", "kind": "sampling", "thread_id": "thread"}, "pending_limit"),
+    ({"phase": "completed", "kind": "foreground_compaction", "thread_id": "thread"}, "pending_limit"),
+    ({"phase": "completed", "kind": "sampling", "thread_id": "child"}, "pending_limit"),
+])
+def test_a_completed_sampling_request_releases_the_stop_a_codex_tabs_limit_held(fields, phase):
+    """The request that ends the limit (``session_state._codex_model_request``) releases the stop key the limit
+    held, as ``limit.resumed`` does."""
+    agent = Agent("codex_tab", mode=None)
+    agent.working(harness_id="thread")
+    agent.apply("turn.started", harness_id="thread", turn_index=1, opened_by="user")
+    agent.apply("limit.reached", harness_id="thread", resets_at=RESET.isoformat())
+    row = agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    assert (row.line_code, row.stop_attempt.phase) == ("stop_pending_limit", "pending_limit")
+    row = agent.apply("model_request.observed", harness_id="thread", **fields)
+    assert (row.state, row.stop_attempt.phase) == ("working" if phase == "ready" else "limit_reached", phase)
 
 
 @pytest.mark.parametrize("resets_at", [RESET, None])

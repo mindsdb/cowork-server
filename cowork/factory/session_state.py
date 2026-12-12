@@ -22,6 +22,7 @@ from cowork.factory.events import (
     ENGINE_INTERRUPTION_REASONS,
     PERMISSION_MODE_PATTERN,
     STREAM_SOURCES,
+    TRUST_STEP_REASON,
     HarnessPick,
     SessionLaunchingData,
 )
@@ -36,7 +37,7 @@ StateGroup = Literal["needs_you", "working", "idle", "stopped", "ended"]
 #: The harnesses a launch makes an agent row for: ``_launch`` refuses the rest,
 #: so the Agents list's harness filter covers every row.
 AgentHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
-WatchLevel = Literal["full", "agent_list", "none"]
+WatchLevel = Literal["full", "agent_list", "telemetry", "none"]
 WatchCause = Literal[
     "trust_declined", "sidecar_restarted", "managed_hooks_only", "all_hooks_off", "agent_view_disabled", "no_hooks",
 ]
@@ -53,7 +54,7 @@ LineCode = Literal[
     "stop_pending_ask", "stop_pending_limit", "stopped_then_sent", "stop_codex_unconfirmed",
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
     "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
-    "chat_deleted", "turn_cut",
+    "chat_deleted", "turn_cut", "model_request_failed", "ended_by_user",
 ]
 
 _GROUPS: dict[SessionState, StateGroup] = {
@@ -127,11 +128,20 @@ class SessionRow(BaseModel):
     #: ``X-Cowork-Launch-Seq`` when desktop main holds no tab of the agent,
     #: as after a restart.
     launch_seq: int | None = None
-    #: The latest launch opened a Codex tab's trust step. Its process's exit
-    #: leaves the agent Stopped for the user's Start again, never Failed or
-    #: Done, and that Start again names ``launch_seq``. A Start again that no
-    #: process registered on also leaves Start again open, which only the
-    #: snapshot's ``schemas.SnapshotSessionRow.owes_start_line`` says.
+    #: The latest launch's process runs a Codex tab's trust step: the launch
+    #: opened it, or desktop main opened it in place of the process the launch
+    #: asked for, which the launcher's ``adapter.degraded`` with reason
+    #: ``events.TRUST_STEP_REASON`` says. The row ignores the process's hooks
+    #: and telemetry, and its own exit leaves the agent Stopped for the user's
+    #: Start again, never Failed or Done; a quit leaves the row as it was, for
+    #: the next start's restore. After a launch that opened the trust step, or
+    #: a Start again whose process ran it in place, that Start again sends the
+    #: go's start line on ``launch_seq``, and the snapshot's
+    #: ``schemas.SnapshotSessionRow.owes_start_line`` says so, as it does for a
+    #: Start again that no process registered on. After one in place of a
+    #: restore's, Resume's or Reopen's ``codex resume``, ``owes_start_line`` is
+    #: false, and Start again resumes the agent's conversation with intent
+    #: ``resume`` on ``launch_seq``.
     trust_step: bool = False
     state: SessionState
     state_since: AwareDatetime
@@ -160,7 +170,7 @@ class SessionRow(BaseModel):
     def watch_codes(self) -> list[WatchCode]:
         if self.harness in HOSTED_HARNESSES and self.watch_level != "full":
             codes: list[WatchCode] = ["asks_in_terminal", "chat_unavailable"]
-            if self.watch_level == "none":
+            if self.watch_level in {"none", "telemetry"}:
                 codes.append("cost_unavailable")
             return codes
         return []
@@ -317,7 +327,9 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     # start line, as a first launch does, and a relaunch of the trust step
     # opens the trust step again, so neither carries the earlier state.
     fresh = launch.relaunch == "start_again" or launch.trust_step
-    stopped = previous is not None and previous.state == "stopped" and not fresh
+    # A trust step's exit leaves the row Stopped, though no agent ran in its
+    # process, so the relaunch after it brings the agent back as a restore does.
+    stopped = previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
@@ -477,13 +489,15 @@ def _failed(row: SessionProjection, event: FactoryEventRow, *, in_hook: bool | N
     """``in_hook`` says whether a hook reported the failure, by default when ``event`` is a hook's."""
     exit_code = event.data.get("exit_code")
     line: LineCode = "failed_exit" if type(exit_code) is int else "failed"
-    if row.state == "waiting_on_trust":
+    if row.state == "waiting_on_trust" and row.harness != "codex_tab":
         line = "trust_not_accepted"
     elif row.state == "waiting_on_approval":
         line = "managed_settings_rejected"
     action: ActionCode | None = None
     if row.harness == "claude_code":
         action = "open_terminal" if row.state in _STARTING else "resume"
+    elif row.harness == "codex_tab" and row.state in _STARTING:
+        action = "open_terminal"
     args = LineArguments(exit_code=exit_code if type(exit_code) is int else None)
     in_hook = event.source == "hook" if in_hook is None else in_hook
     row = row.model_copy(update={"blocking_asks": {}, "failed_in_hook": in_hook})
@@ -534,6 +548,56 @@ def _conversation(row: SessionProjection, event: FactoryEventRow, *, first: bool
         "conversation_count": row.conversation_count + 1, "harness_session_id": conversation, "turn_index": None, "engine_turn_id": None,
         "awaiting_relaunch_start": False, "conversation_had_turn": False,
     }), event)
+
+
+def _session_started(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    row = _conversation(row, event, first=True)
+    if row.restoring or row.state == "interrupted":
+        limit = row.restoring_limit
+        row = row.model_copy(update={"restoring": False, "restoring_limit": None})
+        if limit is not None:
+            return _transition(row, "limit_reached", "limit_reached", event.at, args=limit)
+        return _transition(row, "idle", "idle", event.at)
+    if row.state in _STARTING:
+        return _transition(row, "working", "working", event.at)
+    return row
+
+
+def _limit_resumed(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """A usage limit has passed: the agent goes on, or waits on an ask it opened before the limit."""
+    if row.blocking_asks:
+        return _transition(row, "needs_you", "needs_you", event.at)
+    return _transition(row, "working", "working", event.at)
+
+
+def _codex_model_request(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """A Codex tab's model request, as its Pre and PostModelRequest hooks observe it.
+
+    Only the conversation's own thread speaks for the row; a subagent's
+    requests run on a thread of their own. Only a ``sampling`` request opens
+    work at Idle or in a start state, or ends a usage limit. A ``/compact``
+    sends its compaction requests and no Stop after them, so a compaction
+    leaves the row as it was, a restored tab's Starting included, where
+    ``codex resume`` runs no hook before the user's first action. A
+    completed sampling request at LimitReached shows that the limit has
+    passed, as ``limit.resumed`` does. A failed request keeps a Working row
+    Working with the line that Codex may retry, until a completed one.
+    """
+    data = event.data
+    if data.get("thread_id") not in (None, event.harness_session_id):
+        return row
+    sampling = data.get("kind") == "sampling"
+    if row.state == "limit_reached":
+        return _limit_resumed(row, event) if sampling and data.get("phase") == "completed" else row
+    if sampling and (row.state in _STARTING or row.state == "idle"):
+        row = _transition(row, "working", "working", event.at)
+    if row.state != "working":
+        return row
+    if data.get("phase") == "failed":
+        return _transition(row, "working", "model_request_failed", event.at)
+    if data.get("phase") == "completed" and row.line_code == "model_request_failed":
+        return _transition(row, "working", "working", event.at)
+    return row
 
 
 def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
@@ -634,10 +698,12 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
     claude = row.harness == "claude_code"
     harness_source = STREAM_SOURCES.get(row.harness, "hook")
     fallback = claude and source == "agent_view"
+    codex_telemetry = row.harness == "codex_tab" and source == "otel"
     if source in {"engine", "hook", "agent_view", "anton_stream"} and source != harness_source and not fallback:
         return row
     first_after_relaunch = row.awaiting_relaunch_start and kind == "session.started"
-    if (source in {harness_source, "agent_view"} and kind != "conversation.started" and not first_after_relaunch
+    if ((source in {harness_source, "agent_view"} or codex_telemetry)
+            and kind != "conversation.started" and not first_after_relaunch
             and row.harness_session_id and event.harness_session_id
             and row.harness_session_id != event.harness_session_id):
         return row
@@ -657,6 +723,14 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
 def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bool,
                    harness_source: str, fallback: bool) -> SessionProjection:
     kind, source, data = event.kind, event.source, event.data
+    codex_tab = row.harness == "codex_tab"
+    if codex_tab and row.trust_step and source in {"hook", "otel"}:
+        # The setup process carries no task. Only Start again launches the agent.
+        return row
+    if codex_tab and kind == "adapter.degraded" and source == "launcher" and data.get("reason") == TRUST_STEP_REASON:
+        # Desktop main runs the trust step in place of this launch's ``codex resume``, as only its spawn says. The
+        # row keeps its state until the trust watcher's ``session.trust_pending`` or the process's exit.
+        return row.model_copy(update={"trust_step": True})
     if row.harness == "anton" and source == "anton_stream" and kind == "session.ended" and data.get("reason") == CHAT_DELETED_REASON:
         if row.line_code == "chat_deleted":
             return row
@@ -672,11 +746,42 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return _transition(row.model_copy(update={"blocking_asks": {}}), "done", line, event.at)
     # The CLI can send its final hook before the desktop observes the process
     # result. That receipt still reports a failed exit or an interrupted turn.
-    hosted_process_result = claude and source == "launcher" and (
+    hosted_process_result = row.harness in HOSTED_HARNESSES and source == "launcher" and (
         kind == "interrupted" or (kind == "failed" and data.get("reason") == "process_exit")
     )
-    if row.state == "done" and not hosted_process_result:
+    if row.state == "done" and (row.line_code == "ended_by_user" or not hosted_process_result):
         return row
+    if codex_tab and kind == "adapter.degraded" and source == "sidecar" and data.get("reason") == "sidecar_restarted":
+        if row.watch_level == "telemetry":
+            # Its hooks still don't reach Cowork, which the restart doesn't change, and Codex sends a
+            # conversation's telemetry start only once, so nothing would bring back the row's telemetry level and
+            # its /hooks direction. The event's gap is still recorded (``measurement_timing.observe_event``).
+            return _activity(row, event)
+        return _activity(row.model_copy(update={
+            "watch_level": "none", "watch_cause": "sidecar_restarted", "seen_hook": False,
+        }), event)
+    if (codex_tab and kind == "session.trust_pending" and source == "sidecar"
+            and row.state == "starting" and row.watch_level == "none"):
+        return _transition(row, "waiting_on_trust", "waiting_on_trust", event.at, action="open_terminal")
+    if codex_tab and kind == "session.started" and source == "otel":
+        if not event.harness_session_id or row.seen_hook or row.state in INACTIVE_SESSION_STATES:
+            return row
+        if not row.awaiting_relaunch_start:
+            row = row.model_copy(update={"watch_level": "telemetry", "watch_cause": "no_hooks"})
+        # A restore, Resume or Reopen runs ``codex resume``, which sends the conversation's telemetry start at once
+        # and runs no hook, SessionStart included, until the user's first prompt. Desktop main resumes only while
+        # Codex trusts Cowork's hooks, so the row takes the conversation as a resumed SessionStart would, a restored
+        # row reads Idle, and the watch level stays ``none`` until the first hook moves it to ``full``.
+        # SessionStart and telemetry share one conversation, in either arrival order.
+        return _session_started(row, event)
+    if codex_tab and source == "hook" and kind in {"model_request.observed", "tool.requested", "session.ended"}:
+        row = _activity(row.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True}), event)
+        if kind == "model_request.observed":
+            return _codex_model_request(row, event)
+        if kind == "tool.requested":
+            if row.state in _STARTING or row.state == "idle":
+                return _transition(row, "working", "working", event.at)
+            return row
     if kind == "adapter.degraded" and claude and source in {"agent_view", "sidecar", "launcher", "otel"}:
         return _degraded(row, event)
     if kind == "session.trust_pending" and fallback and row.state in _STARTING and not row.seen_hook:
@@ -700,7 +805,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         if changed is not row and fallback and not row.seen_hook:
             return changed.model_copy(update={"watch_level": "agent_list"})
         return changed
-    if kind == "interrupted" and source == ("launcher" if claude else harness_source) and row.state != "failed":
+    interrupt_source = "launcher" if row.harness in HOSTED_HARNESSES else harness_source
+    if kind == "interrupted" and source == interrupt_source and row.state != "failed":
         row = row.model_copy(update={"blocking_asks": {}})
         return _transition(row, "interrupted", "interrupted", event.at, action="resume")
     if kind == "failed" and source == "hook" and data.get("reason") == "rate_limit" and row.pick.launch_mode == "own_login":
@@ -730,7 +836,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         users_end = source == "launcher" and reason == END_AGENT_REASON
         if row.state in {"failed", "interrupted"} and not users_end and not clean_exit_after_turn_failure:
             return row
-        return _transition(row.model_copy(update={"blocking_asks": {}}), "done", "done", event.at)
+        line: LineCode = "ended_by_user" if codex_tab and users_end else "done"
+        return _transition(row.model_copy(update={"blocking_asks": {}}), "done", line, event.at)
     if kind == "waiting.outside" and claude and source == "mcp" and row.state == "working":
         args = LineArguments(reason=data.get("reason"), until=data.get("until"))
         return _transition(row, "waiting_outside", "waiting_outside", event.at, args=args)
@@ -780,16 +887,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         mode = data.get("permission_mode")
         if isinstance(mode, str) and _PERMISSION_MODE.fullmatch(mode):
             row = row.model_copy(update={"permission_mode": mode})
-        row = _conversation(row, event, first=True)
-        if row.restoring or row.state == "interrupted":
-            limit = row.restoring_limit
-            row = row.model_copy(update={"restoring": False, "restoring_limit": None})
-            if limit is not None:
-                return _transition(row, "limit_reached", "limit_reached", event.at, args=limit)
-            return _transition(row, "idle", "idle", event.at)
-        if row.state in _STARTING:
-            return _transition(row, "working", "working", event.at)
-        return row
+        return _session_started(row, event)
     if kind in {"turn.started", "turn.ended"}:
         return _turn(row, event)
     if (kind == "limit.reached" and row.harness in HOSTED_HARNESSES and source == "hook"
@@ -798,15 +896,18 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return _failed(row, event)
         # A Codex tab always runs on the user's own sign-in, so its limit is a wait like Claude's own login.
         own_sign_in = row.harness == "codex_tab" or row.pick.launch_mode == "own_login"
-        if own_sign_in and row.state == "working" and not row.blocking_asks:
+        if codex_tab and row.state == "limit_reached" and row.line_args.until is None and data.get("resets_at"):
+            return row.model_copy(update={"line_args": LineArguments(until=data["resets_at"])})
+        can_wait = row.state == "working" or (codex_tab and (row.state == "idle" or row.state in _STARTING))
+        if own_sign_in and can_wait and not row.blocking_asks:
             args = LineArguments(until=data.get("resets_at"))
             return _transition(row, "limit_reached", "limit_reached", event.at, args=args)
     if kind == "limit.resumed" and source == "hook" and row.state == "limit_reached":
-        if row.blocking_asks:
-            return _transition(row, "needs_you", "needs_you", event.at)
+        return _limit_resumed(row, event)
+    if (kind == "tool.used" and source == harness_source
+            and (row.state == "idle" or row.state in _STARTING or row.line_code == "model_request_failed")):
         return _transition(row, "working", "working", event.at)
-    if kind == "tool.used" and source == harness_source and (row.state == "idle" or row.state in _STARTING):
-        return _transition(row, "working", "working", event.at)
-    if row.state in _STARTING and source == "hook" and kind in _HOOK_ACTIVITY:
+    # A Codex compaction opens no work: a /compact typed in a restored tab before any prompt sends no Stop after it.
+    if row.state in _STARTING and source == "hook" and kind in _HOOK_ACTIVITY and not (codex_tab and kind == "compacted"):
         return _transition(row, "working", "working", event.at)
     return row
