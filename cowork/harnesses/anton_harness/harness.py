@@ -1579,6 +1579,15 @@ class AntonHarness:
             yield SkillCreated(draft)
         if turn_history is not None:
             yield turn_history
+        # Last, once everything the person waits for is out: a rename the
+        # agent made shows on the artifact's shared link too.
+        from cowork.services.artifact_rename import sync_turn_link_titles
+
+        await sync_turn_link_titles(
+            artifacts_base, turn_scope or _units_scope(),
+            project_id=str(conv_project_id) if conv_project_id else None,
+            tracked=set(getattr(session, "artifacts_touched", None) or ()),
+        )
 
     @staticmethod
     def _stamp_message(m) -> dict:

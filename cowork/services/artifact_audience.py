@@ -153,7 +153,7 @@ def share_notice(
     title = ""
     try:
         meta = ArtifactMetadata.parse((published_dir / "metadata.json").read_text(encoding="utf-8"))
-        title = meta.title or meta.name or ""
+        title = meta.name or meta.title or ""
     except (OSError, ValueError):
         pass
     title = " ".join((title or published_dir.name or published_key or "").split())

@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
     from cowork.services.artifact_access import ArtifactRule
     from cowork.services.artifact_owner_choice import Narrowing
+    from cowork.services.artifact_rename import AntonTitles
 
 logger = logging.getLogger(__name__)
 
@@ -1953,6 +1954,37 @@ def _upload_access(effective_access: dict[str, Any], *, owner_save: bool) -> dic
     return access
 
 
+def _link_title_for_publish(
+    titles: AntonTitles, publish_target: Path, published_dir: Path, published_key: str, artifacts_base: Path, publish_url: str,
+) -> tuple[Path | None, str | None]:
+    """(artifact root, link title) to send with this publish; (None, None)
+    when no title goes out. The title is optional: a failed lookup never
+    fails the publish."""
+    from cowork.services.artifact_rename import artifact_link_title, artifact_root
+
+    if not titles.publish_takes_title or not is_mindshub_publish_url(publish_url):
+        return None, None
+    try:
+        root = artifact_root(publish_target, artifacts_base)
+        if root is None:
+            return None, None
+        return root, artifact_link_title(root, published_dir, published_key, artifacts_base)
+    except Exception:
+        logger.warning("Could not read the artifact's link title", exc_info=True)
+        return None, None
+
+
+def _send_link_title(titles: AntonTitles, report_id: str, title: str, **kwargs) -> None:
+    """Best effort: the next rename, turn end or publish retries a failure."""
+    if titles.set_title is None:
+        return
+    try:
+        # Runs holding the publication owner and the artifact lock: bound it.
+        titles.send(report_id, title, timeout=10, **kwargs)
+    except Exception:
+        logger.warning("Could not update the link title after a publish", exc_info=True)
+
+
 def publish_artifact(
     artifact: Path,
     *,
@@ -2177,6 +2209,14 @@ def publish_artifact(
                 )
                 raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
         canonical_artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+        from cowork.services.artifact_rename import anton_titles, artifact_name, link_title
+
+        # The artifact's name, sent once and compared after the upload: a
+        # rename while a long upload runs is sent right after it.
+        titles = anton_titles()
+        title_root, sent_title = _link_title_for_publish(
+            titles, publish_target, published_dir, published_key, artifacts_base, publish_url,
+        )
         datasource_vault = None
         if is_fullstack:
             if not canonical_artifact_key:
@@ -2291,6 +2331,7 @@ def publish_artifact(
                 md_tmp_dir.cleanup()
             raise
 
+        title_kwargs = {"title": sent_title} if titles.publish_takes_title else {}
         try:
             result = publish(
                 publish_source,
@@ -2316,6 +2357,7 @@ def publish_artifact(
                 previous_access=previous if isinstance(previous, dict) else None,
                 job_budget_s=job_budget_s,
                 on_job_accepted=on_job_accepted,
+                **title_kwargs,
             )
         except ArtifactOwnedByOtherUserError as exc:
             # Not a failure to log or wrap: the upload service holds this
@@ -2448,6 +2490,14 @@ def publish_artifact(
                 entry["publisher_origin"] = publish_url
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
+            if sent_title is not None:
+                # The page is known to be the artifact's own: re-read the name only.
+                current_title = link_title(artifact_name(title_root))
+                if current_title and current_title != sent_title:
+                    _send_link_title(
+                        titles, returned_report_id, current_title, artifact_key=canonical_artifact_key,
+                        api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify,
+                    )
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
