@@ -67,7 +67,9 @@ class SessionGetInput(ToolInput):
 
 
 class WorkItemGetInput(ToolInput):
-    work_item_id: str = Field(min_length=1, description="The work item's ID, such as wi_12.")
+    work_item_id: str = Field(
+        min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    )
 
 
 class WorkItemListInput(ToolInput):
@@ -567,8 +569,8 @@ SESSION_LIST = Tool(
 WORK_ITEM_LIST = Tool(
     name="work_item_list",
     description=(
-        "List the work items in the project you coordinate, newest first by number, each with its count of"
-        " asks still open. Read one in full with work_item_get."
+        "List the work items in the project you coordinate, newest first, each with its count of asks still"
+        " open. Read one in full with work_item_get."
     ),
     input_model=WorkItemListInput,
     allowed_agents=frozenset({"coordinator"}),

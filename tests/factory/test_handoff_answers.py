@@ -473,6 +473,7 @@ async def test_a_run_again_of_an_update_agent_updates_the_same_page(api, body, f
             **test_start_box._naming(body, page_id), "work_kind": "small_fix",
         })
         assert posted.status_code == 201, posted.text
+        item_id = posted.json()["id"]
         first = await _launch(client, posted.json()["proposal_ask_id"])
         assert (await client.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)).status_code == 204
         ended = _only_card(factory_home)
@@ -494,12 +495,12 @@ async def test_a_run_again_of_an_update_agent_updates_the_same_page(api, body, f
         records = [read_session_record(db_uri=factory_home.db_uri, session_id=sid) for sid in (first, second)]
         assert [(record.started_by, record.update_page_id, record.attempt, record.redo_of, record.work_item_id,
                  record.work_kind, record.flow_step) for record in records] == [
-            ("library_update", page_id, 1, None, "wi_1", "small_fix", "start_work"),
-            ("library_update", page_id, 2, first, "wi_1", "small_fix", "start_work"),
+            ("library_update", page_id, 1, None, item_id, "small_fix", "start_work"),
+            ("library_update", page_id, 2, first, item_id, "small_fix", "start_work"),
         ]
         saved = library.write_page(
             db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=body["project_id"], session_id=second,
-            flow_agent="start_work", harness="claude_code", work_item_id="wi_1", kind="findings", title="Clock test",
+            flow_agent="start_work", harness="claude_code", work_item_id=item_id, kind="findings", title="Clock test",
             markdown="The clock drifts by 2 s.\n", page_id=page_id, base_version=1, summary="Add the drift",
         )
         assert (saved.page_id, saved.version) == (page_id, 2)
@@ -745,6 +746,22 @@ async def test_a_legacy_clicked_but_unused_handoff_cannot_launch_and_accepts_a_r
         await _launch(client, successor.ask_id)
 
 
+async def test_a_legacy_first_go_names_each_work_items_own_first_session(api, body, factory_home):
+    """Earlier stores recorded the first go only on the work item, with no used go on its ask. Each item's role
+    then falls back to the first session its own row records, never to another item's."""
+    db_uri = factory_home.db_uri
+    async with api as client:
+        starts = [await _start_item(client, {**body, "request_id": str(uuid4())}, "general") for _ in range(2)]
+        for item_id, _first in starts:
+            (ask_id,), = factory_home.rows(sql="SELECT ask_id FROM asks WHERE work_item_id = ? AND kind = 'next_agent'",
+                                           parameters=(item_id,))
+            _rewrite(factory_home, ask_id, go_used_at=None)
+        for item_id, first in starts:
+            item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+            with read_transaction(db_uri=db_uri) as db:
+                assert current_flow_session(session=db, item=item) == first
+
+
 async def test_ending_unsigned_start_work_offers_only_a_new_start_work_attempt(api, body, factory_home):
     async with api as client:
         item_id, first = await _start_item(client, body, "general")
@@ -883,7 +900,7 @@ async def test_review_takes_over_an_idle_hosted_build_which_must_reclaim_the_fol
         assert set(roots.repositories.values()) == {"example/parser"}
 
         with write_transaction(db_uri=factory_home.db_uri) as db:
-            db.get(FactoryWorkItemRow, int(item_id.removeprefix("wi_"))).state = "done"
+            db.get(FactoryWorkItemRow, item_id).state = "done"
         _set_state(factory_home, build, "stopped")
         _set_state(factory_home, review, "idle")
         closed = await client.post(f"{route}/reacquire", headers=WINDOW,

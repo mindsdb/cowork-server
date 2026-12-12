@@ -19,6 +19,7 @@ from cowork.factory.measurement_rollups import (
     get_work_item_rollup,
 )
 from cowork.factory.measurement_writer import flush_due_requests
+from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.records import launch_pick, read_session_record, record_request
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.factory.work_item_contracts import SourceLink, WorkItemCreate, WorkItemPatch
@@ -40,6 +41,12 @@ def _turn(index, seconds, **fields):
         idle_gap_seconds=0,
         **fields,
     )
+
+
+def _only_work_item_id(*, db_uri):
+    """An upgrade after a downgrade gives each work item a new ID, so a test reads its one item's ID back."""
+    with read_transaction(db_uri=db_uri) as session:
+        return session.scalars(sa.select(FactoryWorkItemRow.id)).one()
 
 
 def _child(name, agent_id, began, seconds):
@@ -154,6 +161,7 @@ def test_migration_preserves_interventions_from_sessions_that_already_ended(
     finally:
         engine.dispose()
     run_factory_migrations(db_uri=factory_home.db_uri)
+    item = _only_work_item_id(db_uri=factory_home.db_uri)
     with read_transaction(db_uri=factory_home.db_uri) as session:
         run = get_run_rollup(session=session, session_id="earlier-session")
         work = get_work_item_rollup(session=session, work_item_id=item)
@@ -253,17 +261,19 @@ def test_upgrade_detaches_invalid_run_and_keeps_valid_item_measurements(factory_
             config = factory_alembic_config()
             config.attributes["connection"] = db
             command.downgrade(config, "aa09f73c815b")
+            # Below the UUID keys an item's key is an integer, and each text copy of it reads wi_<id>.
+            legacy_id = f"wi_{db.exec_driver_sql('SELECT id FROM factory_work_items').scalar_one()}"
             # The earlier writer accepted the launcher's item ID without a matching membership.
             for table in ("factory_run_rollups", "factory_session_records"):
-                db.exec_driver_sql(f"UPDATE {table} SET work_item_id=? WHERE session_id='other'", (item.id,))
+                db.exec_driver_sql(f"UPDATE {table} SET work_item_id=? WHERE session_id='other'", (legacy_id,))
             db.exec_driver_sql("""
                 UPDATE factory_work_item_rollups SET working_seconds=13, usd_priced=10, took_hours=2
                 WHERE work_item_id=?
-            """, (item.id,))
+            """, (legacy_id,))
             db.exec_driver_sql("""
                 UPDATE factory_measurement_slices SET working_seconds=13, usd_priced=10, requests=2, output=6
                 WHERE scope='item' AND scope_id=?
-            """, (item.id,))
+            """, (legacy_id,))
             db.exec_driver_sql("""
                 UPDATE factory_run_rollups SET tool_calls='{"notion__private__search":1,"mcp":2,"Read":1}'
                 WHERE session_id='tab'
@@ -271,8 +281,9 @@ def test_upgrade_detaches_invalid_run_and_keeps_valid_item_measurements(factory_
     finally:
         engine.dispose()
     run_factory_migrations(db_uri=store.db_uri)
+    item_id = _only_work_item_id(db_uri=store.db_uri)
     with read_transaction(db_uri=store.db_uri) as session:
-        work = get_work_item_rollup(session=session, work_item_id=item.id)
+        work = get_work_item_rollup(session=session, work_item_id=item_id)
         assert (work.session_ids, work.usd_priced, work.working_hours, work.took_hours) == (["tab"], 5, 4 / 3600, 2)
         assert (work.slices[0].requests, work.slices[0].tokens.output, work.slices[0].working_seconds) == (1, 3, 4)
         assert get_run_rollup(session=session, session_id="other").usd_priced == 5

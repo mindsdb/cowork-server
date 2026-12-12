@@ -28,6 +28,7 @@ from cowork.factory.contract import RESTORE_MARKER_SUFFIX
 from cowork.factory.event_stream import append_event, stream_position
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WorkItemCreate, WorkItemPatch
 from cowork.factory.work_items import create_work_item, join_work_item, patch_work_item
 from cowork.factory.notifier import notifier_for
@@ -154,7 +155,7 @@ async def test_the_snapshot_answers_the_owners_work_items_at_its_seq(stream_serv
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner-1")
     db_uri = stream_server.db_uri
 
-    def setup() -> dict[str, int]:
+    def setup() -> dict[str, int | str]:
         mine = create_work_item(db_uri=db_uri, owner_user_id="owner-1", project_id=factory_work_item_project,
                                 item=WorkItemCreate(title="Fix the login test"))
         other = create_work_item(db_uri=db_uri, owner_user_id="owner-2", project_id=factory_work_item_project,
@@ -162,6 +163,10 @@ async def test_the_snapshot_answers_the_owners_work_items_at_its_seq(stream_serv
         quiet = create_work_item(db_uri=db_uri, owner_user_id="owner-1", project_id=factory_work_item_project,
                                  item=WorkItemCreate(title="Untouched"))
         quiet_created = stream_position(db_uri=db_uri).last_seq
+        # The snapshot lists the owner's work items oldest first, which a coarse clock could tie.
+        with write_path.write_transaction(db_uri=db_uri) as session:
+            for minute, item in enumerate((mine, quiet)):
+                session.get(FactoryWorkItemRow, item.id).created_at = datetime(2026, 12, 1, 0, minute, tzinfo=UTC)
         patch_work_item(db_uri=db_uri, owner_user_id="owner-1", work_item_id=mine.id, patch=WorkItemPatch(priority=1))
         user_change = stream_position(db_uri=db_uri).last_seq
         # A join, a turn and the other owner's change aren't the user's action
@@ -170,8 +175,7 @@ async def test_the_snapshot_answers_the_owners_work_items_at_its_seq(stream_serv
         append_event(db_uri=db_uri, event=_turn(prompt="working"))
         patch_work_item(db_uri=db_uri, owner_user_id="owner-2", work_item_id=other.id, patch=WorkItemPatch(priority=2))
         assert stream_position(db_uri=db_uri).last_seq > user_change
-        return {"mine": int(mine.id.removeprefix("wi_")), "quiet": int(quiet.id.removeprefix("wi_")),
-                "quiet_created": quiet_created, "user_change": user_change}
+        return {"mine": mine.id, "quiet": quiet.id, "quiet_created": quiet_created, "user_change": user_change}
 
     seen = await asyncio.to_thread(setup)
     async with stream_server.client() as client:
@@ -185,8 +189,8 @@ async def test_the_snapshot_answers_the_owners_work_items_at_its_seq(stream_serv
 
     assert before["as_of_seq"] == stream_position(db_uri=db_uri).last_seq - 1
     assert [(item["id"], item["title"], item["priority"], item["changed_seq"]) for item in before["work_items"]] == [
-        (f"wi_{seen['mine']}", "Fix the login test", 1, seen["user_change"]),
-        (f"wi_{seen['quiet']}", "Untouched", 0, seen["quiet_created"]),
+        (seen["mine"], "Fix the login test", 1, seen["user_change"]),
+        (seen["quiet"], "Untouched", 0, seen["quiet_created"]),
     ]
     assert before["work_items"][0]["session_ids"] == ["s-1"]
     # An agent's failure is a New kind, so it moves its work item's entry.

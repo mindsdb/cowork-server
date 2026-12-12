@@ -127,7 +127,6 @@ class FactoryStartReceipt(BaseModel):
     """Mirrored in cowork's src/shared/factory-contract.ts."""
 
     id: str
-    number: int
     proposal_ask_id: str
 
 
@@ -176,7 +175,9 @@ class AgentProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     flow_agent: ProposableAgent
-    work_item_id: str = Field(min_length=1, description="The work item's ID, such as wi_12.")
+    work_item_id: str = Field(
+        min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    )
     start_line: str = Field(
         min_length=1, max_length=MAX_SANITIZED_STRING_CHARS,
         description="The proposed agent's first prompt, which the user reads on the card before Start.",
@@ -433,7 +434,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
     # A crash after commit can leave the note pending. Replays finish publication too.
     assert item.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
-    return FactoryStartReceipt(id=item.id, number=item.number, proposal_ask_id=ask_id)
+    return FactoryStartReceipt(id=item.id, proposal_ask_id=ask_id)
 
 
 def answer_first_proposal(

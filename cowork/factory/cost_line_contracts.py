@@ -92,7 +92,9 @@ class WorkItemCost(_Fields):
 
     schema_version: Literal[1] = 1
     #: ``cost_line_key`` of the work item's first session id, so lines pooled
-    #: from several files count each work item once.
+    #: from several files count each work item once. A work item with no
+    #: session record keeps the key its saved line has, and a line never saved
+    #: takes ``cost_line_key`` of the work item's ID.
     key: str
     work_item_id: str
     kind: WorkKind | None

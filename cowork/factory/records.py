@@ -51,7 +51,7 @@ from cowork.factory.models import (
     FactoryWorkItemRow,
 )
 from cowork.factory.pr_attribution import RecordBranchFacts
-from cowork.factory.work_item_contracts import ConfirmedWorktree, NO_CODE_AGENTS, FlowAgent, SourceLink, WorkKind, public_work_item_id, work_item_row_id
+from cowork.factory.work_item_contracts import ConfirmedWorktree, NO_CODE_AGENTS, FlowAgent, SourceLink, WorkKind
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -606,7 +606,7 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
             AskRow.user_id == event.user_id, AskRow.project_id == event.project_id, col(AskRow.handoff).is_not(None),
         )).first()
         if claim:
-            item = session.get(FactoryWorkItemRow, work_item_row_id(work_item_id=event.work_item_id))
+            item = session.get(FactoryWorkItemRow, event.work_item_id)
     if item is not None and (item.owner_user_id, item.project_id) == (event.user_id, event.project_id):
         work_kind = item.work_kind
         flow_step = data.flow_agent if data.started_by == "flow_step" else item.flow_step
@@ -668,7 +668,7 @@ def _joined_work_item(*, session: Session, session_id: str | None, work_item_id:
     member = session.exec(
         select(FactoryWorkItemMember).where(FactoryWorkItemMember.session_id == session_id)
     ).one_or_none()
-    if member is None or public_work_item_id(member.work_item_id) != work_item_id:
+    if member is None or member.work_item_id != work_item_id:
         return None
     return session.get(FactoryWorkItemRow, member.work_item_id)
 

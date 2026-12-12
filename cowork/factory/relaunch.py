@@ -460,7 +460,7 @@ def _relaunch_in_transaction(
         # name. Tools address an agent by name, so the relaunch takes a fresh one.
         name = unique_launch_name(
             session=session, user_id=launch.user_id, project_id=launch.project_id, flow_agent=started.flow_agent,
-            number=item.number,
+            work_item_id=item.id,
         )
     event = SessionLaunching(
         user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,

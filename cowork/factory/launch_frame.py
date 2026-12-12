@@ -16,7 +16,7 @@ from cowork.factory.ask_records import proposal_of
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, short_work_item_id
 
 #: The harnesses that read a frame. A Codex tab and Anton join when their launch text carries one.
 FrameHarness = Literal["claude_code", "codex_engine"]
@@ -158,8 +158,9 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
 
 
 def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill: str) -> list[str]:
+    short_id = short_work_item_id(work_item_id=item.id)
     return [
-        f"You are part \"{part_label}\" of Build on work item {item.number} ({kind}), \"{title}\". Read it with "
+        f"You are part \"{part_label}\" of Build on work item {short_id} ({kind}), \"{title}\". Read it with "
         f"`work_item_get` for {item.id}. Your job skill is {skill}: follow its part section.",
         "You have no stops and no hand-off: the parent Build owns the plan go, Your sign-off and the hand-off. "
         "Commit on your part's branch and run its checks, then message the parent Build with `mail_send`, naming "
@@ -176,6 +177,7 @@ def agent_frame(
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=item.id)
     skill = job_skill_name(flow_agent=flow_agent, harness=harness)
     kind = item.work_kind.replace("_", " ") if item.work_kind else "no kind"
+    short_id = short_work_item_id(work_item_id=item.id)
     # The start box keeps the whole typed text as the title, so its line breaks stay out of the frame's lines.
     flat = " ".join(item.title.split())
     title = flat if len(flat) <= FRAME_TITLE_MAX_CHARS else flat[:FRAME_TITLE_MAX_CHARS - 1] + "…"
@@ -185,7 +187,7 @@ def agent_frame(
         lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill)
     else:
         lines = [
-            f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item {item.number} ({kind}), \"{title}\". "
+            f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item {short_id} ({kind}), \"{title}\". "
             f"Your job skill is {skill}.",
             f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. Follow your "
             f"kind's skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "

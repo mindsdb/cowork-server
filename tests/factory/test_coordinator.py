@@ -530,7 +530,7 @@ def _row(ask_id: str) -> AskRow:
 
 def _set_state(db_uri: str, work_item_id: str, state: str) -> None:
     with write_transaction(db_uri=db_uri) as db:
-        db.get(FactoryWorkItemRow, int(work_item_id.removeprefix("wi_"))).state = state
+        db.get(FactoryWorkItemRow, work_item_id).state = state
 
 
 def _propose(

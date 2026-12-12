@@ -12,7 +12,7 @@ from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import stream_position
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, record_branch, start_work_item
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
@@ -130,7 +130,10 @@ def test_refused_patches_leave_the_work_item_and_cursor_unchanged(work_item_api,
     ):
         assert client.patch(path, headers=proof, json=invalid).status_code == 422
     assert client.patch(path, headers=proof, json={"repositories": [{"resource_id": "absent"}]}).status_code == 422
-    assert client.patch("/api/v1/factory/work-items/wi_999", headers=proof, json=changes).status_code == 404
+    # Only the canonical full ID names the work item: no number, short ID or other spelling.
+    for other_id in ("wi_999", "wi_3", "3", short_work_item_id(item.id), item.id.upper(), new_work_item_id()):
+        missing = client.patch(f"/api/v1/factory/work-items/{other_id}", headers=proof, json=changes)
+        assert missing.status_code == 404, other_id
     with monkeypatch.context() as other:
         other.setenv(FACTORY_OWNER_USER_ID_VAR, "another-owner")
         assert client.patch(path, headers=proof, json=changes).status_code == 404

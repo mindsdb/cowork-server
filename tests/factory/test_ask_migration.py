@@ -68,7 +68,8 @@ def test_work_item_parent_keeps_existing_records_and_installs_asks(factory_home)
         run_factory_migrations(db_uri=factory_home.db_uri)
         run_factory_migrations(db_uri=factory_home.db_uri)
         assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(factory_script().get_current_head(),)]
-        assert factory_home.rows(sql="SELECT * FROM factory_work_item_counters") == [("owner", 7)]
+        # Work items are keyed by UUID at head, so no counter numbers them.
+        assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'factory_work_item_counters'") == []
         assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
         with engine.connect() as connection:
             assert "ix_asks_opened_seq" in {index["name"] for index in sa.inspect(connection).get_indexes("asks")}

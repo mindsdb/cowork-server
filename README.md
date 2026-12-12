@@ -34,7 +34,7 @@ When the selected engine model advertises Max or Ultra, you can save that effort
 
 A Project’s settings can list extra folders outside the Project that every one of its agents may read and write, at `/api/v1/factory/projects/{project_id}/extra-folders` (`GET` reads the list, `PUT` replaces it with the signed-in window’s proof). Save refuses a folder that is Cowork’s storage, the home folder, the user’s agent settings or keys, or another Project’s folder, and every launch checks the list again. [Factory Project extra folders](FACTORY.md#factory-project-extra-folders)
 
-In Factory, Cmd+K searches the signed-in desktop account’s work items by number or title, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. A numeric query such as `12` or `#12` puts the exact work item first. Closed items remain searchable across projects.
+In Factory, Cmd+K searches the signed-in desktop account’s work items by title, by their short ID (the first 8 characters of the ID) or by their full ID, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. Closed items remain searchable across projects.
 
 The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
 

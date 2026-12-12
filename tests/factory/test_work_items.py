@@ -1,4 +1,4 @@
-"""Record numbering, concurrent membership and before/after events on a migrated file-backed store."""
+"""Work item IDs, concurrent membership and before/after events on a migrated file-backed store."""
 
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +11,14 @@ from pydantic import ValidationError
 from cowork.factory.event_stream import events_after, sse_frame, stream_position
 from cowork.factory.events import WorkItemChanges
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.work_item_contracts import WorkItemCreate, WorkItemPatch
+from cowork.factory.work_item_contracts import (
+    SHORT_WORK_ITEM_ID_CHARS,
+    WorkItemCreate,
+    WorkItemPatch,
+    canonical_work_item_id,
+    new_work_item_id,
+    short_work_item_id,
+)
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
     WorkItemAlreadyStarted,
@@ -20,11 +27,13 @@ from cowork.factory.work_items import (
     create_work_item,
     get_work_item,
     join_work_item,
+    owned_work_item_id,
     patch_work_item,
+    read_owner_work_items,
     save_start_line,
     start_work_item,
 )
-from cowork.factory.write_path import dispose_engines
+from cowork.factory.write_path import dispose_engines, read_transaction
 
 
 @pytest.fixture
@@ -68,26 +77,96 @@ def test_create_publishes_the_description_with_the_item(store, factory_home, tex
     assert event.data["notes_page_id"] == page.page_id
 
 
-def test_parallel_creations_number_each_owner_and_survive_restarts(store):
+V4 = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
+
+
+def test_a_new_work_item_id_is_a_canonical_v4_uuid():
+    ids = {new_work_item_id() for _ in range(100)}
+    assert len(ids) == 100
+    assert all(canonical_work_item_id(work_item_id=work_item_id) == work_item_id for work_item_id in ids)
+
+
+@pytest.mark.parametrize("text", [
+    V4.upper(), "{" + V4 + "}", "urn:uuid:" + V4, V4.replace("-", ""), V4 + " ", " " + V4, V4 + "0",
+    # Versions 1 and 7 and the nil UUID parse as UUIDs but are no work item's ID.
+    "3f9a1c2e-7b4d-1c1a-9e2f-5a6b7c8d9e0f", "3f9a1c2e-7b4d-7c1a-9e2f-5a6b7c8d9e0f",
+    "00000000-0000-0000-0000-000000000000",
+    "wi_3", "3", "#3", "wi-3f9a1c2e", short_work_item_id(V4), "",
+])
+def test_canonical_work_item_id_refuses_every_other_spelling(text):
+    assert canonical_work_item_id(work_item_id=text) is None
+
+
+def test_canonical_work_item_id_keeps_a_canonical_v4():
+    assert canonical_work_item_id(work_item_id=V4) == V4
+
+
+def test_the_short_id_is_the_first_eight_characters():
+    assert SHORT_WORK_ITEM_ID_CHARS == 8
+    assert short_work_item_id(V4) == "3f9a1c2e"
+    assert short_work_item_id(work_item_id=V4) == "3f9a1c2e"
+
+
+def test_parallel_creations_get_their_own_ids_and_survive_restarts(store):
     scope, project = store
     draft = WorkItemCreate(title="Investigate login", work_kind="debug")
     def create():
         return create_work_item(**scope, project_id=project, item=draft)
-    first, second = sorted(_race(create, create), key=lambda item: item.number)
-    assert (first.id, first.number, second.id, second.number) == ("wi_1", 1, "wi_2", 2)
+    first, second = _race(create, create)
+    assert first.id != second.id
+    assert all(canonical_work_item_id(work_item_id=item.id) == item.id for item in (first, second))
     other_scope = {**scope, "owner_user_id": "other"}
     other = create_work_item(**other_scope, project_id=project, item=draft)
-    assert other.number == 1 and other.id == "wi_3"
     with pytest.raises(WorkItemNotFound):
         get_work_item(**scope, work_item_id=other.id)
     dispose_engines()
-    assert create().number == 3
+    third = create()
+    assert len({first.id, second.id, other.id, third.id}) == 4
     assert get_work_item(**scope, work_item_id=first.id) == first
     rows = events_after(db_uri=scope["db_uri"], after=0)
     assert [row.kind for row in rows] == ["work_item.created"] * 4
     assert [row.seq for row in rows] == [1, 2, 3, 4]
-    assert rows[0].data == first.model_dump(mode="json")
-    assert rows[0].work_item_id == first.id and rows[0].harness is rows[0].session_id is None
+    created = {row.work_item_id: row for row in rows}
+    assert created[first.id].data == first.model_dump(mode="json")
+    assert created[first.id].harness is created[first.id].session_id is None
+
+
+def test_two_work_items_created_back_to_back_have_different_short_ids(store):
+    scope, project = store
+    first, second = (create_work_item(**scope, project_id=project, item=WorkItemCreate(title=title))
+                     for title in ("First", "Second"))
+    assert short_work_item_id(first.id) != short_work_item_id(second.id)
+
+
+@pytest.mark.parametrize("spelling", [
+    "wi_1", "1", "#1", lambda item: item.id.upper(), lambda item: "{" + item.id + "}",
+    lambda item: "urn:uuid:" + item.id, lambda item: short_work_item_id(item.id),
+], ids=["wi_1", "1", "#1", "uppercase", "braced", "urn", "short"])
+def test_a_work_item_is_found_only_by_its_canonical_id(store, spelling):
+    scope, project = store
+    item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Only by its ID"))
+    text = spelling(item) if callable(spelling) else spelling
+    with pytest.raises(WorkItemNotFound):
+        get_work_item(**scope, work_item_id=text)
+    with read_transaction(db_uri=scope["db_uri"]) as session:
+        assert owned_work_item_id(session=session, owner_user_id="primary", work_item_id=text) is None
+
+
+def test_owned_work_item_id_names_only_the_owners_item_in_the_project(store, add_factory_project):
+    scope, project = store
+    other_project = add_factory_project(name="another")
+    own = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Own"))
+    elsewhere = create_work_item(**scope, project_id=other_project, item=WorkItemCreate(title="Elsewhere"))
+    foreign = create_work_item(**{**scope, "owner_user_id": "other"}, project_id=project,
+                               item=WorkItemCreate(title="Foreign"))
+    with read_transaction(db_uri=scope["db_uri"]) as session:
+        def owned(work_item_id, project_id=None):
+            return owned_work_item_id(session=session, owner_user_id="primary", work_item_id=work_item_id,
+                                      project_id=project_id)
+        assert (owned(own.id), owned(own.id, project), owned(elsewhere.id)) == (own.id, own.id, elsewhere.id)
+        assert owned(elsewhere.id, project) is None
+        assert owned(foreign.id) is None
+        assert owned(new_work_item_id()) is None
 
 
 def test_two_sessions_join_the_same_item_in_event_order_and_retries_are_noops(store):
@@ -186,7 +265,7 @@ def test_concurrent_patches_preserve_truthful_old_and_new_values(store):
     assert clear_date.data["due"] == {"old": "2027-01-15", "new": None}
 
 
-def test_event_failure_rolls_back_number_item_membership_and_prompt(store, monkeypatch):
+def test_event_failure_rolls_back_the_item_membership_and_prompt(store, monkeypatch):
     from cowork.factory import event_stream
 
     scope, project = store
@@ -200,7 +279,8 @@ def test_event_failure_rolls_back_number_item_membership_and_prompt(store, monke
         with pytest.raises(RuntimeError, match="event failure"):
             create_work_item(**scope, project_id=project, item=draft)
     item = create_work_item(**scope, project_id=project, item=draft)
-    assert (item.id, item.number) == ("wi_1", 1)
+    with read_transaction(db_uri=scope["db_uri"]) as session:
+        assert read_owner_work_items(session=session, owner_user_id="primary") == [item]
     args = {**scope, "work_item_id": item.id}
     with monkeypatch.context() as m:
         m.setattr(event_stream, "_store_event", fail)
@@ -226,7 +306,7 @@ def test_event_changes_use_the_record_field_types(data):
         WorkItemChanges.model_validate(data)
 
 
-def test_upgrading_an_existing_factory_store_preserves_its_events_and_stream_position(factory_home):
+def test_upgrading_an_existing_factory_store_preserves_its_events_and_moves_the_epoch(factory_home):
     from alembic import command
     from sqlalchemy import inspect
 
@@ -250,7 +330,9 @@ def test_upgrading_an_existing_factory_store_preserves_its_events_and_stream_pos
             command.downgrade(config, "b724e18a53c9")
             assert not inspect(connection).has_table("factory_work_items")
         run_factory_migrations(db_uri=db_uri)
-        assert stream_position(db_uri=db_uri) == cursor
+        # Keying work items by UUID moves the epoch, so a window's cursor from before reads a fresh snapshot.
+        after = stream_position(db_uri=db_uri)
+        assert after.last_seq == cursor.last_seq and after.epoch > cursor.epoch
         preserved, = events_after(db_uri=db_uri, after=0)
         assert preserved.model_dump() == old.model_dump()
         assert "partial_fields" not in _frame_data(preserved)
