@@ -26,7 +26,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_contracts import TrayPrompt
-from cowork.factory.tray_turns import asked_since_prompt, latest_prompt, recent_prompts
+from cowork.factory.tray_turns import NO_TYPING_READS, TypingReads, typing_reads
 from cowork.factory.write_path import read_transaction, write_transaction
 
 SessionId = Annotated[str, Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)]
@@ -242,7 +242,7 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         return None, True
     _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="force_claimed" if force else "claimed"),
             deferred=attempt.deferred, at=at)
-    context = PromptContext()
+    context = NO_TYPING_READS
     if attempt.how == "wrap_up" and row.harness == "claude_code":
         context = _prompt_context(session=session, session_id=record.session_id)
     return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how, force=force,
@@ -252,23 +252,13 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
                        asked_since_prompt=context.asked_since_prompt, recent_prompts=context.recent_prompts), True
 
 
-class PromptContext(BaseModel):
-    """What desktop main's prompt reader needs before it types a wrap-up into a Claude Code tab
-    (``StopCommand.asked_since_prompt`` and ``StopCommand.recent_prompts``)."""
-
-    model_config = ConfigDict(frozen=True)
-    asked_since_prompt: bool = False
-    recent_prompts: list[TrayPrompt] = Field(default_factory=list)
-
-
-def _prompt_context(*, session: Session, session_id: str) -> PromptContext:
-    """The prompt context of the session's tab, read as a tray send reads it from the session's newest launch."""
+def _prompt_context(*, session: Session, session_id: str) -> TypingReads:
+    """What desktop main reads of the session's tab before it types the wrap-up, read as a tray send reads it from
+    the session's newest launch."""
     state = last_launch_state_in_transaction(session=session, session_id=session_id)
     if state is None:
-        return PromptContext()
-    launch = state[0]
-    asked = asked_since_prompt(session=session, launch=launch, prompt=latest_prompt(session=session, launch=launch))
-    return PromptContext(asked_since_prompt=asked, recent_prompts=recent_prompts(session=session, launch=launch))
+        return NO_TYPING_READS
+    return typing_reads(session=session, launch=state[0])
 
 
 def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False,

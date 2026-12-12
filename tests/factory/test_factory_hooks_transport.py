@@ -1174,13 +1174,15 @@ async def test_enriched_question_receipt_replays_its_final_label(sidecar, factor
     assert "grant" not in closure and "questions" not in closure
 
 
-@pytest.mark.parametrize("notice_first", [False, True])
-async def test_overlapping_permission_notification_keeps_a_terminal_card_after_the_tool_finishes(sidecar, notice_first):
+async def test_a_notification_that_opened_its_card_first_keeps_a_terminal_card_after_the_tool_finishes(sidecar):
+    """A generic notification that finds no card open may stand for a dialog
+    no hook reports, as a sandbox network prompt. The PermissionRequest after
+    it takes its card over, so one Terminal card survives that tool's report."""
     notice = {**STOP, "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Waiting"}
     permission = _tool_hook("PermissionRequest")
     async with sidecar() as server:
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
-        for body in (notice, permission) if notice_first else (permission, notice):
+        for body in (notice, permission):
             assert (await server.hooks.post(HOOKS_PATH, json=body)).json() == {}
         detailed, = await _open_asks(server, 1)
         assert detailed["grant"]["command"] == "make test"
@@ -1189,6 +1191,65 @@ async def test_overlapping_permission_notification_keeps_a_terminal_card_after_t
         assert pending["ask_id"] != detailed["ask_id"] and pending["answerable_in"] == ["tab"] and pending["grant"] is None
         assert (await server.hooks.post(HOOKS_PATH, json=STOP)).json() == {}
         await _open_asks(server, 0)
+
+
+# Build's hooks in a live Claude Code 2.1.337 run (ENG-4809's first AC1 sample, factory_events 110 to 119): a Bash
+# PermissionRequest, Claude Code's permission_prompt reminder about 6 s after its dialog opened, the Terminal's
+# "1. Yes" 95 s after the request, the tool's report, and the Stop 1 s later.
+_LIVE_TURN = {"session_id": "c186bafe-15d2-4caf-9bd2-db4063be188f", "prompt_id": "641c4500-4128-45c1-8ca4-332568ab6c4d"}
+_LIVE_CALL = {**_LIVE_TURN, "tool_name": "Bash", "tool_input": {"command": "touch probe.txt"}}
+
+
+def _writer_answer(factory_home):
+    """What the writer's Agents row answers a queued send, as the send queue's release reads it."""
+    from cowork.factory.session_state import SessionProjection
+    from cowork.factory.tray import writer_answer
+
+    (projection,), = factory_home.rows(sql=f"SELECT projection FROM factory_session_rows WHERE session_id = '{SESSION}'")
+    return writer_answer(projection=SessionProjection.model_validate_json(projection), terminal_running=True)
+
+
+@pytest.mark.parametrize("inbox_answers", [True, False], ids=["inbox-answerable", "terminal-only"])
+async def test_a_dialogs_own_reminder_leaves_no_card_once_its_tool_reports(
+    sidecar, factory_home, monkeypatch, inbox_answers,
+):
+    """Claude Code reminds the user of the permission dialog on screen with a
+    ``permission_prompt`` notification about 6 s after it opens, so a
+    reminder that finds the writer's own dialog open is that dialog's, as
+    desktop main reads it. Once the Terminal's answer lets the tool run, its
+    report closes the card and opens no generic one, which would hold a
+    queued send as ``needs_you`` until the turn ends."""
+    from cowork.factory import claude_permission_asks
+
+    if inbox_answers:
+        monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    prompt = {**_LIVE_TURN, "hook_event_name": "UserPromptSubmit", "prompt": "Run touch probe.txt with Bash. Reply in one line."}
+    reminder = {**_LIVE_TURN, "hook_event_name": "Notification", "notification_type": "permission_prompt",
+                "message": "Claude needs your permission to use Bash"}
+    report = {**_LIVE_CALL, "hook_event_name": "PostToolUse", "tool_use_id": "toolu_01NL4g2mmPTePHfrgGiCQDSS",
+              "tool_response": {"stdout": "", "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": True}}
+    stop = {**_LIVE_TURN, "hook_event_name": "Stop", "last_assistant_message": "Ran `touch probe.txt` and it succeeded with no output."}
+    async with sidecar() as server, asyncio.timeout(10):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json={**_LIVE_CALL, "hook_event_name": "PermissionRequest"}))
+            answerable = ["inbox", "tab"] if inbox_answers else ["tab"]
+            while not (await _open_asks(server, 1))[0]["answerable_in"] == answerable:
+                await asyncio.sleep(0.01)
+            assert (await server.hooks.post(HOOKS_PATH, json=reminder)).json() == {}
+            assert _writer_answer(factory_home) == "needs_you"
+            # The Terminal's answer let the tool run. Its report ends a held request with no decision.
+            assert (await server.hooks.post(HOOKS_PATH, json=report)).json() == {}
+            assert (await request).json() == {}
+        assert factory_home.rows(sql="SELECT summary, state FROM asks ORDER BY opened_seq") == [("Bash", "answered_in_tab")]
+        assert await _open_asks(server, 0) == []
+        # Working: the send queue types a held send at once rather than at the turn's end.
+        assert _writer_answer(factory_home) == "working"
+        assert (await server.hooks.post(HOOKS_PATH, json=stop)).json() == {}
+    assert factory_home.rows(sql="SELECT kind FROM factory_events WHERE kind LIKE 'ask.%' ORDER BY seq") == [
+        ("ask.opened",), ("ask.answered",),
+    ]
 
 
 @pytest.mark.parametrize("notice_first", [False, True])
@@ -1217,8 +1278,9 @@ async def test_an_inbox_allow_leaves_no_terminal_card_for_its_permission_notific
             assert (await request).json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
         assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PostToolUse", tool_use_id="completed"))).json() == {}
         assert await _open_asks(server, 0) == []
+    # Only a notification that opened the card first marks it. One that came while the dialog was open was its reminder.
     assert factory_home.rows(sql="""SELECT state, json_extract(hook_match, '$.permission_notice') FROM asks""") == [
-        ("withdrawn", 1),
+        ("withdrawn", int(notice_first)),
     ]
 
 

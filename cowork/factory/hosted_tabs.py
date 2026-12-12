@@ -25,7 +25,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.start_box import notify_proposer_in_transaction
-from cowork.factory.tray_joins import return_sends_at_quit
+from cowork.factory.tray_joins import return_sends_at_quit, return_unwritten_sends_at_quit
 from cowork.factory.write_path import write_transaction
 from cowork.factory.work_items import get_work_item_in_transaction, launch_work_item_in_transaction
 
@@ -307,6 +307,8 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         stopped = tab.state == "stopped"
     if receipt.quitting:
         if stopped:
+            # Desktop main types and reports nothing more after a quit, so its queued and sending sends come back.
+            return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at)
             return []
         # A delayed Stop for a superseded prompt does not close the newest
         # prompt. Every source's end counts, the agent list's and the
@@ -331,6 +333,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             # The writer's input and queue still go with its process.
             return_sends_at_quit(session=db, launch=launch, at=receipt.at)
             return []
+        return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at)
         event = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
     else:
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.

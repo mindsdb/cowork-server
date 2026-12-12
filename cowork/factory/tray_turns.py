@@ -1179,3 +1179,28 @@ def asked_since_prompt(*, session: Session, launch: FactoryEventRow, prompt: Pla
     if prompt is not None:
         asks = asks.where(placed_after(place=prompt))
     return session.exec(asks.limit(1)).first() is not None
+
+
+class TypingReads(NamedTuple):
+    """What desktop main reads of a tab's prompts just before it types into it: a tray send into the page's
+    writer, or a Stop's wrap-up into the agent's own tab (``stop_commands``)."""
+
+    #: A dialog in the tab opened an ask since its latest prompt,
+    #: and the user answered it there (``asked_since_prompt``).
+    asked_since_prompt: bool
+    #: The tab's latest prompts in its launch, newest first (``recent_prompts``).
+    recent_prompts: list[TrayPrompt]
+
+
+#: The reads of an answer that types nothing.
+NO_TYPING_READS = TypingReads(asked_since_prompt=False, recent_prompts=[])
+
+
+def typing_reads(*, session: Session, launch: FactoryEventRow) -> TypingReads:
+    """What desktop main reads of ``launch``'s prompts just before it types into its tab."""
+    return TypingReads(
+        asked_since_prompt=asked_since_prompt(
+            session=session, launch=launch, prompt=latest_prompt(session=session, launch=launch),
+        ),
+        recent_prompts=recent_prompts(session=session, launch=launch),
+    )

@@ -1251,6 +1251,10 @@ class LibraryTraySendRow(FactoryModel, table=True):
     reason: str | None = None
     #: ``idle`` or ``working`` on a send that answered ``to_type``.
     writer_state: str | None = None
+    #: The attempt id of the release that moved the send to ``sending``
+    #: (``TrayRelease.attempt_id``), so a repeat of that release, whose answer
+    #: desktop main never got, answers ``to_type`` again.
+    release_attempt_id: str | None = None
     inline: bool
     #: The notes the send carried when it was made. A note the user removes
     #: from the tray later takes its ``library_tray_send_notes`` row with it,
@@ -1313,6 +1317,61 @@ class LibraryTraySendNoteRow(FactoryModel, table=True):
     position: int
     resolved_version: int
     line: int
+
+
+class FactorySendRecordRow(FactoryModel, table=True):
+    """One text send, the user's text from Chat or the coordinator's panel
+    that desktop main keeps in a hosted tab's queue, and what became of it
+    (``send_records``). A records delete of the session deletes its rows,
+    except a ``queued`` one while the session's launch is open, which it
+    closes with ``records_deleted_at``."""
+
+    __tablename__ = "factory_send_records"
+    __table_args__ = (
+        sa.Index("ix_factory_send_records_owner", "owner_user_id", "state", "created_at"),
+        sa.Index("ix_factory_send_records_session", "session_id", "state"),
+    )
+
+    #: Desktop main's id, ``SEND_RECORD_ID_PATTERN``.
+    record_id: str = Field(primary_key=True)
+    owner_user_id: str
+    project_id: str
+    session_id: str
+    agent_name: str
+    harness: str
+    box: str
+    state: str
+    reason: str | None = None
+    #: The text, kept while the record is ``queued`` and, on a record that
+    #: closed ``tab_gone`` or ``removed``, until a box takes the words back
+    #: (``taken_at``).
+    text: str | None = None
+    #: The lowercase hex SHA-256 of the UTF-8 of the text's comparison form
+    #: (``send_records._comparison_form``) and that form's length in code
+    #: points, kept from the move to ``written`` for the typed mark.
+    text_sha256: str | None = None
+    text_length: int | None = None
+    #: ``idle`` or ``working`` from the latest ``to_type`` answer, which a
+    #: written record keeps; None while the writer's state holds the record.
+    writer_state: str | None = None
+    #: The seq of the session's launch the latest answer read, or that was
+    #: newest when the record moved to ``written``.
+    launch_seq: int
+    #: When a turn's prompt took the text as typed; a record marks one turn at most.
+    typed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a box took back the words of a record that closed unsent, which
+    #: drops its text, so no later start read returns them again.
+    taken_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When desktop main pressed Cowork's Enter on the text.
+    written_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a records delete closed the record while it was ``queued`` and
+    #: the session's launch was open. The record stays ``removed``, with no
+    #: text, digest or writer state, so desktop main's next write of it gets
+    #: ``send_record_closed`` rather than making it again
+    #: (``send_records.close_send_records_at_records_delete``).
+    records_deleted_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
 class MemorySlotVersion(FactoryModel, table=True):
