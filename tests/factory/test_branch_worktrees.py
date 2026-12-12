@@ -1,21 +1,22 @@
 """Prepare the work item's actual branches through the desktop worktree routes."""
 
 import asyncio
+import hashlib
 import threading
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from sqlmodel import select
 
 from cowork.coding import skill_runtime
 from cowork.coding.project_models import RepositoryResource
-from cowork.factory.models import AskRow, FactoryWorkItemRow
+from cowork.factory.models import AskRow, FactoryWorkItemRow, FactoryWorktree
 from cowork.factory.records import read_session_record
-from cowork.factory.work_item_contracts import work_item_row_id
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_engine_launch, test_start_box
-from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _start_item
-from tests.factory.test_launch_go import WINDOW
+from tests.factory.test_handoff_answers import _branch_start, _gate, _next_gates, _only_card, _start_item
+from tests.factory.test_launch_go import OWNER, WINDOW
 from tests.factory.test_start_box import PICK
 from tests.factory.test_worktrees import git, make_repository, worktree_list
 
@@ -131,7 +132,7 @@ async def test_second_repository_part_collision_rolls_back_only_this_preparation
         item_id, _ = await _start_item(client, body, "feature")
         ask_id = await _gate(client, item_id)
         with write_transaction(db_uri=factory_home.db_uri) as db:
-            row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id))
+            row = db.get(FactoryWorkItemRow, item_id)
             row.parts = [{"label": "a", "behavior": "Edit both", "repository_ids": ["api", "web"], "low_hours": 1,
                           "high_hours": 2, "state": "running"}]
             ask = db.get(AskRow, ask_id)
@@ -179,7 +180,7 @@ async def test_branch_or_selected_part_is_prepared_once_and_persists_after_relea
         if part_label:
             # Split planning supplies the persisted selection; this route runs only the selected part.
             with write_transaction(db_uri=factory_home.db_uri) as db:
-                row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id))
+                row = db.get(FactoryWorkItemRow, item_id)
                 row.parts = [{"label": "a", "behavior": "Edit the web", "repository_ids": ["web"], "low_hours": 1,
                               "high_hours": 2, "state": "running"}]
                 ask = db.get(AskRow, ask_id)
@@ -221,7 +222,7 @@ async def test_branch_or_selected_part_is_prepared_once_and_persists_after_relea
         if part_label:
             assert git(checkouts["api"], "branch", "--list", expected) == ""
             with read_transaction(db_uri=factory_home.db_uri) as db:
-                assert db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id)).parts[0]["branch"] == expected
+                assert db.get(FactoryWorkItemRow, item_id).parts[0]["branch"] == expected
         reader = await client.post(ROUTE, headers=WINDOW, json={
             "work_item_id": item_id, "session_id": "reader", "flow_agent": "answer", "env": {},
         })
@@ -237,6 +238,96 @@ async def test_branch_or_selected_part_is_prepared_once_and_persists_after_relea
         assert [folder["worktree_id"] for folder in recreated.json()["worktrees"]] == [
             folder["worktree_id"] for folder in prepared["worktrees"]
         ]
+
+
+@pytest.mark.parametrize("recorded", ["hashed_from_another_id", "malformed_key", "off_root", "moved_source"])
+async def test_a_removed_branch_folder_comes_back_only_where_its_row_recorded_it(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, recorded,
+):
+    """A folder made before its work item's ID changed holds a key hashed from the old ID. Prepare brings it
+    back under that recorded key and path, and refuses a row whose key, path or checkout it couldn't have
+    written."""
+    checkout = make_repository(tmp_path, "api")
+    add_work_item_project_resources(RepositoryResource(
+        id="api", name="api", source_url="https://github.com/example/api", local_path=str(checkout), default_branch="staging",
+    ))
+    async with api as client:
+        item_id, _first = await _start_item(client, body, "feature")
+        ask_id = await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=PICK, name="factory-test")).status_code == 200
+        request = {"ask_id": ask_id, "opened_seq": card.opened_seq, "work_item_id": item_id, "flow_agent": "build",
+                   "session_id": "build-agent", "env": {}, "expected_holder_session_id": None}
+        prepared = await client.post(ROUTE, headers=WINDOW, json=request)
+        assert prepared.status_code == 200, prepared.text
+        (entry,) = prepared.json()["worktrees"]
+        assert (await client.post(f"{ROUTE}/release", headers=WINDOW, json={"session_id": "build-agent"})).status_code == 200
+        assert (await client.delete(f"{ROUTE}/{entry['worktree_id']}", headers=WINDOW)).status_code == 200
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == entry["worktree_id"])).one()
+            hashed = Path(row.path)
+            root = hashed.parent.parent
+            old_key = "bw_" + hashlib.sha256("\0".join(
+                (factory_home.db_uri, OWNER, "wi_7", "api", "factory-test"),
+            ).encode()).hexdigest()
+            changes = {
+                "hashed_from_another_id": {"session_id": old_key, "path": str(root / old_key / "api")},
+                "malformed_key": {"session_id": "wi_7", "path": str(root / "wi_7" / "api")},
+                "off_root": {"session_id": old_key, "path": str(tmp_path / "elsewhere" / old_key / "api")},
+                "moved_source": {"source_path": str(tmp_path / "moved")},
+            }[recorded]
+            for field, value in changes.items():
+                setattr(row, field, value)
+        again = await client.post(ROUTE, headers=WINDOW, json=request)
+    if recorded != "hashed_from_another_id":
+        assert (again.status_code, again.json()) == (
+            422, {"error": "checkout_failed", "git": "The branch's recorded checkout has moved"},
+        )
+        assert not hashed.exists()
+        return
+    assert again.status_code == 200, again.text
+    (restored,) = again.json()["worktrees"]
+    path = root / old_key / "api"
+    assert (restored["worktree_id"], restored["path"]) == (entry["worktree_id"], str(path))
+    assert git(path, "branch", "--show-current") == "factory-test"
+    assert not hashed.exists()
+    assert factory_home.rows(sql="SELECT session_id, path, removed_at FROM factory_worktrees WHERE public_id = ?",
+                             parameters=(entry["worktree_id"],)) == [(old_key, str(path), None)]
+
+
+async def test_a_branch_name_another_work_item_held_gets_a_folder_of_its_own(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """Two work items can hold one branch name over time: once the first item's folder is removed and the user
+    deletes the branch, the second item makes the branch again. Its folder is its own, never the first item's
+    removed folder brought back under the first item's key and row."""
+    checkout = make_repository(tmp_path, "api")
+    add_work_item_project_resources(RepositoryResource(
+        id="api", name="api", source_url="https://github.com/example/api", local_path=str(checkout), default_branch="staging",
+    ))
+    folders = {}
+    async with api as client:
+        for session_id in ("first-build", "second-build"):
+            item_id, _ = await _start_item(client, {**body, "request_id": str(uuid4())}, "feature")
+            await _gate(client, item_id)
+            (card,) = _next_gates(factory_home.db_uri, item_id)
+            assert (await _branch_start(client, card, pick=PICK, name="factory-test")).status_code == 200
+            prepared = await client.post(ROUTE, headers=WINDOW, json={
+                "ask_id": card.ask_id, "opened_seq": card.opened_seq, "work_item_id": item_id, "flow_agent": "build",
+                "session_id": session_id, "env": {}, "expected_holder_session_id": None,
+            })
+            assert prepared.status_code == 200, prepared.text
+            (folders[item_id],) = prepared.json()["worktrees"]
+            assert git(Path(folders[item_id]["path"]), "branch", "--show-current") == "factory-test"
+            assert (await client.post(f"{ROUTE}/release", headers=WINDOW, json={"session_id": session_id})).status_code == 200
+            assert (await client.delete(f"{ROUTE}/{folders[item_id]['worktree_id']}", headers=WINDOW)).status_code == 200
+            # The repository has no remote, so once the branch is gone the next item's branch step finds the name free.
+            git(checkout, "branch", "-D", "factory-test")
+    first, second = folders.values()
+    assert second["worktree_id"] != first["worktree_id"]
+    assert Path(second["path"]).parent != Path(first["path"]).parent
+    rows = factory_home.rows(sql="SELECT public_id, work_item_id FROM factory_worktrees")
+    assert sorted(rows) == sorted((folder["worktree_id"], item_id) for item_id, folder in folders.items())
 
 
 async def test_parent_and_two_build_parts_keep_independent_holds_on_one_repository(
@@ -260,7 +351,7 @@ async def test_parent_and_two_build_parts_keep_independent_holds_on_one_reposito
         # approved rows while the parent still holds its worktree.
         requests = []
         with write_transaction(db_uri=factory_home.db_uri) as db:
-            row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id))
+            row = db.get(FactoryWorkItemRow, item_id)
             row.parts = [{"label": label, "behavior": "Edit parser", "repository_ids": ["parser"],
                           "low_hours": 1, "high_hours": 2, "state": "running"} for label in ("a", "b")]
             template = db.get(AskRow, parent.ask_id).model_dump()

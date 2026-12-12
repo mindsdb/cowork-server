@@ -42,7 +42,7 @@ from cowork.factory.schemas import (
 )
 from cowork.factory.session_launches import start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
-from cowork.factory.work_item_contracts import FlowAgent, public_work_item_id
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
@@ -333,7 +333,7 @@ def _open_asks(
 
 
 def _changed_seqs(*, session: Session, owner_user_id: str) -> dict[str, int]:
-    """Each work item's last seq that changes its Inbox entry, by the item's public id."""
+    """Each work item's last seq that changes its Inbox entry, by the item's ID."""
     user_change = or_(*(
         func.json_type(FactoryEventRow.data, f"$.{field}").is_not(None) for field in INBOX_USER_FIELDS
     ))
@@ -356,7 +356,7 @@ def _changed_seqs(*, session: Session, owner_user_id: str) -> dict[str, int]:
     for event_item_id, member_item_id, seq in rows:
         # An event that names its work item counts for that item; otherwise
         # it counts for the item its session joined.
-        item_id = event_item_id if event_item_id is not None else public_work_item_id(member_item_id)
+        item_id = event_item_id if event_item_id is not None else member_item_id
         changed[item_id] = max(seq, changed.get(item_id, 0))
     return changed
 

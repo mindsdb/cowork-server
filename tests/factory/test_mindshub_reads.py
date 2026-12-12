@@ -177,7 +177,7 @@ def _link_prs(*, store, item, numbers: list[int], who: str) -> None:
     refs = [PullRequestRef(repo=REPO, number=number, branch=BRANCH, session_id=who, linked_by="user",
                            merge_after=[], state="open", ci="none") for number in numbers]
     with write_transaction(db_uri=store.db_uri) as session:
-        session.get(FactoryWorkItemRow, int(item.id[3:])).prs = [ref.model_dump(mode="json") for ref in refs]
+        session.get(FactoryWorkItemRow, item.id).prs = [ref.model_dump(mode="json") for ref in refs]
 
 
 async def _until(*, predicate: Callable[[], bool], timeout_s: float = 10.0) -> None:

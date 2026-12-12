@@ -1,4 +1,4 @@
-"""The work item's branch name: the prefix, the ticket id or work item number, and the title's slug."""
+"""The work item's branch name: the prefix, the ticket id or the work item's short ID, and the title's slug."""
 
 import re
 import subprocess
@@ -13,11 +13,13 @@ from cowork.factory.work_item_contracts import SourceLink, WorkItem
 NOW = datetime(2026, 12, 5, tzinfo=UTC)
 LINEAR = SourceLink(provider="linear", ref="ENG-123", url="https://linear.app/acme/issue/ENG-123")
 GITHUB = SourceLink(provider="github", ref="owner/repo#45", url="https://github.com/owner/repo/issues/45")
+ITEM_ID = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
+OTHER_ID = "0be4d771-25c3-4f0e-8a6d-1c2b3a4f5e6d"
 
 
-def item(*, number: int = 12, title: str = "Fix the flaky login test", sources: list[SourceLink] | None = None) -> WorkItem:
+def item(*, work_item_id: str = ITEM_ID, title: str = "Fix the flaky login test", sources: list[SourceLink] | None = None) -> WorkItem:
     return WorkItem(
-        id=f"wi_{number}", number=number, title=title, project_id="p", owner_user_id="owner",
+        id=work_item_id, title=title, project_id="p", owner_user_id="owner",
         sources=sources or [], created_at=NOW, updated_at=NOW,
     )
 
@@ -28,22 +30,22 @@ def git_accepts(name: str) -> bool:
 
 
 @pytest.mark.parametrize(("work_item", "prefix", "expected"), [
-    (item(), "jdoe", "jdoe/wi-12-fix-the-flaky-login-test"),
-    (item(title="Fix: the  flaky (login) test!!"), "jdoe", "jdoe/wi-12-fix-the-flaky-login-test"),
-    (item(title="Café crème brûlée\nsecond line is ignored"), "jdoe", "jdoe/wi-12-cafe-creme-brulee"),
-    (item(title="修复登录测试"), "jdoe", "jdoe/wi-12"),
+    (item(), "jdoe", "jdoe/wi-3f9a1c2e-fix-the-flaky-login-test"),
+    (item(title="Fix: the  flaky (login) test!!"), "jdoe", "jdoe/wi-3f9a1c2e-fix-the-flaky-login-test"),
+    (item(title="Café crème brûlée\nsecond line is ignored"), "jdoe", "jdoe/wi-3f9a1c2e-cafe-creme-brulee"),
+    (item(title="修复登录测试"), "jdoe", "jdoe/wi-3f9a1c2e"),
     (item(sources=[GITHUB, LINEAR]), "jdoe", "jdoe/ENG-123-fix-the-flaky-login-test"),
-    (item(number=14, sources=[GITHUB]), "jdoe", "jdoe/wi-14-fix-the-flaky-login-test"),
-    (item(), None, "wi-12-fix-the-flaky-login-test"),
-    (item(), "", "wi-12-fix-the-flaky-login-test"),
+    (item(work_item_id=OTHER_ID, sources=[GITHUB]), "jdoe", "jdoe/wi-0be4d771-fix-the-flaky-login-test"),
+    (item(), None, "wi-3f9a1c2e-fix-the-flaky-login-test"),
+    (item(), "", "wi-3f9a1c2e-fix-the-flaky-login-test"),
     (item(title="ENG-123", sources=[LINEAR]), "jdoe", "jdoe/ENG-123"),
     (item(title="eng-123: Fix the login", sources=[LINEAR]), "jdoe", "jdoe/ENG-123-fix-the-login"),
-    (item(), " /alex/ ", "alex/wi-12-fix-the-flaky-login-test"),
-    (item(), "bad..prefix", "wi-12-fix-the-flaky-login-test"),
-    (item(title="Straße, Æsir, Øre, Łódź"), "jdoe", "jdoe/wi-12-strasse-aesir-ore-lodz"),
+    (item(), " /alex/ ", "alex/wi-3f9a1c2e-fix-the-flaky-login-test"),
+    (item(), "bad..prefix", "wi-3f9a1c2e-fix-the-flaky-login-test"),
+    (item(title="Straße, Æsir, Øre, Łódź"), "jdoe", "jdoe/wi-3f9a1c2e-strasse-aesir-ore-lodz"),
     (item(sources=[LINEAR, SourceLink(provider="linear", ref="ENG-9", url="https://linear.app/acme/issue/ENG-9")]),
      "jdoe", "jdoe/ENG-123-fix-the-flaky-login-test"),
-    (item(), "a" * 251, "wi-12-fix-the-flaky-login-test"),
+    (item(), "a" * 251, "wi-3f9a1c2e-fix-the-flaky-login-test"),
 ])
 def test_the_proposed_name_follows_the_rule_and_passes_git(work_item, prefix, expected):
     name = proposed_name(item=work_item, prefix=prefix)
@@ -51,9 +53,9 @@ def test_the_proposed_name_follows_the_rule_and_passes_git(work_item, prefix, ex
     assert git_accepts(name)
 
 
-def test_a_linear_ref_that_is_no_ticket_id_falls_back_to_the_number():
+def test_a_linear_ref_that_is_no_ticket_id_falls_back_to_the_short_id():
     odd = SourceLink(provider="linear", ref="not a ticket", url="https://linear.app/acme/view/x")
-    assert proposed_name(item=item(sources=[odd]), prefix="jdoe") == "jdoe/wi-12-fix-the-flaky-login-test"
+    assert proposed_name(item=item(sources=[odd]), prefix="jdoe") == "jdoe/wi-3f9a1c2e-fix-the-flaky-login-test"
 
 
 def test_the_slug_stops_at_50_characters_on_a_word_boundary():

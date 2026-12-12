@@ -1,17 +1,21 @@
 """Poll a migrated desktop store and follow the work item's PRs over time."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
+from sqlmodel import select
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import pr_worker
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
+from cowork.factory.models import FactoryPullRequestRow
 from cowork.factory.pr_worker import poll_prs_once
-from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate
+from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate, new_work_item_id
 from cowork.factory.work_items import create_work_item
+from cowork.factory.write_path import read_transaction
 from tests.factory.recorded_pr_work import RecordedWork, minute
 
 
@@ -99,6 +103,26 @@ def test_old_branch_generation_skips_detail_reads_for_another_items_merge(pr_wor
     pr_work.poll()
     alpha_reads = [path for repo, path, _ in pr_work.calls if repo == "alpha"]
     assert alpha_reads and all(path == ("pulls",) for path in alpha_reads)
+
+
+def test_a_polled_pull_request_is_recorded_under_the_work_items_id(pr_work):
+    pr_work.pull(repo="alpha", number=2, opened=3)
+    pr_work.poll()
+    with read_transaction(db_uri=pr_work.db_uri) as session:
+        rows = session.exec(select(FactoryPullRequestRow)).all()
+    assert [(row.repo, row.number, row.work_item_id, row.session_id) for row in rows] == [
+        ("acme/alpha", 2, pr_work.item_id, "build"),
+    ]
+    assert pr_work.links() == {("acme/alpha", 2): ("build", "draft", "branch")}
+
+
+@pytest.mark.parametrize("owner", ["owner", "other-owner"])
+def test_polling_an_id_the_owner_holds_no_item_under_contacts_no_provider(pr_work, owner):
+    pr_work.pull(repo="alpha", number=2, opened=3)
+    work_item_id = new_work_item_id() if owner == "owner" else pr_work.item_id
+    pr_worker._poll_item(db_uri=pr_work.db_uri, owner=owner, work_item_id=work_item_id, stop=threading.Event())
+    assert not pr_work.calls
+    assert pr_work.links() == {}
 
 
 @pytest.mark.parametrize("context", ["wrong-owner", "signed-out", "other-store", "organization"])
