@@ -272,7 +272,8 @@ class HookMatch(BaseModel):
     origin: str | None = None
     tool: str | None = None
     terminal_reason: TerminalReason | None = None
-    #: A generic permission notification also announced this dialog.
+    #: A generic permission notification opened this card before a detailed
+    #: report took it over (``cowork.factory.claude_permission_asks``).
     permission_notice: bool = False
     #: A detailed report replaced the card's first, generic label.
     enriched: bool = False

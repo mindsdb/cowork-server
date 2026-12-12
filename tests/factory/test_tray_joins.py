@@ -70,6 +70,7 @@ from tests.factory.tray_setup import (
     hook_capability,
     launch,
     ready_writer,
+    release,
     send,
     sends,
     set_state,
@@ -512,7 +513,7 @@ def test_a_send_desktop_main_held_before_enter_is_never_read_again(*, factory_ho
     page_id, capability = writer
     note = add_note(client=library_api, page_id=page_id)
     answer = send(client=library_api, page_id=page_id, notes=[note]).json()
-    queued = library_api.post(_delivery(send_id=answer["send_id"]), json={"result": "queued", "reason": "unsent_text"},
+    queued = library_api.post(_delivery(send_id=answer["send_id"]), json={"result": "queued", "reason": "not_delivered"},
                               headers=MAIN)
     assert (queued.json()["state"], queued.json()["closed"]) == ("returned", True)
     assert tray_notes(client=library_api, page_id=page_id) == [note["note_id"]]
@@ -520,7 +521,7 @@ def test_a_send_desktop_main_held_before_enter_is_never_read_again(*, factory_ho
 
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.reason, stored.reading_prompt_id) == ("returned", "unsent_text", None)
+    assert (stored.state, stored.reason, stored.reading_prompt_id) == ("returned", "not_delivered", None)
     assert tray_notes(client=library_api, page_id=page_id) == [note["note_id"]]
     assert tray_events(db_uri=factory_home.db_uri) == events
     started = _turn_started(factory_home=factory_home, prompt_id="p-1")
@@ -581,9 +582,9 @@ def test_a_prompt_with_part_of_a_sending_send_reads_nothing_and_the_report_retur
     started = _turn_started(factory_home=factory_home, prompt_id="p-1")
     assert [span["origin"] for span in started.data["spans"]] == ["tray_fence", "typed"]
 
-    queued = library_api.post(_delivery(send_id=answer["send_id"]), json={"result": "queued", "reason": "unsent_text"},
+    queued = library_api.post(_delivery(send_id=answer["send_id"]), json={"result": "queued", "reason": "not_delivered"},
                               headers=MAIN)
-    assert (queued.json()["state"], queued.json()["reason"]) == ("returned", "unsent_text")
+    assert (queued.json()["state"], queued.json()["reason"]) == ("returned", "not_delivered")
     assert tray_notes(client=library_api, page_id=page_id) == [note["note_id"] for note in added]
     assert [event[1] for event in tray_events(db_uri=factory_home.db_uri)] == ["sending", "returned"]
 
@@ -591,11 +592,11 @@ def test_a_prompt_with_part_of_a_sending_send_reads_nothing_and_the_report_retur
 def test_a_prompt_with_part_of_a_returned_send_keeps_its_notes_in_the_tray(*, factory_home, library_api, writer):
     page_id, capability = writer
     answer, added = _two_note_send(library_api=library_api, page_id=page_id)
-    library_api.post(_delivery(send_id=answer["send_id"]), json={"result": "queued", "reason": "unsent_text"},
+    library_api.post(_delivery(send_id=answer["send_id"]), json={"result": "queued", "reason": "not_delivered"},
                      headers=MAIN)
     hook(capability=capability, kind="UserPromptSubmit", prompt=_cut_short(answer=answer), prompt_id="p-1")
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.reason, stored.read_at) == ("returned", "unsent_text", None)
+    assert (stored.state, stored.reason, stored.read_at) == ("returned", "not_delivered", None)
     assert tray_notes(client=library_api, page_id=page_id) == [note["note_id"] for note in added]
     assert [event[1] for event in tray_events(db_uri=factory_home.db_uri)] == ["sending", "returned"]
 
@@ -855,15 +856,18 @@ def test_an_open_permission_dialog_holds_the_send_and_once_answered_in_the_tab_c
     assert _projection(factory_home=factory_home).blocking_asks
     note = add_note(client=library_api, page_id=page_id)
     held = send(client=library_api, page_id=page_id, notes=[note]).json()
-    assert (held["delivered"], held["reason"], held["parts"], held["recent_prompts"]) == ("held", "needs_you", [], [])
-    assert tray_notes(client=library_api, page_id=page_id) == [note["note_id"]]
+    assert (held["delivered"], held["reason"], held["recent_prompts"], held["asked_since_prompt"]) == (
+        "queued", "needs_you", [], False,
+    )
+    assert held["parts"] and tray_notes(client=library_api, page_id=page_id) == []
 
     _ran(capability=capability, prompt_id="p-1", call="test")
     assert _hook_asks(factory_home=factory_home) == [("permission", "answered_in_tab", "tab")]
     projection = _projection(factory_home=factory_home)
     assert (projection.state, projection.blocking_asks) == ("working", {})
-    answer = send(client=library_api, page_id=page_id, notes=[note]).json()
+    answer = release(client=library_api, send_id=held["send_id"]).json()
     assert (answer["delivered"], answer["writer_state"], answer["asked_since_prompt"]) == ("to_type", "working", True)
+    assert answer["parts"] == held["parts"]
 
 
 def test_a_dialog_opened_at_the_prompts_own_time_but_after_it_in_the_stream_counts(
@@ -1001,7 +1005,7 @@ def test_a_held_send_or_a_relaunched_writer_lists_no_prompts(*, factory_home, li
     page_id, _ = writer
     set_state(db_uri=factory_home.db_uri, state="needs_you")
     held = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
-    assert (held["delivered"], held["recent_prompts"]) == ("held", [])
+    assert (held["delivered"], held["recent_prompts"]) == ("queued", [])
     ready_writer(db_uri=factory_home.db_uri)
     assert _recent(factory_home=factory_home, library_api=library_api, page_id=page_id) == []
 
@@ -1071,7 +1075,7 @@ def test_esc_on_a_permission_dialog_holds_sends_only_until_the_users_next_prompt
     _dialog(capability=capability, prompt_id="p-1", call="clean", received_at=start + timedelta(seconds=1))
     note = add_note(client=library_api, page_id=page_id)
     held = send(client=library_api, page_id=page_id, notes=[note]).json()
-    assert (held["delivered"], held["reason"]) == ("held", "needs_you")
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
     assert _projection(factory_home=factory_home).state == "needs_you"
 
     # The user presses Esc on the dialog, which no hook reports, then submits another prompt.
@@ -1080,7 +1084,7 @@ def test_esc_on_a_permission_dialog_holds_sends_only_until_the_users_next_prompt
     assert _hook_asks(factory_home=factory_home) == [("permission", "answered_in_tab", "tab")]
     projection = _projection(factory_home=factory_home)
     assert (projection.state, projection.blocking_asks) == ("working", {})
-    answer = send(client=library_api, page_id=page_id, notes=[note]).json()
+    answer = release(client=library_api, send_id=held["send_id"]).json()
     assert (answer["delivered"], answer["writer_state"]) == ("to_type", "working")
     # The dialog opened before the latest prompt, so a digit typed now answers none.
     assert answer["asked_since_prompt"] is False
@@ -1098,7 +1102,7 @@ def test_a_prompt_stamped_before_a_dialog_opened_leaves_the_dialog_open(*, facto
     assert _hook_asks(factory_home=factory_home) == [("permission", "open", None)]
     assert _projection(factory_home=factory_home).state == "needs_you"
     held = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
-    assert (held["delivered"], held["reason"]) == ("held", "needs_you")
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
 
 
 def _worker_dialog(*, capability, prompt_id: str, received_at: datetime | None = None) -> None:
@@ -1129,7 +1133,7 @@ def test_a_teammates_permission_dialog_holds_sends_apart_from_the_writers_own(
     ]
     note = add_note(client=library_api, page_id=page_id)
     held = send(client=library_api, page_id=page_id, notes=[note]).json()
-    assert (held["delivered"], held["reason"]) == ("held", "needs_you")
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
     # A prompt can be a task notification's, which starts the writer's turn
     # while the teammate's dialog has focus, so the teammate's dialog stays.
     hook(capability=capability, kind="UserPromptSubmit", prompt="Next step.", prompt_id="p-2",
@@ -1141,7 +1145,7 @@ def test_a_teammates_permission_dialog_holds_sends_apart_from_the_writers_own(
          received_at=start + timedelta(seconds=5))
     _idle_notice(capability=capability, received_at=start + timedelta(seconds=6))
     assert _hook_asks(factory_home=factory_home) == [("permission", "answered_in_tab", "tab")] * 2
-    assert send(client=library_api, page_id=page_id, notes=[note]).json()["delivered"] == "to_type"
+    assert release(client=library_api, send_id=held["send_id"]).json()["delivered"] == "to_type"
 
 
 def _queues(*, factory_home, library_api, page_id: str) -> dict[str, tuple[bool, datetime | None]]:
@@ -2763,7 +2767,7 @@ def test_a_prompt_leaves_a_teammates_dialog_open(*, factory_home, library_api, w
     assert _hook_asks(factory_home=factory_home) == [("permission", "open", None)]
     assert _projection(factory_home=factory_home).state == "needs_you"
     held = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
-    assert (held["delivered"], held["reason"]) == ("held", "needs_you")
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
 
 
 def test_a_prompt_closes_only_a_dialog_of_the_writers_own_opened_two_seconds_before_it(
@@ -2807,7 +2811,7 @@ def test_the_idle_reminder_closes_a_pane_teammates_dialog_opened_two_seconds_bef
                                                                        microseconds=-1))
     assert _hook_asks(factory_home=factory_home) == [("permission", "open", None)]
     held = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
-    assert (held["delivered"], held["reason"]) == ("held", "needs_you")
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
     _idle_notice(capability=capability, received_at=opened + timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS))
     assert _hook_asks(factory_home=factory_home) == [("permission", "answered_in_tab", "tab")]
     assert _projection(factory_home=factory_home).blocking_asks == {}
@@ -2877,7 +2881,7 @@ def test_an_in_process_teammates_dialog_stays_open_until_the_teammates_own_hook(
     _idle_notice(capability=capability, received_at=at(40_000))
     assert _hook_asks(factory_home=factory_home) == [("permission", "open", None)]
     held = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
-    assert (held["delivered"], held["reason"]) == ("held", "needs_you")
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
 
     if closer == "PostToolUse":
         hook(capability=capability, kind="PostToolUse", prompt_id=NOTIFIED_PROMPT, received_at=at(55_271),
