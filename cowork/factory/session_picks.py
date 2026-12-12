@@ -1,0 +1,109 @@
+"""A running hosted Claude Code agent's model and effort picks, which its
+composer saves for the agent's next resume (``SESSION_PICKS_PATH``).
+
+A pick reaches the agent only when desktop main next starts its process again
+(``cowork.factory.relaunch``), as ``--model`` and ``--effort``, with Ultracode
+beside the effort. Cowork never types ``/model`` or ``/effort`` into the
+agent's terminal and never sets ``CLAUDE_CODE_EFFORT_LEVEL``, so the running
+process keeps its own model and level until then.
+
+A save stores the window's ``model.changed`` and ``effort.changed``, each only
+when its value changed, so the agent's pick on its Agents row and in the Inbox
+moves at once (``session_state``). The relaunch takes the model from that pick
+(``relaunch._model_picked_since_turn``), Ultracode from that pick too, and the
+effort from the tab's ``resume_effort``, which the save sets. Two rules drop a
+pick that the conversation already carries, and each keeps a composer pick
+until a later launch takes it: ``_model_picked_since_turn`` counts only a turn
+of a later launch as a reply on the pick, and
+``resume_effort.observe_stop_effort`` clears no pick on a Stop at the level the
+process ran at when the pick was saved.
+"""
+
+from sqlmodel import Session
+
+from cowork.factory.ask_records import harness_offers
+from cowork.factory.event_stream import UnknownSession, append_in_transaction
+from cowork.factory.events import EffortChanged, EffortChangedData, ModelChanged, ModelChangedData
+from cowork.factory.models import FactoryHostedTab, FactorySessionRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.resume_effort import running_level
+from cowork.factory.schemas import SessionPicks, SessionPicksWrite
+from cowork.factory.session_launches import last_launch_state_in_transaction, registered_on
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.write_path import write_transaction
+
+
+class PicksLocked(Exception):
+    """The window can't change this agent's picks (``SESSION_PICKS_LOCKED``)."""
+
+
+class EffortNotOffered(ValueError):
+    """Claude Code takes no such ``--effort``."""
+
+
+def save_session_picks(*, db_uri: str, owner: str, session_id: str, write: SessionPicksWrite) -> SessionPicks:
+    """Save ``write`` for ``owner``'s hosted Claude Code agent and answer its
+    picks after the save. A write that changes neither the pick nor what the
+    next resume passes stores nothing.
+
+    Raises ``UnknownSession`` for a session that isn't one of ``owner``'s
+    agents; ``PicksLocked`` for another harness's agent, a Done agent, whose
+    row takes no event (``session_state.reduce_session``), and a Claude Code
+    agent whose newest launch's process hasn't registered, since its spawn
+    sets the tab's resume effort (``hosted_tabs.record_spawned``) and would
+    replace the pick; and ``EffortNotOffered``. Each refusal writes nothing.
+    """
+    with write_transaction(db_uri=db_uri) as db:
+        stored = db.get(FactorySessionRow, session_id)
+        if stored is None or stored.user_id != owner:
+            raise UnknownSession(session_id)
+        agent = SessionProjection.model_validate(stored.projection)
+        if agent.harness != "claude_code" or agent.state == "done":
+            raise PicksLocked(session_id)
+        if not harness_offers(harness="claude_code", effort=write.effort):
+            raise EffortNotOffered(write.effort)
+        tab = db.get(FactoryHostedTab, session_id)
+        newest = last_launch_state_in_transaction(session=db, session_id=session_id)
+        if tab is None or newest is None or (newest[1] and not registered_on(launch=newest[0], tab=tab)):
+            raise PicksLocked(session_id)
+        launch_seq = tab.launch_seq if tab.launch_seq is not None else newest[0].seq
+        published = _save(db=db, stored=stored, agent=agent, tab=tab, launch_seq=launch_seq, write=write)
+        saved = SessionProjection.model_validate(stored.projection).pick
+    if published:
+        notifier_for(db_uri=db_uri).publish()
+    return SessionPicks(model=saved.model, effort=saved.effort, ultracode=saved.ultracode)
+
+
+def _save(
+    *, db: Session, stored: FactorySessionRow, agent: SessionProjection, tab: FactoryHostedTab, launch_seq: int,
+    write: SessionPicksWrite,
+) -> bool:
+    """Store the changed picks and set the tab's, in the caller's transaction. Answers whether it stored an event."""
+    pick = agent.pick
+    published = False
+    model = write.model if write.model is not None else pick.model
+    if model != pick.model:
+        append_in_transaction(session=db, event=ModelChanged(
+            user_id=stored.user_id, project_id=stored.project_id, session_id=agent.session_id,
+            work_item_id=agent.work_item_id, harness="claude_code", source="window",
+            data=ModelChangedData(from_model=pick.model, to_model=model, by="window"),
+        ))
+        published = True
+    effort = write.effort if write.effort is not None else pick.effort
+    resume_effort = write.effort if write.effort is not None else tab.resume_effort
+    if effort == pick.effort and write.ultracode == pick.ultracode and resume_effort == tab.resume_effort:
+        return published
+    running = running_level(db=db, tab=tab, launch_seq=launch_seq)
+    if write.ultracode and not pick.ultracode and resume_effort is None:
+        # Desktop main passes Ultracode only beside ``--effort``, so turning it on takes the effort the composer
+        # shows, else the level the process runs at.
+        resume_effort = pick.effort or running
+    append_in_transaction(session=db, event=EffortChanged(
+        user_id=stored.user_id, project_id=stored.project_id, session_id=agent.session_id,
+        work_item_id=agent.work_item_id, harness="claude_code", source="window",
+        data=EffortChangedData(from_effort=running, to_effort=effort, ultracode=write.ultracode),
+    ))
+    tab.resume_effort = resume_effort
+    tab.ultracode = write.ultracode
+    db.add(tab)
+    return True

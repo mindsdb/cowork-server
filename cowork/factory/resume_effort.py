@@ -13,10 +13,17 @@ frontmatter names an effort runs its turn at that level. Their Stops clear
 nothing. Ultracode runs at the session's own level, so its Stops report that
 level and need no rule of their own.
 
+The agent's composer saves a pick for the next resume
+(``cowork.factory.session_picks``) and never changes the running process's
+level, so that process's Stops go on reporting the level it ran at. A Stop at
+that level clears no composer pick; a Stop at another level means a
+``/effort`` since, which clears it.
+
 Each Stop's level stays on its own ``turn.ended`` (``TurnEndedData.effort``).
 """
 
 import re
+from collections.abc import Iterator
 
 from pydantic import TypeAdapter, ValidationError
 from sqlmodel import Session, col, select
@@ -101,15 +108,80 @@ def _ran_a_skill(*, db: Session, session_id: str, after_seq: int) -> bool:
     return skill is not None
 
 
+def _stop_levels(*, db: Session, session_id: str, launch_seq: int, after_seq: int, newest_first: bool) -> Iterator[str]:
+    """The levels that the main-thread Stops of launch ``launch_seq`` stored
+    after ``after_seq`` reported at turns that ran at no level of their own,
+    newest or oldest first."""
+    data = col(FactoryEventRow.data)
+    order = col(FactoryEventRow.seq).desc() if newest_first else col(FactoryEventRow.seq)
+    stops = db.exec(select(data["effort"].as_string(), data["turn_index"].as_integer()).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.seq > max(launch_seq, after_seq),
+        FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "hook",
+        data["effort"].as_string().is_not(None), data["turn_index"].as_integer().is_not(None),
+    ).order_by(order)).all()
+    for level, turn_index in stops:
+        if not may_run_at_its_own_level(db=db, session_id=session_id, launch_seq=launch_seq, turn_index=turn_index):
+            yield level
+
+
+def window_pick(*, db: Session, session_id: str, launch_seq: int) -> FactoryEventRow | None:
+    """The newest effort pick the agent's composer saved since launch
+    ``launch_seq`` began (``cowork.factory.session_picks``)."""
+    return db.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
+        FactoryEventRow.kind == "effort.changed", FactoryEventRow.source == "window",
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def running_level(*, db: Session, tab: FactoryHostedTab, launch_seq: int) -> str | None:
+    """The level the tab's process of launch ``launch_seq`` runs at, as far
+    as the store knows. A main-thread Stop reports the level in force, so the
+    launch's newest Stop at a turn of no level of its own says it. Before any
+    such Stop, the process runs at the level its launch passed: the tab's
+    resume effort as the process spawned, or, once a composer pick replaced
+    that, the level the pick kept as its ``from_effort``. None when the launch
+    passed no level and no Stop has reported one."""
+    for level in _stop_levels(db=db, session_id=tab.tab_id, launch_seq=launch_seq, after_seq=launch_seq,
+                              newest_first=True):
+        return level
+    picked = window_pick(db=db, session_id=tab.tab_id, launch_seq=launch_seq)
+    if picked is not None:
+        before = picked.data.get("from_effort")
+        return before if isinstance(before, str) else None
+    return tab.resume_effort
+
+
+def _level_at_pick(*, db: Session, tab: FactoryHostedTab, launch_seq: int, picked: FactoryEventRow) -> str | None:
+    """The level the process ran at when the composer saved ``picked``: its
+    ``from_effort``, or, when no record said, the level the launch's first
+    Stop after the pick reported at a turn of no level of its own. None until
+    that Stop."""
+    before = picked.data.get("from_effort")
+    if isinstance(before, str):
+        return before
+    return next(_stop_levels(db=db, session_id=tab.tab_id, launch_seq=launch_seq, after_seq=picked.seq,
+                             newest_first=False), None)
+
+
 def observe_stop_effort(
     *, db: Session, tab: FactoryHostedTab, payload: hook_inputs.ClaudeHook, launch_seq: int, turn_index: int,
 ) -> None:
     """Clear ``tab.resume_effort`` when this main-thread Stop reports another
     level and its turn ran at no level of its own. The caller passes only a
-    current hook on the tab's own launch."""
+    current hook on the tab's own launch.
+
+    A composer pick saved during the launch stays while the Stop reports the
+    level the process ran at when the pick was saved, since Cowork never
+    changes a running process's level. When no record said that level, the
+    launch's first Stop after the pick sets it."""
     level = stop_effort_level(payload=payload)
     if tab.resume_effort is None or level is None or level == tab.resume_effort:
         return
+    picked = window_pick(db=db, session_id=tab.tab_id, launch_seq=launch_seq)
+    if picked is not None:
+        before = _level_at_pick(db=db, tab=tab, launch_seq=launch_seq, picked=picked)
+        if before is None or level == before:
+            return
     if may_run_at_its_own_level(db=db, session_id=tab.tab_id, launch_seq=launch_seq, turn_index=turn_index):
         return
     tab.resume_effort = None

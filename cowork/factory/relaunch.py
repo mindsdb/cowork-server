@@ -299,7 +299,11 @@ def _model_picked_since_turn(
     Stop ended it. A turn that started before the change keeps the older model
     even when its Stop arrives after a ``/model``, an Esc before any reply ends
     a turn with no Stop, and another conversation's turns, as before a
-    ``/resume``, are not the one the resume reopens.
+    ``/resume``, are not the one the resume reopens. The agent's composer
+    saves a pick (``cowork.factory.session_picks``) without changing the
+    running process's model, so a turn replied on that pick only when it
+    started after a later launch began, one that started the process again
+    with ``--model``.
 
     A records delete removes the model changes and turns that say whether
     the conversation's last reply carries the pick, and opens the agent's
@@ -314,6 +318,15 @@ def _model_picked_since_turn(
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if model is None or changed is None or changed.data.get("to_model") != model:
         return None
+    since = changed.seq
+    if changed.source == "window":
+        relaunched = session.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == session_id, FactoryEventRow.source == "launcher",
+            FactoryEventRow.kind == "session.launching", FactoryEventRow.seq > changed.seq,
+        ).order_by(col(FactoryEventRow.seq)).limit(1)).first()
+        if relaunched is None:
+            return model
+        since = relaunched
     started = aliased(FactoryEventRow)
     ended = aliased(FactoryEventRow)
     replied = select(ended.seq).where(
@@ -322,7 +335,7 @@ def _model_picked_since_turn(
         col(ended.data)["reason"].as_string() == "stop",
     ).exists()
     turn_since = session.exec(select(started.seq).where(
-        started.session_id == session_id, started.kind == "turn.started", started.seq > changed.seq,
+        started.session_id == session_id, started.kind == "turn.started", started.seq > since,
         started.harness_session_id == harness_session_id, replied,
     ).limit(1)).first()
     return model if turn_since is None else None

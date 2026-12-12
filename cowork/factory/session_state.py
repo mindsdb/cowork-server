@@ -996,8 +996,12 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         value = data.get("to_" + field)
         # None restores the harness's own pick: the default effort, or Anton's Model Router.
         if isinstance(value, str) or ("to_" + field in data and value is None):
+            changes = {field: value}
+            # A composer's effort pick carries its Ultracode beside the effort (``EffortChangedData.ultracode``).
+            if kind == "effort.changed" and isinstance(data.get("ultracode"), bool):
+                changes["ultracode"] = data["ultracode"]
             try:
-                pick = HarnessPick.model_validate({**row.pick.model_dump(), field: value})
+                pick = HarnessPick.model_validate({**row.pick.model_dump(), **changes})
             except ValidationError:
                 return row
             row = _activity(row.model_copy(update={"pick": pick}), event)
