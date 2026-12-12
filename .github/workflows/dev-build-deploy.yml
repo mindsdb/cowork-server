@@ -16,6 +16,45 @@ defaults:
     shell: bash
 
 jobs:
+  factory-contract:
+    if: github.base_ref == 'factory-m0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: mindsdb/cowork
+          ref: factory-m0
+          path: cowork
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: cowork-server
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cowork/package-lock.json
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.30"
+          python-version: "3.12"
+          cache-dependency-glob: cowork-server/uv.lock
+      - run: npm ci --ignore-scripts
+        working-directory: cowork
+      - run: uv sync --locked --directory cowork-server
+      - name: Run the paired Factory contract
+        working-directory: cowork
+        env:
+          FACTORY_SIDECAR_CHECKOUT: ${{ github.workspace }}/cowork-server
+        run: |
+          git log -1 --format='Cowork %H'
+          git -C "$FACTORY_SIDECAR_CHECKOUT" log -1 --format='cowork-server %H'
+          npm test -- src/shared/factory-contract.test.ts --reporter=default --reporter=junit --outputFile.junit=factory-contract.xml
+          python3 scripts/check-native-results.py factory-contract.xml --all 1
+
   ordinary-evidence:
     # A release PR's label event uses promotion-evidence only. No needs, so on a
     # revision event this job skips at run start and every check enters its
@@ -211,7 +250,7 @@ jobs:
     name: PR tests
     runs-on: ubuntu-latest
     permissions: {}
-    needs: [ordinary-evidence, promotion-evidence, run-unit-tests, run-service-tests, wheels-available, codeql, workflow-lint, final-release-lock]
+    needs: [ordinary-evidence, promotion-evidence, run-unit-tests, run-service-tests, wheels-available, codeql, workflow-lint, final-release-lock, factory-contract]
     if: always()
     steps:
       - name: Require a verified source or the complete fresh tests
@@ -225,6 +264,7 @@ jobs:
           STAGING_URL: ${{ needs.promotion-evidence.outputs.url }}
           AGGREGATE_URL: ${{ needs.promotion-evidence.outputs.aggregate-url }}
           UNITS: ${{ needs.run-unit-tests.result }}
+          FACTORY_CONTRACT: ${{ needs.factory-contract.result }}
           SERVICES: ${{ needs.run-service-tests.result }}
           WHEELS: ${{ needs.wheels-available.result }}
           CODEQL: ${{ needs.codeql.result }}
@@ -237,7 +277,7 @@ jobs:
           # revision. A passing run prints neither, so an evidence lookup that timed
           # out before the fresh tests passed leaves no stale error.
           fail() {
-            for result in "$ORDINARY_RESULT" "$PROMOTION_RESULT" "$UNITS" "$SERVICES" "$WHEELS" "$CODEQL" "$LINT" "$FINAL_LOCK"; do
+            for result in "$ORDINARY_RESULT" "$PROMOTION_RESULT" "$UNITS" "$SERVICES" "$WHEELS" "$CODEQL" "$LINT" "$FINAL_LOCK" "$FACTORY_CONTRACT"; do
               if [[ "$result" == cancelled ]]; then
                 echo '::error title=PR tests canceled::Another PR event or a manual cancel stopped these tests. The newest run for this PR reports PR tests.'
                 break
@@ -248,6 +288,7 @@ jobs:
             fi
             exit 1
           }
+          [[ "$BASE" != factory-m0 || "$FACTORY_CONTRACT" == success ]] || fail
           if [[ "$ORDINARY" == true ]]; then
             [[ "$ORDINARY_RESULT" == success && -n "$ORDINARY_URL" && "$UNITS" == skipped && "$SERVICES" == skipped ]] || fail
             [[ "$WHEELS" == success && "$CODEQL" == skipped && "$LINT" == skipped && "$FINAL_LOCK" == skipped ]] || fail
