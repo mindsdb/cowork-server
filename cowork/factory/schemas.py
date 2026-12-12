@@ -159,8 +159,8 @@ class FactoryState(BaseModel):
     #: saw the close's event, so this list is how it shows the card closed.
     recent_restarted_asks: list[OpenAsk] = Field(default_factory=list)
     sessions: list[SnapshotSessionRow] = Field(default_factory=list)
-    #: The signed-in owner's work items, open and closed, in number order;
-    #: empty when no owner is signed in.
+    #: The signed-in owner's work items, open and closed, oldest first by
+    #: creation time and then by ID; empty when no owner is signed in.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)
     #: The cost of each of the signed-in owner's agents in ``sessions`` that
     #: has a session record; empty when no owner is signed in.

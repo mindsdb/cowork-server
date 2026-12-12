@@ -33,7 +33,7 @@ from cowork.factory.library_contracts import (
     Anchor,
 )
 from cowork.factory.lineage import FactoryMigrationFailed, factory_alembic_config, run_factory_migrations
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import WorkItemCreate, canonical_work_item_id
 
 OWNER = "owner"
 PROJECT = "alpha"
@@ -792,12 +792,14 @@ def _seed_old_store(*, db_uri: str, title: str):
 def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(factory_home, empty_factory_database):
     _seed_old_store(db_uri=factory_home.db_uri, title="Café")
     run_factory_migrations(db_uri=factory_home.db_uri)
-    page_id, = factory_home.rows(sql="SELECT notes_page_id FROM factory_work_items")[0]
+    (work_item_id, page_id), = factory_home.rows(sql="SELECT id, notes_page_id FROM factory_work_items")
+    assert canonical_work_item_id(work_item_id=work_item_id) == work_item_id
     assert factory_home.rows(sql="SELECT pending_version FROM library_pages") == [(1,)]
     query = {"db_uri": factory_home.db_uri, "owner_user_id": OWNER}
     assert list_pages(**query) == []
-    note, = list_pages(**query, work_item_id="wi_7")
-    assert note.page_id == page_id and note.work_item_number == 3 and note.work_item_title == "Café"
+    assert list_pages(**query, work_item_id="wi_7") == []
+    note, = list_pages(**query, work_item_id=work_item_id)
+    assert (note.page_id, note.work_item_id, note.work_item_title) == (page_id, work_item_id, "Café")
     assert note.kind == "note" and note.writer_session_id is None
     assert note.body_markdown == "Café\n\nhttps://example.test/path"
     assert _file(home=factory_home, page=note).read_bytes() == note.body_markdown.encode()

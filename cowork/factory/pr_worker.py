@@ -51,7 +51,7 @@ def _claimed_elsewhere(
             for batch in batched(numbers, 500):
                 matches = session.exec(select(FactoryPullRequestRow.number).where(
                     FactoryPullRequestRow.owner_user_id == item.owner_user_id,
-                    FactoryPullRequestRow.work_item_id != int(item.id[3:]),
+                    FactoryPullRequestRow.work_item_id != item.id,
                     FactoryPullRequestRow.origin == repository.origin, FactoryPullRequestRow.repo == repository.repo,
                     col(FactoryPullRequestRow.number).in_(batch),
                 ))
@@ -158,9 +158,9 @@ def _observations(
     return list(found.values()), complete
 
 
-def _poll_item(*, db_uri: str, owner: str, row_id: int, stop: threading.Event) -> None:
+def _poll_item(*, db_uri: str, owner: str, work_item_id: str, stop: threading.Event) -> None:
     with read_transaction(db_uri=db_uri) as session:
-        row = session.get(FactoryWorkItemRow, row_id)
+        row = session.get(FactoryWorkItemRow, work_item_id)
         if row is None or row.owner_user_id != owner:
             return
         item = _read(session=session, row=row)
@@ -170,7 +170,7 @@ def _poll_item(*, db_uri: str, owner: str, row_id: int, stop: threading.Event) -
         project, _ = connector_read_scope_in_session(session=session, project_id=item.project_id)
         records = {
             (record.repo.casefold(), record.number): record for record in session.exec(select(FactoryPullRequestRow).where(
-                FactoryPullRequestRow.work_item_id == row_id, FactoryPullRequestRow.owner_user_id == owner,
+                FactoryPullRequestRow.work_item_id == work_item_id, FactoryPullRequestRow.owner_user_id == owner,
             ))
         }
 
@@ -198,15 +198,15 @@ def poll_prs_once(*, db_uri: str, stop: threading.Event | None = None) -> None:
             FactoryWorkItemRow.owner_user_id == owner, FactoryWorkItemRow.item_type == "work_item",
             or_(col(FactoryWorkItemRow.id).in_(select(FactoryWorkItemMember.work_item_id)),
                 func.json_array_length(FactoryWorkItemRow.prs) > 0),
-        ).order_by(FactoryWorkItemRow.id)).all()
-    for row_id in ids:
+        ).order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))).all()
+    for work_item_id in ids:
         if stop.is_set():
             break
         try:
-            _poll_item(db_uri=db_uri, owner=owner, row_id=row_id, stop=stop)
+            _poll_item(db_uri=db_uri, owner=owner, work_item_id=work_item_id, stop=stop)
         except Exception as exc:
             # The next cycle retries the item. Provider/validation error text can contain private input.
-            logger.warning("Factory PR poll failed for wi_%s (%s)", row_id, type(exc).__name__)
+            logger.warning("Factory PR poll failed for %s (%s)", work_item_id, type(exc).__name__)
 
 
 async def follow_work_item_prs(*, db_uri: str) -> None:

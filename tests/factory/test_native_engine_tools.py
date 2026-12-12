@@ -83,7 +83,7 @@ async def test_codex_start_work_calls_cowork_tools_and_edits_nothing(
         [workspace] = await _prepare(client=client, receipt=receipt, session_id=session_id)
         readme = (workspace / "README.md").read_bytes()
         script = [
-            [cowork_call("read", "work_item_get", {"work_item_id": f"wi_{receipt['number']}"})],
+            [cowork_call("read", "work_item_get", {"work_item_id": receipt["id"]})],
             [cowork_call("page", "library_write", {"kind": "findings", "title": "Login test flake", "markdown": FINDINGS})],
             [patch_new_file("patch")],
             [sandboxed_append("sandboxed")],

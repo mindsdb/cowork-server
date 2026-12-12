@@ -17,14 +17,14 @@ from cowork.factory.contract import GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_
 from cowork.factory.event_stream import events_after
 from cowork.factory.go_records import CODEX_START_LINE_SHELL, CodexStartLineShell, codex_shell_line, record_go
 from cowork.factory.handoffs import (
-    CONVERSATION_CHANGED, PLAN_STEPS, HandoffError, StepDoneInput, _proposal, read_gate_decisions, step_done,
-    withdraw_hosted_plan_on_conversation_change,
+    CONVERSATION_CHANGED, PLAN_STEPS, HandoffError, StepDoneInput, _proposal, read_gate_decisions, start_line_for_harness,
+    step_done, withdraw_hosted_plan_on_conversation_change,
 )
 from cowork.factory.hooks import ReceivedHook
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_launch_go, test_start_box
@@ -44,13 +44,21 @@ store = test_launch_go.store
 
 #: The pick a hand-off's card sends for Codex · your sign-in.
 CODEX = {"model": None, "effort": "high", "ultracode": False, "harness": "codex_tab"}
-#: The general item's hand-off proposal on Claude Code, which ``resolve_start_prefill`` opens for this account.
-ANSWER_LINE = (
-    "Answer on work item 1 (general). Read it with work_item_get for wi_1, and load your Factory skills general and "
-    "answer-question (in Claude Code, cowork-factory:general and cowork-factory:answer-question) and follow them."
-)
-#: The same agent's line on a Codex tab, which no Factory skill reaches.
-CODEX_ANSWER_LINE = "Answer on work item 1 (general). Read it with work_item_get for wi_1."
+
+
+def codex_answer_line(item_id: str) -> str:
+    """The general item's Answer line on a Codex tab, which no Factory skill reaches."""
+    return f"Answer on work item {short_work_item_id(item_id)} (general). Read it with work_item_get for {item_id}."
+
+
+def answer_line(item_id: str) -> str:
+    """The general item's hand-off proposal on Claude Code, which ``resolve_start_prefill`` opens for this account."""
+    return codex_answer_line(item_id).removesuffix(".") + (
+        ", and load your Factory skills general and answer-question (in Claude Code, cowork-factory:general and "
+        "cowork-factory:answer-question) and follow them."
+    )
+
+
 #: The pick a hand-off's card sends on each hosted harness.
 HOSTED_PICKS = {"claude_code": PICK, "codex_tab": CODEX}
 
@@ -93,7 +101,7 @@ async def answer_hand_off(client, body, home) -> tuple[str, str]:
     item_id, _ = await _start_item(client, body, "general")
     await _gate(client, item_id)
     card = _only_card(home)
-    assert (card.proposal.harness, card.proposal.start_line) == ("claude_code", ANSWER_LINE)
+    assert (card.proposal.harness, card.proposal.start_line) == ("claude_code", answer_line(item_id))
     started = await _answer(client, card, "start", pick=CODEX, start_line=card.proposal.start_line)
     assert started.status_code == 200, started.text
     return item_id, card.ask_id
@@ -113,18 +121,19 @@ async def test_the_start_box_records_a_codex_tabs_line_with_no_factory_skill(api
             **body, "work_kind": "docs", "opening": opening, "pick": CODEX,
         })
         assert posted.status_code == 201, posted.text
-        ask_id = posted.json()["proposal_ask_id"]
+        item_id, ask_id = posted.json()["id"], posted.json()["proposal_ask_id"]
         assert "load your Factory skills docs and start-work" in _row(factory_home, ask_id).proposal["start_line"]
         await codex_go(client, ask_id)
     # The card shows the line for the harness it picks, which is the line the go records.
     row = _row(factory_home, ask_id)
     assert row.go_start_line == row.proposal["start_line_heads"]["codex_tab"]
     assert _row(factory_home, ask_id).go_start_line == (
-        "Start work on work item 1 (docs). Read it with work_item_get for wi_1. Then save your findings with "
+        f"Start work on work item {short_work_item_id(item_id)} (docs). Read it with work_item_get for {item_id}. "
+        "Then save your findings with "
         "library_write. Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
         "Omit next and end your turn. Cowork opens the next prompt when the person signs off."
     )
-    assert item_of(factory_home, "wi_1").prompts[-1].text == _row(factory_home, ask_id).go_start_line
+    assert item_of(factory_home, item_id).prompts[-1].text == _row(factory_home, ask_id).go_start_line
 
 
 async def test_the_start_box_names_the_skills_again_when_the_click_leaves_a_codex_tab(api, body, factory_home):
@@ -153,15 +162,31 @@ def test_a_hand_offs_proposal_carries_its_opening_words_on_each_harness_its_card
     }})
     proposal = _proposal(item=item, next_agent="answer", note="Check the release notes first.", opening=opening,
                          update_page_id=None)
-    codex_line = f"Answer on work item {item.number} (general). Read it with work_item_get for {item.id}."
-    claude_line = codex_line.removesuffix(".") + (
-        ", and load your Factory skills general and answer-question (in Claude Code, cowork-factory:general and "
-        "cowork-factory:answer-question) and follow them."
-    )
+    codex_line, claude_line = codex_answer_line(item.id), answer_line(item.id)
     assert proposal.start_line_heads == {
         "claude_code": claude_line, "codex_engine": claude_line, "codex_tab": codex_line,
     }
     assert proposal.start_line == claude_line + "\nCheck the release notes first."
+
+
+@pytest.mark.parametrize("picked", ["codex_tab", "claude_code"])
+def test_a_stored_line_gets_the_picked_harnesss_opening_words_only_where_it_opens_with_the_proposals(store, picked):
+    item = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                            item=WorkItemCreate(title="Answer the question", work_kind="general"))
+    lines = {"claude_code": answer_line(item.id), "codex_tab": codex_answer_line(item.id)}
+
+    def rehead(line: str) -> str:
+        return start_line_for_harness(start_line=line, item=item, next_agent="answer", update_page_id=None,
+                                      proposed="claude_code", picked=picked)
+
+    assert rehead(lines["claude_code"] + "\nCheck the release notes first.") == (
+        lines[picked] + "\nCheck the release notes first."
+    )
+    # A line that opens with other words, such as another work item's, stays as written.
+    other = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                             item=WorkItemCreate(title="Another question", work_kind="general"))
+    for kept in (answer_line(other.id), lines["claude_code"].replace(item.id, short_work_item_id(item.id))):
+        assert rehead(kept) == kept
 
 
 async def hand_off_on(client, body, harness: str) -> str:
@@ -209,7 +234,7 @@ async def test_a_hand_offs_codex_go_rebuilds_the_sidecars_words_and_keeps_the_us
         # The words after the sidecar's own, here a line the user added, stay as the user wrote them.
         added = card.proposal.start_line + "\nCheck the release notes first."
         assert (await _answer(client, card, "start", pick=CODEX, start_line=added)).status_code == 200
-    assert _row(factory_home, card.ask_id).go_start_line == CODEX_ANSWER_LINE + "\nCheck the release notes first."
+    assert _row(factory_home, card.ask_id).go_start_line == codex_answer_line(item_id) + "\nCheck the release notes first."
 
 
 async def test_a_hand_offs_codex_go_keeps_a_line_whose_opening_the_user_rewrote(api, body, factory_home):
@@ -217,7 +242,7 @@ async def test_a_hand_offs_codex_go_keeps_a_line_whose_opening_the_user_rewrote(
         item_id, _ = await _start_item(client, body, "general")
         await _gate(client, item_id)
         card = _only_card(factory_home)
-        rewritten = "Answer the question in work item 1, and load your docs skill."
+        rewritten = f"Answer the question in work item {short_work_item_id(item_id)}, and load your docs skill."
         assert (await _answer(client, card, "start", pick=CODEX, start_line=rewritten)).status_code == 200
     assert _row(factory_home, card.ask_id).go_start_line == rewritten
 
@@ -266,7 +291,7 @@ def test_a_note_that_opens_with_a_bang_never_opens_the_hand_offs_line(store):
         "harness": "codex_tab", "model": None, "effort": None, "mode": "manual",
     }})
     proposal = _proposal(item=item, next_agent="build", note="!touch x", opening=opening, update_page_id=None)
-    assert proposal.start_line.startswith(f"Build on work item {item.number} (feature).")
+    assert proposal.start_line.startswith(f"Build on work item {short_work_item_id(item.id)} (feature).")
     assert not codex_shell_line(start_line=proposal.start_line)
 
 
@@ -286,13 +311,13 @@ async def test_a_codex_hand_off_advances_at_the_trust_steps_spawn_and_never_agai
         assert _row(factory_home, ask_id).go_used_at is not None
         advanced = item_of(factory_home, item_id)
         assert (advanced.flow_step, advanced.session_ids) == ("answer", [*before.session_ids, session_id])
-        assert advanced.prompts[-1].text == CODEX_ANSWER_LINE
+        assert advanced.prompts[-1].text == codex_answer_line(item_id)
         # The trust step's own exit leaves the agent for Start again, with no ended card.
         await codex_exits(client, session_id, seq)
         assert ended_cards(factory_home, session_id) == []
         again = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
         assert again.status_code == 200, again.text
-        assert again.json()["start_line"] == CODEX_ANSWER_LINE
+        assert again.json()["start_line"] == codex_answer_line(item_id)
         await codex_registers(client, session_id, again.json()["launch_seq"])
     after = item_of(factory_home, item_id)
     assert (after.flow_step, after.session_ids, len(after.prompts)) == (
@@ -362,7 +387,7 @@ async def test_a_failed_start_again_opens_no_ended_card_and_starts_again(api, bo
         await start_again_fails(client, session_id, seq)
         assert ended_cards(factory_home, session_id) == []
         retry = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
-        assert (retry.status_code, retry.json()["start_line"]) == (200, CODEX_ANSWER_LINE)
+        assert (retry.status_code, retry.json()["start_line"]) == (200, codex_answer_line(item_id))
         await codex_registers(client, session_id, retry.json()["launch_seq"])
     after = item_of(factory_home, item_id)
     assert (after.flow_step, after.session_ids, len(after.prompts)) == (

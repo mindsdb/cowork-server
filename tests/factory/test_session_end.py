@@ -74,7 +74,7 @@ def _envelope(store: Store, session_id: str, harness: str) -> dict:
 
 
 def launch(store: Store, *, harness: str = "claude_code", flow_agent: str = "build",
-           name: str = "build-12") -> tuple[str, int]:
+           name: str = "build-3f9a1c2e") -> tuple[str, int]:
     """A launched agent with its session record, working on its first turn."""
     session_id = str(uuid4())
     pick = ev.HarnessPick(harness=harness, model="opus", mode="manual",
@@ -260,10 +260,10 @@ def plant(store: Store, case: str, session_id: str, launch_seq: int) -> str | No
                  expires_at=datetime.now(UTC) + timedelta(minutes=10))
         get_ask_broker(db_uri=store.db_uri).expire(ask_id="expiring")
     elif case == "other_agent":
-        other, _ = launch(store, name="build-12b")
+        other, _ = launch(store, name="build-3f9a1c2e-b")
         open_ask(store, other, "permission")
     elif case == "other_agents_close_request":
-        other, other_seq = launch(store, name="build-12b")
+        other, other_seq = launch(store, name="build-3f9a1c2e-b")
         assert request_close(store, other, other_seq) is not None
     elif case in ("next_agent", "work_item_change"):
         open_ask(store, session_id, case)
@@ -329,7 +329,7 @@ async def test_the_close_check_names_a_running_turn_background_tasks_and_wakeups
     async with _client() as client:
         path = SESSION_CLOSE_CHECK_PATH.format(session_id=session_id)
         working = (await client.get(path, headers=BEARER)).json()
-        assert working == {"session_id": session_id, "name": "build-12", "open_asks": [], "running_turn": True,
+        assert working == {"session_id": session_id, "name": "build-3f9a1c2e", "open_asks": [], "running_turn": True,
                            "background_tasks": 0, "recurring_crons": 0, "pending_wakeups": 0}
         stop_with_background(store, session_id, tasks=2, crons=1)
         waiting = (await client.get(path, headers=BEARER)).json()
@@ -384,7 +384,7 @@ async def test_end_agent_with_the_asks_the_confirm_named_ends_the_agent(store):
     session_id, _ = launch(store)
     permission = open_ask(store, session_id, "permission")
     question = open_ask(store, session_id, "question")
-    quiet_id, _ = launch(store, name="build-12b")
+    quiet_id, _ = launch(store, name="build-3f9a1c2e-b")
     async with _client() as client:
         # The confirm's ids count as a set, in any order.
         end = await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP,
@@ -596,7 +596,7 @@ async def test_session_close_with_an_open_ask_asks_the_user_and_ends_nothing(sto
     (request,) = close_requests(store, session_id)
     state = read_factory_state(db_uri=store.db_uri)
     (shown,) = [ask for ask in state.open_asks if ask.kind == "session_close"]
-    # The summary names the agent's kind, never its handle build-12.
+    # The summary names the agent's kind, never its handle build-3f9a1c2e.
     assert (shown.ask_id, shown.session_id, shown.answerable_in, shown.summary) == (
         request.ask_id, session_id, ["inbox"], "End Build?",
     )
@@ -626,11 +626,11 @@ async def test_session_close_without_an_open_ask_still_waits_for_the_user(store,
 
 
 @pytest.mark.parametrize(("flow_agent", "name", "summary"), [
-    ("build", "build-12", "End Build?"),
-    ("build", "build-12b", "End Build?"),
-    ("build", "build-12-27", "End Build?"),
-    ("start_work", "start-work-12", "End Start work?"),
-    ("pr_review", "pr-review-12c", "End PR review?"),
+    ("build", "build-3f9a1c2e", "End Build?"),
+    ("build", "build-3f9a1c2e-b", "End Build?"),
+    ("build", "build-3f9a1c2e-27", "End Build?"),
+    ("start_work", "start-work-3f9a1c2e", "End Start work?"),
+    ("pr_review", "pr-review-3f9a1c2e-c", "End PR review?"),
 ])
 def test_the_close_request_names_the_agents_kind_not_its_handle(store, flow_agent, name, summary):
     session_id, launch_seq = launch(store, flow_agent=flow_agent, name=name)

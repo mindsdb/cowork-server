@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from cowork.factory.work_item_contracts import work_item_row_id
+from cowork.factory.work_item_contracts import canonical_work_item_id
 from cowork.factory.work_items import WorkItemNotFound
 
 
@@ -17,13 +17,13 @@ class _Lock:
 
 
 _locks_guard = threading.Lock()
-_locks: dict[int, _Lock] = {}
+_locks: dict[str, _Lock] = {}
 
 
 @contextmanager
 def work_item_lock(work_item_id: str) -> Iterator[None]:
     """Order branch creation and competing hand-off answers without holding a SQLite writer during Git."""
-    key = work_item_row_id(work_item_id=work_item_id)
+    key = canonical_work_item_id(work_item_id=work_item_id)
     if key is None:
         raise WorkItemNotFound
     with _locks_guard:

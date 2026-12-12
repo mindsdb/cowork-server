@@ -42,7 +42,7 @@ from cowork.factory.records import read_session_record
 from cowork.factory.session_state import SessionProjection, reduce_session
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import AgentProposal, FactoryCoordinatorStartRequest, propose_agent
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_hosted_tab_relaunch import relaunch, restorable, seq_headers
@@ -592,7 +592,7 @@ async def test_start_again_starts_the_agent_with_its_gos_start_line(store, quitt
     first, second = launches_of(store)
     assert (second.data["relaunch"], "trust_step" in second.data) == ("start_again", False)
     row = agent_row(store, session_id)
-    assert (row.state, row.name) == ("starting", "start-work-1")
+    assert (row.state, row.name) == ("starting", f"start-work-{short_work_item_id(store.work_item_id)}")
 
 
 async def test_start_again_is_refused_after_a_launch_with_no_trust_step(store):

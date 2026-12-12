@@ -13,7 +13,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ConversationEnded, SessionEnded
 from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH
 from cowork.factory.models import AskRow, FactoryWorkItemRow
-from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind, work_item_row_id
+from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp
@@ -32,7 +32,7 @@ def running(caller, project, *, role="start_work", kind="feature", harness=None)
     original, _, client = caller
     item = create_work_item(db_uri=original.db_uri, owner_user_id=original.user_id, project_id=project,
                             item=WorkItemCreate(title="The title remains on the work item", work_kind=kind))
-    name = f"{role}-{item.number}"
+    name = f"{role}-{short_work_item_id(item.id)}"
     scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role,
                     harness=harness or original.harness)
     token = mcp.agent_token(scope, name)
@@ -84,7 +84,7 @@ async def test_one_manual_opening_takes_a_late_summary_and_a_deliberate_retry(ca
         assert (row.ask_id, row.source, row.summary, row.state) == (opening["gate_ask_id"], "window", request["summary"], "open")
         assert row.handoff == {"kind": "next", "flow_agent": "build", "report_written": False, "redo_of": None}
         assert row.proposal["start_line"] == (
-            f"Review on work item {item.number} (docs). Read it with work_item_get for {item.id}, and load your Factory "
+            f"Review on work item {short_work_item_id(item.id)} (docs). Read it with work_item_get for {item.id}, and load your Factory "
             "skills docs and review-own-pr (in Claude Code, cowork-factory:docs and cowork-factory:review-own-pr) "
             "and follow them."
         )
@@ -154,7 +154,7 @@ async def test_closed_items_and_final_summary(caller, factory_work_item_project,
             assert refused.status_code == 422
         for state in ("done", "dropped", "combined"):
             with write_transaction(db_uri=scope.db_uri) as db:
-                row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item.id))
+                row = db.get(FactoryWorkItemRow, item.id)
                 row.state = state
             assert await mcp.library_call(client, token, "step_done", agent_step="answer") == "not_open"
             response = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START)
