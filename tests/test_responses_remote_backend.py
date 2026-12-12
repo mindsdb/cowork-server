@@ -2950,6 +2950,7 @@ def test_remote_artifacts_context_diffs_the_project_base(monkeypatch, tmp_path):
         project_id=str(conversation.project_id),
         project_name="proj",
         creator=conversation.created_by,
+        project_path=project_dir,
     )
 
 
@@ -4866,3 +4867,525 @@ async def test_produce_remote_asks_for_preview_checks_only_where_a_viewer_can_an
         model="anton", harness_id="anton", buffer=_RecBuffer(),
     )
     assert captured["preview_checks"] is expected
+
+
+# ── adoption of staged artifacts ──────────────────────────────────────────────
+
+_PERSISTENT = ("progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"})
+_STAGING_PROJECT = "00000000-0000-0000-0000-000000000001"
+_EPHEMERAL = ("progress", {"phase": "workspace_authorized", "workspace_mode": "ephemeral"})
+
+
+def _staging_turn(monkeypatch, tmp_path, *, before=None, at_end=None, writable=None, workspace_project=_STAGING_PROJECT):
+    """A remote turn whose adoption of staged artifacts is faked: ``before``
+    is what the adoption before the turn returns, ``at_end`` what the turn
+    end's adoption returns, ``writable`` the job's writable list; an
+    exception given instead is raised. ``workspace_project`` is the project
+    the turn's workspace resolves to (None: the lookup fails).
+    ``calls["order"]`` names the steps as they ran."""
+    from unittest.mock import AsyncMock
+
+    from cowork.services import task_objects
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    saved: dict = {}
+    handler = _remote_handler(monkeypatch, saved)
+    base = tmp_path / ".anton" / "artifacts"
+    base.mkdir(parents=True)
+    monkeypatch.setattr(ResponsesHandler, "_remote_artifacts_context", staticmethod(lambda *_: _RemoteArtifactsDir(
+        base=base, project_id=_STAGING_PROJECT, project_name="Project", creator="creator-1", project_path=tmp_path,
+    )))
+    monkeypatch.setattr(ResponsesHandler, "_remote_workspace", staticmethod(lambda *_: (
+        None if workspace_project is None
+        else RemoteWorkspace(project_id=workspace_project, workspace_rel_path="projects/p")
+    )))
+    monkeypatch.setattr(task_objects, "snapshot_artifact_state", lambda *_: (set(), {}))
+    monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", AsyncMock(return_value=[]))
+    calls: dict = {"order": [], "diff": []}
+
+    def diff(**kwargs):
+        calls["order"].append("diff")
+        calls["diff"].append(kwargs)
+        return task_objects.ArtifactChanges(created=[], touched=set())
+
+    monkeypatch.setattr(task_objects, "turn_artifact_changes", diff)
+
+    def answer(step, value, kwargs):
+        calls["order"].append(step)
+        calls[step] = kwargs
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    async def adopt_before_turn(**kwargs):
+        return answer("before_turn", AdoptOutcome() if before is None else before, kwargs)
+
+    async def adopt_staged_artifacts(**kwargs):
+        return answer("turn_end", AdoptOutcome() if at_end is None else at_end, kwargs)
+
+    async def writable_artifacts_for_turn(**kwargs):
+        return answer("writable", [] if writable is None else writable, kwargs)
+
+    monkeypatch.setattr(responses_mod, "adopt_before_turn", adopt_before_turn)
+    monkeypatch.setattr(responses_mod, "adopt_staged_artifacts", adopt_staged_artifacts, raising=False)
+    monkeypatch.setattr(responses_mod, "writable_artifacts_for_turn", writable_artifacts_for_turn)
+    return handler, saved, calls
+
+
+def _replies(calls, events):
+    """The pod's replies; the job counts as queued once the producer starts."""
+
+    async def replies(**kwargs):
+        calls["order"].append("enqueue")
+        calls["job"] = kwargs
+        for kind, data in events:
+            yield kind, data
+
+    return replies
+
+
+async def _run_staging_turn(handler, conv_id=None, buffer=None):
+    await handler._produce_remote(
+        conv_id=conv_id or uuid4(), input_text="hi", original_content="hi",
+        model="anton", harness_id="anton", buffer=buffer or _FakeBuffer(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_adoption_and_the_writable_list_come_before_the_job(monkeypatch, tmp_path):
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=["new-mine", "old-mine"])
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+    conv_id = uuid4()
+
+    await _run_staging_turn(handler, conv_id)
+
+    assert calls["order"][:3] == ["writable", "before_turn", "enqueue"]
+    before = calls["before_turn"]
+    assert (before["project_path"], before["project_id"], before["conversation_id"], before["creator"]) == (
+        tmp_path, _STAGING_PROJECT, conv_id, "creator-1",
+    )
+    assert calls["writable"]["project_path"] == tmp_path
+    assert calls["writable"]["artifacts_base"] == tmp_path / ".anton" / "artifacts"
+    assert calls["job"]["writable_artifacts"] == ["new-mine", "old-mine"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace_project", [None, "00000000-0000-0000-0000-000000000002"])
+async def test_a_pod_outside_the_artifacts_project_gets_no_writable_list_and_no_adoption(
+    monkeypatch, tmp_path, workspace_project,
+):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    at_end = AdoptOutcome(results=(_adopted("new-one", "New one"),))
+    handler, saved, calls = _staging_turn(
+        monkeypatch, tmp_path, writable=["mine-1"], at_end=at_end, workspace_project=workspace_project,
+    )
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["job"]["writable_artifacts"] == []
+    assert "before_turn" not in calls and "writable" not in calls and "turn_end" not in calls
+
+
+@pytest.mark.asyncio
+async def test_a_failed_writable_list_sends_an_empty_one(monkeypatch, tmp_path):
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=OSError("file store down"))
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "done"}), ("turn_completed", {}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["job"]["writable_artifacts"] == []
+    assert saved["assistant"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_busy_database_on_the_writable_list_ends_the_turn_busy_before_the_job(monkeypatch, tmp_path):
+    from cowork.db.units import DatabaseBusy
+
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=DatabaseBusy("no connection"))
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+    buffer = _RecBuffer()
+
+    await _run_staging_turn(handler, buffer=buffer)
+
+    assert "enqueue" not in calls["order"] and "before_turn" not in calls["order"]
+    failed = [frame for frame in buffer.frames if "response.failed" in frame]
+    assert failed and "server_busy" in failed[-1] and "retry_after" in failed[-1]
+    assert buffer.frames[-1] == "CLOSE:error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("user_id", "expected"), [
+    ("creator-1", ["left-1a2b3c4d", "mine-1"]),
+    ("user-456", ["mine-1"]),
+])
+async def test_the_slugs_adopted_before_the_turn_are_writable_for_the_creator(monkeypatch, tmp_path, user_id, expected):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    class OrgScope(_FakeScope):
+        org_mode = True
+
+    OrgScope.user_id = user_id
+    before = AdoptOutcome(results=(_adopted("left-1a2b3c4d", "Left"),))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before, writable=["mine-1"])
+    monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: OrgScope())
+
+    async def allowed(scope, permission):
+        return True
+
+    monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", allowed)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["job"]["writable_artifacts"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_failed_adoption_before_the_turn_does_not_stop_it(monkeypatch, tmp_path):
+    handler, saved, calls = _staging_turn(
+        monkeypatch, tmp_path, before=RuntimeError("boom"), writable=["mine-1"],
+    )
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "done"}), ("turn_completed", {}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["job"]["writable_artifacts"] == ["mine-1"]
+    assert saved["assistant"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [False, RuntimeError("auth unavailable")])
+async def test_the_adoption_before_the_turn_needs_artifact_manage(monkeypatch, tmp_path, answer):
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=["mine-1"])
+    asked = []
+
+    async def has_product_permission(scope, permission):
+        asked.append(permission)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", has_product_permission)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "done"}), ("turn_completed", {}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert asked == ["artifact.manage"]
+    assert "before_turn" not in calls["order"]
+    assert calls["job"]["writable_artifacts"] == ["mine-1"]
+    assert saved["assistant"] == "done"
+
+
+def _adopted(slug, name):
+    from cowork.services.artifact_adopt import AdoptResult
+
+    return AdoptResult(slug, "adopted", name)
+
+
+def _refused(slug, name, reason):
+    from cowork.services.artifact_adopt import AdoptResult
+
+    return AdoptResult(slug, "refused", name, reason=reason)
+
+
+@pytest.mark.asyncio
+async def test_the_turn_end_adopts_first_and_its_slugs_join_the_turns_new_artifacts(monkeypatch, tmp_path):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    at_end = AdoptOutcome(results=(
+        _adopted("fresh-1a2b3c4d", "Fresh"), _refused("big-2b3c4d5e", "Big", "too_large"),
+    ))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, at_end=at_end)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "Done."}), ("turn_completed", {"artifacts_touched": ["other-1"]}),
+    ]))
+    buffer = _RecBuffer()
+    conv_id = uuid4()
+
+    await _run_staging_turn(handler, conv_id, buffer)
+
+    assert calls["order"] == ["writable", "before_turn", "enqueue", "turn_end", "diff"]
+    assert (calls["turn_end"]["project_path"], calls["turn_end"]["conversation_id"], calls["turn_end"]["creator"]) == (
+        tmp_path, conv_id, "creator-1",
+    )
+    assert calls["diff"][0]["tracked_new"] == {"other-1", "fresh-1a2b3c4d"}
+    assert calls["diff"][0]["tracked_edits"] == {"other-1", "fresh-1a2b3c4d"}
+    assert saved["assistant"] == "Done.\n\nNot saved: Big — the artifact is too large"
+    assert any("Not saved: Big" in frame for frame in buffer.frames)
+
+
+@pytest.mark.asyncio
+async def test_what_the_adoption_before_the_turn_did_is_recorded_and_reported_by_this_turn(monkeypatch, tmp_path):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    before = AdoptOutcome(results=(
+        _adopted("left-1a2b3c4d", "Left"), _refused("odd-2b3c4d5e", "Odd", "invalid_id"),
+    ))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "Done."}), ("turn_completed", {"artifacts_touched": []}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["diff"][0]["tracked_new"] == {"left-1a2b3c4d"}
+    assert saved["assistant"] == "Done.\n\nNot saved: Odd — the artifact id is not valid"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_still_adopts_and_saves_the_lines_before_the_stop(monkeypatch, tmp_path):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    at_end = AdoptOutcome(results=(_refused("big-2b3c4d5e", "Big", "too_large"),))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, at_end=at_end)
+    _fake_redis(monkeypatch, flag_set=True)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "partial"}), ("turn_failed", {"error": "cancelled"}),
+    ]))
+    buffer = _RecBuffer()
+
+    await _run_staging_turn(handler, buffer=buffer)
+
+    assert buffer.frames[-1] == "CLOSE:cancelled"
+    assert calls["order"].count("turn_end") == 1
+    # No pod list on a Stop: provenance decides what the turn made.
+    assert calls["diff"][0]["tracked_new"] is None
+    assert saved["assistant"] == "partial\n\nNot saved: Big — the artifact is too large"
+    types = [event["type"] for event in saved["events"]]
+    assert types[-2:] == ["response.output_text.delta", "response.cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_the_saved_answer_names_staged_images_where_the_adoptions_moved_them(monkeypatch, tmp_path):
+    from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult
+
+    before = AdoptOutcome(results=(_adopted("left-1a2b3c4d", "Left"),))
+    at_end = AdoptOutcome(results=(
+        _adopted("fresh-1a2b3c4d", "Fresh"),
+        AdoptResult("big-2b3c4d5e", "refused", "Big", reason="too_large", kept_as="big-2b3c4d5e"),
+        AdoptResult("later-3c4d5e6f", "deferred", "Later"),
+        AdoptResult("old-4d5e6f70", "exists", "Old"),
+        AdoptResult("broken-5e6f7081", "failed", "Broken"),
+        AdoptResult("kept-6f708192", "refused", "Kept", reason="owner_conflict"),
+    ))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before, at_end=at_end)
+    real = responses_mod._with_moved_paths
+    seen = []
+
+    def with_moved_paths(events, moved):
+        seen.append(dict(moved))
+        return real(events, moved)
+
+    monkeypatch.setattr(responses_mod, "_with_moved_paths", with_moved_paths)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_delta", {"text": "Done."}), ("turn_completed", {"artifacts_touched": []}),
+    ]))
+    conv_id = uuid4()
+
+    await _run_staging_turn(handler, conv_id)
+
+    staging = f"conversations/{conv_id}/.anton/artifact-staging"
+    assert seen == [{
+        f"{staging}/left-1a2b3c4d": ".anton/artifacts/left-1a2b3c4d",
+        f"{staging}/fresh-1a2b3c4d": ".anton/artifacts/fresh-1a2b3c4d",
+        f"{staging}/big-2b3c4d5e": f"conversations/{conv_id}/not-saved-artifacts/big-2b3c4d5e",
+        f"{staging}/later-3c4d5e6f": ".anton/artifacts/later-3c4d5e6f",
+        f"{staging}/old-4d5e6f70": ".anton/artifacts/old-4d5e6f70",
+        f"{staging}/broken-5e6f7081": ".anton/artifacts/broken-5e6f7081",
+    }]
+
+
+def test_image_events_under_a_moved_folder_name_its_new_place():
+    staging = "conversations/c/.anton/artifact-staging"
+    moved = {f"{staging}/cat-1a2b3c4d": ".anton/artifacts/cat-1a2b3c4d"}
+    image_event = {"type": "response.in_progress", "generated_images": [
+        {"path": f"{staging}/cat-1a2b3c4d/img/cat.png"},
+        {"path": f"{staging}/cat-1a2b3c4d-2/cat.png"},
+        {"path": f"{staging}/dog-2b3c4d5e/dog.png"},
+    ]}
+    other = {"type": "response.output_text.delta", "delta": "hi"}
+
+    events = responses_mod._with_moved_paths([image_event, other], moved)
+
+    assert events[0]["generated_images"] == [
+        {"path": ".anton/artifacts/cat-1a2b3c4d/img/cat.png"},
+        {"path": f"{staging}/cat-1a2b3c4d-2/cat.png"},
+        {"path": f"{staging}/dog-2b3c4d5e/dog.png"},
+    ]
+    assert events[1] is other
+    assert image_event["generated_images"][0]["path"] == f"{staging}/cat-1a2b3c4d/img/cat.png"
+
+
+def test_figure_source_steps_under_a_moved_folder_name_its_new_place():
+    staging = "conversations/c/.anton/artifact-staging"
+    moved = {f"{staging}/cat-1a2b3c4d": ".anton/artifacts/cat-1a2b3c4d"}
+    sources = {"type": "response.figure_sources", "figures": [], "steps": [
+        {"tool_use_id": "t1", "path": f"{staging}/cat-1a2b3c4d/data/stock.csv"},
+        {"tool_use_id": "t2", "path": "conversations/c/stock.csv"},
+        {"tool_use_id": "t3", "path": None},
+    ]}
+    other = {"type": "response.in_progress", "steps": [{"path": f"{staging}/cat-1a2b3c4d/x.csv"}]}
+
+    events = responses_mod._with_moved_paths([sources, other], moved)
+
+    assert [step["path"] for step in events[0]["steps"]] == [
+        ".anton/artifacts/cat-1a2b3c4d/data/stock.csv", "conversations/c/stock.csv", None,
+    ]
+    assert events[1] is other
+    assert sources["steps"][0]["path"] == f"{staging}/cat-1a2b3c4d/data/stock.csv"
+
+
+class _OrgScope(_FakeScope):
+    org_mode = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("org_mode", "mount", "writable", "narrowed"), [
+    (True, "ro", ["mine-1"], {"mine-1", "fresh-1a2b3c4d"}),
+    # A failed list read gave the pod no writable folder under a read-only root.
+    (True, "ro", RuntimeError("list"), {"fresh-1a2b3c4d"}),
+    (True, "rw", ["mine-1"], None),
+    (True, None, ["mine-1"], None),
+    (False, "ro", ["mine-1"], None),
+])
+async def test_a_stop_diffs_edits_only_of_the_writable_list_when_the_root_was_read_only(
+    monkeypatch, tmp_path, org_mode, mount, writable, narrowed,
+):
+    """A Stop sends no pod list. Under a read-only root another member's
+    concurrent edit must not become this conversation's revision; a writable
+    root, or an older controller that names no mount, keeps the full diff."""
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    at_end = AdoptOutcome(results=(_adopted("fresh-1a2b3c4d", "Fresh"),))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=writable, at_end=at_end)
+    if org_mode:
+        monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: _OrgScope())
+
+        async def allowed(scope, permission):
+            return True
+
+        monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", allowed)
+    _fake_redis(monkeypatch, flag_set=True)
+    authorized = {**_PERSISTENT[1], **({"artifacts_mount": mount} if mount else {})}
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        ("progress", authorized), ("turn_delta", {"text": "partial"}), ("turn_failed", {"error": "cancelled"}),
+    ]))
+
+    await _run_staging_turn(handler, buffer=_RecBuffer())
+
+    assert calls["diff"][0]["tracked_new"] is None
+    assert calls["diff"][0]["tracked_edits"] == narrowed
+
+
+@pytest.mark.asyncio
+async def test_a_completed_turn_keeps_the_pods_list_for_edits(monkeypatch, tmp_path):
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, writable=["mine-1"])
+    monkeypatch.setattr(responses_mod, "scope_from_principal", lambda p: _OrgScope())
+
+    async def allowed(scope, permission):
+        return True
+
+    monkeypatch.setattr(responses_mod.product_permissions, "has_product_permission", allowed)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT, ("turn_completed", {"artifacts_touched": ["other-1"]}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert calls["diff"][0]["tracked_edits"] == {"other-1"}
+
+
+@pytest.mark.asyncio
+async def test_a_lost_worker_still_adopts(monkeypatch, tmp_path):
+    from cowork.services.artifact_adopt import AdoptOutcome, AdoptResult
+
+    at_end = AdoptOutcome(results=(AdoptResult("fresh-1a2b3c4d", "failed", "Fresh"),))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, at_end=at_end)
+    _fake_redis(monkeypatch, flag_set=False)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _PERSISTENT,
+        ("turn_failed", {"error": "TurnWorkerLost: the worker stopped answering", "code": "anton_error",
+                         "message": "failed"}),
+    ]))
+    buffer = _RecBuffer()
+
+    await _run_staging_turn(handler, buffer=buffer)
+
+    assert buffer.frames[-1] == "CLOSE:error"
+    assert calls["order"].count("turn_end") == 1
+    assert (
+        "Fresh is not saved to the project yet."
+        " It is saved when this conversation gets its next message in this project."
+        in saved["assistant"]
+    )
+    assert saved["events"][-1]["type"] == "response.failed"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_may_not_write_records_only_what_the_adoption_before_it_moved(monkeypatch, tmp_path):
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    before = AdoptOutcome(results=(_adopted("left-1a2b3c4d", "Left"),))
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path, before=before)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _EPHEMERAL, ("turn_completed", {"artifacts_touched": ["other-1"]}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert "turn_end" not in calls["order"]
+    assert calls["diff"][0]["tracked_new"] == {"left-1a2b3c4d"}
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_may_not_write_and_adopted_nothing_records_nothing(monkeypatch, tmp_path):
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [
+        _EPHEMERAL, ("turn_delta", {"text": "ran"}), ("turn_completed", {}),
+    ]))
+
+    await _run_staging_turn(handler)
+
+    assert "turn_end" not in calls["order"] and calls["diff"] == []
+    assert saved["assistant"] == "ran"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_adoption_before_the_turn_still_records_what_it_moved(monkeypatch, tmp_path):
+    import asyncio
+
+    from cowork.services.artifact_adopt import AdoptOutcome
+
+    handler, saved, calls = _staging_turn(monkeypatch, tmp_path)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def adopt_before_turn(**kwargs):
+        calls["order"].append("before_turn")
+        started.set()
+        await release.wait()
+        return AdoptOutcome(results=(_adopted("left-1a2b3c4d", "Left"), _refused("odd-2b3c4d5e", "Odd", "invalid_id")))
+
+    monkeypatch.setattr(responses_mod, "adopt_before_turn", adopt_before_turn)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", _replies(calls, [_PERSISTENT, ("turn_completed", {})]))
+    buffer = _RecBuffer()
+    task = asyncio.create_task(handler._produce_remote(
+        conv_id=uuid4(), input_text="hi", original_content="hi",
+        model="anton", harness_id="anton", buffer=buffer,
+    ))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
+
+    assert "enqueue" not in calls["order"] and "turn_end" not in calls["order"]
+    assert calls["diff"][0]["tracked_new"] == {"left-1a2b3c4d"}
+    assert buffer.frames[-1] == "CLOSE:cancelled"

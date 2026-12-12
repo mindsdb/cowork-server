@@ -118,6 +118,16 @@ def _provenance_items(value: Any) -> list[Any]:
     return [item if isinstance(item, dict) else None for item in value]
 
 
+def encode_metadata_document(document: dict[str, Any]) -> bytes:
+    """``document`` as metadata.json holds it. Raises ValueError for one that
+    can't be written, such as one holding a lone surrogate."""
+    try:
+        text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+        return text.encode("utf-8")
+    except (UnicodeEncodeError, RecursionError) as exc:
+        raise ValueError("Artifact metadata can't be written back") from exc
+
+
 class MetadataNotAnObject(ValueError):
     """A metadata.json that parses but is not a JSON object. Such a folder
     holds no artifact id."""
@@ -195,11 +205,7 @@ class ArtifactMetadata(BaseModel):
     def encoded(self) -> bytes:
         """The document as metadata.json holds it. Raises ValueError for one
         that can't be written back, such as one holding a lone surrogate."""
-        try:
-            text = json.dumps(self._document, indent=2, ensure_ascii=False) + "\n"
-            return text.encode("utf-8")
-        except (UnicodeEncodeError, RecursionError) as exc:
-            raise ValueError("Artifact metadata can't be written back") from exc
+        return encode_metadata_document(self._document)
 
     def model_copy(self, *, update: dict[str, Any] | None = None, deep: bool = False) -> ArtifactMetadata:
         if update:

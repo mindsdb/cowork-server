@@ -779,6 +779,26 @@ def _named_files(value: Any, *, depth: int = 0) -> list[tuple[str, ...]]:
     return found
 
 
+def _image_project_path(literal: str, files: AgentFiles) -> str | None:
+    """The project path the UI fetches an image by. An image a turn wrote
+    into the conversation's staging folder is named by its staged copy while
+    that exists, since the shared copy exists only once the turn end adopts
+    it; the saved event then names where the adoption moved it
+    (artifact_adopt.AdoptOutcome.moved_folders). Without the staged copy it
+    is named by its path in the project's artifacts folder."""
+    project_path = files.adopted_path(literal)
+    if project_path is None:
+        named = files.reported_file(literal)
+        if named is None or named.path is None or files.in_staging(named.path):
+            return None
+        return named.path
+    staged = files.named_file(literal)
+    if staged is not None and staged.path is not None:
+        return staged.path
+    shared = files.reported_file(project_path)
+    return project_path if shared is not None and shared.path is not None else None
+
+
 def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
     """The images a ``generate_image`` result names, as project files the UI
     can fetch (``GET /projects/{name}/files-raw/{path}``): ``[{"path": ...}]``.
@@ -801,11 +821,11 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         for literal in names:
             if not literal.lower().endswith(_IMAGE_SUFFIXES):
                 continue
-            named = files.reported_file(literal)
-            if named is None or named.path is None:
+            path = _image_project_path(literal, files)
+            if path is None:
                 continue
-            if {"path": named.path} not in images:
-                images.append({"path": named.path})
+            if {"path": path} not in images:
+                images.append({"path": path})
             break
         if len(images) >= _MAX_IMAGES_PER_RESULT:
             break

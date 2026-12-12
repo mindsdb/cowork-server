@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
+from anton.core.artifacts import staging_contract as sc
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -732,7 +733,9 @@ async def _authorize_artifact_file_mutation(
             return
         parts = parts[2:]
     artifact_root = (".anton", "artifacts")
-    if parts[:2] == artifact_root or parts == artifact_root[:1]:
+    # A turn adopts what its conversation's staging folder holds as new artifacts.
+    staging_root = tuple(sc.STAGING_RELPATH.split("/"))
+    if parts[:2] == artifact_root or parts == artifact_root[:1] or parts[:2] == staging_root:
         await require_product_permission(scope, "artifact.manage")
 
 
