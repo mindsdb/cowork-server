@@ -36,6 +36,8 @@ def makes_branch(*, flow_agent: FlowAgent, work_kind: WorkKind | None) -> bool:
     """Whether this agent's first start takes the work item's branch: Build's and Debug's new one, or the PR's
     head for a Fix my PR Review. cowork's makesBranch (src/shared/factory-branch.ts) answers the same."""
     return flow_agent in CODE_FIRST_AGENTS or (flow_agent == "review" and work_kind == PR_FIX)
+
+
 WorkItemState = Literal["draft", "in_progress", "done", "dropped", "combined"]
 #: The states a finished work item ends in: every state but the two open ones.
 CLOSED_WORK_ITEM_STATES: frozenset[WorkItemState] = frozenset(get_args(WorkItemState)) - {"draft", "in_progress"}
