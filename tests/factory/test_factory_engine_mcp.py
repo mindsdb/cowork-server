@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from fastapi import Request
 
 from cowork import capability_tokens
 from cowork.coding.approvals import ApprovalBroker
@@ -324,10 +325,11 @@ def test_stale_hosted_close_preserves_replacement_engine(store, unconditional_cl
     manager = _manager(store=store, engine=LocalEngine())
     hosted_seq = _launch(session_id=task.id, db_uri=store.db_uri, harness="claude_code")
     hook = "hosted-hook"
-    token_routes.put_tokens(
-        session_id=task.id, db_uri=store.db_uri, launch_seq=hosted_seq,
+    registration = token_routes.put_tokens(
+        session_id=task.id, db_uri=store.db_uri, launch_seq=hosted_seq, request=Request({"type": "http", "headers": []}),
         body=token_routes.SessionHashes({"hooks": hashlib.sha256(hook.encode()).hexdigest()}),
     )
+    assert registration.status_code == 204
     try:
         engine_seq = _launch(session_id=task.id, db_uri=store.db_uri)
         manager.open(task, CREDS)

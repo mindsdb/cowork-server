@@ -294,11 +294,21 @@ async def test_connector_read_uses_the_launch_project_and_named_account(
                     "description": "Issue description", "url": "https://linear.app/work/issue/ENG-8",
                     "state": {"name": "Todo"}, "comments": {"nodes": []}}
             return httpx.Response(200, json={"data": {"issues": {"nodes": [item]}}})
+        if request.url.path == "/graphql":
+            assert request.url.host == "api.github.com" and request.method == "POST"
+            assert request.headers["Authorization"] == "Bearer fixture-work"
+            page = {"endCursor": None, "hasNextPage": False}
+            comment = {"id": "c1", "fullDatabaseId": "7", "body": "Check the fallback",
+                       "url": f"https://github.com/{repo}/pull/5#discussion_r7", "author": {"login": "reviewer"}}
+            threads = [{"id": "t1", "isResolved": False, "isOutdated": False, "path": "a.py", "line": 1,
+                        "comments": {"pageInfo": page, "nodes": [comment]}}, {"id": "t2", "isResolved": True}]
+            return httpx.Response(200, json={"data": {"repository": {"pullRequest": {
+                "reviewThreads": {"pageInfo": page, "nodes": threads}}}}})
         assert request.method == "GET"
         assert request.url.host == "api.github.com"
         assert request.headers["Authorization"] == "Bearer fixture-work"
         status = {
-            f"/repos/{repo}/pulls/5": {"html_url": f"https://github.com/{repo}/pull/5",
+            f"/repos/{repo}/pulls/5": {"user": {"login": "opener"}, "html_url": f"https://github.com/{repo}/pull/5",
                                      "head": {"sha": "abc", "ref": "feature"}, "base": {"ref": "main"}},
             f"/repos/{repo}/pulls/5/reviews": [],
             f"/repos/{repo}/commits/abc/check-runs": {"check_runs": [], "total_count": 0},
@@ -345,7 +355,10 @@ async def test_connector_read_uses_the_launch_project_and_named_account(
 
     pr = await bridge("github_pr_status", repo=repo, number=5)
     assert not pr["isError"]
-    assert json.loads(pr["content"][0]["text"])["ci"] == "pending"
+    status = json.loads(pr["content"][0]["text"])
+    assert status["ci"] == "pending" and status["author"] == "opener"
+    thread, = status["unresolved_threads"]
+    assert thread["id"] == "t1" and thread["comments"][0]["body"] == "Check the fallback"
     issue = await bridge("linear_issue_get", id="ENG-8")
     assert not issue["isError"], issue
     assert json.loads(issue["content"][0]["text"])["description"] == "Issue description"

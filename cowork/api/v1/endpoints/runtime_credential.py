@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_va
 from sqlmodel import Session
 
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
-from cowork.coding import anthropic_grant
+from cowork.coding import anthropic_access
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.runtime_credential import (
     LocalBrowserHost,
@@ -58,7 +58,7 @@ class MindsCredentialBody(CamelRequest):
     """
 
     value: str = ""
-    # The desktop sign-in identity used for the Claude Code grant.
+    # The desktop sign-in identity whose changes retire Claude Code tabs.
     account_id: str | None = None
     active_organization_id: str | None = None
     # The organization the desktop has mounted. When sent, LLM calls bill a
@@ -95,7 +95,7 @@ async def put_minds_credential(body: MindsCredentialBody, background: Background
     organization_id = None
 
     if body.value:
-        set_minds_credential(body.value)
+        set_minds_credential(body.value, account_id=body.account_id)
         if manual_key:
             # The key already names its organization. Leave the old pin and
             # discard its held key so returning to that organization mints afresh.
@@ -111,10 +111,10 @@ async def put_minds_credential(body: MindsCredentialBody, background: Background
         revoke_token = body.revoke_token or previous
         clear_minds_credential()
 
-    if anthropic_grant.is_desktop_sidecar():
+    if anthropic_access.is_desktop_sidecar():
         # A saved key can belong to a different account even when the sign-in
-        # identity stays the same. Update the grant before waiting on turn keys.
-        anthropic_grant.desktop_grant.handoff(
+        # identity stays the same. Retire its tabs before waiting on turn keys.
+        anthropic_access.desktop_access.handoff(
             account_id=body.account_id,
             active_org=body.active_organization_id,
             key_changed=previous != body.value and (previous_manual_key or manual_key),

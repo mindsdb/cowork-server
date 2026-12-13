@@ -11,12 +11,15 @@ from cowork.common.settings.user_settings import get_user_settings
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.models import FactoryEventRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.standards import launch_standards, with_standards
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.harnesses.memory.adapter import BaseMemoryAdapter
-from cowork.harnesses.memory.registry import MemorySlot
+from cowork.harnesses.memory.registry import MemorySlot, StandardSlot
 from cowork.services.projects import ProjectNotFoundError, ProjectService
 
 
@@ -43,20 +46,19 @@ def memory_project_path(*, session: Session, project_id: str) -> Path | None:
     return Path(project.path)
 
 
-def _engine_frame(*, session: Session, session_id: str) -> str:
-    """The frame for the engine session's own launch: its agent, work item and part."""
-    launch = last_launch_state_in_transaction(session=session, session_id=session_id)
-    if launch is None or launch[0].work_item_id is None:
+def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: FlowAgent) -> str:
+    """The frame for the engine session's own launch ``launch``: its agent, work item and part."""
+    if launch.work_item_id is None:
         return ""
-    row = launch[0]
     try:
-        item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+        item = get_work_item_in_transaction(
+            session=session, owner_user_id=launch.user_id, work_item_id=launch.work_item_id,
+        )
     except WorkItemNotFound:
         return ""
-    flow_agent = SessionLaunchingData.model_validate(row.data).flow_agent
     return agent_frame(
         item=item, flow_agent=flow_agent, harness="codex_engine",
-        part_label=launch_part_label(session=session, session_id=session_id),
+        part_label=launch_part_label(session=session, session_id=launch.session_id),
     )
 
 
@@ -64,13 +66,24 @@ def engine_memory_instructions(
     *, db_uri: str, session_id: str, project_id: str | None, instructions: str | None,
     extra_folders: Sequence[str] = (),
 ) -> str:
-    """Read the frame and the tiers once when opening an authenticated Factory engine runtime. The frame comes
-    first, then the session's own instructions, the memory, the Project's extra folders and the proposal
-    instruction."""
+    """Read the frame, the tiers and the standards once when opening an authenticated Factory engine runtime. The
+    frame comes first, then the session's own instructions, the memory with the standards the session's flow agent
+    takes, the Project's extra folders and the proposal instruction. A session no Factory launch started takes no
+    frame and no standards. The session's newest launch is read and validated once, for both."""
+    frame = ""
+    flow_agent: FlowAgent | None = None
+    standards: dict[StandardSlot, str] = {}
     with read_transaction(db_uri=db_uri) as session:
-        frame = _engine_frame(session=session, session_id=session_id)
+        state = last_launch_state_in_transaction(session=session, session_id=session_id)
+        if state is not None:
+            launch = state[0]
+            flow_agent = SessionLaunchingData.model_validate(launch.data).flow_agent
+            frame = _engine_frame(session=session, launch=launch, flow_agent=flow_agent)
+            standards = launch_standards(session=session)
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
     memory = FactoryLaunchMemory().compose(project_path=path)
+    if flow_agent is not None:
+        memory = with_standards(memory_md=memory, standards=standards, flow_agent=flow_agent)
     folders = extra_folders_instruction(folders=extra_folders)
     return with_frame(frame, instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)
 

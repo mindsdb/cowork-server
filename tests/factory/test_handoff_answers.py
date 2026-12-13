@@ -274,28 +274,37 @@ async def _cancel_launch(client, session_id, cancel):
     assert result.status_code == 204, result.text
 
 
-@pytest.mark.parametrize("cancel", ["spawn_failed", "end_agent"])
+@pytest.mark.parametrize("cancel", ["spawn_failed", "end_agent", "mindshub_cost_records_pending"])
 async def test_a_failed_routed_launch_reopens_both_cards(api, body, factory_home, cancel):
     """The go that a proposal's card recorded fails as any hand-off's does, and its card opens again with the
     hand-off's, so either Start can follow. Each card keeps its own start line, and the proposal's card keeps
     the user's model, effort and Ultracode."""
-    picked = {"model": "claude-sonnet-5-5", "effort": "max", "ultracode": True}
+    payer = "mindshub" if cancel == "mindshub_cost_records_pending" else "own_login"
+    picked = {"model": "claude-sonnet-5-5", "effort": "max", "ultracode": True, "launch_mode": payer}
     async with api as client:
         _, proposal, gate = await _routed_cards(client, body, factory_home)
         assert gate.proposal.start_line != proposal.proposal.start_line
         assert (await _answer(client, gate, "start", pick=picked, **_route(proposal))).status_code == 200
-        await _cancel_launch(client, await _launch(client, gate.ask_id, confirm=False), cancel)
+        if cancel == "mindshub_cost_records_pending":
+            held = await check(client, session_id=str(uuid4()), ask_id=gate.ask_id)
+            assert (held.status_code, held.json()) == (409, {"detail": cancel})
+        else:
+            await _cancel_launch(client, await _launch(client, gate.ask_id, confirm=False), cancel)
         cards = {card.ask_id: card for card in read_factory_state(db_uri=factory_home.db_uri).open_asks}
         assert set(cards) == {proposal.ask_id, gate.ask_id}
         assert cards[proposal.ask_id].opened_seq > proposal.opened_seq
         assert _row(factory_home, gate.ask_id).go_proposal_ask_id is None
         assert _row(factory_home, proposal.ask_id).launch_failure_reason == cancel
-        assert cards[gate.ask_id].proposal == gate.proposal
+        assert cards[gate.ask_id].proposal.start_line == gate.proposal.start_line
+        for card in cards.values():
+            assert card.launch_failure_reason == cancel
+            assert (card.proposal.harness, card.proposal.launch_mode, card.proposal.model,
+                    card.proposal.effort, card.proposal.ultracode) == ("claude_code", payer, "claude-sonnet-5-5", "max", True)
         reopened = cards[proposal.ask_id].proposal
         assert reopened.start_line == proposal.proposal.start_line
         assert (reopened.model, reopened.effort, reopened.ultracode) == ("claude-sonnet-5-5", "max", True)
-        assert reopened.model_dump(exclude={"model", "effort", "ultracode"}) == proposal.proposal.model_dump(
-            exclude={"model", "effort", "ultracode"},
+        assert reopened.model_dump(exclude=set(picked)) == proposal.proposal.model_dump(
+            exclude=set(picked),
         )
         # The card's old opening is stale, and its new one starts again.
         stale = await _answer(client, cards[gate.ask_id], "start", pick=PICK, **_route(proposal))
