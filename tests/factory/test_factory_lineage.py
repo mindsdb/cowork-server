@@ -369,11 +369,13 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             config.attributes["connection"] = connection
             # Seed through the application at the head published before the notifier.
             command.upgrade(config, "b7f2c8104d96")
-            # The current models read update_page_id on asks and session records,
-            # which this schema lacks, so the column stands in on both tables for
-            # the seed alone, and the next block drops it again.
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN update_page_id VARCHAR")
+            # Only the seed uses current ORM mappings. Restore the original schema before testing
+            # the upgrade and rollback with the rows that the published head could actually store.
+            seed_columns = (("asks", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "finished_at", "DATETIME"))
+            for table, column, type_ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
         # The historical ask schema cannot serve the current broker's relaunch query.
         # Seed the launch and its session record before adding the historical ask rows below.
         with write_transaction(db_uri=factory_home.db_uri) as session:
@@ -387,8 +389,8 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             ))
         with engine.begin() as connection:
             config.attributes["connection"] = connection
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN update_page_id")
+            for table, column, _ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
             connection.exec_driver_sql(
                 "INSERT INTO factory_pending_claude_observations "
                 "(session_id, launch_seq, digest, prompt_id, at, observation) "
