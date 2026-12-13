@@ -142,6 +142,10 @@ EVENT_FIELDS = frozenset(
         # A Factory ask whose stored deadline More time could not move
         # (cowork.factory.ask_routes.more_time).
         "ask_id",
+        # A skill's folder name in its store, such as a Factory skill whose
+        # adaptation the skills listing couldn't read
+        # (cowork.api.v1.endpoints.skills._read_adaptation).
+        "skill",
     ]
 )
 HEALTH_PATHS = frozenset(
