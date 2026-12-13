@@ -227,7 +227,7 @@ def test_replacement_at_move_boundary_is_preserved(make_item, monkeypatch):
 
 def test_git_ignored_contents_survive_a_clean_close_and_folder_record_crash(make_item, monkeypatch):
     args, repos = make_item("api")
-    _, folder = make_folder(args, repos["api"])
+    expected_id, folder = make_folder(args, repos["api"])
     git(folder, "config", "core.excludesFile", str(folder.parent / "ignore"))
     (folder.parent / "ignore").write_text("cache/\n*.secret\n")
     cached = folder / "cache" / "nested"
@@ -243,7 +243,8 @@ def test_git_ignored_contents_survive_a_clean_close_and_folder_record_crash(make
     authorized = cleanup.inspect_item(**args)
     assert authorized.files == [] and authorized.branches == [] and not authorized.unavailable
 
-    def crash(**kwargs):
+    def crash(*, db_uri, row_id, owner_user_id, work_item_id):
+        assert (db_uri, row_id, owner_user_id, work_item_id) == (args["db_uri"], expected_id, args["owner"], args["work_item_id"])
         raise WorkspaceError("interrupted before SQLite recorded folder removal")
     with monkeypatch.context() as patch:
         patch.setattr(worktrees, "_mark_removed", crash)
@@ -398,3 +399,19 @@ def test_open_file_changed_during_ignored_relocation_is_kept_for_fresh_consent(m
     assert next((legacy_root() / "retained-ignored").glob("*/*/cache/saved")).read_text() == "preserve"
     assert git(folder, "branch", "--show-current") == "factory-test"
     assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+
+
+def test_removal_timestamp_is_scoped_to_the_owner_and_item(make_item):
+    args, repos = make_item("api")
+    row_id, _ = make_folder(args, repos["api"])
+    scope = dict(db_uri=args["db_uri"], row_id=row_id, owner_user_id=args["owner"], work_item_id=args["work_item_id"])
+    for different in ({"owner_user_id": "someone else"}, {"work_item_id": None}, {"work_item_id": str(uuid4())}):
+        worktrees._mark_removed(**(scope | different))
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        assert db.get(FactoryWorktree, row_id).removed_at is None
+    worktrees._mark_removed(**scope)
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        first = db.get(FactoryWorktree, row_id).removed_at
+    worktrees._mark_removed(**scope)
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        assert first is not None and db.get(FactoryWorktree, row_id).removed_at == first

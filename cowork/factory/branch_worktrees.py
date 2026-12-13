@@ -769,10 +769,10 @@ def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: 
     with branch_operation_lock(db_uri=db_uri, work_item_id=item_id):
         with read_transaction(db_uri=db_uri) as session:
             row = session.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == worktree_id)).one_or_none()
-            if not row or row.owner_user_id != owner:
+            if not row or row.owner_user_id != owner or row.work_item_id != item_id:
                 raise wt.WorktreeNotFound
             tree = session.get(FactoryBranchWorktree, row.id)
-            if tree is None:
+            if tree is None or tree.work_item_id != item_id:
                 raise wt.WorktreeNotFound
             if tree.holder_session_id:
                 raise _held(_holder(session=session, db_uri=None, trees=[tree], incoming=None), "worktree_held")
@@ -780,5 +780,6 @@ def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: 
                 return True
             session.expunge(row)
         wt._remove(wt._manager(wt._row_root(row)), row)
-        wt._mark_removed(db_uri=db_uri, row=row)
+        assert row.id is not None
+        wt._mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner, work_item_id=item_id)
         return True

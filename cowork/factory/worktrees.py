@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, select, update
 
 from cowork.coding.contracts import TaskWorkspace, WorkspaceKind, WorkspaceReasonCode
 from cowork.coding.engines.codex_config import inside_private_storage
@@ -1366,7 +1366,8 @@ def _restore_locked(
                 # Recorded before the folder is made again, so a restore that
                 # stops part way leaves a removed row, which the next restore
                 # clears and makes again.
-                _mark_removed(db_uri=db_uri, row=row)
+                assert row.id is not None
+                _mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner_user_id, work_item_id=row.work_item_id)
             if row.kind == "private_folder":
                 _clear_left_folder(manager, session_id=session_id, name=PRIVATE_FOLDER_NAME, source_path=None)
                 row.path = _make_private_folder(manager, session_id=session_id)
@@ -1439,12 +1440,15 @@ def _mark_prepared(*, db_uri: str, rows: list[FactoryWorktree], setup: SetupResu
                 stored.setup = stored_setup
 
 
-def _mark_removed(*, db_uri: str, row: FactoryWorktree) -> None:
-    """Record the removal once: a repeated one keeps the first time."""
+def _mark_removed(*, db_uri: str, row_id: int, owner_user_id: str, work_item_id: str | None) -> None:
+    """Set the first removal time for exactly this owner's row, including a coordinator's NULL item."""
     with write_transaction(db_uri=db_uri) as session:
-        stored = session.get(FactoryWorktree, row.id)
-        if stored is not None and stored.removed_at is None:
-            stored.removed_at = datetime.now(UTC)
+        session.exec(update(FactoryWorktree).where(
+            FactoryWorktree.id == row_id,
+            FactoryWorktree.owner_user_id == owner_user_id,
+            FactoryWorktree.work_item_id == work_item_id,
+            col(FactoryWorktree.removed_at).is_(None),
+        ).values(removed_at=datetime.now(UTC)))
 
 
 def _folder_name(row: FactoryWorktree) -> str:
@@ -1478,7 +1482,7 @@ def remove_worktree(*, db_uri: str, owner_user_id: str, worktree_id: str) -> boo
         found = session.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == worktree_id)).first()
         if found is None or found.owner_user_id != owner_user_id:
             raise WorktreeNotFound
-        session_id = found.session_id
+        session_id, item_id = found.session_id, found.work_item_id
         branch = session.get(FactoryBranchWorktree, found.id)
     if branch is not None:
         from cowork.factory.branch_worktrees import remove_branch_folder
@@ -1487,13 +1491,15 @@ def remove_worktree(*, db_uri: str, owner_user_id: str, worktree_id: str) -> boo
     with session_worktree_lock(session_id):
         with read_transaction(db_uri=db_uri) as session:
             row = session.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == worktree_id)).first()
-            if row is None:
+            if (row is None or row.owner_user_id != owner_user_id or row.work_item_id != item_id
+                    or row.session_id != session_id):
                 raise WorktreeNotFound
             session.expunge(row)
         manager = _manager(_row_root(row))
         if row.removed_at is None:
             _remove(manager, row)
-            _mark_removed(db_uri=db_uri, row=row)
+            assert row.id is not None
+            _mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner_user_id, work_item_id=item_id)
         else:
             _clear_removed(manager, row)
     return True
@@ -1541,7 +1547,8 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
                     managers_to_prune.add(manager)
                 continue
             _remove(manager, row)
-            _mark_removed(db_uri=db_uri, row=row)
+            assert row.id is not None
+            _mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner_user_id, work_item_id=row.work_item_id)
             removed.append(str(row.public_id))
             managers_to_prune.add(manager)
         for manager in managers_to_prune:

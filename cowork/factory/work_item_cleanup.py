@@ -516,7 +516,8 @@ def _restore_folder(*, parent: PinnedDir, private: PinnedDir, location: _Locatio
                                  "Restore its original directory and retry.")
 
 
-def _finish_folder(*, db_uri: str, location: _Location, parent: PinnedDir, private: PinnedDir) -> None:
+def _finish_folder(*, db_uri: str, owner: str, work_item_id: str, location: _Location,
+                   parent: PinnedDir, private: PinnedDir) -> None:
     row = location.row
     assert row is not None and row.source_path
     source, staged = Path(row.source_path), private.path / "checkout"
@@ -529,7 +530,8 @@ def _finish_folder(*, db_uri: str, location: _Location, parent: PinnedDir, priva
         _git(source, "worktree", "remove", "--force", "--force", "--", str(staged))
     elif checked_out:
         raise WorkspaceError("The branch is now registered to another working folder.")
-    worktrees._mark_removed(db_uri=db_uri, row=row)
+    assert row.id is not None
+    worktrees._mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner, work_item_id=work_item_id)
     dir_unlink(private, "retired")
 
 
@@ -553,7 +555,8 @@ def restore_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Clean
                     ) as private:
                         _restore_folder(parent=parent, private=private, location=location)
                         if dir_exists(private, "retired"):
-                            _finish_folder(db_uri=db_uri, location=location, parent=parent, private=private)
+                            _finish_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location,
+                                           parent=parent, private=private)
                 except (WorkspaceError, WorktreeFolderError, OSError) as error:
                     raise RestoreRefused(f"{location.repository.repo}: the retained checkout at {_review_path(row)} "
                                          "could not be restored. Check the worktree volume and retry.") from error
@@ -579,7 +582,7 @@ def _require_same_checkout(location: _Location, grant: CleanupTarget) -> None:
         raise _InventoryChanged
 
 
-def _retire_folder(*, db_uri: str, location: _Location, grant: CleanupTarget) -> None:
+def _retire_folder(*, db_uri: str, owner: str, work_item_id: str, location: _Location, grant: CleanupTarget) -> None:
     row, source = location.row, location.source
     assert row is not None and source is not None and row.resource_id and row.public_id
     root = worktrees._row_root(row)
@@ -614,7 +617,7 @@ def _retire_folder(*, db_uri: str, location: _Location, grant: CleanupTarget) ->
                 if dir_exists(private, "checkout") and not dir_exists(parent, public.name):
                     _restore_folder(parent=parent, private=private, location=location)
                 raise
-        _finish_folder(db_uri=db_uri, location=location, parent=parent, private=private)
+        _finish_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location, parent=parent, private=private)
     worktrees._manager(root).pending_removals.retry()
 
 
@@ -666,7 +669,7 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
                 continue
             try:
                 if location.row is not None and location.row.removed_at is None:
-                    _retire_folder(db_uri=db_uri, location=location, grant=old)
+                    _retire_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location, grant=old)
                 assert location.source is not None and current.tip is not None
                 if _checked_out(location.source, current.branch):
                     return result("unavailable")
