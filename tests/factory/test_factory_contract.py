@@ -638,7 +638,7 @@ def test_the_launch_bodies():
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
-        "cowork_tools", "codex_home", "trust_step",
+        "bypass_available", "cowork_tools", "codex_home", "trust_step",
     ]
     # A Codex tab names the Codex home its process runs with; a Claude Code tab names none.
     assert contract.CODEX_HOME_MAX_CHARS == 4096
