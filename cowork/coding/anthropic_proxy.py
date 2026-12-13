@@ -208,7 +208,7 @@ class _AnthropicResponse(_UpstreamStreamingResponse):
 async def forward_anthropic(*, request: Request, body: bytes, path: str, credential: str, task_id: str) -> Response:
     """Send one request to the fixed gateway, returning its status and body even on errors.
 
-    ``task_id`` is the saved Cowork task's id, which Langfuse groups the turns by.
+    Langfuse groups the turns by the saved Code task or the hosted Factory session named by ``task_id``.
     """
     if path not in _PATHS:
         return anthropic_error(404, "not_found_error", "Unknown Messages API path")

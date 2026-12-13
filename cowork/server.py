@@ -45,7 +45,7 @@ from cowork.auth_middleware import (
 from cowork.code_sandbox import check_startup as check_code_sandbox_startup
 from cowork.desktop_sandbox import check_startup as check_desktop_sandbox_startup
 from cowork.coding.inference_proxy import INFERENCE_PATHS
-from cowork.coding import anthropic_grant
+from cowork.coding import anthropic_access
 from cowork.api.v1.endpoints.coding_anthropic import AGENT_PATHS
 from cowork.db.personal_resources import PersonalResource, check_personal_resource_dependencies
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession
@@ -888,10 +888,7 @@ async def lifespan(app: FastAPI):
     library_watch = None
     pr_worker = None
     price_refresh = None
-    grant_monitor = None
     try:
-        if anthropic_grant.is_desktop_sidecar():
-            grant_monitor = asyncio.create_task(anthropic_grant.desktop_grant.monitor())
         # Doc events reach the other replicas' editors; only where replicas share Redis.
         app.state.doc_relay = start_doc_relay()
         # Shared doc pages follow their edits; only on an org deployment with Redis.
@@ -969,7 +966,6 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)
         await _cancel_and_wait(price_refresh)
-        await _cancel_and_wait(grant_monitor)
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:
             watchdog.stop()
@@ -1578,7 +1574,7 @@ def create_app() -> FastAPI:
         )
         # A Claude tab's two Messages routes likewise check the token minted
         # for that tab themselves (coding_anthropic._authorization).
-        if anthropic_grant.is_desktop_sidecar():
+        if anthropic_access.is_desktop_sidecar():
             channel_webhook_paths.update(AGENT_PATHS)
         logger.info("auth: bearer-token authentication enabled")
 

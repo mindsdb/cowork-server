@@ -36,7 +36,6 @@ async def test_factory_desktop_read_is_ready_while_turns_wait_for_shared_imports
     monkeypatch.setattr(server, "run_dev_setup", lambda: factory_store)
     scheduled_task = []
     monkeypatch.setattr(server, "start_scheduler", lambda *, agent_warmup: scheduled_task.append(agent_warmup))
-    monkeypatch.setattr(server.anthropic_grant, "is_desktop_sidecar", lambda: False)
     started, release = threading.Event(), threading.Event()
     requests = []
 
