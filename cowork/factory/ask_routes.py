@@ -158,8 +158,11 @@ async def answer_ask(
     try:
         # An Anton question takes its answer in the chat's own route, so neither branch below may write for it.
         await asyncio.to_thread(refuse_chat_answers, db_uri=db_uri, ask_id=target)
+        # ``send_back`` also names a Claude Code agent's Keep planning, which its own dialog's ask takes through
+        # the broker. Every other hand-off decision reaches the hand-off gate, which refuses it on such an ask.
         if (isinstance(body, dict) and body.get("decision") in HANDOFF_DECISIONS
-                and not await asyncio.to_thread(hook_ask, db_uri=db_uri, ask_id=target)):
+                and not (body.get("decision") == "send_back"
+                         and await asyncio.to_thread(hook_ask, db_uri=db_uri, ask_id=target))):
             owner = start_owner(request=request)
             ask = await asyncio.to_thread(answer_gate, db_uri=db_uri, owner=owner, ask_id=target, body=body)
             if ask.kind == "plan_review" and ask.harness == "codex_engine" and ask.session_id:

@@ -11,7 +11,7 @@ from cowork.factory import handoffs, worktrees
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Proposal, ask_from_row, proposal_of
-from cowork.factory.contract import ASK_ID_MAX_CHARS
+from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
@@ -53,16 +53,7 @@ class HandoffAnswer(BaseModel):
 
     decision: HandoffDecision
     opened_seq: Annotated[int, Field(gt=0)]
-    note: str | None = Field(default=None, max_length=4_000)
-
-    @field_validator("note")
-    @classmethod
-    def _nonempty_note(cls, value: str | None) -> str | None:
-        if value is not None:
-            if not value.strip() or "\x00" in value:
-                raise ValueError("A redo needs a note")
-            value.encode("utf-8")
-        return value
+    note: AskNoteText | None = None
 
 
 class CoordinatorProposalLink(BaseModel):

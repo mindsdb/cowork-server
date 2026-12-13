@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from abc import abstractmethod
 import json
 import logging
 import re
+from abc import abstractmethod
 from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -22,17 +22,18 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import sanitize
-from cowork.factory.ask_answers import PermissionAnswer, PlanAnswer, QuestionAnswer, WindowAnswer, prepare_opening
+from cowork.factory.ask_answers import (
+    PermissionAnswer, PlanAnswer, QuestionAnswer, WindowAnswer, invalid_answer, prepare_opening,
+)
 from cowork.factory.ask_broker import AskBroker, AskHold, HoldLost, finish_in_transaction, get_ask_broker, record_opening_in_transaction
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
 from cowork.factory.claude_hook_decisions import (
-    DIALOG_TOOLS, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision,
+    DIALOG_TOOLS, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision, question_fits,
 )
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
-from cowork.factory.go_records import GoPick
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit,
@@ -158,7 +159,8 @@ class HookWait(AskHold):
         self.broker = broker
         self.ask_id = ask_id
         self.released = Event()
-        self.response: Future[dict[str, JsonValue]] = Future()
+        #: The hook's answer, or None, which leaves the dialog to the terminal (``cowork.factory.hooks``).
+        self.response: Future[HookAnswer | None] = Future()
 
     @abstractmethod
     def _decide(self, answer: WindowAnswer) -> HookAnswer | None:
@@ -170,17 +172,17 @@ class HookWait(AskHold):
             raise HoldLost
         decided = self._decide(answer)
         self.observer.sent_answer(self.key, self.ask_id)
-        self.response.set_result({} if decided is None else decided.body())
+        self.response.set_result(decided)
 
     def release(self) -> None:
         self.observer.clear_sent(self.key, self.ask_id)
         self.released.set()
         if not self.response.done():
-            self.response.set_result({})
+            self.response.set_result(None)
 
-    async def wait(self) -> dict[str, JsonValue]:
+    async def wait(self) -> HookAnswer | None:
         decision = await asyncio.shield(asyncio.wrap_future(self.response))
-        return {} if self.released.is_set() else decision
+        return None if self.released.is_set() else decision
 
     async def disconnect(self) -> None:
         await asyncio.to_thread(self.broker.release, ask_id=self.ask_id)
@@ -208,11 +210,16 @@ class QuestionWait(HookWait):
         super().__init__(broker, ask_id, observer, key)
         self.tool_input = tool_input
 
+    def check(self, *, answer: WindowAnswer) -> None:
+        """Refuse, before the broker reserves it, an answer that doesn't fit the questions the hook showed."""
+        if not isinstance(answer, QuestionAnswer) or not question_fits(tool_input=self.tool_input, answer=answer):
+            raise invalid_answer()
+
     def _decide(self, answer: WindowAnswer) -> HookAnswer:
-        decided = question_decision(tool_input=self.tool_input, answer=answer) if isinstance(answer, QuestionAnswer) else None
-        if decided is None:
+        if not isinstance(answer, QuestionAnswer):
             raise HoldLost
-        return decided
+        # ``check`` refused any answer that doesn't fit before the broker reserved this one.
+        return question_decision(tool_input=self.tool_input, answer=answer)
 
 
 class PlanWait(HookWait):
@@ -232,14 +239,13 @@ class PlanWait(HookWait):
 
 
 def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
-    """The mode Approve plan sets. An agent that writes no code, and a writer whose go picked Ask in the Inbox,
-    go on in ``default``, where each edit and command still asks. Any other writer goes on in the mode it
-    started in, when that was ``acceptEdits``: ``plan`` would keep it planning, Claude Code ignores
-    ``bypassPermissions`` unless the launch allowed it, and an unknown mode reads as ``default``."""
+    """The mode Approve plan sets. An agent that writes no code goes on in ``default``, where each edit and
+    command still asks. A writer goes on in the mode it started in, when that was ``acceptEdits``: ``plan``
+    would keep it planning, Claude Code ignores ``bypassPermissions`` unless the launch allowed it, and an
+    unknown mode reads as ``default``. A go that picked Ask in the Inbox starts the writer with
+    ``--permission-mode default`` (``GoPick``), which the tab keeps as its ``permission_pick`` at the first spawn
+    and at each relaunch (``hosted_tabs.record_spawned``), so that writer goes on in ``default``."""
     if flow_agent not in WRITERS:
-        return "default"
-    pick = db.exec(select(AskRow.go_pick).where(AskRow.launch_session_id == session_id)).first()
-    if pick is not None and GoPick.model_validate(pick).ask_first:
         return "default"
     tab = db.get(FactoryHostedTab, session_id)
     # The flag the go passed, or with none the user's own setting, as the agent's first hook reported it.
@@ -317,6 +323,38 @@ def _placeholder(rows: list[AskRow], payload: PermissionRequest | Elicitation) -
     origins = _ELICITATION_NOTICES if isinstance(payload, Elicitation) else {"permission_prompt"}
     candidates = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
     return candidates[0] if len(candidates) == 1 else None
+
+
+def _agent_list_card(
+    *, db: Session, session_id: str, payload: ClaudeHook, began: datetime, changes: PermissionChanges,
+) -> AskRow | None:
+    """The agent list's open card that this hook's ask takes over, when the list showed the hook's wait first.
+
+    A PermissionRequest or an Elicitation fires as its dialog opens, so the list's card for that dialog opened
+    after the hook's shim started (``began``). A card that opened before then showed an earlier wait that no hook
+    reported, such as the coordinator's permission prompt, and Claude Code has moved on from it. That card closes as
+    answered in the Terminal, and the hook opens its own ask, whose transcript match and wait count from its own
+    opening. A notification reminds the user of a dialog about 6 s after it opens, so the list's card for that
+    dialog can come first."""
+    card = open_agent_list_ask_in_transaction(db=db, session_id=session_id)
+    if card is None or not isinstance(payload, (PermissionRequest, Elicitation)) or card.opened_at > began:
+        return card
+    finish_in_transaction(session=db, row=card, state="answered_in_tab", source="hook", at=began)
+    changes.closed.append(card.ask_id)
+    return None
+
+
+def _close_earlier_plans(*, db: Session, rows: list[AskRow], at: datetime) -> list[str]:
+    """Close the main thread's open plans that no answer was sent to, as answered in the Terminal, before its next
+    plan opens an ask. Claude Code shows one plan dialog at a time, so an earlier one is gone, as after the
+    Terminal's "Tell Claude what to change", which sends no hook. A plan whose answer was sent settles on Claude
+    Code's record of which answer it applied (``_settle``), and a subagent's or a teammate's plan stays open."""
+    closed: list[str] = []
+    for row in rows:
+        if row.state == "open" and row.kind == "plan_review" and row.sent_at is None and _writers_own(row):
+            finish_in_transaction(session=db, row=row, state="answered_in_tab", source="hook", at=at)
+            closed.append(row.ask_id)
+    return closed
 
 
 def _writers_own(row: AskRow) -> bool:
@@ -779,10 +817,14 @@ def _observe_hook(
             return
     else:
         return
+    # When the hook's shim started, which Claude Code runs as it fires the hook. A relay that sent no start leaves
+    # its receipt, the latest time the shim can have started.
+    began = hook.relay_started_at() or hook.received_at
+    if kind == "plan_review" and payload.agent_id is None:
+        changes.closed += _close_earlier_plans(db=db, rows=rows, at=began)
     placeholder = _placeholder(rows, payload) if isinstance(payload, (PermissionRequest, Elicitation)) else None
     if placeholder is None:
-        # Claude Code's agent list may have shown this wait first. Its card takes the hook's report.
-        placeholder = open_agent_list_ask_in_transaction(db=db, session_id=session_id)
+        placeholder = _agent_list_card(db=db, session_id=session_id, payload=payload, began=began, changes=changes)
     ask = Ask(
         ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at,

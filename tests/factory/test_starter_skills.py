@@ -5,6 +5,7 @@ import re
 import pytest
 from anton.core.tools.skill_format import parse_skill_dir
 
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS, starter_skill_names
 from cowork.services.skills import BUILTIN_SKILL_SLUGS, BUILTIN_SKILLS_DIR
 
@@ -200,6 +201,37 @@ def test_build_and_debug_refresh_only_an_unstarted_branch_and_estimate_the_plan(
     in_order(body, "plan page", "estimate_set", "plan go", "sign-off", "pr_create_draft")
 
 
+#: Each writer's skill, the pages it saves before plan mode, and when it saves them once it is in plan mode.
+CLAUDE_CODE_PLAN_PAGES = {
+    "kickoff-ticket": ("the page", "after the user approves your plan in ExitPlanMode"),
+    "find-and-fix": ("your pages", "after the go"),
+    "review-own-pr": ("the findings page", "after the go"),
+}
+
+
+@pytest.mark.parametrize(("name", "pages", "after"), [(name, *when) for name, when in CLAUDE_CODE_PLAN_PAGES.items()])
+def test_claude_code_writers_report_after_the_go_and_keep_their_plan_whole(name, pages, after):
+    """Plan mode asks before each of Cowork's tools that write, so a writer in plan mode reports its steps and saves
+    after ExitPlanMode's approval leaves plan mode. Build's split in plan mode presents its plan with ExitPlanMode
+    first, so the split's ``step_done`` asks no permission and its plan ask is the last answer. A plan that redaction
+    or the length cut changes is answered only in the tab, so the skill warns about both, as the Codex sentence does
+    for its summary."""
+    text = (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8")
+    plan_mode = ("In a Claude Code session, plan mode asks the user before each of Cowork's tools that write, "
+                 f"`step_done` progress reports included. So write {pages} and report your steps before you call "
+                 f"EnterPlanMode, or {after} if you are already in plan mode.")
+    split = ("That approval leaves plan mode, so for a split in plan mode present the plan and its parts with "
+             "ExitPlanMode first, and then the split's `step_done` opens the plan ask with no permission ask before "
+             "it. The plan ask's decision is the split's go.")
+    present = "plan with ExitPlanMode and wait for the answer, which comes from the Inbox or the tab."
+    whole = (f"Keep the plan under {ASK_PLAN_MAX_CHARS:,} characters, and leave credential-shaped `name: value` or "
+             "`name=value` text, such as a `token: str` field or `password=…`, out of it, since the Inbox answers "
+             "only a plan it can show in full, and only the tab answers any other. An ExitPlanMode error is never a go.")
+    assert (split in text) == (name == "kickoff-ticket")
+    # The plan-mode rule, Build's split, the ExitPlanMode plan and its bound, then the Codex sentence with its own.
+    in_order(text, plan_mode, *([split] if name == "kickoff-ticket" else []), present, whole, "In a Codex session")
+
+
 def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs():
     body = prose("kickoff-ticket")
     plan, child_and_parent = body.split("when assigned one part", 1)
@@ -219,6 +251,15 @@ def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs()
              "fix the failure", "ask_user", "repository and failing command", "repeat the checks",
              "pass in every repository", "after your sign-off", "one draft pr per", "pr_create_draft", "merge order", "allow once")
     in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened")
+
+
+def test_review_reads_threads_at_picks_and_leaves_public_actions_to_the_person():
+    review = prose("review-own-pr")
+    in_order(review, "picks", "github_pr_status", "unresolved_threads", "fix, reply, resolve, or leave",
+             "fix plan", "fold each fix", "exact draft reply", "go before editing",
+             "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
+             "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
+             "unanswered ask", "missing tool", "keep the draft", "copy message")
 
 
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():

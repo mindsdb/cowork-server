@@ -10,9 +10,13 @@ from sqlalchemy.exc import OperationalError
 
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.ask_answers import PlanAnswer
 from cowork.factory.ask_broker import AskHold, get_ask_broker
 from cowork.factory.ask_records import Ask, AskQuestion, Grant
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
+from cowork.factory.handoff_answers import HANDOFF_DECISIONS
 from cowork.factory.lineage import run_factory_migrations
 from cowork.server import create_app
 from tests.factory._findings_pages import store_findings_page
@@ -106,6 +110,41 @@ async def test_wrong_kind_lost_hold_and_unheld_question(sidecar, factory_home):
         broker.release(ask_id="permission")
         lost = await client.post(PATH, headers=WINDOW, json=ALLOW)
         assert lost.status_code == 409 and lost.json() == {"reason": "hold_lost"}
+
+
+def open_plan(*, db_uri: str, ask_id: str, answerable_in: list[str]) -> CountingHold:
+    """A Claude Code agent's own plan, its ExitPlanMode, as the agent's hook opens it."""
+    hold = CountingHold()
+    get_ask_broker(db_uri=db_uri).open(
+        ask=Ask(ask_id=ask_id, kind="plan_review", summary="ExitPlanMode", plan="# Plan\n\n1. Split the parser.",
+                session_id=f"agent-{ask_id}", harness="claude_code", answerable_in=answerable_in),
+        hold=hold, user_id="owner", project_id="project", source="hook", tool_name="ExitPlanMode",
+    )
+    return hold
+
+
+async def test_only_keep_planning_on_a_claude_code_plan_goes_to_the_broker(sidecar, factory_home, monkeypatch):
+    """``send_back`` names both a Claude Code agent's Keep planning and a hand-off's answer. The route sends a hook
+    plan's ``send_back`` to the broker, which hands it to the held hook, or refuses a tab-only plan with 409. Every
+    other hand-off decision reaches the hand-off gate, which refuses a hook plan with 422."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    signed_in = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}
+    held = open_plan(db_uri=factory_home.db_uri, ask_id="plan", answerable_in=["inbox", "tab"])
+    open_plan(db_uri=factory_home.db_uri, ask_id="tab-plan", answerable_in=["tab"])
+    keep_planning = {"decision": "send_back", "note": "Split the parser change out."}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        for ask_id in ("plan", "tab-plan"):
+            for decision in HANDOFF_DECISIONS:
+                if decision != "send_back":
+                    refused = await client.post(PATH.replace("permission", ask_id), headers=signed_in,
+                                                json={"decision": decision, "opened_seq": 1})
+                    assert refused.status_code == 422, (ask_id, decision)
+        tab_only = await client.post(PATH.replace("permission", "tab-plan"), headers=signed_in, json=keep_planning)
+        assert tab_only.status_code == 409 and tab_only.json() == {"reason": "hold_lost"}
+        assert held.answers == []
+        sent = await client.post(PATH.replace("permission", "plan"), headers=signed_in, json=keep_planning)
+        assert sent.status_code == 200 and sent.json()["sent_at"]
+    assert held.answers == [PlanAnswer.model_validate(keep_planning)]
 
 
 async def test_storage_failure_preserves_the_window_refusal(sidecar, factory_home, monkeypatch, caplog):

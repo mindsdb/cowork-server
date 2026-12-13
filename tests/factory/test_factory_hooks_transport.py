@@ -17,13 +17,17 @@ import pytest
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import events
+from cowork.factory.ask_records import Ask, ask_row
 from cowork.factory.contract import DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
+from cowork.factory.go_records import GoPick
 from cowork.factory.hook_listener import SOCKET_NAME, SOCKET_POINTER, serve_hook_app, start_hook_listener
 from cowork.factory.hooks import MAX_HOOK_BYTES, HookReceiver, create_hook_app
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.models import FactoryHostedTab
 from cowork.factory.records import launch_pick
+from cowork.factory.write_path import write_transaction
 from cowork.server import create_app
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Unix desktop socket")
@@ -53,7 +57,9 @@ def _socket_client(path: Path) -> httpx.AsyncClient:
 
 
 @pytest.fixture
-def sidecar(factory_home, monkeypatch, loopback_server):
+def sidecar(factory_home, monkeypatch, loopback_server, request):
+    """The sidecar of a launched Build, or of the flow agent an indirect parameter names."""
+    flow_agent = getattr(request, "param", "build")
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
     monkeypatch.setattr(app_secret, "_handoff", app_secret.LaunchHandoff(
@@ -66,7 +72,7 @@ def sidecar(factory_home, monkeypatch, loopback_server):
     append_event(db_uri=factory_home.db_uri, event=events.SessionLaunching(
         user_id="owner", project_id="project", session_id=SESSION, work_item_id="item",
         harness="claude_code", source="launcher", data=events.SessionLaunchingData(
-            name="Hooks integration", mode="manual", flow_agent="build", launch_mode=pick.launch_mode, harness_version="2.1.322",
+            name="Hooks integration", mode="manual", flow_agent=flow_agent, launch_mode=pick.launch_mode, harness_version="2.1.322",
             launch=launch_pick(launched=pick), started_by="user",
         ),
     ))
@@ -1420,3 +1426,68 @@ async def test_a_plans_keep_planning_goes_to_its_hook_not_to_a_hand_off(sidecar,
     # permission's sent deny. The question's answer waits for a hook that reads it.
     rows = factory_home.rows(sql="SELECT kind, state, decision FROM asks ORDER BY opened_seq")
     assert rows == [("plan_review", "withdrawn", None), ("question", "open", "streaming")]
+
+
+def _spawned_tab(factory_home, *, permission_pick: str | None) -> None:
+    """The hosted tab row desktop main's spawn registers for the fixture's launch, with the flag its go passed."""
+    (seq, flow_agent), = factory_home.rows(
+        sql="SELECT seq, json_extract(data, '$.flow_agent') FROM factory_events WHERE kind = 'session.launching'")
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.add(FactoryHostedTab(
+            tab_id=SESSION, launch_seq=seq, user_id="owner", project_id="project", harness="claude_code",
+            name="Hooks integration", flow_agent=flow_agent, work_item_id="item", cwd="/test/project", extra_dirs=[],
+            launch_mode="own_login", ultracode=False, permission_pick=permission_pick, state="running",
+            opened_at=datetime.now(UTC), tab_open=True,
+        ))
+
+
+def _asked_first_go(factory_home) -> None:
+    """The next-agent ask whose go picked Ask in the Inbox for the fixture's Build."""
+    row = ask_row(ask=Ask(ask_id="go-ask", kind="next_agent", summary="Start Build", answerable_in=["inbox"],
+                          state="answered"), user_id="owner", project_id="project", source="sidecar")
+    row.go_pick = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", mode="manual",
+                         permission_mode="default", ask_first=True).model_dump(mode="json")
+    row.launch_session_id = SESSION
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.add(row)
+
+
+@pytest.mark.parametrize(("sidecar", "ask_first", "started", "mode"), [
+    pytest.param("build", False, "acceptEdits", "acceptEdits", id="writer-started-in-acceptEdits"),
+    pytest.param("build", True, "default", "default", id="writer-asks-first"),
+    pytest.param("start_work", False, "acceptEdits", "default", id="no-code-agent"),
+], indirect=["sidecar"])
+async def test_approve_plan_reaches_its_hook_with_the_plan_and_the_mode_after_the_go(
+    sidecar, factory_home, monkeypatch, ask_first, started, mode,
+):
+    """Approve plan's allow reaches the held ExitPlanMode hook with the plan as ``updatedInput`` and a ``setMode``.
+    A writer that started in ``acceptEdits`` goes on in it. A writer whose go asks first in the Inbox, and an agent
+    that writes no code, go on in ``default``."""
+    from cowork.factory import claude_permission_asks
+
+    monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    plan = {"plan": "# Plan\n\n1. Split the parser."}
+    async with sidecar() as server, asyncio.timeout(10):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        # A go that asks first in the Inbox launches with --permission-mode default, which the spawn stores.
+        _spawned_tab(factory_home, permission_pick="default" if ask_first else None)
+        if ask_first:
+            _asked_first_go(factory_home)
+        # Claude Code 2.1.337's SessionStart carries no mode, and the launch prompt's hook reports the start mode.
+        for hook in ({**STOP, "hook_event_name": "SessionStart", "source": "startup"},
+                     {**STOP, "hook_event_name": "UserPromptSubmit", "prompt_id": "prompt", "prompt": "Plan it",
+                      "permission_mode": started}):
+            assert (await server.hooks.post(HOOKS_PATH, json=hook)).json() == {}
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", tool_name="ExitPlanMode", tool_input=plan, permission_mode="plan")))
+            ask, = await _open_asks(server, 1)
+            assert (ask["kind"], ask["answerable_in"]) == ("plan_review", ["inbox", "tab"])
+            answer = await server.api.post(f"/api/v1/factory/asks/{ask['ask_id']}/answer", headers=WINDOW,
+                                           json={"decision": "plan_accepted"})
+            assert answer.status_code == 200 and answer.json()["sent_at"]
+            assert (await request).json()["hookSpecificOutput"]["decision"] == {
+                "behavior": "allow", "updatedInput": plan,
+                "updatedPermissions": [{"type": "setMode", "mode": mode, "destination": "session"}],
+            }
+    assert factory_home.rows(sql="SELECT start_permission_mode FROM factory_hosted_tabs") == [(started,)]

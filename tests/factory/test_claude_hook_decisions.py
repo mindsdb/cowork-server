@@ -3,11 +3,16 @@
 import pytest
 from pydantic import ValidationError
 
-from cowork.factory.ask_answers import PlanAnswer, QuestionAnswer
+from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer
+from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.claude_hook_decisions import (
     KEEP_PLANNING, HookAnswer, PermissionDecision, SetMode, ask_questions, plan_decision, plan_text,
-    question_decision,
+    question_decision, question_fits,
 )
+from cowork.factory.claude_permission_asks import ClaudePermissions
+from cowork.factory.models import AskRow
+from cowork.factory.write_path import write_transaction
+from tests.factory.test_claude_agent_view import asks, home, hook, launch  # noqa: F401
 
 PARSER = {
     "question": "Which parser?", "header": "Parser", "multiSelect": False,
@@ -47,11 +52,12 @@ def test_the_card_takes_each_question_with_its_options_and_a_typed_answer():
 def test_a_question_the_answer_cannot_key_stays_in_the_tab(tool_input):
     assert ask_questions(tool_input) is None
     answer = QuestionAnswer(answers=[{"index": 0, "values": ["a"]}])
-    assert question_decision(tool_input=tool_input, answer=answer) is None
+    assert question_fits(tool_input=tool_input, answer=answer) is False
 
 
 def test_an_answer_keys_each_question_by_its_text_and_echoes_the_input():
     answer = QuestionAnswer(answers=[{"index": 1, "values": ["fixture", "parser"]}, {"index": 0, "values": ["streaming"]}])
+    assert question_fits(tool_input=QUESTIONS, answer=answer)
     decision = _decision(question_decision(tool_input=QUESTIONS, answer=answer))
     # Picked labels join in the options' order, whatever order the clicks took.
     assert decision == {"behavior": "allow", "updatedInput": {
@@ -63,18 +69,52 @@ def test_a_typed_answer_reaches_the_agent_as_typed():
     typed = "use the batch API behind a flag"
     assert len(typed) == 31
     answer = QuestionAnswer(answers=[{"index": 0, "text": typed}, {"index": 1, "values": ["parser"]}])
+    assert question_fits(tool_input=QUESTIONS, answer=answer)
     decision = _decision(question_decision(tool_input=QUESTIONS, answer=answer))
     assert decision["updatedInput"]["answers"] == {"Which parser?": typed, "Which parts?": "parser"}
 
 
 @pytest.mark.parametrize("answers", [
     [{"index": 0, "values": ["streaming"]}],
+    [{"index": 0, "values": ["streaming"]}, {"index": 0, "values": ["batch"]}],
     [{"index": 0, "values": ["streaming"]}, {"index": 1, "values": ["parser"]}, {"index": 2, "values": ["x"]}],
     [{"index": 0, "values": ["streaming", "batch"]}, {"index": 1, "values": ["parser"]}],
     [{"index": 0, "values": ["neither"]}, {"index": 1, "values": ["parser"]}],
 ])
-def test_an_answer_that_does_not_fit_the_questions_sends_nothing(answers):
-    assert question_decision(tool_input=QUESTIONS, answer=QuestionAnswer(answers=answers)) is None
+def test_an_answer_that_misses_repeats_or_adds_a_question_or_picks_what_it_cannot_does_not_fit(answers):
+    assert question_fits(tool_input=QUESTIONS, answer=QuestionAnswer(answers=answers)) is False
+
+
+def test_the_question_hold_refuses_an_answer_its_hook_cannot_send_before_the_broker_reserves_it(home):
+    """The hold checks the answer against the questions the hook showed. A card that offers an option the hook
+    never did gets 422, and the ask stays open, unsent and held for the next answer."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ask me", prompt_id="p1")
+    wait = hook(home, seq, 3, "PermissionRequest", permissions=ClaudePermissions(home.db_uri), prompt_id="p1",
+                tool_name="AskUserQuestion", tool_input=QUESTIONS)
+    assert wait is not None
+    ask, = asks(home)
+    with write_transaction(db_uri=home.db_uri) as db:
+        row = db.get(AskRow, ask.ask_id)
+        parser, parts = row.questions
+        row.questions = [{**parser, "options": [*parser["options"], {"label": "neither", "description": None}]}, parts]
+        db.add(row)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id=ask.ask_id, body={"answers": [
+            {"index": 0, "values": ["neither"]}, {"index": 1, "values": ["parser"]},
+        ]})
+    assert refused.value.status_code == 422
+    held, = asks(home)
+    assert (held.state, held.sent_at, held.decision, held.answerable_in) == ("open", None, None, ["inbox", "tab"])
+    assert broker.holding(ask_id=ask.ask_id) and not wait.response.done()
+    broker.answer(ask_id=ask.ask_id, body={"answers": [
+        {"index": 0, "values": ["streaming"]}, {"index": 1, "values": ["parser"]},
+    ]})
+    decided = wait.response.result(timeout=1)
+    assert decided is not None
+    assert _decision(decided)["updatedInput"]["answers"] == {"Which parser?": "streaming", "Which parts?": "parser"}
 
 
 def test_the_plan_card_shows_the_plan_and_refuses_an_empty_one():

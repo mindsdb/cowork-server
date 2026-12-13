@@ -1,10 +1,11 @@
-"""Keep the permission mode a hosted agent's first hook reported, the mode Approve plan returns a writer to."""
+"""Keep the permission mode a hosted agent's first hook reported, which Approve plan reads for a writer that passed no
+permission flag."""
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "3c5e9a7d1f20"
-down_revision = "38b1a02451e9"
+revision = "6f186cece6d6"
+down_revision = "3c7a9e1d5b20"
 branch_labels = None
 depends_on = None
 

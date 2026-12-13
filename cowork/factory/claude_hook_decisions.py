@@ -147,22 +147,31 @@ def plan_text(tool_input: dict[str, JsonValue]) -> str | None:
     return plan if plan.strip() else None
 
 
-def question_decision(*, tool_input: dict[str, JsonValue], answer: QuestionAnswer) -> HookAnswer | None:
-    """The allow that answers every question: one label, the picked labels joined with ", " in the
-    options' order, or the typed text, keyed by each question's text. None when the answer doesn't fit."""
+def question_fits(*, tool_input: dict[str, JsonValue], answer: QuestionAnswer) -> bool:
+    """Whether ``answer`` answers each question once: with one of its labels, any of them for a multi-select
+    question, or typed text, which Claude Code's own dialog takes for every question."""
     parsed = _question_input(tool_input)
     if parsed is None or sorted(item.index for item in answer.answers) != list(range(len(parsed.questions))):
-        return None
+        return False
+    for item in answer.answers:
+        question = parsed.questions[item.index]
+        labels = {option.label for option in question.options}
+        if any(value not in labels for value in item.values) or (len(item.values) > 1 and not question.multi_select):
+            return False
+    return True
+
+
+def question_decision(*, tool_input: dict[str, JsonValue], answer: QuestionAnswer) -> HookAnswer:
+    """The allow that answers every question: one label, the picked labels joined with ", " in the
+    options' order, or the typed text, keyed by each question's text. ``answer`` fits the questions
+    (``question_fits``)."""
+    questions = AskUserQuestionInput.model_validate(tool_input).questions
     answers: dict[str, JsonValue] = {}
     for item in sorted(answer.answers, key=lambda item: item.index):
-        question = parsed.questions[item.index]
-        if item.text is not None:
-            answers[question.question] = item.text
-            continue
-        labels = [option.label for option in question.options]
-        if any(value not in labels for value in item.values) or (len(item.values) > 1 and not question.multi_select):
-            return None
-        answers[question.question] = ", ".join(label for label in labels if label in item.values)
+        question = questions[item.index]
+        answers[question.question] = item.text if item.text is not None else ", ".join(
+            option.label for option in question.options if option.label in item.values
+        )
     return HookAnswer.of(PermissionDecision(behavior="allow", updated_input={**tool_input, "answers": answers}))
 
 

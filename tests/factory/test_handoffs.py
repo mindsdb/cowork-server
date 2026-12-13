@@ -255,8 +255,7 @@ async def test_split_plan_authorizes_only_the_parts_the_window_approved(caller, 
             source="hook", user_id=scope.user_id, project_id=item.project_id,
         )
         native = asks(scope)[-1]
-        # A harness's own plan takes its answer through the broker, which refuses a tab-only ask.
-        assert native.handoff is None and (await approve(native)).status_code == 409
+        assert native.handoff is None and (await approve(native)).status_code == 422
 
 
 async def test_later_gate_retains_user_default_independent_of_first_agent_override(api, body, factory_home):

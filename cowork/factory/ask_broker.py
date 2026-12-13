@@ -19,7 +19,9 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import and_, or_
 from sqlmodel import Session, col, select
 
-from cowork.factory.ask_answers import AskError, WindowAnswer, invalid_answer, prepare_opening, validate_answer
+from cowork.factory.ask_answers import (
+    AskError, WindowAnswer, claude_dialog, invalid_answer, prepare_opening, validate_answer,
+)
 from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
     Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
@@ -184,11 +186,12 @@ def refuse_chat_answers(*, db_uri: str, ask_id: str) -> None:
 
 
 def hook_ask(*, db_uri: str, ask_id: str) -> bool:
-    """Whether a harness hook opened the ask, such as a Claude Code agent's own plan. The broker takes its
-    answer whatever decision the body names, ``send_back`` included, which also names a hand-off's answer."""
+    """Whether a Claude Code agent's hook raised the ask for one of its own dialogs (``claude_dialog``). The answer
+    route sends such an ask's ``send_back``, its plan's Keep planning, to the broker. ``send_back`` also names a
+    hand-off's answer, and every other hand-off decision goes to the hand-off gate."""
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
-    return row is not None and row.source == "hook"
+    return row is not None and claude_dialog(row=row)
 
 
 TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
@@ -376,14 +379,13 @@ def open_proposal_from(
 
 def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: Proposal | None = None) -> None:
     """Publish the actionable card again. A retry requires a new Start click. A hand-off's go that a
-    coordinator proposal's card recorded reopens that card too, with the user's model, effort and
-    Ultracode, unless the coordinator has proposed the agent again since. Each card keeps its own
+    coordinator proposal's card recorded reopens that card too, with the user's harness, payer, model, effort
+    and Ultracode, unless the coordinator has proposed the agent again since. Each card keeps its own
     start line."""
     routed = session.get(AskRow, row.go_proposal_ask_id) if row.go_proposal_ask_id else None
-    picked = (
-        {name: row.go_pick[name] for name in ("model", "effort", "ultracode")}
-        if routed is not None and row.go_pick is not None else None
-    )
+    # Older go records can omit pick fields. Keep the card's stored values for those.
+    picked = {key: value for key, value in (row.go_pick or {}).items()
+              if key in ("flow_agent", "harness", "launch_mode", "model", "effort", "ultracode")}
     if row.state == "open":
         finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason)
     row.state = "open"
@@ -391,11 +393,18 @@ def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: P
     row.sent_at = row.answered_at = row.answered_in = row.waited_seconds = row.decision = None
     if proposal is not None:
         row.proposal = proposal.model_dump(mode="json")
-    elif row.proposal is not None and row.go_pick is not None and row.go_proposal_ask_id is None:
+    elif row.proposal is not None and row.go_proposal_ask_id is not None and picked:
+        # The hand-off keeps its own prompt, including any note following its harness-specific opening.
+        line = row.proposal["start_line"]
+        heads = row.proposal.get("start_line_heads") or {}
+        old_head, new_head = heads.get(row.proposal["harness"]), heads.get(picked.get("harness"))
+        if old_head and new_head and line.startswith(old_head):
+            line = new_head + line[len(old_head):]
+        row.proposal = {**row.proposal, **picked, "start_line": line}
+    elif row.proposal is not None and picked:
         # Preserve the user's final selection on the reopened card, using the same
         # display sanitizer as the original. The work item's saved prompt is exact.
-        fields = {name: row.go_pick[name] for name in ("flow_agent", "harness", "launch_mode", "model", "effort", "ultracode")}
-        row.proposal = {**row.proposal, **fields, "start_line": row.go_start_line}
+        row.proposal = {**row.proposal, **picked, "start_line": row.go_start_line}
     if row.proposal is not None:
         safe = prepare_opening(ask=ask_from_row(row=row))
         row.proposal = safe.proposal.model_dump(mode="json") if safe.proposal else None
@@ -419,7 +428,7 @@ def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: P
             proposed_by_session_id=routed.proposal["proposed_by_session_id"], flow_agent=routed.proposal["flow_agent"],
         ) is None
     ):
-        kept = Proposal.model_validate({**routed.proposal, **picked}) if picked is not None else None
+        kept = Proposal.model_validate({**routed.proposal, **picked})
         reopen_launch_ask(session=session, row=routed, reason=reason, proposal=kept)
 
 
@@ -718,7 +727,7 @@ class AskBroker:
             return _Reservation(ask_from_row(row=row), refusal=deadline)
         if "inbox" not in row.answerable_in or row.secret:
             raise _lost()
-        validated = validate_answer(ask=ask_from_row(row=row), body=body)
+        validated = validate_answer(row=row, body=body)
         if row.session_id is not None and queues_inbox_answers(row=row):
             agent_asks = session.exec(select(AskRow).where(
                 AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
@@ -973,7 +982,7 @@ class AskBroker:
                 for row in rows:
                     if _from_page(row=row) or row.handoff is not None:
                         continue
-                    if row.harness == "claude_code" and row.source == "hook" and row.kind in ("permission", "question", "plan_review"):
+                    if claude_dialog(row=row):
                         if row.answerable_in == ["tab"] or row.sent_at is not None:
                             # Claude Code may have applied a sent answer already. Its transcript says which
                             # answer it applied, and the conversation's next hook reads it

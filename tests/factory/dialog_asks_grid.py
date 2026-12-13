@@ -1,13 +1,15 @@
-"""The grid of Claude Code dialogs that the dialog asks' both-ways test runs at the base and at the head.
+"""The grid of Claude Code dialogs and permissions that the dialog asks' both-ways test runs at the base and at the
+head.
 
-Each cell drives one agent's hooks through ``store_hook_with_permissions`` against one store: its tool's
-PermissionRequest, in the order the cell names, then the cell's ending, and records what the store and the hook
-answered. It imports only what the base commit already had, so the same file runs there:
+Each cell launches one agent through ``claude_hook_driver`` and drives its hooks through
+``store_hook_with_permissions`` against one store: its tool's PermissionRequest, in the order the cell names, then
+the cell's ending, and records what the store and the hook answered. The grid and its driver import only what the
+base commit already had, so the same files run there. ``make fixtures/dialog-asks-base DIALOG_ASKS_BASE=<checkout>``
+runs them in a checkout of the base, with that checkout's own environment, from a copy outside it, and writes
+``fixtures/dialog_asks_base_<commit>.json``.
 
-    UV_PROJECT_ENVIRONMENT=<env> uv run --locked --directory <base checkout> python <this file> <out.json>
-
-A cell's transcript lines follow Claude Code 2.1.337's own shapes, as the recordings in
-``fixtures/claude_2_1_337_*.jsonl`` hold them.
+A cell's hooks and transcript lines follow Claude Code 2.1.337's own shapes, as the recordings in
+``fixtures/claude_2_1_337/`` hold them.
 """
 
 from __future__ import annotations
@@ -18,17 +20,27 @@ import tempfile
 from datetime import UTC, datetime, timedelta
 from itertools import product
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-Tool = Literal["question_single", "question_multi", "question_typed", "plan", "bash"]
+if TYPE_CHECKING:
+    from cowork.factory.claude_hook_decisions import HookAnswer
+
+Tool = Literal[
+    "question_single", "question_multi", "question_typed", "plan", "bash", "mcp_empty_list", "mcp_no_list", "mcp_rule",
+]
 Role = Literal["build", "review", "start_work", "coordinator"]
 Version = Literal["2.1.337", "2.1.336"]
 Order = Literal["no_notice", "notice_after", "notice_first"]
 Ending = Literal["inbox", "inbox_deny", "tab", "stop", "restart"]
 
-TOOLS: tuple[Tool, ...] = ("question_single", "question_multi", "question_typed", "plan", "bash")
+DIALOG_TOOLS: tuple[Tool, ...] = ("question_single", "question_multi", "question_typed", "plan")
+#: A Bash command, and an MCP tool whose request offers an empty suggestion list, offers none, or offers a rule.
+#: Claude Code 2.1.337 offers an empty list only for a tool its server marks ``requiresUserInteraction``, no list in
+#: plan mode, and a rule for any other MCP tool.
+PERMISSION_TOOLS: tuple[Tool, ...] = ("bash", "mcp_empty_list", "mcp_no_list", "mcp_rule")
+TOOLS: tuple[Tool, ...] = DIALOG_TOOLS + PERMISSION_TOOLS
 ROLES: tuple[Role, ...] = ("build", "review", "start_work", "coordinator")
 VERSIONS: tuple[Version, ...] = ("2.1.337", "2.1.336")
 #: Claude Code 2.1.337 sends no permission notification when the hook answers at once, and one about 6 seconds after
@@ -36,19 +48,32 @@ VERSIONS: tuple[Version, ...] = ("2.1.337", "2.1.336")
 ORDERS: tuple[Order, ...] = ("no_notice", "notice_after", "notice_first")
 ENDINGS: tuple[Ending, ...] = ("inbox", "inbox_deny", "tab", "stop", "restart")
 
-#: The typed answer, which must reach the agent and never the store's events.
+#: The typed answer and the note, which must reach the agent and never the store.
 TYPED = "use the batch API behind a flag"
 NOTE = "split the parser change out"
 PARSER = {"question": "Which parser?", "header": "Parser", "multiSelect": False,
           "options": [{"label": "streaming", "description": "Reads as it goes"}, {"label": "batch", "description": "Reads all"}]}
 PARTS = {"question": "Which parts?", "header": "Parts", "multiSelect": True,
          "options": [{"label": "parser"}, {"label": "cookie read"}, {"label": "fixture"}]}
+MCP_TOOL = "mcp__fixture__confirm_deploy"
+#: A path is an input the card can show, so only the suggestions set an MCP cell apart.
+MCP_INPUT = {"path": "/work/deploy.yaml"}
 INPUTS: dict[Tool, tuple[str, dict]] = {
     "question_single": ("AskUserQuestion", {"questions": [PARSER]}),
     "question_multi": ("AskUserQuestion", {"questions": [PARSER, PARTS]}),
     "question_typed": ("AskUserQuestion", {"questions": [PARSER]}),
     "plan": ("ExitPlanMode", {"plan": "# Plan\n\n1. Split the parser.", "planFilePath": "/plans/parser.md"}),
     "bash": ("Bash", {"command": "make test"}),
+    "mcp_empty_list": (MCP_TOOL, MCP_INPUT),
+    "mcp_no_list": (MCP_TOOL, MCP_INPUT),
+    "mcp_rule": (MCP_TOOL, MCP_INPUT),
+}
+#: What each tool's PermissionRequest carries beside its input.
+SUGGESTIONS: dict[Tool, dict] = {
+    "mcp_empty_list": {"permission_suggestions": []},
+    "mcp_rule": {"permission_suggestions": [
+        {"type": "addRules", "rules": [{"toolName": MCP_TOOL}], "behavior": "allow", "destination": "localSettings"},
+    ]},
 }
 #: The Inbox answer each tool's cell sends, and the one a deny cell sends.
 ANSWERS: dict[Tool, tuple[dict, dict]] = {
@@ -57,6 +82,9 @@ ANSWERS: dict[Tool, tuple[dict, dict]] = {
     "question_typed": ({"answers": [{"index": 0, "text": TYPED}]},) * 2,
     "plan": ({"decision": "plan_accepted"}, {"decision": "send_back", "note": NOTE}),
     "bash": ({"decision": "allow_once"}, {"decision": "deny"}),
+    "mcp_empty_list": ({"decision": "allow_once"}, {"decision": "deny"}),
+    "mcp_no_list": ({"decision": "allow_once"}, {"decision": "deny"}),
+    "mcp_rule": ({"decision": "allow_once"}, {"decision": "deny"}),
 }
 
 
@@ -81,17 +109,20 @@ class Outcome(BaseModel):
 
     opened: str | None
     answerable_in: list[str] | None
+    #: Why the ask points to the tab, such as ``still_asks``.
+    terminal_reason: str | None
     #: The Inbox answer's HTTP status, or None for a cell that sends none.
     inbox_status: int | None
-    #: What the PermissionRequest hook answered: ``{}`` at once, the held answer's JSON, or ``released``.
+    #: What the PermissionRequest hook answered: ``unheld`` when the sidecar held nothing and answered at once, the
+    #: held answer's JSON, or ``released`` when the hold ended with no answer.
     hook: dict | Literal["released", "unheld"]
     after_restart: list[str] | None
     state: str | None
     answered_in: str | None
     decision: str | None
     answer_chars: int | None
-    #: Whether any ``ask.*`` event of the cell holds the typed answer or the note.
-    text_in_events: bool
+    #: Whether any column of the cell's asks rows, or any of its ``ask.*`` events, holds the typed answer or the note.
+    text_stored: bool
 
 
 def cells() -> list[Cell]:
@@ -125,71 +156,56 @@ def _transcript(*, path: Path, conversation: str, name: str, tool_input: dict, d
     path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
 
 
-def run(*, db_uri: str, folder: Path) -> dict[str, Outcome]:
-    from sqlmodel import col, select
+def _hook_json(decided: HookAnswer | dict | None) -> dict:
+    """The JSON the hook route prints for a hold's answer. The base's hold keeps that JSON, ``{}`` once released.
+    The head's keeps the typed answer, None once released, and the route serializes it as ``{}`` or its body."""
+    if decided is None:
+        return {}
+    if isinstance(decided, dict):
+        return decided
+    return decided.body()
 
-    from cowork.capability_tokens import CapabilityRecord, SessionScope
-    from cowork.factory import events
+
+def run(*, db_uri: str, folder: Path) -> dict[str, Outcome]:
     from cowork.factory.ask_answers import AskError
     from cowork.factory.ask_broker import get_ask_broker
-    from cowork.factory.ask_records import ask_from_row
-    from cowork.factory.claude_hook_adapter import store_hook_with_permissions
-    from cowork.factory.claude_permission_asks import ClaudePermissions
-    from cowork.factory.event_stream import append_event
-    from cowork.factory.hook_inputs import HOOK_INPUT
-    from cowork.factory.hooks import ReceivedHook
-    from cowork.factory.models import AskRow, FactoryEventRow
-    from cowork.factory.records import launch_pick
-    from cowork.factory.write_path import read_transaction
+    from tests.factory.claude_hook_driver import hook_asks, launch, stored_ask_text
 
     broker = get_ask_broker(db_uri=db_uri)
     outcomes: dict[str, Outcome] = {}
     for number, cell in enumerate(cells()):
         session_id = f"grid-{number}"
         conversation = f"{number:08d}-0000-4000-8000-000000000000"
-        work_item = None if cell.role == "coordinator" else "item"
         transcript = folder / "projects" / "-work" / f"{conversation}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
-        pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
         start = datetime.now(UTC) - timedelta(minutes=5)
-        seq = append_event(db_uri=db_uri, event=events.SessionLaunching(
-            user_id="owner", project_id="project", session_id=session_id, work_item_id=work_item,
-            harness="claude_code", source="launcher", at=start, data=events.SessionLaunchingData(
-                name=f"agent-{number}", mode="manual", flow_agent=cell.role, launch_mode="own_login",
-                harness_version=cell.version, launch=launch_pick(launched=pick), started_by="user",
-            ),
-        )).row.seq
-        permissions = ClaudePermissions(db_uri)
-        capability = CapabilityRecord(purpose="hooks", session_id=session_id, scope=SessionScope(
-            db_uri=db_uri, user_id="owner", project_id="project", work_item_id=work_item, harness="claude_code",
-            flow_agent=cell.role, launch_mode="own_login", launch_seq=seq,
-        ))
+        agent = launch(db_uri=db_uri, session_id=session_id, at=start, flow_agent=cell.role,
+                       work_item_id=None if cell.role == "coordinator" else "item", harness_version=cell.version,
+                       name=f"agent-{number}")
 
         def hook(seconds: float, kind: str, **fields):
             """A hook ``seconds`` after the launch, or that many after now once the cell's dialog has opened, so a
             hook after the window's answer comes after the answer's own time."""
             received = start + timedelta(seconds=seconds) if seconds < 10 else datetime.now(UTC) + timedelta(seconds=seconds)
-            payload = HOOK_INPUT.validate_python({
+            return agent.send(received_at=received, fields={
                 "session_id": conversation, "hook_event_name": kind, "cwd": "/work", "transcript_path": str(transcript),
                 **fields,
             })
-            return store_hook_with_permissions(ReceivedHook(
-                capability=capability, received_at=received, payload=payload,
-            ), permissions=permissions)[1]
 
         def open_ask():
-            with read_transaction(db_uri=db_uri) as session:
-                rows = session.exec(select(AskRow).where(AskRow.session_id == session_id)).all()
-            return ask_from_row(row=rows[0]) if rows else None
+            asks = hook_asks(db_uri=db_uri, session_id=session_id)
+            return asks[0] if asks else None
 
         name, tool_input = INPUTS[cell.tool]
-        hook(1, "SessionStart", source="startup", permission_mode="default")
+        # Claude Code 2.1.337's SessionStart carries no mode, and the launch prompt's hook reports the start mode.
+        hook(1, "SessionStart", source="startup")
         hook(2, "UserPromptSubmit", prompt="Plan the ticket", prompt_id="p1", permission_mode="plan")
         # The notification's own words, as Claude Code 2.1.337 writes them for each dialog.
         notice = "Claude Code needs your approval for the plan" if name == "ExitPlanMode" else "Claude needs your permission"
         if cell.order == "notice_first":
             hook(2.5, "Notification", notification_type="permission_prompt", message=notice, prompt_id="p1")
-        wait = hook(3, "PermissionRequest", prompt_id="p1", tool_name=name, tool_input=tool_input, permission_mode="plan")
+        wait = hook(3, "PermissionRequest", prompt_id="p1", tool_name=name, tool_input=tool_input, permission_mode="plan",
+                    **SUGGESTIONS.get(cell.tool, {}))
         if cell.order == "notice_after":
             hook(9, "Notification", notification_type="permission_prompt", message=notice, prompt_id="p1")
         opened = open_ask()
@@ -205,7 +221,7 @@ def run(*, db_uri: str, folder: Path) -> dict[str, Outcome]:
                 inbox_status = 200
                 source = "hook"
                 if wait is not None and wait.response.done():
-                    held = wait.response.result()
+                    held = _hook_json(wait.response.result())
             except AskError as error:
                 inbox_status = error.status_code
         if opened is not None and cell.ending == "restart":
@@ -222,24 +238,22 @@ def run(*, db_uri: str, folder: Path) -> dict[str, Outcome]:
                      tool_use_id="toolu_" + conversation[:8], tool_response={"result": "done"})
             hook(80, "Stop", prompt_id="p1")
         closed = open_ask()
-        with read_transaction(db_uri=db_uri) as session:
-            data = session.exec(select(FactoryEventRow.data).where(
-                FactoryEventRow.session_id == session_id, col(FactoryEventRow.kind).startswith("ask."),
-            )).all()
-        stored = json.dumps(data)
+        stored = stored_ask_text(db_uri=db_uri, session_id=session_id)
         outcomes[cell.id] = Outcome(
             opened=opened.kind if opened else None, answerable_in=list(opened.answerable_in) if opened else None,
+            terminal_reason=opened.terminal_reason if opened else None,
             inbox_status=inbox_status, hook=held, after_restart=after_restart,
             state=closed.state if closed else None, answered_in=closed.answered_in if closed else None,
             decision=closed.decision if closed else None, answer_chars=closed.answer_chars if closed else None,
-            text_in_events=TYPED in stored or NOTE in stored,
+            text_stored=TYPED in stored or NOTE in stored,
         )
-        for ask_id in list(getattr(broker, "_holds", {})):
-            broker.release(ask_id=ask_id)
+        # Release whatever hold the cell's asks left, so no later cell meets it. An ask the broker holds nothing for
+        # is left as it is.
+        broker.release_closed(ask_ids=[ask.ask_id for ask in hook_asks(db_uri=db_uri, session_id=session_id)])
     return outcomes
 
 
-def main(out: str) -> None:
+def main(*, out: str) -> None:
     import os
     import subprocess
 
@@ -257,10 +271,10 @@ def main(out: str) -> None:
     Path(out).write_text(json.dumps({
         "commit": commit,
         "generated_by": "tests/factory/dialog_asks_grid.py run at this commit "
-                        "(uv run --locked --directory <checkout> python <grid file> <out>).",
+                        "(make fixtures/dialog-asks-base DIALOG_ASKS_BASE=<checkout of this commit>).",
         "cells": {key: value.model_dump(mode="json") for key, value in outcomes.items()},
     }, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(out=sys.argv[1])

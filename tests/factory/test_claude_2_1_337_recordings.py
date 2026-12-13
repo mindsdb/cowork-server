@@ -3,13 +3,14 @@
 Each fixture in ``fixtures/claude_2_1_337`` is one interactive session whose PermissionRequest hook answered with
 the decision the line records: ``<run>.jsonl`` holds each hook's input in order, with its time from the session's
 start, and ``<run>_transcript.jsonl`` the transcript lines of its tool calls. The run's folder, home and scratch
-folder are scrubbed to ``/probe/...``, and API request ids are dropped.
+folder are scrubbed to ``/probe/...``. The transcripts drop each line's per-request and per-session ids: API request
+and message ids, the classifier's request id, and keys such as ``slug``.
 
 The replay answers each held ask in the Inbox with the body that gives the recorded decision, then checks that the
 sidecar's hook answer is exactly the decision Claude Code took, and that the transcript Claude Code then wrote
-settles the ask as answered in the Inbox. An ask the sidecar leaves to the Terminal gets no answer. A person
-answers a moment after the dialog opens, so every hook and transcript line after an answer moves later by the
-time the answer took. The transcripts also drop each line's per-request and per-session ids, such as ``slug``.
+settles the ask as answered in the Inbox. An ask the sidecar leaves to the Terminal gets no answer, and neither does
+a request the recording's hook held and never answered. A person answers a moment after the dialog opens, so every
+hook and transcript line after an answer moves later by the time the answer took.
 """
 
 import json
@@ -17,26 +18,46 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel, ConfigDict, JsonValue
 from sqlmodel import select
 
 from cowork import capability_tokens
-from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.factory import events
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, ask_from_row
-from cowork.factory.claude_hook_adapter import store_hook_with_permissions
-from cowork.factory.claude_permission_asks import ClaudePermissions
-from cowork.factory.event_stream import append_event
-from cowork.factory.hook_inputs import HOOK_INPUT
-from cowork.factory.hooks import ReceivedHook
+from cowork.factory.ask_records import Ask
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactoryInterventionRecordRow
-from cowork.factory.records import launch_pick
+from cowork.factory.models import FactoryHostedTab, FactoryInterventionRecordRow
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory.claude_hook_driver import hook_asks, launch, stored_ask_text
 
 FIXTURES = Path(__file__).parent / "fixtures" / "claude_2_1_337"
 SESSION = "recorded-session"
 TYPED = "Thursday at 3pm, after standup."
+
+
+class HookLife(BaseModel):
+    """One step a holding hook process logged, at its time from the session's start."""
+
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+    t: float
+    phase: str
+
+
+class RecordedHook(BaseModel):
+    """One line of ``<run>.jsonl``: a hook's input, its time from the session's start, and what the probe's hook
+    printed for a PermissionRequest."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event: str
+    t: float
+    body: dict[str, JsonValue]
+    #: The PermissionRequest's printed decision, or None when the hook held it and printed nothing.
+    decision: dict[str, JsonValue] | None = None
+    #: When a hook that held its answer printed it.
+    t_decided: float | None = None
+    hook_seen: list[HookLife] = []
 
 
 @pytest.fixture
@@ -71,37 +92,34 @@ def _body(tool: str, decision: dict, tool_input: dict) -> dict:
     return {"decision": "allow_once" if decision["behavior"] == "allow" else "deny"}
 
 
+def recorded(run: str) -> list[RecordedHook]:
+    return [RecordedHook.model_validate_json(line) for line in (FIXTURES / f"{run}.jsonl").read_text().splitlines()]
+
+
 class Replay:
-    def __init__(self, home, tmp_path: Path, run: str):
+    def __init__(self, home, tmp_path: Path, run: str, *, flow_agent: FlowAgent = "build",
+                 start_permission_mode: str | None = None):
         self.home = home
-        self.hooks = [json.loads(line) for line in (FIXTURES / f"{run}.jsonl").read_text().splitlines()]
+        self.hooks = recorded(run)
         self.lines = [json.loads(line) for line in (FIXTURES / f"{run}_transcript.jsonl").read_text().splitlines()]
-        conversation = self.hooks[0]["body"]["session_id"]
+        conversation = self.hooks[0].body["session_id"]
         self.transcript = tmp_path / "projects" / "-probe-work" / f"{conversation}.jsonl"
         self.transcript.parent.mkdir(parents=True)
         # The session's start on the transcript's clock: a kept tool call's line and its PreToolUse share a time.
         uses = {part["id"]: _parse(line["timestamp"]) for line in self.lines if line["type"] == "assistant"
                 for part in line["message"]["content"] if part.get("type") == "tool_use"}
-        first = next(hook for hook in self.hooks if hook["event"] == "PreToolUse" and hook["body"]["tool_use_id"] in uses)
-        self.zero = uses[first["body"]["tool_use_id"]] - timedelta(seconds=first["t"])
+        first = next(hook for hook in self.hooks if hook.event == "PreToolUse" and hook.body["tool_use_id"] in uses)
+        self.zero = uses[first.body["tool_use_id"]] - timedelta(seconds=first.t)
         self.start = datetime.now(UTC) - timedelta(minutes=10)
         self.delays: list[tuple[float, timedelta]] = [(0.0, timedelta())]
-        self.permissions = ClaudePermissions(home.db_uri)
-        pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
-        self.seq = append_event(db_uri=home.db_uri, event=events.SessionLaunching(
-            user_id="owner", project_id="project", session_id=SESSION, work_item_id="item", harness="claude_code",
-            source="launcher", at=self.start, data=events.SessionLaunchingData(
-                name="build-12", mode="manual", flow_agent="build", launch_mode="own_login",
-                harness_version="2.1.337", launch=launch_pick(launched=pick), started_by="user",
-            ),
-        )).row.seq
+        self.agent = launch(db_uri=home.db_uri, session_id=SESSION, at=self.start, flow_agent=flow_agent,
+                            work_item_id="item", harness_version="2.1.337", name=f"{flow_agent}-12")
         # The tab desktop main's spawn registers, with no permission flag, so the agent starts in the user's mode.
-        with write_transaction(db_uri=home.db_uri) as session:
-            session.add(FactoryHostedTab(
-                tab_id=SESSION, launch_seq=self.seq, user_id="owner", project_id="project", harness="claude_code",
-                name="build-12", flow_agent="build", work_item_id="item", cwd="/probe/work", extra_dirs=[],
-                launch_mode="own_login", ultracode=False, state="running", opened_at=self.start, tab_open=True,
-            ))
+        self.agent.spawn(cwd="/probe/work")
+        if start_permission_mode is not None:
+            # The mode the tab's agent started in before the recorded session, which the session's first hook keeps.
+            with write_transaction(db_uri=home.db_uri) as session:
+                session.get(FactoryHostedTab, SESSION).start_permission_mode = start_permission_mode
 
     def _delay(self, seconds: float) -> timedelta:
         return max(delay for since, delay in self.delays if since <= seconds)
@@ -122,43 +140,30 @@ class Replay:
         self.transcript.write_text("".join(json.dumps(line) + "\n" for line in written), encoding="utf-8")
 
     def run(self) -> list[tuple[dict, dict]]:
-        """Each held hook's recorded decision beside the sidecar's answer."""
+        """Each answered hook's recorded decision beside the sidecar's answer."""
         broker = get_ask_broker(db_uri=self.home.db_uri)
-        capability = CapabilityRecord(purpose="hooks", session_id=SESSION, scope=SessionScope(
-            db_uri=self.home.db_uri, user_id="owner", project_id="project", work_item_id="item",
-            harness="claude_code", flow_agent="build", launch_mode="own_login", launch_seq=self.seq,
-        ))
         pairs = []
         for hook in self.hooks:
-            if hook["event"] == "PreToolUse":
+            if hook.event == "PreToolUse":
                 # Cowork's launch registers no PreToolUse hook, so the sidecar never receives one.
                 continue
-            body = {**hook["body"], "transcript_path": str(self.transcript)}
-            self._write_transcript(hook["t"])
-            _, wait = store_hook_with_permissions(ReceivedHook(
-                capability=capability, received_at=self._at(hook["t"]), payload=HOOK_INPUT.validate_python(body),
-            ), permissions=self.permissions)
-            if hook["event"] != "PermissionRequest" or wait is None:
+            self._write_transcript(hook.t)
+            wait = self.agent.send(received_at=self._at(hook.t),
+                                   fields={**hook.body, "transcript_path": str(self.transcript)})
+            if hook.event != "PermissionRequest" or wait is None or hook.decision is None:
                 continue
-            ask, = [ask for ask in asks(self.home) if ask.state == "open"]
-            sent = broker.answer(ask_id=ask.ask_id, body=_body(body["tool_name"], hook["decision"], body["tool_input"]))
+            sent = broker.answer(ask_id=wait.ask_id,
+                                 body=_body(hook.body["tool_name"], hook.decision, hook.body["tool_input"]))
             # The person answered now, so what Claude Code did next comes after the answer.
-            self.delays.append((hook["t"], sent.sent_at - (self.start + timedelta(seconds=hook["t"])) + timedelta(milliseconds=5)))
-            pairs.append((hook["decision"], wait.response.result(timeout=1)["hookSpecificOutput"]["decision"]))
+            self.delays.append((hook.t, sent.sent_at - (self.start + timedelta(seconds=hook.t)) + timedelta(milliseconds=5)))
+            decided = wait.response.result(timeout=1)
+            assert decided is not None
+            pairs.append((hook.decision, decided.body()["hookSpecificOutput"]["decision"]))
         return pairs
 
 
 def asks(home) -> list[Ask]:
-    with read_transaction(db_uri=home.db_uri) as session:
-        rows = session.exec(select(AskRow).where(AskRow.source == "hook").order_by(AskRow.opened_seq)).all()
-        return [ask_from_row(row=row) for row in rows]
-
-
-def stored_ask_text(home) -> str:
-    with read_transaction(db_uri=home.db_uri) as session:
-        rows = session.exec(select(FactoryEventRow.data).where(FactoryEventRow.kind.startswith("ask."))).all()
-        hooks = session.exec(select(AskRow.hook_match)).all()
-    return json.dumps([rows, hooks])
+    return hook_asks(db_uri=home.db_uri)
 
 
 @pytest.mark.parametrize(("run", "closed"), [
@@ -180,8 +185,8 @@ def test_each_recorded_answer_is_the_one_claude_code_took_and_settles_as_answere
     settled = asks(home)
     assert [(ask.kind, ask.decision, ask.answer_chars) for ask in settled] == closed
     assert [(ask.state, ask.answered_in) for ask in settled] == [("answered", "inbox")] * len(closed)
-    assert TYPED not in stored_ask_text(home)
-    assert "also add a README line" not in stored_ask_text(home)
+    assert TYPED not in stored_ask_text(db_uri=home.db_uri)
+    assert "also add a README line" not in stored_ask_text(db_uri=home.db_uri)
     with read_transaction(db_uri=home.db_uri) as session:
         # Every run started in plan mode but A, B and C3's, which started in default.
         assert session.get(FactoryHostedTab, SESSION).start_permission_mode == ("default" if run in ("A", "B", "C3") else "plan")
@@ -196,6 +201,78 @@ def test_an_inbox_answer_to_a_plan_writes_one_answer_intervention_with_its_wait(
     assert [(row.kind, row.actor, row.ask_id) for row in rows] == [
         ("answer", "user", plan.ask_id), ("approval", "user", permission.ask_id)]
     assert rows[0].waited_seconds is not None and rows[0].waited_seconds >= 0
+
+
+def test_approve_plan_returns_a_writer_that_started_in_accept_edits_to_it_and_claude_code_takes_it(home, tmp_path):
+    """F: Claude Code applies a hook's ``setMode acceptEdits`` before its next hook. Build started in acceptEdits and
+    now plans, so Approve plan sends that mode, and the plan's Write then runs with no PermissionRequest."""
+    replay = Replay(home, tmp_path, "F", start_permission_mode="acceptEdits")
+    pairs = replay.run()
+    assert [sent for sent, _ in pairs] == [answered for _, answered in pairs]
+    (sent, _), = pairs
+    assert sent["updatedPermissions"] == [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]
+    # The plan's request is the run's only one, and every later hook but SessionEnd, which carries no mode, reports
+    # acceptEdits.
+    request, = [hook for hook in replay.hooks if hook.event == "PermissionRequest"]
+    after = [hook for hook in replay.hooks if hook.t > request.t and hook.event != "SessionEnd"]
+    assert {hook.body["permission_mode"] for hook in after} == {"acceptEdits"}
+    plan, = asks(home)
+    assert (plan.kind, plan.decision, plan.state, plan.answered_in) == (
+        "plan_review", "plan_accepted", "answered", "inbox")
+    with read_transaction(db_uri=home.db_uri) as session:
+        assert session.get(FactoryHostedTab, SESSION).permission_mode == "acceptEdits"
+
+
+@pytest.mark.parametrize(("run", "closed"), [
+    # The plan sent back with words the agent reads as a go, so it calls library_write and step_done in plan mode.
+    # The probe's ``text`` and ``summary`` are inputs the card can't show, so they go to the Terminal as any such
+    # tool does.
+    ("I1", [("ExitPlanMode", ["inbox", "tab"], "answered", "inbox", "send_back"),
+            ("mcp__probe__library_write", ["tab"], "answered_in_tab", "tab", None),
+            ("mcp__probe__step_done", ["tab"], "answered_in_tab", "tab", None)]),
+    # Approve plan sets default, where the allow rule covers both tools again and neither asks.
+    ("I2", [("ExitPlanMode", ["inbox", "tab"], "answered", "inbox", "plan_accepted")]),
+])
+def test_start_works_own_tools_in_plan_mode_are_not_marked_for_the_terminal(home, tmp_path, run, closed):
+    """I1 and I2, Start work in plan mode: Claude Code asks for Cowork's own MCP tools that write, such as
+    ``library_write`` and ``step_done``, with no suggestion list at all. Only a tool its server marks
+    ``requiresUserInteraction`` offers an empty list, so no ask says Claude Code still asks in its Terminal."""
+    replay = Replay(home, tmp_path, run, flow_agent="start_work")
+    pairs = replay.run()
+    assert [sent for sent, _ in pairs] == [answered for _, answered in pairs]
+    requests = [hook for hook in replay.hooks if hook.event == "PermissionRequest"]
+    assert [hook.body["tool_name"] for hook in requests] == [summary for summary, *_ in closed]
+    assert all("permission_suggestions" not in hook.body for hook in requests)
+    settled = asks(home)
+    assert [(ask.summary, ask.answerable_in, ask.state, ask.answered_in, ask.decision) for ask in settled] == closed
+    assert [ask.terminal_reason for ask in settled] == [None] * len(closed)
+    assert "Save it with library_write" not in stored_ask_text(db_uri=home.db_uri)
+
+
+def test_a_plan_rejected_in_the_terminal_with_words_closes_when_the_revised_plan_asks(home, tmp_path):
+    """Q3: the hook holds the first ExitPlanMode while the person picks "Tell Claude what to change" in the Terminal
+    and types the change. Claude Code fires no hook for it and leaves the held hook running. The model sends the
+    revised plan's ExitPlanMode in the same turn, which the Inbox approves, and then a Write."""
+    replay = Replay(home, tmp_path, "Q3")
+    held, revised = [hook for hook in replay.hooks
+                     if hook.event == "PermissionRequest" and hook.body["tool_name"] == "ExitPlanMode"]
+    # The recording's hook held the first request and printed nothing, so the replay answers it nowhere.
+    assert held.decision is None and "hold_start" in [life.phase for life in held.hook_seen]
+    assert revised.decision is not None
+    pairs = replay.run()
+    assert [sent for sent, _ in pairs] == [answered for _, answered in pairs]
+    assert [answered.get("updatedPermissions") for _, answered in pairs] == [
+        [{"type": "setMode", "mode": "default", "destination": "session"}], None]
+    first, second, write = asks(home)
+    # The first plan's ask, which nobody answered from the Inbox, closes as answered in the tab with nothing sent once
+    # the same conversation's main thread asks for its next plan.
+    assert (first.kind, first.state, first.answered_in, first.sent_at, first.decision) == (
+        "plan_review", "answered_in_tab", "tab", None, None)
+    assert (second.kind, second.state, second.answered_in, second.decision) == (
+        "plan_review", "answered", "inbox", "plan_accepted")
+    assert (write.kind, write.state, write.answered_in, write.decision) == (
+        "permission", "answered", "inbox", "allow_once")
+    assert "Name the file greeting.txt instead." not in stored_ask_text(db_uri=home.db_uri)
 
 
 def test_an_mcp_tool_marked_for_the_terminal_gets_no_inbox_answer(home, tmp_path):

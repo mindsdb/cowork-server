@@ -67,6 +67,12 @@ class HookTiming:
 PermissionHandler = Callable[[ReceivedHook], Awaitable[dict[str, JsonValue]]]
 
 
+async def _held_answer(wait: HookWait) -> dict[str, JsonValue]:
+    """The JSON the hook prints for its held dialog: the answer, or nothing, which leaves the dialog to the terminal."""
+    decided = await wait.wait()
+    return {} if decided is None else decided.body()
+
+
 async def _release_after_admission(operation: asyncio.Task[tuple[bool, HookWait | None]]) -> None:
     _, opened = await operation
     if opened is not None:
@@ -195,7 +201,7 @@ class HookReceiver:
         self.timings.append(HookTiming(received_at, payload.hook_event_name, (perf_counter() - started) * 1000))
         handler = self.permission_handler
         if wait is not None:
-            response = wait.wait()
+            response = _held_answer(wait)
         elif isinstance(payload, CodexSessionStart) and account_home is not None:
             from cowork.factory.codex_hook_adapter import session_start_memory
 

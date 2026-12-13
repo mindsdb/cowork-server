@@ -19,8 +19,9 @@ from cowork.factory.contract import StartHarness
 from cowork.factory.cost_line_contracts import cost_line_key
 from cowork.factory.events import END_AGENT_REASON
 from cowork.factory.first_start import FactoryStartPick, first_proposal
-from cowork.factory.lineage import factory_alembic_config, factory_heads, factory_script, run_factory_migrations
+from cowork.factory.lineage import factory_alembic_config, factory_heads, run_factory_migrations
 from cowork.factory.work_item_contracts import WorkItem, WorkKind, canonical_work_item_id
+from tests.factory.test_factory_lineage import FACTORY_HEAD
 
 # These tests upgrade a store from an older revision.
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
@@ -610,8 +611,8 @@ def test_the_rekey_keeps_every_link_and_its_downgrade_numbers_the_items_again(fa
         epoch = stream_epoch(factory_home)
         run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
-            # Revisions above the rekey may apply too; the checks below prove the rekey ran.
-            assert factory_heads(connection=connection) == (factory_script().get_current_head(),)
+            # Later factory revisions run on top of the rekey, so the store ends at the lineage's head.
+            assert factory_heads(connection=connection) == (FACTORY_HEAD,)
         ids = _assert_upgraded(factory_home, epoch_before=epoch)
         _assert_upgraded_asks(factory_home, ids=ids)
 

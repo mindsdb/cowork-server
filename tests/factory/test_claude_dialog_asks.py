@@ -1,30 +1,21 @@
 """A Claude Code agent's AskUserQuestion and ExitPlanMode, as asks the Inbox answers, against a test-owned store."""
 
-import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlmodel import select
 
 from cowork import capability_tokens
-from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.factory import events
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, ask_from_row, ask_row
-from cowork.factory.claude_hook_adapter import store_hook_with_permissions
+from cowork.factory.ask_records import Ask
 from cowork.factory.claude_hook_decisions import KEEP_PLANNING
-from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, go_mode
+from cowork.factory.claude_permission_asks import HookWait, go_mode
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS
-from cowork.factory.event_stream import append_event
-from cowork.factory.go_records import GoPick
-from cowork.factory.hook_inputs import HOOK_INPUT
-from cowork.factory.hooks import ReceivedHook
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
-from cowork.factory.records import launch_pick
+from cowork.factory.models import FactoryHostedTab
 from cowork.factory.work_item_contracts import FlowAgent
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import read_transaction
+from tests.factory.claude_hook_driver import hook_asks, launch, stored_ask_text
 
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
 SESSION = "dialog-asks-session"
@@ -56,41 +47,16 @@ class Agent:
 
     def __init__(self, home, *, flow_agent: FlowAgent = "build", work_item_id: str | None = "item",
                  harness_version: str | None = VERSION, session_id: str = SESSION):
-        self.home = home
-        self.flow_agent = flow_agent
-        self.work_item_id = work_item_id
-        self.session_id = session_id
-        self.permissions = ClaudePermissions(home.db_uri)
-        pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
-        self.seq = append_event(db_uri=home.db_uri, event=events.SessionLaunching(
-            user_id="owner", project_id="project", session_id=session_id, work_item_id=work_item_id,
-            harness="claude_code", source="launcher", at=START, data=events.SessionLaunchingData(
-                name=f"{flow_agent}-12", mode="manual", flow_agent=flow_agent, launch_mode="own_login",
-                harness_version=harness_version, launch=launch_pick(launched=pick), started_by="user",
-            ),
-        )).row.seq
+        self.launched = launch(db_uri=home.db_uri, session_id=session_id, at=START, flow_agent=flow_agent,
+                               work_item_id=work_item_id, harness_version=harness_version, name=f"{flow_agent}-12")
 
     def hook(self, seconds: float, kind: str, **fields) -> HookWait | None:
-        capability = CapabilityRecord(purpose="hooks", session_id=self.session_id, scope=SessionScope(
-            db_uri=self.home.db_uri, user_id="owner", project_id="project", work_item_id=self.work_item_id,
-            harness="claude_code", flow_agent=self.flow_agent, launch_mode="own_login", launch_seq=self.seq,
-        ))
-        _, wait = store_hook_with_permissions(ReceivedHook(
-            capability=capability, received_at=at(seconds), payload=HOOK_INPUT.validate_python(
-                {"session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/test/project", **fields},
-            ),
-        ), permissions=self.permissions)
-        return wait
+        return self.launched.send(received_at=at(seconds), fields={
+            "session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/test/project", **fields,
+        })
 
     def spawn(self, *, permission_pick: str | None = None) -> None:
-        """The hosted tab row desktop main's spawn registers, with the flag the go passed."""
-        with write_transaction(db_uri=self.home.db_uri) as session:
-            session.add(FactoryHostedTab(
-                tab_id=self.session_id, launch_seq=self.seq, user_id="owner", project_id="project",
-                harness="claude_code", name=f"{self.flow_agent}-12", flow_agent=self.flow_agent,
-                work_item_id=self.work_item_id, cwd="/test/project", extra_dirs=[], launch_mode="own_login",
-                ultracode=False, permission_pick=permission_pick, state="running", opened_at=START, tab_open=True,
-            ))
+        self.launched.spawn(cwd="/test/project", permission_pick=permission_pick)
 
     def start(self, *, permission_mode: str = "default") -> None:
         # Claude Code 2.1.337's SessionStart carries no mode, and the launch prompt's hook reports the start mode.
@@ -102,9 +68,7 @@ class Agent:
 
 
 def asks(home) -> list[Ask]:
-    with read_transaction(db_uri=home.db_uri) as session:
-        rows = session.exec(select(AskRow).where(AskRow.source == "hook").order_by(AskRow.opened_seq)).all()
-        return [ask_from_row(row=row) for row in rows]
+    return hook_asks(db_uri=home.db_uri)
 
 
 def answer(home, body: dict) -> Ask:
@@ -113,19 +77,9 @@ def answer(home, body: dict) -> Ask:
 
 
 def hook_answer(wait: HookWait) -> dict:
-    return wait.response.result(timeout=1)["hookSpecificOutput"]["decision"]
-
-
-def ask_event_text(home) -> str:
-    with read_transaction(db_uri=home.db_uri) as session:
-        rows = session.exec(select(FactoryEventRow.data).where(col_kind_like("ask."))).all()
-    return json.dumps(rows)
-
-
-def col_kind_like(prefix: str):
-    from sqlmodel import col
-
-    return col(FactoryEventRow.kind).startswith(prefix)
+    decided = wait.response.result(timeout=1)
+    assert decided is not None
+    return decided.body()["hookSpecificOutput"]["decision"]
 
 
 def test_a_question_opens_in_the_inbox_and_its_picks_reach_the_agent(home):
@@ -153,7 +107,7 @@ def test_a_typed_answer_keeps_only_its_length(home):
     assert hook_answer(wait)["updatedInput"]["answers"] == {"Which parser?": TYPED}
     sent, = asks(home)
     assert (sent.answer_chars, sent.decision, sent.answer_text) == (31, None, None)
-    assert "batch API" not in ask_event_text(home)
+    assert "batch API" not in stored_ask_text(db_uri=home.db_uri)
 
 
 @pytest.mark.parametrize(("flow_agent", "started", "ask_first", "mode"), [
@@ -172,8 +126,6 @@ def test_a_typed_answer_keeps_only_its_length(home):
 def test_approve_plan_ends_plan_mode_in_the_mode_the_go_allows(home, flow_agent, started, ask_first, mode):
     agent = Agent(home, flow_agent=flow_agent)
     agent.spawn(permission_pick="default" if ask_first else None)
-    if ask_first:
-        _record_go(home, ask_first=True)
     agent.start(permission_mode=started)
     agent.hook(2.5, "UserPromptSubmit", prompt="Exit plan mode", prompt_id="p1", permission_mode="plan")
     wait = agent.request("ExitPlanMode", PLAN, permission_mode="plan")
@@ -185,7 +137,7 @@ def test_approve_plan_ends_plan_mode_in_the_mode_the_go_allows(home, flow_agent,
         "behavior": "allow", "updatedInput": PLAN,
         "updatedPermissions": [{"type": "setMode", "mode": mode, "destination": "session"}],
     }
-    assert "parser change small" not in ask_event_text(home)
+    assert "parser change small" not in stored_ask_text(db_uri=home.db_uri)
 
 
 def test_a_long_plan_shows_whole_and_its_approval_echoes_it(home):
@@ -228,7 +180,7 @@ def test_keep_planning_denies_with_the_persons_input(home):
     answered = answer(home, {"decision": "send_back", "note": "split the parser change out"})
     assert (answered.decision, answered.answer_chars) == ("send_back", 27)
     assert hook_answer(wait) == {"behavior": "deny", "message": "split the parser change out"}
-    assert "parser change out" not in ask_event_text(home)
+    assert "parser change out" not in stored_ask_text(db_uri=home.db_uri)
 
 
 def test_keep_planning_without_input_sends_the_fixed_line(home):
@@ -320,19 +272,7 @@ def test_a_restart_points_an_open_plan_to_the_tab(home):
         answer(home, {"decision": "plan_accepted"})
 
 
-def _record_go(home, *, ask_first: bool) -> None:
-    """The next-agent ask whose go launched the session."""
-    pick = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", model=None, effort=None,
-                  ultracode=False, mode="manual", permission_mode="default" if ask_first else None, ask_first=ask_first)
-    row = ask_row(ask=Ask(ask_id="go-ask", kind="next_agent", summary="Start Build", answerable_in=["inbox"],
-                          opened_at=START, state="answered"), user_id="owner", project_id="project", source="sidecar")
-    row.go_pick = pick.model_dump(mode="json")
-    row.launch_session_id = SESSION
-    with write_transaction(db_uri=home.db_uri) as session:
-        session.add(row)
-
-
-def test_go_mode_reads_the_go_and_the_mode_the_agent_started_in(home):
+def test_go_mode_reads_the_mode_the_agent_started_in(home):
     agent = Agent(home)
     with read_transaction(db_uri=home.db_uri) as session:
         # No tab, and so no start mode: the go sets the mode that asks.
@@ -346,9 +286,6 @@ def test_go_mode_reads_the_go_and_the_mode_the_agent_started_in(home):
         assert (tab.start_permission_mode, tab.permission_mode) == ("acceptEdits", "plan")
         assert go_mode(db=session, session_id=SESSION, flow_agent="build") == "acceptEdits"
         assert go_mode(db=session, session_id=SESSION, flow_agent="start_work") == "default"
-    _record_go(home, ask_first=True)
-    with read_transaction(db_uri=home.db_uri) as session:
-        assert go_mode(db=session, session_id=SESSION, flow_agent="build") == "default"
 
 
 @pytest.mark.parametrize(("pick", "reported", "mode"), [

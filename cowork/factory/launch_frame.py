@@ -13,6 +13,7 @@ from sqlmodel import Session, select
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import proposal_of
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
@@ -108,13 +109,28 @@ def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> st
                 "at the go. If a turn ends before the go, report the plan again the same way.")
     split = ""
     if flow_agent == "build":
+        # In plan mode the split's step_done would ask before it runs, and its go would still leave the agent in
+        # plan mode. Approving ExitPlanMode first leaves plan mode, so a split costs the plan approval and the
+        # split's own ask.
         split = (f"For a split, call `step_done` with agent_step \"{step}\", the summary and parts, then read "
-                 "plan_review with `work_item_get` until it records the decision. For one item, ")
+                 "plan_review with `work_item_get` until it records the decision, which is the go. In plan mode, "
+                 "first present the plan and its parts with ExitPlanMode: its approval leaves plan mode, so that "
+                 "call raises no permission ask. For one item, ")
     enter = "if" if split else "If"
     return (f"Before you edit a file, get the plan go. {split}{enter} you are not in plan mode, call EnterPlanMode, "
             "then present the plan with ExitPlanMode and wait for the answer, from the Inbox or the tab. An "
-            "ExitPlanMode error is never a go. Plan mode asks the user before each of Cowork's tools that write, such as "
-            "`library_write` and `step_done`, so call them before EnterPlanMode or after the go.")
+            f"ExitPlanMode error is never a go. Keep the plan under {ASK_PLAN_MAX_CHARS:,} characters, with no "
+            "credential-shaped name: value or name=value text, such as a token: str field, or only the tab can answer "
+            "it.")
+
+
+#: Every Claude Code agent can run in plan mode, writer or not, and plan mode asks before each of Cowork's tools
+#: that write, whatever Cowork's allow rule says. So the frame's step report line says when a report asks.
+_CLAUDE_CODE_PLAN_MODE = (
+    "Outside plan mode a progress report opens no ask. Plan mode asks the user before each of Cowork's tools that "
+    "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
+    "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
+)
 
 
 def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> str:
@@ -134,7 +150,9 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
     elif stop.step == "create_ticket":
         how = "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits."
     elif stop.step == "ask_for_reviews":
-        how = "Present the message to reviewers as a Reaches other people ask, and respect Not now."
+        how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
+               "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
+               "Present the message to reviewers as a Reaches other people ask, and respect Not now.")
     elif stop.step == "post":
         how = "After Sign off, post only the approved comments, each through its tool's own ask."
     else:
@@ -184,6 +202,7 @@ def agent_frame(
     title = flat if len(flat) <= FRAME_TITLE_MAX_CHARS else flat[:FRAME_TITLE_MAX_CHARS - 1] + "…"
     note = (" Append your conclusions and evidence with `work_item_note_append`."
             if "work_item_note_append" in served else "")
+    report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
     if flow_agent == "build" and part_label is not None:
         lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill)
     else:
@@ -193,8 +212,7 @@ def agent_frame(
             f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. Follow your "
             f"kind's skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "
             f"of investigation within each approved step.{note} Report each step you "
-            "reach with `step_done` and only its agent_step id, unless a stop below says more; a progress report "
-            "opens no ask.",
+            f"reach with `step_done` and only its agent_step id, unless a stop below says more{report_asks}",
         ]
         stops = frame_stops(item=item, flow_agent=flow_agent)
         if stops:

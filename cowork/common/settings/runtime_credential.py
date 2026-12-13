@@ -27,14 +27,13 @@ org tenancy, and on a local deployment that trusts identity headers
 (cowork.db.scoped.tenant_scope_required), so one person's browser can never
 answer another person's turn.
 
-Held in a module global with no lock. Uvicorn runs sync endpoints on a thread
-pool, so the write and the reads land on different threads, but rebinding a
-single name is atomic under the GIL and there is no read-modify-write here to
-tear.
+The credential handoff and turn-key installation share a lock. A slow mint can finish
+after a second account signs in to the same organization.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pydantic import BaseModel, ConfigDict, SecretStr
@@ -42,6 +41,10 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 from cowork.common.settings.app_settings import get_app_settings
 
 _minds_credential: str | None = None
+_minds_account_id: str | None = None
+# A new sign-in or a switch between a saved key and a session ends the previous turn-key owner.
+_turn_key_owner = object()
+_credential_lock = threading.RLock()
 # The organization the desktop has mounted, and the turn key pinned to it.
 # Set only by a desktop that sends its organization; older ones leave both None.
 _organization_id: str | None = None
@@ -62,7 +65,7 @@ def _org_mode() -> bool:
     return get_app_settings().tenancy_mode == "org"
 
 
-def set_minds_credential(value: str) -> None:
+def set_minds_credential(value: str, *, account_id: str | None = None) -> None:
     """Hold ``value`` as the MindsHub credential for the life of this process.
 
     A blank value is a clear rather than a stored empty string, matching how
@@ -70,24 +73,34 @@ def set_minds_credential(value: str) -> None:
     credential, so the provider reads as unconfigured instead of configured
     with something unusable.
     """
-    global _minds_credential
+    global _minds_credential, _minds_account_id, _turn_key_owner, _inference_key
     if _org_mode():
         return
-    _minds_credential = value or None
+    with _credential_lock:
+        was_saved_key = bool(_minds_credential and _minds_credential.startswith("mdb_"))
+        if not value or account_id != _minds_account_id or was_saved_key != value.startswith("mdb_"):
+            _turn_key_owner = object()
+            _inference_key = None
+        _minds_account_id = account_id
+        _minds_credential = value or None
 
 
 def clear_minds_credential() -> None:
     """Drop the held credential. Sign-out and a failed hand-over both land here."""
-    global _minds_credential, _organization_id, _inference_key
-    _minds_credential = None
-    _organization_id = None
-    _inference_key = None
+    global _minds_credential, _minds_account_id, _turn_key_owner, _organization_id, _inference_key
+    with _credential_lock:
+        _minds_credential = None
+        _minds_account_id = None
+        _organization_id = None
+        _inference_key = None
+        _turn_key_owner = object()
 
 
 def set_organization(organization_id: str | None) -> None:
     global _organization_id
     if not _org_mode():
-        _organization_id = organization_id
+        with _credential_lock:
+            _organization_id = organization_id
 
 
 def get_organization() -> str | None:
@@ -104,20 +117,39 @@ def get_inference_key() -> InferenceKey | None:
     return None if _org_mode() else _inference_key
 
 
+def turn_key_owner(token: str) -> object | None:
+    """Capture the current sign-in for a mint. Rotating the session token under that sign-in keeps the owner."""
+    with _credential_lock:
+        return _turn_key_owner if token == get_minds_credential() else None
+
+
+def install_inference_key(key: InferenceKey, *, owner: object | None) -> bool:
+    """Install only while the sign-in and mounted organization that requested the key still hold."""
+    with _credential_lock:
+        if owner is not _turn_key_owner or key.organization_id != get_organization():
+            return False
+        set_inference_key(key)
+        return get_inference_key() is key
+
+
 def get_inference_credential() -> str | None:
     """The credential LLM calls bill with.
 
     With a mounted organization, only a live key pinned to it: the session
     token would bill whatever organization Keycloak has active right now.
     """
-    if _org_mode():
-        return None
-    if _organization_id is None:
+    organization_id = get_organization()
+    if organization_id is None:
         return get_minds_credential()
-    key = _inference_key
+    return get_pinned_inference_credential(organization_id)
+
+
+def get_pinned_inference_credential(organization_id: str) -> str | None:
+    """A live turn key issued for the mounted organization, including while the desktop rotates it."""
+    key = get_inference_key()
     if (
         key
-        and key.organization_id == _organization_id
+        and get_organization() == organization_id == key.organization_id
         and key.expires_at > datetime.now(timezone.utc)
     ):
         return key.value

@@ -1516,7 +1516,7 @@ class ProjectService:
             if before_commit is not None:
                 before_commit()
             self.session.delete(project)
-            from cowork.factory.models import KindOfWorkRow
+            from cowork.factory.models import KindOfWorkRow, MemoryFolderRow
 
             if self.session.has_table(KindOfWorkRow):
                 # Flush the deletion before reading overrides. A concurrent Factory
@@ -1525,6 +1525,11 @@ class ProjectService:
                 overrides = self.session.select(KindOfWorkRow).where(KindOfWorkRow.project_id == str(project_id))
                 for override in self.session.exec(overrides).all():
                     self.session.delete(override)
+            if self.session.has_table(MemoryFolderRow):
+                self.session.flush()
+                folders = self.session.select(MemoryFolderRow).where(MemoryFolderRow.project_key == str(project_id))
+                for folder in self.session.exec(folders).all():
+                    self.session.delete(folder)
             self.session.commit()
         except Exception:
             self.session.rollback()

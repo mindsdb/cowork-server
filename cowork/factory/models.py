@@ -63,6 +63,17 @@ class KindOfWorkRow(FactoryModel, table=True):
     mode: str
 
 
+class MemoryFolderRow(FactoryModel, table=True):
+    """Claude Code's memory folder for an owner: the default every project uses, or one project's own."""
+
+    __tablename__ = "factory_memory_folders"
+
+    owner_user_id: str = Field(primary_key=True)
+    #: "" for the default, else the project id whose own folder this is.
+    project_key: str = Field(primary_key=True)
+    path: str
+
+
 class UserDefaultPickRow(FactoryModel, table=True):
     """One default per ``DefaultFamily`` across all projects. The Codex engine and the user's own Codex keep
     separate rows, since they share neither model ids nor efforts."""
@@ -1373,7 +1384,8 @@ class FactorySendRecordRow(FactoryModel, table=True):
 
 
 class MemorySlotVersion(FactoryModel, table=True):
-    """The bytes of one global (empty project key) or project slot version."""
+    """The bytes of one version of a memory slot or a standard. ``project_key`` names its tier: the global tier
+    (empty), a project (its id), the operator's (``MANAGED_PROJECT_KEY``) or the standards (``STANDARDS_KEY``)."""
 
     __tablename__ = "factory_memory_slot_versions"
 
@@ -1390,6 +1402,10 @@ class MemorySlotVersion(FactoryModel, table=True):
     # The disk hash to replace once the DB commit succeeds. An empty string
     # denotes a missing file, and NULL means publication is complete.
     publish_from: str | None = None
+    #: A standard's save from Cowork: the imported file's name, or the empty string
+    #: (``standards.EDITED_SOURCE_NAME``) for text typed or cleared in Cowork. A Revert copies the source of the
+    #: version it restores. None for an edit made outside Cowork, a Keep of one, and every memory slot's version.
+    source_name: str | None = None
 
 
 class MemoryRuleQuote(FactoryModel, table=True):

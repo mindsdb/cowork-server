@@ -6,6 +6,9 @@ from typing import get_args
 
 import pytest
 
+from cowork.factory.ask_answers import prepare_opening
+from cowork.factory.ask_records import Ask
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
     AGENT_FRAMES,
@@ -120,12 +123,38 @@ def test_stops_come_in_order_with_their_step_ids(flow_agent, kind, expected, har
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
+def test_review_thread_writes_need_the_person_even_after_sign_off(harness):
+    line = stop_line(agent_frame(item=work_item(kind="feature"), flow_agent="review", harness=harness), "ask_for_reviews")
+    assert "After Sign off, each reply or resolution" in line
+    assert "person's approval through the GitHub tool's own Reaches other people ask" in line
+    assert "Keep it pending if declined or unavailable" in line
+    assert "message to reviewers" in line
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
 def test_answer_has_no_stops(harness):
     frame = agent_frame(item=work_item(kind="general"), flow_agent="answer", harness=harness)
 
     assert stops_of(frame) == []
     assert "You have no stops." in frame.splitlines()
     assert "These are your stops" not in frame
+
+
+#: What the Claude Code plan stop says about the plan's text, plan mode's asks and a split, word for word.
+CLAUDE_CODE_PLAN_TEXT = (
+    f"Keep the plan under {ASK_PLAN_MAX_CHARS:,} characters, with no credential-shaped name: value or name=value "
+    "text, such as a token: str field, or only the tab can answer it."
+)
+CLAUDE_CODE_PLAN_MODE = (
+    "Outside plan mode a progress report opens no ask. Plan mode asks the user before each of Cowork's tools that "
+    "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
+    "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
+)
+CLAUDE_CODE_SPLIT = (
+    "For a split, call `step_done` with agent_step \"plan\", the summary and parts, then read plan_review with "
+    "`work_item_get` until it records the decision, which is the go. In plan mode, first present the plan and its "
+    "parts with ExitPlanMode: its approval leaves plan mode, so that call raises no permission ask. For one item, "
+)
 
 
 @pytest.mark.parametrize(("flow_agent", "kind", "step"), [
@@ -135,13 +164,50 @@ def test_claude_code_plan_go_uses_plan_mode(flow_agent, kind, step):
     line = stop_line(agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="claude_code"), step)
 
     assert "call EnterPlanMode" in line
-    assert "present the plan with ExitPlanMode" in line
-    assert "An ExitPlanMode error is never a go." in line
+    assert ("present the plan with ExitPlanMode and wait for the answer, from the Inbox or the tab. An ExitPlanMode "
+            "error is never a go.") in line
     assert "8,192" not in line
+    assert line.endswith(CLAUDE_CODE_PLAN_TEXT)
     if flow_agent == "build":
-        assert f"For a split, call `step_done` with agent_step \"{step}\", the summary and parts" in line
+        # In plan mode, ExitPlanMode's approval comes before the split's step_done, so the split costs two answers:
+        # the plan approval and the split's ask, with no permission ask for step_done and no later ExitPlanMode.
+        assert CLAUDE_CODE_SPLIT in line
+        assert line.index("ExitPlanMode: its approval leaves plan mode") < line.index("For one item, ")
     else:
-        assert "parts" not in line
+        assert "parts" not in line and "split" not in line
+
+
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_every_claude_code_agent_learns_when_plan_mode_asks_for_a_progress_report(flow_agent, kind):
+    """Any Claude Code agent can start in plan mode, Start work, Answer and PR review as well as the writers, and
+    plan mode asks before ``step_done`` whatever Cowork's allow rule says. So the line that asks for progress reports
+    says so, and never says a report opens no ask without the plan mode exception beside it."""
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="claude_code").splitlines()
+
+    assert lines[1].endswith(f"unless a stop below says more. {CLAUDE_CODE_PLAN_MODE}")
+    assert sum(line.count("opens no ask") for line in lines) == 1
+
+
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_a_codex_engine_progress_report_opens_no_ask(flow_agent, kind):
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="codex_engine").splitlines()
+
+    assert lines[1].endswith("unless a stop below says more; a progress report opens no ask.")
+    assert "plan mode" not in "\n".join(lines)
+
+
+def test_the_plan_texts_example_keeps_a_claude_code_plan_out_of_the_inbox():
+    """The frame and the writers' skills name a token: str field as text that leaves only the tab to answer a plan,
+    so the broker's opening of an ExitPlanMode plan that holds one must make it tab-only, and one without stays in
+    the Inbox."""
+    def answerable_in(plan: str) -> list[str]:
+        ask = Ask(ask_id="plan_1", kind="plan_review", harness="claude_code", summary="ExitPlanMode", plan=plan,
+                  answerable_in=["inbox", "tab"])
+        return prepare_opening(ask=ask).answerable_in
+
+    assert "such as a token: str field" in CLAUDE_CODE_PLAN_TEXT
+    assert answerable_in("1. Add a token: str field to the settings.") == ["tab"]
+    assert answerable_in("1. Add a retry field to the settings.") == ["inbox", "tab"]
 
 
 @pytest.mark.parametrize(("flow_agent", "kind", "step"), [
