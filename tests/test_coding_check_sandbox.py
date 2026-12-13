@@ -69,6 +69,12 @@ def test_check_environment_inherits_only_selected_platform_variables(tmp_path: P
     assert environment["UV_CACHE_DIR"] == str(tmp_path / "cache" / "uv")
 
 
+def test_check_environment_names_the_windows_account() -> None:
+    # Codex gives its Windows sandbox setup marker to the account in USERNAME.
+    # Without it the person cannot read the marker, and setup repeats.
+    assert check_environment({"USERNAME": "person"})["USERNAME"] == "person"
+
+
 def test_check_environment_keeps_proxies_only_without_credentials() -> None:
     environment = check_environment({
         "HTTPS_PROXY": "http://proxy.corp:3128",
