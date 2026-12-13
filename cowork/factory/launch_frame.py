@@ -109,13 +109,13 @@ def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> st
                 "at the go. If a turn ends before the go, report the plan again the same way.")
     split = ""
     if flow_agent == "build":
-        # In plan mode the split's step_done would ask before it runs, and its go would still leave the agent in
-        # plan mode. Approving ExitPlanMode first leaves plan mode, so a split costs the plan approval and the
-        # split's own ask.
+        # An agent that edits code stays in plan mode until its go. So in plan mode the split's step_done runs
+        # once the user allows it, its decision is the go, and only then does ExitPlanMode leave plan mode, where
+        # Approve plan sets the mode the agent goes on in.
         split = (f"For a split, call `step_done` with agent_step \"{step}\", the summary and parts, then read "
                  "plan_review with `work_item_get` until it records the decision, which is the go. In plan mode, "
-                 "first present the plan and its parts with ExitPlanMode: its approval leaves plan mode, so that "
-                 "call raises no permission ask. For one item, ")
+                 "make that call before the go: it runs once the user allows it. The go leaves you in plan mode, so "
+                 "then present the approved plan with ExitPlanMode before your next write. For one item, ")
     enter = "if" if split else "If"
     return (f"Before you edit a file, get the plan go. {split}{enter} you are not in plan mode, call EnterPlanMode, "
             "then present the plan with ExitPlanMode and wait for the answer, from the Inbox or the tab. An "
@@ -131,6 +131,9 @@ _CLAUDE_CODE_PLAN_MODE = (
     "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
     "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
 )
+#: Build's split reports its plan in plan mode before the go, so Build's step report line names that one report.
+_CLAUDE_CODE_SPLIT_REPORT = (" The one exception is a split's `step_done`, which you make in plan mode before the go, "
+                             "as your plan stop says.")
 
 
 def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> str:
@@ -203,6 +206,8 @@ def agent_frame(
     note = (" Append your conclusions and evidence with `work_item_note_append`."
             if "work_item_note_append" in served else "")
     report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
+    if harness == "claude_code" and flow_agent == "build":
+        report_asks += _CLAUDE_CODE_SPLIT_REPORT
     if flow_agent == "build" and part_label is not None:
         lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill)
     else:

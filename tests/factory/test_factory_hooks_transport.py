@@ -17,11 +17,9 @@ import pytest
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import events
-from cowork.factory.ask_records import Ask, ask_row
 from cowork.factory.contract import DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
-from cowork.factory.go_records import GoPick
 from cowork.factory.hook_listener import SOCKET_NAME, SOCKET_POINTER, serve_hook_app, start_hook_listener
 from cowork.factory.hooks import MAX_HOOK_BYTES, HookReceiver, create_hook_app
 from cowork.factory.lineage import run_factory_migrations
@@ -1441,17 +1439,6 @@ def _spawned_tab(factory_home, *, permission_pick: str | None) -> None:
         ))
 
 
-def _asked_first_go(factory_home) -> None:
-    """The next-agent ask whose go picked Ask in the Inbox for the fixture's Build."""
-    row = ask_row(ask=Ask(ask_id="go-ask", kind="next_agent", summary="Start Build", answerable_in=["inbox"],
-                          state="answered"), user_id="owner", project_id="project", source="sidecar")
-    row.go_pick = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", mode="manual",
-                         permission_mode="default", ask_first=True).model_dump(mode="json")
-    row.launch_session_id = SESSION
-    with write_transaction(db_uri=factory_home.db_uri) as db:
-        db.add(row)
-
-
 @pytest.mark.parametrize(("sidecar", "ask_first", "started", "mode"), [
     pytest.param("build", False, "acceptEdits", "acceptEdits", id="writer-started-in-acceptEdits"),
     pytest.param("build", True, "default", "default", id="writer-asks-first"),
@@ -1469,10 +1456,9 @@ async def test_approve_plan_reaches_its_hook_with_the_plan_and_the_mode_after_th
     plan = {"plan": "# Plan\n\n1. Split the parser."}
     async with sidecar() as server, asyncio.timeout(10):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
-        # A go that asks first in the Inbox launches with --permission-mode default, which the spawn stores.
+        # A go that asks first in the Inbox launches with --permission-mode default, which the spawn stores as the
+        # tab's permission_pick. That stored flag alone sets the writer's mode after the go.
         _spawned_tab(factory_home, permission_pick="default" if ask_first else None)
-        if ask_first:
-            _asked_first_go(factory_home)
         # Claude Code 2.1.337's SessionStart carries no mode, and the launch prompt's hook reports the start mode.
         for hook in ({**STOP, "hook_event_name": "SessionStart", "source": "startup"},
                      {**STOP, "hook_event_name": "UserPromptSubmit", "prompt_id": "prompt", "prompt": "Plan it",

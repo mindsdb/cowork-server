@@ -9,7 +9,7 @@ metadata:
 
 # Debug
 
-Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
+Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. Outside Claude Code's plan mode, a progress report opens no ask and keeps the current agent on the work item. In plan mode, report your steps after the user approves your plan in ExitPlanMode. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 
 1. **Picks.** `picks`. Read the report, expected behavior, source evidence and code in the work item's worktree. Fetch the work item's configured base first. Compare its fetched tip with the work item's branch. If that branch has no commits of its own, fast-forward it to the fetched tip. If it has its own commits, preserve their identities and leave the branch in place. Incorporate subsequent base updates through a merge on the PR branch. Never rebase pushed commits or merge the work item into its base. In a Codex session, request Git escalation with a separate, verb-specific `prefix_rule` for `git add`, `git commit`, `git checkout -b` and `git merge`, when each is needed.
 2. **Reproduce.** `reproduce`. Identify the smallest representative failing case in the authorized environment. Record the starting revision, inputs, expected result and actual result. If it does not fail, record what you tried and the missing evidence.

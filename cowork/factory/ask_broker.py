@@ -20,7 +20,7 @@ from sqlalchemy import and_, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_answers import (
-    AskError, WindowAnswer, claude_dialog, invalid_answer, prepare_opening, validate_answer,
+    AskError, WindowAnswer, claude_dialog, hook_plan, invalid_answer, prepare_opening, validate_answer,
 )
 from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
@@ -185,13 +185,13 @@ def refuse_chat_answers(*, db_uri: str, ask_id: str) -> None:
         raise _in_chat()
 
 
-def hook_ask(*, db_uri: str, ask_id: str) -> bool:
-    """Whether a Claude Code agent's hook raised the ask for one of its own dialogs (``claude_dialog``). The answer
-    route sends such an ask's ``send_back``, its plan's Keep planning, to the broker. ``send_back`` also names a
-    hand-off's answer, and every other hand-off decision goes to the hand-off gate."""
+def hook_plan_ask(*, db_uri: str, ask_id: str) -> bool:
+    """Whether the ask is a Claude Code agent's own plan, which its hook raised (``hook_plan``). The answer route
+    sends such an ask's ``send_back``, its Keep planning, to the broker. ``send_back`` also names a hand-off's
+    answer, so on every other ask it goes to the hand-off gate with the other hand-off decisions."""
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
-    return row is not None and claude_dialog(row=row)
+    return row is not None and hook_plan(row=row)
 
 
 TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]

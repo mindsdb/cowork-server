@@ -152,7 +152,7 @@ def claude_dialog(*, row: AskRow) -> bool:
             and row.kind in CLAUDE_DIALOG_KINDS)
 
 
-def _hook_plan(*, row: AskRow) -> bool:
+def hook_plan(*, row: AskRow) -> bool:
     """Whether the stored ask is a Claude Code agent's own plan, its ExitPlanMode. Cowork's own plan asks carry a
     hand-off and take their answer on the hand-off route (``cowork.factory.handoff_answers``)."""
     return claude_dialog(row=row) and row.kind == "plan_review"
@@ -160,7 +160,7 @@ def _hook_plan(*, row: AskRow) -> bool:
 
 def _plan_opening(*, ask: Ask) -> bool:
     """Whether the opening ``ask`` is a Claude Code agent's own plan. An opening has no source until the broker
-    stores it. Only the agent's hook opens a Claude Code plan with no hand-off, so its row is a ``_hook_plan``."""
+    stores it. Only the agent's hook opens a Claude Code plan with no hand-off, so its row is a ``hook_plan``."""
     return ask.kind == "plan_review" and ask.harness == "claude_code" and ask.handoff is None
 
 
@@ -218,7 +218,7 @@ def validate_answer(*, row: AskRow, body: object) -> ValidAnswer:
             elif permission.rule is not None:
                 raise invalid_answer()
             return ValidAnswer(permission, permission.decision, None, None)
-        if _hook_plan(row=row) and not ask.secret:
+        if hook_plan(row=row) and not ask.secret:
             plan = PlanAnswer.model_validate(body)
             return ValidAnswer(plan, plan.decision, len(plan.note) if plan.note is not None else None, None)
         if ask.kind != "question" or ask.secret:

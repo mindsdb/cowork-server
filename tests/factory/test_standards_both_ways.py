@@ -3,7 +3,9 @@ session, at its go and at its relaunch, with Memory on and off, through the rout
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured with no
 standard saved, in an export of the tree that adds it: factory-m0 at 360e24782 with the Claude Code frame's plan mode
 lines. Against the earlier capture at bde243d45, which has no standards, only the Claude Code launches change, and
-only by those lines.
+only by those lines. 360e24782 names the factory-m0 commit this tree merged in last, not a commit that produces the
+file: an export of 360e24782 gives the Claude Code texts without the plan mode lines, so a recapture runs in the tree
+that adds the fixture.
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte. With all three
 saved, each agent gets exactly the standards it takes, with Memory on and off alike: after the rest of a hosted tab's

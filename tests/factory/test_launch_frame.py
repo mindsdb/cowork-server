@@ -152,8 +152,13 @@ CLAUDE_CODE_PLAN_MODE = (
 )
 CLAUDE_CODE_SPLIT = (
     "For a split, call `step_done` with agent_step \"plan\", the summary and parts, then read plan_review with "
-    "`work_item_get` until it records the decision, which is the go. In plan mode, first present the plan and its "
-    "parts with ExitPlanMode: its approval leaves plan mode, so that call raises no permission ask. For one item, "
+    "`work_item_get` until it records the decision, which is the go. In plan mode, make that call before the go: it "
+    "runs once the user allows it. The go leaves you in plan mode, so then present the approved plan with "
+    "ExitPlanMode before your next write. For one item, "
+)
+#: What Build's step report line adds, so it never says the split's plan report waits for ExitPlanMode.
+CLAUDE_CODE_SPLIT_REPORT = (
+    " The one exception is a split's `step_done`, which you make in plan mode before the go, as your plan stop says."
 )
 
 
@@ -169,10 +174,11 @@ def test_claude_code_plan_go_uses_plan_mode(flow_agent, kind, step):
     assert "8,192" not in line
     assert line.endswith(CLAUDE_CODE_PLAN_TEXT)
     if flow_agent == "build":
-        # In plan mode, ExitPlanMode's approval comes before the split's step_done, so the split costs two answers:
-        # the plan approval and the split's ask, with no permission ask for step_done and no later ExitPlanMode.
+        # An agent that edits code stays in plan mode until its go, so the split's step_done comes first in plan
+        # mode, its decision is the go, and only then does ExitPlanMode leave plan mode.
         assert CLAUDE_CODE_SPLIT in line
-        assert line.index("ExitPlanMode: its approval leaves plan mode") < line.index("For one item, ")
+        assert (line.index("call `step_done`") < line.index("which is the go")
+                < line.index("present the approved plan with ExitPlanMode") < line.index("For one item, "))
     else:
         assert "parts" not in line and "split" not in line
 
@@ -181,10 +187,12 @@ def test_claude_code_plan_go_uses_plan_mode(flow_agent, kind, step):
 def test_every_claude_code_agent_learns_when_plan_mode_asks_for_a_progress_report(flow_agent, kind):
     """Any Claude Code agent can start in plan mode, Start work, Answer and PR review as well as the writers, and
     plan mode asks before ``step_done`` whatever Cowork's allow rule says. So the line that asks for progress reports
-    says so, and never says a report opens no ask without the plan mode exception beside it."""
+    says so, and never says a report opens no ask without the plan mode exception beside it. Build's line names the
+    split's ``step_done`` as the one report it makes in plan mode, as its plan stop says."""
     lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="claude_code").splitlines()
 
-    assert lines[1].endswith(f"unless a stop below says more. {CLAUDE_CODE_PLAN_MODE}")
+    split_report = CLAUDE_CODE_SPLIT_REPORT if flow_agent == "build" else ""
+    assert lines[1].endswith(f"unless a stop below says more. {CLAUDE_CODE_PLAN_MODE}{split_report}")
     assert sum(line.count("opens no ask") for line in lines) == 1
 
 

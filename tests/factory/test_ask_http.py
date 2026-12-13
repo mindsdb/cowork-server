@@ -126,11 +126,23 @@ def open_plan(*, db_uri: str, ask_id: str, answerable_in: list[str]) -> Counting
 async def test_only_keep_planning_on_a_claude_code_plan_goes_to_the_broker(sidecar, factory_home, monkeypatch):
     """``send_back`` names both a Claude Code agent's Keep planning and a hand-off's answer. The route sends a hook
     plan's ``send_back`` to the broker, which hands it to the held hook, or refuses a tab-only plan with 409. Every
-    other hand-off decision reaches the hand-off gate, which refuses a hook plan with 422."""
+    other hand-off decision reaches the hand-off gate, which refuses a hook plan with 422. So does ``send_back`` on
+    a hook's permission or question, which has no Keep planning, even when only its tab answers it."""
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
     signed_in = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}
     held = open_plan(db_uri=factory_home.db_uri, ask_id="plan", answerable_in=["inbox", "tab"])
     open_plan(db_uri=factory_home.db_uri, ask_id="tab-plan", answerable_in=["tab"])
+    broker = get_ask_broker(db_uri=factory_home.db_uri)
+    dialog_holds = [CountingHold(), CountingHold()]
+    broker.open(ask=Ask(ask_id="tab-permission", summary="Run the tests?", kind="permission",
+                        grant=Grant(type="command", command="make test"), session_id="agent-permission",
+                        harness="claude_code", answerable_in=["tab"]),
+                hold=dialog_holds[0], user_id="owner", project_id="project", source="hook", tool_name="Bash")
+    broker.open(ask=Ask(ask_id="tab-question", summary="Which parser?", kind="question",
+                        questions=[AskQuestion(text="Which parser?")], session_id="agent-question",
+                        harness="claude_code", answerable_in=["tab"]),
+                hold=dialog_holds[1], user_id="owner", project_id="project", source="hook",
+                tool_name="AskUserQuestion")
     keep_planning = {"decision": "send_back", "note": "Split the parser change out."}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
         for ask_id in ("plan", "tab-plan"):
@@ -139,6 +151,11 @@ async def test_only_keep_planning_on_a_claude_code_plan_goes_to_the_broker(sidec
                     refused = await client.post(PATH.replace("permission", ask_id), headers=signed_in,
                                                 json={"decision": decision, "opened_seq": 1})
                     assert refused.status_code == 422, (ask_id, decision)
+        for ask_id in ("tab-permission", "tab-question"):
+            refused = await client.post(PATH.replace("permission", ask_id), headers=signed_in,
+                                        json={**keep_planning, "opened_seq": 1})
+            assert refused.status_code == 422 and refused.json() == {"detail": "Invalid answer for this ask"}, ask_id
+        assert [hold.answers for hold in dialog_holds] == [[], []]
         tab_only = await client.post(PATH.replace("permission", "tab-plan"), headers=signed_in, json=keep_planning)
         assert tab_only.status_code == 409 and tab_only.json() == {"reason": "hold_lost"}
         assert held.answers == []
