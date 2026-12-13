@@ -17,7 +17,9 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_answers import AskError
-from cowork.factory.ask_broker import open_proposal_from, record_opening_in_transaction, settle_in_transaction
+from cowork.factory.ask_broker import (
+    open_proposal_from, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
+)
 from cowork.factory.ask_records import Ask, Harness, Proposal, ask_from_row, harness_offers, proposal_of
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
@@ -28,7 +30,7 @@ from cowork.factory.contract import (
     CodexEffort,
     ModelId,
     StartHarness,
-    start_launch_mode,
+    supports_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line
 from cowork.factory.events import MemoryLevel
@@ -110,7 +112,7 @@ class FactoryStartRequest(BaseModel):
         if value is not None:
             pick = value.prefill
             if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
-                    or pick.launch_mode != start_launch_mode(harness=pick.harness)):
+                    or not supports_launch_mode(harness=pick.harness, mode=pick.launch_mode)):
                 raise ValueError("the opening must be a supported first Start pick")
             displayed_pick(pick.model_dump())
         return value
@@ -376,7 +378,7 @@ def _record_click(
     coordinator = proposal.flow_agent == "coordinator"
     by_coordinator = proposal.proposed_by_session_id is not None
     if (proposal.flow_agent not in _STARTABLE_AGENTS or proposal.harness not in get_args(StartHarness)
-            or proposal.launch_mode != start_launch_mode(harness=proposal.harness)
+            or not supports_launch_mode(harness=proposal.harness, mode=proposal.launch_mode)
             or (coordinator and (proposal.harness not in HOSTED_HARNESSES or pick.harness != proposal.harness))
             or (by_coordinator and (proposal.harness, pick.harness) != ("claude_code", "claude_code"))
             or _coordinator_proposal_refused(session=session, row=row, proposal=proposal)):
@@ -487,6 +489,7 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
             original_opening=is_original_opening(session=session, row=row),
             work_kind=row.proposal["work_kind"], flow_agent=fields["flow_agent"],
             state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=row.launch_session_id,
+            launch_failure_reason=row.launch_failure_reason,
         )
 
 
@@ -560,9 +563,16 @@ def start_coordinator(
         project = coordinator_project(session=session, project_id=str(request.project_id))
         if row is None:
             check_coordinator_repositories(session=session, project_id=project.project_id)
+            # Older sidecars reopened a metering-held coordinator ask. This click replaces it.
+            for previous in session.exec(select(AskRow).where(
+                AskRow.user_id == owner, AskRow.project_id == project.project_id, AskRow.state == "open",
+                col(AskRow.work_item_id).is_(None), col(AskRow.proposal)["flow_agent"].as_string() == "coordinator",
+                AskRow.launch_failure_reason == "mindshub_cost_records_pending",
+            )).all():
+                withdraw_in_transaction(session=session, row=previous, reason="mindshub_cost_records_pending")
             proposal = Proposal(
                 flow_agent="coordinator", start_line=coordinator_start_line(label=project.label),
-                launch_mode=request.pick.launch_mode, working_folder="", **request.pick.model_dump(),
+                launch_mode=request.pick.launch_mode, working_folder="", **request.pick.model_dump(exclude={"launch_mode"}),
             )
             row = _open_proposal(
                 session=session, ask_id=ask_id, owner=owner, project_id=project.project_id, proposal=proposal,

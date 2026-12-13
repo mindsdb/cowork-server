@@ -5,15 +5,16 @@ from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import Field, RootModel, StringConstraints
 from sqlmodel import col, select
 
-from cowork import capability_tokens
+from cowork import app_secret, capability_tokens
 from cowork.api.v1.endpoints.guards import require_single_user
-from cowork.api.v1.permissions import LoopbackDesktopOnly, require
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.capability_tokens import CapabilityPurpose, HashConflict, LaunchClosed, SessionScope
+from cowork.coding import anthropic_access
+from cowork.common.settings.runtime_credential import missing_minds_key_message
 from cowork.factory.contract import HOSTED_HARNESSES, LAUNCH_SEQ_HEADER
 from cowork.factory.events import Harness, SessionLaunchingData
 from cowork.factory.models import FactoryEventRow
@@ -98,27 +99,29 @@ def _session_scope(*, db_uri: str, session_id: str, expected_seq: int | None) ->
     )
 
 
-@router.put("/sessions/{session_id}/tokens", status_code=204, responses={
-    200: {"description": "Restored the listed purposes. Hosted inference was denied."},
-})
-def put_tokens(session_id: str, body: SessionHashes, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> Response:
+@router.put("/sessions/{session_id}/tokens", status_code=204)
+def put_tokens(
+    session_id: str, body: SessionHashes, request: Request, db_uri: RegistrationStore, launch_seq: LaunchSequence = None,
+) -> Response:
     hashes = {purpose: bytes.fromhex(value) for purpose, value in body.root.items()}
+    tab = None
+    if "inference" in hashes:
+        if not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
+            raise WindowProof.refusal(request=request)
+        tab = anthropic_access.desktop_access.tab(session_id)
+        if tab is None:
+            raise HTTPException(status_code=403, detail=missing_minds_key_message())
     # A replacement launch must wait until the registry has installed these hashes.
     with writer_lock(db_uri=db_uri):
         scope = _session_scope(db_uri=db_uri, session_id=session_id, expected_seq=launch_seq)
         try:
-            registered = capability_tokens.register_hashes(session_id=session_id, scope=scope, hashes=hashes)
+            capability_tokens.register_hashes(session_id=session_id, scope=scope, hashes=hashes, anthropic_tab=tab)
         except LaunchClosed:
             raise HTTPException(status_code=404, detail="unknown session") from None
         except HashConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except PermissionError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
-    if registered != hashes.keys():
-        return JSONResponse({
-            "registered": sorted(registered),
-            "denied": {"inference": "hosted inference is unavailable"},
-        })
     return Response(status_code=204)
 
 
