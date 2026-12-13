@@ -138,6 +138,29 @@ async def test_ask_in_the_inbox_starts_claude_code_in_its_default_permission_mod
         assert launch.json()["permission_mode"] == permission_mode
 
 
+async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(api, body, factory_home):
+    async with api as client:
+        request = {**body, "pick": {**PICK, "launch_mode": "mindshub"}}
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert (replay.status_code, replay.json()) == (201, posted.json())
+        personal = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert (personal.status_code, personal.json()["reason"]) == (409, "start_request_conflict")
+        ask = posted.json()["proposal_ask_id"]
+        held = await check(client, session_id=str(uuid4()), ask_id=ask)
+        assert (held.status_code, held.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        assert (card.ask_id, card.proposal.launch_mode, card.proposal.model) == (ask, "mindshub", PICK["model"])
+        assert card.launch_failure_reason == "mindshub_cost_records_pending"
+        opening = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{posted.json()['id']}/first-start", headers=START)
+        assert opening.status_code == 200
+        assert (opening.json()["launch_failure_reason"], opening.json()["pick"]["launch_mode"]) == (
+            "mindshub_cost_records_pending", "mindshub",
+        )
+        assert not any(event.kind == "session.launching" for event in _events(home=factory_home))
+
+
 async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(api, body, factory_home, monkeypatch):
     async with api as client:
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
@@ -426,6 +449,7 @@ async def test_editing_a_draft_kind_requires_a_new_click_and_dispatches_its_agen
         await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=decision)
         # The accepting response can go missing. The receipt still identifies the actual click.
         approved = (await client.get(status_path, headers=START)).json()
+        assert opening.pop("launch_failure_reason") == "work_kind_changed"
         assert approved == {**opening, "state": "approved", "pick": {**new_pick, "harness": "claude_code"}}
         stale = await check(client, session_id=str(uuid4()), ask_id=ask, expected_opened_seq=initial["opened_seq"])
         assert (stale.status_code, stale.json()["detail"]) == (409, "go_changed")
@@ -472,6 +496,7 @@ async def test_unchanged_reopened_pick_is_recorded_as_the_displayed_prefill(api,
         answer = {"decision": "start", "opened_seq": opening["opened_seq"], "pick": PICK, "memory_level": None}
         assert (await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)).status_code == 200
         approved = (await client.get(status_path, headers=START)).json()
+        assert opening.pop("launch_failure_reason") == "spawn_failed"
         assert approved == {**opening, "state": "approved", "original_opening": False}
         assert (approved["work_kind"], approved["pick"]) == (initial["work_kind"], initial["pick"])
         second = str(uuid4())
