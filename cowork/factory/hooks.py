@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import monotonic, perf_counter
 from weakref import WeakValueDictionary
 
@@ -18,6 +19,7 @@ from starlette.requests import ClientDisconnect
 from cowork.capability_tokens import CapabilityRecord, live_hook_sessions
 from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, CodexHook, CodexHookInput, hook_key
+from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
 from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, source_event_id
 from cowork.factory.mcp import router as mcp_router
@@ -156,7 +158,7 @@ class HookReceiver:
             self._seen.setdefault(session_id, set()).add(digest)
         return True, None
 
-    async def handle(self, request: Request, *, db_uri: str) -> dict[str, JsonValue]:
+    async def handle(self, request: Request, *, db_uri: str, account_home: Path | None = None) -> dict[str, JsonValue]:
         capability: CapabilityRecord = request.state.capability
         received_at = datetime.now(UTC)
         started = perf_counter()
@@ -194,6 +196,11 @@ class HookReceiver:
         handler = self.permission_handler
         if wait is not None:
             response = wait.wait()
+        elif isinstance(payload, CodexSessionStart) and account_home is not None:
+            from cowork.factory.codex_hook_adapter import session_start_memory
+
+            memory = await asyncio.to_thread(session_start_memory, hook=hook, account_home=account_home, limit=MAX_HOOK_BYTES)
+            return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": memory}} if memory else {}
         elif admitted and isinstance(payload, PermissionRequest) and handler is not None:
             response = handler(hook)
         else:
@@ -229,7 +236,7 @@ async def _read_hook_body(request: Request) -> bytearray:
     return body
 
 
-def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None) -> FastAPI:
+def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, account_home: Path | None = None) -> FastAPI:
     """Mount only the private capability routes. Bind this app to the checked Unix socket."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     if receiver is None:
@@ -251,6 +258,6 @@ def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None) -> Fas
 
     @app.post(HOOKS_PATH, response_model=None)
     async def receive_hook(request: Request) -> dict[str, JsonValue]:
-        return await hook_receiver.handle(request, db_uri=db_uri)
+        return await hook_receiver.handle(request, db_uri=db_uri, account_home=account_home)
 
     return app

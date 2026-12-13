@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 from sqlmodel import Session, and_, col, or_, select
 
 from cowork.capability_tokens import CapabilityRecord
 from cowork.coding.redaction import redact_text
+from cowork.common.paths import read_bounded
 from cowork.factory import codex_hook_inputs as inputs
 from cowork.factory import events
 from cowork.factory.claude_hook_mapping import HookEnvelope, tool_used_data
@@ -20,7 +23,8 @@ from cowork.factory.models import FactoryClaudeHookState, FactoryEventRow, Facto
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import after_launch, last_launch_state_in_transaction, runs_the_trust_step
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.watched_files import open_named_file
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
@@ -65,6 +69,34 @@ def _launch(*, db: Session, capability: CapabilityRecord) -> FactoryEventRow | N
         return None
     exited = db.get(FactoryHostedExit, capability.session_id)
     return None if exited is not None and exited.launch_seq == launch.seq else launch
+
+
+def session_start_memory(*, hook: ReceivedHook, account_home: Path, limit: int) -> str:
+    """The authenticated launch's snapshot, including for a retry whose event is already in the journal."""
+    capability = hook.capability
+    if capability.scope is None or capability.purpose != "hooks" or not isinstance(hook.payload, inputs.SessionStart):
+        return ""
+    db_uri = capability.scope.db_uri
+    # A relaunch reuses the folder. Keep its launch write ordered with this check and file read, even when
+    # the previous token is still inside the revocation grace period.
+    with writer_lock(db_uri=db_uri):
+        with read_transaction(db_uri=db_uri) as db:
+            if _launch(db=db, capability=capability) is None:
+                return ""
+            state = db.get(FactoryClaudeHookState, capability.session_id)
+            if state is None or state.harness_session_id != hook.payload.session_id:
+                return ""
+        parts = ("factory", "sessions", capability.session_id, "memory.md")
+        try:
+            with open_named_file(base=account_home, parts=parts) as fd:
+                info = os.fstat(fd)
+                if info.st_nlink != 1 or info.st_size > limit:
+                    return ""
+                if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                    return ""
+                return b"".join(read_bounded(fd, info.st_size)).decode("utf-8")
+        except (OSError, ValueError):
+            return ""
 
 
 def _receipt(*, db: Session, launch: FactoryEventRow, at: datetime) -> FactoryClaudeHookState:
@@ -392,7 +424,7 @@ def store_hook(*, hook: ReceivedHook) -> bool:
         if seen is None:
             if new_conversation:
                 # A conversation this launch never saw, whose SessionStart never reached Cowork, as after a /new in
-                # a sidecar gap. Codex 0.173.0 sends no SessionStart at a /compact, so nothing else would name it.
+                # a sidecar gap. Compaction keeps the conversation's id.
                 observations = _conversation_change(db=db, state=state, envelope=envelope, key=f"{key}:conversation",
                                                     opened_by="startup")
             observations += _map(db=db, state=state, payload=payload, envelope=envelope, key=key, reset=rollout.resets_at)
