@@ -221,7 +221,7 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     monkeypatch.setattr(lifecycle, "apply_item", lambda **_: CleanupResult(status="complete", remaining=CleanupInventory()))
     settled = client.post(f"{ROOT}/bulk", headers=PROVED,
                           json={**selected, "confirm": True, "confirmation_token": recheck["confirmation_token"]}).json()
-    assert settled["undo_token"] == committed["undo_token"]
+    assert settled["kind"] == "cleanup" and settled["undo_token"] is None
     inspected.clear()
     latest = events_after(db_uri=db_uri, after=0)[-1].seq
     replay = client.post(f"{ROOT}/bulk", headers=PROVED,
@@ -231,7 +231,7 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     assert response["results"] == settled["results"] and response["undo_token"] == settled["undo_token"]
     assert response["dropped"] and not response["running_agents"] and not inspected
     assert events_after(db_uri=db_uri, after=latest) == []
-    undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": settled["undo_token"]}).json()
+    undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": committed["undo_token"]}).json()
     assert {i["id"]: i["state"] for i in undo["results"]} == {draft.id: "draft", other.id: "in_progress"}
 
 
@@ -404,3 +404,153 @@ def test_new_bulk_cannot_consume_an_unrelated_pending_cleanup_or_undo_group(work
     for undo, key in [(independent["undo_token"], second.id), (original_undo, first.id)]:
         result = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": undo}).json()
         assert [(row["id"], row["state"]) for row in result["results"]] == [(key, "draft")]
+
+
+@pytest.mark.parametrize("action", ["drop", "done"])
+@pytest.mark.parametrize("group", [True, False])
+def test_clean_operation_recovery_restores_its_original_selection_once(work_item_api, factory_home, action, group):
+    client, item = work_item_api
+    ids = [item.id]
+    if group:
+        ids.append(create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=item.project_id,
+                                    item=WorkItemCreate(title="Second selection")).id)
+    for key in ids:
+        running(factory_home.db_uri, key)
+    body = {"ids": ids, "action": action, "operation_id": "first-window"}
+    committed = client.post(f"{ROOT}/bulk", headers=PROVED, json=body).json()
+    assert committed["undo_token"] and committed["kind"] == "transition"
+    dispose_engines()
+    replay = client.post(f"{ROOT}/bulk", headers=PROVED, json={**body, "replay_only": True}).json()
+    assert replay["undo_token"] == committed["undo_token"] and [item["id"] for item in replay["results"]] == ids
+    undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": replay["undo_token"]}).json()
+    assert all(row["state"] == "in_progress" for row in undo["results"])
+    assert client.post(f"{ROOT}/bulk", headers=PROVED, json=body).json()["kind"] == "stale"
+    never_sent = {**body, "operation_id": "never-sent"}
+    assert client.post(f"{ROOT}/bulk", headers=PROVED, json={**never_sent, "replay_only": True}).json()["kind"] == "stale"
+    assert client.post(f"{ROOT}/bulk", headers=PROVED, json=never_sent).json()["kind"] == "stale"
+
+
+@pytest.mark.parametrize(("reason", "action"), [("merge", "done"), ("cleanup", "drop")])
+def test_pending_notification_cannot_reapply_an_old_transition(work_item_api, factory_home, reason, action):
+    from cowork.factory.snapshot import read_factory_state
+
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    running(uri, item.id)
+    if reason == "cleanup":
+        assert client.post(f"{ROOT}/{item.id}/drop", headers=PROVED).json()["dropped"]
+    with write_transaction(db_uri=uri) as db:
+        lifecycle._change_in_transaction(session=db, owner_user_id="owner", work_item_id=item.id,
+                                         apply=lambda session, row: setattr(row, "pending_close", reason))
+    changed = read_factory_state(db_uri=uri, owner_user_id="owner").work_items[0].changed_seq
+    url = f"{ROOT}/{item.id}/{action}"
+    def inspect(seq):
+        return client.post(url, headers=PROVED, json={"pending": {"reason": reason, "changed_seq": seq}}).json()
+    assert inspect(changed - 1)["kind"] == "stale"
+    assert inspect(changed)["needs_confirm"]
+    if reason == "merge":
+        assert client.post(f"{ROOT}/{item.id}/drop", headers=PROVED).json()["dropped"]
+    assert client.post(f"{ROOT}/{item.id}/reopen", headers=PROVED).status_code == 200
+    assert inspect(changed)["kind"] == "stale"
+    assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id).state == "in_progress"
+
+
+def test_new_terminal_pr_checks_a_reopened_item_even_with_an_equal_merge_time(scope):
+    from cowork.factory.session_end import end_session
+
+    uri, item_id = scope["db_uri"], scope["work_item_id"]
+    _launch(scope=scope)
+    _confirm(scope=scope, repos=(REPO,))
+    end_session(db_uri=uri, session_id="build")
+    running(uri, item_id)
+    apply_pr_observations(**scope, observations=[_pr(state="merged", minute=4)])
+    lifecycle.transition(db_uri=uri, owner="owner", ids=[item_id], action="reopen", choice=Confirmation())
+    apply_pr_observations(**scope, observations=[_pr(number=2, state="merged", minute=4, opened=3)])
+    assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item_id).state == "done"
+
+
+@pytest.mark.parametrize("state", ["starting", "waiting_on_trust", "waiting_on_approval"])
+def test_unavailable_stop_is_visible_and_rejected_if_requested(work_item_api, factory_home, state):
+    from cowork.factory.models import FactorySessionRow
+    from cowork.factory.session_launches import LaunchSequenceError
+    from cowork.factory.stop_commands import StopRequest, request_stops
+
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    running(uri, item.id)
+    who, seq = launch(Store(uri, item.project_id, item.id))
+    join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id=who)
+    url = f"{ROOT}/{item.id}/done"
+    body = {"operation_id": "window-close"}
+    before = client.post(url, headers=PROVED, json=body).json()
+    assert before["running_agents"][0]["stop_capability"] == "graceful"
+    with write_transaction(db_uri=uri) as db:
+        row = db.get(FactorySessionRow, who)
+        row.projection = {**row.projection, "state": state}
+    rechecked = client.post(url, headers=PROVED, json={**body, "confirm": True,
+                                                     "confirmation_token": before["confirmation_token"]}).json()
+    assert rechecked["needs_confirm"] and rechecked["running_agents"][0]["stop_capability"] is None
+    assert client.post(url, headers=PROVED, json={**body, "confirm": True,
+                                                "confirmation_token": rechecked["confirmation_token"]}).json()["closed"]
+    for operation in ("window-close", "wrong-window"):
+        with pytest.raises(LaunchSequenceError) as rejected:
+            request_stops(db_uri=uri, owner="owner", request=StopRequest(
+                session_id=who, close_work_item_id=item.id, close_operation_id=operation), expected_seq=seq)
+        assert rejected.value.status_code == 409
+
+
+def test_recovering_a_confirmed_stop_preserves_its_capability_without_claiming_twice(work_item_api, factory_home):
+    from cowork.factory.session_launches import LaunchSequenceError
+    from cowork.factory.stop_commands import StopRequest, request_stops
+
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    running(uri, item.id)
+    who, seq = launch(Store(uri, item.project_id, item.id))
+    join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id=who)
+    url = f"{ROOT}/{item.id}/drop"
+    op = {"operation_id": "selected-stop"}
+    preview = client.post(url, headers=PROVED, json=op).json()
+    confirm = {**op, "confirm": True, "confirmation_token": preview["confirmation_token"]}
+    assert client.post(url, headers=PROVED, json=confirm).json()["dropped"]
+    selected = StopRequest(session_id=who, how="wrap_up", close_work_item_id=item.id, close_operation_id=op["operation_id"])
+    def stop():
+        return request_stops(db_uri=uri, owner="owner", request=selected, expected_seq=seq)
+    stop()
+    after = events_after(db_uri=uri, after=0)[-1].seq
+    replay = client.post(url, headers=PROVED, json={**confirm, "replay_only": True}).json()
+    assert replay["running_agents"][0]["stop_capability"] == "graceful"
+    stop()
+    assert not events_after(db_uri=uri, after=after)
+    assert client.post(f"{ROOT}/{item.id}/reopen", headers=PROVED).status_code == 200
+    with pytest.raises(LaunchSequenceError):
+        stop()
+
+
+def test_two_disjoint_selections_cannot_share_an_operation_during_inspection(work_item_api, factory_home, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _, first = work_item_api
+    uri = factory_home.db_uri
+    second = create_work_item(db_uri=uri, owner_user_id="owner", project_id=first.project_id,
+                              item=WorkItemCreate(title="Another window"))
+    examining, proceed = Event(), Event()
+    def inspect(*, work_item_id, **_):
+        assert work_item_id == first.id
+        examining.set()
+        assert proceed.wait(10)
+        return CleanupInventory()
+    monkeypatch.setattr(lifecycle, "inspect_item", inspect)
+    def drop(key):
+        return lifecycle.transition(db_uri=uri, owner="owner", ids=[key], action="drop",
+                                    choice=Confirmation(operation_id="same-request"))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        original = pool.submit(drop, first.id)
+        try:
+            assert examining.wait(10)
+            assert drop(second.id).kind == "stale"
+        finally:
+            proceed.set()
+        assert original.result().dropped
+    assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=second.id).state == "draft"

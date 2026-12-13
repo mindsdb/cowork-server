@@ -53,10 +53,15 @@ def _plus(left, right):
     return {name: left.get(name, 0) + right.get(name, 0) for name in left.keys() | right.keys()}
 
 
-def ensure_work_item_rollup(*, session: Session, work_item_id: str, work_kind: str | None, started_at: datetime) -> None:
+def ensure_work_item_rollup(*, session: Session, work_item_id: str, work_kind: str | None, started_at: datetime,
+                            sources: list[SourceLink] | None = None, awaiting_first_session: bool = False) -> None:
     """A dropped draft can have a terminal outcome before its first agent starts."""
+    from cowork.factory.records import source_ref_without_title
+
+    refs = [source_ref_without_title(source=source).model_dump() for source in sources or []]
     session.execute(
-        insert(tables.items).values(work_item_id=work_item_id, started_at=started_at, work_kind=work_kind)
+        insert(tables.items).values(work_item_id=work_item_id, started_at=started_at, work_kind=work_kind,
+                                    source_refs=refs, awaiting_first_session=awaiting_first_session)
         .on_conflict_do_nothing()
     )
 
@@ -98,7 +103,8 @@ def ensure_session_rollups(*, session: Session, session_id: str) -> None:
         values={
             "work_kind": item.work_kind,
             "source_refs": sources,
-            "started_at": min(record.started_at, totals.started_at),
+            "started_at": record.started_at if totals.awaiting_first_session else min(record.started_at, totals.started_at),
+            "awaiting_first_session": False,
             "interventions": _plus(totals.interventions, record.interventions),
         },
     )

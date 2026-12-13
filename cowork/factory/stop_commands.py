@@ -23,7 +23,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import last_launch_state_in_transaction, launch_for_sequence
+from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_contracts import TrayPrompt
 from cowork.factory.tray_turns import NO_TYPING_READS, TypingReads, typing_reads
@@ -43,9 +43,12 @@ class StopRequest(BaseModel):
     interrupt_pending: bool = False
     #: Present only when the lifecycle dialog explicitly selected this launch to stop.
     close_work_item_id: str | None = Field(default=None, min_length=1, max_length=128)
+    close_operation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def _wrap_up_alone(self) -> Self:
+        if self.close_operation_id and not self.close_work_item_id:
+            raise ValueError("a close operation requires its work item")
         if self.how == "wrap_up" and (self.force or self.interrupt_pending):
             raise ValueError("a wrap-up takes neither force nor interrupt_pending")
         return self
@@ -139,6 +142,13 @@ _WATCHABLE = ("dispatched", "force_offered", "forced")
 _PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED, "awaiting_turn_end", "pending_outside")
 # Only a reservation that has never authorized a write can expire safely.
 _CLAIM_TIMEOUT = timedelta(minutes=1)
+
+
+def lifecycle_stop_capability(row: SessionProjection) -> Literal["graceful", "now"] | None:
+    """The default Stop this launch can currently accept from a Close dialog."""
+    if row.launch_seq is None or row.awaiting_engine_cancel or row.state not in _ELIGIBLE or row.stop_attempt:
+        return None
+    return "now" if row.harness in _NO_WRAP_UP else "graceful"
 
 
 def _expired(row: SessionProjection, at: datetime) -> bool:
@@ -302,8 +312,22 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
             launch_for_sequence(session=session, session_id=request.session_id, expected_seq=expected_seq)
         at = datetime.now(UTC)
         for record in rows:
-            closed_item = (work_item_cleanup_stops.selected_stop(session, record, item_id=request.close_work_item_id, seq=expected_seq)
-                           if request and request.close_work_item_id else None)
+            closed_item = None
+            if request and request.close_work_item_id:
+                closed_item = work_item_cleanup_stops.selected_stop(
+                    session, record, item_id=request.close_work_item_id, seq=expected_seq, operation_id=request.close_operation_id,
+                )
+                projection = SessionProjection.model_validate(record.projection)
+                previous = closed_item.lifecycle_receipt.get("requested_stops", {}).get(record.session_id)
+                if previous is not None:
+                    if previous["how"] != request.how or previous["launch_seq"] != expected_seq:
+                        raise LaunchSequenceError(status_code=409, detail="selected Stop changed")
+                    continue
+                capability = lifecycle_stop_capability(projection)
+                original = closed_item.lifecycle_receipt.get("stop_capabilities", {}).get(record.session_id, capability)
+                if (capability is None or original != capability or (capability == "now" and request.how != "now")
+                        or request.force or request.interrupt_pending):
+                    raise LaunchSequenceError(status_code=409, detail="this launch cannot accept the selected Stop")
             command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how,
                                           closed_item=closed_item)
             changed |= updated

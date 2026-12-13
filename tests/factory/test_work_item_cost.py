@@ -583,3 +583,58 @@ def test_the_command_names_a_store_or_file_it_cant_read_in_one_line(tmp_path, ca
         assert main(["cost-per-task", "--lines", str(path)]) == 2
         error = capsys.readouterr().err
         assert error.count("\n") == 1 and str(path) in error and reason in error
+
+
+def test_dropped_draft_keeps_tickets_and_its_first_session_sets_the_cost_window(store):
+    from cowork.factory.lifecycle_contracts import Confirmation
+    from cowork.factory.work_item_lifecycle import transition, undo_group
+
+    item = store.item()
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, item).created_at = START - timedelta(days=40)
+    dropped = transition(db_uri=store.db_uri, owner=OWNER, ids=[item], action="drop", choice=Confirmation())
+    assert store.saved(item)["tickets"] == [{"provider": TICKET.provider, "ref": TICKET.ref}]
+    undo_group(db_uri=store.db_uri, owner=OWNER, undo_token=dropped.undo_token)
+    store.agent("first", item, "build", minute=3)
+    assert store.line(item).started_at == START + timedelta(minutes=3)
+
+
+def test_upgrade_repairs_exported_cost_metadata_for_previously_dropped_drafts(store):
+    from alembic import command
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.lifecycle_contracts import Confirmation
+    from cowork.factory.lineage import factory_alembic_config
+    from cowork.factory.work_item_lifecycle import transition, undo_group
+
+    draft, started = store.item(), store.item()
+    for key in (draft, started):
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(FactoryWorkItemRow, key).created_at = START - timedelta(days=40)
+        drop = transition(db_uri=store.db_uri, owner=OWNER, ids=[key], action="drop", choice=Confirmation())
+        if key == started:
+            undo_group(db_uri=store.db_uri, owner=OWNER, undo_token=drop.undo_token)
+            store.agent("first", key, "build", minute=5)
+    # A legacy record naming this item, owner, project and kind still needs a verified reservation.
+    store.agent("ambiguous", None, "build")
+    with write_transaction(db_uri=store.db_uri) as db:
+        unmatched = db.get(FactorySessionRecordRow, "ambiguous")
+        unmatched.started_by, unmatched.work_item_id = "flow_step", draft
+    engine = migration_engine(db_uri=store.db_uri)
+    try:
+        with engine.begin() as conn:
+            config = factory_alembic_config()
+            config.attributes["connection"] = conn
+            command.downgrade(config, "6b35af0c1ed8")
+            conn.exec_driver_sql("""
+                UPDATE factory_work_item_rollups SET source_refs = '[]', cost_line = json_set(cost_line, '$.tickets', json('[]')),
+                    started_at = (SELECT created_at FROM factory_work_items WHERE id = work_item_id)
+                WHERE work_item_id IN (?, ?)
+            """, (draft, started))
+    finally:
+        engine.dispose()
+    run_factory_migrations(db_uri=store.db_uri)
+    assert store.saved(draft)["tickets"] == [{"provider": TICKET.provider, "ref": TICKET.ref}]
+    assert store.line(started).started_at == START + timedelta(minutes=5)
+    with read_transaction(db_uri=store.db_uri) as db:
+        unmatched = db.get(FactorySessionRecordRow, "ambiguous")
+        assert not unmatched.verified_launch_item and unmatched.outcome == "running"

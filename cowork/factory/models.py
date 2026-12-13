@@ -597,6 +597,7 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     combined_into: str | None
     closed_reason: str | None
     pending_close: str | None = None
+    last_merge_prs: list[list[Any]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     merge_check_due: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     # Local Git grants and the previous state of a grouped Drop survive a restart.
     cleanup_consent: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
@@ -620,6 +621,17 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     #: revision sets it for work items made before it, from their old ID, so
     #: their lines keep one key; it is null for later work items.
     line_key: str | None = None
+
+
+class FactoryLifecycleOperation(FactoryModel, table=True):
+    """A consumed window request ID. Undo invalidates replay without erasing its identity."""
+
+    __tablename__ = "factory_lifecycle_operations"
+
+    owner_user_id: str = Field(primary_key=True)
+    operation_id: str = Field(primary_key=True)
+    selection: str
+    kind: str
 
 
 class FactoryWorkItemMember(FactoryModel, table=True):
@@ -648,6 +660,11 @@ class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     base_branch: str
     branch_created_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     branch_checkout: str | None = None
+    branch_generation: str | None = None
+    retired_tip: str | None = None
+    retired_remote_tip: str | None = None
+    retired_remote: str | None = None
+    branch_ownership_intervals: dict[str, list[list[str | None]]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     branch_retired_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
@@ -754,6 +771,7 @@ class FactoryBranchWorktree(FactoryModel, table=True):
     resource_id: str
     branch: str
     holder_session_id: str | None = None
+    branch_generation: str | None = None
     branch_retired_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
@@ -820,6 +838,7 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     # The Keep for sweep reads one user's records by their last activity.
     __table_args__ = (sa.Index("ix_factory_session_records_user_activity", "user_id", "last_activity_at"),)
 
+    verified_launch_item: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     session_id: str = Field(primary_key=True)
     schema_version: int
     record_version: int

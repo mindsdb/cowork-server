@@ -10,8 +10,17 @@ from cowork.factory.work_item_contracts import WorkItem
 Action = Literal["done", "drop", "reopen"]
 
 
+class PendingCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Literal["merge", "cleanup"]
+    changed_seq: int = Field(ge=0)
+
+
 class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    operation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    pending: PendingCheck | None = None
+    replay_only: bool = False
     confirm: bool = False
     confirmation_token: str | None = Field(default=None, max_length=64)
 
@@ -41,6 +50,7 @@ class OpenAsk(BaseModel):
 
 
 class RunningAgent(BaseModel):
+    stop_capability: Literal["graceful", "now"] | None
     launch_seq: int | None
     work_item_id: str
     session_id: str
@@ -67,6 +77,7 @@ class Unavailable(BaseModel):
 
 
 class LifecycleResult(BaseModel):
+    kind: Literal["transition", "cleanup", "stale"] = "transition"
     closed: bool = False
     dropped: bool = False
     needs_confirm: bool = False

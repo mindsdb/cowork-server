@@ -81,7 +81,7 @@ from cowork.factory.work_item_repositories import (
     resolve_work_item_repositories,
     runs_as_folder,
 )
-from cowork.factory.work_items import WorkItemNotFound, get_work_item
+from cowork.factory.work_items import WorkItemNotFound, get_work_item, retired_branch_tips
 from cowork.factory.worktree_cleanup import WorktreeRemovals, prune_workspace_parent
 from cowork.factory.worktree_folder_settings import folder_at_start
 from cowork.factory.worktree_roots import (
@@ -578,6 +578,7 @@ def _missing_branch(
 
 def _make(
     manager: WorkspaceManager, *, session_id: str, position: int, resource: RepositoryResource, base_branch: str,
+    fallback_branch: str | None = None,
 ) -> _Made:
     problem = checkout_problem(resource)
     if problem is not None:
@@ -586,13 +587,17 @@ def _make(
     if not base_branch:
         raise WorktreeRefused("base_branch_missing", f"Repository {resource.name} has no base branch")
     try:
-        prepared = manager.prepare(f"{session_id}/{resource.id}", checkout, base_branch)
+        key = f"{session_id}/{resource.id}"
+        if fallback_branch is None:
+            prepared = manager.prepare(key, checkout, base_branch)
+        else:
+            prepared = manager.prepare(key, checkout, fallback_branch, preferred_commit=base_branch)
     except WorkspaceError as error:
         if error.reason == WorkspaceReasonCode.not_a_repository:
             raise WorktreeRefused("checkout_failed", f"{checkout} is not a Git repository") from error
         path = _managed_path(manager, session_id=session_id, name=resource.id)
         _undo(manager, session_id=session_id, made=[_MadeFolder(name=resource.id, checkout=checkout, path=str(path))])
-        missing = _missing_branch(manager, resource=resource, checkout=checkout, base_branch=base_branch)
+        missing = _missing_branch(manager, resource=resource, checkout=checkout, base_branch=fallback_branch or base_branch)
         raise (missing or WorktreeRefused("checkout_failed", str(error))) from error
     # prepare resolves the base branch it checks out, so this is the worktree's HEAD.
     assert prepared.base_revision is not None
@@ -836,7 +841,7 @@ def engine_workspaces(
         raise WorktreeRefused("checkout_failed", "The prepared Factory workspace does not match the agent's role")
     rows = [entry.folder for entry in branch_rows] if branch_rows else _session_rows(session, owner_user_id=owner, session_id=session_id)
     setup = _last_setup(rows)
-    if (not branch_rows and not _same_selection(rows, item)) or (setup and not setup.ok and not allow_failed_setup):
+    if (not branch_rows and not _same_selection(rows, item, retired_branch_tips(session=session, work_item_id=item.id))) or (setup and not setup.ok and not allow_failed_setup):
         raise WorktreeRefused("checkout_failed", "Factory workspace setup is incomplete")
     project: _ProjectFolders | None = None
     result = []
@@ -865,18 +870,21 @@ def engine_workspaces(
     return tuple(result)
 
 
-def reader_revision(*, item: WorkItem, repository: WorkItemRepository) -> str:
-    """Where an agent that writes no code reads a repository: the work item's branch once it exists in that
-    repository, else the base branch. A branch step that failed partway leaves some repositories without it."""
-    return item.branch if item.branch and repository.branch_created_at is not None else repository.base_branch
+def reader_revision(*, item: WorkItem, repository: WorkItemRepository, retired: dict[str, str | None] | None = None) -> str:
+    """Read a retired branch at its recorded commit, an active branch by name, or the selected base."""
+    if retired and repository.resource_id in retired:
+        return retired[repository.resource_id] or repository.base_branch
+    if item.branch and repository.branch_created_at is not None:
+        return item.branch
+    return repository.base_branch
 
 
-def _same_selection(rows: list[FactoryWorktree], item: WorkItem) -> bool:
+def _same_selection(rows: list[FactoryWorktree], item: WorkItem, retired: dict[str, str | None] | None = None) -> bool:
     if not item.repositories:
         # The Project's folders or a private folder, however many there are.
         return bool(rows) and all(row.kind != "worktree" for row in rows)
     return [(row.resource_id, row.base_branch) for row in rows] == [
-        (repo.resource_id, reader_revision(item=item, repository=repo)) for repo in item.repositories
+        (repo.resource_id, reader_revision(item=item, repository=repo, retired=retired)) for repo in item.repositories
     ]
 
 
@@ -898,9 +906,9 @@ def runs_in_project_folder(*, session: Session, project_id: str) -> bool:
 
 
 def _reuse_preparation(
-    *, db_uri: str, session_id: str, rows: list[FactoryWorktree], item: WorkItem, project: _ProjectFolders,
+    *, db_uri: str, session_id: str, rows: list[FactoryWorktree], item: WorkItem, project: _ProjectFolders, retired: dict[str, str | None],
 ) -> bool:
-    if _same_selection(rows, item) and (
+    if _same_selection(rows, item, retired) and (
         bool(item.repositories) or [(row.kind, row.resource_id) for row in rows] == _no_repository_rows(project)
     ):
         return True
@@ -960,12 +968,13 @@ def prepare_worktrees(
             if session.exec(select(FactoryBranchLease.worktree_id).where(FactoryBranchLease.session_id == session_id)).first():
                 raise WorktreeRefused("checkout_failed", "The session already prepared a branch workspace")
             existing = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
+            retired = retired_branch_tips(session=session, work_item_id=item.id)
             project = _project(session, project_id=item.project_id)
         root = preparation.enter_context(folder_at_start(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id))
         if existing:
             if any(row.work_item_id != item.id for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
-            if _reuse_preparation(db_uri=db_uri, session_id=session_id, rows=existing, item=item, project=project):
+            if _reuse_preparation(db_uri=db_uri, session_id=session_id, rows=existing, item=item, project=project, retired=retired):
                 return _restore_locked(
                     db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, environment=environment,
                     deadline=deadline, retry_setup=retry_setup,
@@ -979,10 +988,11 @@ def prepare_worktrees(
                     raise WorktreeRefused(
                         "checkout_failed", f"Repository {repository.resource_id} is no longer in this Project",
                     )
-                selected.append((resource, reader_revision(item=item, repository=repository)))
+                selected.append((resource, reader_revision(item=item, repository=repository, retired=retired)))
             return _make_worktrees(
                 db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item),
                 root=root, code=project.code, selected=selected, environment=environment, deadline=deadline,
+                fallback_branches={r.resource_id: r.base_branch for r in item.repositories if retired.get(r.resource_id)},
             )
         if folders := project.no_repository_folders():
             return _project_folders(
@@ -1032,7 +1042,8 @@ class AgentFolders:
     def _reader_folder(self, *, item: WorkItem, project: _ProjectFolders) -> AgentFolder | None:
         if item.repositories:
             first = item.repositories[0]
-            return _checkout_folder(project=project, repository=first, ref=reader_revision(item=item, repository=first))
+            retired = retired_branch_tips(session=self._session, work_item_id=item.id)
+            return _checkout_folder(project=project, repository=first, ref=reader_revision(item=item, repository=first, retired=retired))
         if folders := project.no_repository_folders(log=False):
             return AgentFolder(path=str(Path(folders[0].path).expanduser()), base_ref=None)
         return None if project.needs_repository(work_kind=item.work_kind) else AgentFolder.private()
@@ -1115,6 +1126,7 @@ def _prepare_coordinator(
 def _make_worktrees(
     *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, root: Path, code: CodeProject,
     selected: list[tuple[RepositoryResource, str]], environment: dict[str, str], deadline: float,
+    fallback_branches: dict[str, str] | None = None,
 ) -> PreparedFolders:
     """Make a worktree of each selected repository at its base branch. A work
     item's worktrees then get their include copy and setup; the coordinator's
@@ -1129,6 +1141,7 @@ def _make_worktrees(
         for position, (resource, base_branch) in enumerate(selected):
             made.append(_make(
                 manager, session_id=session_id, position=position, resource=resource, base_branch=base_branch,
+                fallback_branch=fallback_branches.get(resource.id) if fallback_branches else None,
             ))
         rows = _record(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, made=made, root=root)
     except BaseException:

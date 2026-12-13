@@ -14,7 +14,7 @@ from sqlmodel import Session, col, select
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
-from cowork.factory.ask_broker import get_ask_broker, withdraw_in_transaction
+from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.lifecycle_contracts import (
@@ -22,9 +22,12 @@ from cowork.factory.lifecycle_contracts import (
 )
 from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
-from cowork.factory.models import AskRow, FactoryBranchWorktree, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.models import (
+    AskRow, FactoryBranchWorktree, FactoryLifecycleOperation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
+)
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionRow
+from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
+from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_lock import work_item_lock
@@ -45,7 +48,7 @@ class InvalidTransition(Exception):
 class Check:
     item: WorkItem
     asks: list[AskRow]
-    agents: list[SessionRow]
+    agents: list[SessionProjection]
     inventory: CleanupInventory | None
     cleanup_only: bool
 
@@ -68,14 +71,19 @@ def _asks(session: Session, item: WorkItem, action: Action) -> list[AskRow]:
     return list(found)
 
 
-def _agents(session: Session, item: WorkItem) -> list[SessionRow]:
+def _agents(session: Session, item: WorkItem) -> list[SessionProjection]:
     rows = session.exec(select(FactorySessionRow).where(
         FactorySessionRow.user_id == item.owner_user_id, FactorySessionRow.project_id == item.project_id,
         col(FactorySessionRow.session_id).in_(item.session_ids),
     ).order_by(col(FactorySessionRow.session_id))).all()
-    projections = (SessionRow.model_validate(row.projection) for row in rows)
+    projections = (SessionProjection.model_validate(row.projection) for row in rows)
     return [agent for agent in projections
             if agent.work_item_id in (None, item.id) and agent.state not in INACTIVE_SESSION_STATES]
+
+
+def _running(item_id: str, agent: SessionProjection) -> RunningAgent:
+    return RunningAgent(work_item_id=item_id, session_id=agent.session_id, name=agent.name, harness=agent.harness,
+                        launch_seq=agent.launch_seq, stop_capability=lifecycle_stop_capability(agent))
 
 
 def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None) -> Check:
@@ -98,8 +106,7 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
         item_id = check.item.id
         asks = [a for a in check.asks if action == "done" and not _lifecycle_ask(a)]
         result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary) for a in asks)
-        result.running_agents.extend(RunningAgent(work_item_id=item_id, session_id=a.session_id, name=a.name,
-                                                  harness=a.harness, launch_seq=a.launch_seq) for a in check.agents)
+        result.running_agents.extend(_running(item_id, agent) for agent in check.agents)
         targets = []
         if check.inventory is not None:
             inventory = check.inventory
@@ -109,7 +116,7 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
             targets = [t.model_dump(mode="json", exclude={"held_by"}) for t in inventory.targets]
         facts.append((item_id, check.item.state, check.item.title, check.item.updated_at.isoformat(), check.item.pending_close, targets,
                       [(a.ask_id, a.opened_seq, a.summary) for a in asks],
-                      [(a.session_id, a.name, a.harness, a.launch_seq) for a in check.agents]))
+                      [(a.session_id, a.name, a.harness, a.launch_seq, lifecycle_stop_capability(a)) for a in check.agents]))
     token = hashlib.sha256(json.dumps([selection, facts], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return result, token
 
@@ -127,33 +134,52 @@ def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime)
         source = "work_item"
     members = db.exec(select(FactorySessionRecordRow).where(
         FactorySessionRecordRow.work_item_id == item.id, FactorySessionRecordRow.user_id == item.owner_user_id,
-        FactorySessionRecordRow.project_id == item.project_id, col(FactorySessionRecordRow.session_id).in_(item.session_ids),
+        FactorySessionRecordRow.project_id == item.project_id,
+        or_(col(FactorySessionRecordRow.session_id).in_(item.session_ids), col(FactorySessionRecordRow.verified_launch_item).is_(True)),
     )).all()
     for member in members:
         if (member.outcome, member.finished_at, member.outcome_source) != (outcome, finished, source):
             member.outcome, member.finished_at, member.outcome_source = outcome, finished, source
             member.record_version += 1
-    ensure_work_item_rollup(session=db, work_item_id=item.id, work_kind=item.work_kind, started_at=item.created_at)
+    ensure_work_item_rollup(session=db, work_item_id=item.id, work_kind=item.work_kind, started_at=item.created_at,
+                            sources=item.sources, awaiting_first_session=True)
     set_work_item_outcome(session=db, work_item_id=item.id, outcome=outcome, finished_at=finished)
 
 
 def _commit(db: Session, *, check: Check, action: Action, group: str | None, when: datetime, selection: str,
-            confirmed: str | None) -> WorkItem:
+            confirmed: str | None, operation_id: str | None) -> WorkItem:
     def change(session: Session, row: FactoryWorkItemRow) -> None:
         if not check.cleanup_only:
             if action == "reopen":
                 previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
                 row.state = previous if row.state == "dropped" else "in_progress"
+                first = (row.lifecycle_receipt or {}).get("first_start")
+                if first:
+                    ask = session.get(AskRow, first["ask_id"])
+                    if (ask and ask.opened_seq == first["opened_seq"] and ask.state == "withdrawn"
+                            and ask.user_id == row.owner_user_id and ask.project_id == row.project_id and ask.work_item_id == row.id
+                            and ask.start_request_digest and ask.proposal):
+                        reopen_launch_ask(session=session, row=ask, reason=ask.launch_failure_reason)
                 row.closed_reason = row.undo_token = row.dropped_from = None
             else:
                 if action == "drop":
-                    row.dropped_from, row.undo_token = row.state, group
+                    row.dropped_from = row.state
+                row.undo_token = group
                 row.state = row.closed_reason = "done" if action == "done" else "dropped"
             _manual_outcome(session, check.item, action, when)
-            row.lifecycle_receipt = None if action == "reopen" else {
-                "selection": selection, "confirmation_token": confirmed,
-                "launches": {a.session_id: a.launch_seq for a in check.agents},
-            }
+            if action == "reopen":
+                row.lifecycle_receipt = ({"operation_id": operation_id, "selection": selection, "launches": {}}
+                                         if operation_id else None)
+            else:
+                row.lifecycle_receipt = {
+                    "selection": selection, "confirmation_token": confirmed, "operation_id": operation_id,
+                    "first_start": next(({"ask_id": a.ask_id, "opened_seq": a.opened_seq} for a in check.asks
+                                         if action == "drop" and a.start_request_digest), None),
+                    "folders": [[t.resource_id, t.branch, t.worktree_id] for t in check.inventory.targets if t.worktree_id]
+                               if check.inventory else [],
+                    "launches": {a.session_id: a.launch_seq for a in check.agents},
+                    "stop_capabilities": {a.session_id: lifecycle_stop_capability(a) for a in check.agents},
+                }
         row.pending_close = None
         row.merge_check_due = False
         row.cleanup_consent = check.inventory.model_dump(mode="json") if check.inventory and check.inventory.targets else None
@@ -169,7 +195,7 @@ def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
     with read_transaction(db_uri=db_uri) as session:
         row = _owned_row(session=session, owner_user_id=owner, work_item_id=item_id)
         consent = row.cleanup_consent
-        if consent is None:
+        if consent is None or row.pending_close is not None:
             return
         approved = CleanupInventory.model_validate(consent)
         # A release for another item can also wake the worker. An item whose remaining folders
@@ -200,40 +226,102 @@ def _receipt(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action
     items = {row.id: _read(session=db, row=row) for row in rows}
     result.results = [items[i] for i in ids]
     for row in rows:
-        launches = row.lifecycle_receipt["launches"]
-        for a in _agents(db, items[row.id]):
-            if a.session_id in launches and a.launch_seq == launches[a.session_id]:
-                result.running_agents.append(RunningAgent(work_item_id=row.id, session_id=a.session_id,
-                                                          name=a.name, harness=a.harness, launch_seq=a.launch_seq))
+        receipt = row.lifecycle_receipt
+        for agent in _agents(db, items[row.id]):
+            if agent.session_id not in receipt["launches"] or agent.launch_seq != receipt["launches"][agent.session_id]:
+                continue
+            running = _running(row.id, agent)
+            original = receipt.get("stop_capabilities", {}).get(agent.session_id, running.stop_capability)
+            accepted = receipt.get("requested_stops", {}).get(agent.session_id)
+            if accepted and accepted["launch_seq"] == agent.launch_seq:
+                # The original Stop may have committed before its response was lost. Its retry
+                # only acknowledges that attempt, even when the agent is now stopping.
+                running.stop_capability = original
+            elif original != running.stop_capability:
+                running.stop_capability = None
+            result.running_agents.append(running)
     return result
+
+
+def _pending_matches(db: Session, rows: list[FactoryWorkItemRow], choice: Confirmation, action: Action) -> bool:
+    pending = choice.pending
+    if pending is None:
+        return True
+    if len(rows) != 1 or action == "reopen":
+        return False
+    row = rows[0]
+    expected_action = "drop" if row.state == "dropped" else "done"
+    if row.pending_close != pending.reason or action != expected_action:
+        return False
+    from cowork.factory.snapshot import _changed_seqs
+
+    return _changed_seqs(session=db, owner_user_id=row.owner_user_id, work_item_id=row.id).get(row.id, 0) == pending.changed_seq
+
+
+def _replay(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action: Action, choice: Confirmation,
+            selection: str, *, reserve: bool = False) -> LifecycleResult | None:
+    if not choice.operation_id:
+        return LifecycleResult(kind="stale") if choice.replay_only else None
+    key = (rows[0].owner_user_id, choice.operation_id)
+    operation = db.get(FactoryLifecycleOperation, key)
+    if operation is None:
+        if not reserve:
+            raise RuntimeError("lifecycle commit lost its operation reservation")
+        operation = FactoryLifecycleOperation(owner_user_id=key[0], operation_id=key[1], selection=selection, kind="checking")
+        db.add(operation)
+    if operation.selection == selection:
+        if operation.kind == "checking":
+            if not choice.replay_only:
+                return None
+            # A delayed original request must not commit after recovery reports that it never completed.
+            operation.kind = "stale"
+            return LifecycleResult(kind="stale")
+        receipts = [row.lifecycle_receipt or {} for row in rows]
+        if operation.kind == "transition" and all(r.get("operation_id") == choice.operation_id for r in receipts):
+            return _receipt(db, rows, ids, action, rows[0].undo_token)
+        if operation.kind == "cleanup" and all(r.get("cleanup", {}).get("operation_id") == choice.operation_id for r in receipts):
+            items = {row.id: _read(session=db, row=row) for row in rows}
+            return LifecycleResult(kind="cleanup", closed=action == "done", dropped=action == "drop",
+                                   results=[items[i] for i in ids])
+    return LifecycleResult(kind="stale")
 
 
 def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choice: Confirmation,
                merge_check: bool = False, undo_token: str | None = None) -> LifecycleResult:
     ordered = sorted(ids)
     selection = _selection_key(action, ordered)
+    request_scope = selection if choice.pending is None else hashlib.sha256(
+        json.dumps([selection, choice.pending.model_dump()], sort_keys=True).encode()).hexdigest()
     with ExitStack() as locks:
         for item_id in ordered:
             locks.enter_context(work_item_lock(item_id))
             locks.enter_context(branch_operation_lock(db_uri=db_uri, work_item_id=item_id))
-        with read_transaction(db_uri=db_uri) as db:
+        with (write_transaction if choice.operation_id else read_transaction)(db_uri=db_uri) as db:
             rows = [_owned_row(session=db, owner_user_id=owner, work_item_id=i) for i in ordered]
+            replay = _replay(db, rows, ids, action, choice, request_scope, reserve=True)
+            if replay is not None:
+                return replay
+            if not _pending_matches(db, rows, choice, action):
+                return LifecycleResult(kind="stale")
             if merge_check and not rows[0].merge_check_due:
                 return LifecycleResult()
-            group = rows[0].undo_token if action == "drop" else None
+            group = rows[0].undo_token if action in {"drop", "done"} else None
             if undo_token is not None and any(
-                row.undo_token != undo_token or (row.lifecycle_receipt or {}).get("selection") != _selection_key("drop", ordered)
+                row.undo_token != undo_token or (row.lifecycle_receipt or {}).get("selection") != _selection_key(
+                    "drop" if row.state == "dropped" else "done", ordered)
                 for row in rows
             ):
                 raise InvalidTransition("undo_expired")
             # A deferred cleanup has its own consent. Its replay reports the settled state
             # without authorizing any of the agents named by the original Close or Drop.
             cleanup_receipt = {"selection": selection, "confirmation_token": choice.confirmation_token}
-            if choice.confirm and choice.confirmation_token and all(
+            if choice.operation_id:
+                cleanup_receipt["operation_id"] = choice.operation_id
+            if not choice.operation_id and choice.confirm and choice.confirmation_token and all(
                 (row.lifecycle_receipt or {}).get("cleanup") == cleanup_receipt for row in rows
             ):
                 items = {row.id: _read(session=db, row=row) for row in rows}
-                return LifecycleResult(closed=action == "done", dropped=action == "drop", undo_token=group,
+                return LifecycleResult(kind="cleanup", closed=action == "done", dropped=action == "drop",
                                        results=[items[i] for i in ids])
             same_selection = action != "reopen" and all(
                 (row.lifecycle_receipt or {}).get("selection") == selection for row in rows)
@@ -243,7 +331,7 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                 previous = next((row for row in rows if row.pending_close == "cleanup"), None)
                 if previous is not None:
                     raise InvalidTransition(previous.state)
-            if same_selection and choice.confirmation_token and all(
+            if same_selection and not choice.operation_id and choice.confirmation_token and all(
                 row.lifecycle_receipt["confirmation_token"] == choice.confirmation_token for row in rows
             ):
                 # The durable commit succeeded but the window may have lost its response. Report only
@@ -266,6 +354,12 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
         inventories = ({i: inspect_item(db_uri=db_uri, owner=owner, work_item_id=i) for i in active_ids}
                        if action != "reopen" else {})
         with write_transaction(db_uri=db_uri) as db:
+            current_rows = [_owned_row(session=db, owner_user_id=owner, work_item_id=i) for i in ordered]
+            replay = _replay(db, current_rows, ids, action, choice, request_scope)
+            if replay is not None:
+                return replay
+            if not _pending_matches(db, current_rows, choice, action):
+                return LifecycleResult(kind="stale")
             checks = []
             for item_id in active_ids:
                 row = _owned_row(session=db, owner_user_id=owner, work_item_id=item_id)
@@ -286,12 +380,17 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                 result.needs_confirm = True
                 result.confirmation_token = None if result.unavailable else token
                 return result
-            if action == "drop" and any(not check.cleanup_only for check in checks):
-                group = uuid4().hex
+            cleanup_only = all(check.cleanup_only for check in checks)
+            result.kind = "cleanup" if cleanup_only else "transition"
+            if choice.operation_id:
+                db.get(FactoryLifecycleOperation, (owner, choice.operation_id)).kind = result.kind
+            group = (uuid4().hex if action in {"drop", "done"} and not cleanup_only
+                     and not merge_check and not choice.pending else None)
             when = datetime.now(UTC)
             result.results = [_commit(db, check=check, action=action, group=group, when=when,
-                                      selection=selection, confirmed=choice.confirmation_token) for check in checks]
-            if all(check.cleanup_only for check in checks):
+                                      selection=selection, confirmed=choice.confirmation_token,
+                                      operation_id=choice.operation_id) for check in checks]
+            if cleanup_only:
                 # An already settled sibling only receives this selection's replay receipt.
                 # Preserve its original Drop group, state, timestamps and asks.
                 for item_id in ordered:

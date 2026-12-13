@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlmodel import Session, col, delete, func, select
 
 from cowork.factory import measurement_rollup_tables as totals
+from cowork.factory.branch_ownership import record_lifetime
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
@@ -133,11 +134,11 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
     return [
         WorkItem.model_validate({
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed", "line_key",
-                                     "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt"}),
+                                     "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
             "outcome": outcomes.get(row.id, ("open", None))[0],
             "finished_at": outcomes.get(row.id, ("open", None))[1],
             "session_ids": session_ids[row.id],
-            "repositories": [repo.model_dump(exclude={"position", "work_item_id", "branch_retired_at", "branch_checkout"}) for repo in repositories[row.id]],
+            "repositories": [repo.model_dump(exclude={"position", "work_item_id", "branch_retired_at", "branch_checkout", "branch_generation", "retired_tip", "retired_remote", "retired_remote_tip", "branch_ownership_intervals"}) for repo in repositories[row.id]],
             "prompts": prompts[row.id],
         })
         for row in rows
@@ -388,16 +389,17 @@ def _branch_created(*, session: Session, row: FactoryWorkItemRow) -> bool:
     )).first() is not None
 
 
-def retired_repositories(*, session: Session, work_item_id: str) -> set[str]:
-    return set(session.exec(select(FactoryWorkItemRepositoryRow.resource_id).where(
+def retired_branch_tips(*, session: Session, work_item_id: str) -> dict[str, str | None]:
+    return dict(session.exec(select(FactoryWorkItemRepositoryRow.resource_id, FactoryWorkItemRepositoryRow.retired_tip).where(
         FactoryWorkItemRepositoryRow.work_item_id == work_item_id,
         col(FactoryWorkItemRepositoryRow.branch_retired_at).is_not(None),
-    )))
+    )).all())
 
 
 def record_branch(
     *, db_uri: str, owner_user_id: str, work_item_id: str, branch: str, created: dict[str, datetime],
     adopt: list[WorkItemRepository] | None = None, checkout_receipts: dict[str, str] | None = None,
+    generations: dict[str, str | None] | None = None,
     after_record: Callable[[Session, WorkItem], None] | None = None,
 ) -> WorkItem:
     """Record the work item's branch and when it was made in each repository
@@ -431,6 +433,9 @@ def record_branch(
             repo.branch_created_at = repo.branch_created_at or created_at
             repo.branch_retired_at = None
             repo.branch_checkout = (checkout_receipts or {}).get(resource_id)
+            repo.branch_generation = (generations or {}).get(resource_id)
+            repo.retired_tip = repo.retired_remote = repo.retired_remote_tip = None
+            record_lifetime(repo, branch, created_at, retiring=False)
 
     if after_record is not None:
         with write_transaction(db_uri=db_uri) as session:

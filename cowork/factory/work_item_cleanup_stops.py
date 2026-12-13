@@ -40,7 +40,10 @@ def _require_generation(seq: int | None) -> int:
 def _holds_granted_folders(db: Session, item: FactoryWorkItemRow, sid: str) -> bool:
     from cowork.factory.branch_worktrees import branch_leases
 
-    grants = {(t["resource_id"], t["branch"], t["worktree_id"]) for t in (item.cleanup_consent or {}).get("targets", [])}
+    grants = {(t["resource_id"], t["branch"], t.get("worktree_id")) for t in (item.cleanup_consent or {}).get("targets", [])}
+    folders = (item.lifecycle_receipt or {}).get("folders")
+    if folders is not None:
+        grants.intersection_update(tuple(folder) for folder in folders)
     leases = branch_leases(session=db, session_id=sid)
     return bool(leases) and all(
         e.lease.confirmed and e.folder.owner_user_id == item.owner_user_id and e.folder.removed_at is None
@@ -49,32 +52,34 @@ def _holds_granted_folders(db: Session, item: FactoryWorkItemRow, sid: str) -> b
     )
 
 
-def selected_stop(db: Session, record: FactorySessionRow, *, item_id: str, seq: int | None) -> FactoryWorkItemRow | None:
+def selected_stop(db: Session, record: FactorySessionRow, *, item_id: str, seq: int | None,
+                  operation_id: str | None = None) -> FactoryWorkItemRow:
     """Validate the confirmed selection even when this session has no checkout to retire."""
     generation = _require_generation(seq)
     item = db.get(FactoryWorkItemRow, item_id)
     if (not item or item.owner_user_id != record.user_id or item.project_id != record.project_id
             or item.state not in {"done", "dropped"} or record.projection.get("work_item_id") not in (None, item_id)
+            or (item.lifecycle_receipt or {}).get("operation_id") != operation_id
             or (item.lifecycle_receipt or {}).get("launches", {}).get(record.session_id) != generation):
         raise _stale()
-    if (item.cleanup_consent and item.pending_close is None and record.projection["harness"] != "anton"
-            and _holds_granted_folders(db, item, record.session_id)):
-        return item
-    return None
+    return item
 
 
 def bind_attempt(item: FactoryWorkItemRow, record: FactorySessionRow, attempt_id: str) -> None:
     receipt = item.lifecycle_receipt
     stops = receipt.get("cleanup_stops", {})
     grant = {"launch_seq": receipt["launches"][record.session_id], "attempt_id": attempt_id}
-    if stops.get(record.session_id) != grant:
-        item.lifecycle_receipt = {**receipt, "cleanup_stops": {**stops, record.session_id: grant}}
+    selected = {**grant, "how": record.projection["stop_attempt"]["how"]}
+    updated = {**receipt, "requested_stops": {**receipt.get("requested_stops", {}), record.session_id: selected}}
+    if item.cleanup_consent and record.projection["harness"] != "anton":
+        updated["cleanup_stops"] = {**stops, record.session_id: grant}
+    item.lifecycle_receipt = updated
 
 
 def _status(db: Session, item: FactoryWorkItemRow, sid: str) -> tuple[CleanupHolder | None, bool]:
     receipt = item.lifecycle_receipt or {}
     stop = receipt.get("cleanup_stops", {}).get(sid)
-    if not stop or item.state not in {"done", "dropped"} or item.pending_close or not item.cleanup_consent:
+    if not stop or item.state not in {"done", "dropped"} or not item.cleanup_consent:
         return None, False
     record = db.get(FactorySessionRow, sid)
     if not record or record.user_id != item.owner_user_id or record.project_id != item.project_id:
@@ -98,6 +103,10 @@ def _status(db: Session, item: FactoryWorkItemRow, sid: str) -> tuple[CleanupHol
     if (not event or event.data["attempt_id"] != stop["attempt_id"] or event.at != row.state_since
             or event.harness != row.harness):
         return None, False
+    if item.pending_close:
+        # The authenticated Stop is finished. Keep its release poll alive until the user
+        # confirms the changed files, or Undo revokes the original receipt.
+        return None, True
     return CleanupHolder(work_item_id=item.id, session_id=record.session_id, launch_seq=row.launch_seq,
                          harness=row.harness, stopped_since=row.state_since), False
 
@@ -105,7 +114,6 @@ def _status(db: Session, item: FactoryWorkItemRow, sid: str) -> tuple[CleanupHol
 def stopped_holders(db: Session, owner: str) -> tuple[list[CleanupHolder], bool]:
     items = db.exec(select(FactoryWorkItemRow).where(
         FactoryWorkItemRow.owner_user_id == owner, col(FactoryWorkItemRow.cleanup_consent).is_not(None),
-        col(FactoryWorkItemRow.pending_close).is_(None),
         func.json_type(FactoryWorkItemRow.lifecycle_receipt, "$.cleanup_stops") == "object",
     ))
     holders = []

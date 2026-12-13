@@ -512,6 +512,7 @@ class WorkspaceManager:
         base_branch: str | None = None,
         *,
         include_local_changes: bool = False,
+        preferred_commit: str | None = None,
     ) -> PreparedWorkspace:
         """Create an isolated worktree for a task."""
         with self._mutation_lock:
@@ -523,7 +524,15 @@ class WorkspaceManager:
 
             repo = Path(inspection.repository_root or inspection.path)
             revision = inspection.revision
-            if base_branch:
+            if preferred_commit and len(preferred_commit) in (40, 64) and all(c in "0123456789abcdef" for c in preferred_commit):
+                resolved = self.git.run(repo, "rev-parse", "--verify", "--end-of-options", f"{preferred_commit}^{{commit}}", check=False)
+                if resolved.returncode == 0 and resolved.stdout.strip() == preferred_commit:
+                    revision = preferred_commit
+                else:
+                    preferred_commit = None
+            else:
+                preferred_commit = None
+            if base_branch and not preferred_commit:
                 revision = self.branch_revision(repo, base_branch)
                 if revision is None:
                     raise WorkspaceError(f"Base branch is unavailable: {base_branch}")

@@ -18,8 +18,8 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.contract import LAUNCH_SEQ_HEADER, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT
-from cowork.factory.models import FactoryBranchWorktree, FactorySessionRow
-from cowork.factory.write_path import read_transaction
+from cowork.factory.models import FactoryBranchWorktree, FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.factory.work_item_lifecycle import _pending
 from cowork.factory.work_items import get_work_item
 from tests.factory import test_engine_launch, test_start_box
@@ -173,7 +173,7 @@ async def reopen_while_release_waits(client, root, url, headers, body, monkeypat
         return await release
 
 
-@pytest.mark.parametrize("finish", ["unchanged", "edited", "keep", "reopened", "resumed", "switched"])
+@pytest.mark.parametrize("finish", ["unchanged", "edited", "keep", "reopened", "resumed", "switched", "reconfirm_before_stop"])
 async def test_closed_writer_stays_held_until_its_acknowledged_stop(
     api, body, factory_home, factory_work_item_project, tmp_path, add_work_item_project_resources, monkeypatch, finish,
 ):
@@ -205,6 +205,10 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
             "confirm": True, "confirmation_token": check["confirmation_token"],
         })
         assert saved.json()["closed"]
+        if finish == "reconfirm_before_stop":
+            # Another folder's post-commit inventory requires a fresh grant before this held one may release.
+            with write_transaction(db_uri=uri) as db:
+                db.get(FactoryWorkItemRow, item_id).pending_close = "cleanup"
         stop = {"session_id": sid, "how": "wrap_up"}
         desktop = {**DESKTOP, LAUNCH_SEQ_HEADER: str(launch)}
         window = {**START, LAUNCH_SEQ_HEADER: str(launch)}
@@ -242,6 +246,14 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
             assert (await client.post(release_url, headers=window, json=release)).status_code == 409
             assert scratch.exists()
             return
+        if finish == "reconfirm_before_stop":
+            assert "cleanup_holders" not in stopped and stopped["pending"]
+            warning = (await client.post(root + "/done", headers=START)).json()
+            accepted = await client.post(root + "/done", headers=START, json={
+                "confirm": True, "confirmation_token": warning["confirmation_token"],
+            })
+            assert accepted.json()["kind"] == "cleanup"
+            stopped = (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
         holder, = stopped["cleanup_holders"]
         assert holder == {"work_item_id": item_id, "session_id": sid, "launch_seq": launch,
                           "harness": "claude_code", "stopped_since": since}
