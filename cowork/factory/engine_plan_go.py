@@ -17,7 +17,7 @@ import threading
 import time
 import weakref
 from datetime import UTC, datetime
-from typing import NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from pydantic import ValidationError
 from sqlmodel import Session, col, select
@@ -25,11 +25,13 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import CodingSession, ModeTurnRequest, SessionStatus
 from cowork.coding.control_errors import EngineRecordsDeleted, StateConflict
 from cowork.coding.engines.base import EngineCredentials
+from cowork.factory import session_wrap_up
 from cowork.factory.engine_events import serves_desktop_store
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.handoffs import WRITER_PLANS
-from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -53,6 +55,10 @@ def _sender_lock(session_id: str) -> threading.RLock:
     lock and the Factory write lock, so no caller of a sender holds either one."""
     with _sender_locks_guard:
         return _sender_locks.setdefault(session_id, threading.RLock())
+
+
+if TYPE_CHECKING:
+    from cowork.coding.service import CodingService
 
 
 class ModeTurns(Protocol):
@@ -86,6 +92,19 @@ def _open_writer(*, db: Session, session_id: str) -> FlowAgent | None:
     launch, active = state
     flow_agent = _flow_agent(launch)
     return flow_agent if active and flow_agent in WRITER_PLANS else None
+
+
+def _held_by_wrap_up(*, db: Session, session_id: str) -> bool:
+    """Whether Stop's wrap-up is under way for the agent, or stopped it. Its go then waits for its Resume. After a
+    Stop now, or Code's own Stop of a turn, the go stays with its senders (reconcile_writer_now)."""
+    stored = db.get(FactorySessionRow, session_id)
+    if stored is None:
+        return False
+    projection = SessionProjection.model_validate(stored.projection)
+    attempt = projection.stop_attempt
+    if attempt is not None:
+        return attempt.how == "wrap_up"
+    return projection.state == "stopped" and projection.line_code in session_wrap_up.STOPPED_LINES
 
 
 def _plan_ask():
@@ -224,7 +243,8 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
     Only a Codex writer's Plan ask takes a go (``cowork.factory.handoff_answers``), so the go names the writer. A
     task that still runs a turn waits: Code calls this again when that turn ends
     (``cowork.coding.turns.TurnExecutor``). A task already building, an ended agent or a deleted task has nothing
-    to do. With no MindsHub key the engine can't open, so the go stays due until the desktop pushes its key
+    to do, and a go for an agent that Stop's wrap-up is stopping, or stopped, waits for its Resume (_held_by_wrap_up).
+    With no MindsHub key the engine can't open, so the go stays due until the desktop pushes its key
     (send_due_build_turns).
 
     The send claims the go before it submits (_claim_go), so a go starts one build turn. A person's own move to plan
@@ -240,6 +260,8 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
             flow_agent = _open_writer(db=db, session_id=session_id)
             newest = _newest_plan_ask(db=db, session_id=session_id)
             if flow_agent is None or newest is None or newest.decision != _GO:
+                return False
+            if _held_by_wrap_up(db=db, session_id=session_id):
                 return False
             mark = newest.go_used_at
         task = _code_task(service, session_id)
@@ -280,7 +302,7 @@ def log_build_turn_failure(*, session_id: str, error: Exception) -> None:
                    extra={"session_id": session_id, "error_type": type(error).__name__})
 
 
-def _desktop_credentials() -> EngineCredentials:
+def desktop_credentials() -> EngineCredentials:
     """The credentials a Code turn the desktop starts runs with, as a Factory start reads them."""
     from cowork.api.v1.endpoints.coding import engine_credentials
     from cowork.common.settings.user_settings import get_user_settings
@@ -302,10 +324,10 @@ def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:
     A move that Code refuses for a moment, while a reservation holds the task or because the task just changed, is
     tried again after each of the _REFUSED_MOVE_WAITS: an idle writer has no turn whose end would try again soon.
     """
-    service = _desktop_code_service(db_uri=db_uri)
+    service = desktop_code_service(db_uri=db_uri)
     if service is None:
         return
-    credentials = _desktop_credentials()
+    credentials = desktop_credentials()
     for wait in (*_REFUSED_MOVE_WAITS, None):
         try:
             reconcile_writer(db_uri=db_uri, session_id=session_id, service=service, credentials=credentials)
@@ -320,15 +342,16 @@ def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:
         time.sleep(wait)
 
 
-def _desktop_code_service(*, db_uri: str) -> ModeTurns | None:
+def desktop_code_service(*, db_uri: str, start: bool = True) -> "CodingService | None":
     """The desktop's own Code service, when this process serves the desktop's Factory store and that service writes
-    to it. None for an org deployment's store, whose writers this process doesn't run."""
+    to it. None for an org deployment's store, whose writers this process doesn't run, and, unless ``start``, None
+    when this process hasn't started Code."""
     if not serves_desktop_store(db_uri=db_uri):
         return None
-    from cowork.coding.service import get_coding_service
+    from cowork.coding.service import get_coding_service, running_coding_service
 
-    service = get_coding_service()
-    return service if service.factory_db_uri == db_uri else None
+    service = get_coding_service() if start else running_coding_service()
+    return service if service is not None and service.factory_db_uri == db_uri else None
 
 
 def writers_with_plans(*, db_uri: str) -> list[str]:
@@ -351,15 +374,16 @@ def send_due_build_turns(*, db_uri: str) -> None:
     revised in that turn is held here. Every push runs the sweep again, and a task that already matches its plan,
     still runs or is gone changes nothing.
     """
-    service = _desktop_code_service(db_uri=db_uri)
+    service = desktop_code_service(db_uri=db_uri)
     if service is None:
         return
     session_ids = writers_with_plans(db_uri=db_uri)
     if not session_ids:
         return
-    credentials = _desktop_credentials()
+    credentials = desktop_credentials()
     for session_id in session_ids:
         try:
             reconcile_writer(db_uri=db_uri, session_id=session_id, service=service, credentials=credentials)
         except Exception as error:  # noqa: BLE001 - one writer's failed move leaves the other writers' moves.
             log_build_turn_failure(session_id=session_id, error=error)
+

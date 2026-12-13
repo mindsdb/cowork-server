@@ -28,7 +28,6 @@ from cowork.factory.permission_setting import project_permission_mode
 from cowork.factory.pr_attribution import branch_targets
 from cowork.factory.records import read_session_record
 from cowork.factory.session_rows import read_session_state
-from cowork.factory.work_item_contracts import work_item_row_id
 from cowork.factory.work_items import get_work_item_in_transaction
 from cowork.factory.worktree_ports import engine_ports
 from cowork.factory.worktrees import AgentFolders
@@ -547,7 +546,7 @@ async def test_a_build_parts_folder_names_the_ref_its_new_branch_starts_at(
         await _gate(client, item_id)
         parent = _only_card(factory_home)
         with write_transaction(db_uri=factory_home.db_uri) as db:
-            row = db.get(FactoryWorkItemRow, work_item_row_id(work_item_id=item_id))
+            row = db.get(FactoryWorkItemRow, item_id)
             row.parts = [{"label": "a", "behavior": "Edit parser", "repository_ids": ["parser"],
                           "low_hours": 1, "high_hours": 2, "state": "running"}]
         assert _agent_folder(factory_home, item_id, "build", "a") == AgentFolder(path=str(repo), base_ref="staging")

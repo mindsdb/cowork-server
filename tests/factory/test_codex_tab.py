@@ -42,7 +42,7 @@ from cowork.factory.records import read_session_record
 from cowork.factory.session_state import SessionProjection, reduce_session
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import AgentProposal, FactoryCoordinatorStartRequest, propose_agent
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_hosted_tab_relaunch import relaunch, restorable, seq_headers
@@ -592,7 +592,7 @@ async def test_start_again_starts_the_agent_with_its_gos_start_line(store, quitt
     first, second = launches_of(store)
     assert (second.data["relaunch"], "trust_step" in second.data) == ("start_again", False)
     row = agent_row(store, session_id)
-    assert (row.state, row.name) == ("starting", "start-work-1")
+    assert (row.state, row.name) == ("starting", f"start-work-{short_work_item_id(store.work_item_id)}")
 
 
 async def test_start_again_is_refused_after_a_launch_with_no_trust_step(store):
@@ -1400,18 +1400,29 @@ def test_the_installed_shim_serves_hooks_with_no_session_folder_or_token(tmp_pat
     assert b"usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]" in usage.stderr
 
 
-async def test_a_codex_tabs_go_and_relaunch_carry_no_launch_frame(store):
-    """Nothing reads a Codex tab's memory.md yet, so the frame stays Claude Code's until that reader lands."""
+async def test_a_codex_tab_loads_its_projects_slots_at_the_go_and_refreshes_them_on_relaunch(store, tmp_path):
+    test_launch_go.plant_memory(store)
     recorded_go(store, pick=CODEX_PICK)
     session_id = str(uuid4())
+    worktree = tmp_path / "worktree"
+    tier = worktree / ".anton" / "memory"
+    tier.mkdir(parents=True)
+    (tier / "rules.md").write_text("This rule belongs to the worktree.")
+    rules = store.home / "projects" / "alpha" / ".anton" / "memory" / "rules.md"
     async with _client() as client:
         go = await codex_check(client, session_id=session_id, trust_step=True)
         assert go.status_code == 200, go.text
         seq = go.json()["launch_seq"]
         put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
-                               json=codex_spawn())
+                               json={**codex_spawn(), "cwd": str(worktree)})
         assert put.status_code == 204, put.text
+        rules.write_text("Load the project's latest rule.")
         again = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
     assert again.status_code == 200, again.text
-    for answer in (go.json(), again.json()):
-        assert "Your job skill is" not in answer["memory_md"]
+    for answer, rule in ((go.json(), "Never touch the vendored folder."), (again.json(), "Load the project's latest rule.")):
+        memory = answer["memory_md"]
+        assert "Your job skill is" not in memory
+        ordered = ("Sam, staff engineer", "Always run the tests before a commit.", rule, "The sync job retries three times.")
+        assert [memory.index(text) for text in ordered] == sorted(memory.index(text) for text in ordered)
+        assert "This rule belongs to the worktree." not in memory
+    assert "Never touch the vendored folder." not in again.json()["memory_md"]

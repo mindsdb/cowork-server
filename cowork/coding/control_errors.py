@@ -24,6 +24,28 @@ class CardNoLongerPending(KeyError):
     """
 
 
+class NoActiveTurn(RuntimeError):
+    """Code's refusal to queue an instruction behind a turn when the task runs none: the caller sends it as a new
+    turn instead (``cowork.factory.engine_wrap_up``)."""
+
+    #: Its only message, which the coding routes answer with.
+    message = "There is no active turn. Send this as a new turn instead"
+
+    def __init__(self, message: str = message) -> None:
+        super().__init__(message)
+
+
+class WrapUpInstruction(StateConflict):
+    """Code's refusal to remove or steer the queued text of a Factory Stop's wrap-up: only Factory withdraws it
+    (``cowork.coding.service_turns.CodingTurnOperations.withdraw_wrap_up``)."""
+
+    #: Its only message, which points the person to Stop now.
+    message = "This is the agent's Stop. Use Stop now to stop it without its note."
+
+    def __init__(self, message: str = message) -> None:
+        super().__init__(message)
+
+
 class UnconfirmedCancellation(RuntimeError):
     """The local turn accepted its cancellation but delivery could not be confirmed.
 

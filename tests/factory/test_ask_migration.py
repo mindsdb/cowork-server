@@ -22,6 +22,8 @@ pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 ASK_PARENT = "a3f69bc21480"
 WORK_ITEM_PARENT = "5de9f63b8021"
+#: The parent of the revision that keys work items by UUID and drops their counters.
+UUID_PARENT = "b4e7d2a91c06"
 AT = datetime(2026, 12, 1, tzinfo=UTC)
 SCOPE = {"user_id": "author", "project_id": "project"}
 
@@ -65,10 +67,14 @@ def test_work_item_parent_keeps_existing_records_and_installs_asks(factory_home)
         with engine.begin() as connection:
             _upgrade(connection, WORK_ITEM_PARENT)
             connection.exec_driver_sql("INSERT INTO factory_work_item_counters VALUES ('owner', 7)")
+        with engine.begin() as connection:
+            _upgrade(connection, UUID_PARENT)
+        assert factory_home.rows(sql="SELECT * FROM factory_work_item_counters") == [("owner", 7)]
         run_factory_migrations(db_uri=factory_home.db_uri)
         run_factory_migrations(db_uri=factory_home.db_uri)
         assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(factory_script().get_current_head(),)]
-        assert factory_home.rows(sql="SELECT * FROM factory_work_item_counters") == [("owner", 7)]
+        # Work items are keyed by UUID at head, so no counter numbers them.
+        assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'factory_work_item_counters'") == []
         assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
         with engine.connect() as connection:
             assert "ix_asks_opened_seq" in {index["name"] for index in sa.inspect(connection).get_indexes("asks")}

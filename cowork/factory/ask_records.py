@@ -272,7 +272,8 @@ class HookMatch(BaseModel):
     origin: str | None = None
     tool: str | None = None
     terminal_reason: TerminalReason | None = None
-    #: A generic permission notification also announced this dialog.
+    #: A generic permission notification opened this card before a detailed
+    #: report took it over (``cowork.factory.claude_permission_asks``).
     permission_notice: bool = False
     #: A detailed report replaced the card's first, generic label.
     enriched: bool = False
@@ -341,6 +342,8 @@ class OpenAsk(Ask):
     #: there. None for every other ask, and when the sidecar can't name the folder: preparing it would refuse,
     #: the repository has no checkout on this computer, or the Project can't be read.
     agent_folder: AgentFolder | None = None
+    #: Whether the project's hosted Claude settings skip asks. None if unreadable or unrelated to this ask.
+    claude_mindshub_skips_asks: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def ask_row(*, ask: Ask, user_id: str, project_id: str, source: str) -> AskRow:

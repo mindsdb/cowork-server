@@ -70,7 +70,7 @@ from cowork.factory.records import (
 )
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.skill_user_setting import SkillUserSetting
@@ -109,7 +109,6 @@ def store(factory_home, factory_work_item_project, monkeypatch) -> Store:
     monkeypatch.setattr(app_secret, "_handoff", HANDOFF)
     monkeypatch.setattr(caps, "_records", {})
     monkeypatch.setattr(caps, "_hosted_launches", {})
-    monkeypatch.setattr(caps, "_denied_hosted_inference", set())
     get_app_settings.cache_clear()
     run_factory_migrations(db_uri=factory_home.db_uri)
     item = create_work_item(
@@ -127,6 +126,11 @@ def _client() -> httpx.AsyncClient:
 
 def _session() -> str:
     return str(uuid4())
+
+
+def _base_name(store: Store) -> str:
+    """The first name a Start work launch on the store's work item takes."""
+    return f"start-work-{short_work_item_id(store.work_item_id)}"
 
 
 def open_next_agent(
@@ -190,6 +194,28 @@ async def check(
     })
 
 
+@pytest.mark.parametrize(("contents", "skips"), [('{"permissions":{"defaultMode":"dontAsk"}}', True), ("{", None)])
+async def test_changed_hosted_claude_permissions_reopen_the_auto_go_for_a_person(store, contents, skips):
+    open_next_agent(store)
+    pick = PICK.model_copy(update={"launch_mode": "mindshub"})
+    record_go(db_uri=store.db_uri, ask_id=ASK, pick=pick, start_line=START_LINE, go_by="auto")
+    old_opening = stored_ask(store).opened_seq
+    folder = store.home / "claude-mindshub" / store.project_id
+    folder.mkdir(parents=True)
+    (folder / "settings.json").write_text(contents)
+    async with _client() as client:
+        refused = await check(client, session_id=_session(), expected_opened_seq=old_opening)
+        assert (refused.status_code, refused.json()) == (409, {"detail": "go_auto_skips_asks"})
+        assert_nothing_used(store)
+        (card,) = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+        assert card.opened_seq > old_opening
+        assert card.claude_mindshub_skips_asks is skips
+        assert card.proposal.launch_mode == "mindshub"
+        assert stored_ask(store).go_by is None
+        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+        assert (await check(client, session_id=_session(), expected_opened_seq=card.opened_seq)).status_code == 200
+
+
 def plant_memory(store: Store) -> None:
     global_root = Path(get_app_settings().memory.root_dir)
     global_root.mkdir(parents=True, exist_ok=True)
@@ -213,7 +239,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
         answer = response.json()
         (launch,) = launches_of(store)
         assert answer == {
-            "session_id": session, "launch_seq": launch.seq, "name": "start-work-1", "flow_agent": "start_work",
+            "session_id": session, "launch_seq": launch.seq, "name": _base_name(store), "flow_agent": "start_work",
             "work_item_id": store.work_item_id, "harness": "claude_code", "launch_mode": "own_login",
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
             "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
@@ -246,7 +272,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
         "launcher", "claude_code", session, store.work_item_id, store.project_id,
     )
     assert launch.data == {
-        "name": "start-work-1", "flow_agent": "start_work", "launch_mode": "own_login", "model": "claude-opus-5-5",
+        "name": _base_name(store), "flow_agent": "start_work", "launch_mode": "own_login", "model": "claude-opus-5-5",
         "effort": "xhigh", "ultracode": True, "mode": "manual", "telemetry": "cowork",
         "launch": {
             "prefill": {
@@ -426,15 +452,28 @@ async def test_no_recorded_go_answers_404_and_writes_nothing(store, case):
     (PICK, "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"launch_mode": None}), "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"harness": "codex_tab", "launch_mode": None, "ultracode": False}), "click", "go_unsupported"),
-    (PICK.model_copy(update={"launch_mode": "mindshub"}), "click", "go_unsupported"),
-    (PICK.model_copy(update={"launch_mode": "mindshub"}), "auto", "go_unsupported"),
-], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab", "mindshub_click", "mindshub_auto"])
+], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab"])
 async def test_a_go_this_launch_must_not_start_answers_409_and_writes_nothing(store, pick, go_by, detail):
     store_go_directly(store, pick=pick, go_by=go_by)
     async with _client() as client:
         response = await check(client, session_id=_session())
     assert (response.status_code, response.json()) == (409, {"detail": detail})
     assert_nothing_used(store)
+
+
+@pytest.mark.parametrize("go_by", ["click", "auto"])
+async def test_held_hosted_go_reopens_the_ask_without_launching(store, go_by):
+    store_go_directly(store, pick=PICK.model_copy(update={"launch_mode": "mindshub"}), go_by=go_by)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+        assert (response.status_code, response.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        row = stored_ask(store)
+        assert (row.state, row.proposal["launch_mode"], row.go_recorded_at) == ("open", "mindshub", None)
+        assert row.launch_failure_reason == "mindshub_cost_records_pending"
+        assert_nothing_used(store)
+        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+        personal = await check(client, session_id=_session())
+        assert (personal.status_code, personal.json()["launch_mode"]) == (200, "own_login")
 
 
 @pytest.mark.parametrize(("flow_agent", "on_work_item", "allowed"), [
@@ -588,7 +627,7 @@ async def test_a_failed_launch_reopens_the_go_and_a_retry_answers_yes(store, rea
         assert retry.json()["model"] == "sonnet"
         assert retry.status_code == 200, retry.text
         # The first launch ended, so its name is free again.
-        assert retry.json()["name"] == "start-work-1"
+        assert retry.json()["name"] == _base_name(store)
     assert stored_ask(store).launch_session_id == second
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
     assert item.state == "in_progress" and item.session_ids == [first, second]
@@ -613,7 +652,8 @@ async def test_a_launch_failure_after_a_hook_ended_the_session_is_404(store):
 
 
 async def test_the_name_is_unique_among_the_projects_open_launches(store):
-    for held in ("start-work-1", "start-work-1b"):
+    base = _base_name(store)
+    for held in (base, f"{base}-b"):
         append_event(db_uri=store.db_uri, event=SessionLaunching(
             user_id=OWNER, project_id=store.project_id, session_id=_session(), harness="claude_code",
             source="launcher", data=SessionLaunchingData(name=held, flow_agent="start_work", mode="manual"),
@@ -621,7 +661,7 @@ async def test_the_name_is_unique_among_the_projects_open_launches(store):
     recorded_go(store)
     async with _client() as client:
         response = await check(client, session_id=_session())
-    assert response.json()["name"] == "start-work-1c"
+    assert response.json()["name"] == f"{base}-c"
 
 
 def test_a_failure_inside_the_write_leaves_the_go_unused_and_the_work_item_unjoined(store, monkeypatch):
@@ -922,7 +962,7 @@ async def test_the_hosted_tab_row_follows_the_spawn_and_the_exit(store):
         assert put.status_code == 204
         row = _hosted_tab(store, session)
         assert (row.user_id, row.project_id, row.harness, row.name, row.flow_agent, row.work_item_id) == (
-            OWNER, store.project_id, "claude_code", "start-work-1", "start_work", store.work_item_id,
+            OWNER, store.project_id, "claude_code", _base_name(store), "start_work", store.work_item_id,
         )
         assert (row.launch_mode, row.ultracode, row.opened_at, row.tab_open, row.closed_at, row.state) == (
             "own_login", True, launch.at, True, None, "starting",
@@ -1023,10 +1063,11 @@ async def test_own_login_needs_positive_click_provenance(store, origin):
 
 
 @pytest.mark.parametrize("state", ["done", "dropped", "combined"])
-async def test_the_go_cannot_join_a_closed_item(store, state):
-    recorded_go(store)
+@pytest.mark.parametrize("payer", ["own_login", "mindshub"])
+async def test_the_go_cannot_join_a_closed_item(store, state, payer):
+    recorded_go(store, pick=PICK.model_copy(update={"launch_mode": payer}))
     with write_transaction(db_uri=store.db_uri) as db:
-        db.get(FactoryWorkItemRow, int(store.work_item_id.removeprefix("wi_"))).state = state
+        db.get(FactoryWorkItemRow, store.work_item_id).state = state
     async with _client() as client:
         assert (await check(client, session_id=_session())).json()["detail"] == "go_work_item_closed"
     assert_nothing_used(store)
@@ -1291,8 +1332,8 @@ async def test_a_stopped_hosted_tab_distinguishes_quit_from_exit(store, monkeypa
 
 
 async def test_name_allocation_finds_the_first_numeric_gap_with_one_lookup(store, monkeypatch):
-    base = "start-work-1"
-    names = [base, *(base + letter for letter in "bcdefghijklmnopqrstuvwxyz"), base + "-27", base + "-29"]
+    base = _base_name(store)
+    names = [base, *(f"{base}-{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"), base + "-27", base + "-29"]
     for name in names:
         append_event(db_uri=store.db_uri, event=SessionLaunching(
             user_id=OWNER, project_id=store.project_id, session_id=_session(), harness="claude_code",
@@ -1312,9 +1353,29 @@ async def test_name_allocation_finds_the_first_numeric_gap_with_one_lookup(store
     assert (answer.status_code, answer.json()["name"], calls) == (200, base + "-28", [base])
 
 
+def test_launch_names_put_a_hyphen_before_each_letter_after_the_short_id():
+    # b to f are hex digits, so a bare letter would read as a longer ID.
+    names = launches._launch_names(flow_agent="pr_review", work_item_id="3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f")
+    assert names[:3] == ["pr-review-3f9a1c2e", "pr-review-3f9a1c2e-b", "pr-review-3f9a1c2e-c"]
+    assert (len(names), names[-1]) == (26, "pr-review-3f9a1c2e-z")
+
+
+async def test_name_allocation_takes_27_after_the_last_letter(store):
+    base = _base_name(store)
+    for name in [base, *(f"{base}-{letter}" for letter in "bcdefghijklmnopqrstuvwxyz")]:
+        append_event(db_uri=store.db_uri, event=SessionLaunching(
+            user_id=OWNER, project_id=store.project_id, session_id=_session(), harness="claude_code",
+            source="launcher", data=SessionLaunchingData(name=name, flow_agent="start_work", mode="manual"),
+        ))
+    recorded_go(store)
+    async with _client() as client:
+        answer = await check(client, session_id=_session())
+    assert (answer.status_code, answer.json()["name"]) == (200, f"{base}-27")
+
+
 async def test_name_allocation_preserves_the_display_name_of_a_relaunched_session(store):
     session = _session()
-    for name in ("start-work-1", "renamed-on-relaunch"):
+    for name in (_base_name(store), "renamed-on-relaunch"):
         append_event(db_uri=store.db_uri, event=SessionLaunching(
             user_id=OWNER, project_id=store.project_id, session_id=session, harness="claude_code",
             source="launcher", data=SessionLaunchingData(name=name, flow_agent="start_work", mode="manual"),
@@ -1323,7 +1384,41 @@ async def test_name_allocation_preserves_the_display_name_of_a_relaunched_sessio
     async with _client() as client:
         answer = await check(client, session_id=_session())
     assert answer.status_code == 200
-    assert answer.json()["name"] == "start-work-1b"
+    assert answer.json()["name"] == f"{_base_name(store)}-b"
+
+
+#: Two work item IDs whose first 8 hex characters match, so both read as the short ID 3f9a1c2e.
+SHARED_SHORT_ID_ITEMS = ("3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f", "3f9a1c2e-0000-4000-8000-000000000001")
+
+
+def _item_with_id(store: Store, *, work_item_id: str) -> str:
+    """A work item in the store's project under ``work_item_id``. Creation draws the ID at random, so the row's ID
+    factory answers the given one for this call alone."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(FactoryWorkItemRow.model_fields["id"], "default_factory", lambda: work_item_id)
+        return create_work_item(
+            db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+            item=WorkItemCreate(title="Retry the upload"),
+        ).id
+
+
+async def test_two_work_items_that_share_a_short_id_get_different_build_names(store):
+    """Each Build launch name holds only the short ID, so the second of two work items that share it takes the
+    next letter rather than the first item's open name."""
+    build = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", mode="manual")
+    named = []
+    async with _client() as client:
+        for work_item_id in SHARED_SHORT_ID_ITEMS:
+            assert _item_with_id(store, work_item_id=work_item_id) == work_item_id
+            ask_id = f"build-on-{work_item_id}"
+            open_next_agent(store, ask_id=ask_id, work_item_id=work_item_id)
+            record_go(db_uri=store.db_uri, ask_id=ask_id, pick=build, start_line=START_LINE, go_by="click")
+            answer = await check(client, session_id=_session(), ask_id=ask_id)
+            assert answer.status_code == 200, answer.text
+            named.append((answer.json()["work_item_id"], answer.json()["name"]))
+    assert named == [
+        (SHARED_SHORT_ID_ITEMS[0], "build-3f9a1c2e"), (SHARED_SHORT_ID_ITEMS[1], "build-3f9a1c2e-b"),
+    ]
 
 
 START_HEADERS = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}

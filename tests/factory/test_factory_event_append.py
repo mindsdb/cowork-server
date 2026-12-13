@@ -297,7 +297,7 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         model="opus", began_at=datetime(2026, 12, 1, tzinfo=UTC), working_seconds=1, status="ok",
         tokens={"output": 10}, usd_list=5, price_source="vendor_estimate", source="otel")),
     ev.WorkItemCreated(user_id="user-1", project_id="proj-1", work_item_id="wi_1", data=ev.WorkItem(
-        id="wi_1", number=1, title="Ship", owner_user_id="user-1", project_id="proj-1",
+        id="wi_1", title="Ship", owner_user_id="user-1", project_id="proj-1",
         created_at=datetime(2026, 12, 1, tzinfo=UTC), updated_at=datetime(2026, 12, 1, tzinfo=UTC))),
     ev.WorkItemChanged(user_id="user-1", project_id="proj-1", work_item_id="wi_1",
                        data=ev.WorkItemChanges({"priority": ev.WorkItemFieldChange(old=0, new=2)})),
@@ -337,7 +337,8 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         notification_type="quota_auto_resume_disabled")),
     ev.StopRequested(**SESSION, source="window", data=ev.StopRequestedData(attempt_id="s")),
     ev.StopUpdated(**SESSION, source="window", data=ev.StopUpdatedData(attempt_id="s", outcome="claimed")),
-    ev.Stopped(**SESSION, source="window", data=ev.StoppedData(attempt_id="s", how="now")),
+    ev.Stopped(**SESSION, source="sidecar", data=ev.StoppedData(attempt_id="w", how="wrap_up", wrote_note=True)),
+    ev.ResumeCardWritten(**SESSION, data=ev.ResumeCardWrittenData(page_id="pg_1", version=2)),
     ev.WaitingUser(**SESSION, source="hook"),
     ev.WaitingOutside(**SESSION, source="mcp", data=ev.WaitingOutsideData(
         reason="waiting for checks", until=datetime(2026, 12, 3, tzinfo=UTC))),

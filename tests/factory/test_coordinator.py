@@ -15,7 +15,7 @@ from cowork.capability_tokens import SessionScope
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import coordinator, start_box
-from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_PATH, LAUNCH_FAILED_PATH, SESSION_CLOSE_CHECK_PATH,
@@ -159,6 +159,30 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
     assert isinstance(record, StartBoxSessionRecord)
     assert (record.started_by, record.flow_agent, record.work_item_id) == ("user", "coordinator", None)
     assert factory_home.rows(sql="SELECT count(*) FROM factory_work_items") == [(0,)]
+
+
+async def test_repeated_metering_holds_leave_no_open_coordinator_ask(api, factory_home, factory_work_item_project):
+    async with api as client:
+        request = _start(factory_work_item_project, pick={**PICK, "launch_mode": "mindshub"})
+        legacy = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=request)
+        old_id = legacy.json()["proposal_ask_id"]
+        # Seed the open ask an older sidecar retained on its first metering refusal.
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            reopen_launch_ask(session=db, row=db.get(AskRow, old_id), reason="mindshub_cost_records_pending")
+        for payer in ("mindshub", "mindshub", "own_login"):
+            request = _start(factory_work_item_project, pick={**PICK, "launch_mode": payer})
+            start = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=request)
+            assert start.status_code == 201, start.text
+            ask_id = start.json()["proposal_ask_id"]
+            go = await check(client, session_id=str(uuid4()), ask_id=ask_id)
+            if payer == "mindshub":
+                assert (go.status_code, go.json(), _row(ask_id).state) == (
+                    409, {"detail": "mindshub_cost_records_pending"}, "withdrawn",
+                )
+            else:
+                assert (go.status_code, go.json()["launch_mode"]) == (200, "own_login")
+    assert _row(old_id).state == "withdrawn"
+    assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
 
 
 async def test_the_project_label_names_the_coordinator(api, add_factory_project):
@@ -517,9 +541,9 @@ def test_a_proposal_for_another_projects_work_item_opens_nothing(factory_home, f
     assert factory_home.rows(sql="SELECT count(*) FROM asks") == [(0,)]
 
 
-async def _start_card(client, *, ask_id: str) -> httpx.Response:
+async def _start_card(client, *, ask_id: str, pick=None) -> httpx.Response:
     row = _row(ask_id)
-    start = {"decision": "start", "opened_seq": row.opened_seq, "pick": PICK, "memory_level": None}
+    start = {"decision": "start", "opened_seq": row.opened_seq, "pick": PICK if pick is None else pick, "memory_level": None}
     return await client.post(_answer_path(ask_id), headers=START, json=start)
 
 
@@ -530,7 +554,7 @@ def _row(ask_id: str) -> AskRow:
 
 def _set_state(db_uri: str, work_item_id: str, state: str) -> None:
     with write_transaction(db_uri=db_uri) as db:
-        db.get(FactoryWorkItemRow, int(work_item_id.removeprefix("wi_"))).state = state
+        db.get(FactoryWorkItemRow, work_item_id).state = state
 
 
 def _propose(
@@ -637,16 +661,19 @@ async def test_a_second_first_agent_on_the_same_draft_is_refused(api, factory_ho
 
 
 @pytest.mark.parametrize("state", ["done", "dropped", "combined"])
+@pytest.mark.parametrize("payer", ["own_login", "mindshub"])
 async def test_a_go_on_an_item_closed_since_its_start_closes_its_ask(
-    api, factory_home, factory_work_item_project, state,
+    api, factory_home, factory_work_item_project, state, payer,
 ):
     """The work item closed between the user's Start and the go check. The go check closes the coordinator's
     proposal and the Start box's ask in its write, and tells the proposer, so neither keeps a go that can't
     launch."""
     item_id, ask_id = _proposal(factory_home=factory_home, project_id=factory_work_item_project)
     async with api as client:
-        boxed = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=_box(factory_work_item_project))).json()
-        assert (await _start_card(client, ask_id=ask_id)).status_code == 200
+        pick = {**PICK, "launch_mode": payer}
+        box = {**_box(factory_work_item_project), "pick": pick}
+        boxed = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=box)).json()
+        assert (await _start_card(client, ask_id=ask_id, pick=pick)).status_code == 200
         for closed in (item_id, boxed["id"]):
             _set_state(factory_home.db_uri, closed, state)
         for go in (ask_id, boxed["proposal_ask_id"]):

@@ -159,8 +159,9 @@ FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH = FACTORY_LIBRARY_ATTACHMENT_PATH +
 
 #: The Library tray's routes. The window adds, lists and removes notes, and
 #: resolves a send or takes it back to the tray (Back to tray); desktop main
-#: alone posts a send and its delivery, with the window's proof and the
-#: launch's app secret. Mirrored in cowork's src/shared/factory-contract.ts.
+#: alone posts a send and its delivery, releases a queued send and edits its
+#: notes, with the window's proof and the launch's app secret. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
 FACTORY_TRAY_PATH = "/api/v1/factory/library/tray"
 FACTORY_TRAY_NOTES_PATH = FACTORY_TRAY_PATH + "/notes"
 FACTORY_TRAY_NOTE_PATH = FACTORY_TRAY_NOTES_PATH + "/{note_id}"
@@ -169,6 +170,19 @@ FACTORY_TRAY_SENDS_PATH = FACTORY_TRAY_PATH + "/sends"
 FACTORY_TRAY_DELIVERY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/delivery"
 FACTORY_TRAY_RESOLVE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/resolve"
 FACTORY_TRAY_TAKE_BACK_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/take_back"
+FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
+FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
+
+#: Desktop main's record of a text send, the user's text from Chat or the
+#: coordinator's panel that waits in a hosted tab's queue, its mark that a
+#: box took back the words of a record that closed unsent, and its start
+#: read of every queued tray send and text send and of the closed text
+#: sends whose words no box took yet. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+FACTORY_SEND_RECORDS_PATH = "/api/v1/factory/send-records"
+FACTORY_SEND_RECORD_PATH = FACTORY_SEND_RECORDS_PATH + "/{record_id}"
+FACTORY_SEND_RECORD_TAKEN_PATH = FACTORY_SEND_RECORD_PATH + "/taken"
+FACTORY_QUEUED_SENDS_PATH = "/api/v1/factory/queued-sends"
 
 #: The longest message desktop main types into a Claude Code tab. A longer set
 #: types only the send id, and the writer reads the notes with ``tray_read``.
@@ -285,6 +299,7 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session.
 StartHarness = Literal["claude_code", "codex_engine", "codex_tab"]
+LaunchMode = Literal["own_login", "mindshub"]
 
 #: The harnesses desktop main runs in a hosted tab, which the spawn, exit,
 #: restore and relaunch routes take. Mirrored in cowork's
@@ -297,6 +312,16 @@ def start_launch_mode(*, harness: str) -> Literal["own_login"] | None:
     """The launch mode a Start's pick names on ``harness``: the user's own login on Claude Code. A Codex tab runs
     on the user's own Codex sign-in and a Codex engine session on MindsHub, and neither names a launch mode."""
     return "own_login" if harness == "claude_code" else None
+
+
+def supports_launch_mode(*, harness: str, mode: LaunchMode | None) -> bool:
+    """Only Claude picks a billing path. Codex names its path with the harness."""
+    return mode in ("own_login", "mindshub") if harness == "claude_code" else mode is None
+
+
+def waiting_for_served_model_records(*, mode: LaunchMode | None) -> bool:
+    """Factory can start this billing path once it records the release that served each request."""
+    return mode == "mindshub"
 
 
 #: Effort values supported by the hosted Claude Start box, mirrored in cowork src/shared/factory-contract.ts.
@@ -492,6 +517,14 @@ STOP_ALL_NOW_PATH = "/api/v1/factory/agents/stop-all"
 STOP_READY_PATH = "/api/v1/factory/agents/stop-ready"
 STOP_OBSERVATION_PATH = "/api/v1/factory/agents/stop-observation"
 STOP_SESSION_ID_MAX_CHARS = 255
+#: How a stop ends the agent: "now" sends the stop key at once, without a note, and "wrap_up" (Stop) lets the
+#: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
+#: src/shared/factory-contract.ts.
+StopHow = Literal["now", "wrap_up"]
+#: The fixed text Stop types into an agent once its running turn ends, and queues for a Code mode engine agent.
+#: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
+#: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
+WRAP_UP_TEXT = "Write your resume card, then stop."
 
 # --- Claude Code's agent list -------------------------------------------------
 #
@@ -652,6 +685,8 @@ GoRefusal = Literal[
     "go_used",
     # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's.
     "go_auto_own_login",
+    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings.
+    "go_auto_skips_asks",
     # 409: the go's pick is a harness or launch mode this build can't launch.
     "go_unsupported",
     "go_invalid_origin",
@@ -672,6 +707,7 @@ GoRefusal = Literal[
     # 409: one of the Project's extra folders is missing, can't be read, or
     # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
     "extra_folder_unavailable",
+    "mindshub_cost_records_pending",
     # 409: a skill above the built-in that holds one of the agent's names
     # can't go in the bundle: it is over the 8 MB limit per skill or can't be read.
     # ``ERROR_SKILL_HEADER``, ``ERROR_SKILL_LAYER_HEADER`` and, for a team
@@ -1034,8 +1070,10 @@ class GoCheckAnswer(BaseModel):
     #: None only for the coordinator, which runs for its Cowork project and on no work item.
     work_item_id: str | None
     harness: StartHarness
-    #: ``own_login`` on Claude Code, and None on Codex.
-    launch_mode: Literal["own_login"] | None
+    #: The approved Claude billing path. A Codex harness determines its own path.
+    launch_mode: LaunchMode | None
+    #: The project owning the Claude config directory, absent on older answers.
+    project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     model: str | None
     effort: str | None
     ultracode: bool
@@ -1249,6 +1287,7 @@ RelaunchRefusal = Literal[
     # 409: one of the Project's extra folders is missing, can't be read, or
     # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
     "extra_folder_unavailable",
+    "mindshub_cost_records_pending",
     # 409: the session's snapshot holds no bundle it can read back, and a
     # skill above the built-in that holds one of the agent's names can't go in
     # the one the relaunch resolves: it is over the 8 MB limit per skill or
@@ -1298,6 +1337,8 @@ class RelaunchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     intent: RelaunchIntent
+    #: A recovery click explicitly selects its payer and requires the window proof.
+    launch_mode: LaunchMode | None = None
     #: As ``GoCheckRequest`` takes them, for the new ``session.launching``.
     harness_version: HarnessVersionText | None
     telemetry: TelemetryChoice
@@ -1347,6 +1388,8 @@ class ClaudeRelaunchAnswer(_RelaunchAnswerFields):
     src/shared/factory-contract.ts."""
 
     harness: Literal["claude_code"]
+    launch_mode: LaunchMode = "own_login"
+    project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The session ``claude --resume <id>`` reopens.
     harness_session_id: SessionIdText
     effort: ClaudeStartEffort | None

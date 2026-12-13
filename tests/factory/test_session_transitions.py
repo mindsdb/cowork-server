@@ -100,6 +100,27 @@ def test_blocking_asks_wait_until_answered(ask_kind):
     assert agent.apply("ask.answered", "window", ask_id="a").state == "working"
 
 
+@pytest.mark.parametrize(("ended", "state", "line"), [
+    ({}, "idle", "idle"),
+    ({"background_tasks": {"count": 2}}, "waiting_outside", "background_tasks"),
+])
+def test_an_answer_after_the_turn_ended_under_its_ask_leaves_the_agent_between_turns(ended, state, line):
+    agent = Agent()
+    agent.working()
+    ask(agent, "sign_off", "mcp")
+    assert agent.apply("turn.ended", reason="stop", turn_index=0, **ended).state == "needs_you"
+    row = agent.apply("ask.answered", "window", ask_id="a")
+    assert (row.state, row.line_code, row.idle_under_ask) == (state, line, False)
+
+
+def test_an_answer_to_an_ask_opened_between_turns_leaves_the_agent_idle():
+    agent = Agent()
+    agent.working()
+    assert agent.apply("turn.ended", reason="stop", turn_index=0).state == "idle"
+    assert ask(agent, "question", "mcp").state == "needs_you"
+    assert agent.apply("ask.answered", "window", ask_id="a").state == "idle"
+
+
 @pytest.mark.parametrize(("ask_kind", "extra"), [
     *((kind, {}) for kind in sorted(NONBLOCKING_KINDS)),
     ("question", {"page_id": "page", "item_key": "item"}), ("plan_review", {"proposal": {"flow_agent": "build"}}),

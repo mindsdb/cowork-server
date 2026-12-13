@@ -22,7 +22,7 @@ from fastapi.routing import APIRoute
 
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
-from cowork.api.v1.permissions import LoopbackDesktopOnly, require
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.factory.contract import (
     EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
@@ -53,7 +53,8 @@ from cowork.factory.contract import (
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.stop_commands import (
-    NoSuchAgent, StaleObservation, StopBatch, StopObservation, StopRequest, observe_stop, request_stops,
+    WRAP_UP_UNSUPPORTED, InvalidObservation, NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation,
+    StopRequest, WrapUpUnsupported, observe_stop, request_stops,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
@@ -138,10 +139,10 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
-        "go_used, go_auto_own_login, go_unsupported, extra_folder_unavailable with the folder in "
-        "X-MindsHub-Error-Folder, skill_unavailable with the skill in X-MindsHub-Error-Skill, its layer in "
-        "X-MindsHub-Error-Skill-Layer and a team skill's source in X-MindsHub-Error-Skill-Source, or "
-        "team_sources_unreadable"
+        "go_used, go_auto_own_login, go_auto_skips_asks, go_unsupported, mindshub_cost_records_pending, "
+        "extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, skill_unavailable with the skill in "
+        "X-MindsHub-Error-Skill, its layer in X-MindsHub-Error-Skill-Layer and a team skill's source in "
+        "X-MindsHub-Error-Skill-Source, or team_sources_unreadable"
     )},
     503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
 })
@@ -293,7 +294,8 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
     409: {"description": (
         "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, not_startable_again, "
         "branch_not_held, conversation_unknown, extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, "
-        "skill_unavailable with the go check's skill headers, or team_sources_unreadable; nothing was written"
+        "mindshub_cost_records_pending, skill_unavailable with the go check's skill headers, or "
+        "team_sources_unreadable; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": (
@@ -301,10 +303,12 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
         "repaired; nothing was written"
     )},
 })
-def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, db_uri: RegistrationStore,
+def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, request: Request, db_uri: RegistrationStore,
                         launch_seq: LaunchSequence = None) -> RelaunchAnswer:
     """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
     tab's trust step, and answer how to start its process."""
+    if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
+        raise WindowProof.refusal(request=request)
     try:
         return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
     except RelaunchRefused as refusal:
@@ -317,17 +321,23 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, db_uri
         raise _extra_folder_unavailable(unavailable) from None
 
 
-@router.post(factory_route(STOP_NOW_PATH))
+@router.post(factory_route(STOP_NOW_PATH), responses={
+    422: {"description": "WRAP_UP_UNSUPPORTED: a Stop (how wrap_up) for an Anton agent, which takes only Stop now"},
+})
 def stop_agent(body: StopRequest, db_uri: RegistrationStore) -> StopBatch:
     try:
         return request_stops(db_uri=db_uri, owner=_owner(), request=body)
     except NoSuchAgent:
         raise HTTPException(status_code=404, detail="unknown_agent") from None
+    except WrapUpUnsupported:
+        raise HTTPException(status_code=422, detail=WRAP_UP_UNSUPPORTED) from None
 
 
 @router.post(factory_route(STOP_ALL_NOW_PATH))
-def stop_all_agents(db_uri: RegistrationStore) -> StopBatch:
-    return request_stops(db_uri=db_uri, owner=_owner())
+def stop_all_agents(db_uri: RegistrationStore, body: StopAllRequest | None = None) -> StopBatch:
+    """Stop all. An empty body is Stop now's stop-everyone-now call; ``{"how": "wrap_up"}`` is the dialog's main
+    button, which has every listed agent write its note, then stop, and stops an Anton agent now."""
+    return request_stops(db_uri=db_uri, owner=_owner(), how=body.how if body is not None else "now")
 
 
 @router.post(factory_route(STOP_READY_PATH))
@@ -343,4 +353,6 @@ def agent_stop_observed(body: StopObservation, db_uri: RegistrationStore) -> Res
         raise HTTPException(status_code=404, detail="unknown_agent") from None
     except StaleObservation:
         raise HTTPException(status_code=409, detail="stop_attempt_changed") from None
+    except InvalidObservation:
+        raise HTTPException(status_code=422, detail="invalid_argument") from None
     return Response(status_code=204)

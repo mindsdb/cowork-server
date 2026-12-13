@@ -357,6 +357,12 @@ class QueuedInstruction(BaseModel):
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
     created_at: datetime = Field(default_factory=utc_now)
 
+    @property
+    def wrap_up_attempt_id(self) -> str | None:
+        """The Factory Stop attempt whose wrap-up text this is, which only Factory queues
+        (``cowork.factory.engine_wrap_up``)."""
+        return self.factory_input.wrap_up_attempt_id if self.factory_input is not None else None
+
 
 class TaskWorkspace(BaseModel):
     folder_id: str

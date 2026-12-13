@@ -223,7 +223,7 @@ async def start_hook_listener(api: FastAPI) -> HookListener | WindowsMcpListener
     from cowork.factory.hooks import create_hook_app
 
     home = cowork_home()
-    app = create_hook_app(db_uri=get_app_settings().database.uri)
+    app = create_hook_app(db_uri=get_app_settings().database.uri, account_home=home)
     if sys.platform == "win32":
         listener = WindowsMcpListener(app)
     else:

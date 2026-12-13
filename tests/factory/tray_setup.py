@@ -12,7 +12,9 @@ from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.contract import (
     FACTORY_SIGNED_IN_HEADER,
+    HostedTabExit,
     FACTORY_TRAY_NOTES_PATH,
+    FACTORY_TRAY_RELEASE_PATH,
     FACTORY_TRAY_SEND_PATH,
     FACTORY_TRAY_SENDS_PATH,
     HostedTabSpawned,
@@ -20,8 +22,9 @@ from cowork.factory.contract import (
 from cowork.factory.event_stream import append_event
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
-from cowork.factory.hosted_tabs import record_spawned
+from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
+from cowork.factory.records import launch_pick
 from cowork.factory.session_state import BlockingAsk, SessionProjection
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests._launch_handoff import PROOF, SECRET
@@ -92,6 +95,22 @@ def ready_writer(*, db_uri: str, state: str = "idle", harness: str = "claude_cod
     return seq
 
 
+def recorded_writer(*, db_uri: str) -> int:
+    """Launch the writer with its start's picks, so it has a session record, with its tab and an idle row;
+    the launch's seq."""
+    pick = events.HarnessPick(harness="claude_code", model="opus", mode="manual", launch_mode="own_login")
+    seq = append_event(db_uri=db_uri, event=events.SessionLaunching(
+        user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", session_id=WRITER, harness="claude_code",
+        source="launcher", data=events.SessionLaunchingData(
+            name=WRITER_NAME, mode="manual", flow_agent="build", launch_mode="own_login",
+            launch=launch_pick(launched=pick), started_by="user",
+        ),
+    )).row.seq
+    spawn(db_uri=db_uri, expected_seq=seq)
+    set_state(db_uri=db_uri, state="idle")
+    return seq
+
+
 def hook_capability(*, db_uri: str, seq: int, session_id: str = WRITER) -> CapabilityRecord:
     return CapabilityRecord(purpose="hooks", session_id=session_id, scope=SessionScope(
         db_uri=db_uri, user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", harness="claude_code",
@@ -116,6 +135,24 @@ def hook(
         payload=HOOK_INPUT.validate_python({"session_id": "conversation", "hook_event_name": kind, **fields}),
         received_clock=None if answered_after is None else perf_counter() - answered_after,
     ), permissions=_permissions(db_uri=capability.scope.db_uri))
+
+
+def exit_writer(*, db_uri: str, seq: int, exit_code: int | None) -> None:
+    """The writer's Claude Code process, whose start its hooks reported, ends
+    on its own with ``exit_code``, Cowork still running: 0 is the agent's end,
+    and any other code, or none, leaves it Failed with Resume offered."""
+    hook(capability=hook_capability(db_uri=db_uri, seq=seq), kind="SessionStart", source="startup")
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=False, pid=4242, exit_code=exit_code))
+
+
+def exit_before_any_hook(*, db_uri: str) -> None:
+    """The writer's starting Claude Code process, as on its latest launch,
+    exits 0 before any hook, as after a declined trust prompt: the writer is
+    Failed and offers Open terminal, not Resume."""
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=False, pid=4242, exit_code=0))
+    with read_transaction(db_uri=db_uri) as session:
+        projection = SessionProjection.model_validate(session.get(FactorySessionRow, WRITER).projection)
+    assert (projection.state, projection.action_code) == ("failed", "open_terminal")
 
 
 def note_body(*, page_id: str, quote: str = "The clock drifts.", note: str | None = "Why only on Mondays?",
@@ -147,6 +184,17 @@ def send(
     if screen_turn is not None:
         body["screen"] = {"session_id": screen_session, "turn": screen_turn}
     return client.post(FACTORY_TRAY_SEND_PATH, json=body, headers=headers)
+
+
+def release(
+    *, client, send_id: str, send_now: bool = False, screen_turn: str | None = None, screen_session: str = WRITER,
+    headers=MAIN,
+):
+    """Desktop main's check of a queued send just before it would type it."""
+    body: dict = {"send_now": send_now}
+    if screen_turn is not None:
+        body["screen"] = {"session_id": screen_session, "turn": screen_turn}
+    return client.post(FACTORY_TRAY_RELEASE_PATH.replace("{send_id}", send_id), json=body, headers=headers)
 
 
 def written(*, entered_at: datetime | None = None) -> dict:

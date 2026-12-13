@@ -24,6 +24,7 @@ from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, Wor
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 TITLE = "Add retries to the upload client"
+ITEM_ID = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
 HARNESSES: tuple[FrameHarness, ...] = get_args(FrameHarness)
 #: A frame names a tool in backticks, and names it only when the sidecar serves it to the agent on its harness.
 TOOL_NAME = re.compile(r"`([a-z_]+)`")
@@ -59,7 +60,7 @@ STOP_LINE = re.compile(r"^- (?P<name>.+?) \((?P<step>[a-z_]+)\): ")
 
 def work_item(*, kind: WorkKind | None, title: str = TITLE) -> WorkItem:
     return WorkItem(
-        id="wi_12", number=12, title=title, project_id="project_1", owner_user_id="user_1", work_kind=kind,
+        id=ITEM_ID, title=title, project_id="project_1", owner_user_id="user_1", work_kind=kind,
         created_at=NOW, updated_at=NOW,
     )
 
@@ -85,12 +86,13 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
     slug = AGENT_SKILLS[flow_agent]
     skill = f"cowork-factory:{slug}" if harness == "claude_code" else slug
     assert frame.splitlines()[0] == (
-        f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item 12 ({kind_text}), \"{TITLE}\". Your job skill is {skill}."
+        f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item 3f9a1c2e ({kind_text}), \"{TITLE}\". "
+        f"Your job skill is {skill}."
     )
-    # The item's id, which work_item_get takes, comes once, on the line that says what to read.
-    assert frame.count("wi_12") == 1
+    # The item's full id, which work_item_get takes, comes once, on the line that says what to read.
+    assert frame.count(ITEM_ID) == 1
     assert frame.splitlines()[1].startswith(
-        "Read the work item, its description and its gates with `work_item_get` for wi_12 first.")
+        f"Read the work item, its description and its gates with `work_item_get` for {ITEM_ID} first.")
 
 
 SIGN_OFF = ("Your sign-off", "sign_off")
@@ -223,8 +225,8 @@ def test_coordinator_and_missing_item_get_no_frame(harness):
 def test_build_part_gets_a_child_frame_with_no_stops(harness):
     frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
 
-    assert frame.splitlines()[0].startswith(f"You are part \"api\" of Build on work item 12 (feature), \"{TITLE}\".")
-    assert "Read it with `work_item_get` for wi_12." in frame
+    assert frame.splitlines()[0].startswith(f"You are part \"api\" of Build on work item 3f9a1c2e (feature), \"{TITLE}\".")
+    assert f"Read it with `work_item_get` for {ITEM_ID}." in frame
     assert "You have no stops and no hand-off: the parent Build owns" in frame
     assert "message the parent Build with `mail_send`" in frame
     assert "Reach other agents only with `mail_send`, never SendMessage." in frame
@@ -256,7 +258,7 @@ def test_the_hand_off_says_what_its_summary_carries(flow_agent, kind, harness):
 
     assert f"The summary carries {HAND_OFF_CARRIES[flow_agent]}." in frame
     # The frame names the resume card only where the sidecar serves its tool, and then says what it holds.
-    served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id="wi_12")
+    served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=ITEM_ID)
     assert ("`resume_card_write`" in frame) == ("resume_card_write" in served)
     if "resume_card_write" in served:
         assert "naming what you checked, the latest page or commit and what remains" in frame

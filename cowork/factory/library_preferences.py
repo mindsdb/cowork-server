@@ -9,6 +9,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.library_contracts import LibraryPreferences
 from cowork.factory.library_routes import library_owner
 from cowork.factory.models import LibraryViewRow, LibraryWorkItemFilterRow
+from cowork.factory.work_items import owned_work_item_id
 from cowork.factory.write_path import read_transaction, write_transaction
 
 router = APIRouter(prefix="/library/preferences")
@@ -47,14 +48,20 @@ def save_library_preferences(*, project_id: ProjectId, patch: LibraryPreferences
                     view.kind_tab = patch.kind_tab
         if "work_item_id" in fields:
             selection = session.get(LibraryWorkItemFilterRow, (owner, project_id))
-            if patch.work_item_id is None:
+            # A filter is kept only on one of the owner's work items in this
+            # project, so a window restored with an ID the store no longer
+            # holds clears the filter rather than saving that ID back.
+            work_item_id = None if patch.work_item_id is None else owned_work_item_id(
+                session=session, owner_user_id=owner, work_item_id=patch.work_item_id, project_id=project_id,
+            )
+            if work_item_id is None:
                 if selection:
                     session.delete(selection)
             elif selection:
-                selection.work_item_id = patch.work_item_id
+                selection.work_item_id = work_item_id
             else:
                 session.add(LibraryWorkItemFilterRow(
-                    owner_user_id=owner, project_id=project_id, work_item_id=patch.work_item_id,
+                    owner_user_id=owner, project_id=project_id, work_item_id=work_item_id,
                 ))
         session.flush()
         return _saved(session=session, owner=owner, project_id=project_id)
