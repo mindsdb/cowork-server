@@ -69,12 +69,6 @@ def test_check_environment_inherits_only_selected_platform_variables(tmp_path: P
     assert environment["UV_CACHE_DIR"] == str(tmp_path / "cache" / "uv")
 
 
-def test_check_environment_names_the_windows_account() -> None:
-    # Codex gives its Windows sandbox setup marker to the account in USERNAME.
-    # Without it the person cannot read the marker, and setup repeats.
-    assert check_environment({"USERNAME": "person"})["USERNAME"] == "person"
-
-
 def test_check_environment_keeps_proxies_only_without_credentials() -> None:
     environment = check_environment({
         "HTTPS_PROXY": "http://proxy.corp:3128",
@@ -837,6 +831,31 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     home = manager.root / "check-sandbox"
     assert homes == [home, home]
     assert home.is_dir()
+
+
+def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.coding import check_sandbox
+
+    # Codex gives its Windows sandbox setup marker to the account in USERNAME.
+    # Without it the person cannot read the marker, and setup repeats.
+    repo = repository(tmp_path / "repo")
+    git(repo, "config", "filter.normalize.clean", "cat")
+    manager = WorkspaceManager(tmp_path / "coding")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
+    monkeypatch.setenv("USERNAME", "person")
+    real_run = subprocess.run
+    accounts = []
+
+    def record(argv, **kwargs):
+        if argv[:2] == ["codex", "sandbox"]:
+            accounts.append(kwargs["env"].get("USERNAME"))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    manager.git.run(repo, "status")
+    assert accounts == ["person"]
 
 
 def stateful_filter_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
