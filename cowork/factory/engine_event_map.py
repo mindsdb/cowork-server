@@ -26,6 +26,8 @@ class EngineData(BaseModel):
     command: Literal["compact"] | None = None
     #: A finished command item's shell text (``engine_capture.SHELL_COMMAND_FIELD``).
     shell_command: str | None = Field(default=None, alias=SHELL_COMMAND_FIELD)
+    #: The folder a command item ran in, which capture keeps beside its shell text.
+    cwd: str | None = None
     #: On the contextCompaction item of a /compact's turn. Codex's own compaction has none.
     trigger: Literal["manual", "auto"] | None = None
     #: On the "Agent started" of a turn Code ran on a Stop's wrap-up text (``cowork.factory.engine_wrap_up``).
@@ -92,6 +94,12 @@ def _settings(*, raw: CodingEvent, envelope: Envelope) -> Iterator[events.Factor
         ))
 
 
+def _from_an_ended_turn(*, raw: CodingEvent, cursor: EngineAdapterCursor) -> bool:
+    """Whether ``raw`` names a turn other than the open one, once Factory has observed a turn boundary. A trimmed
+    legacy log may hold an event but no start to match it to."""
+    return bool(raw.turn_id) and cursor.turn_index > 0 and (not cursor.turn_open or raw.turn_id != cursor.turn_id)
+
+
 def project_engine_event(
     *, task: CodingSession, launch: FactoryEventRow, cursor: EngineAdapterCursor, raw: CodingEvent, gap: bool,
 ) -> Iterator[events.FactoryEvent]:
@@ -119,8 +127,7 @@ def project_engine_event(
         if raw.title == "Follow-up not delivered" or raw.data.get("willRetry") is True:
             return
         # A tagged error can be stale once Factory has observed a turn boundary.
-        # A trimmed legacy log may contain an error but no start to match it to.
-        if raw.turn_id and cursor.turn_index and (not cursor.turn_open or raw.turn_id != cursor.turn_id):
+        if _from_an_ended_turn(raw=raw, cursor=cursor):
             return
         yield events.Failed(**envelope, at=raw.timestamp, data=events.FailedData(reason="engine_error"))
         if raw.title == "Coding agent failed" and cursor.turn_open:
@@ -143,8 +150,11 @@ def project_engine_event(
         name = "command" if raw.type == EventType.command else (data.tool or data.name or data.type or "tool")
         success = raw.phase == "completed" and data.exit_code in {0, None} and data.status not in {"failed", "error", "declined"}
         shown = {"command": shown_command(data.shell_command)} if data.shell_command is not None else None
+        # An item that finishes after its turn ended is late, as a hook's call after its turn's end is
+        # (``events.ran_late``), so a fact can't cite it.
         yield events.ToolUsed(**envelope, at=raw.timestamp, data=events.ToolUsedData(
             tool_name=name, tool_use_id=raw.item_id, success=success, input=shown, exit_code=data.exit_code,
+            cwd=data.cwd, after_turn_end=_from_an_ended_turn(raw=raw, cursor=cursor),
         ))
         return
     if raw.type == EventType.child_work:

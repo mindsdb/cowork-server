@@ -14,10 +14,11 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.memory_change_asks import change_slot_key
 from cowork.factory.memory_versions import (
-    _conflict, _disk_hash, _head, _publish, _slot_differs, _slot_disk, _slot_text, _store, _version, unversionable,
+    _conflict, _disk_hash, _head, _publish, _slot_differs, _slot_disk, _slot_text, _store, _version, superseded,
+    unversionable,
 )
 from cowork.factory.models import AskRow, MemorySlotVersion, PageBlobRow
-from cowork.factory.watched_files import MANAGED_PROJECT_KEY, STANDARDS_KEY
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY
 from cowork.factory.write_path import startup_sessions, write_transaction
 from cowork.models.project import Project
 
@@ -109,7 +110,7 @@ def recover_memory_change_asks(*, db_uri: str, include_legacy: bool = False) -> 
                 if head and head.version == revision and head.summary in (None, _DEFERRED, REMOVED_DEFERRED):
                     if head.summary is None:
                         prior = writer.get_one(MemorySlotVersion, (key, slot, revision - 1))
-                        if prior.summary and prior.summary.startswith("Superseded decision for "):
+                        if superseded(prior):
                             # Only a card already reviewing these bytes survives the compensation.
                             rebind_compensated_change(session=writer, owner=owner, recovered=head)
                             continue

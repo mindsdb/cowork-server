@@ -108,15 +108,16 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
         response, success = payload.error, False
     return tool_used_data(
         tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
-        response=response, success=success, from_agent=payload.agent_id is not None,
+        response=response, success=success, from_agent=payload.agent_id is not None, cwd=payload.cwd,
     )
 
 
 def tool_used_data(
     *, tool_name: str, tool_use_id: str, tool_input: dict[str, JsonValue], response: JsonValue, success: bool,
-    from_agent: bool,
+    from_agent: bool, cwd: str | None = None,
 ) -> events.ToolUsedData:
-    """Project a hosted tab's tool observation before either side of the call enters the journal."""
+    """Project a hosted tab's tool observation before either side of the call enters the journal. ``cwd`` is the
+    folder the hook input names, which the evidence check compares runs by."""
     # The background mark reads the arguments as the agent sent them, before any redaction below.
     background = tool_input.get("run_in_background") is True or (
         isinstance(response, dict) and bool(response.get("backgroundTaskId")))
@@ -137,12 +138,14 @@ def tool_used_data(
             output = response
         else:
             output = json.dumps(sanitize(response), ensure_ascii=False)
-    # The stored output keeps only its first 8 KiB, so the background and interrupted marks are read from the
-    # whole response.
+    # The stored output keeps only its first 8 KiB, so the background, interrupted and exit marks are read from
+    # the whole response.
     interrupted = isinstance(response, dict) and response.get("interrupted") is True
+    # Claude Code reads exit 1 of test, [, grep, diff and git diff as no error, and says so only in the response.
+    nonzero_exit = isinstance(response, dict) and bool(response.get("returnCodeInterpretation"))
     return events.ToolUsedData(
         tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=from_agent, background=background, interrupted=interrupted,
+        from_agent=from_agent, background=background, interrupted=interrupted, nonzero_exit=nonzero_exit, cwd=cwd,
     )
 
 

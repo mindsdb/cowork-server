@@ -63,8 +63,8 @@ def _scope(key: str) -> MemoryChangeScope:
 
 def change_slot_key(*, row: AskRow) -> str:
     """The slot-version key of the tier a memory change card reviews."""
-    change = row.memory_change
-    return memory_slot_key(scope=change["scope"], project_id=row.project_id, repo=change.get("repo"))
+    change = MemoryChange.model_validate(row.memory_change)
+    return memory_slot_key(scope=change.scope, project_id=row.project_id, repo=change.repo)
 
 
 def open_slot_card(*, session: Session, owner: str | None, slot: str, key: str) -> AskRow | None:

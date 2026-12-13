@@ -1,6 +1,7 @@
 """Repository memory tiers: the facts agents learned about one repository, shared by every Cowork project."""
 
 import errno
+import logging
 import re
 from pathlib import Path
 from typing import NamedTuple
@@ -8,16 +9,17 @@ from typing import NamedTuple
 from sqlmodel import Session
 
 from cowork.coding.git_transport import is_local_git_source
-from cowork.coding.project_models import remote_host
+from cowork.coding.project_models import RepositoryResource, remote_host
 from cowork.common.paths import dir_scandir, opened_subdir_nofollow
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.watched_files import REPOSITORY_KEY_PREFIX
-from cowork.factory.work_item_repositories import WorkItemProjectNotFound, project_repository_resources
-from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.harnesses.memory.store import REPOSITORY_TIERS_DIRNAME, GlobalMemoryStore, RepositoryMemoryStore
 
+logger = logging.getLogger(__name__)
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+#: A forge's www host names the same repositories as its bare host, as ``repository_identity`` reads it.
+_BARE_HOSTS = {"www.github.com": "github.com", "www.gitlab.com": "gitlab.com", "www.bitbucket.org": "bitbucket.org"}
 _SEGMENT = re.compile(r"[a-z0-9_.-]+")
 #: A host and a GitLab project under its deepest subgroups fit well within this.
 _MAX_PARTS = 24
@@ -57,7 +59,8 @@ def repository_parts(*, path: str) -> tuple[str, ...] | None:
 
 def repository_key(*, host: str, repo: str) -> str | None:
     """``repo:<host>/<path>`` for a work item's ``owner/path`` on ``host``, or None when it names no tier."""
-    parts = repository_parts(path=f"{host}/{repo.strip('/').removesuffix('.git')}")
+    host = host.lower()
+    parts = repository_parts(path=f"{_BARE_HOSTS.get(host, host)}/{repo.strip('/').lower().removesuffix('.git')}")
     return REPOSITORY_KEY_PREFIX + "/".join(parts) if parts else None
 
 
@@ -91,6 +94,10 @@ def _child_folders(*, root: Path, parts: tuple[str, ...]) -> tuple[list[str], bo
         # A missing folder, or a link planted where a folder should be, holds no tier.
         if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
             return None
+        # A folder this account can't read, such as one another user owns, hides only itself.
+        if error.errno in (errno.EACCES, errno.EPERM):
+            logger.warning("Skipping an unreadable repository memory folder", extra={"folder": "/".join(parts)})
+            return None
         raise
     return [name for name, folder, _ in listed if folder], any(name == "lessons.md" and file for name, _, file in listed)
 
@@ -114,40 +121,56 @@ def repository_tier_keys(*, root: Path | None = None) -> list[str]:
     return sorted(keys)
 
 
+def resource_tier(*, resource: RepositoryResource | None, repo: str) -> RepositoryTier | None:
+    """The tier of a work item's ``owner/path`` on the host of the Project's ``resource``. None when the Project no
+    longer holds the repository, when it has no remote, when its path can't name a folder, or when the Project's
+    remote now names another path, so an edited remote never joins the work item's path to a new host."""
+    if resource is None or not resource.source_url or is_local_git_source(resource.source_url):
+        return None
+    host = remote_host(source_url=resource.source_url)
+    key = repository_key(host=host, repo=repo)
+    if key is None or key != repository_key(host=host, repo=resource.repository or ""):
+        return None
+    return tier_of(key=key)
+
+
 def work_item_repository_tiers(
     *, session: Session, owner_user_id: str, project_id: str, work_item_id: str | None,
 ) -> list[RepositoryTier]:
-    """The tiers of the work item's repositories, in the work item's order.
+    """The tiers each repository's ``tier_key`` names, in the work item's order, so memory reads and writes use
+    the key the work item's record shows."""
+    # work_items imports this module to build each tier_key, so this import waits for the call.
+    from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 
-    Each host comes from the Project's repository resource. A repository the
-    Project no longer holds, or one with no remote, has no tier.
-    """
     if not work_item_id:
         return []
     try:
         item = get_work_item_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
-        if item.project_id != project_id:
-            return []
-        resources = project_repository_resources(session=session, project_id=project_id)
-    except (WorkItemNotFound, WorkItemProjectNotFound):
+    except WorkItemNotFound:
+        return []
+    if item.project_id != project_id:
         return []
     tiers: dict[str, RepositoryTier] = {}
     for selected in item.repositories:
-        resource = resources.get(selected.resource_id)
-        if resource is None or not resource.source_url or is_local_git_source(resource.source_url):
-            continue
-        key = repository_key(host=remote_host(source_url=resource.source_url), repo=selected.repo)
-        if key is not None and (tier := tier_of(key=key)) is not None:
-            tiers.setdefault(key, tier)
+        tier = tier_of(key=REPOSITORY_KEY_PREFIX + selected.tier_key) if selected.tier_key is not None else None
+        if tier is not None:
+            tiers.setdefault(tier.key, tier)
     return list(tiers.values())
 
 
 def fact_count(*, tier: RepositoryTier) -> int:
-    """The facts the tier's ``lessons.md`` holds, as the launch memory adapter reads the file."""
-    from anton.core.memory.hippocampus import _lesson_lines
+    """The facts the tier's ``lessons.md`` holds, as the launch memory adapter reads the file, each counted once as
+    Memories lists it. A file that isn't UTF-8 counts none, as the adapter skips such a slot."""
+    # memory_versions and repository_facts import launch_memory, which imports this module.
+    from cowork.factory.memory_versions import entry_texts
+    from cowork.factory.repository_facts import fact_id
 
-    content = repository_store(key=tier.key).read(MemorySlot.LESSONS)
-    return sum(1 for _, entry in _lesson_lines(content) if entry is not None)
+    try:
+        content = repository_store(key=tier.key).read(MemorySlot.LESSONS)
+    except UnicodeDecodeError:
+        logger.warning("Skipping repository facts with invalid UTF-8", extra={"key": tier.key})
+        return 0
+    return len({fact_id(text) for text in entry_texts(markdown=content, slot=MemorySlot.LESSONS.value)})
 
 
 def repository_facts_line(*, tiers: list[RepositoryTier]) -> str:
@@ -155,24 +178,27 @@ def repository_facts_line(*, tiers: list[RepositoryTier]) -> str:
     if not tiers:
         return ""
     counts = ", ".join(f"{tier.repo} ({fact_count(tier=tier)})" for tier in tiers)
-    return (f'Repository facts: {counts}. Read them with memory_read (scope "repository", repo as listed here) before '
-            "you run checks.")
+    # The line names no time to read them: each agent's skill does, and a Review reads them after its findings.
+    return f'Repository facts: {counts}. memory_read reads them (scope "repository", repo as listed here).'
 
 
 def matching_tier(*, tiers: list[RepositoryTier], repo: str | None) -> RepositoryTier | None:
-    """The tier ``repo`` names, as ``owner/path`` or ``host/owner/path``, case-insensitively. With no ``repo``,
-    the work item's only tier."""
+    """The tier ``repo`` names, case-insensitively: first the name memory.md and the hint give it (``repo``) or
+    its ``host/owner/path``, then a host-less ``owner/path`` that only one tier has. With no ``repo``, the work
+    item's only tier."""
     if repo is None:
         return tiers[0] if len(tiers) == 1 else None
-    wanted = repo.strip().strip("/").removesuffix(".git").lower()
+    wanted = repo.strip().strip("/").lower().removesuffix(".git")
     for tier in tiers:
-        if wanted in (tier.path, tier.path.split("/", 1)[1]):
+        if wanted in (tier.repo, tier.path):
             return tier
-    return None
+    # Two tiers on hosts other than GitHub can share a host-less path, which then names neither.
+    hostless = [tier for tier in tiers if tier.path.split("/", 1)[1] == wanted]
+    return hostless[0] if len(hostless) == 1 else None
 
 
 def repository_hint(*, tiers: list[RepositoryTier]) -> str:
     """What an agent can name as ``repo`` instead, for an ``invalid_argument`` refusal."""
     if not tiers:
-        return "your work item has no repository with a remote, so it has no repository facts"
+        return "your work item has no repository whose remote can name a facts folder, so it has no repository facts"
     return "name one of your work item's repositories as repo: " + ", ".join(tier.repo for tier in tiers)

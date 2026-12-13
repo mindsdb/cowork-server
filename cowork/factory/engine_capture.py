@@ -16,6 +16,7 @@ from cowork.coding.contracts import (
     CodingEvent,
     EventType,
 )
+from cowork.factory.shell_commands import kept_command
 
 _STATE_TITLES = {
     "Starting agent", "Agent started", "Task interrupted", "Task stopped", STOPPING_TASK,
@@ -134,11 +135,16 @@ def _compact(raw: CodingEvent) -> CodingEvent | None:
         data = {k: raw.data[k] for k in _ITEM_FIELDS if k in raw.data}
         # Code marks the "Agent started" of a /compact's turn. A command item's
         # own "command" is its shell text, so only a session event keeps it
-        # there; a finished command keeps its text under its own key.
+        # there; a finished command keeps its text under its own key, hidden
+        # before it reaches a trimmed log's segment when it carries a
+        # credential, and the folder it ran in.
         if raw.type == EventType.session and raw.data.get("command") == "compact":
             data["command"] = "compact"
-        elif raw.type == EventType.command and isinstance(raw.data.get("command"), str):
-            data[SHELL_COMMAND_FIELD] = raw.data["command"]
+        elif raw.type == EventType.command:
+            if isinstance(raw.data.get("command"), str):
+                data[SHELL_COMMAND_FIELD] = kept_command(raw.data["command"])
+            if isinstance(raw.data.get("cwd"), str):
+                data["cwd"] = raw.data["cwd"]
     else:
         return None
     return raw.model_copy(update={"data": data, "text": "", "title": title})

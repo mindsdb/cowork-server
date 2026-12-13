@@ -78,6 +78,10 @@ PrefillSource = Literal["kind_of_work_table", "project_default", "user_default",
 #: What opened a conversation: the session's start, or a ``/clear``, ``/resume`` or fork.
 ConversationOpener = Literal["startup", "clear", "resume", "fork"]
 
+#: What a memory proposal rests on: a quote the user typed, a lesson Anton
+#: learned, or, for a repository fact, a command the agent ran.
+MemoryOrigin = Literal["quoted", "learned_by_anton", "command"]
+
 #: A harness's permission mode name, such as Claude Code's ``acceptEdits`` or
 #: Code mode's ``read_only``: a letter, then up to 39 more letters, underscores
 #: or hyphens. The Agents row's reducer (``cowork.factory.session_state.reduce_session``)
@@ -261,6 +265,9 @@ ENGINE_INTERRUPTION_REASONS = ("interrupt", "interrupted")
 #: The harnesses whose own stream reports their turns, by that stream's event
 #: source. Their turn ends name a Stop, a failure and an interruption apart.
 STREAM_SOURCES: Mapping[str, EventSource] = MappingProxyType({"codex_engine": "engine", "anton": "anton_stream"})
+#: The source of the events each harness that proposes memory writes for its
+#: own turns and tool calls: Claude Code's hooks and the Codex engine's stream.
+NATIVE_SOURCES: Mapping[str, EventSource] = MappingProxyType({"claude_code": "hook", "codex_engine": "engine"})
 
 
 class TurnEndedData(EventData):
@@ -336,7 +343,8 @@ class ToolUsedData(EventData):
     after_process_exit: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The hook reported a tool from an earlier conversation after a clear, resume, or fork.
     after_conversation_end: bool = Field(default=False, exclude_if=lambda value: not value)
-    #: The reported prompt no longer owns the current turn.
+    #: The reported prompt no longer owns the current turn, or a Codex engine
+    #: item finished after the turn it names ended.
     after_turn_end: bool = Field(default=False, exclude_if=lambda value: not value)
     #: A subagent's or a teammate's tool step, whose hook names its agent. It
     #: folds no queued prompt into the writer's turn (``tray_turns``).
@@ -349,14 +357,31 @@ class ToolUsedData(EventData):
     output: str | None = None
     #: A Codex engine command's exit code, when the engine reported one.
     exit_code: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The folder the call ran in, as the harness reports it: the Codex
+    #: engine command's ``cwd``, or the ``cwd`` of Claude Code's hook input.
+    cwd: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A Claude Code Bash call that went on in the background: run that way, or
     #: moved there while it ran. Its output is not the finished command's.
     background: bool = Field(default=False, exclude_if=lambda value: not value)
     #: A Claude Code Bash call whose response says it was interrupted before it finished.
     interrupted: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: A Claude Code Bash call that exited 1 where Claude Code reads exit 1 as
+    #: no error, as for test, [, grep, diff and git diff: it reports the call
+    #: as a success whose response carries ``returnCodeInterpretation``.
+    nonzero_exit: bool = Field(default=False, exclude_if=lambda value: not value)
     #: An Anton ``ask_user`` call the person answered by typing: the typed
     #: answer's length in characters. The answer's text is never stored.
     answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+
+
+def ran_late(data: ToolUsedData) -> bool:
+    """Whether a hook reported the call after its process exited, its conversation ended or its turn ended, or a
+    Codex engine command finished after its turn ended.
+
+    The Agents row (``session_state.reduce_session``), the measurement clock (``measurement_timing.observe_event``)
+    and a fact's cited run (``repository_facts``) each ask this helper, so a new late flag belongs here alone.
+    """
+    return data.after_process_exit or data.after_conversation_end or data.after_turn_end
 
 
 class AskUpdatedData(EventData):
@@ -542,7 +567,7 @@ class MemoryProposedData(EventData):
     #: ``pending``, ``saved``, ``duplicate`` or the refusal's code.
     result: str
     quote_passed: bool
-    origin: Literal["quoted", "learned_by_anton"] = "quoted"
+    origin: MemoryOrigin = "quoted"
     ask_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     slot: str
     scope: str
@@ -552,7 +577,7 @@ class MemoryProposedData(EventData):
 class RuleDecisionData(EventData):
     ask_id: str
     index: int = Field(ge=0)
-    origin: Literal["quoted", "learned_by_anton"]
+    origin: MemoryOrigin
     decision: Literal["save", "edit", "drop", "undo"]
     waited_seconds: float = Field(ge=0)
 

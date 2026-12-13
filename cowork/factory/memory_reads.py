@@ -1,5 +1,6 @@
 """Read a memory slot for an authenticated Factory session."""
 
+import io
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -19,18 +20,24 @@ from cowork.harnesses.memory.store import PROJECT_SLOTS
 
 #: A repository read stops at whichever of these it reaches first, and says so with ``truncated``.
 REPOSITORY_READ_LINES = 200
-REPOSITORY_READ_BYTES = 25 * 1024
+REPOSITORY_READ_BYTES = 25_000
+
 
 class MemoryReadInput(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     scope: Literal["global", "project", "managed", "repository"] = Field(
-        description="global: yours. project: your Cowork project's. managed: your organization's. "
-                    "repository: the facts agents learned about one of your work item's repositories.")
-    slot: MemorySlot | None = Field(default=None, description="Required, except for repository, which reads lessons.")
+        description="Read your own memory, your Cowork project's memory, your organization's managed memory, or "
+                    "the facts agents learned about one of your work item's repositories."
+    )
+    slot: MemorySlot | None = Field(default=None, description=(
+        "Project memory has rules and lessons. Global and managed memory also have a profile. A repository read "
+        "reads its lessons and may leave slot out."
+    ))
     repo: str | None = Field(default=None, min_length=1, max_length=512, description=(
         "Repository scope only: one of your work item's repositories, as owner/path or host/owner/path. Optional "
-        "when the work item has one repository."))
+        "when the work item has one repository."
+    ))
 
     @model_validator(mode="after")
     def _scope_fields(self) -> Self:
@@ -43,24 +50,32 @@ class MemoryReadInput(BaseModel):
 
 
 def _capped(markdown: str) -> tuple[str, bool]:
-    lines = markdown.splitlines(keepends=True)
+    """The whole lines of ``markdown`` within the read cap, and whether the cap cut anything. A line ends at "\n"
+    alone, as the file counts lines, and a first line past the byte cap keeps the whole characters that fit."""
     kept: list[str] = []
     size = 0
-    for line in lines[:REPOSITORY_READ_LINES]:
+    for line in io.StringIO(markdown, newline="\n").readlines()[:REPOSITORY_READ_LINES]:
         size += len(line.encode("utf-8"))
         if size > REPOSITORY_READ_BYTES:
+            if not kept:
+                # A cut through a character leaves a partial UTF-8 sequence at the end, which the decode drops.
+                kept.append(line.encode("utf-8")[:REPOSITORY_READ_BYTES].decode("utf-8", errors="ignore"))
             break
         kept.append(line)
-    return "".join(kept), len(kept) < len(lines)
+    capped = "".join(kept)
+    return capped, capped != markdown
 
 
 def read_memory(*, scope: SessionScope, args: MemoryReadInput) -> dict:
     """``{markdown, version}``: the slot's text and its newest recorded version, or null when Cowork recorded none.
+    A repository read stops at the read cap and then adds ``truncated``.
 
     Memory mode Off still reads; only memory switched off refuses.
     """
     settings = get_user_settings(LOCAL_SCOPE)
-    if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode, read_in_off_mode=True):
+    if memory_reads_off(
+        memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode, read_in_off_mode=True,
+    ):
         raise RuleRefusal("memory_off")
     if args.scope == "project" and args.slot not in PROJECT_SLOTS:
         raise RuleRefusal("invalid_argument")

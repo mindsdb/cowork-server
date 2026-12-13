@@ -112,6 +112,38 @@ def read_slot(*, session: Session, key: str, slot: str) -> tuple[str, int | None
     return _slot_text(body=_slot_disk(session=session, key=key, slot=slot)), head.version if head else None
 
 
+#: Starts the summary of a staged version Cowork took back, followed by the id of the card or change that staged it.
+SUPERSEDED_SUMMARY = "Superseded decision for "
+
+#: Starts the change id of a Remove, the user's change from no card that takes a repository fact out.
+REMOVE_CHANGE_PREFIX = "memory-remove-"
+
+
+def _supersede(*, session: Session, version: MemorySlotVersion) -> None:
+    """Keep a staged version Cowork took back in history, marked so, without its publication or its change id. It
+    can't own an Undo or block an older card, and its bytes never count as the file's."""
+    version.summary = SUPERSEDED_SUMMARY + (version.ask_id or "")
+    version.publish_from = None
+    version.ask_id = None
+    session.add(version)
+
+
+def superseded(version: MemorySlotVersion) -> bool:
+    """Whether Cowork took ``version`` back as a stage, so the file never kept its bytes."""
+    return (version.summary or "").startswith(SUPERSEDED_SUMMARY)
+
+
+def _held_bodies(*, session: Session, version: MemorySlotVersion) -> list[bytes]:
+    """The bytes the file may have held as of ``version``: its own, and for a stage still waiting or taken back,
+    those of the version it replaced too. Such a stage may have reached the file or not: an Undo's write can land
+    before its re-read meets an editor's write, and Cowork can stop right after a write."""
+    bodies = [session.get_one(PageBlobRow, version.sha256).body]
+    if version.publish_from is not None or superseded(version):
+        base = session.get_one(MemorySlotVersion, (version.project_key, version.slot, version.base_version))
+        bodies.append(session.get_one(PageBlobRow, base.sha256).body)
+    return bodies
+
+
 def _version(
     *, session: Session, key: str, slot: str, prior: MemorySlotVersion | None, body: bytes | None,
     at: datetime, ask: AskRow | None = None, publish_from: str | None = None, restored_from: int | None = None,
@@ -145,6 +177,14 @@ def _version(
     session.flush()
     session.add(version)
     session.flush()
+    if outside_edit and prior is not None and slot == "lessons":
+        from cowork.factory.repository_facts import forget_added_outside_sources
+
+        # A replaced or undone line keeps no claim on a copy someone adds by hand later. The edit counts against
+        # every set of bytes the file may have held, so a fact that a stage took out but the file still holds, and
+        # one that a stage brought back before the edit, each keep their source.
+        held = [_slot_text(body=before) for before in _held_bodies(session=session, version=prior)]
+        forget_added_outside_sources(session=session, key=key, held=held, after=_slot_text(body=body))
     if outside_edit and prior is not None:
         from cowork.factory.memory_change_versions import open_external_version
 
@@ -272,12 +312,19 @@ def entry_texts(*, markdown: str, slot: str) -> list[str]:
     return [entry.text for entry in _entries(markdown=markdown, slot=slot) if entry.text is not None]
 
 
-def slot_entry_texts(*, session: Session, key: str, slot: str) -> list[str]:
-    """The text of each entry the slot's file holds, as Anton reads it."""
-    head = _head(session=session, key=key, slot=slot)
-    if head and head.publish_from is not None:
-        raise _conflict("memory_publication_pending")
-    return entry_texts(markdown=_slot_text(body=_disk(store=_store(session=session, key=key), slot=slot)), slot=slot)
+def read_landed_slot(*, session: Session, key: str, slot: str) -> tuple[str, int | None]:
+    """The slot file's text and the newest version Cowork recorded as reaching the file, or None when it recorded
+    none. Memories lists a tier this way, so a Save in progress never hides it. Records nothing."""
+    head = session.exec(select(MemorySlotVersion).where(
+        MemorySlotVersion.project_key == key, MemorySlotVersion.slot == slot,
+        col(MemorySlotVersion.publish_from).is_(None),
+    ).order_by(col(MemorySlotVersion.version).desc()).limit(1)).first()
+    return _slot_text(body=_slot_disk(session=session, key=key, slot=slot)), head.version if head else None
+
+
+def slot_markdown(*, session: Session, key: str, slot: str) -> str:
+    """The text the slot's file holds. Refuses while a staged change to it waits to reach the file."""
+    return read_slot(session=session, key=key, slot=slot)[0]
 
 
 def stage_removal(*, session: Session, key: str, slot: str, user_id: str, change_id: str, at: datetime,
@@ -311,7 +358,14 @@ def _add_line(*, markdown: str, item: RuleItem) -> str:
             raise _conflict("replaced_rule_changed")
     kept = [entry for entry in entries if not item.replaces or entry.text != item.replaces]
     lines = [entry.line for entry in kept]
-    same_text = [entry for entry in kept if entry.text == text]
+    if item.slot == "lessons":
+        from cowork.factory.repository_facts import normalized_fact
+
+        # A lesson or a fact is one entry however it is spaced, as its id and its source key it.
+        same_text = [entry for entry in kept if entry.text is not None
+                     and normalized_fact(entry.text) == normalized_fact(text)]
+    else:
+        same_text = [entry for entry in kept if entry.text == text]
     if any(entry.kind != item.rule_kind for entry in same_text) and item.slot == "rules":
         raise _conflict("replaced_rule_changed")
     if same_text:
@@ -374,6 +428,18 @@ def _stage_selected(*, session: Session, ask: AskRow, head: MemorySlotVersion, b
     markdown = _slot_text(body=body)
     for item in selected:
         markdown = _add_line(markdown=markdown, item=item)
+    if key.startswith(REPOSITORY_KEY_PREFIX) and slot == "lessons":
+        from cowork.factory.memory_reads import _capped
+
+        from cowork.factory.repository_facts import normalized_fact
+
+        # A fact past what memory_read returns is hidden from every agent. The check at the proposal can't see a
+        # longer edit on the card, another card saved first or a hand edit, so a Save that would leave one of its
+        # facts past the cap is refused, even when a hand edit had already run the file past it.
+        visible, cut = _capped(markdown)
+        shown = {normalized_fact(entry.text) for entry in _entries(markdown=visible, slot=slot) if entry.text}
+        if cut and any(normalized_fact(item.text) not in shown for item in selected):
+            raise _conflict("repository_facts_full")
     version = _version(session=session, key=key, slot=slot, prior=head, body=markdown.encode(),
                        ask=ask, at=at, publish_from=_disk_hash(body))
     # Two edits on this card may converge on the same text.
@@ -422,6 +488,12 @@ def undo_rule_items(*, session: Session, db_uri: str, ask: AskRow, at: datetime)
         blob = session.get_one(PageBlobRow, previous.sha256)
         _version(session=session, key=saved.project_key, slot=saved.slot, prior=head, body=blob.body, at=at,
                  ask=ask, publish_from=_disk_hash(body), restored_from=previous.version)
+        if saved.slot == "lessons":
+            from cowork.factory.repository_facts import forget_taken_out_sources
+
+            # Each fact the restored version lacks leaves the file, and its source with it.
+            forget_taken_out_sources(session=session, key=saved.project_key, before=_slot_text(body=body),
+                                     after=_slot_text(body=blob.body))
 
 
 def _pending_versions(*, session: Session, ask_id: str) -> list[MemorySlotVersion]:
@@ -456,11 +528,13 @@ def _reconcile_files(*, session: Session, ask_id: str) -> None:
         if current in (staged.sha256, staged.publish_from):
             continue
         external = _version(session=session, key=key, slot=slot, prior=staged, body=body, at=now, outside_edit=True)
+        if row is None:
+            # A version from no card, a Remove's or a legacy import's, can't authorize a new write. History keeps it
+            # superseded, so it can't block an Undo or be an outside edit's comparison base.
+            _supersede(session=session, version=staged)
+            continue
         staged.publish_from = None
         session.add(staged)
-        if row is None:
-            # Legacy imported versions without a card cannot authorize a new write.
-            continue
         if staged.restored_from is not None:
             original = session.get_one(PageBlobRow, staged.sha256)
             _version(session=session, key=key, slot=slot, prior=external, body=original.body, at=now,
@@ -496,10 +570,13 @@ def _reopen_conflict(*, session: Session, row: AskRow) -> None:
                 rebind_compensated_change(session=session, owner=row.user_id, recovered=recovered)
     # Unapplied versions remain in history but cannot own an Undo or block an older card.
     for version in session.exec(select(MemorySlotVersion).where(MemorySlotVersion.ask_id == row.ask_id)):
-        version.summary = f"Superseded decision for {row.ask_id}"
-        version.publish_from = None
-        version.ask_id = None
-        session.add(version)
+        if version.slot == "lessons":
+            from cowork.factory.repository_facts import forget_unsaved_sources
+
+            # A fact only this Save added never reached the file, so it keeps no source, even when the outside edit
+            # wrote the same words.
+            forget_unsaved_sources(session=session, staged=version)
+        _supersede(session=session, version=version)
     refresh_replacements(session=session, row=row)
 
 
@@ -528,17 +605,25 @@ def refresh_replacements(*, session: Session, row: AskRow) -> None:
     session.add(row)
 
 
-def _prepare_publication(*, session: Session, ask_id: str) -> bool:
+#: The conflicts that return a card to review when an outside edit lands before its publication: the item it
+#: replaces changed, or its facts no longer fit what memory_read returns.
+_REVIEW_CONFLICTS = ("replaced_rule_changed", "repository_facts_full")
+
+
+def _prepare_publication(*, session: Session, ask_id: str) -> str | None:
+    """Stage the decision again over any outside edit. The conflict that returned the card to review instead, or
+    None when the decision is ready to publish."""
     try:
         with session.begin_nested():
             _reconcile_files(session=session, ask_id=ask_id)
     except AskError as error:
         row = session.get(AskRow, ask_id)
-        if error.body.get("detail") != "replaced_rule_changed" or row is None or row.state != "open":
+        detail = error.body.get("detail")
+        if detail not in _REVIEW_CONFLICTS or row is None or row.state != "open":
             raise
         _reopen_conflict(session=session, row=row)
-        return False
-    return True
+        return detail
+    return None
 
 
 def _publish_decision(*, session: Session, ask_id: str) -> AskRow | None:
@@ -564,15 +649,58 @@ def publish_rule_slots(*, db_uri: str, ask_id: str) -> AskRow | None:
     """Finish a signed decision only after every target file contains its committed version."""
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
-            ready = _prepare_publication(session=db, ask_id=ask_id)
-        if not ready:
-            raise _conflict("replaced_rule_changed")
+            conflict = _prepare_publication(session=db, ask_id=ask_id)
+        if conflict is not None:
+            raise _conflict(conflict)
         with write_transaction(db_uri=db_uri) as db:
             return _publish_decision(session=db, ask_id=ask_id)
 
 
+def settle_failed_change(*, session: Session, change_id: str) -> bool:
+    """Settle a change from no card, such as a Remove, after its publication failed, so its slot takes new changes
+    again and the change never writes the file later. Call it under the writer lock the publication took.
+
+    True when every slot already holds the change's bytes, so the change stands. Otherwise each slot whose file
+    lacks them keeps the change's version in history, superseded, and a new version records the bytes the file
+    holds: an outside edit when they aren't the bytes the change replaced. A file that can't be read raises, and a
+    Remove then waits until a start settles it the same way (``recover_pending_rule_slots``), never writing it.
+    """
+    from cowork.factory.memory_change_asks import rebind_compensated_change, supersede_memory_change
+
+    pending = _pending_versions(session=session, ask_id=change_id)
+    landed = bool(pending)
+    for staged in pending:
+        body = _disk(store=_store(session=session, key=staged.project_key), slot=staged.slot)
+        current, replaced = _disk_hash(body), staged.publish_from
+        if current == staged.sha256:
+            staged.publish_from = None
+            session.add(staged)
+            supersede_memory_change(session=session, version=staged)
+            continue
+        landed = False
+        _supersede(session=session, version=staged)
+        outside = current != replaced
+        recovered = _version(session=session, key=staged.project_key, slot=staged.slot, prior=staged, body=body,
+                             at=datetime.now(UTC), outside_edit=outside)
+        if not outside:
+            rebind_compensated_change(session=session, owner=staged.actor["id"], recovered=recovered)
+    return landed
+
+
+def _settle_removal_at_start(*, session: Session, change_id: str) -> None:
+    """Settle a Remove that still waits at a start, one whose publication and settle both failed, without writing
+    it (``settle_failed_change``). One whose bytes reached the file finishes as a live Remove does."""
+    from cowork.factory.repository_facts import finish_removal
+
+    staged = _pending_versions(session=session, ask_id=change_id)
+    if settle_failed_change(session=session, change_id=change_id):
+        for version in staged:
+            finish_removal(session=session, removed=version)
+
+
 def recover_pending_rule_slots(*, db_uri: str) -> None:
-    """Recover each signed card independently before the Factory store starts serving requests."""
+    """Recover each signed card independently before the Factory store starts serving requests. A Remove is settled
+    instead, so one the user saw fail never applies at a start."""
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
             ask_ids = reader.exec(select(MemorySlotVersion.ask_id).distinct().where(
@@ -580,9 +708,13 @@ def recover_pending_rule_slots(*, db_uri: str) -> None:
             )).all()
         for ask_id in ask_ids:
             try:
+                if ask_id.startswith(REMOVE_CHANGE_PREFIX):
+                    with writer_lock(db_uri=db_uri), writer.begin():
+                        _settle_removal_at_start(session=writer, change_id=ask_id)
+                    continue
                 with writer.begin():
-                    ready = _prepare_publication(session=writer, ask_id=ask_id)
-                if not ready:
+                    conflict = _prepare_publication(session=writer, ask_id=ask_id)
+                if conflict is not None:
                     continue
                 with writer.begin():
                     _publish_decision(session=writer, ask_id=ask_id)

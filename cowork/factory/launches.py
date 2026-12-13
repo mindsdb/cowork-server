@@ -166,9 +166,10 @@ class LaunchNotFound(LookupError):
 def launch_memory(*, db_uri: str, ask_id: str) -> str:
     """``memory.md``'s memory for a launch from ``ask_id``: the user's global
     ``profile.md`` and ``rules.md``, then the Cowork project's ``rules.md`` and
-    ``lessons.md``. Empty when none holds text or the ask is unknown, and
-    global only when the ask's project has no row here. The go check adds
-    the user's standards once it knows the agent (``use_go_in_transaction``)."""
+    ``lessons.md``, then a line naming the work item's repositories and their
+    fact counts. Empty when none holds text or the ask is unknown, and global
+    only when the ask's project has no row here. The go check adds the user's
+    standards once it knows the agent (``use_go_in_transaction``)."""
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if row is None:

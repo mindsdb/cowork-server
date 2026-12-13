@@ -189,9 +189,9 @@ class RuleItem(BaseModel):
         return self
 
 
-#: Where the changed file sits: a memory tier, or the user's standards in Cowork's home. Mirrored in cowork's
-#: parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
-MemoryChangeScope = Literal["global", "project", "managed", "standards"]
+#: Where the changed file sits: a memory tier, a repository's facts, or the user's standards in Cowork's home.
+#: Mirrored in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+MemoryChangeScope = Literal["global", "project", "managed", "repository", "standards"]
 
 
 class MemoryChange(BaseModel):

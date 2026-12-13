@@ -79,15 +79,21 @@ def displayable_tool_command(value: object) -> str | None:
 
     Unlike a grant, it needs no separate arguments. Text ``shlex`` can't
     split, such as a heredoc with an apostrophe in a comment, gets the same
-    checks with its whole text as one argument.
+    checks with its whole text as one argument. That text, and each argument
+    that holds white space, such as the script of ``bash -c``, is a script a
+    shell reads again, so each is checked again without its quotes and
+    backslashes. A quoted ``"curl"``, an escaped ``c\\url`` or a split
+    ``my"sql"`` then still reaches its check.
     """
     command = _text(value)
     if command is None:
         return None
     try:
         arguments = shlex.split(command)
+        scripts = [argument for argument in arguments if any(character.isspace() for character in argument)]
     except ValueError:
-        arguments = [command]
+        arguments = scripts = [command]
+    arguments = [*arguments, *(re.sub(r"[\"'\\]", "", script) for script in scripts)]
     # An argument may itself be a shell command, for example the body of sh -c.
     if any(_CREDENTIAL_OPTION.search(arg) for arg in arguments):
         return None
