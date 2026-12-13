@@ -298,6 +298,8 @@ def test_a_windows_folder_with_its_drive_is_stored_normalized(monkeypatch, path,
 @pytest.mark.parametrize("path", [
     "C:\\", "C:", "C:memory", "\\memory", "/memory", "C:\\a\\..",
     "\\\\server\\share\\memory", "//server/share/memory", "\\\\?\\C:\\memory", "\\/server/share",
+    # Relative paths that normalizing would turn into a drive path.
+    "./C:/Users/me/memory", "x\\..\\C:\\memory",
 ])
 def test_a_windows_root_drive_share_or_path_with_no_drive_is_refused(monkeypatch, path):
     monkeypatch.setattr(standards, "_paths", ntpath)

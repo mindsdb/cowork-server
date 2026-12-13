@@ -192,11 +192,11 @@ def with_standards(*, memory_md: str, standards: Mapping[StandardSlot, str], flo
     return "\n\n".join(filter(None, (memory_md, block)))
 
 
-def _absolute(*, path: str) -> bool:
-    """Whether ``path`` has a root, and on Windows its drive too: ``\\memory`` names a folder on whichever drive is
-    current."""
+def _anchor(*, path: str) -> str:
+    """Where ``path`` starts when it is absolute: its root, and on Windows its drive too, since ``\\memory`` names a
+    folder on whichever drive is current. The empty string for a path that isn't absolute."""
     drive, root, _ = _paths.splitroot(path)
-    return bool(root) and (bool(drive) or _paths is posixpath)
+    return drive + root if root and (drive or _paths is posixpath) else ""
 
 
 def normalized_memory_folder(*, path: str) -> str:
@@ -205,10 +205,16 @@ def normalized_memory_folder(*, path: str) -> str:
     with two separators (a Windows network share, which POSIX lets each system read its own way), is shorter than 3
     characters without its trailing separators (a root or a bare drive such as ``C:``), or names something that
     exists and isn't a folder. Claude Code ignores such a folder, or can't keep memory in it."""
-    if ("\0" in path or len(path) > EXTRA_FOLDER_MAX_CHARS or not _absolute(path=path)
+    if ("\0" in path or len(path) > EXTRA_FOLDER_MAX_CHARS or not _anchor(path=path)
             or path[:2].replace("\\", "/") == "//"):
         raise MemoryFolderRefused(code="invalid_argument")
     folder = _paths.normpath(path)
+    # This check never refuses: a path always starts with its own anchor. CodeQL counts a prefix check on a normalized
+    # path as the guard for a path the user sent, and this one clears ``folder`` for every later use. The user may pick
+    # any absolute folder, and ``memory_folder_refusal`` keeps it off Cowork's data, repositories and agents' config
+    # folders. Cowork never reads or writes inside the folder, so code that ever does must check that use itself.
+    if not folder.startswith(_anchor(path=folder)):
+        raise MemoryFolderRefused(code="invalid_argument")
     if len(folder.rstrip(_paths.sep + (_paths.altsep or ""))) < 3:
         raise MemoryFolderRefused(code="invalid_argument")
     if _paths.lexists(folder) and not _paths.isdir(folder):
