@@ -201,6 +201,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
+    ("/api/v1/factory/sessions/{session_id}/worktree-file", ("GET",)): (
+        "read a file in another agent's working folders, which that agent's sandbox keeps from the caller's"
+    ),
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
     ),
@@ -234,6 +237,16 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/sessions/{session_id}/submitted-input", ("POST",)): (
         "mark submitted text as keyboard input on the person's behalf"
+    ),
+    ("/api/v1/factory/standards/{kind}", ("PUT",)): (
+        "rewrite the standards every Factory agent loads at its start, in the person's name"
+    ),
+    ("/api/v1/factory/standards/{kind}", ("DELETE",)): "clear a standard every Factory agent loads at its start",
+    ("/api/v1/factory/memory-folder", ("PUT",)): (
+        "point Claude Code agents at another auto memory folder, whose notes they then load and write"
+    ),
+    ("/api/v1/factory/memory-folder", ("DELETE",)): (
+        "clear the default or a Project's Claude Code memory folder, which changes where those agents keep auto memory"
     ),
     ("/api/v1/factory/worktrees-folder", ("PUT",)): (
         "choose where agents in every Project create worktrees on the person's computer"
@@ -272,7 +285,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "make a branch in each of the person's repositories with an environment it chose, and fix the work "
         "item's branch and repositories"
     ),
-    ("/api/v1/coding/anthropic/tokens", ("POST",)): "spend the person's paid Claude grant outside their task",
+    ("/api/v1/coding/anthropic/tokens", ("POST",)): "spend the active organization's MindsHub credits outside the tab",
     ("/api/v1/coding/anthropic/tokens/{session_id}", ("DELETE",)): "end another Claude tab's access",
     # Code mode: answer for the person, or widen a task's own sandbox.
     ("/api/v1/coding/sessions/{session_id}/approvals/{approval_id}", ("POST",)): (
@@ -682,7 +695,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/otlp/v1/metrics", ("POST",)): FACTORY_TELEMETRY_EXPORTER,
     ("/api/v1/factory/sessions/{session_id}/tokens", ("PUT",)): (
         "desktop main registers its capability hashes using the loopback bearer for an existing "
-        "hosted launch in this store, including on restart when there is no window gesture"
+        "hosted launch in this store; adding an inference hash also requires the window proof"
     ),
     ("/api/v1/factory/sessions/{session_id}/tokens", ("DELETE",)): (
         "desktop main revokes the session's capabilities when its process exits"
@@ -1003,7 +1016,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # every agent of the Project can write.
     # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
     # that a box took back a closed record's words, which drops them.
-    assert len(proof_routes) <= 221, (
+    # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
+    # The agent tab's read of a file in an agent's working folders adds one.
+    assert len(proof_routes) <= 226, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

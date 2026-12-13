@@ -175,7 +175,8 @@ async def test_a_scheduled_run_refuses_a_tools_confirmation_card(monkeypatch):
 
 
 def test_the_harness_builds_its_elicitor_for_the_turn_it_serves():
-    """Factory turns require write approval. Ordinary turns use their Anton settings."""
+    """The elicitor follows the turn's own interactive flag and the
+    write_approval of the AntonSettings the turn's write gate reads."""
     import inspect
 
     from cowork.harnesses.anton_harness.harness import AntonHarness
@@ -183,7 +184,7 @@ def test_the_harness_builds_its_elicitor_for_the_turn_it_serves():
     source = " ".join(inspect.getsource(AntonHarness._build_turn_session).split())
     assert (
         "build_elicitor( str(conversation.id), interactive=interactive, "
-        "write_approval=factory_workspace is not None or anton_settings.write_approval is True, )"
+        "write_approval=anton_settings.write_approval is True, )"
     ) in source
 
 

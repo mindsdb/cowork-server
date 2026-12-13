@@ -467,6 +467,11 @@ def _connector_read(caller: Caller, args: ToolInput, *, name: str) -> dict:
             raise ToolRefusal(str(error)) from None
 
 
+#: The harnesses whose agents connect to this MCP server. An Anton turn registers none of these tools, so none is
+#: offered to Anton, and its launch frame names none (``cowork.factory.launch_frame.served_tools``).
+MCP_HARNESSES: frozenset[str] = frozenset({"claude_code", "codex_tab", "codex_engine"})
+
+
 @dataclass(frozen=True)
 class Tool[Args: BaseModel]:
     name: str
@@ -478,7 +483,7 @@ class Tool[Args: BaseModel]:
     #: loop; every other handler runs on a worker thread. A handler answers a
     #: ``ToolResult`` or a plain dict.
     handler: Callable[[Caller, Args], dict | ToolResult] | Callable[[Caller, Args], Awaitable[dict]]
-    allowed_harnesses: frozenset[str] | None = None
+    allowed_harnesses: frozenset[str] = MCP_HARNESSES
     needs_factory_context: bool = False
     #: False sends the result's text outside ASCII as itself, not as
     #: ``\uXXXX`` escapes, which cost the agent several tokens a character.
@@ -491,7 +496,7 @@ class Tool[Args: BaseModel]:
     def offered_to(self, *, flow_agent: FlowAgent, harness: str | None, work_item_id: str | None) -> bool:
         return (
             flow_agent in self.allowed_agents
-            and (self.allowed_harnesses is None or harness in self.allowed_harnesses)
+            and harness in self.allowed_harnesses
             and (not self.needs_factory_context or bool(work_item_id) or flow_agent == "coordinator")
         )
 
@@ -702,7 +707,7 @@ CONNECTOR_READS = (
     _read_tool(name="github_issue_get", input_model=GitHubItemInput,
                description="Read an issue in a Project repository."),
     _read_tool(name="github_pr_status", input_model=GitHubItemInput,
-               description="Read the status of a PR in a Project repository."),
+               description="Read a Project PR's author, status, CI, reviews and unresolved review threads."),
     _read_tool(name="linear_issue_get", input_model=LinearIssueInput,
                description="Read an issue in the Project's Linear team."),
     _read_tool(name="search_work", input_model=SearchWorkInput,
@@ -766,7 +771,6 @@ ASK_USER = Tool(
     name="ask_user",
     description="Ask the user one question and wait for the first answer. An unanswered question expires after ten minutes.",
     input_model=QuestionInput, allowed_agents=_EVERY_AGENT, annotations=_MAIL_WRITE, handler=_ask_user,
-    allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}),
 )
 MEMORY_PROPOSE = Tool(
     name="memory_propose", description=MEMORY_PROPOSAL_INSTRUCTION, input_model=RuleProposalInput,
@@ -778,8 +782,7 @@ MEMORY_PROPOSE = Tool(
 MEMORY_READ = Tool(
     name="memory_read",
     description="Read a memory slot's Markdown and latest recorded version. Project scope uses your Cowork project.",
-    input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT,
-    allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}), annotations={"readOnlyHint": True},
+    input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT, annotations={"readOnlyHint": True},
     handler=lambda caller, args: read_memory(scope=caller.scope, args=args),
 )
 TOOLS = {

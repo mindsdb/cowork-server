@@ -26,7 +26,8 @@ from fastapi.routing import APIRoute
 
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
-from cowork.api.v1.permissions import LoopbackDesktopOnly, require
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.common.ui_locale import UI_LOCALE_HEADER, normalize_ui_locale
 from cowork.factory.contract import (
     EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
@@ -62,15 +63,14 @@ from cowork.factory.stop_commands import (
     StopRequest, WrapUpUnsupported, observe_stop, request_stops,
 )
 from cowork.factory.anton_launch import (
-    ANTON_INSTALLED_HEADER, ANTON_REQUIRED_HEADER, ANTON_REQUIRED_VERSION, AntonPortRefused, AntonTooOld,
-    installed_anton_version, launch_anton,
+    ANTON_START_UNCONFIRMED, AntonPortRefused, AntonTooOld, anton_package_version, installed_anton_version,
+    launch_anton,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
     HostedTabNotFound, LaunchEnded, SessionIdMissing, record_exit, record_spawned, set_visibility,
 )
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable, refusal_headers
-from cowork.factory.hosted_tabs import HostedTabNotFound, LaunchEnded, record_exit, record_spawned, set_visibility
 from cowork.factory.launches import (
     CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
     reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
@@ -144,13 +144,14 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
     return partial(create_coding_task, service=service, scope=LOCAL_SCOPE, settings=get_user_settings(LOCAL_SCOPE))
 
 
-async def start_anton_turn(body: ResponsesRequest) -> None:
-    """Start the normal interactive producer on the server event loop. The desktop tails the same conversation."""
+async def start_anton_turn(*, turn: ResponsesRequest, ui_locale: str | None) -> None:
+    """Start the normal interactive producer on the server event loop. The desktop tails the same conversation,
+    and the first turn replies in the app's language, as a send from the window does."""
     from cowork.handlers.responses import ResponsesHandler
 
     # The go uses a local app bearer; the interactive turn uses its normal desktop credentials.
-    handler = ResponsesHandler()
-    stream = await handler.handle(body)
+    handler = ResponsesHandler(ui_locale=ui_locale)
+    stream = await handler.handle(turn)
     if handler.last_run_handle is None:
         raise RuntimeError("The first Anton turn did not start.")
     # handle() starts the producer before returning this independent reader.
@@ -172,10 +173,15 @@ async def _warm_anton_before(request: Request, deadline: float) -> None:
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
-        "go_used, go_auto_own_login, go_unsupported, or extra_folder_unavailable with the folder in "
+        "go_used, go_auto_own_login, go_auto_skips_asks, go_unsupported, mindshub_cost_records_pending, "
+        "or extra_folder_unavailable with the folder in "
         "X-MindsHub-Error-Folder"
     )},
-    503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
+    503: {"description": (
+        "go_check_late: the check ran past its budget and wrote nothing; or "
+        f"{ANTON_START_UNCONFIRMED}: an Anton go committed and a later step failed, so its first turn may have "
+        "started, and a retry reads the same opening"
+    )},
 })
 def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) -> GoCheckAnswer:
     """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
@@ -184,13 +190,17 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) 
             from cowork.harnesses.base import available_harness_ids
 
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
+            # A missing or old Anton refuses before the go waits for the agent runtime's warm-up.
+            anton_package_version()
             anyio.from_thread.run(_warm_anton_before, request, deadline)
             if "anton" not in available_harness_ids():
                 installed_anton_version()
                 raise GoRefused(status_code=409, detail="go_unsupported")
-            return launch_anton(db_uri=db_uri, request=body,
-                                start_turn=partial(anyio.from_thread.run, start_anton_turn),
-                                deadline=deadline)
+            ui_locale = normalize_ui_locale(request.headers.get(UI_LOCALE_HEADER))
+            return launch_anton(
+                db_uri=db_uri, request=body, deadline=deadline,
+                start_turn=lambda turn: anyio.from_thread.run(partial(start_anton_turn, turn=turn, ui_locale=ui_locale)),
+            )
         if body.harness == "codex_engine":
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
             refuse_code_mode_in_sandbox()
@@ -200,9 +210,7 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) 
         headers = {"X-Cowork-Port-Name": quote(refusal.port_name, safe="")} if len(refusal.port_name) <= 128 else {}
         raise HTTPException(status_code=409, detail=refusal.detail, headers=headers) from None
     except AntonTooOld as refusal:
-        raise HTTPException(status_code=409, detail=refusal.detail, headers={
-            ANTON_INSTALLED_HEADER: refusal.installed, ANTON_REQUIRED_HEADER: ANTON_REQUIRED_VERSION,
-        }) from None
+        raise HTTPException(status_code=409, detail=refusal.detail, headers=refusal.headers()) from None
     except CheckoutChanged as refusal:
         refresh_changed_checkout(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
@@ -343,7 +351,7 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
     )},
     409: {"description": (
         "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, not_startable_again, "
-        "branch_not_held, conversation_unknown or extra_folder_unavailable; nothing was written"
+        "branch_not_held, conversation_unknown, extra_folder_unavailable or mindshub_cost_records_pending; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": (
@@ -351,10 +359,12 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
         "repaired; nothing was written"
     )},
 })
-def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, db_uri: RegistrationStore,
+def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, request: Request, db_uri: RegistrationStore,
                         launch_seq: LaunchSequence = None) -> RelaunchAnswer:
     """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
     tab's trust step, and answer how to start its process."""
+    if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
+        raise WindowProof.refusal(request=request)
     try:
         return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
     except RelaunchRefused as refusal:

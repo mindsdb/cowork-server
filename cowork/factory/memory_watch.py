@@ -18,10 +18,10 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.library import _sqlite_busy
 from cowork.factory.memory_change_versions import recover_memory_change_asks
 from cowork.factory.memory_versions import capture_slot_file, changed_slot_file
-from cowork.factory.watched_files import MANAGED_PROJECT_KEY, memory_tier_folder
+from cowork.factory.watched_files import MANAGED_PROJECT_KEY, STANDARDS_KEY, memory_tier_folder
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
-from cowork.harnesses.memory.registry import SLOT_REGISTRY
-from cowork.harnesses.memory.store import PROJECT_SLOTS, GlobalMemoryStore, ProjectMemoryStore
+from cowork.harnesses.memory.registry import SLOT_REGISTRY, STANDARD_REGISTRY
+from cowork.harnesses.memory.store import PROJECT_SLOTS, GlobalMemoryStore, ProjectMemoryStore, StandardsStore
 from cowork.managed import managed_folder
 from cowork.models.project import Project
 
@@ -34,6 +34,8 @@ _PROJECT_CHANGES = "factory_changed_memory_projects"
 def _targets(*, session: Session) -> dict[Path, tuple[str, str]]:
     global_dir = GlobalMemoryStore(scope=LOCAL_SCOPE).root.absolute()
     files = {global_dir / meta.filename: ("", slot.value) for slot, meta in SLOT_REGISTRY.items()}
+    standards_dir = StandardsStore().root.absolute()
+    files.update({standards_dir / meta.filename: (STANDARDS_KEY, kind.value) for kind, meta in STANDARD_REGISTRY.items()})
     if managed := managed_folder():
         files.update({managed.memory_dir.absolute() / meta.filename: (MANAGED_PROJECT_KEY, slot.value)
                       for slot, meta in SLOT_REGISTRY.items()})

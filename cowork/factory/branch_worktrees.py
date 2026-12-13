@@ -277,11 +277,12 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None)
     with branch_operation_lock(db_uri=db_uri, work_item_id=item):
         with read_transaction(db_uri=db_uri) as reader:
             row, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner)
+            projection = SessionProjection.model_validate(row.projection)
             confined_project = None
-            if row.projection["harness"] == "anton":
+            if projection.harness == "anton":
                 project = wt._project(reader, project_id=row.project_id)
                 _check_anton_ports(session_ports(session=reader, session_id=session_id) or project.code.environment.port_names)
-                if row.projection["flow_agent"] in ("build", "review") and desktop_sandbox_on():
+                if projection.flow_agent in WRITERS and desktop_sandbox_on():
                     confined_project = Path(project.folder)
             prior = authority(session=reader, db_uri=db_uri, owner=owner, session_id=session_id)
             reader.expunge_all()
@@ -549,7 +550,7 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
         ).first()
         holder = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=own_reservation)
         code = wt._project(session, project_id=item.project_id).code
-        if ask.go_pick and ask.go_pick.get("harness") == "anton":
+        if ask.go_pick and GoPick.model_validate(ask.go_pick).harness == "anton":
             _check_anton_ports(code.environment.port_names)
         ports = saved_preview_ports(session=session, code=code, ask_id=ask_id, opened_seq=opened_seq, part_label=part_label)
         folders = [(repo.repo, pairs[repo.resource_id][1]) for repo in repos
@@ -677,11 +678,11 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     raise wt.WorktreeRefused("base_branch_missing", "The work item's branch is missing")
                 pairs = _trees(session=session, item=item, branch=branch, repos=repos)
                 code = project.code
-                anton = ask.go_pick["harness"] == "anton"
+                anton = GoPick.model_validate(ask.go_pick).harness == "anton"
                 if anton:
                     _check_anton_ports(code.environment.port_names)
                 confined_project = None
-                if anton and flow_agent in ("build", "review") and desktop_sandbox_on():
+                if anton and flow_agent in WRITERS and desktop_sandbox_on():
                     confined_project = Path(project.folder)
                 leases = branch_leases(session=session, session_id=session_id)
                 if wt._session_rows(session, owner_user_id=owner, session_id=session_id):

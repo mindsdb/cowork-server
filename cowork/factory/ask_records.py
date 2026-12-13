@@ -11,6 +11,7 @@ from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 from cowork.factory.work_item_contracts import FlowAgent, WorkItemRepository, WorkKind
+from cowork.harnesses.memory.registry import StandardSlot
 
 Harness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
 #: The two Codex harnesses: Codex · MindsHub on Code's engine, and a Codex tab in the user's terminal.
@@ -167,9 +168,15 @@ class RuleItem(BaseModel):
     learned_by_anton: bool = False
 
 
+#: Where the changed file sits: a memory tier, or the user's standards in Cowork's home. Mirrored in cowork's
+#: parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+MemoryChangeScope = Literal["global", "project", "managed", "standards"]
+
+
 class MemoryChange(BaseModel):
-    slot: MemorySlot
-    scope: Literal["global", "project", "managed"]
+    #: A ``StandardSlot`` exactly when ``scope`` is ``standards``.
+    slot: MemorySlot | StandardSlot
+    scope: MemoryChangeScope
     external_version_id: str
     diff: str
     initial_snapshot: bool = False
@@ -185,6 +192,12 @@ class MemoryChange(BaseModel):
         if isinstance(data, dict) and data.get("pending_revert_at"):
             return {**data, "revert_pending": True}
         return data
+
+    @model_validator(mode="after")
+    def _standards_name_a_standard(self) -> Self:
+        if (self.scope == "standards") != isinstance(self.slot, StandardSlot):
+            raise ValueError("a standard changes only in the standards scope, and a memory slot only in a memory tier")
+        return self
 
 
 class WorkItemChange(BaseModel):
@@ -342,6 +355,8 @@ class OpenAsk(Ask):
     #: there. None for every other ask, and when the sidecar can't name the folder: preparing it would refuse,
     #: the repository has no checkout on this computer, or the Project can't be read.
     agent_folder: AgentFolder | None = None
+    #: Whether the project's hosted Claude settings skip asks. None if unreadable or unrelated to this ask.
+    claude_mindshub_skips_asks: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def ask_row(*, ask: Ask, user_id: str, project_id: str, source: str) -> AskRow:

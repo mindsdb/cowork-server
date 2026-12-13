@@ -18,26 +18,35 @@ from cowork.dev_setup import run_dev_setup
 from cowork.factory import anton_events, anton_launch, launch_routes
 from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, anton_turn_workspace
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
-from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactoryWorktree
+from cowork.factory.models import (
+    AskRow, FactoryBranchLease, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
+    FactoryWorktree,
+)
+from cowork.factory.snapshot import read_factory_state
+from cowork.factory.standards import STANDARDS_BEFORE_MEMORY_PRECEDENCE, STANDARDS_HEADING
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES
 from cowork.factory.worktree_ports import session_ports
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.handlers.response_routing import DELEGATED_AGENTIC
 from cowork.handlers.responses import ResponsesHandler, _start_turn
+from cowork.harnesses.memory.registry import StandardSlot
 from cowork.models.conversation import Conversation
 from cowork.models.message import Message
 from cowork.models.project import Project
 from cowork.schemas.responses import ResponsesRequest
 from cowork.streaming.buffer import FileStreamBuffer
 from cowork.streaming.registry import RunRegistry, TurnLifecycle, mark_question_saved
-from tests._fakes import opens
+from cowork.streaming.registry import registry as turns
+from tests._fakes import PausedHarness, opens
 from tests.factory import test_start_box
 from tests.factory.test_anton_events import AntonTurnDriver
 from tests.factory.test_engine_launch import _prepare
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _only_card, _set_state, _start_item
 from tests.factory.test_handoff_engine_roles import prepare
-from tests.factory.test_launch_go import DESKTOP, WINDOW
+from tests.factory.test_launch_go import DESKTOP, WINDOW, check
 from tests.factory import test_writer_relaunch
-from tests.factory.test_start_box import START
+from tests.factory.test_standards import TEXTS, _expected, _headings, _save_all
+from tests.factory.test_start_box import PICK, START
 from tests.factory.test_worktrees import git, make_repository
 
 repository = test_writer_relaunch.repository
@@ -54,6 +63,7 @@ def app_store(factory_home, empty_factory_database):
 @pytest.fixture
 def starts(monkeypatch):
     monkeypatch.setattr(anton_launch, "installed_anton_version", lambda: "available")
+    monkeypatch.setattr(launch_routes, "anton_package_version", lambda: "available")
     monkeypatch.setattr("cowork.harnesses.base.available_harness_ids", lambda: ["anton"])
     return {
         "harness": "anton",
@@ -72,6 +82,25 @@ async def _opening(client, body, pick):
 def _go(receipt, session_id):
     return {"ask_id": receipt["proposal_ask_id"], "session_id": session_id, "harness": "anton",
             "telemetry": "cowork", "harness_version": None}
+
+
+async def _refused_send(*, db_uri, conversation_id) -> str:
+    """The 409 detail a send to a Factory chat answers while the window's request is still being read, with
+    nothing saved to the chat."""
+    def read():
+        with Session(get_engine(db_uri)) as db:
+            ResponsesHandler()._read_turn_start(ScopedSession(db, LOCAL_SCOPE), request=ResponsesRequest(
+                conversation=conversation_id, input="Next step", harness="anton", stream=True,
+            ), has_disabled_connections=False)
+
+    with Session(get_engine(db_uri)) as db:
+        saved = len(db.exec(select(Message.id).where(Message.conversation_id == UUID(conversation_id))).all())
+    with pytest.raises(HTTPException) as refused:
+        await asyncio.to_thread(read)
+    with Session(get_engine(db_uri)) as db:
+        assert len(db.exec(select(Message.id).where(Message.conversation_id == UUID(conversation_id))).all()) == saved
+    assert refused.value.status_code == 409
+    return refused.value.detail
 
 
 async def _first_event_cwd(*, db_uri, session_id):
@@ -107,7 +136,7 @@ async def test_anton_binds_one_launch_before_sending_in_an_ordered_worktree(
         receipt = await _opening(client, body, starts)
         paths = await _prepare(client=client, receipt=receipt, session_id=session_id)
 
-        async def send(turn):
+        async def send(*, turn, ui_locale):
             with Session(get_engine(db_uri)) as public:
                 chat = public.get(Conversation, UUID(session_id))
                 assert (chat.harness, chat.model, chat.reasoning_effort) == ("anton", turn.model, turn.reasoning_effort)
@@ -156,9 +185,9 @@ async def test_an_unsuccessful_start_creates_no_orphan_chat(
     dispatched = []
 
     def installed():
-        raise AntonTooOld("2.1")
+        raise AntonTooOld(problem="too_old", installed="2.1")
 
-    async def refuse(turn):
+    async def refuse(*, turn, ui_locale):
         dispatched.append(turn)
         raise RuntimeError("Failed first send")
 
@@ -177,10 +206,44 @@ async def test_an_unsuccessful_start_creates_no_orphan_chat(
         if failure == "old_anton":
             assert response.headers[anton_launch.ANTON_INSTALLED_HEADER] == "2.1"
             assert response.headers[anton_launch.ANTON_REQUIRED_HEADER] == anton_launch.ANTON_REQUIRED_VERSION
+            assert response.headers[anton_launch.ANTON_PROBLEM_HEADER] == "too_old"
         assert len(dispatched) == int(failure == "dispatch")
         with read_transaction(db_uri=factory_home.db_uri) as db:
             assert db.get(Conversation, UUID(session_id)) is None
             assert (db.get(FactorySessionRecordRow, session_id) is not None) == (failure == "dispatch")
+
+
+@pytest.mark.parametrize(("installed", "problem"), [(None, "not_installed"), ("2.26.12.10.1rc4", "too_old")])
+async def test_a_missing_or_old_anton_refuses_the_go_before_it_waits_for_the_warm_up(
+    api, body, factory_home, starts, monkeypatch, installed, problem,
+):
+    from importlib.metadata import PackageNotFoundError
+
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid4())
+    warmed = []
+
+    def package_version(_name):
+        if installed is None:
+            raise PackageNotFoundError("anton-agent")
+        return installed
+
+    async def warm(request, deadline):
+        warmed.append(deadline)
+
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        monkeypatch.setattr(anton_launch, "version", package_version)
+        monkeypatch.setattr(launch_routes, "anton_package_version", anton_launch.anton_package_version)
+        monkeypatch.setattr(launch_routes, "_warm_anton_before", warm)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))
+    assert (response.status_code, response.json()["detail"]) == (409, "anton_too_old"), response.text
+    assert response.headers[anton_launch.ANTON_PROBLEM_HEADER] == problem
+    assert response.headers.get(anton_launch.ANTON_INSTALLED_HEADER) == installed
+    assert warmed == []
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        assert db.get(Conversation, UUID(session_id)) is None
 
 
 async def test_only_factory_chats_skip_the_direct_router_and_ended_chats_refuse_a_send(
@@ -189,7 +252,7 @@ async def test_only_factory_chats_skip_the_direct_router_and_ended_chats_refuse_
     db_uri = factory_home.db_uri
     monkeypatch.setattr(anton_events, "registered_anton_store", lambda: db_uri)
 
-    async def accepted(turn):
+    async def accepted(*, turn, ui_locale):
         pass
 
     monkeypatch.setattr(launch_routes, "start_anton_turn", accepted)
@@ -239,7 +302,7 @@ async def test_review_takes_an_idle_anton_writers_checkout_and_releases_its_port
     build, review = str(uuid4()), str(uuid4())
     observed = {}
 
-    async def send(turn):
+    async def send(*, turn, ui_locale):
         with anton_turn_workspace(db_uri=db_uri, conversation_id=turn.conversation, project_id=body["project_id"]) as ws:
             observed[turn.conversation] = ws
 
@@ -275,10 +338,13 @@ async def test_review_takes_an_idle_anton_writers_checkout_and_releases_its_port
         assert await _first_event_cwd(db_uri=db_uri, session_id=review) == str(build_ws.folders[0])
         assert observed[review].folders == build_ws.folders
         assert (observed[review].folders[0] / "uncommitted.txt").read_text() == "carry into Review"
-        with pytest.raises(AntonWorkspaceUnavailable), anton_turn_workspace(
+        with pytest.raises(AntonWorkspaceUnavailable, match=anton_launch.BRANCH_LOST), anton_turn_workspace(
             db_uri=db_uri, conversation_id=build, project_id=body["project_id"],
         ):
             pytest.fail("Build regained Review's checkout")
+        # Build is idle, not stopped, and its send is refused before it is saved.
+        monkeypatch.setattr(anton_events, "registered_anton_store", lambda: db_uri)
+        assert await _refused_send(db_uri=db_uri, conversation_id=build) == anton_launch.BRANCH_LOST
         with anton_turn_workspace(db_uri=db_uri, conversation_id=review, project_id=body["project_id"]):
             ended = await client.post(SESSION_END_PATH.format(session_id=review), headers=DESKTOP)
             assert ended.status_code == 204
@@ -379,6 +445,54 @@ async def test_first_send_that_ends_before_its_question_reopens_start_for_one_ex
             await asyncio.gather(*(run.task for run in handles))
 
 
+
+@pytest.mark.parametrize("saves", [True, False], ids=["saved", "ended-unsaved"])
+async def test_the_go_answers_once_the_real_first_turn_saves_its_question(
+    api, body, factory_home, starts, monkeypatch, saves,
+):
+    """The go runs the real ``start_anton_turn`` and ``ResponsesHandler``, with only the harness that answers stood
+    in. It answers once the first turn saved its question, while the agent still answers, and answers
+    ``anton_start_failed`` when the turn ends before it saves."""
+    from cowork.db import session as db_session
+    from cowork.handlers import responses
+
+    # The turn's own database units write to the app's store, as the desktop's do.
+    monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
+    gate = PausedHarness()
+    monkeypatch.setattr(responses, "get_harness", lambda _name: gate)
+    if not saves:
+        def unsaved(*_args, **_kwargs):
+            raise RuntimeError("the question's save failed")
+
+        monkeypatch.setattr(responses, "_start_turn", unsaved)
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid4())
+    try:
+        async with api as client:
+            receipt = await _opening(client, body, starts)
+            await _prepare(client=client, receipt=receipt, session_id=session_id)
+            answer = await asyncio.wait_for(client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id)),
+                                            10)
+            run = turns.get(session_id)
+            if not saves:
+                assert (answer.status_code, answer.json()["detail"]) == (409, "anton_start_failed")
+                assert gate.started == 0
+                with Session(get_engine(factory_home.db_uri)) as db:
+                    assert db.get(Conversation, UUID(session_id)) is None
+                return
+            assert answer.status_code == 200, answer.text
+            # The question is saved and the agent still answers: the go waited for the save, not for the reply.
+            assert run is not None and run.is_running and run.lifecycle.saved_question
+            with Session(get_engine(factory_home.db_uri)) as db:
+                saved = db.exec(select(Message.content).where(Message.conversation_id == UUID(session_id))).one()
+            assert saved.endswith(answer.json()["start_line"])
+            gate.release.set()
+            await asyncio.wait_for(run.task, 10)
+    finally:
+        gate.release.set()
+        turns.reset()
+
+
 async def test_slow_warmup_reaches_deadline_before_creating_a_chat(api, body, starts, monkeypatch, factory_home):
     async def warm(_request):
         await asyncio.Event().wait()
@@ -403,7 +517,7 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
     monkeypatch.setattr(anton, "ChatSession", SimpleNamespace())
     with pytest.raises(AntonTooOld) as version_error:
         anton_launch.installed_anton_version()
-    assert version_error.value.installed == "intermediate"
+    assert (version_error.value.installed, version_error.value.problem) == ("intermediate", "missing_support")
     monkeypatch.setattr(anton.ChatSession, "close_worktree_backends", lambda: None, raising=False)
     with pytest.raises(AntonTooOld):
         anton_launch.installed_anton_version()
@@ -414,9 +528,52 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
         anton_launch.installed_anton_version()
 
 
-async def test_confined_build_and_review_require_git_storage_in_the_project(
-    api, body, starts, factory_home, repository, tmp_path, monkeypatch,
+@pytest.mark.parametrize(("installed", "has_support", "problem"), [
+    (None, True, "not_installed"),
+    ("2.26.12.10.1rc4", True, "too_old"),
+    ("2.26.12.10.1rc3.dev5+g1234abc", True, "too_old"),
+    # A build past rc4 without the worktree support, as factory-m0 builds before the support lands.
+    ("2.26.12.10.1rc5.dev1+g44de8160", False, "missing_support"),
+    ("2.26.12.20.1", False, "missing_support"),
+    (anton_launch.ANTON_REQUIRED_VERSION + "+g35a84c2a6", False, "missing_support"),
+    # The worktree support merged by squash sits fewer commits past rc4 than its branch did, and still runs.
+    ("2.26.12.10.1rc5.dev2+g1234abc", True, None),
+    ("2.26.12.20.1", True, None),
+])
+def test_the_version_refusal_names_what_keeps_anton_from_factory(monkeypatch, installed, has_support, problem):
+    """A release newer than the floor that lacks the worktree support no longer reads as too old, and a missing
+    package sends no installed version."""
+    from importlib.metadata import PackageNotFoundError
+
+    from anton.core import session as anton
+
+    def package_version(_name):
+        if installed is None:
+            raise PackageNotFoundError("anton-agent")
+        return installed
+
+    fields = {"cell_working_directory": None, "worktree_dirs": None} if has_support else {"cell_working_directory": None}
+    monkeypatch.setattr(anton_launch, "version", package_version)
+    monkeypatch.setattr(anton, "ChatSessionConfig", SimpleNamespace(__dataclass_fields__=fields))
+    monkeypatch.setattr(anton, "ChatSession", SimpleNamespace(close_worktree_backends=lambda: None))
+    if problem is None:
+        assert anton_launch.installed_anton_version() == installed
+        return
+    with pytest.raises(AntonTooOld) as refused:
+        anton_launch.installed_anton_version()
+    assert (refused.value.problem, refused.value.installed) == (problem, installed)
+    headers = refused.value.headers()
+    assert headers[anton_launch.ANTON_REQUIRED_HEADER] == anton_launch.ANTON_REQUIRED_VERSION
+    assert headers[anton_launch.ANTON_PROBLEM_HEADER] == problem
+    assert headers.get(anton_launch.ANTON_INSTALLED_HEADER) == installed
+
+
+@pytest.mark.parametrize(("kind", "roles"), [("feature", ("build", "review")), ("debug", ("debug",))])
+async def test_confined_writers_require_git_storage_in_the_project(
+    api, body, starts, factory_home, repository, tmp_path, monkeypatch, kind, roles,
 ):
+    """Every agent that writes code commits in the source clone's Git storage, so a confined one refuses at
+    prepare and at the go while that storage sits outside the Project."""
     from cowork.factory import branch_worktrees
 
     db_uri = factory_home.db_uri
@@ -432,20 +589,20 @@ async def test_confined_build_and_review_require_git_storage_in_the_project(
     monkeypatch.setattr(anton_launch, "desktop_sandbox_on", lambda: True)
     sent = []
 
-    async def send(turn):
+    async def send(*, turn, ui_locale):
         sent.append(turn.input)
 
     monkeypatch.setattr(launch_routes, "start_anton_turn", send)
     set_project(separate)
     async with api as client:
-        item, _ = await _start_item(client, body, "feature")
+        item, _ = await _start_item(client, body, kind)
         await _gate(client, item)
         holder = None
-        for role in ("build", "review"):
+        for role in roles:
             agent = str(uuid4())
             card = _only_card(factory_home)
             assert card.proposal.flow_agent == role
-            if role == "build":
+            if role != "review":
                 approved = await _branch_start(client, card, pick=starts)
             else:
                 approved = await _answer(client, card, "start", pick=starts)
@@ -470,10 +627,18 @@ async def test_confined_build_and_review_require_git_storage_in_the_project(
             set_project(original)
             launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
             assert launched.status_code == 200, launched.text
-            assert len(sent) == (1 if role == "build" else 2)
+            assert len(sent) == roles.index(role) + 1
             assert f"You are {role.capitalize()} " in sent[-1]
             assert "Your sign-off" in sent[-1] and "To hand off:" in sent[-1]
+            assert "Recall anton-git-pr before working with the repository or a pull request." in sent[-1]
             assert sent[-1].endswith(launched.json()["start_line"])
+            # A stopped writer that takes its folders back is checked the same way.
+            _set_state(factory_home, agent, "stopped")
+            set_project(separate)
+            refused = await client.post("/api/v1/factory/worktrees/reacquire", headers=WINDOW,
+                                        json={"session_id": agent, "expected_holder_session_id": None})
+            assert (refused.status_code, refused.json()["error"]) == (422, "anton_git_source_unwritable"), refused.text
+            set_project(original)
             if role == "build":
                 _set_state(factory_home, agent, "idle")
                 await _gate(client, item, "sign_off")
@@ -485,7 +650,7 @@ async def test_confined_build_and_review_require_git_storage_in_the_project(
 async def test_start_work_keeps_its_detached_revision_after_build_creates_the_branch(
     api, body, starts, factory_home, repository, monkeypatch,
 ):
-    async def send(turn):
+    async def send(*, turn, ui_locale):
         pass
 
     monkeypatch.setattr(launch_routes, "start_anton_turn", send)
@@ -506,11 +671,47 @@ async def test_start_work_keeps_its_detached_revision_after_build_creates_the_br
         revision = git(folders[0], "rev-parse", "HEAD")
         other = git(folders[0], "rev-parse", "main")
         assert other != revision
-        git(folders[0], "checkout", "--detach", other)
-        with pytest.raises(AntonWorkspaceUnavailable), anton_turn_workspace(
-            db_uri=factory_home.db_uri, conversation_id=reader, project_id=body["project_id"],
-        ):
-            pytest.fail("Reader resumed at a different revision")
+        monkeypatch.setattr(anton_events, "registered_anton_store", lambda: factory_home.db_uri)
+        for move in (("checkout", "--detach", other), ("checkout", "-b", "notes", revision)):
+            git(folders[0], *move)
+            with pytest.raises(AntonWorkspaceUnavailable, match=anton_launch.CHECKOUT_MOVED), anton_turn_workspace(
+                db_uri=factory_home.db_uri, conversation_id=reader, project_id=body["project_id"],
+            ):
+                pytest.fail("Reader resumed at a different revision")
+            assert await _refused_send(db_uri=factory_home.db_uri, conversation_id=reader) == anton_launch.CHECKOUT_MOVED
+
+
+async def test_each_turn_carries_the_standards_its_agents_role_takes(
+    api, body, starts, factory_home, repository, monkeypatch,
+):
+    """A Build go's turn gets the user's Coding and Writing standards and a Start work turn the Writing standard
+    alone, as a Codex engine agent's instructions carry them (``engine_memory_instructions``)."""
+    db_uri = factory_home.db_uri
+    _save_all(db_uri)
+    standards: dict[str, str] = {}
+
+    async def send(*, turn, ui_locale):
+        with anton_turn_workspace(db_uri=db_uri, conversation_id=turn.conversation, project_id=body["project_id"]) as ws:
+            standards[turn.conversation] = ws.standards
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    reader, build = str(uuid4()), str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, {**body, "work_kind": "feature"}, starts)
+        await _prepare(client=client, receipt=receipt, session_id=reader)
+        assert (await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, reader))).status_code == 200
+        await _gate(client, receipt["id"])
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=starts)).status_code == 200
+        assert (await prepare(client, card, build)).status_code == 200
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go({"proposal_ask_id": card.ask_id}, build))
+        assert launched.status_code == 200, launched.text
+
+    assert _headings(standards[build]) == _expected("build") == {StandardSlot.CODING, StandardSlot.WRITING}
+    assert _headings(standards[reader]) == _expected("start_work") == {StandardSlot.WRITING}
+    for text in standards.values():
+        assert text.startswith(f"{STANDARDS_HEADING}\n\n{STANDARDS_BEFORE_MEMORY_PRECEDENCE}\n\n")
+    assert TEXTS[StandardSlot.CODING] in standards[build]
 
 
 async def test_writer_rechecks_without_blocking_other_writes_and_delete_releases_its_lease(
@@ -533,7 +734,7 @@ async def test_writer_rechecks_without_blocking_other_writes_and_delete_releases
         with write_transaction(db_uri=db_uri) as db:
             db.get(Project, UUID(body["project_id"])).display_name = "Other work completed"
 
-    async def send(turn):
+    async def send(*, turn, ui_locale):
         pass
 
     monkeypatch.setattr(launch_routes, "start_anton_turn", send)
@@ -594,7 +795,7 @@ async def test_anton_refuses_an_undeliverable_port_before_claiming_the_checkout(
 async def test_restart_releases_abandoned_readers_independently(
     api, body, starts, factory_home, repository, tmp_path, monkeypatch,
 ):
-    async def send(turn):
+    async def send(*, turn, ui_locale):
         pass
 
     from cowork.factory.worktree_roots import FACTORY_FOLDER
@@ -631,7 +832,7 @@ async def test_restart_releases_abandoned_readers_independently(
 async def test_failed_anton_writer_handoff_restores_the_predecessor_and_reopens_the_card(
     api, body, starts, factory_home, repository, monkeypatch,
 ):
-    async def refuse(turn):
+    async def refuse(*, turn, ui_locale):
         raise RuntimeError("first turn refused")
 
     monkeypatch.setattr(launch_routes, "start_anton_turn", refuse)
@@ -654,16 +855,20 @@ async def test_failed_anton_writer_handoff_restores_the_predecessor_and_reopens_
             assert db.get(Conversation, UUID(session_id)) is None
 
 
+@pytest.mark.parametrize("closed", [None, *sorted(CLOSED_WORK_ITEM_STATES)])
 async def test_end_before_the_first_question_never_readopts_the_empty_chat(
-    api, body, starts, monkeypatch, factory_home,
+    api, body, starts, monkeypatch, factory_home, closed,
 ):
+    """End before the first question discards the empty chat and binds its cancellation. The go's ask reopens for
+    one explicit retry, unless the work item closed while the agent was starting: no go on it can start, so the ask
+    stays answered."""
     db_uri = factory_home.db_uri
     monkeypatch.setattr(anton_events, "registered_anton_store", lambda: db_uri)
     preparing, ended = asyncio.Event(), asyncio.Event()
     (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
     session_id = str(uuid4())
 
-    async def delayed_send(turn):
+    async def delayed_send(*, turn, ui_locale):
         preparing.set()
         await ended.wait()
 
@@ -681,12 +886,258 @@ async def test_end_before_the_first_question_never_readopts_the_empty_chat(
         checking = asyncio.create_task(client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id)))
         try:
             await asyncio.wait_for(preparing.wait(), 4)
+            if closed is not None:
+                with write_transaction(db_uri=db_uri) as db:
+                    db.get(FactoryWorkItemRow, receipt["id"]).state = closed
             reply = await asyncio.wait_for(client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP), 4)
             assert reply.status_code == 204, reply.text
         finally:
             ended.set()
         result = await checking
         assert result.status_code == 409, result.text
-        assert _only_card(factory_home).ask_id == receipt["proposal_ask_id"]
+        if closed is None:
+            assert _only_card(factory_home).ask_id == receipt["proposal_ask_id"]
+        else:
+            assert read_factory_state(db_uri=db_uri).open_asks == []
         with Session(get_engine(db_uri)) as db:
             assert db.get(Conversation, UUID(session_id)) is None
+            go = db.get(AskRow, receipt["proposal_ask_id"])
+            assert go.state == ("open" if closed is None else "answered")
+            assert db.get(FactoryLaunchCancellation, session_id).ask_id == go.ask_id
+
+
+async def _prepare_opening(client, *, receipt, session_id, opened_seq):
+    return await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+        "work_item_id": receipt["id"], "session_id": session_id, "flow_agent": "start_work", "env": {},
+        "ask_id": receipt["proposal_ask_id"], "opened_seq": opened_seq,
+    })
+
+
+def _opened_seq(factory_home, ask_id):
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        return db.get(AskRow, ask_id).opened_seq
+
+
+async def test_prepare_refuses_an_anton_opening_before_it_makes_anything(
+    api, body, starts, factory_home, repository, monkeypatch,
+):
+    """Prepare answers the go check's version refusal, with its headers, for a reader's and a writer's opening
+    whose go picked Anton, before it makes a worktree, reserves a branch or runs setup. Other openings pass."""
+    def unusable():
+        raise AntonTooOld(problem="not_installed", installed=None)
+
+    def made(session_id):
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            return (db.exec(select(FactoryWorktree.id).where(FactoryWorktree.session_id == session_id)).first(),
+                    db.exec(select(FactoryBranchLease.worktree_id).where(FactoryBranchLease.session_id == session_id)).first(),
+                    session_ports(session=db, session_id=session_id))
+
+    reader, writer, claude = str(uuid4()), str(uuid4()), str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, {**body, "work_kind": "feature"}, starts)
+        claude_receipt = await _opening(client, {**body, "request_id": str(uuid4()), "work_kind": "feature"},
+                                        {**PICK, "harness": "claude_code"})
+        item, _ = await _start_item(client, {**body, "request_id": str(uuid4())}, "feature")
+        await _gate(client, item)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=starts)).status_code == 200
+        monkeypatch.setattr(anton_launch, "installed_anton_version", unusable)
+        refusals = (
+            await _prepare_opening(client, receipt=receipt, session_id=reader,
+                                   opened_seq=_opened_seq(factory_home, receipt["proposal_ask_id"])),
+            await prepare(client, card, writer),
+        )
+        for refused, session_id in zip(refusals, (reader, writer), strict=True):
+            assert (refused.status_code, refused.json()) == (409, {"detail": "anton_too_old"}), refused.text
+            assert refused.headers[anton_launch.ANTON_PROBLEM_HEADER] == "not_installed"
+            assert refused.headers[anton_launch.ANTON_REQUIRED_HEADER] == anton_launch.ANTON_REQUIRED_VERSION
+            assert anton_launch.ANTON_INSTALLED_HEADER not in refused.headers
+            assert made(session_id) == (None, None, {})
+        other = await _prepare_opening(client, receipt=claude_receipt, session_id=claude,
+                                       opened_seq=_opened_seq(factory_home, claude_receipt["proposal_ask_id"]))
+        assert other.status_code == 200, other.text
+
+
+async def test_a_failure_after_the_go_commits_answers_that_the_start_is_unconfirmed(
+    api, body, starts, factory_home, monkeypatch,
+):
+    """Once the go committed and the first turn may run, a later error that isn't a refusal answers 503
+    anton_start_unconfirmed, which desktop main shows with Retry, instead of a 500 it would poll on."""
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid4())
+    sent = []
+
+    async def send(*, turn, ui_locale):
+        sent.append(turn)
+
+    def unwritable(**_kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    monkeypatch.setattr(anton_launch, "confirm_anton_first_turn", unwritable)
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))
+        assert (response.status_code, response.json()["detail"]) == (503, anton_launch.ANTON_START_UNCONFIRMED)
+        assert len(sent) == 1
+        with Session(get_engine(factory_home.db_uri)) as db:
+            assert db.get(Conversation, UUID(session_id)) is not None
+
+
+@pytest.mark.parametrize("failure", ["work_item_gone", "other_owner", "chat_exists", "launched_by_another_go"])
+async def test_an_anton_go_answers_the_refusals_desktop_main_acts_on(
+    api, body, starts, factory_home, monkeypatch, failure,
+):
+    """A work item that is gone or isn't this owner's reads as closed, which releases the prepared worktree, and a
+    chat that already launched reads as a used go, whose start desktop main recovers."""
+    from cowork.factory import launches
+    from cowork.factory.work_items import WorkItemNotFound
+
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid4())
+
+    def gone(**_kwargs):
+        raise WorkItemNotFound
+
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        if failure == "work_item_gone":
+            monkeypatch.setattr(launches, "get_work_item_in_transaction", gone)
+        elif failure == "other_owner":
+            monkeypatch.setattr(anton_launch, "factory_owner_user_id", lambda: "another-account")
+        elif failure == "chat_exists":
+            with Session(get_engine(factory_home.db_uri)) as db:
+                db.add(Conversation(id=UUID(session_id), project_id=UUID(body["project_id"]), topic="Launched", harness="anton"))
+                db.commit()
+        else:
+            # Another opening's go already spent itself on this session, so the session has launched.
+            other = await _opening(client, {**body, "request_id": str(uuid4())}, starts)
+            with write_transaction(db_uri=factory_home.db_uri) as db:
+                spent = db.get(AskRow, other["proposal_ask_id"])
+                spent.launch_session_id = session_id
+                db.add(spent)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))
+    expected = "go_used" if failure in ("chat_exists", "launched_by_another_go") else "go_work_item_closed"
+    assert (response.status_code, response.json()["detail"]) == (409, expected)
+
+
+async def test_a_cancelled_launch_never_reads_as_started(api, body, starts, factory_home, monkeypatch):
+    """A launch whose start failed or ended, while its ask couldn't reopen, keeps its answered ask. Its opening
+    then reads as not found, never as a used Start whose chat desktop main would open."""
+    async def send(*, turn, ui_locale):
+        pass
+
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        assert (await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))).status_code == 200
+        item_path = FACTORY_WORK_ITEMS_PATH + "/" + receipt["id"]
+        params = {"ask_id": receipt["proposal_ask_id"]}
+        opening = await client.get(item_path + "/launch-opening", headers=START, params=params)
+        assert (opening.json()["state"], opening.json()["session_id"]) == ("used", session_id)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=receipt["proposal_ask_id"]))
+        cancelled = await client.get(item_path + "/launch-opening", headers=START, params=params)
+        assert (cancelled.status_code, cancelled.json()["detail"]) == (404, "launch_opening_not_found")
+        first = await client.get(item_path + "/first-start", headers=START)
+        assert (first.json()["state"], first.json()["session_id"]) == ("used", None)
+
+
+async def test_a_closed_items_anton_opening_reads_as_not_found(api, body, starts, factory_home):
+    """A lost go answer's fence reads the opening before it fails the launch. A work item that closed has no go that
+    can start, so its opening reads as not found."""
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        opening_path = FACTORY_WORK_ITEMS_PATH + "/" + receipt["id"] + "/launch-opening"
+        params = {"ask_id": receipt["proposal_ask_id"]}
+        assert (await client.get(opening_path, headers=START, params=params)).json()["state"] == "approved"
+        for state in sorted(CLOSED_WORK_ITEM_STATES):
+            with write_transaction(db_uri=factory_home.db_uri) as db:
+                db.get(FactoryWorkItemRow, receipt["id"]).state = state
+            closed = await client.get(opening_path, headers=START, params=params)
+            assert (closed.status_code, closed.json()["detail"]) == (404, "launch_opening_not_found"), state
+
+
+@pytest.mark.parametrize("harness", ["anton", "claude_code"])
+@pytest.mark.parametrize("state", ["draft", *sorted(CLOSED_WORK_ITEM_STATES)])
+async def test_an_unanswered_go_checks_fence_reopens_a_first_start_only_while_its_item_is_open(
+    api, body, factory_home, request, harness, state,
+):
+    """After an unanswered go check, desktop main fences the attempt before it reads the opening. The fence binds the
+    cancellation whatever the item's state, and reopens the first start's ask only while the item is open, for an
+    Anton go as for a Claude Code one."""
+    pick = request.getfixturevalue("starts") if harness == "anton" else PICK
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, body, pick)
+        ask_id = receipt["proposal_ask_id"]
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.get(FactoryWorkItemRow, receipt["id"]).state = state
+        fence = await client.post(LAUNCH_FAILED_PATH.format(session_id=session_id), headers=DESKTOP,
+                                  json={"reason": "go_check_unanswered", "ask_id": ask_id})
+        assert fence.status_code == 204
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        assert db.get(FactoryLaunchCancellation, session_id).ask_id == ask_id
+        assert db.get(AskRow, ask_id).state == ("open" if state == "draft" else "answered")
+
+
+async def test_a_claude_code_opening_reads_as_before_once_its_launch_is_cancelled_or_its_item_closes(
+    api, body, factory_home,
+):
+    """Only an Anton go's opening hides a cancelled launch or a closed item. A Claude Code first start keeps naming
+    its launch, as it did before Anton agents."""
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, body, PICK)
+        assert (await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])).status_code == 200
+        item_path = FACTORY_WORK_ITEMS_PATH + "/" + receipt["id"]
+        params = {"ask_id": receipt["proposal_ask_id"]}
+
+        async def read() -> tuple[dict, dict]:
+            opening = await client.get(item_path + "/launch-opening", headers=START, params=params)
+            assert opening.status_code == 200, opening.text
+            return opening.json(), (await client.get(item_path + "/first-start", headers=START)).json()
+
+        opening, first_start = await read()
+        assert (opening["session_id"], first_start["session_id"]) == (session_id, session_id)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=receipt["proposal_ask_id"]))
+        assert await read() == (opening, first_start)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.get(FactoryWorkItemRow, receipt["id"]).state = "dropped"
+        assert (await read())[0] == opening
+
+
+async def test_the_first_turn_replies_in_the_apps_language(api, body, starts, factory_home, monkeypatch):
+    """The go check's X-Cowork-UI-Locale reaches the first turn, as a send from the window carries it."""
+    from cowork.handlers import responses
+
+    seen = []
+
+    class Handler:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+            self.last_run_handle = None
+
+        async def handle(self, body):
+            async def stream():
+                yield ""
+
+            return stream()
+
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(responses, "ResponsesHandler", Handler)
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers={**DESKTOP, "X-Cowork-UI-Locale": "pt-PT"},
+                                     json=_go(receipt, session_id))
+    # This stand-in starts no producer, so the start fails after the handler took the locale.
+    assert (response.status_code, response.json()["detail"]) == (409, "anton_start_failed")
+    assert seen == [{"ui_locale": "pt-BR"}]

@@ -671,6 +671,7 @@ class ConversationService:
         if registered_anton_store() != str(self.session.get_bind().url):
             return
         from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
+        from cowork.factory.session_state import SessionProjection
 
         session_id = str(conversation.id)
         record = self.session.get(FactorySessionRecordRow, session_id)
@@ -678,7 +679,8 @@ class ConversationService:
             owner = record.project_id
         else:
             row = self.session.get(FactorySessionRow, session_id)
-            if row is None or row.projection.get("harness") != "anton" or not row.projection.get("records_deleted"):
+            projection = SessionProjection.model_validate(row.projection) if row is not None else None
+            if projection is None or projection.harness != "anton" or not projection.records_deleted:
                 return
             owner = row.project_id
         # Older clients may already have moved it. A move back to its owning Project repairs it.

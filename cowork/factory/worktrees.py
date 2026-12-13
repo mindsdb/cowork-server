@@ -844,6 +844,35 @@ def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorksp
     return tuple(paths)
 
 
+class ReaderMoved(WorktreeRefused):
+    """A reader's detached checkout left the revision Factory prepared it at: another commit, or a branch."""
+
+    def __init__(self) -> None:
+        super().__init__("checkout_failed", "The reader no longer holds its recorded revision")
+
+
+def _at_revision(*, row: FactoryWorktree, path: Path) -> bool:
+    git = _manager(_row_root(row)).git
+    at = git.run(path, "rev-parse", "--show-toplevel", "HEAD").stdout.splitlines()
+    return (len(at) == 2 and Path(at[0]) == path and at[1] == row.commit
+            and git.run(path, "symbolic-ref", "--quiet", "HEAD", check=False).returncode == 1)
+
+
+def reader_left_revision(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether one of a reader's detached checkouts now holds another revision or a branch. A checkout Git can't
+    read here, such as a removed folder, is left to the turn's own check."""
+    for row in _session_rows(session, owner_user_id=owner, session_id=session_id):
+        if row.kind != "worktree" or row.removed_at is not None or row.resource_id is None:
+            continue
+        try:
+            path = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{row.resource_id}")
+            if path.is_dir() and not _at_revision(row=row, path=path):
+                return True
+        except (WorktreeRefused, WorkspaceError, OSError):
+            continue
+    return False
+
+
 def engine_workspaces(
     *, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
     resumed_reader: bool = False, confined_anton_writer: bool = False,
@@ -878,12 +907,8 @@ def engine_workspaces(
             expected_path = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{name}")
         if not path.is_dir() or path.resolve() != expected_path:
             raise WorktreeRefused("checkout_failed", "The prepared Factory folder has moved")
-        if resumed_reader and not branch_rows and row.kind == "worktree":
-            git = _manager(_row_root(row)).git
-            at = git.run(path, "rev-parse", "--show-toplevel", "HEAD").stdout.splitlines()
-            if (len(at) != 2 or Path(at[0]) != expected_path or at[1] != row.commit
-                    or git.run(path, "symbolic-ref", "--quiet", "HEAD", check=False).returncode != 1):
-                raise WorktreeRefused("checkout_failed", "The reader no longer holds its recorded revision")
+        if resumed_reader and not branch_rows and row.kind == "worktree" and not _at_revision(row=row, path=expected_path):
+            raise ReaderMoved()
         # Factory owns removal of its detached worktrees. Code runs in place
         # inside those folders and never uses the user's original checkout.
         result.append(TaskWorkspace(

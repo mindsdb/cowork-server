@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from sqlmodel import Session, col, select
@@ -17,6 +19,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.workspace import WorkspaceError
 from cowork.desktop_sandbox import desktop_sandbox_on
+from cowork.common.paths import dir_open, opened_subdir_nofollow
 from cowork.common.settings.app_settings import TurnQueueSettings
 from cowork.factory.anton_events import read_anton_launch
 from cowork.factory.ask_broker import reopen_launch_ask
@@ -24,18 +27,25 @@ from cowork.factory.ask_records import proposal_of
 from cowork.factory.branch_worktrees import (
     AntonGitSourceUnwritable, WorktreeHeld, confirm, has_branch_authority, release_in_transaction, session_folders,
 )
-from cowork.factory.contract import GoCheckAnswer, GoCheckRequest
+from cowork.factory.contract import GoCheckAnswer, GoCheckRequest, GoRefusal
 from cowork.factory.engine_branch_use import branch_workspace_use, engine_branch_busy
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.go_records import GoPick
 from cowork.factory.launch_frame import agent_frame, with_frame
-from cowork.factory.launches import GoRefused, approved_launch, fail_launch, use_go_in_transaction
+from cowork.factory.launches import ApprovedLaunch, GoRefused, approved_launch, fail_launch, use_go_in_transaction
 from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.standards import STANDARDS_BEFORE_MEMORY_PRECEDENCE, launch_standards, with_standards
+from cowork.factory.start_box import go_item_closed
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem
 from cowork.factory.work_items import get_work_item_in_transaction, restore_failed_handoff
 from cowork.factory.worktree_ports import AntonPortNameUnsupported, session_ports, validate_anton_ports
-from cowork.factory.worktrees import WorktreeRefused, engine_workspaces, git_deadline, release_worktrees, session_worktree_lock
+from cowork.factory.worktrees import (
+    ReaderMoved, WorktreeRefused, engine_workspaces, git_deadline, reader_left_revision, release_worktrees,
+    session_worktree_lock,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.conversation import Conversation
 from cowork.models.message import Message
@@ -43,10 +53,31 @@ from cowork.schemas.responses import ResponsesRequest
 
 logger = logging.getLogger(__name__)
 
-# First Factory source build that also scopes file reads and approvals to the assigned checkouts.
-ANTON_REQUIRED_VERSION = "2.26.12.10.1rc5.dev3"
+#: The first anton version after the 2.26.12.10.1rc4 release, which every Factory source build is at or above.
+#: hatch-vcs numbers a source build by its commit distance from that tag, which a squash merge changes, so the
+#: worktree support check in ``installed_anton_version`` tells a build that can run a Factory agent from one that
+#: can't.
+ANTON_REQUIRED_VERSION = "2.26.12.10.1rc5.dev0"
+#: The headers of the ``anton_too_old`` refusal, which the go check and an Anton opening's worktree prepare answer.
+#: The required version comes always, the installed one unless no anton-agent package is installed, and the
+#: problem names an ``AntonProblem``. Mirrored in cowork's src/shared/factory-contract.ts.
 ANTON_INSTALLED_HEADER = "X-Cowork-Anton-Installed"
 ANTON_REQUIRED_HEADER = "X-Cowork-Anton-Required"
+ANTON_PROBLEM_HEADER = "X-Cowork-Anton-Problem"
+#: What keeps this sidecar's Anton from running a Factory agent: no anton-agent package, a version below
+#: ``ANTON_REQUIRED_VERSION``, or a version at or above it that lacks the worktree support. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+AntonProblem = Literal["not_installed", "too_old", "missing_support"]
+#: The ``detail`` of the go check's 503 once an Anton go committed and a later step failed with an error that isn't
+#: a refusal, so the sidecar can't say whether the first turn started. Retry reads the same opening. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+ANTON_START_UNCONFIRMED = "anton_start_unconfirmed"
+#: The go check's own refusals that an Anton go answers with the contract's code, which desktop main acts on: the
+#: work item is gone, and the chat already launched.
+_ANTON_GO_REFUSALS: dict[str, GoRefusal] = {"work_item_not_found": "go_work_item_closed", "session_launched": "go_used"}
+#: What a send to a Factory Anton agent answers once its checkout can't take another turn.
+CHECKOUT_MOVED = "This agent's checkout moved off its revision. End the agent and start a new one."
+BRANCH_LOST = "This agent no longer holds its branch. End the agent and start a new one."
 
 
 class AntonPortRefused(GoRefused):
@@ -56,24 +87,63 @@ class AntonPortRefused(GoRefused):
 
 
 class AntonTooOld(GoRefused):
-    def __init__(self, installed: str):
+    def __init__(self, *, problem: AntonProblem, installed: str | None):
         super().__init__(status_code=409, detail="anton_too_old")
+        self.problem = problem
         self.installed = installed
 
+    def headers(self) -> dict[str, str]:
+        headers = {ANTON_REQUIRED_HEADER: ANTON_REQUIRED_VERSION, ANTON_PROBLEM_HEADER: self.problem}
+        if self.installed is not None:
+            headers[ANTON_INSTALLED_HEADER] = self.installed
+        return headers
 
-def installed_anton_version() -> str:
+
+def anton_package_version() -> str:
+    """The installed anton-agent's version, when it is at or above ``ANTON_REQUIRED_VERSION``. Raises ``AntonTooOld``
+    with ``not_installed`` or ``too_old`` otherwise. It reads the package's metadata alone, so the go check refuses a
+    missing or old Anton before it waits for the agent runtime's warm-up, which imports anton. A version Python's
+    packaging can't read is never below the floor, so only the worktree support decides it."""
     try:
         installed = version("anton-agent")
     except PackageNotFoundError:
-        installed = "unknown"
+        raise AntonTooOld(problem="not_installed", installed=None) from None
+    # Read here, past the package check: anton-agent depends on packaging, so it is installed wherever anton is.
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        below_floor = Version(installed) < Version(ANTON_REQUIRED_VERSION)
+    except InvalidVersion:
+        below_floor = False
+    if below_floor:
+        raise AntonTooOld(problem="too_old", installed=installed)
+    return installed
+
+
+def installed_anton_version() -> str:
+    """The installed anton-agent's version, when it can run a Factory agent: at or above the floor
+    (``anton_package_version``) and with the worktree support. Raises ``AntonTooOld`` otherwise."""
+    installed = anton_package_version()
     try:
         from anton.core.session import ChatSession, ChatSessionConfig
     except ImportError:
-        raise AntonTooOld(installed) from None
+        raise AntonTooOld(problem="missing_support", installed=installed) from None
     if (not {"cell_working_directory", "worktree_dirs"}.issubset(ChatSessionConfig.__dataclass_fields__)
             or not callable(getattr(ChatSession, "close_worktree_backends", None))):
-        raise AntonTooOld(installed)
+        raise AntonTooOld(problem="missing_support", installed=installed)
     return installed
+
+
+def refuse_an_old_anton_opening(*, db_uri: str, owner: str, ask_id: str, opened_seq: int) -> None:
+    """Raise ``AntonTooOld`` for an opening whose recorded go picked Anton when this sidecar's Anton can't run a
+    Factory agent, so the worktree prepare refuses before it makes a worktree or runs setup. Any other opening,
+    a changed one included, is the prepare's own to check."""
+    with read_transaction(db_uri=db_uri) as db:
+        ask = db.get(AskRow, ask_id)
+        anton = (ask is not None and ask.user_id == owner and ask.opened_seq == opened_seq
+                 and ask.go_pick is not None and GoPick.model_validate(ask.go_pick).harness == "anton")
+    if anton:
+        installed_anton_version()
 
 
 @dataclass(frozen=True)
@@ -81,17 +151,46 @@ class AntonTurnWorkspace:
     folders: tuple[Path, ...]
     ports: dict[str, int]
     flow_agent: FlowAgent | None = None
+    #: The user's standards that ``flow_agent`` takes, under their heading (``with_standards``), or "" for none. The
+    #: harness puts them in the turn's system prompt, as a Codex engine agent gets them in its instructions. Anton
+    #: reads the user's memory itself, so the standards come without ``FactoryLaunchMemory``'s copy of it.
+    standards: str = ""
 
 
 class AntonWorkspaceUnavailable(ValueError):
     """This Factory chat cannot use its former checkout or revert to the Project."""
 
 
+#: What a Factory Anton turn writes to a Project's ``.anton/.gitignore``: Git then ignores the whole folder, which
+#: Anton fills with its memory, artifacts and scratchpad environments, so the Project's ``git status`` stays clean.
+ANTON_FOLDER_IGNORE = "*\n"
+
+
+def ignore_anton_folder(*, project: Path) -> None:
+    """Write ``<project>/.anton/.gitignore`` holding ``*`` when no such file exists. An existing file stays as it is,
+    and the repository's ``.git/info/exclude`` is never touched. A folder that can't be written only logs, so the
+    turn still runs.
+
+    The folder is made and opened without following a link (``opened_subdir_nofollow``, as the harness makes its
+    own ``.anton`` folders under the code sandbox), and the file is created only where nothing stands. Git reads no
+    ignore file through a linked folder, so a write through one would only land outside the Project."""
+    try:
+        with opened_subdir_nofollow(project, ".anton", create=True) as folder:
+            descriptor = dir_open(folder, ".gitignore", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            with os.fdopen(descriptor, "wb") as ignore:
+                ignore.write(ANTON_FOLDER_IGNORE.encode())
+    except FileExistsError:
+        return
+    except OSError:
+        logger.warning("Factory couldn't write the Project's .anton/.gitignore", extra={"project_path": str(project)},
+                       exc_info=True)
+
+
 def _workspace(*, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
                resumed: bool = False) -> AntonTurnWorkspace:
     folders = engine_workspaces(session=session, owner=owner, session_id=session_id, item=item,
                                 flow_agent=flow_agent, allow_failed_setup=allow_failed_setup, resumed_reader=resumed,
-                                confined_anton_writer=flow_agent in ("build", "review") and desktop_sandbox_on())
+                                confined_anton_writer=flow_agent in WRITERS and desktop_sandbox_on())
     if not folders:
         raise AntonWorkspaceUnavailable("This Factory agent has no prepared working folder.")
     ports = session_ports(session=session, session_id=session_id)
@@ -100,18 +199,25 @@ def _workspace(*, session: Session, owner: str, session_id: str, item: WorkItem,
 
 
 def requires_anton_turn(*, session: Session, conversation_id: str, project_id: str | None) -> bool:
-    """Recognize Factory-owned chats and refuse sends to a closed agent before routing or saving its turn."""
+    """Recognize Factory-owned chats, and refuse a send before routing or saving its turn to an agent that has
+    closed, to a writer that no longer holds its branch, and to a reader whose checkout moved off its revision."""
     row = session.get(FactorySessionRow, conversation_id)
-    if row is None or row.projection.get("harness") != "anton":
+    if row is None:
+        return False
+    projection = SessionProjection.model_validate(row.projection)
+    if projection.harness != "anton":
         return False
     record = session.get(FactorySessionRecordRow, conversation_id)
-    if not row.projection.get("records_deleted") and (record is None or record.agent != "anton"):
+    if not projection.records_deleted and (record is None or record.agent != "anton"):
         return False
     if (row.project_id != project_id or row.user_id != factory_owner_user_id() or record is None
-            or row.projection.get("state") == "done" or TurnQueueSettings().is_remote
-            or (row.projection.get("state") == "stopped"
-                and not has_branch_authority(session=session, session_id=conversation_id))):
+            or projection.state == "done" or TurnQueueSettings().is_remote):
         raise AntonWorkspaceUnavailable("This Factory agent cannot start another turn here.")
+    if record.flow_agent in WRITERS:
+        if not has_branch_authority(session=session, session_id=conversation_id):
+            raise AntonWorkspaceUnavailable(BRANCH_LOST)
+    elif reader_left_revision(session=session, owner=row.user_id, session_id=conversation_id):
+        raise AntonWorkspaceUnavailable(CHECKOUT_MOVED)
     return True
 
 
@@ -142,12 +248,18 @@ def anton_turn_workspace(*, db_uri: str | None, conversation_id: str, project_id
                 item = get_work_item_in_transaction(session=db, owner_user_id=launch.scope.user_id,
                                                     work_item_id=launch.scope.work_item_id)
                 row = db.get(FactorySessionRow, conversation_id)
-                if row is None or row.projection.get("state") == "done":
+                if row is None or SessionProjection.model_validate(row.projection).state == "done":
                     raise AntonWorkspaceUnavailable("This Factory agent has ended.")
                 record = db.get(FactorySessionRecordRow, conversation_id)
                 assert record is not None  # read_anton_launch checked this record in the same transaction.
                 workspace = _workspace(session=db, owner=launch.scope.user_id, session_id=conversation_id,
                                        item=item, flow_agent=record.flow_agent, allow_failed_setup=True, resumed=True)
+                workspace = replace(workspace, standards=with_standards(
+                    memory_md="", standards=launch_standards(session=db), flow_agent=record.flow_agent,
+                    precedence=STANDARDS_BEFORE_MEMORY_PRECEDENCE,
+                ))
+        except ReaderMoved as error:
+            raise AntonWorkspaceUnavailable(CHECKOUT_MOVED) from error
         except (StateConflict, WorktreeHeld, WorktreeRefused, WorkspaceError, OSError) as error:
             raise AntonWorkspaceUnavailable("This Factory agent no longer holds its working folders.") from error
         try:
@@ -163,12 +275,13 @@ def release_ended_anton(*, db_uri: str, session_id: str) -> None:
         return
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(FactorySessionRow, session_id)
-        if row is None or row.projection.get("harness") != "anton":
+        projection = SessionProjection.model_validate(row.projection) if row is not None else None
+        if projection is None or projection.harness != "anton":
             return
         launch = last_launch_state_in_transaction(session=db, session_id=session_id)
         if launch is None or launch[1]:
             return
-        if row.projection.get("state") != "done" and db.get(FactoryLaunchCancellation, session_id) is None:
+        if projection.state != "done" and db.get(FactoryLaunchCancellation, session_id) is None:
             return
         owner = row.user_id
         detached = db.exec(select(FactoryWorktree.id).where(
@@ -194,7 +307,9 @@ def discard_empty_anton_chat(*, session: Session, session_id: str) -> bool:
 
 
 def end_pending_anton_start(*, session: Session, ask: AskRow, session_id: str, reason: str) -> None:
-    """End can race the first save. A saved question keeps its chat, while an empty launch can be retried."""
+    """End can race the first save. A saved question keeps its chat, while an empty launch can be retried, unless
+    its work item is gone or closed (``go_item_closed``): no go on that item can start, so its ask stays answered,
+    as ``launches.fail_launch`` leaves it."""
     if not discard_empty_anton_chat(session=session, session_id=session_id):
         ask.go_used_at = datetime.now(UTC)
         return
@@ -204,7 +319,8 @@ def end_pending_anton_start(*, session: Session, ask: AskRow, session_id: str, r
             restore_failed_handoff(session=session, owner=ask.user_id, item_id=ask.work_item_id,
                                    launch_seq=launch[0].seq, session_id=session_id)
     session.add(FactoryLaunchCancellation(session_id=session_id, ask_id=ask.ask_id))
-    reopen_launch_ask(session=session, row=ask, reason=reason)
+    if not go_item_closed(session=session, row=ask):
+        reopen_launch_ask(session=session, row=ask, reason=reason)
 
 
 def fail_anton_start(*, db_uri: str, session_id: str, ask_id: str) -> None:
@@ -223,21 +339,46 @@ def confirm_anton_first_turn(*, db_uri: str, session_id: str, ask_id: str) -> No
     notifier_for(db_uri=db_uri).publish()
 
 
+@dataclass(frozen=True)
+class _ReservedFolder:
+    """A branch folder a writer's go check found reserved for it, which its commit finds unchanged."""
+    worktree_id: int
+    acquired_at: datetime
+    branch: str
+    path: str
+
+
+def _reserved_folders(*, session: Session, session_id: str, owner: str) -> tuple[_ReservedFolder, ...]:
+    return tuple(_ReservedFolder(worktree_id=entry.lease.worktree_id, acquired_at=entry.lease.acquired_at,
+                                 branch=entry.tree.branch, path=entry.folder.path)
+                 for entry in session_folders(session=session, session_id=session_id, owner=owner))
+
+
+def _approved_anton_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLaunch:
+    """The go check's reads, with the refusals desktop main acts on. A work item that is gone, or isn't this
+    owner's, reads as closed, and a chat that already launched reads as a used go, whose start desktop main
+    recovers."""
+    try:
+        launch = approved_launch(session=session, request=request)
+    except GoRefused as refusal:
+        if refusal.detail in _ANTON_GO_REFUSALS:
+            raise GoRefused(status_code=409, detail=_ANTON_GO_REFUSALS[refusal.detail]) from None
+        raise
+    if launch.item is None or launch.row.user_id != factory_owner_user_id():
+        raise GoRefused(status_code=409, detail="go_work_item_closed")
+    return launch
+
+
 def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[ResponsesRequest], None],
                  deadline: float) -> GoCheckAnswer:
-    """Create the conversation and consume the go atomically before any observer sees a turn."""
+    """Create the conversation and consume the go atomically before any observer sees a turn. Once the go commits,
+    an error that isn't a refusal answers ``ANTON_START_UNCONFIRMED``: the first turn may have started."""
     chat_id = UUID(request.session_id)
     session_id = str(chat_id)
 
-    def reserved_folders(db: Session, owner: str) -> tuple[tuple[int, datetime, str, str], ...]:
-        return tuple((entry.lease.worktree_id, entry.lease.acquired_at, entry.tree.branch, entry.folder.path)
-                     for entry in session_folders(session=db, session_id=session_id, owner=owner))
-
     with session_worktree_lock(session_id):
         with read_transaction(db_uri=db_uri) as db:
-            row, checked_pick, checked_item = approved_launch(session=db, request=request)
-            if checked_item is None or row.user_id != factory_owner_user_id():
-                raise GoRefused(status_code=404, detail="work_item_not_found")
+            row, checked_pick, checked_item = _approved_anton_launch(session=db, request=request)
             if TurnQueueSettings().is_remote:
                 raise GoRefused(status_code=409, detail="go_unsupported")
             installed = installed_anton_version()
@@ -245,7 +386,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             frame = agent_frame(item=checked_item, flow_agent=checked_pick.flow_agent, harness="anton",
                                 part_label=checked_proposal.part_label if checked_proposal else None)
             try:
-                reservation = reserved_folders(db, row.user_id)
+                reservation = _reserved_folders(session=db, session_id=session_id, owner=row.user_id)
                 with git_deadline(deadline):
                     workspace = _workspace(session=db, owner=row.user_id, session_id=session_id, item=checked_item,
                                            flow_agent=checked_pick.flow_agent, allow_failed_setup=request.allow_failed_setup)
@@ -259,15 +400,15 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                 raise GoRefused(status_code=409, detail="anton_worktree_not_ready") from None
 
         with write_transaction(db_uri=db_uri) as db:
-            row, pick, item = approved_launch(session=db, request=request)
+            row, pick, item = _approved_anton_launch(session=db, request=request)
             if item != checked_item or pick != checked_pick or proposal_of(row=row) != checked_proposal:
                 raise GoRefused(status_code=409, detail="go_changed")
             if db.get(Conversation, chat_id) is not None:
-                raise GoRefused(status_code=409, detail="session_launched")
+                raise GoRefused(status_code=409, detail="go_used")
             # The session lock protects detached checkouts. Writers can transfer
             # to another session, so recheck their ownership in the commit.
             try:
-                held = reserved_folders(db, row.user_id)
+                held = _reserved_folders(session=db, session_id=session_id, owner=row.user_id)
             except WorktreeHeld:
                 raise GoRefused(status_code=409, detail="anton_worktree_not_ready") from None
             if held != reservation or (pick.flow_agent in WRITERS and not held):
@@ -285,19 +426,26 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             if time.monotonic() >= deadline:
                 raise GoRefused(status_code=503, detail="go_check_late")
 
-    notifier_for(db_uri=db_uri).publish()
     if not isinstance(issued, GoCheckAnswer):
+        notifier_for(db_uri=db_uri).publish()
         raise GoRefused(status_code=409, detail=issued)
-    prompt = with_frame(frame, issued.start_line)
-    if len(workspace.folders) > 1:
-        extra_folders = "\n".join(str(path) for path in workspace.folders[1:])
-        prompt += f"\n\nAdditional repository worktrees:\n{extra_folders}"
     try:
-        start_turn(ResponsesRequest(conversation=issued.session_id, model=issued.model, reasoning_effort=issued.effort,
-                                    harness="anton", input=prompt, stream=True))
-    except Exception as error:
-        fail_anton_start(db_uri=db_uri, session_id=session_id, ask_id=request.ask_id)
-        logger.warning("Factory Anton first turn failed for %s (%s)", session_id, type(error).__name__)
-        raise GoRefused(status_code=409, detail="anton_start_failed") from None
-    confirm_anton_first_turn(db_uri=db_uri, session_id=session_id, ask_id=request.ask_id)
+        notifier_for(db_uri=db_uri).publish()
+        prompt = with_frame(frame, issued.start_line)
+        if len(workspace.folders) > 1:
+            extra_folders = "\n".join(str(path) for path in workspace.folders[1:])
+            prompt += f"\n\nAdditional repository worktrees:\n{extra_folders}"
+        try:
+            start_turn(ResponsesRequest(conversation=issued.session_id, model=issued.model,
+                                        reasoning_effort=issued.effort, harness="anton", input=prompt, stream=True))
+        except Exception as error:
+            fail_anton_start(db_uri=db_uri, session_id=session_id, ask_id=request.ask_id)
+            logger.warning("Factory Anton first turn failed for %s (%s)", session_id, type(error).__name__)
+            raise GoRefused(status_code=409, detail="anton_start_failed") from None
+        confirm_anton_first_turn(db_uri=db_uri, session_id=session_id, ask_id=request.ask_id)
+    except GoRefused:
+        raise
+    except Exception:
+        logger.exception("Factory Anton start for %s is unconfirmed after its go committed", session_id)
+        raise GoRefused(status_code=503, detail=ANTON_START_UNCONFIRMED) from None
     return issued

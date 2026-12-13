@@ -30,6 +30,7 @@ from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.environment import factory_desktop_owner, factory_owner_user_id
+from cowork.factory.work_item_contracts import WRITERS
 from cowork.common.settings.user_settings import Provider, current_settings_scope, effective_turn_limits
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
@@ -888,18 +889,48 @@ _SANDBOXED_ATTACHMENT_AFFORDANCE = (
 )
 
 
-def _attachment_affordance() -> str:
+# The same rule for a Factory agent, whose files are the folders Factory
+# assigned it (_factory_file_access_rules), not the Project folder.
+_FACTORY_ATTACHMENT_AFFORDANCE = (
+    " Files reach you in exactly two ways: they are already in a folder assigned "
+    "to you above, or the user attaches them to this conversation. If the user "
+    "refers to a file you cannot find in either place, ask them to attach it to "
+    "the conversation, which is how they grant you access. Do not ask them to "
+    "type or paste a filesystem path; you are not permitted to read files that "
+    "are neither in your assigned folders nor attached."
+)
+
+_SANDBOXED_FACTORY_ATTACHMENT_AFFORDANCE = (
+    " Files reach you in exactly three ways: they are already in a folder assigned "
+    "to you above, the user attaches them to this conversation, or they are in "
+    "the shared folder at `{shared}`. If the user refers to a file you cannot "
+    "find in any of these places, ask them to attach it to the conversation, "
+    "which is how they grant you access. Do not ask them to type or paste a "
+    "filesystem path; you are not permitted to read files that are not in your "
+    "assigned folders, attached, or in the shared folder."
+)
+
+
+def _attachment_affordance(*, factory: bool = False) -> str:
     """How a file the agent cannot reach gets to it: _ATTACHMENT_AFFORDANCE,
-    or under the code sandbox _SANDBOXED_ATTACHMENT_AFFORDANCE."""
+    or under the code sandbox _SANDBOXED_ATTACHMENT_AFFORDANCE. A Factory
+    agent's (``factory``) names its assigned folders in place of the project."""
     if not code_sandbox_on():
-        return _ATTACHMENT_AFFORDANCE
-    return _SANDBOXED_ATTACHMENT_AFFORDANCE.format(shared=shared_files_dir())
+        return _FACTORY_ATTACHMENT_AFFORDANCE if factory else _ATTACHMENT_AFFORDANCE
+    template = _SANDBOXED_FACTORY_ATTACHMENT_AFFORDANCE if factory else _SANDBOXED_ATTACHMENT_AFFORDANCE
+    return template.format(shared=shared_files_dir())
 
 
 # What the agent may reach beside the project, in the project context.
 _OTHER_FILES_RULE = (
     "The only other files that you are allowed to access are any items that are attached to the conversation. "
     "Access to any files not attached to the conversation or located outside the project is strictly forbidden. "
+)
+
+# Whose the code sandbox's shared folder is, and how to use it.
+_SHARED_FOLDER_USE = (
+    "Every person's agent on this deployment can read and change the shared folder: use it to hand files "
+    "to other people, never put anything private there, and read and write it in the scratchpad."
 )
 
 
@@ -911,8 +942,7 @@ def _other_files_rule(*, sandboxed: bool) -> str:
     return (
         "The only other files that you are allowed to access are any items that are attached to the conversation, "
         f"and the files in the shared folder at `{shared_files_dir()}`. "
-        "Every person's agent on this deployment can read and change the shared folder: use it to hand files "
-        "to other people, never put anything private there, and read and write it in the scratchpad. "
+        f"{_SHARED_FOLDER_USE} "
         "Access to any other files outside the project is strictly forbidden. "
     )
 
@@ -1123,11 +1153,12 @@ async def _conversation_attachment_context(conversation, *, scope: TenantScope |
     )
 
 
-def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -> str:
+def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation, factory: bool = False) -> str:
     """``_conversation_attachment_context`` for rows already read: None is a
-    listing that could not be read."""
+    listing that could not be read. ``factory`` gives a Factory agent's
+    affordance (_attachment_affordance)."""
     if rows is None:
-        return _attachment_affordance()
+        return _attachment_affordance(factory=factory)
     # Only list files that still exist on disk — a row whose file was
     # deleted would otherwise hand the agent a dead path to chase.
     # Resolve one row at a time: a single bad row (e.g. a path the OS
@@ -1147,7 +1178,7 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -
     if not attached:
         return (
             " No files are currently attached to this conversation."
-            + _attachment_affordance()
+            + _attachment_affordance(factory=factory)
         )
     return (
         " The user has attached the following files to THIS conversation. "
@@ -1222,6 +1253,53 @@ def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
         "and the files in the working folders below. "
         "Access to any files not attached to the conversation and located outside both the project and the "
         "working folders is strictly forbidden. "
+    )
+
+
+def _factory_file_access_rules(*, folders: tuple[Path, ...], folder_paths: list[str], sandboxed: bool) -> str:
+    """The prompt sentences that say which files a Factory agent may reach: every folder Factory assigned it, read
+    and write, then what _file_access_rules allows beside an ordinary chat's project."""
+    others = "any items that are attached to the conversation"
+    if folder_paths:
+        others += " and the files in the working folders below"
+    shared = ""
+    if sandboxed:
+        others += f", and the files in the shared folder at `{shared_files_dir()}`"
+        shared = " " + _SHARED_FOLDER_USE
+    return (
+        f"You may read and write the files in every folder assigned to you: {', '.join(map(str, folders))}. "
+        f"The only other files that you are allowed to access are {others}, and the artifacts, skill drafts and "
+        f"output folder named above.{shared} Access to any other file is strictly forbidden. "
+    )
+
+
+def _works_in_project(*, workspace: "AntonTurnWorkspace", base: Path) -> bool:
+    """Whether a Factory agent works in the Project folder itself, as one in a Project with no repository does
+    (``cowork.factory.worktrees._no_repository_rows``). Its prompt then names the Project as its files, as an
+    ordinary chat's does, since a checkout of its own doesn't exist, with the exceptions in .anton/ that a Factory
+    agent's file-access rules name (``_factory_exceptions``)."""
+    return workspace.folders[0].resolve() == base.resolve()
+
+
+def _factory_exceptions(*, artifacts_dir: Path, skill_drafts_dir: Path, output_dir: Path) -> str:
+    """The folders under the Project's .anton/ that a Factory agent may reach, which _factory_file_access_rules
+    calls "the artifacts, skill drafts and output folder named above". Anton writes its output, such as the
+    reading-files skill's extracted text, to the Project's output folder (anton's ``ChatSessionConfig``
+    ``output_dir``), never to the checkout."""
+    return (
+        f"(the artifacts under `{artifacts_dir}`, the skill drafts under `{skill_drafts_dir}` and the output folder "
+        f"`{output_dir}` are the exceptions)"
+    )
+
+
+def _factory_project_paragraph(*, label: str, folders: tuple[Path, ...], base: Path, exceptions: str) -> str:
+    """The opening of a Factory agent's project context: its checkout, its other repositories, and the Project
+    folder it must leave alone but for ``exceptions`` (``_factory_exceptions``)."""
+    others = f", and your other repositories are {', '.join(map(str, folders[1:]))}" if len(folders) > 1 else ""
+    return (
+        f"You are operating in the project {label} as a Factory agent. Your checkout is {folders[0]}{others}. "
+        "Read and change the work item's files there. "
+        f"The Project folder at {base} is the user's own checkout, which you must not read or change {exceptions}. "
     )
 
 
@@ -1446,6 +1524,7 @@ class AntonHarness:
 
         from cowork.factory.anton_events import registered_anton_store
         from cowork.factory.anton_launch import anton_turn_workspace
+        from cowork.factory.worktree_file_routes import SessionWorkingFolders
 
         factory_store = registered_anton_store()
         lease = ExitStack()
@@ -1498,6 +1577,12 @@ class AntonHarness:
                 turn_kwargs["trace_tags"] = trace_tags
             if "trace_metadata" in _turn_params:
                 turn_kwargs["trace_metadata"] = trace_metadata
+            # A Factory agent saves images in its checkout, outside the project, and its tab reads them through the
+            # session's worktree file route, for the signed-in account that route serves, which anton_turn_workspace
+            # checked owns this agent.
+            working_folders = None
+            if factory_workspace is not None and (owner := factory_owner_user_id()):
+                working_folders = SessionWorkingFolders(db_uri=factory_store, owner=owner, session_id=str(conv_id))
             yield TurnContext(
                 question=prompt_text(input),
                 files=AgentFiles.on_this_server(
@@ -1510,6 +1595,7 @@ class AntonHarness:
                 # Read from the saved answers, since the session's history is
                 # what anton seeds the model with, not the figures' events.
                 earlier_answers=await read_earlier_answers(conversation_id=conv_id, scope=_units_scope()),
+                working_folders=working_folders,
             )
             # The turn's record of the learned memory it read goes out once,
             # with the first event after anton builds the prompt, which it does
@@ -1950,6 +2036,12 @@ class AntonHarness:
         sandboxed = code_sandbox_on()
         if sandboxed:
             refuse_a_linked_project(base)
+        if factory_workspace is not None:
+            # A Factory agent leaves the Project's git status as it found it,
+            # though its turns fill the Project's .anton folder.
+            from cowork.factory.anton_launch import ignore_anton_folder
+
+            ignore_anton_folder(project=base)
 
         # Per-project skills
         project_skills_dir = base / "skills"
@@ -1980,7 +2072,7 @@ class AntonHarness:
         elicitor = build_elicitor(
             str(conversation.id),
             interactive=interactive,
-            write_approval=factory_workspace is not None or anton_settings.write_approval is True,
+            write_approval=anton_settings.write_approval is True,
         )
         # Asks the user's open preview whether an edited artifact runs. Only
         # where the cowork app tails the turn: a scheduled run or a channel
@@ -2072,7 +2164,9 @@ class AntonHarness:
         if doc_tool_ctx is not None:
             # An attached image may go in a doc (copied beside it).
             doc_tool_ctx.attached_files = frozenset(Path(a.path) for a in attachment_rows or [] if a.path)
-        attachment_context = _attachment_context_for(attachment_rows, conversation=conversation)
+        attachment_context = _attachment_context_for(
+            attachment_rows, conversation=conversation, factory=factory_workspace is not None,
+        )
         # Canonical order (ConversationService._MESSAGE_ORDER: seq, role, id);
         # the bare `conversation.messages` relationship is unordered and would
         # scramble a turn's tool_use/tool_result block-rows. The same unit
@@ -2116,22 +2210,57 @@ class AntonHarness:
             user, channel_context=channel_context,
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
+        # The folders in .anton/ the agent may reach. A Factory agent's file-access rules also name the output
+        # folder, so its paragraph does too, whether it works in a checkout or in the Project folder.
+        if factory_workspace is None:
+            anton_folder_exceptions = (
+                f"(the artifacts under `{str(artifacts_dir)}` and the skill drafts under `{str(skill_drafts_dir)}` "
+                "are the exceptions)"
+            )
+        else:
+            anton_folder_exceptions = _factory_exceptions(
+                artifacts_dir=artifacts_dir, skill_drafts_dir=skill_drafts_dir, output_dir=anton_dir / "output",
+            )
+        # A Factory agent works in checkouts of its own, and the Project folder
+        # is the user's, so its prompt names the checkouts as its files. One in
+        # a Project with no repository works in the Project folder itself.
+        if factory_workspace is not None and not _works_in_project(workspace=factory_workspace, base=base):
+            project_paragraph = _factory_project_paragraph(
+                label=display_label(conversation.project), folders=factory_workspace.folders, base=base,
+                exceptions=anton_folder_exceptions,
+            )
+            working_directory = (
+                f"Your scratchpad's working directory is {factory_workspace.folders[0]}: "
+                "bare relative paths like `open('data.csv')` resolve from the checkout root."
+            )
+        else:
+            project_paragraph = (
+                # Conversational only. The next line hands the agent the real path,
+                # so the name here never has to resolve to anything (ENG-1676).
+                f"You are operating in the project {display_label(conversation.project)}. "
+                f"You have access to all of the files in the project at {str(base)} except for the .anton/ directory "
+                f"{anton_folder_exceptions}. "
+            )
+            working_directory = (
+                f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` "
+                "resolve from the project root."
+            )
+        file_access_rules = (
+            _file_access_rules(folder_paths, sandboxed=sandboxed) if factory_workspace is None
+            else _factory_file_access_rules(folders=factory_workspace.folders, folder_paths=folder_paths,
+                                            sandboxed=sandboxed)
+        )
         project_context = (
-            # Conversational only. The next line hands the agent the real path,
-            # so the name here never has to resolve to anything (ENG-1676).
-            f"You are operating in the project {display_label(conversation.project)}. "
-            f"You have access to all of the files in the project at {str(base)} except for the .anton/ directory "
-            f"(the artifacts under `{str(artifacts_dir)}` and the skill drafts under `{str(skill_drafts_dir)}` "
-            "are the exceptions). "
-            "Everything else in .anton/ is off limits. Do not mention the .anton/ directory in your responses. "
+            project_paragraph
+            + "Everything else in .anton/ is off limits. Do not mention the .anton/ directory in your responses. "
             "You can perform operations on these files via the scratchpad. "
             + _project_file_actions_rule(anton_settings.act_first)
-            + _file_access_rules(folder_paths, sandboxed=sandboxed)
+            + file_access_rules
             + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
-            f"Your scratchpad's working directory is {factory_workspace.folders[0] if factory_workspace else base}. Bare relative paths resolve there."
+            + working_directory
             # Each turn's scratchpad processes are killed when the turn ends
             # (close_session_scratchpads), with their whole process group.
-            " Processes and threads a scratchpad cell starts are stopped when your reply ends: "
+            + " Processes and threads a scratchpad cell starts are stopped when your reply ends: "
             "variables carry over to the next turn, running servers do not. "
             + backends_rule
             # Only a turn with a browser hears about it. Where no listed
@@ -2233,6 +2362,13 @@ class AntonHarness:
                         },
                     )
                     raise
+            if factory_workspace is not None:
+                # A work-item chat reaches GitHub and Linear through their hosted
+                # MCP servers, whose writes ask first (confirm_connector_writes
+                # below), never with a token in a cell's environment.
+                from .factory_tools import FactoryConnectionsVault
+
+                data_vault = FactoryConnectionsVault(source=data_vault)
             # Registers this turn's DS_* names and values for scrubbing, and
             # touches no process state, so a concurrent turn's are left alone.
             from anton.utils.datasources import restore_namespaced_env
@@ -2267,8 +2403,14 @@ class AntonHarness:
 
         try:
             if factory_workspace is not None:
-                from .factory_tools import confirm_connector_writes
-                mcp_tool_defs = confirm_connector_writes(tools=mcp_tool_defs)
+                from .factory_tools import confirm_connector_writes, rate_custom_tools
+
+                custom_tools = (
+                    await rate_custom_tools(vault=data_vault, connections=vault_connections)
+                    if data_vault is not None
+                    else {}
+                )
+                mcp_tool_defs = confirm_connector_writes(tools=mcp_tool_defs, custom_tools=custom_tools)
             # Google Drive: Picker-granted files are per-project connection data
             # (ConnectionsService.picked_files_by_project), so they are rendered
             # here rather than from the connector spec.
@@ -2287,6 +2429,10 @@ class AntonHarness:
                 integration_guidance += describe_project_pages(
                     service.picked_files_by_project(data_vault, conversation.project.name, engine="notion")
                 )
+                if factory_workspace is not None:
+                    from .factory_tools import enterprise_connections_guidance
+
+                    integration_guidance += enterprise_connections_guidance(names=data_vault.enterprise_connections())
             if not interactive and disabled_connections:
                 # A scheduled task left these out, so they're hidden from the
                 # turn; without a word the agent would just say it can't.
@@ -2451,7 +2597,7 @@ class AntonHarness:
                     sync_turn_skill_links(skills_dir=view, wanted=ordinary_dirs)
                     anton_settings.skills_root = view
                     read_only_dirs.append(view)
-            if factory_workspace is not None and factory_workspace.flow_agent in ("build", "review"):
+            if factory_workspace is not None and factory_workspace.flow_agent in WRITERS:
                 from cowork.services.skills import BUILTIN_SKILLS_DIR
 
                 if turn_scratch_dir is None:
@@ -2539,6 +2685,9 @@ class AntonHarness:
                         + f"{output_context}"
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
+                        # The user's standards for a Factory agent's role (AntonTurnWorkspace.standards).
+                        + (f"\n\n{factory_workspace.standards}" if factory_workspace and factory_workspace.standards
+                           else "")
                     ),
                 ),
                 workspace=workspace,

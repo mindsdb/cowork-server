@@ -6,9 +6,11 @@ from typing import get_args
 
 import pytest
 from anton.core.tools.skill_format import parse_skill_dir
+from anton.core.tools.tool_defs import ASK_USER_TOOL
 
 from cowork.factory.handoffs import AGENT_STEPS, PLAN_STEPS, flow_agents, step_allowed
-from cowork.factory.launch_frame import AGENT_FRAMES, agent_frame, frame_step_ids, served_tools
+from cowork.factory.launch_frame import AGENT_FRAMES, FrameHarness, agent_frame, frame_step_ids, served_tools
+from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.services.skills import BUILTIN_SKILLS_DIR
@@ -24,6 +26,10 @@ NUMBERED_STEP = re.compile(r"^\d+\. \*\*.*$", re.MULTILINE)
 STEP_ID = re.compile(r"^\d+\. \*\*[^*\n]+\*\*[^`\n]* `([a-z_]+)`\.")
 #: Every agent on every kind whose flow holds it, the item with no kind included.
 FLOW_CASES = tuple((kind, agent) for kind in (*get_args(WorkKind), None) for agent in flow_agents(kind))
+#: The tools a harness registers itself that its frame may name, from that harness's own definitions.
+OWN_TOOLS: dict[FrameHarness, frozenset[str]] = {
+    "claude_code": frozenset(), "codex_engine": frozenset(), "anton": frozenset({ASK_USER_TOOL.name}),
+}
 
 
 def skill_text(flow_agent: FlowAgent) -> str:
@@ -113,7 +119,7 @@ def test_each_writers_plan_stop_is_its_plan_step():
 @pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize(("kind", "agent"), FLOW_CASES)
 def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
-    served = served_tools(flow_agent=agent, harness=harness, work_item_id=ITEM_ID)
+    served = served_tools(flow_agent=agent, harness=harness, work_item_id=ITEM_ID) | OWN_TOOLS[harness]
     frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness=harness)
     named = set(TOOL_NAME.findall(frame))
     assert named, (agent, harness)
@@ -121,13 +127,31 @@ def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
     for tool in UNSERVED_TOOLS:
         assert tool not in served
         assert tool not in frame
-    assert "a status line is a `step_done` progress report" in frame
+    if harness != "anton":
+        assert "a status line is a `step_done` progress report" in frame
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_build_parts_frame_names_only_tools_the_sidecar_serves(harness):
-    served = served_tools(flow_agent="build", harness=harness, work_item_id=ITEM_ID)
+    served = served_tools(flow_agent="build", harness=harness, work_item_id=ITEM_ID) | OWN_TOOLS[harness]
     frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
     named = set(TOOL_NAME.findall(frame))
     assert named, harness
     assert named <= served, (harness, named - served)
+
+
+@pytest.mark.parametrize("agent", WORK_AGENTS)
+def test_an_anton_turn_is_served_no_factory_tool(agent):
+    """An Anton turn registers none of Cowork's Factory tools, so the sidecar lists none for it."""
+    assert served_tools(flow_agent=agent, harness="anton", work_item_id=ITEM_ID) == frozenset()
+
+
+@pytest.mark.parametrize(("kind", "agent", "part_label"), [
+    *((kind, agent, None) for kind, agent in FLOW_CASES),
+    *((kind, "build", "api") for kind, agent in FLOW_CASES if agent == "build"),
+])
+def test_an_anton_frame_names_no_factory_tool_even_unquoted(kind, agent, part_label):
+    """Backticks or not, every Factory tool an Anton frame names is one Anton registers itself."""
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness="anton", part_label=part_label)
+    named = {name for name in TOOLS if re.search(rf"\b{name}\b", frame)}
+    assert named <= OWN_TOOLS["anton"], (kind, agent, named)

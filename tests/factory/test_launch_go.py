@@ -47,7 +47,9 @@ from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.launch_frame import agent_frame
 from cowork.factory.library import write_page
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryWorkItemRow
+from cowork.factory.models import (
+    AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow,
+)
 from cowork.factory.records import (
     LibraryUpdateSessionRecord,
     NextAgentSessionRecord,
@@ -91,7 +93,6 @@ def store(factory_home, factory_work_item_project, monkeypatch) -> Store:
     monkeypatch.setattr(app_secret, "_handoff", HANDOFF)
     monkeypatch.setattr(caps, "_records", {})
     monkeypatch.setattr(caps, "_hosted_launches", {})
-    monkeypatch.setattr(caps, "_denied_hosted_inference", set())
     get_app_settings.cache_clear()
     run_factory_migrations(db_uri=factory_home.db_uri)
     item = create_work_item(
@@ -177,6 +178,28 @@ async def check(
     })
 
 
+@pytest.mark.parametrize(("contents", "skips"), [('{"permissions":{"defaultMode":"dontAsk"}}', True), ("{", None)])
+async def test_changed_hosted_claude_permissions_reopen_the_auto_go_for_a_person(store, contents, skips):
+    open_next_agent(store)
+    pick = PICK.model_copy(update={"launch_mode": "mindshub"})
+    record_go(db_uri=store.db_uri, ask_id=ASK, pick=pick, start_line=START_LINE, go_by="auto")
+    old_opening = stored_ask(store).opened_seq
+    folder = store.home / "claude-mindshub" / store.project_id
+    folder.mkdir(parents=True)
+    (folder / "settings.json").write_text(contents)
+    async with _client() as client:
+        refused = await check(client, session_id=_session(), expected_opened_seq=old_opening)
+        assert (refused.status_code, refused.json()) == (409, {"detail": "go_auto_skips_asks"})
+        assert_nothing_used(store)
+        (card,) = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+        assert card.opened_seq > old_opening
+        assert card.claude_mindshub_skips_asks is skips
+        assert card.proposal.launch_mode == "mindshub"
+        assert stored_ask(store).go_by is None
+        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+        assert (await check(client, session_id=_session(), expected_opened_seq=card.opened_seq)).status_code == 200
+
+
 def plant_memory(store: Store) -> None:
     global_root = Path(get_app_settings().memory.root_dir)
     global_root.mkdir(parents=True, exist_ok=True)
@@ -204,6 +227,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "work_item_id": store.work_item_id, "harness": "claude_code", "launch_mode": "own_login",
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
             "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
+            "auto_memory_directory": None,
             "extra_folders": [],
             "plugin_skills": [{
                 "name": name,
@@ -413,15 +437,28 @@ async def test_no_recorded_go_answers_404_and_writes_nothing(store, case):
     (PICK, "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"launch_mode": None}), "auto", "go_auto_own_login"),
     (PICK.model_copy(update={"harness": "codex_tab", "launch_mode": None, "ultracode": False}), "click", "go_unsupported"),
-    (PICK.model_copy(update={"launch_mode": "mindshub"}), "click", "go_unsupported"),
-    (PICK.model_copy(update={"launch_mode": "mindshub"}), "auto", "go_unsupported"),
-], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab", "mindshub_click", "mindshub_auto"])
+], ids=["auto_own_login", "auto_no_launch_mode", "codex_tab"])
 async def test_a_go_this_launch_must_not_start_answers_409_and_writes_nothing(store, pick, go_by, detail):
     store_go_directly(store, pick=pick, go_by=go_by)
     async with _client() as client:
         response = await check(client, session_id=_session())
     assert (response.status_code, response.json()) == (409, {"detail": detail})
     assert_nothing_used(store)
+
+
+@pytest.mark.parametrize("go_by", ["click", "auto"])
+async def test_held_hosted_go_reopens_the_ask_without_launching(store, go_by):
+    store_go_directly(store, pick=PICK.model_copy(update={"launch_mode": "mindshub"}), go_by=go_by)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+        assert (response.status_code, response.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        row = stored_ask(store)
+        assert (row.state, row.proposal["launch_mode"], row.go_recorded_at) == ("open", "mindshub", None)
+        assert row.launch_failure_reason == "mindshub_cost_records_pending"
+        assert_nothing_used(store)
+        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+        personal = await check(client, session_id=_session())
+        assert (personal.status_code, personal.json()["launch_mode"]) == (200, "own_login")
 
 
 @pytest.mark.parametrize(("flow_agent", "on_work_item", "allowed"), [
@@ -576,6 +613,45 @@ async def test_a_failed_launch_reopens_the_go_and_a_retry_answers_yes(store, rea
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
     assert item.state == "in_progress" and item.session_ids == [first, second]
     assert [(prompt.text, prompt.session_id) for prompt in item.prompts] == [(START_LINE, first), (START_LINE + " again", second)]
+
+
+@pytest.mark.parametrize("reason", ["go_check_unanswered", "spawn_failed"])
+async def test_a_failed_launch_keeps_the_go_answered_once_its_item_closed(store, reason):
+    """The work item closed while its agent was starting, so no go on it can start again: the failure ends the launch
+    and binds its cancellation, and the go's ask stays answered rather than reopening a Start the item can't take."""
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        assert (await check(client, session_id=session)).status_code == 200
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(FactoryWorkItemRow, store.work_item_id).state = "dropped"
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=session), headers=DESKTOP, json={"reason": reason})
+        assert failed.status_code == 204
+    row = stored_ask(store)
+    assert (row.state, row.launch_session_id) == ("answered", session)
+    snapshot = read_factory_state(db_uri=store.db_uri)
+    assert [ask.ask_id for ask in snapshot.open_asks] == []
+    (agent,) = snapshot.sessions
+    assert (agent.session_id, agent.state) == (session, "failed")
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.get(FactoryLaunchCancellation, session).ask_id == ASK
+
+
+@pytest.mark.parametrize("state", ["draft", "done", "dropped", "combined"])
+async def test_a_lost_checks_fence_reopens_the_go_only_while_its_item_is_open(store, state):
+    """A fence for a go check that never answered binds its cancellation whatever the item's state. The go's ask
+    reopens for a new click on an open item and stays answered on a closed one."""
+    recorded_go(store)
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).state = state
+    attempt = _session()
+    async with _client() as client:
+        fence = await client.post(LAUNCH_FAILED_PATH.format(session_id=attempt), headers=DESKTOP,
+                                  json={"reason": "go_check_unanswered", "ask_id": ASK})
+    assert fence.status_code == 204
+    assert stored_ask(store).state == ("open" if state == "draft" else "answered")
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.get(FactoryLaunchCancellation, attempt).ask_id == ASK
 
 
 async def test_a_launch_failure_after_a_hook_ended_the_session_is_404(store):
@@ -755,8 +831,9 @@ async def test_own_login_needs_positive_click_provenance(store, origin):
 
 
 @pytest.mark.parametrize("state", ["done", "dropped", "combined"])
-async def test_the_go_cannot_join_a_closed_item(store, state):
-    recorded_go(store)
+@pytest.mark.parametrize("payer", ["own_login", "mindshub"])
+async def test_the_go_cannot_join_a_closed_item(store, state, payer):
+    recorded_go(store, pick=PICK.model_copy(update={"launch_mode": payer}))
     with write_transaction(db_uri=store.db_uri) as db:
         db.get(FactoryWorkItemRow, store.work_item_id).state = state
     async with _client() as client:
