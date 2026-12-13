@@ -9,6 +9,7 @@ announcement and indexed turn opener.
 import asyncio
 import re
 import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, NamedTuple
@@ -43,6 +44,7 @@ class MailWaitAnswer(BaseModel):
 class _Wait:
     scope: SessionScope
     session_id: str
+    deadline: float
     canceled: bool = False
     started_stopped: bool = False
 
@@ -198,7 +200,8 @@ def _decide(*, wait: _Wait, register: bool) -> MailWaitAnswer | None:
     notify = False
     with write_transaction(db_uri=scope.db_uri) as db, _WAIT_LOCK:
         row = db.get(FactorySessionRow, wait.session_id)
-        if (wait.canceled or row is None or row.user_id != scope.user_id or row.project_id != scope.project_id
+        if (wait.canceled or time.monotonic() >= wait.deadline or row is None
+                or row.user_id != scope.user_id or row.project_id != scope.project_id
                 or row.projection.get("harness") != scope.harness or row.projection.get("work_item_id") != scope.work_item_id
                 or scope.launch_seq is None or row.projection.get("launch_seq") != scope.launch_seq):
             return MailWaitAnswer()
@@ -231,7 +234,10 @@ def _decide(*, wait: _Wait, register: bool) -> MailWaitAnswer | None:
             sender_names = list(dict.fromkeys(_wake_sender(
                 sender=box.senders.get(mail.from_session), other_session=mail.from_session is None,
             ) for mail in announce))
-            sender_name = ", ".join(sender_names)
+            sender_name = sender_names[0]
+            if len(sender_names) > 1:
+                others = len(sender_names) - 1
+                sender_name += f" and {others} other {'agent' if others == 1 else 'agents'}"
             append_in_transaction(session=db, event=events.TurnStarted(
                 user_id=row.user_id, project_id=row.project_id, session_id=row.session_id, work_item_id=row.projection.get("work_item_id"),
                 harness="claude_code", harness_session_id=row.projection.get("harness_session_id"),
@@ -264,9 +270,7 @@ async def wait_for_idle_mail(*, capability: CapabilityRecord) -> MailWaitAnswer:
     scope = capability.scope
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
         return MailWaitAnswer()
-    wait = _Wait(scope=scope, session_id=capability.session_id)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + WAIT_TIMEOUT_SECONDS
+    wait = _Wait(scope=scope, session_id=capability.session_id, deadline=time.monotonic() + WAIT_TIMEOUT_SECONDS)
     try:
         async with notifier_for(db_uri=scope.db_uri).subscribe() as wake:
             register = True
@@ -276,7 +280,7 @@ async def wait_for_idle_mail(*, capability: CapabilityRecord) -> MailWaitAnswer:
                 if answer is not None:
                     return answer
                 register = False
-                remaining = deadline - loop.time()
+                remaining = wait.deadline - time.monotonic()
                 if remaining <= 0 or not await wake.wait(timeout=remaining):
                     return MailWaitAnswer()
     finally:
