@@ -290,8 +290,9 @@ class AskRow(FactoryModel, table=True):
     __table_args__ = (
         sa.Index("ix_asks_queue", "state", "session_id", "opened_at", "opened_seq"),
         sa.Index("ix_asks_opened_seq", "opened_seq", unique=True, sqlite_where=sa.text("opened_seq > 0")),
-        #: A work item's History (``cowork.factory.snapshot.read_answer_history``) pages by opening.
-        sa.Index("ix_asks_work_item_history", "work_item_id", "opened_seq"),
+        #: A work item's History (``cowork.factory.snapshot.read_answer_history``): its own asks, and its agents'
+        #: asks that name no work item.
+        sa.Index("ix_asks_work_item_history", "work_item_id", "session_id", "opened_seq"),
         sa.Index(
             "ux_asks_launch_session", "launch_session_id", unique=True,
             sqlite_where=sa.text("launch_session_id IS NOT NULL"),

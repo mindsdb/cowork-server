@@ -178,3 +178,21 @@ async def test_the_history_is_empty_with_no_owner_signed_in(api, factory_home, m
     monkeypatch.delenv(FACTORY_OWNER_USER_ID_VAR)
     async with api as client:
         assert await _history(client, session_id=AGENT) == {"asks": [], "next_before": None}
+
+
+async def test_a_work_items_history_lists_its_agents_asks_that_name_no_work_item(api, body, factory_home):
+    """A Claude Code permission or an MCP question carries its agent's session alone; the work item's member row
+    ties it to the work item, as the Inbox does."""
+    db_uri = factory_home.db_uri
+    async with api as client:
+        item_id, first = await _start_item(client, body, "docs")
+        _open(db_uri, _question("agent-own", session_id=first))
+        _open(db_uri, _question("unrelated", session_id="agent-elsewhere"))
+        broker = get_ask_broker(db_uri=db_uri)
+        broker.withdraw(ask_id="agent-own", reason="Agent ended")
+        broker.withdraw(ask_id="unrelated", reason="Agent ended")
+        page = await _history(client, work_item_id=item_id)
+
+    listed = {ask["ask_id"]: ask for ask in page["asks"]}
+    assert "agent-own" in listed and "unrelated" not in listed
+    assert listed["agent-own"].get("work_item_id") is None

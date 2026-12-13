@@ -175,7 +175,8 @@ _CARD_WITHDRAWALS = frozenset(get_args(EngineWithdrawal))
 def read_answer_history(*, db_uri: str, owner_user_id: str | None, query: AnswerHistoryQuery) -> AnswerHistory:
     """One page of the owner's closed asks of a work item or an agent, newest opening first.
 
-    Each ask is named as the snapshot names it (``_asks_with_agent_name``). An answered ask closed at its
+    A work item's asks are those that name it, and those of its agents that name no work item. Each ask is named as
+    the snapshot names it (``_asks_with_agent_name``). An answered ask closed at its
     ``answered_at``, and a withdrawn or expired one at the time of its closing event.
 
     Asks with ``opened_seq`` 0 are left out. Only rows stored before asks kept their opening's seq have it,
@@ -192,8 +193,16 @@ def read_answer_history(*, db_uri: str, owner_user_id: str | None, query: Answer
     reason = case((withdrawn, _closing_event(
         kind="ask.withdrawn", value=col(FactoryEventRow.data)["reason"].as_string(),
     )))
-    subject = (AskRow.work_item_id == query.work_item_id if query.work_item_id is not None
-               else AskRow.session_id == query.session_id)
+    if query.work_item_id is not None:
+        # An agent's own asks, such as a Claude Code permission, name no work item: its member row ties them to one,
+        # as the Inbox ties them (askWorkItemId).
+        members = select(FactoryWorkItemMember.session_id).where(
+            FactoryWorkItemMember.work_item_id == query.work_item_id,
+        )
+        subject = or_(AskRow.work_item_id == query.work_item_id,
+                      and_(col(AskRow.work_item_id).is_(None), col(AskRow.session_id).in_(members)))
+    else:
+        subject = AskRow.session_id == query.session_id
     newest = select(AskRow.ask_id).where(
         AskRow.user_id == owner_user_id, col(AskRow.state).in_(_CLOSED_STATES), AskRow.opened_seq > 0, subject,
     )
