@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from sqlmodel import col, select
@@ -172,38 +173,104 @@ async def test_idle_codex_gets_only_no_wait_and_read_clears_the_badge(mailroom):
     assert (_row(agent=recipient)["unread_mail"], _row(agent=recipient)["mail_badge"]) == (0, None)
 
 
+def _transcript(tmp_path, monkeypatch, conversation, *, prompt_id, prompt, system):
+    root = tmp_path / "claude-config"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root))
+    path = root / "projects" / "-private-tmp" / f"{conversation}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "type": "user", "sessionId": conversation, "promptId": prompt_id, "turnPromptId": prompt_id, "isSidechain": False,
+        "message": {"role": "user", "content": prompt},
+        "origin": {"kind": "task-notification", "producer": "session-task"} if system else {"kind": "human"},
+        "promptSource": "system" if system else "typed", "turnOrigin": "task_notification" if system else "human",
+    }
+    with path.open("a") as stream:
+        stream.write(json.dumps(row) + "\n")
+    return path
+
+
 @pytest.mark.parametrize("ending", ["Stop", "Interrupt"])
-async def test_mail_turn_and_its_next_real_hook_share_one_index(mailroom, ending):
+async def test_mail_turn_and_its_next_real_hook_share_one_index(mailroom, ending, tmp_path, monkeypatch):
     # Measurement clocks are created for launches carrying the user's start picks.
     mcp = started_token(mailroom.agents["start-13"].scope, "measured")
     scope = capability_tokens.lookup(token=mcp, db_uri=mailroom.home.db_uri).scope
     recipient = Agent("measured", scope, mcp)
     token = CapabilityRecord(purpose="hooks", session_id=recipient.session_id, scope=recipient.scope)
     _tab(agent=recipient, mode="default", available=False)
-    send_hook(token, "SessionStart", source="startup")
-    send_hook(token, "UserPromptSubmit", prompt="finish a step", prompt_id="user-prompt")
+    conversation = str(uuid4())
+    def observe(kind, **fields):
+        return send_hook(token, kind, conversation=conversation, **fields)
+
+    observe("SessionStart", source="startup")
+    observe("UserPromptSubmit", prompt="finish a step", prompt_id="user-prompt")
     waiting = await _arm(room=mailroom, agent=recipient)
     await mailroom.send("start-12", "measured", "real handoff")
     assert _row(agent=recipient)["state"] == "working" and not waiting.done()
-    send_hook(token, "Stop", last_assistant_message="step done", prompt_id="user-prompt")
-    assert (await asyncio.wait_for(waiting, 5))["exit_code"] == 2
+    observe("Stop", last_assistant_message="step done", prompt_id="user-prompt")
+    answer = await asyncio.wait_for(waiting, 5)
+    assert answer["exit_code"] == 2
     assert _row(agent=recipient)["state"] == "working"
     index = _row(agent=recipient)["turn_index"]
-    send_hook(token, ending, prompt_id="mail-prompt", **({"last_assistant_message": "done"} if ending == "Stop"
+    # Claude Code 2.1.337 supplies the native prompt ID in its system task notification.
+    prompt = mail_wake.NATIVE_FEEDBACK_PREFIX + answer["line"] + mail_wake.NATIVE_FEEDBACK_SUFFIX
+    path = _transcript(tmp_path, monkeypatch, conversation, prompt_id="mail-prompt", prompt=prompt, system=True)
+    # The hosted shell can have a different Claude configuration from the sidecar.
+    with write_transaction(db_uri=recipient.scope.db_uri) as db:
+        db.get(FactoryHostedTab, recipient.session_id).claude_config_dir = str(tmp_path / "claude-config")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "sidecar-config"))
+    for _ in range(2):  # A delayed/retried receipt still binds only one native prompt.
+        observe("UserPromptSubmit", prompt_id="mail-prompt", prompt=prompt, transcript_path=str(path))
+    assert _row(agent=recipient)["turn_index"] == index
+    assert _row(agent=recipient)["woken_by"] == "start-12"
+    observe("PostToolUse", prompt_id="mail-prompt", tool_name="mcp__cowork__mail_read", tool_use_id="mail-read",
+            tool_input={}, tool_response={"messages": []})
+    observe(ending, prompt_id="mail-prompt", **({"last_assistant_message": "done"} if ending == "Stop"
                                                            else {"reason": "stop", "source": "user", "via": "terminal"}))
     assert _row(agent=recipient)["state"] == "idle"
     with read_transaction(db_uri=recipient.scope.db_uri) as db:
         clock = db.get(MeasurementClock, (recipient.session_id, index))
         assert clock.ended_at is not None
+        [receipt] = db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == recipient.session_id, FactoryEventRow.kind == "mail.wake_observed",
+        )).all()
+        assert (receipt.prompt_id, receipt.data) == ("mail-prompt", {"turn_index": index})
         start, finish = db.exec(select(FactoryEventRow).where(
             FactoryEventRow.session_id == recipient.session_id,
             col(FactoryEventRow.kind).in_(("turn.started", "turn.ended")),
             col(FactoryEventRow.data)["turn_index"].as_integer() == index,
         ).order_by(FactoryEventRow.seq)).all()
         assert start.source == "sidecar" and start.data["opened_by"] == "mail"
-        assert finish.source == "hook" and finish.kind == "turn.ended"
+        assert finish.source == "hook" and finish.kind == "turn.ended" and finish.prompt_id == "mail-prompt"
     await mailroom.send("start-12", "measured", "after the turn")
     assert _row(agent=recipient)["mail_badge"] == "no_wait"
+
+
+@pytest.mark.parametrize("source", ["typed", "unreadable", "other_notification"])
+async def test_a_mail_wake_keeps_other_prompt_submissions(mailroom, tmp_path, monkeypatch, source):
+    agent = mailroom.agents["start-13"]
+    token = CapabilityRecord(purpose="hooks", session_id=agent.session_id, scope=agent.scope)
+    conversation = str(uuid4())
+    _tab(agent=agent, mode="default", available=False)
+    send_hook(token, "SessionStart", conversation=conversation, source="startup")
+    send_hook(token, "UserPromptSubmit", conversation=conversation, prompt_id="human", prompt="begin")
+    send_hook(token, "Stop", conversation=conversation, prompt_id="human", last_assistant_message="ready")
+    waiting = await _arm(room=mailroom, agent=agent)
+    await mailroom.send("start-12", "start-13", "handoff")
+    answer = await asyncio.wait_for(waiting, 5)
+    index = _row(agent=agent)["turn_index"]
+    assert answer["exit_code"] == 2
+    line = answer["line"] if source != "other_notification" else answer["line"].replace("start-12", "a-different-agent")
+    prompt = mail_wake.NATIVE_FEEDBACK_PREFIX + line + mail_wake.NATIVE_FEEDBACK_SUFFIX
+    path = _transcript(tmp_path, monkeypatch, conversation, prompt_id="next", prompt=prompt, system=source != "typed")
+    if source == "unreadable":
+        path.unlink()
+    send_hook(token, "UserPromptSubmit", conversation=conversation, prompt_id="next", prompt=prompt, transcript_path=str(path))
+    assert _row(agent=agent)["turn_index"] == index + 1 and _row(agent=agent)["woken_by"] is None
+    with read_transaction(db_uri=agent.scope.db_uri) as db:
+        [new] = db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == agent.session_id, FactoryEventRow.prompt_id == "next",
+        )).all()
+        assert new.kind == "turn.started" and new.data["opened_by"] == "user"
 
 
 async def test_a_stop_ends_the_old_wait_and_mail_stays_held_for_a_late_stop_hook(mailroom):
@@ -349,3 +416,63 @@ async def test_a_mixed_batch_counts_only_held_mail_and_a_new_launch_rechecks_it(
     assert (await asyncio.wait_for(_post(room=mailroom, token=reopened.token), 5))["exit_code"] == 2
     row = _row(agent=reopened)
     assert (row["held_mail"], row["mail_badge"], row["woken_by"]) == (0, None, "start-12")
+
+
+@pytest.mark.parametrize("provenance", ["native", "typed", "restarted"])
+async def test_the_native_feedback_transcript_can_arrive_after_its_http_answer(mailroom, tmp_path, monkeypatch, provenance):
+    from cowork.factory.claude_mail_feedback import admit_feedback, recover_feedback
+    from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
+    from cowork.factory.hook_inputs import UserPromptSubmit
+    from cowork.factory.hooks import ReceivedHook
+    from cowork.factory.models import FactoryPromptSubmission
+
+    agent = mailroom.agents["start-13"]
+    raw = capability_tokens.mint(purpose="hooks", session_id=agent.session_id, scope=agent.scope)
+    hook = CapabilityRecord(purpose="hooks", session_id=agent.session_id, scope=agent.scope)
+    conversation, prompt_id = str(uuid4()), str(uuid4())
+    _tab(agent=agent, mode="default", available=False)
+    send_hook(hook, "SessionStart", conversation=conversation, source="startup")
+    send_hook(hook, "UserPromptSubmit", conversation=conversation, prompt_id="genuine", prompt="do a step")
+    send_hook(hook, "Stop", conversation=conversation, prompt_id="genuine", last_assistant_message="done")
+    waiting = await _arm(room=mailroom, agent=agent)
+    await mailroom.send("start-12", "start-13", "feedback test")
+    answer = await asyncio.wait_for(waiting, 5)
+    assert answer["exit_code"] == 2
+    mail_index = _row(agent=agent)["turn_index"]
+    prompt = mail_wake.NATIVE_FEEDBACK_PREFIX + answer["line"] + mail_wake.NATIVE_FEEDBACK_SUFFIX
+    path = _transcript(tmp_path, monkeypatch, conversation, prompt_id=prompt_id, prompt=prompt, system=provenance != "typed")
+    contents = path.read_bytes()
+    path.unlink()
+
+    payload = UserPromptSubmit(hook_event_name="UserPromptSubmit", session_id=conversation, prompt=prompt,
+                               prompt_id=prompt_id, transcript_path=str(path))
+    if provenance == "restarted":
+        # The durable admission committed but its ordered worker disappeared before classification.
+        assert admit_feedback(ReceivedHook(capability=hook, payload=payload, received_at=datetime.now(UTC)))
+    else:
+        response = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json=payload.model_dump(mode="json"))
+        assert response.status_code == 200 and response.json() == {}
+    with read_transaction(db_uri=agent.scope.db_uri) as db:
+        pending = db.exec(select(FactoryPromptSubmission).where(FactoryPromptSubmission.kind == "mail_feedback")).one()
+        assert pending.native_turn == prompt_id
+    path.write_bytes(contents)  # Claude flushes the authoritative row only after its UserPromptSubmit returns.
+    if provenance == "restarted":
+        await asyncio.to_thread(recover_feedback, db_uri=agent.scope.db_uri)
+    stop = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json={
+        "session_id": conversation, "hook_event_name": "Stop", "prompt_id": prompt_id, "last_assistant_message": "done",
+    })
+    assert stop.status_code == 200
+    with read_transaction(db_uri=agent.scope.db_uri) as db:
+        assert not db.exec(select(FactoryPromptSubmission).where(FactoryPromptSubmission.kind == "mail_feedback")).all()
+        rows = db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == agent.session_id, FactoryEventRow.prompt_id == prompt_id,
+        ).order_by(FactoryEventRow.seq)).all()
+        if provenance == "typed":
+            assert [(row.kind, row.data["turn_index"]) for row in rows] == [
+                ("turn.started", mail_index + 1), ("turn.ended", mail_index + 1),
+            ]
+            assert rows[0].data["opened_by"] == "user"
+        else:
+            assert [(row.kind, row.data["turn_index"]) for row in rows] == [
+                ("mail.wake_observed", mail_index), ("turn.ended", mail_index),
+            ]

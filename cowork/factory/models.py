@@ -460,6 +460,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     resume_effort: str | None = None
     #: Whether this Claude launch made bypass available. NULL for older spawn receipts.
     bypass_available: bool | None = None
+    #: Only the authenticated desktop spawn supplies the root for Claude's transcript.
+    claude_config_dir: str | None = None
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.

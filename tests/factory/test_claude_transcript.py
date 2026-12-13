@@ -143,3 +143,113 @@ def test_a_windows_transcript_path_names_its_conversation_only_on_windows():
     """Claude Code on Windows writes backslashed paths under a drive; elsewhere they aren't absolute."""
     path = "C:\\Users\\me\\.claude\\projects\\C--Users-me-work\\abc-123.jsonl"
     assert transcript_conversation(path) == ("abc-123" if sys.platform == "win32" else None)
+
+# A Claude Code 2.1.337 main-thread task. A person can paste the entire prompt, including the wrapper.
+MAIL_PROMPT = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+               '<system-reminder>\nStop hook blocking error from command "Stop": 1 new message. Call mail_read.\n'
+               '</system-reminder>')
+NATIVE_NOTIFICATION = {
+    "sessionId": "conversation", "promptId": "native-prompt", "type": "user", "isSidechain": False,
+    "promptSource": "system", "turnOrigin": "task_notification",
+    "origin": {"kind": "task-notification", "producer": "session-task"}, "message": {"role": "user", "content": MAIL_PROMPT},
+}
+
+
+def _is_native(path, *, conversation="conversation", prompt_id="native-prompt", prompt=MAIL_PROMPT):
+    return claude_transcript.is_mail_task_notification(
+        path=str(path) if path else None, conversation=conversation, prompt_id=prompt_id, prompt=prompt,
+    )
+
+
+@pytest.fixture
+def mail_transcript(transcript, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(transcript.parents[2]))
+    return transcript
+
+
+@pytest.mark.skipif(not claude_transcript.O_NOFOLLOW, reason="native transcript evidence requires no-follow file reads")
+def test_native_mail_prompt_with_the_same_text_pasted_later(mail_transcript):
+    typed = {**NATIVE_NOTIFICATION, "promptId": "typed-prompt", "promptSource": "typed", "turnOrigin": "human",
+             "origin": {"kind": "human"}}
+    _write(mail_transcript, NATIVE_NOTIFICATION, typed)
+    assert _is_native(mail_transcript)
+    assert not _is_native(mail_transcript, prompt_id="typed-prompt")
+    assert not _is_native(mail_transcript, prompt_id=None)
+    assert not _is_native(mail_transcript, prompt=MAIL_PROMPT + " ")
+    assert not _is_native(mail_transcript, conversation="other")
+
+
+@pytest.mark.parametrize("wrong", [
+    {"type": "assistant"}, {"isSidechain": True}, {"isSidechain": "false"},
+    {"sessionId": "other"}, {"promptId": "other"}, {"promptSource": "typed"}, {"turnOrigin": "human"},
+    {"origin": {"kind": "human", "producer": "session-task"}},
+    {"origin": {"kind": "task-notification", "producer": "other"}}, {"message": {"role": "assistant", "content": MAIL_PROMPT}},
+])
+def test_only_the_exact_native_mail_envelope_counts(mail_transcript, wrong):
+    _write(mail_transcript, {**NATIVE_NOTIFICATION, **wrong})
+    assert not _is_native(mail_transcript)
+
+
+def test_a_regular_prompt_never_checks_the_filesystem(mail_transcript, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("ordinary prompt caused a filesystem lookup")
+
+    monkeypatch.setattr(claude_transcript.Path, "resolve", unexpected)
+    monkeypatch.setattr(claude_transcript, "opened_subdir_nofollow", unexpected)
+    assert not _is_native(mail_transcript, prompt="Please open my messages.")
+
+
+def test_missing_transcript_and_an_untrusted_config_folder_are_no_evidence(mail_transcript, tmp_path):
+    assert not _is_native(None)
+    assert not _is_native(mail_transcript)
+    outside = tmp_path / "another-config" / "projects" / "-Users-me-work" / mail_transcript.name
+    _write(outside, NATIVE_NOTIFICATION)
+    assert not _is_native(outside)
+    assert not _is_native("relative/projects/folder/conversation.jsonl")
+    _write(mail_transcript.with_name("other.jsonl"), NATIVE_NOTIFICATION)
+    assert not _is_native(mail_transcript.with_name("other.jsonl"))
+
+
+@pytest.mark.skipif(not claude_transcript.O_NOFOLLOW, reason="no POSIX links")
+@pytest.mark.parametrize("level", ["projects", "project", "file", "hardlink"])
+def test_a_link_under_the_config_folder_cannot_supply_native_evidence(mail_transcript, tmp_path, level):
+    outside = tmp_path / "outside" / "projects" / mail_transcript.parent.name / mail_transcript.name
+    _write(outside, NATIVE_NOTIFICATION)
+    if level == "hardlink":
+        mail_transcript.parent.mkdir(parents=True)
+        os.link(outside, mail_transcript)
+    else:
+        depth = {"projects": 2, "project": 1, "file": 0}[level]
+        link = (mail_transcript, *mail_transcript.parents)[depth]
+        target = (outside, *outside.parents)[depth]
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target, target_is_directory=depth > 0)
+    assert not _is_native(mail_transcript)
+
+
+@pytest.mark.skipif(not claude_transcript.O_NOFOLLOW, reason="native transcript evidence requires no-follow file reads")
+def test_mail_evidence_reads_only_complete_records_in_the_bounded_tail(mail_transcript, monkeypatch):
+    monkeypatch.setattr(claude_transcript, "_MAIL_TAIL_BYTES", 1024)
+    padding = {"message": "x" * 2048}
+    _write(mail_transcript, NATIVE_NOTIFICATION, padding)
+    assert not _is_native(mail_transcript)
+    _write(mail_transcript, padding, NATIVE_NOTIFICATION, tail='{"turnOrigin":"task_notification",')
+    assert _is_native(mail_transcript)
+
+    # A record exactly the size of the window has its newline just before the read.
+    _write(mail_transcript, padding, NATIVE_NOTIFICATION)
+    monkeypatch.setattr(claude_transcript, "_MAIL_TAIL_BYTES", len(json.dumps(NATIVE_NOTIFICATION).encode()) + 1)
+    assert _is_native(mail_transcript)
+
+
+@pytest.mark.skipif(not claude_transcript.O_NOFOLLOW, reason="native transcript evidence requires no-follow file reads")
+def test_launch_config_pins_the_profile_even_when_the_sidecar_uses_another(mail_transcript, tmp_path):
+    launch_config = tmp_path / "launch-profile"
+    launched = launch_config / "projects" / mail_transcript.parent.name / mail_transcript.name
+    _write(launched, NATIVE_NOTIFICATION)
+    _write(mail_transcript, NATIVE_NOTIFICATION)
+    args = {"conversation": "conversation", "prompt_id": "native-prompt", "prompt": MAIL_PROMPT}
+    assert claude_transcript.is_mail_task_notification(path=str(launched), config_dir=str(launch_config), **args)
+    assert not claude_transcript.is_mail_task_notification(path=str(mail_transcript), config_dir=str(launch_config), **args)
+    assert not claude_transcript.is_mail_task_notification(path=str(launched), **args)
+    assert not claude_transcript.is_mail_task_notification(path=str(mail_transcript), config_dir="relative", **args)

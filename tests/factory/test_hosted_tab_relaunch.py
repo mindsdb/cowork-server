@@ -424,15 +424,19 @@ async def test_spawn_records_each_new_process_bypass_availability_and_preserves_
     async with _client() as client:
         agent = await launched(client=client, store=store)
         assert hosted_tab(store=store, session_id=agent.session_id).bypass_available is None
+        assert hosted_tab(store=store, session_id=agent.session_id).claude_config_dir is None
         for available in (True, False):
             reopened = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
             assert reopened.status_code == 200, reopened.text
             agent = Agent(agent.session_id, reopened.json()["launch_seq"], agent.conversation)
             response = await client.put(HOSTED_TAB_PATH.format(session_id=agent.session_id),
                                         headers=seq_headers(seq=agent.launch_seq),
-                                        json={**spawn_body(agent=agent), "bypass_available": available})
+                                        json={**spawn_body(agent=agent), "bypass_available": available,
+                                              "claude_config_dir": str(store.home / f"profile-{agent.launch_seq}")})
             assert response.status_code == 204, response.text
-            assert hosted_tab(store=store, session_id=agent.session_id).bypass_available is available
+            tab = hosted_tab(store=store, session_id=agent.session_id)
+            assert tab.bypass_available is available
+            assert tab.claude_config_dir == str(store.home / f"profile-{agent.launch_seq}")
             started(store=store, agent=agent, work_item_id=store.work_item_id)
 
 

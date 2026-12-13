@@ -918,6 +918,9 @@ async def lifespan(app: FastAPI):
             if factory_owner_user_id():
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
             await asyncio.to_thread(recover_asks_on_start, db_uri=factory_store)
+            from cowork.factory.claude_mail_feedback import recover_feedback
+
+            await asyncio.to_thread(recover_feedback, db_uri=factory_store)
             from cowork.factory.anton_events import register_anton_hooks, sweep_interrupted_anton_agents
 
             # After the recovery above closed their asks as "Cowork restarted", the

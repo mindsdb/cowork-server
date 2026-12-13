@@ -83,6 +83,8 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
             spawned.harness_session_id is None or not re.fullmatch(SESSION_ID_PATTERN, spawned.harness_session_id)
         ):
             raise SessionIdMissing(session_id)
+        if launch.harness != "claude_code":
+            tab_fields["claude_config_dir"] = None
         if ended_by_user_in_transaction(session=db, launch=launch):
             raise LaunchEnded(session_id)
         receipt = db.get(FactoryHostedExit, session_id)

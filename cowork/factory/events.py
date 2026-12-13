@@ -900,6 +900,19 @@ class MailWakeBlocked(_Envelope):
     data: MailWakeBlockedData
 
 
+class MailWakeObservedData(EventData):
+    turn_index: int = Field(ge=0)
+
+
+class MailWakeObserved(_Envelope):
+    """Claude's own Stop feedback supplies a native prompt ID for a sidecar-opened turn."""
+
+    kind: Literal["mail.wake_observed"] = "mail.wake_observed"
+    source: Literal["hook"] = "hook"
+    prompt_id: str
+    data: MailWakeObservedData
+
+
 class MailRead(_Envelope):
     kind: Literal["mail.read"] = "mail.read"
     data: MailReadData
@@ -1022,6 +1035,7 @@ FactoryEvent = Annotated[
     | MailSent
     | MailRead
     | MailWakeBlocked
+    | MailWakeObserved
     | MemoryProposed
     | MemoryDecision
     | ResumeCardWritten

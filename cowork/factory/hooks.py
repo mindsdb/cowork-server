@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, perf_counter
@@ -21,9 +22,11 @@ from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionW
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, CodexHook, CodexHookInput, hook_key
 from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
-from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, source_event_id
+from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, UserPromptSubmit, source_event_id
 from cowork.factory.mcp import router as mcp_router
 from cowork.streaming.disconnect import DisconnectWatch
+
+logger = logging.getLogger(__name__)
 
 MAX_HOOK_BYTES = 4 * 1024 * 1024
 # Bound both tiny hooks and heavily populated tool results while a consumer is
@@ -39,6 +42,8 @@ class ReceivedHook:
     received_at: datetime
     #: ``perf_counter()`` at ``received_at``; None for a hook no socket received.
     received_clock: float | None = None
+    #: Only the sidecar sets this after a mail feedback admission commits.
+    feedback_admitted: bool = False
 
     def answered_at(self) -> datetime:
         """When the sidecar answers the hook if it answers now: its receipt
@@ -86,7 +91,9 @@ class HookReceiver:
     def __init__(
         self, *, permission_handler: PermissionHandler | None = None,
         consumer: Callable[[ReceivedHook], bool | tuple[bool, PermissionWait | None]] | None = None,
+        admit_feedback: Callable[[ReceivedHook], bool] | None = None,
     ) -> None:
+        self._admit_feedback = admit_feedback
         self.permission_handler = permission_handler
         self._consumer = consumer
         self._drain_task: asyncio.Task[None] | None = None
@@ -113,12 +120,23 @@ class HookReceiver:
             item = self._queue.get_nowait()
             assert item.committed is not None
             try:
+                if self._admit_feedback is not None and isinstance(item.hook.payload, UserPromptSubmit):
+                    from cowork.factory.claude_hook_adapter import feedback_candidate
+
+                    if feedback_candidate(item.hook) is not None and await asyncio.to_thread(self._admit_feedback, item.hook):
+                        # Claude writes the native origin only after this reply. The durable receipt
+                        # survives a crash; this same consumer settles it before taking the next hook.
+                        item.hook = replace(item.hook, feedback_admitted=True)
+                        if not item.committed.done():
+                            item.committed.set_result((True, None))
                 accepted = await asyncio.to_thread(self._consumer, item.hook)
             except Exception:
-                if not item.committed.cancelled():
+                if item.committed.done():
+                    logger.exception("Could not settle an admitted hook")
+                else:
                     item.committed.set_exception(HTTPException(status_code=503, detail="Hook storage unavailable"))
             else:
-                if not item.committed.cancelled():
+                if not item.committed.done():
                     item.committed.set_result((accepted, None) if isinstance(accepted, bool) else accepted)
             finally:
                 self._queued_bytes -= item.size
@@ -241,6 +259,7 @@ def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, accoun
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     if receiver is None:
         from cowork.factory.claude_hook_adapter import store_hook_with_permissions
+        from cowork.factory.claude_mail_feedback import admit_feedback
         from cowork.factory.codex_hook_adapter import store_hook as store_codex_hook
 
         permissions = ClaudePermissions(db_uri)
@@ -250,7 +269,7 @@ def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, accoun
                 return store_codex_hook(hook=hook), None
             return store_hook_with_permissions(hook, permissions=permissions)
 
-        receiver = HookReceiver(consumer=store)
+        receiver = HookReceiver(consumer=store, admit_feedback=admit_feedback)
     hook_receiver = receiver
     app.state.hook_receiver = hook_receiver
     app.add_middleware(SocketCapabilityMiddleware, db_uri=db_uri)

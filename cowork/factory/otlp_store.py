@@ -40,14 +40,16 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
         ),
     ).where(
         MeasurementClock.session_id == session_id, FactoryEventRow.seq > launch_seq,
-        FactoryEventRow.kind == "turn.started", FactoryEventRow.harness == "claude_code",
+        FactoryEventRow.harness == "claude_code",
     )
     if observation.prompt_id is not None:
         matches = session.exec(clocks.where(
+            col(FactoryEventRow.kind).in_(("turn.started", "mail.wake_observed")),
             FactoryEventRow.source == "hook", FactoryEventRow.prompt_id == observation.prompt_id,
         ).distinct().limit(2)).all()
         if matches:
             return matches[0] if len(matches) == 1 else None
+    clocks = clocks.where(FactoryEventRow.kind == "turn.started")
     # ID-less hook and agent-list openers can match by event time only after the
     # interval closes. Another open interval containing this time is still a candidate.
     eligible = sa.or_(FactoryEventRow.source == "agent_view",
@@ -290,7 +292,7 @@ def reconcile_turn(*, session: Session, row: FactoryEventRow) -> None:
     elif row.kind == "subagent.started" and row.source == "hook":
         _identify_pending_requests(session, row)
         criterion = col(PendingClaudeObservation.observation)["attributes"]["agent_id"].as_string() == row.data["agent_id"]
-    elif row.source == "hook" and row.kind == "turn.started" and row.prompt_id is not None:
+    elif row.source == "hook" and row.kind in {"turn.started", "mail.wake_observed"} and row.prompt_id is not None:
         criterion = PendingClaudeObservation.prompt_id == row.prompt_id
     elif row.kind in {"turn.ended", "stopped"} or (row.kind == "turn.started" and row.source == "agent_view"):
         # A busy report delivered after its idle can create an already closed clock.

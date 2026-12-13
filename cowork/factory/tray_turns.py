@@ -282,6 +282,12 @@ class _End(NamedTuple):
     started_at: datetime | None = None
 
 
+class _MailPrompt(NamedTuple):
+    place: Place
+    turn_index: int
+    prompt_id: str
+
+
 class _TakeBack(NamedTuple):
     """Desktop main's report that the user's Up or Ctrl+P took the queue back."""
 
@@ -398,8 +404,8 @@ class _Row(NamedTuple):
         return None if self.hook_started_at is None else datetime.fromisoformat(self.hook_started_at)
 
 
-def _items(*, rows: list[_Row]) -> list[_Start | _End | _TakeBack | _ListEnd]:
-    items: list[_Start | _End | _TakeBack | _ListEnd] = []
+def _items(*, rows: list[_Row]) -> list[_Start | _End | _TakeBack | _ListEnd | _MailPrompt]:
+    items: list[_Start | _End | _TakeBack | _ListEnd | _MailPrompt] = []
     for row in rows:
         place = Place(at=row.at, seq=row.seq)
         if row.kind == "tray_send.changed":
@@ -407,6 +413,9 @@ def _items(*, rows: list[_Row]) -> list[_Start | _End | _TakeBack | _ListEnd]:
         elif row.kind == "turn.ended" and row.source == "agent_view":
             if row.turn_index is not None:
                 items.append(_ListEnd(place=place, turn_index=row.turn_index))
+        elif row.kind == "mail.wake_observed":
+            if row.turn_index is not None and row.prompt_id is not None:
+                items.append(_MailPrompt(place=place, turn_index=row.turn_index, prompt_id=row.prompt_id))
         elif row.kind == "turn.started":
             assert row.turn_index is not None
             items.append(_Start(
@@ -490,7 +499,7 @@ class LaunchTurns:
         self._launch = launch
         # A full replay reads the launch's main steps once, for ``_last_step``.
         self._steps: list[Place] | None = None
-        pending: list[_Start | _End | _TakeBack | _ListEnd] = []
+        pending: list[_Start | _End | _TakeBack | _ListEnd | _MailPrompt] = []
         if prompt is not None:
             pending.append(_Start(
                 place=prompt.place, turn_index=prompt.turn_index, prompt_id=prompt.prompt_id, digest=prompt.digest,
@@ -555,10 +564,15 @@ class LaunchTurns:
         self._owned.add(turn.index)
         return turn
 
-    def _apply(self, *, items: list[_Start | _End | _TakeBack | _ListEnd]) -> None:
+    def _apply(self, *, items: list[_Start | _End | _TakeBack | _ListEnd | _MailPrompt]) -> None:
         for item in sorted(items, key=lambda item: item.place):
             if isinstance(item, _Start):
                 self._start(item)
+            elif isinstance(item, _MailPrompt):
+                turn = self._running.get(item.turn_index)
+                if turn is not None and turn.prompt_id is None:
+                    turn.prompt_id = item.prompt_id
+                    self._ids.add(item.prompt_id)
             elif isinstance(item, _TakeBack):
                 self._take_back(place=item.place)
             elif isinstance(item, _ListEnd):
@@ -581,7 +595,7 @@ class LaunchTurns:
             data["phantom"].as_boolean(), data["restored"].as_boolean(), data["hook_started_at"].as_string(),
         ).where(
             *launch_events(launch=self._launch), or_(
-                and_(col(FactoryEventRow.kind).in_((*_HOOK_TURN_KINDS, *_FAILURE_KINDS)), FactoryEventRow.source == "hook"),
+                and_(col(FactoryEventRow.kind).in_((*_HOOK_TURN_KINDS, *_FAILURE_KINDS, "mail.wake_observed")), FactoryEventRow.source == "hook"),
                 and_(FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "sidecar",
                      data["opened_by"].as_string() == "mail"),
                 and_(FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "sidecar", or_(
