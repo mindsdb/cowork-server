@@ -85,6 +85,14 @@ def _slot_text(*, body: bytes | None) -> str:
         raise _conflict("memory_slot_unreadable") from error
 
 
+def read_slot(*, session: Session, key: str, slot: str) -> tuple[str, int | None]:
+    """Return the file's text and its newest recorded version without creating a baseline."""
+    head = _head(session=session, key=key, slot=slot)
+    if head is not None and head.publish_from is not None:
+        raise _conflict("memory_publication_pending")
+    return _slot_text(body=_slot_disk(session=session, key=key, slot=slot)), head.version if head else None
+
+
 def _version(
     *, session: Session, key: str, slot: str, prior: MemorySlotVersion | None, body: bytes | None,
     at: datetime, ask: AskRow | None = None, publish_from: str | None = None, restored_from: int | None = None,

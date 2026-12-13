@@ -13,13 +13,14 @@ from cowork.factory.models import FactorySessionRecordRow
 from cowork.factory.records_delete import delete_session_records
 from cowork.factory.session_end import end_session
 from cowork.factory.write_path import write_transaction
+from cowork.models.conversation import Conversation
 from cowork.services.conversations import ConversationService
 from tests.factory.test_anton_events import launch_anton
 
 
 @pytest.mark.usefixtures("handoff_held")
 def test_factory_chat_is_hidden_through_end_and_record_deletion(
-    factory_home, factory_work_item_project, library_api, monkeypatch,
+    factory_home, factory_work_item_project, library_api, add_factory_project, monkeypatch,
 ):
     monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
     monkeypatch.setattr(anton_events, "registered_anton_store", lambda: factory_home.db_uri)
@@ -33,6 +34,8 @@ def test_factory_chat_is_hidden_through_end_and_record_deletion(
         ConversationService(db).create_conversation(topic="Visibility item factory", project_id=project,
                                                    conversation_id=UUID(agent), harness="anton")
 
+    destination = add_factory_project(name="beta")
+
     def check():
         # The newer Factory chat must leave room for an older ordinary chat on a full page.
         for params in ({"project_id": str(project)}, {"project": "all"}):
@@ -42,17 +45,32 @@ def test_factory_chat_is_hidden_through_end_and_record_deletion(
         found = library_api.get("/api/v1/search", params={"q": "Visibility item"})
         assert found.status_code == 200, found.text
         assert [hit["id"] for hit in found.json()["results"] if hit["type"] == "task"] == [ordinary_id]
+        for method, suffix in (("patch", ""), ("post", "/move")):
+            moved = getattr(library_api, method)(f"/api/v1/conversations/{agent}{suffix}",
+                                                json={"project_id": destination})
+            assert moved.status_code == 409, moved.text
         direct = library_api.get(f"/api/v1/conversations/{agent}")
         assert direct.status_code == 200, direct.text
         assert direct.json()["id"] == agent
 
     check()
+    # A chat moved before this protection can still be recovered in its owning Project.
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.get(Conversation, UUID(agent)).project_id = UUID(destination)
+    listed = library_api.get("/api/v1/conversations/", params={"project_id": destination})
+    assert listed.status_code == 200 and not listed.json()["conversations"]
+    repaired = library_api.patch(f"/api/v1/conversations/{agent}", json={"project_id": str(project)})
+    assert repaired.status_code == 200, repaired.text
     end_session(db_uri=factory_home.db_uri, session_id=agent)
     check()
     with write_transaction(db_uri=factory_home.db_uri) as db:
         assert delete_session_records(session=db, session_id=agent, user_id="owner") is not None
         assert db.get(FactorySessionRecordRow, agent) is None
     check()
+    moved = library_api.post(f"/api/v1/conversations/{ordinary_id}/move", json={"project_id": destination, "move_objects": False})
+    assert moved.status_code == 200, moved.text
+    restored = library_api.patch(f"/api/v1/conversations/{ordinary_id}", json={"project_id": str(project)})
+    assert restored.status_code == 200, restored.text
 
 
 def test_ordinary_chat_stays_visible_without_a_matching_factory_store(

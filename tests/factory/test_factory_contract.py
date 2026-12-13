@@ -548,7 +548,8 @@ def test_the_launch_routes_and_codes():
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_unsupported", "go_invalid_origin",
         "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "anton_too_old",
-        "anton_worktree_not_ready", "anton_start_failed", "engine_worktree_not_ready",
+        "anton_git_source_unwritable", "anton_port_name_not_supported", "anton_worktree_not_ready",
+        "anton_start_failed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)

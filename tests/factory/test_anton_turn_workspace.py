@@ -9,6 +9,7 @@ from uuid import UUID
 
 import pytest
 from anton.core import session as anton_session
+from anton.core.memory.skills import SkillStore
 from sqlmodel import SQLModel
 
 from cowork.coding.control_errors import StateConflict
@@ -39,10 +40,11 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_ports_and_a
     before = saved.model_dump()
     # The server still runs ordinary chats with its older locked Anton. Exercise
     # the paired config contract there too, using the real config when installed.
-    if "cell_working_directory" not in anton_session.ChatSessionConfig.__dataclass_fields__:
+    if "worktree_dirs" not in anton_session.ChatSessionConfig.__dataclass_fields__:
         @dataclass
         class PairedConfig(anton_session.ChatSessionConfig):
             cell_working_directory: Path | None = field(default=None, kw_only=True)
+            worktree_dirs: tuple[Path, ...] = field(default=(), kw_only=True)
 
         monkeypatch.setattr(anton_session, "ChatSessionConfig", PairedConfig)
 
@@ -64,7 +66,7 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_ports_and_a
     folders = (checkout / "first", checkout / "second")
     for folder in folders:
         folder.mkdir(parents=True)
-    workspace = AntonTurnWorkspace(folders=folders, ports={"APP_PORT": 6142})
+    workspace = AntonTurnWorkspace(folders=folders, ports={"APP_PORT": 6142}, flow_agent="build")
     built = []
     try:
         with db_session.get_open_session(factory_home.db_uri) as db:
@@ -82,6 +84,14 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_ports_and_a
         assert factory.workspace.base == ordinary.workspace.base == project
         assert factory.cell_working_directory == folders[0]
         assert ordinary.cell_working_directory is None
+        assert factory.worktree_dirs == folders
+        assert ordinary.worktree_dirs == ()
+        for config, has_git_skill in ((factory, True), (ordinary, False)):
+            store = SkillStore(root=config.settings.skills_root, extra_roots=config.settings.skills_extra_roots)
+            skill = store.load("anton-git-pr")
+            assert (skill is not None) == has_git_skill
+            if skill:
+                assert "pr_create_draft" in skill.declarative_md
         assert factory.workspace_env_overlay == {"APP_PORT": "6142", "PROJECT_ONLY": "yes"}
         assert ordinary.workspace_env_overlay == {"APP_PORT": "4100", "PROJECT_ONLY": "yes"}
         for config, directory in ((factory, folders[0]), (ordinary, project)):
@@ -158,7 +168,9 @@ async def test_factory_branch_transfer_waits_for_scratchpad_exit(turns, factory_
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError], ids=["error", "cancelled"])
-async def test_second_pad_keeps_the_checkout_after_interrupted_cleanup(factory_home, failure):
+async def test_second_pad_keeps_the_checkout_after_interrupted_cleanup(factory_home, failure, monkeypatch):
+    monkeypatch.setattr(chat_session, "_CLOSE_RETRY_SECONDS", 0.02)
+    released = asyncio.Event()
     key = {"db_uri": factory_home.db_uri, "session_id": "factory-agent"}
     lease = branch_workspace_use(**key)
     lease.__enter__()
@@ -176,6 +188,7 @@ async def test_second_pad_keeps_the_checkout_after_interrupted_cleanup(factory_h
     async def release():
         assert closed == ["first", "second"]
         lease.__exit__(None, None, None)
+        released.set()
 
     try:
         task = chat_session.close_session_scratchpads(
@@ -186,6 +199,8 @@ async def test_second_pad_keeps_the_checkout_after_interrupted_cleanup(factory_h
         assert closed == ["first"]
         with pytest.raises(StateConflict), engine_transfer(**key):
             pytest.fail("The second pad still holds this agent's checkout")
+        may_close_second = True
+        await asyncio.wait_for(released.wait(), timeout=2)
     finally:
         may_close_second = True
         await chat_session.drain_scratchpad_closes()

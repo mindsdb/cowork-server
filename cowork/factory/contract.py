@@ -681,6 +681,8 @@ GoRefusal = Literal[
     "mcp_shim_unavailable",
     "go_changed",
     "anton_too_old",
+    "anton_git_source_unwritable",
+    "anton_port_name_not_supported",
     "anton_worktree_not_ready",
     "anton_start_failed",
     "engine_worktree_not_ready",

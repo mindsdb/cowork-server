@@ -2451,6 +2451,16 @@ class AntonHarness:
                     sync_turn_skill_links(skills_dir=view, wanted=ordinary_dirs)
                     anton_settings.skills_root = view
                     read_only_dirs.append(view)
+            if factory_workspace is not None and factory_workspace.flow_agent in ("build", "review"):
+                from cowork.services.skills import BUILTIN_SKILLS_DIR
+
+                if turn_scratch_dir is None:
+                    turn_scratch_dir = _new_turn_scratch_dir()
+                root = turn_scratch_dir / "factory-skills"
+                shipped = BUILTIN_SKILLS_DIR / "anton-git-pr"
+                sync_turn_skill_links(skills_dir=root, wanted={"anton-git-pr": shipped})
+                anton_settings.skills_extra_roots.insert(0, root)
+                read_only_dirs.append(shipped)
             # The skills an artifact build follows without a recall (anton's
             # SkillStore.list_for_artifacts): the host's, the managed folder's
             # and the asker's own, never one another person shares, whose text
@@ -2532,7 +2542,10 @@ class AntonHarness:
                     ),
                 ),
                 workspace=workspace,
-                **({"cell_working_directory": factory_workspace.folders[0]} if factory_workspace is not None else {}),
+                **({
+                    "cell_working_directory": factory_workspace.folders[0],
+                    "worktree_dirs": factory_workspace.folders,
+                } if factory_workspace is not None else {}),
                 data_vault=data_vault,
                 # Dropped, not raised, on an anton that predates the field: the
                 # uv.lock pin and the anton-agent floor must include it, or the

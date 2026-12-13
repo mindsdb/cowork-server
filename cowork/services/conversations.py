@@ -124,6 +124,10 @@ def _encode_message_cursor(message: Message) -> str:
     return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
 
 
+class FactoryConversationMove(ValueError):
+    """A Factory conversation belongs to the Project that launched it."""
+
+
 class InvalidPaginationParams(ValueError):
     """A malformed `before` cursor or an out-of-range `limit` on
     GET .../items — the route maps this to 400, distinct from the plain
@@ -504,21 +508,19 @@ class ConversationService:
             from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
 
             # Factory stores UUIDs as text with hyphens. SQLite's Conversation
-            # UUIDs are hex. Select both columns to keep the match project-local.
+            # UUIDs are hex. A Factory chat moved by an older client keeps its identity.
             records = sa_select(
                 func.replace(FactorySessionRecordRow.session_id, "-", ""),
-                func.replace(FactorySessionRecordRow.project_id, "-", ""),
             ).where(FactorySessionRecordRow.agent == "anton")
             # Delete records retains the Agents row after removing its record.
             # A launcher event with no record on an ordinary chat proves no ownership.
             deleted = sa_select(
                 func.replace(FactorySessionRow.session_id, "-", ""),
-                func.replace(FactorySessionRow.project_id, "-", ""),
             ).where(
                 FactorySessionRow.projection["harness"].as_string() == "anton",
                 FactorySessionRow.projection["records_deleted"].as_boolean().is_(True),
             )
-            stmt = stmt.where(tuple_(Conversation.id, Conversation.project_id).not_in(records.union_all(deleted)))
+            stmt = stmt.where(Conversation.id.not_in(records.union_all(deleted)))
         # created_at then id break ties deterministically so equal-activity rows
         # (e.g. two empty conversations) keep a stable order across polls.
         stmt = stmt.order_by(
@@ -661,6 +663,28 @@ class ConversationService:
 
         return ProjectService(self.session).get_or_provision_by_name_or_none(name)
 
+    def check_project_move(self, conversation: Conversation, destination: UUID) -> None:
+        if conversation.project_id == destination:
+            return
+        from cowork.factory.anton_events import registered_anton_store
+
+        if registered_anton_store() != str(self.session.get_bind().url):
+            return
+        from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
+
+        session_id = str(conversation.id)
+        record = self.session.get(FactorySessionRecordRow, session_id)
+        if record is not None and record.agent == "anton":
+            owner = record.project_id
+        else:
+            row = self.session.get(FactorySessionRow, session_id)
+            if row is None or row.projection.get("harness") != "anton" or not row.projection.get("records_deleted"):
+                return
+            owner = row.project_id
+        # Older clients may already have moved it. A move back to its owning Project repairs it.
+        if owner != str(destination):
+            raise FactoryConversationMove("This Factory agent stays in the Project that started it.")
+
     def update_conversation(
         self,
         conversation_id: UUID,
@@ -679,6 +703,7 @@ class ConversationService:
 
             if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
+            self.check_project_move(conversation, project_id)
             conversation.project_id = project_id
         self.session.add(conversation)
         self.session.commit()

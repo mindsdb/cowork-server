@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,7 +23,9 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
 from cowork.factory import worktrees as wt
 from cowork.factory.ask_records import Proposal
+from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.git_worktree_list import checked_out_branches
+from cowork.desktop_sandbox import desktop_sandbox_on
 from cowork.factory.go_records import GoPick
 from cowork.factory.engine_branch_use import engine_branch_busy, engine_transfer, park_idle_engine
 from cowork.factory.models import (
@@ -35,10 +37,13 @@ from cowork.factory.records import confirm_session_worktrees
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.stop_commands import StopRequest, claim_stop
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, WRITERS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository, public_work_item_id,
+    CODE_FIRST_AGENTS, WRITERS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository,
 )
 from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch
-from cowork.factory.worktree_ports import acquire_ports, preview_ports, release_ports, saved_preview_ports, session_ports
+from cowork.factory.worktree_ports import (
+    AntonPortNameUnsupported, acquire_ports, preview_ports, release_ports, saved_preview_ports, session_ports,
+    validate_anton_ports,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -268,16 +273,23 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None)
         leases = branch_leases(session=session, session_id=session_id)
         if not leases or leases[0].folder.owner_user_id != owner:
             raise wt.SessionNotFound
-        item = public_work_item_id(leases[0].tree.work_item_id)
+        item = leases[0].tree.work_item_id
     with branch_operation_lock(db_uri=db_uri, work_item_id=item):
         with read_transaction(db_uri=db_uri) as reader:
-            _, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner)
+            row, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner)
+            confined_project = None
+            if row.projection["harness"] == "anton":
+                project = wt._project(reader, project_id=row.project_id)
+                _check_anton_ports(session_ports(session=reader, session_id=session_id) or project.code.environment.port_names)
+                if row.projection["flow_agent"] in ("build", "review") and desktop_sandbox_on():
+                    confined_project = Path(project.folder)
             prior = authority(session=reader, db_uri=db_uri, owner=owner, session_id=session_id)
             reader.expunge_all()
         if prior.holder_busy or (not prior.authorized and prior.holder_session_id != expected):
             raise _held(prior, "holder_changed")
         for entry in leases:
-            verify_folder(manager=wt._manager(wt._row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch)
+            verify_folder(manager=wt._manager(wt._row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch,
+                          confined_project=confined_project)
         with _handover(db_uri=db_uri, holder=prior, expected=expected):
             with write_transaction(db_uri=db_uri) as session:
                 _reacquire_in_transaction(session=session, db_uri=db_uri, session_id=session_id, owner=owner,
@@ -296,7 +308,7 @@ def _resumable_leases(*, session: Session, session_id: str, owner: str) -> tuple
         # it and is never stopped for it.
         raise EngineRecordsDeleted()
     item = get_work_item_in_transaction(session=session, owner_user_id=owner,
-                                        work_item_id=public_work_item_id(leases[0].tree.work_item_id))
+                                        work_item_id=leases[0].tree.work_item_id)
     if item.state not in {"draft", "in_progress"}:
         raise WorktreeHeld("worktree_not_available")
     return row, leases
@@ -315,7 +327,7 @@ def _reacquire_in_transaction(*, session: Session, db_uri: str, session_id: str,
             acquire_ports(session=session, code=wt._project(session, project_id=row.project_id).code,
                           session_id=session_id, ask_id=None, opened_seq=None)
         confirm(session=session, session_id=session_id, owner=owner, project_id=row.project_id,
-                work_item_id=public_work_item_id(leases[0].tree.work_item_id), reacquired=True)
+                work_item_id=leases[0].tree.work_item_id, reacquired=True)
 
 
 def confirm(*, session: Session, session_id: str, owner: str, project_id: str, work_item_id: str,
@@ -339,7 +351,7 @@ def confirm(*, session: Session, session_id: str, owner: str, project_id: str, w
 
 
 def _opening(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ask_id: str, opened_seq: int,
-             preparing: bool, part_label: str | None, session_id: str | None = None) -> None:
+             preparing: bool, part_label: str | None, session_id: str | None = None) -> AskRow:
     ask = session.get(AskRow, ask_id)
     if (ask is None or ask.user_id != item.owner_user_id or ask.project_id != item.project_id or ask.work_item_id != item.id
             or ask.opened_seq != opened_seq or ask.kind != "next_agent" or not ask.proposal
@@ -365,6 +377,7 @@ def _opening(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ask_id:
             raise WorktreeHeld("opening_changed")
     elif ask.state not in {"open", "answered"} or (ask.state == "answered" and ask.decision != "start"):
         raise WorktreeHeld("opening_changed")
+    return ask
 
 
 def _selection(*, item: WorkItem, flow_agent: FlowAgent, part_label: str | None) -> tuple[str | None, list[WorkItemRepository]]:
@@ -437,7 +450,7 @@ def _trees(*, session: Session, item: WorkItem, branch: str | None, repos: list[
     pairs = session.exec(
         select(FactoryBranchWorktree, FactoryWorktree)
         .join(FactoryWorktree, FactoryBranchWorktree.worktree_id == FactoryWorktree.id)
-        .where(FactoryBranchWorktree.work_item_id == wt._row_number(item), FactoryBranchWorktree.branch == branch,
+        .where(FactoryBranchWorktree.work_item_id == item.id, FactoryBranchWorktree.branch == branch,
                col(FactoryBranchWorktree.resource_id).in_([repo.resource_id for repo in repos]))
     ).all()
     return {tree.resource_id: (tree, row) for tree, row in pairs}
@@ -448,7 +461,42 @@ def _registered_paths(*, manager: WorkspaceManager, source: Path, branch: str) -
     return set(checked_out_branches(listing).get(branch, []))
 
 
-def verify_folder(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str) -> Path:
+class AntonGitSourceUnwritable(wt.WorktreeRefused):
+    def __init__(self) -> None:
+        super().__init__("anton_git_source_unwritable", "Anton cannot stage changes with this Git source outside the Project. "
+                         "Open the source repository as the Project, or select a repository stored inside the Project, "
+                         "then start the agent again.")
+
+
+def _check_anton_ports(names: Iterable[str]) -> None:
+    try:
+        validate_anton_ports(names)
+    except AntonPortNameUnsupported as error:
+        raise wt.WorktreeRefused("anton_port_name_not_supported", error.name) from error
+
+
+def _inside_project(path: Path, project: Path) -> bool:
+    real = path.resolve()
+    granted = project.expanduser().resolve()
+    # Git and the picker can use different casing on a case-insensitive macOS volume.
+    # Compare the actual ancestor rather than folding names on case-sensitive volumes.
+    parts = len(granted.parts)
+    if len(real.parts) < parts:
+        return False
+    try:
+        return Path(*real.parts[:parts]).samefile(granted)
+    except OSError:
+        return False
+
+
+def _check_git_storage(common: str, project: Path) -> None:
+    # Git writes both the linked index and objects inside the common directory.
+    root = Path(common)
+    if not all(_inside_project(path, project) for path in (root, root / "objects", root / "worktrees")):
+        raise AntonGitSourceUnwritable()
+
+
+def verify_folder(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str, confined_project: Path | None = None) -> Path:
     if not row.resource_id or not row.source_path:
         raise wt.WorktreeRefused("checkout_failed", "Incomplete branch worktree")
     wt.verify_session_parent(manager.root, row.session_id)
@@ -459,6 +507,11 @@ def verify_folder(*, manager: WorkspaceManager, row: FactoryWorktree, branch: st
     # A checkout replaced by another repository must not grant access to that repository's files.
     source = Path(row.source_path)
     common = manager.git.run(source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    if confined_project is not None:
+        _check_git_storage(common, confined_project)
+        index = manager.git.run(actual, "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip()
+        if not _inside_project(Path(index), confined_project):
+            raise AntonGitSourceUnwritable()
     root = manager.git.run(actual, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
                            check=False)
     current = manager.git.run(actual, "symbolic-ref", "--quiet", "HEAD", check=False)
@@ -470,8 +523,9 @@ def verify_folder(*, manager: WorkspaceManager, row: FactoryWorktree, branch: st
     return actual
 
 
-def _paths(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str) -> list[str]:
-    return manager.source_change_paths(verify_folder(manager=manager, row=row, branch=branch))
+def _paths(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str, confined_project: Path | None = None) -> list[str]:
+    folder = verify_folder(manager=manager, row=row, branch=branch, confined_project=confined_project)
+    return manager.source_change_paths(folder)
 
 
 def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_seq: int,
@@ -480,8 +534,8 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
     save new port numbers, and runs Git outside every transaction."""
     with read_transaction(db_uri=db_uri) as session:
         item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
-        _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
-                 preparing=False, part_label=part_label)
+        ask = _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                       preparing=False, part_label=part_label)
         branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
         pairs = _trees(session=session, item=item, branch=branch, repos=repos)
         # An unlaunched prepare can be retried after a crash or lost response.
@@ -495,6 +549,8 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
         ).first()
         holder = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=own_reservation)
         code = wt._project(session, project_id=item.project_id).code
+        if ask.go_pick and ask.go_pick.get("harness") == "anton":
+            _check_anton_ports(code.environment.port_names)
         ports = saved_preview_ports(session=session, code=code, ask_id=ask_id, opened_seq=opened_seq, part_label=part_label)
         folders = [(repo.repo, pairs[repo.resource_id][1]) for repo in repos
                    if repo.resource_id in pairs and pairs[repo.resource_id][1].removed_at is None]
@@ -524,10 +580,18 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
     if not info.repository_root:
         raise wt.WorktreeRefused("checkout_failed", "The selected Project folder is not a Git checkout")
     source = Path(info.repository_root)
-    # This private identity is stable even if the sidecar exits after git worktree add
-    # but before its row commits. A retry verifies and adopts only that exact checkout.
-    key = "bw_" + hashlib.sha256("\0".join((db_uri, item.owner_user_id, item.id, resource.id, branch)).encode()).hexdigest()
     root = wt._workspaces_root(manager.root)
+    if removed is None:
+        # This private identity is stable even if the sidecar exits after git worktree add
+        # but before its row commits. A retry verifies and adopts only that exact checkout.
+        key = "bw_" + hashlib.sha256("\0".join((db_uri, item.owner_user_id, item.id, resource.id, branch)).encode()).hexdigest()
+    else:
+        # A removed folder comes back under the key and path its row recorded, never
+        # a new hash, so a folder made before its work item's ID changed comes back
+        # where it was.
+        key = removed.session_id
+        if not is_factory_branch_key(key) or Path(removed.path) != root / key / resource.id:
+            raise wt.WorktreeRefused("checkout_failed", "The branch's recorded checkout has moved")
     wt._private_folders(manager.root, "workspaces", key)
     folder = root / key / resource.id
     if not wt.is_child_name(resource.id) or folder.parent.resolve() != root / key:
@@ -536,11 +600,11 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
     if revision.returncode:
         raise wt.WorktreeRefused("base_branch_missing", wt.git_failure(revision))
     row = FactoryWorktree(public_id=wt._new_public_id(), owner_user_id=item.owner_user_id, session_id=key,
-                          work_item_id=wt._row_number(item), position=position, kind="worktree", resource_id=resource.id,
+                          work_item_id=item.id, position=position, kind="worktree", resource_id=resource.id,
                           source_path=str(source), path=str(folder), root_path=str(manager.root), commit=revision.stdout.strip(),
                           base_branch=repository.base_branch, created_at=datetime.now(UTC))
     if removed is not None:
-        if row.path != removed.path or removed.session_id != key or row.source_path != removed.source_path:
+        if row.source_path != removed.source_path:
             raise wt.WorktreeRefused("checkout_failed", "The branch's recorded checkout has moved")
         row.public_id, row.id = removed.public_id, removed.id
     result = Checkout(manager=manager, resource=resource, repository=repository, row=row, branch=branch, source_dirty=info.dirty)
@@ -601,8 +665,8 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
         with branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
             with read_transaction(db_uri=db_uri) as session:
                 item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
-                _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
-                         preparing=True, part_label=part_label, session_id=session_id)
+                ask = _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                               preparing=True, part_label=part_label, session_id=session_id)
                 branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
                 project = wt._project(session, project_id=item.project_id)
                 if not repos:
@@ -613,12 +677,18 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     raise wt.WorktreeRefused("base_branch_missing", "The work item's branch is missing")
                 pairs = _trees(session=session, item=item, branch=branch, repos=repos)
                 code = project.code
+                anton = ask.go_pick["harness"] == "anton"
+                if anton:
+                    _check_anton_ports(code.environment.port_names)
+                confined_project = None
+                if anton and flow_agent in ("build", "review") and desktop_sandbox_on():
+                    confined_project = Path(project.folder)
                 leases = branch_leases(session=session, session_id=session_id)
                 if wt._session_rows(session, owner_user_id=owner, session_id=session_id):
                     raise wt.WorktreeRefused("checkout_failed", "The session already uses a detached workspace")
                 if leases and (len(leases) != len(repos) or any(
                     entry.lease.ask_id != ask_id or entry.lease.opened_seq != opened_seq or entry.tree.branch != branch
-                    or entry.folder.work_item_id != wt._row_number(item) or entry.folder.resource_id != repo.resource_id
+                    or entry.folder.work_item_id != item.id or entry.folder.resource_id != repo.resource_id
                     for entry, repo in zip(leases, repos, strict=True)
                 )):
                     raise wt.WorktreeRefused("checkout_failed", "The session's workspace selection has changed")
@@ -642,14 +712,21 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     manager = wt._manager(wt._row_root(pair[1]) if pair else root)
                     if pair and pair[1].removed_at is None:
                         _, row = pair
-                        dirty[repo.resource_id] = _paths(manager=manager, row=row, branch=branch)
+                        dirty[repo.resource_id] = _paths(manager=manager, row=row, branch=branch,
+                                                         confined_project=confined_project)
                         checkout = Checkout(manager=manager, resource=resource, repository=repo, row=row, branch=branch,
                                             source_dirty=wt._source_dirty(manager, row.source_path))
                     else:
+                        if confined_project is not None and resource.local_path:
+                            common = manager.git.run(Path(resource.local_path).expanduser(), "rev-parse",
+                                                     "--path-format=absolute", "--git-common-dir").stdout.strip()
+                            _check_git_storage(common, confined_project)
                         checkout = _checkout(manager=manager, db_uri=db_uri, item=item, repository=repo, resource=resource,
                                              branch=branch, part=part_label is not None, position=position,
                                              removed=pair[1] if pair else None)
                         made.append(checkout)
+                        if confined_project is not None:
+                            verify_folder(manager=manager, row=checkout.row, branch=branch, confined_project=confined_project)
                     ordered.append(checkout)
                 with _handover(db_uri=db_uri, holder=held, expected=expected), write_transaction(db_uri=db_uri) as session:
                     item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
@@ -670,7 +747,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                         if row.id is None:
                             session.add(row)
                             session.flush()
-                            session.add(FactoryBranchWorktree(worktree_id=row.id, work_item_id=wt._row_number(item),
+                            session.add(FactoryBranchWorktree(worktree_id=row.id, work_item_id=item.id,
                                                              resource_id=checkout.resource.id, branch=branch,
                                                              holder_session_id=session_id))
                             session.flush()
@@ -748,8 +825,8 @@ def restored_folders(*, db_uri: str, owner: str, session_id: str) -> wt.Prepared
     return wt.PreparedFolders(ports=ports, setup=None, worktrees=entries)
 
 
-def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: int) -> bool:
-    with branch_operation_lock(db_uri=db_uri, work_item_id=public_work_item_id(item_id)):
+def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: str) -> bool:
+    with branch_operation_lock(db_uri=db_uri, work_item_id=item_id):
         with read_transaction(db_uri=db_uri) as session:
             row = session.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == worktree_id)).one_or_none()
             if not row or row.owner_user_id != owner:

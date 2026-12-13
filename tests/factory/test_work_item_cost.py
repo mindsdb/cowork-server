@@ -31,6 +31,7 @@ from cowork.factory.models import (
     FactorySessionRecordRow,
     FactoryTurnRecordDataRow,
     FactoryWorkItemMember,
+    FactoryWorkItemRow,
     MeasurementClock,
 )
 from cowork.factory.price_catalog import SNAPSHOT_DATE, load_snapshot
@@ -73,7 +74,7 @@ class Store:
     ) -> None:
         with write_transaction(db_uri=self.db_uri) as session:
             if item is not None:
-                session.add(FactoryWorkItemMember(work_item_id=int(item.removeprefix("wi_")), session_id=session_id))
+                session.add(FactoryWorkItemMember(work_item_id=item, session_id=session_id))
             session.add(FactorySessionRecordRow(
                 session_id=session_id, schema_version=1, record_version=1, started_by="user", user_id=OWNER,
                 project_id=self.project, work_item_id=item, flow_agent=flow_agent, work_kind="small_fix",
@@ -117,7 +118,7 @@ class Store:
         with write_transaction(db_uri=self.db_uri) as session:
             session.add(FactoryPullRequestRow(
                 owner_user_id=OWNER, origin="github", repo="org/repo", number=number,
-                work_item_id=int(item.removeprefix("wi_")), session_id="build", state="merged", opened_at=START,
+                work_item_id=item, session_id="build", state="merged", opened_at=START,
                 updated_at=at, merged_at=at, head_sha="a" * 40, failing_checks=[],
             ))
             set_work_item_outcome(session=session, work_item_id=item, outcome="merged", finished_at=at)
@@ -129,6 +130,30 @@ class Store:
     def saved(self, item: str) -> dict | None:
         with read_transaction(db_uri=self.db_uri) as session:
             return session.scalar(sa.select(tables.items.c.cost_line).where(tables.items.c.work_item_id == item))
+
+    def save_key(self, item: str, key: str) -> None:
+        """Give the item's saved line ``key``, as a line saved before the work item's ID changed holds."""
+        line = self.saved(item)
+        assert line is not None
+        with write_transaction(db_uri=self.db_uri) as session:
+            session.execute(sa.update(tables.items).where(tables.items.c.work_item_id == item)
+                            .values(cost_line={**line, "key": key}))
+
+    def migrated(self, item: str, old_id: str) -> None:
+        """Give the item the ``line_key`` the UUID revision gives a work item it re-keys from ``old_id``."""
+        with write_transaction(db_uri=self.db_uri) as session:
+            session.get(FactoryWorkItemRow, item).line_key = cost_line_key(old_id)
+
+    def drop_records(self, item: str, session_id: str) -> None:
+        """Delete the session's records, as the user's records delete does, and recount the item."""
+        with delete_transaction(db_uri=self.db_uri) as session:
+            deletion = delete_session_records(session=session, session_id=session_id, user_id=OWNER)
+            assert deletion is not None and item in deletion.work_item_ids
+            rebuild_work_item_rollup(session=session, work_item_id=item)
+
+    def close(self, item: str, outcome: str = "abandoned") -> None:
+        with write_transaction(db_uri=self.db_uri) as session:
+            set_work_item_outcome(session=session, work_item_id=item, outcome=outcome, finished_at=START)
 
 
 @pytest.fixture
@@ -208,6 +233,112 @@ def test_a_records_delete_on_a_closed_work_item_saves_its_line_again(store):
     saved = WorkItemCost.model_validate(store.saved(item))
     assert saved == store.line(item)
     assert (saved.outcome, saved.sessions, saved.usd_priced) == ("merged", 1, 1_000)
+
+
+def test_a_work_item_left_with_no_session_record_keeps_its_saved_key(store):
+    item = store.item()
+    store.agent("build", item, "build", model="glm-flash-5-3")
+    store.merge(item)
+    assert store.saved(item)["key"] == cost_line_key("build")
+    store.drop_records(item, "build")
+    saved = WorkItemCost.model_validate(store.saved(item))
+    assert (saved.key, saved.sessions) == (cost_line_key("build"), 0)
+    assert saved == store.line(item)
+    # A key from before the work item's ID changed stays across a rebuild too.
+    store.save_key(item, cost_line_key("wi_7"))
+    with write_transaction(db_uri=store.db_uri) as session:
+        rebuild_work_item_rollup(session=session, work_item_id=item)
+    assert store.saved(item)["key"] == cost_line_key("wi_7")
+    assert store.line(item).key == cost_line_key("wi_7")
+
+
+def test_a_work_item_with_no_session_record_first_saves_under_its_own_id(store):
+    item = store.item()
+    # A work item made after the UUID revision has no line key of an older ID.
+    with read_transaction(db_uri=store.db_uri) as session:
+        assert session.get(FactoryWorkItemRow, item).line_key is None
+    store.agent("build", item, "build", model="glm-flash-5-3")
+    store.drop_records(item, "build")
+    assert store.saved(item) is None
+    assert store.line(item).key == cost_line_key(item)
+    store.close(item)
+    assert (store.saved(item)["key"], store.saved(item)["sessions"]) == (cost_line_key(item), 0)
+
+
+def test_a_combined_work_item_names_its_target_by_the_targets_line_key(store):
+    target = store.item()
+    store.agent("target-build", target, "build", model="glm-flash-5-3")
+    item = store.item()
+    store.agent("build", item, "build", model="glm-flash-5-3", minute=5)
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.get(FactoryWorkItemRow, item).combined_into = target
+    # A target with a session record is keyed by its first session.
+    assert store.line(item).combined_into == cost_line_key("target-build")
+    # With none and no saved line, by its own ID.
+    store.drop_records(target, "target-build")
+    assert store.line(item).combined_into == cost_line_key(target)
+    # With a saved line, by the key that line holds.
+    store.close(target)
+    store.save_key(target, cost_line_key("wi_7"))
+    assert store.line(item).combined_into == cost_line_key("wi_7")
+
+
+def test_a_migrated_work_item_keeps_its_old_key_after_its_saved_line_clears(store):
+    item = store.item()
+    store.agent("build", item, "build", model="glm-flash-5-3")
+    store.drop_records(item, "build")
+    store.migrated(item, "wi_7")
+    store.close(item, "merged")
+    assert store.saved(item)["key"] == cost_line_key("wi_7")
+    # A reopened pull request clears the saved line, and the next merge saves it again under the same key.
+    store.close(item, "open")
+    assert store.saved(item) is None
+    store.close(item, "merged")
+    assert store.saved(item)["key"] == cost_line_key("wi_7")
+
+
+def test_a_migrated_work_item_left_with_no_session_record_keeps_its_saved_key_over_its_line_key(store):
+    item = store.item()
+    store.agent("build", item, "build", model="glm-flash-5-3")
+    store.merge(item)
+    assert store.saved(item)["key"] == cost_line_key("build")
+    # The UUID revision gives every older work item the key of its old ID, which this saved line never held.
+    store.migrated(item, "wi_7")
+    store.drop_records(item, "build")
+    assert store.saved(item)["key"] == cost_line_key("build")
+    assert store.line(item).key == cost_line_key("build")
+
+
+def test_a_work_item_with_a_session_record_is_keyed_by_its_first_session_over_its_saved_key(store):
+    item = store.item()
+    store.agent("build", item, "build", model="glm-flash-5-3")
+    store.drop_records(item, "build")
+    store.migrated(item, "wi_7")
+    store.close(item, "merged")
+    assert store.saved(item)["key"] == cost_line_key("wi_7")
+    # A late agent on the closed work item gives it a first session again, and that session keys its line.
+    store.agent("review", item, "review", model="glm-5-3", minute=30)
+    assert store.saved(item)["key"] == cost_line_key("review")
+    assert store.line(item).key == cost_line_key("review")
+
+
+def test_a_migrated_work_item_combined_into_a_migrated_target_names_the_targets_later_key(store):
+    target = store.item()
+    store.agent("target-build", target, "build", model="glm-flash-5-3")
+    store.drop_records(target, "target-build")
+    item = store.item()
+    store.agent("build", item, "build", model="glm-flash-5-3", minute=5)
+    store.drop_records(item, "build")
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.get(FactoryWorkItemRow, item).combined_into = target
+    store.migrated(target, "wi_9")
+    store.migrated(item, "wi_4")
+    # The target has no session record and no saved line, so the combined line names the key of its old ID.
+    store.close(item, "combined")
+    assert store.saved(item)["combined_into"] == cost_line_key("wi_9")
+    # The target's own line, saved later, gets that same key.
+    store.close(target, "merged")
+    assert store.saved(target)["key"] == store.saved(item)["combined_into"]
 
 
 def _rollup_write_sites() -> Counter:

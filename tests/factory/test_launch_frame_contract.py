@@ -12,7 +12,7 @@ from cowork.factory.launch_frame import AGENT_FRAMES, agent_frame, frame_step_id
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.services.skills import BUILTIN_SKILLS_DIR
-from tests.factory.test_launch_frame import HARNESSES, TOOL_NAME, work_item
+from tests.factory.test_launch_frame import HARNESSES, ITEM_ID, TOOL_NAME, work_item
 
 #: Tools the sidecar does not serve to a work-item agent, so no frame names them.
 UNSERVED_TOOLS = (
@@ -113,7 +113,7 @@ def test_each_writers_plan_stop_is_its_plan_step():
 @pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize(("kind", "agent"), FLOW_CASES)
 def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
-    served = served_tools(flow_agent=agent, harness=harness, work_item_id="wi_12")
+    served = served_tools(flow_agent=agent, harness=harness, work_item_id=ITEM_ID)
     frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness=harness)
     named = set(TOOL_NAME.findall(frame))
     assert named, (agent, harness)
@@ -126,7 +126,7 @@ def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_build_parts_frame_names_only_tools_the_sidecar_serves(harness):
-    served = served_tools(flow_agent="build", harness=harness, work_item_id="wi_12")
+    served = served_tools(flow_agent="build", harness=harness, work_item_id=ITEM_ID)
     frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
     named = set(TOOL_NAME.findall(frame))
     assert named, harness

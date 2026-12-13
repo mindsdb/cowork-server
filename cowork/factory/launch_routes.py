@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Coroutine
 from functools import partial
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 
@@ -61,7 +62,8 @@ from cowork.factory.stop_commands import (
     StopRequest, WrapUpUnsupported, observe_stop, request_stops,
 )
 from cowork.factory.anton_launch import (
-    ANTON_INSTALLED_HEADER, ANTON_REQUIRED_HEADER, ANTON_REQUIRED_VERSION, AntonTooOld, installed_anton_version, launch_anton,
+    ANTON_INSTALLED_HEADER, ANTON_REQUIRED_HEADER, ANTON_REQUIRED_VERSION, AntonPortRefused, AntonTooOld,
+    installed_anton_version, launch_anton,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
@@ -157,6 +159,16 @@ async def start_anton_turn(body: ResponsesRequest) -> None:
         raise RuntimeError("The first Anton turn ended before saving its question.")
 
 
+async def _warm_anton_before(request: Request, deadline: float) -> None:
+    from cowork.agent_warmup import wait_for_request_agent_runtime
+
+    try:
+        with anyio.fail_after(max(0, deadline - time.monotonic())):
+            await wait_for_request_agent_runtime(request)
+    except TimeoutError:
+        raise GoRefused(status_code=503, detail="go_check_late") from None
+
+
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
@@ -169,21 +181,24 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) 
     """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
     try:
         if body.harness == "anton":
-            from cowork.agent_warmup import wait_for_request_agent_runtime
             from cowork.harnesses.base import available_harness_ids
 
-            anyio.from_thread.run(wait_for_request_agent_runtime, request)
+            deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
+            anyio.from_thread.run(_warm_anton_before, request, deadline)
             if "anton" not in available_harness_ids():
                 installed_anton_version()
                 raise GoRefused(status_code=409, detail="go_unsupported")
             return launch_anton(db_uri=db_uri, request=body,
                                 start_turn=partial(anyio.from_thread.run, start_anton_turn),
-                                deadline=time.monotonic() + GO_CHECK_BUDGET_SECONDS)
+                                deadline=deadline)
         if body.harness == "codex_engine":
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
             refuse_code_mode_in_sandbox()
             return launch_engine(db_uri=db_uri, request=body, create_task=engine_task_creator(db_uri=db_uri), deadline=deadline)
         return use_go(db_uri=db_uri, request=body)
+    except AntonPortRefused as refusal:
+        headers = {"X-Cowork-Port-Name": quote(refusal.port_name, safe="")} if len(refusal.port_name) <= 128 else {}
+        raise HTTPException(status_code=409, detail=refusal.detail, headers=headers) from None
     except AntonTooOld as refusal:
         raise HTTPException(status_code=409, detail=refusal.detail, headers={
             ANTON_INSTALLED_HEADER: refusal.installed, ANTON_REQUIRED_HEADER: ANTON_REQUIRED_VERSION,

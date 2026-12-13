@@ -1,4 +1,4 @@
-"""The name a work item's branch gets: ``<prefix>/<ticket id or wi-<number>>-<slug>``.
+"""The name a work item's branch gets: ``<prefix>/<ticket id or wi-<short id>>-<slug>``.
 
 Every name this module proposes passes ``git check-ref-format --branch``,
 checked with ``is_valid_branch_name`` (cowork/coding/git_transport.py), and
@@ -9,7 +9,7 @@ import re
 import unicodedata
 
 from cowork.coding.git_transport import is_valid_branch_name
-from cowork.factory.work_item_contracts import SourceLink, WorkItem
+from cowork.factory.work_item_contracts import SourceLink, WorkItem, short_work_item_id
 
 #: The slug keeps at most this many characters, cut at a word boundary.
 SLUG_MAX_CHARS = 50
@@ -86,7 +86,7 @@ def title_slug(title: str, *, ticket: str | None) -> str:
 def proposed_name(*, item: WorkItem, prefix: str | None) -> str:
     """The branch name the work item gets, under ``prefix`` when it has one."""
     ticket = ticket_id(item.sources)
-    stem = ticket or f"wi-{item.number}"
+    stem = ticket or f"wi-{short_work_item_id(work_item_id=item.id)}"
     slug = title_slug(item.title, ticket=ticket)
     name = f"{stem}-{slug}" if slug else stem
     # A prefix stored by another writer, such as the settings route, may need

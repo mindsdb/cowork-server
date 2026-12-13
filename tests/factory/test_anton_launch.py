@@ -1,6 +1,7 @@
 """An Anton go binds a real conversation and its prepared checkout before the first send."""
 
 import asyncio
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,13 +18,14 @@ from cowork.dev_setup import run_dev_setup
 from cowork.factory import anton_events, anton_launch, launch_routes
 from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, anton_turn_workspace
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
-from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow
+from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactoryWorktree
 from cowork.factory.worktree_ports import session_ports
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.handlers.response_routing import DELEGATED_AGENTIC
 from cowork.handlers.responses import ResponsesHandler, _start_turn
 from cowork.models.conversation import Conversation
 from cowork.models.message import Message
+from cowork.models.project import Project
 from cowork.schemas.responses import ResponsesRequest
 from cowork.streaming.buffer import FileStreamBuffer
 from cowork.streaming.registry import RunRegistry, TurnLifecycle, mark_question_saved
@@ -36,7 +38,7 @@ from tests.factory.test_handoff_engine_roles import prepare
 from tests.factory.test_launch_go import DESKTOP, WINDOW
 from tests.factory import test_writer_relaunch
 from tests.factory.test_start_box import START
-from tests.factory.test_worktrees import make_repository
+from tests.factory.test_worktrees import git, make_repository
 
 repository = test_writer_relaunch.repository
 api = test_start_box.api
@@ -343,6 +345,9 @@ async def test_first_send_that_ends_before_its_question_reopens_start_for_one_ex
             await asyncio.wait_for(admitted.wait(), 5)
             opening = await client.get(item_path + "/launch-opening", headers=START, params={"ask_id": ask_id})
             assert (opening.json()["state"], opening.json()["session_id"]) == ("approved", None)
+            fence = await client.post(LAUNCH_FAILED_PATH.format(session_id=failed), headers=DESKTOP,
+                                      json={"reason": "go_check_unanswered", "ask_id": ask_id})
+            assert fence.status_code == 204
             assert not checking.done()
         finally:
             persist.set()
@@ -366,12 +371,28 @@ async def test_first_send_that_ends_before_its_question_reopens_start_for_one_ex
             opening = await client.get(item_path + "/launch-opening", headers=START, params={"ask_id": ask_id})
             assert (opening.json()["state"], opening.json()["session_id"]) == ("used", retry)
             with Session(get_engine(db_uri)) as db:
-                assert db.exec(select(Message.content).where(Message.conversation_id == UUID(retry))).all() == [
-                    answer.json()["start_line"],
-                ]
+                saved = db.exec(select(Message.content).where(Message.conversation_id == UUID(retry))).one()
+                assert saved.startswith("You are Start work ")
+                assert saved.endswith(answer.json()["start_line"])
         finally:
             finish.set()
             await asyncio.gather(*(run.task for run in handles))
+
+
+async def test_slow_warmup_reaches_deadline_before_creating_a_chat(api, body, starts, monkeypatch, factory_home):
+    async def warm(_request):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("cowork.agent_warmup.wait_for_request_agent_runtime", warm)
+    monkeypatch.setattr(launch_routes, "GO_CHECK_BUDGET_SECONDS", 0.02)
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        response = await asyncio.wait_for(client.post(GO_CHECK_PATH, headers=DESKTOP,
+                                                      json=_go(receipt, session_id)), 2)
+        assert (response.status_code, response.json()["detail"]) == (503, "go_check_late")
+    with Session(get_engine(factory_home.db_uri)) as db:
+        assert db.get(Conversation, UUID(session_id)) is None
 
 
 def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability(monkeypatch):
@@ -384,10 +405,227 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
         anton_launch.installed_anton_version()
     assert version_error.value.installed == "intermediate"
     monkeypatch.setattr(anton.ChatSession, "close_worktree_backends", lambda: None, raising=False)
+    with pytest.raises(AntonTooOld):
+        anton_launch.installed_anton_version()
+    monkeypatch.setattr(anton.ChatSessionConfig, "__dataclass_fields__", {"cell_working_directory": None, "worktree_dirs": None})
     assert anton_launch.installed_anton_version() == "intermediate"
     monkeypatch.setattr(anton.ChatSessionConfig, "__dataclass_fields__", {})
     with pytest.raises(AntonTooOld):
         anton_launch.installed_anton_version()
+
+
+async def test_confined_build_and_review_require_git_storage_in_the_project(
+    api, body, starts, factory_home, repository, tmp_path, monkeypatch,
+):
+    from cowork.factory import branch_worktrees
+
+    db_uri = factory_home.db_uri
+    original = tmp_path / "parser"
+    separate = tmp_path / "separate-project"
+    separate.mkdir()
+
+    def set_project(path):
+        with write_transaction(db_uri=db_uri) as db:
+            db.get(Project, UUID(body["project_id"])).path = str(path)
+
+    monkeypatch.setattr(branch_worktrees, "desktop_sandbox_on", lambda: True)
+    monkeypatch.setattr(anton_launch, "desktop_sandbox_on", lambda: True)
+    sent = []
+
+    async def send(turn):
+        sent.append(turn.input)
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    set_project(separate)
+    async with api as client:
+        item, _ = await _start_item(client, body, "feature")
+        await _gate(client, item)
+        holder = None
+        for role in ("build", "review"):
+            agent = str(uuid4())
+            card = _only_card(factory_home)
+            assert card.proposal.flow_agent == role
+            if role == "build":
+                approved = await _branch_start(client, card, pick=starts)
+            else:
+                approved = await _answer(client, card, "start", pick=starts)
+            assert approved.status_code == 200, approved.text
+            set_project(separate)
+            refused = await prepare(client, card, agent, holder)
+            assert refused.status_code == 422, refused.text
+            assert "Open the source repository as the Project" in refused.json()["git"]
+            with read_transaction(db_uri=db_uri) as db:
+                assert not session_ports(session=db, session_id=agent)
+                if holder:
+                    assert session_ports(session=db, session_id=holder)
+            set_project(original)
+            prepared = await prepare(client, card, agent, holder)
+            assert prepared.status_code == 200, prepared.text
+            go = _go({"proposal_ask_id": card.ask_id}, agent)
+            set_project(separate)
+            refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+            assert (refused.status_code, refused.json()["detail"]) == (409, "anton_git_source_unwritable")
+            with read_transaction(db_uri=db_uri) as db:
+                assert db.get(Conversation, UUID(agent)) is None
+            set_project(original)
+            launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+            assert launched.status_code == 200, launched.text
+            assert len(sent) == (1 if role == "build" else 2)
+            assert f"You are {role.capitalize()} " in sent[-1]
+            assert "Your sign-off" in sent[-1] and "To hand off:" in sent[-1]
+            assert sent[-1].endswith(launched.json()["start_line"])
+            if role == "build":
+                _set_state(factory_home, agent, "idle")
+                await _gate(client, item, "sign_off")
+                assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
+                await _gate(client, item)
+                holder = agent
+
+
+async def test_start_work_keeps_its_detached_revision_after_build_creates_the_branch(
+    api, body, starts, factory_home, repository, monkeypatch,
+):
+    async def send(turn):
+        pass
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    reader, build = str(uuid4()), str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, {**body, "work_kind": "feature"}, starts)
+        folders = await _prepare(client=client, receipt=receipt, session_id=reader)
+        first = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, reader))
+        assert first.status_code == 200, first.text
+        await _gate(client, receipt["id"])
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=starts)).status_code == 200
+        assert (await prepare(client, card, build)).status_code == 200
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go({"proposal_ask_id": card.ask_id}, build))
+        assert launched.status_code == 200, launched.text
+        with anton_turn_workspace(db_uri=factory_home.db_uri, conversation_id=reader, project_id=body["project_id"]) as ws:
+            assert ws.folders == tuple(folders)
+        revision = git(folders[0], "rev-parse", "HEAD")
+        other = git(folders[0], "rev-parse", "main")
+        assert other != revision
+        git(folders[0], "checkout", "--detach", other)
+        with pytest.raises(AntonWorkspaceUnavailable), anton_turn_workspace(
+            db_uri=factory_home.db_uri, conversation_id=reader, project_id=body["project_id"],
+        ):
+            pytest.fail("Reader resumed at a different revision")
+
+
+async def test_writer_rechecks_without_blocking_other_writes_and_delete_releases_its_lease(
+    api, body, starts, factory_home, repository, monkeypatch, tmp_path,
+):
+    from cowork.factory import branch_worktrees
+
+    db_uri = factory_home.db_uri
+    agent = str(uuid4())
+    entered = threading.Event()
+    resume = threading.Event()
+    verify = branch_worktrees.verify_folder
+
+    def wait_for_drive(**kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return verify(**kwargs)
+
+    def other_write():
+        with write_transaction(db_uri=db_uri) as db:
+            db.get(Project, UUID(body["project_id"])).display_name = "Other work completed"
+
+    async def send(turn):
+        pass
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    async with api as client:
+        item, _ = await _start_item(client, body, "feature")
+        await _gate(client, item)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=starts)).status_code == 200
+        assert (await prepare(client, card, agent)).status_code == 200
+        go = _go({"proposal_ask_id": card.ask_id}, agent)
+        source = tmp_path / "parser"
+        moved = source.rename(tmp_path / "moved")
+        try:
+            refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+            assert (refused.status_code, refused.json()["detail"]) == (409, "anton_worktree_not_ready")
+        finally:
+            moved.rename(source)
+
+        monkeypatch.setattr(branch_worktrees, "verify_folder", wait_for_drive)
+        checking = asyncio.create_task(client.post(GO_CHECK_PATH, headers=DESKTOP, json=go))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            await asyncio.wait_for(asyncio.to_thread(other_write), 2)
+        finally:
+            resume.set()
+            launched = await checking
+        assert launched.status_code == 200, launched.text
+        with read_transaction(db_uri=db_uri) as db:
+            assert session_ports(session=db, session_id=agent)
+        adapter = anton_events.AntonEvents(db_uri=db_uri)
+        adapter.start()
+        adapter.chat_deleted(agent)
+        await asyncio.to_thread(adapter.close, timeout=5)
+        with read_transaction(db_uri=db_uri) as db:
+            assert not branch_worktrees.has_branch_authority(session=db, session_id=agent)
+            assert not session_ports(session=db, session_id=agent)
+
+
+@pytest.mark.parametrize("port", ["PYTHON_APP_PORT", "DS_APP_PORT"])
+async def test_anton_refuses_an_undeliverable_port_before_claiming_the_checkout(
+    api, body, starts, factory_home, repository, port,
+):
+    agent = str(uuid4())
+    async with api as client:
+        item, _ = await _start_item(client, body, "feature")
+        await _gate(client, item)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=starts)).status_code == 200
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.get(Project, UUID(body["project_id"])).code_environment = {"port_names": [port]}
+        refused = await prepare(client, card, agent)
+        assert refused.status_code == 422, refused.text
+        assert refused.json() == {"error": "anton_port_name_not_supported", "git": port}
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert not session_ports(session=db, session_id=agent)
+
+
+async def test_restart_releases_abandoned_readers_independently(
+    api, body, starts, factory_home, repository, tmp_path, monkeypatch,
+):
+    async def send(turn):
+        pass
+
+    from cowork.factory.worktree_roots import FACTORY_FOLDER
+
+    # Simulate a sidecar exit after binding a go and before its first question was saved.
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    monkeypatch.setattr(anton_launch, "confirm_anton_first_turn", lambda **kwargs: None)
+    unavailable, healthy = str(uuid4()), str(uuid4())
+    async with api as client:
+        for agent in (unavailable, healthy):
+            receipt = await _opening(client, {**body, "request_id": str(uuid4()), "text": agent}, starts)
+            folders = await _prepare(client=client, receipt=receipt, session_id=agent)
+            launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, agent))
+            assert launched.status_code == 200, launched.text
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.exec(select(FactoryWorktree).where(FactoryWorktree.session_id == unavailable)).one()
+            original_root = row.root_path
+            unavailable_folder = Path(row.path)
+            row.root_path = str(tmp_path / "unmounted" / FACTORY_FOLDER)
+        await asyncio.to_thread(anton_events.sweep_interrupted_anton_agents, db_uri=factory_home.db_uri)
+        assert not folders[0].exists()
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            missing = db.exec(select(FactoryWorktree).where(FactoryWorktree.session_id == unavailable)).one()
+            assert missing.removed_at is None
+            assert all(db.get(Conversation, UUID(agent)) is None for agent in (healthy, unavailable))
+        assert unavailable_folder.exists()
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.exec(select(FactoryWorktree).where(FactoryWorktree.session_id == unavailable)).one()
+            row.root_path = original_root
+        await asyncio.to_thread(anton_events.sweep_interrupted_anton_agents, db_uri=factory_home.db_uri)
+        assert not unavailable_folder.exists()
 
 
 async def test_failed_anton_writer_handoff_restores_the_predecessor_and_reopens_the_card(

@@ -10,11 +10,15 @@ When the agent list shows a Claude Code agent working without its expected hooks
 
 When the organization's managed settings turn on `disableSideloadFlags`, Claude Code exits on `--plugin-dir` and `--mcp-config`, so the launcher leaves both out. It copies Cowork's skills into the agent's worktree and registers one shared local-scope `cowork` MCP entry per repository. That entry finds the agent's session through `COWORK_SESSION_FOLDER` and serves no tools to a `claude` that Cowork didn't start. An agent with no worktree, which works in its Project's own folder, starts without Cowork's tools, and its Agents row carries `tools_cause` `sideload_flags`. Its hooks keep reporting, so its watch level follows them as before. [Launching Claude Code from a go](FACTORY.md#launching-claude-code-from-a-go)
 
+A Factory Codex tab with trusted hooks reads your global profile and rules, followed by the Cowork project's rules and lessons. Its first turn and the turn after `/compact` receive the launch's copy alongside your own Codex instructions. A relaunch refreshes the copy from the project, including when the agent works in a worktree.
+
+Claude Code, Codex tabs and the Codex engine can also call `memory_read` during a Factory session. For example, `{"scope":"project","slot":"rules"}` returns the current project's rules as Markdown and their recorded version. The tool can also read personal and managed memory. With Memory enabled, these reads work in Off mode.
+
 When a Codex engine agent reconnects, its chat shows the notice. Factory keeps the agent in its current state and leaves its open asks available. If you quit Cowork mid-turn, the agent shows Interrupted when you reopen Cowork. Send a follow-up to resume it.
 
 Start an Anton agent from the Factory Start box or a next-agent ask. Its Chat opens in the work item. Cells start in the first repository’s assigned worktree, and the first message names any additional worktrees. The Project keeps its Anton memory, artifacts and scratchpad environments. Build and Review receive their assigned ports as environment variables. In a Project without repositories, non-code agents work in the Project folder. Each direct GitHub or Linear write asks for approval in that chat or the Factory Inbox. If Factory asks you to update Anton, open Settings › Backend and retry the start after updating.
 
-Factory worktrees require the Anton source build `2.26.12.10.1rc5.dev2` or later with both `ChatSessionConfig.cell_working_directory` and `ChatSession.close_worktree_backends()`. The sidecar checks both capabilities before it creates the chat.
+Factory worktrees require the Anton source build `2.26.12.10.1rc5.dev3` or later. Before creating a chat, the sidecar checks for the assigned working directory, the list of repository worktrees, and backend teardown. On a confined desktop, open the source repository as the Project folder so Build and Review can stage changes.
 
 On macOS, the protected desktop sandbox grants access to the assigned checkout. In a test with a source clone outside the Project and outside Cowork’s protected home, `git status` read the checkout, but `git add` could not create the linked worktree’s `index.lock` in the source clone. With the separate clone inside Cowork’s protected home, both commands failed. Use your terminal for Git operations that require access to that clone’s metadata.
 
@@ -40,7 +44,7 @@ When the selected engine model advertises Max or Ultra, you can save that effort
 
 A Project’s settings can list extra folders outside the Project that every one of its agents may read and write, at `/api/v1/factory/projects/{project_id}/extra-folders` (`GET` reads the list, `PUT` replaces it with the signed-in window’s proof). Save refuses a folder that is Cowork’s storage, the home folder, the user’s agent settings or keys, or another Project’s folder, and every launch checks the list again. [Factory Project extra folders](FACTORY.md#factory-project-extra-folders)
 
-In Factory, Cmd+K searches the signed-in desktop account’s work items by number or title, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. A numeric query such as `12` or `#12` puts the exact work item first. Closed items remain searchable across projects.
+In Factory, Cmd+K searches the signed-in desktop account’s work items by title, by their short ID (the first 8 characters of the ID) or by their full ID, agents by name or work item, Library pages by title, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. Closed items remain searchable across projects.
 
 The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
 
@@ -107,6 +111,8 @@ uv run --locked cowork-dev-setup
 Initializes the database and validates configuration.
 
 ### Testing
+
+A PR into `factory-m0` runs [Cowork's paired Factory contract](https://github.com/mindsdb/cowork/blob/factory-m0/src/shared/factory-contract.test.ts) against the PR's head and the other repository's branch of the same name, or its `factory-m0` when it has none. Open both PRs of a paired API change from one branch name, so each checks against the other. To reproduce the check from a Cowork checkout, install its Node 22 dependencies with `npm ci --ignore-scripts`, run `uv sync --locked` in the server checkout with Python 3.12, then run `FACTORY_SIDECAR_CHECKOUT=/absolute/path/to/cowork-server npm test -- src/shared/factory-contract.test.ts` from Cowork.
 
 The existing CI jobs retain case inventories, phase timings and JUnit results. See [test evidence and execution cohorts](docs/testing.md) for collection, comparison and preservation checks.
 

@@ -37,16 +37,15 @@ def _other_generations(*, session: Session, item: WorkItem, pr: PRSnapshot) -> l
     """A recreated branch belongs to its next item even before its Build confirms the checkout."""
     part = sa.func.json_each(FactoryWorkItemRow.parts).table_valued("value")
     part_match = select(1).select_from(part).where(sa.func.json_extract(part.c.value, "$.branch") == pr.branch)
-    key = sa.literal("wi_") + sa.cast(FactoryWorkItemRow.id, sa.String)
     legacy_match = select(1).where(
-        FactorySessionRecordRow.work_item_id == key, FactorySessionRecordRow.user_id == item.owner_user_id,
+        FactorySessionRecordRow.work_item_id == FactoryWorkItemRow.id, FactorySessionRecordRow.user_id == item.owner_user_id,
         col(FactorySessionRecordRow.confirmed_worktrees).is_(None),
         col(FactorySessionRecordRow.repo).collate("NOCASE") == pr.repo, FactorySessionRecordRow.branch == pr.branch,
     )
     repo = FactoryWorkItemRepositoryRow
     peers = session.exec(select(FactoryWorkItemRow).join(repo, col(repo.work_item_id) == FactoryWorkItemRow.id).where(
         col(repo.repo).collate("NOCASE") == pr.repo, FactoryWorkItemRow.owner_user_id == item.owner_user_id,
-        FactoryWorkItemRow.id != int(item.id[3:]),
+        FactoryWorkItemRow.id != item.id,
         sa.or_(FactoryWorkItemRow.branch == pr.branch, part_match.exists(), legacy_match.exists()),
     )).unique().all()
     floors = []
@@ -81,7 +80,7 @@ def _reserved_elsewhere(*, session: Session, item: WorkItem, pr: PRSnapshot) -> 
     others = (
         select(FactoryWorkItemRow.id, FactoryWorkItemRow.project_id).join(links, sa.true())
         .where(FactoryWorkItemRow.owner_user_id == item.owner_user_id,
-               FactoryWorkItemRow.id != int(item.id[3:]),
+               FactoryWorkItemRow.id != item.id,
                sa.func.lower(sa.func.json_extract(links.c.value, "$.repo")) == pr.repo.lower(),
                sa.func.json_extract(links.c.value, "$.number") == pr.number)
     )
@@ -193,7 +192,7 @@ def _apply_snapshot(
     if row is None:
         row = FactoryPullRequestRow(
             owner_user_id=item.owner_user_id, origin=snapshot.origin, repo=ref.repo, number=ref.number,
-            work_item_id=int(item.id[3:]), session_id=owner.session_id, opened_at=snapshot.opened_at,
+            work_item_id=item.id, session_id=owner.session_id, opened_at=snapshot.opened_at,
             failing_checks=[],
         )
         session.add(row)

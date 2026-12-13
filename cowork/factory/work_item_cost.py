@@ -44,7 +44,6 @@ from cowork.factory.models import (
     FactoryWorkItemRow,
 )
 from cowork.factory.prices import CONCEALED_TIERS
-from cowork.factory.work_item_contracts import work_item_row_id
 
 #: Turn sources whose requests arrive by telemetry, so a turn with none is missing them.
 TELEMETRY_TURN_SOURCES = ("hook", "agent_view")
@@ -59,9 +58,24 @@ def _session_records(session: Session, work_item_id: str) -> list[FactorySession
     ))
 
 
-def _line_key(records: list[FactorySessionRecordRow], work_item_id: str) -> str:
-    """The key of the work item's first session, or of its own id when it has no session record."""
-    return cost_line_key(records[0].session_id if records else work_item_id)
+def _line_key(*, session: Session, records: list[FactorySessionRecordRow], work_item_id: str) -> str:
+    """The key of the work item's first session. A work item with no session
+    record keeps the key its saved line already has. With no saved line, it
+    takes the item's ``line_key``, which the UUID revision set from the ID of
+    a work item made before it, so that item's line keeps one key after its
+    saved line clears. Only a later work item is keyed by its own ID."""
+    if records:
+        return cost_line_key(records[0].session_id)
+    saved = session.scalar(
+        sa.select(sa.func.json_extract(tables.items.c.cost_line, "$.key"))
+        .where(tables.items.c.work_item_id == work_item_id)
+    )
+    if saved is not None:
+        return saved
+    work = session.get(FactoryWorkItemRow, work_item_id)
+    if work is not None and work.line_key is not None:
+        return work.line_key
+    return cost_line_key(work_item_id)
 
 
 def _request_rows(session: Session, session_ids: list[str]) -> list[sa.Row]:
@@ -159,12 +173,10 @@ def _mindshub(runs: list[sa.Row]) -> MindshubFigures:
     )
 
 
-def _prs(session: Session, row_id: int | None) -> list[PullRequestRef]:
-    if row_id is None:
-        return []
+def _prs(session: Session, work_item_id: str) -> list[PullRequestRef]:
     rows = session.exec(
         select(FactoryPullRequestRow)
-        .where(FactoryPullRequestRow.work_item_id == row_id, col(FactoryPullRequestRow.superseded_by).is_(None))
+        .where(FactoryPullRequestRow.work_item_id == work_item_id, col(FactoryPullRequestRow.superseded_by).is_(None))
         .order_by(FactoryPullRequestRow.repo, FactoryPullRequestRow.number)
     )
     return [PullRequestRef(repo=row.repo, number=row.number, merged_at=row.merged_at) for row in rows]
@@ -175,8 +187,7 @@ def build_cost_line(*, session: Session, work_item_id: str) -> WorkItemCost | No
     rollup = get_work_item_rollup(session=session, work_item_id=work_item_id)
     if rollup is None:
         return None
-    row_id = work_item_row_id(work_item_id=work_item_id)
-    work = session.get(FactoryWorkItemRow, row_id) if row_id is not None else None
+    work = session.get(FactoryWorkItemRow, work_item_id)
     kind = work.work_kind if work is not None else rollup.work_kind
     runs = list(session.execute(sa.select(tables.runs).where(tables.runs.c.work_item_id == work_item_id)))
     records = _session_records(session, work_item_id)
@@ -189,18 +200,20 @@ def build_cost_line(*, session: Session, work_item_id: str) -> WorkItemCost | No
     estimate = rollup.first_estimate
     combined_into = work.combined_into if work is not None else None
     return WorkItemCost(
-        key=_line_key(records, work_item_id),
+        key=_line_key(session=session, records=records, work_item_id=work_item_id),
         work_item_id=work_item_id,
         kind=kind,
         model=model,
         model_basis=basis,
         default_served=default_served,
         outcome=rollup.outcome,
-        combined_into=_line_key(_session_records(session, combined_into), combined_into) if combined_into else None,
+        combined_into=_line_key(
+            session=session, records=_session_records(session, combined_into), work_item_id=combined_into,
+        ) if combined_into else None,
         started_at=rollup.started_at,
         finished_at=rollup.finished_at,
         tickets=[TicketRef(provider=ref.provider, ref=ref.ref) for ref in rollup.source_refs],
-        prs=_prs(session, row_id),
+        prs=_prs(session, work_item_id),
         sessions=len(runs),
         usd_priced=rollup.usd_priced,
         unpriced_requests=rollup.unpriced_requests,

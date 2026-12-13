@@ -32,6 +32,7 @@ import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -124,6 +125,7 @@ _SCRUBBED_FOLDED = tuple(prefix.lower() for prefix in SCRUBBED_PREFIXES)
 RefusalCode = Literal[
     "base_branch_missing", "checkout_failed", "branch_taken", "agent_writes_code", "no_repository_selected",
     "no_remote_repository", "worktrees_folder_project_unavailable", "worktrees_folder_default_unavailable",
+    "anton_git_source_unwritable", "anton_port_name_not_supported",
 ]
 
 
@@ -219,7 +221,7 @@ class _RowOwner:
     or the coordinator's project when the session works on no work item.
     ``of_work_item`` and ``of_project`` make one."""
 
-    work_item_id: int | None
+    work_item_id: str | None
     project_id: str | None
 
     def __post_init__(self) -> None:
@@ -228,7 +230,7 @@ class _RowOwner:
 
     @classmethod
     def of_work_item(cls, item: WorkItem) -> _RowOwner:
-        return cls(work_item_id=_row_number(item), project_id=None)
+        return cls(work_item_id=item.id, project_id=None)
 
     @classmethod
     def of_project(cls, project_id: str) -> _RowOwner:
@@ -333,12 +335,31 @@ def without_cowork_variables(environment: dict[str, str]) -> dict[str, str]:
     return {name: value for name, value in environment.items() if not name.lower().startswith(_SCRUBBED_FOLDED)}
 
 
+_git_deadline: ContextVar[float | None] = ContextVar("factory_git_deadline", default=None)
+
+
+@contextmanager
+def git_deadline(deadline: float) -> Iterator[None]:
+    """Share one remaining launch budget among the worktree's Git checks."""
+    token = _git_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _git_deadline.reset(token)
+
+
 class _FactoryGit(GitRunner):
     """Code mode's Git runner. A failed command whose only text is Git's
     progress line, as when a post-checkout hook fails ``git worktree add``,
     also names Git's exit status."""
 
     def run(self, cwd: Path, *args: str, check: bool = True, **options: Any) -> CompletedProcess[str]:
+        deadline = _git_deadline.get()
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise WorkspaceError("Factory checkout verification timed out")
+            options["timeout"] = min(left, options.get("timeout", 120))
         result = super().run(cwd, *args, check=False, **options)
         if check and result.returncode != 0:
             raise WorkspaceError(git_failure(result))
@@ -771,10 +792,6 @@ def _prepare(
     return setup
 
 
-def _row_number(item: WorkItem) -> int:
-    return int(item.id.removeprefix("wi_"))
-
-
 def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorkspace], *, db_uri: str | None = None) -> tuple[str, ...]:
     """Read grants for the Factory-owned directories in the saved task preparation."""
     if not folders or is_factory_branch_key(session_id):
@@ -829,23 +846,26 @@ def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorksp
 
 def engine_workspaces(
     *, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
+    resumed_reader: bool = False, confined_anton_writer: bool = False,
 ) -> tuple[TaskWorkspace, ...]:
     """Read only the folders prepared for this owner, workspace reservation and work item."""
     from cowork.factory.branch_worktrees import session_folders, verify_folder
 
     branch_rows = session_folders(session=session, session_id=session_id, owner=owner)
+    project = _project(session, project_id=item.project_id) if confined_anton_writer else None
     for entry in branch_rows:
-        verify_folder(manager=_manager(_row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch)
+        verify_folder(manager=_manager(_row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch,
+                      confined_project=Path(project.folder) if project else None)
     if bool(branch_rows) != (flow_agent in WRITERS):
         raise WorktreeRefused("checkout_failed", "The prepared Factory workspace does not match the agent's role")
     rows = [entry.folder for entry in branch_rows] if branch_rows else _session_rows(session, owner_user_id=owner, session_id=session_id)
     setup = _last_setup(rows)
-    if (not branch_rows and not _same_selection(rows, item)) or (setup and not setup.ok and not allow_failed_setup):
+    selection_changed = not branch_rows and not resumed_reader and not _same_selection(rows, item)
+    if selection_changed or (setup and not setup.ok and not allow_failed_setup):
         raise WorktreeRefused("checkout_failed", "Factory workspace setup is incomplete")
-    project: _ProjectFolders | None = None
     result = []
     for row in rows:
-        if row.work_item_id != _row_number(item) or row.removed_at is not None or row.prepared_at is None:
+        if row.work_item_id != item.id or row.removed_at is not None or row.prepared_at is None:
             raise WorktreeRefused("checkout_failed", "The Factory workspace is unavailable")
         path = Path(row.path)
         if row.kind == "project_folder":
@@ -858,6 +878,12 @@ def engine_workspaces(
             expected_path = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{name}")
         if not path.is_dir() or path.resolve() != expected_path:
             raise WorktreeRefused("checkout_failed", "The prepared Factory folder has moved")
+        if resumed_reader and not branch_rows and row.kind == "worktree":
+            git = _manager(_row_root(row)).git
+            at = git.run(path, "rev-parse", "--show-toplevel", "HEAD").stdout.splitlines()
+            if (len(at) != 2 or Path(at[0]) != expected_path or at[1] != row.commit
+                    or git.run(path, "symbolic-ref", "--quiet", "HEAD", check=False).returncode != 1):
+                raise WorktreeRefused("checkout_failed", "The reader no longer holds its recorded revision")
         # Factory owns removal of its detached worktrees. Code runs in place
         # inside those folders and never uses the user's original checkout.
         result.append(TaskWorkspace(
@@ -967,7 +993,7 @@ def prepare_worktrees(
             project = _project(session, project_id=item.project_id)
         root = preparation.enter_context(folder_at_start(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id))
         if existing:
-            if any(row.work_item_id != _row_number(item) for row in existing):
+            if any(row.work_item_id != item.id for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
             if _reuse_preparation(db_uri=db_uri, session_id=session_id, rows=existing, item=item, project=project):
                 return _restore_locked(
