@@ -138,7 +138,7 @@ class LibraryWatcher:
         if owner:
             owners.update({project: owner for project, user in rows if user == owner})
             for project, _ in slots.values():
-                if is_project_key(project):
+                if is_project_key(key=project):
                     owners.setdefault(project, owner)
         self.owners = owners
         self.pages, self.slots = pages, slots

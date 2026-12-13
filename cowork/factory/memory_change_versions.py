@@ -41,7 +41,8 @@ def memory_change_base(*, session: Session, external: MemorySlotVersion) -> Memo
         MemorySlotVersion.project_key == key, MemorySlotVersion.slot == slot,
         MemorySlotVersion.version < external.version,
         MemorySlotVersion.actor["kind"].as_string() == "user",
-        # A card's decision, or a standard's save, which no card carries and which records its source.
+        # A card's decision, or a standard's save, which no card carries. A save records its source: the imported
+        # file's name, or ``standards.EDITED_SOURCE_NAME`` for text typed in Cowork. NULL is an outside edit.
         col(MemorySlotVersion.ask_id).is_not(None) | col(MemorySlotVersion.source_name).is_not(None),
         col(MemorySlotVersion.publish_from).is_(None), ~superseded,
     ).order_by(col(MemorySlotVersion.version).desc()).limit(1)).first()
@@ -218,8 +219,10 @@ def finish_pending_revert(*, session: Session, row: AskRow) -> bool:
         # exact restore bytes are already there, _publish only completes the database transaction.
         try:
             with session.begin_nested():
+                # A restored standard keeps the source of the version it restores. A memory slot's is always None.
                 restored = _version(session=session, key=key, slot=slot, prior=head, body=restore, at=at,
-                                    ask=row, restored_from=base.version, publish_from=reviewed)
+                                    ask=row, restored_from=base.version, publish_from=reviewed,
+                                    source_name=base.source_name)
                 if replace:
                     store.publish_version_bytes(slot=store.slot_id(slot), body=restore)
                 _publish(session=session, head=restored, store=store)

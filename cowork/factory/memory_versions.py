@@ -20,10 +20,15 @@ from cowork.factory.contract import GUIDANCE_MAX_BYTES, LIBRARY_MAX_BODY_BYTES
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.library import save_body_blob, suspected_writer
-from cowork.factory.memory_slot_files import SlotTooLarge
+from cowork.factory.memory_slot_files import SlotNotRegular, SlotTooLarge
 from cowork.factory.models import AskRow, MemoryRuleQuote, MemorySlotVersion, PageBlobRow
-from cowork.factory.standards import StandardTooLarge, read_standard
-from cowork.factory.standards_contract import STANDARD_EDITED, Standard
+from cowork.factory.standards import (
+    EDITED_SOURCE_NAME,
+    StandardTooLarge,
+    standard_answer,
+    standards_folder_unusable,
+)
+from cowork.factory.standards_contract import STANDARDS_FOLDER_UNUSABLE, Standard
 from cowork.factory.watched_files import MANAGED_PROJECT_KEY, STANDARDS_KEY, is_project_key
 from cowork.factory.write_path import startup_sessions, write_transaction, writer_lock
 from cowork.harnesses.memory.registry import StandardSlot
@@ -109,7 +114,7 @@ def _version(
         _slot_text(body=body)
     user = ask.user_id if ask else user_id
     actor = {"kind": "user", "id": user} if user else {"kind": "external"}
-    if outside_edit and is_project_key(key) and body is not None and (owner := factory_owner_user_id()):
+    if outside_edit and is_project_key(key=key) and body is not None and (owner := factory_owner_user_id()):
         candidate = suspected_writer(session=session, owner_user_id=owner, project_id=key)
         if candidate is not None:
             actor["id"] = candidate
@@ -209,7 +214,12 @@ def capture_slot_file(*, session: Session, key: str, slot: str) -> None:
         return
     if change := changed_slot_file(session=session, key=key, slot=slot):
         head, body = change
-        _version(session=session, key=key, slot=slot, prior=head, body=body, at=datetime.now(UTC), outside_edit=True)
+        at = datetime.now(UTC)
+        if head is None and key == STANDARDS_KEY and body:
+            # Before its first version a standard is empty, and every agent would load what the file now holds. Record
+            # the missing file first, so these bytes are an outside edit of it and open a Keep or Revert card.
+            head = _version(session=session, key=key, slot=slot, prior=None, body=None, at=at)
+        _version(session=session, key=key, slot=slot, prior=head, body=body, at=at, outside_edit=True)
 
 
 class _Entry(NamedTuple):
@@ -533,9 +543,11 @@ def recover_pending_rule_slots(*, db_uri: str) -> None:
 def save_standard(
     *, db_uri: str, owner: str, kind: StandardSlot, text: str, source_name: str | None,
 ) -> Standard:
-    """Record ``text`` as the standard's new version and write it to its file. An edit made outside Cowork and
-    not yet recorded is recorded first. Raises ``StandardTooLarge`` over the bound, and ``AskError`` with the
-    writer's code otherwise, having written nothing."""
+    """Record ``text`` as the standard's new version and write it to its file. ``source_name`` is the imported
+    file's name, or None for text the user typed or cleared. An edit made outside Cowork and not yet recorded is
+    recorded first. Raises ``StandardTooLarge`` over the bound, and ``AskError`` with the writer's code otherwise,
+    ``STANDARDS_FOLDER_UNUSABLE`` among them, having written nothing. The answer is the standard as this save wrote
+    it. Only the write's own check reads the file again, so the answer can't fail once the file holds the text."""
     from cowork.factory.memory_change_asks import supersede_memory_change
 
     try:
@@ -552,6 +564,9 @@ def save_standard(
                 or _revert_pending(session=session, key=STANDARDS_KEY, slot=kind.value)):
             raise _conflict("memory_publication_pending")
         try:
+            # The writer opens the folder without following a link, so a linked folder would fail every save.
+            if standards_folder_unusable(folder=store.root):
+                raise _conflict(STANDARDS_FOLDER_UNUSABLE)
             with store.version_writer(slot=kind):
                 replace = False
                 try:
@@ -560,13 +575,15 @@ def save_standard(
                         head = _version(session=session, key=STANDARDS_KEY, slot=kind.value, prior=head, body=disk,
                                         at=at, outside_edit=True)
                 except AskError as error:
-                    if not unversionable(error):
+                    if not (unversionable(error) or isinstance(error.__cause__, SlotNotRegular)):
                         raise
-                    # Cowork can't record or show these bytes, so the save replaces them as they are.
+                    # Cowork can't record or show these bytes, or the name holds a link or a file that isn't
+                    # regular, so the save replaces it. The write renames over the name and never writes through it.
                     disk, replace = None, True
                 saved = _version(
                     session=session, key=STANDARDS_KEY, slot=kind.value, prior=head, body=body, at=at,
-                    publish_from=_disk_hash(disk), user_id=owner, source_name=source_name or STANDARD_EDITED,
+                    publish_from=_disk_hash(disk), user_id=owner,
+                    source_name=EDITED_SOURCE_NAME if source_name is None else source_name,
                 )
                 if replace:
                     store.publish_version_bytes(slot=kind, body=body)
@@ -574,4 +591,4 @@ def save_standard(
                 supersede_memory_change(session=session, version=saved)
         except OSError as error:
             raise AskError(status_code=503, body={"detail": "memory_publication_failed"}) from error
-        return read_standard(session=session, kind=kind)
+        return standard_answer(kind=kind, version=saved, body=body, over_cap_on_disk=False, unreadable_on_disk=False)

@@ -1,4 +1,9 @@
-"""Record where a standard's version came from, and keep Claude Code's memory folder per owner and project."""
+"""Record where a standard's version came from, and keep Claude Code's memory folder per owner and project.
+
+The downgrade first deletes the rows only this revision's code reads: every outside-edit card on a standard and
+every standard's version. The code before it parses neither, and its state read fails on an open card whose scope
+is ``standards``.
+"""
 
 import sqlalchemy as sa
 from alembic import op
@@ -20,5 +25,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(
+        "DELETE FROM asks WHERE kind = 'memory_change' AND json_extract(memory_change, '$.scope') = 'standards'"
+    )
+    op.execute("DELETE FROM factory_memory_slot_versions WHERE project_key = 'standards'")
     op.drop_table("factory_memory_folders")
     op.drop_column("factory_memory_slot_versions", "source_name")

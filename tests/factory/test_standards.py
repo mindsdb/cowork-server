@@ -45,7 +45,7 @@ from cowork.factory.standards_contract import (
     FACTORY_MEMORY_FOLDER_PATH,
     FACTORY_STANDARD_PATH,
     FACTORY_STANDARDS_PATH,
-    STANDARD_EDITED,
+    StandardTooLargeDetail,
 )
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.watched_files import STANDARDS_KEY
@@ -159,26 +159,31 @@ def test_a_save_records_its_source_actor_and_time_and_writes_the_file(standards_
     before = datetime.now(UTC)
     saved = save_standard(db_uri=standards_home, owner=OWNER, kind=StandardSlot.CODING, text="Typed models.\n",
                           source_name="team-coding.md")
-    assert (saved.text, saved.bytes, saved.source_name, saved.version, saved.over_cap_on_disk) == (
-        "Typed models.\n", 14, "team-coding.md", 2, False,
+    assert (saved.text, saved.bytes, saved.source, saved.source_name, saved.version, saved.over_cap_on_disk) == (
+        "Typed models.\n", 14, "imported", "team-coding.md", 2, False,
     )
     assert saved.updated_at >= before
     edited = save_standard(db_uri=standards_home, owner=OWNER, kind=StandardSlot.CODING, text="Boring code.",
                            source_name=None)
-    assert (edited.source_name, edited.version) == (STANDARD_EDITED, 3)
-    assert _standard_file(StandardSlot.CODING).read_bytes() == b"Boring code."
-    # The first version is the file as Cowork found it: missing.
+    assert (edited.source, edited.source_name, edited.version) == ("edited", None, 3)
+    # A file the user imported under the name "edited" is still an import.
+    named = save_standard(db_uri=standards_home, owner=OWNER, kind=StandardSlot.CODING, text="Named.",
+                          source_name="edited")
+    assert (named.source, named.source_name, named.version) == ("imported", "edited", 4)
+    assert _standard_file(StandardSlot.CODING).read_bytes() == b"Named."
+    # The first version is the file as Cowork found it: missing. Text typed in Cowork stores the empty source.
     assert _versions(standards_home, StandardSlot.CODING) == [
         (1, {"kind": "external"}, None, b""),
         (2, {"kind": "user", "id": OWNER}, "team-coding.md", b"Typed models.\n"),
-        (3, {"kind": "user", "id": OWNER}, STANDARD_EDITED, b"Boring code."),
+        (3, {"kind": "user", "id": OWNER}, "", b"Boring code."),
+        (4, {"kind": "user", "id": OWNER}, "edited", b"Named."),
     ]
     with read_transaction(db_uri=standards_home) as db:
         rows = {row.kind: row for row in list_standards(session=db)}
-    assert rows[StandardSlot.CODING] == edited
+    assert rows[StandardSlot.CODING] == named
     assert rows[StandardSlot.WRITING].model_dump() == {
-        "kind": StandardSlot.WRITING, "text": "", "bytes": 0, "source_name": None, "version": None,
-        "updated_at": None, "over_cap_on_disk": False,
+        "kind": StandardSlot.WRITING, "text": "", "bytes": 0, "source": None, "source_name": None, "version": None,
+        "updated_at": None, "over_cap_on_disk": False, "unreadable_on_disk": False,
     }
 
 
@@ -198,14 +203,16 @@ def test_the_routes_save_refuse_over_the_bound_and_clear(settings_client, standa
     assert (refused.status_code, refused.json()) == (
         413, {"detail": {"error": "too_large", "bytes": GUIDANCE_MAX_BYTES + 1, "limit": GUIDANCE_MAX_BYTES}},
     )
+    assert StandardTooLargeDetail.model_validate(refused.json()["detail"]).bytes == GUIDANCE_MAX_BYTES + 1
     assert _versions(standards_home, StandardSlot.CODING) == history
     assert _standard_file(StandardSlot.CODING).read_bytes() == b"Keep it."
 
     cleared = settings_client.delete(path, headers=WINDOW)
     assert cleared.status_code == 200, cleared.text
-    assert (cleared.json()["text"], cleared.json()["version"], cleared.json()["source_name"]) == ("", 5, "edited")
+    assert (cleared.json()["text"], cleared.json()["version"], cleared.json()["source"],
+            cleared.json()["source_name"]) == ("", 5, "edited", None)
     assert _standard_file(StandardSlot.CODING).read_bytes() == b""
-    assert _versions(standards_home, StandardSlot.CODING)[-1] == (5, {"kind": "user", "id": OWNER}, "edited", b"")
+    assert _versions(standards_home, StandardSlot.CODING)[-1] == (5, {"kind": "user", "id": OWNER}, "", b"")
     listed = settings_client.get(FACTORY_STANDARDS_PATH, headers=BEARER)
     assert listed.status_code == 200
     assert [row["kind"] for row in listed.json()] == ["coding", "writing", "review"]
@@ -258,7 +265,7 @@ def test_an_outside_edit_opens_a_card_naming_the_standard_and_revert_restores_th
         (card,) = db.exec(select(AskRow).where(AskRow.kind == "memory_change")).all()
     change = card.memory_change
     assert (change["scope"], change["slot"], card.summary) == (
-        "standards", "coding", "Your coding standard changed outside Cowork",
+        "standards", "coding", "Your coding standards changed outside Cowork",
     )
     assert "-Saved in Cowork." in change["diff"] and "+Changed in an editor." in change["diff"]
     with read_transaction(db_uri=standards_home) as db:
@@ -273,8 +280,12 @@ def test_an_outside_edit_opens_a_card_naming_the_standard_and_revert_restores_th
     with read_transaction(db_uri=standards_home) as db:
         assert db.get_one(AskRow, card.ask_id).decision == "revert"
         assert launch_standards(session=db)[StandardSlot.CODING] == "Saved in Cowork."
-    assert _versions(standards_home, StandardSlot.CODING)[-1][1:] == ({"kind": "user", "id": OWNER}, None,
+    # The restore keeps the restored version's source, so the row still names the imported file.
+    assert _versions(standards_home, StandardSlot.CODING)[-1][1:] == ({"kind": "user", "id": OWNER}, "coding.md",
                                                                        b"Saved in Cowork.\n")
+    with read_transaction(db_uri=standards_home) as db:
+        row = {row.kind: row for row in list_standards(session=db)}[StandardSlot.CODING]
+    assert (row.source, row.source_name, row.text) == ("imported", "coding.md", "Saved in Cowork.\n")
 
 
 def test_a_save_supersedes_an_open_outside_edit_card(standards_home):
@@ -319,11 +330,14 @@ def _memory(monkeypatch, *, enabled: bool) -> None:
 
 
 def _fit_kind(store, flow_agent: FlowAgent) -> None:
-    """Gives the store's work item a kind whose flow holds ``flow_agent``, as the agent's frame requires."""
+    """Gives the store's work item, the only one in its project, a kind whose flow holds ``flow_agent``, as the
+    agent's frame requires."""
     kind = {"debug": "debug", "answer": "general", "pr_review": "pr_review"}.get(flow_agent)
     if kind is not None:
         with write_transaction(db_uri=store.db_uri) as db:
-            db.get_one(FactoryWorkItemRow, int(store.work_item_id.removeprefix("wi_"))).work_kind = kind
+            db.exec(select(FactoryWorkItemRow).where(
+                FactoryWorkItemRow.owner_user_id == OWNER, FactoryWorkItemRow.project_id == store.project_id,
+            )).one().work_kind = kind
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["memory-on", "memory-off"])
@@ -374,8 +388,7 @@ async def test_a_relaunch_adds_the_standards_and_the_memory_folder(store, monkey
         agent = await launched(client=client, store=store)
         await exited(client=client, agent=agent, quitting=True)
         _save_all(store.db_uri)
-        with write_transaction(db_uri=store.db_uri) as db:
-            set_memory_folder(session=db, owner=OWNER, project_id=None, path="/memory/default")
+        set_memory_folder(db_uri=store.db_uri, owner=OWNER, project_id=None, path="/memory/default")
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
     assert response.status_code == 200, response.text
     answer = response.json()
@@ -436,7 +449,7 @@ def test_the_memory_folder_takes_a_default_a_project_folder_and_back_to_the_defa
     assert folders() == {"default": "/memory/all", "project": None, "effective": "/memory/all"}
     other = str(uuid4())
     assert settings_client.put(FACTORY_MEMORY_FOLDER_PATH, headers=WINDOW,
-                               json={"path": "/x", "project_id": other}).status_code == 404
+                               json={"path": "/memory/x", "project_id": other}).status_code == 404
     # "Use the default".
     used = settings_client.delete(FACTORY_MEMORY_FOLDER_PATH, headers=WINDOW, params=project)
     assert used.json() == {"default": "/memory/all", "project": None, "effective": "/memory/all"}
@@ -452,20 +465,19 @@ def test_a_memory_folder_that_is_no_absolute_path_is_refused(settings_client, pa
 
 
 def test_normalizing_keeps_an_absolute_path_on_this_machine():
-    assert normalized_memory_folder("/a/b/../c/") == os.path.normpath("/a/c")
+    assert normalized_memory_folder(path="/a/b/../c/") == os.path.normpath("/a/c")
     with pytest.raises(ValueError):
-        normalized_memory_folder("a/b")
+        normalized_memory_folder(path="a/b")
 
 
 @pytest.mark.parametrize("folder", [None, "project", "default"])
 async def test_the_go_answers_the_projects_memory_folder(store, folder):
-    with write_transaction(db_uri=store.db_uri) as db:
-        if folder is not None:
-            set_memory_folder(session=db, owner=OWNER, project_id=None, path="/memory/default")
-        if folder == "project":
-            set_memory_folder(session=db, owner=OWNER, project_id=UUID(store.project_id), path="/memory/alpha")
-        # Another owner's folder is never this owner's.
-        set_memory_folder(session=db, owner="someone-else", project_id=None, path="/memory/theirs")
+    if folder is not None:
+        set_memory_folder(db_uri=store.db_uri, owner=OWNER, project_id=None, path="/memory/default")
+    if folder == "project":
+        set_memory_folder(db_uri=store.db_uri, owner=OWNER, project_id=UUID(store.project_id), path="/memory/alpha")
+    # Another owner's folder is never this owner's.
+    set_memory_folder(db_uri=store.db_uri, owner="someone-else", project_id=None, path="/memory/theirs")
     store_go_directly(store, pick=PICK, go_by="click")
     async with _client() as client:
         response = await check(client, session_id=_session())
@@ -473,6 +485,26 @@ async def test_the_go_answers_the_projects_memory_folder(store, folder):
     assert response.json()["auto_memory_directory"] == {
         None: None, "project": "/memory/alpha", "default": "/memory/default",
     }[folder]
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["unregistered", "registered-later"])
+async def test_the_go_leaves_claude_code_its_own_folder_once_a_project_holds_the_stored_one(
+    store, tmp_path, registered,
+):
+    """A Project registered after the folder was stored makes Cowork refuse that folder, so the go names none and
+    Claude Code keeps its own."""
+    from cowork.models.project import Project
+
+    folder = tmp_path / "beta" / "memory"
+    set_memory_folder(db_uri=store.db_uri, owner=OWNER, project_id=None, path=str(folder))
+    if registered:
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.add(Project(name="beta", path=str(folder.parent)))
+    store_go_directly(store, pick=PICK, go_by="click")
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    assert response.json()["auto_memory_directory"] == (None if registered else str(folder))
 
 
 def test_deleting_a_project_removes_its_memory_folder(factory_home, empty_factory_database, handoff_held, monkeypatch):

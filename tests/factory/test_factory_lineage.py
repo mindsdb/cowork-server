@@ -1380,8 +1380,21 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
         engine.dispose()
 
 
+def _memory_change_card(*, ask_id: str, scope: str, slot: str) -> str:
+    """An open outside-edit card on ``slot`` in ``scope``, as the head stores it."""
+    change = f'{{"scope": "{scope}", "slot": "{slot}", "external_version_id": "2", "diff": "+x"}}'
+    return (
+        "INSERT INTO asks (ask_id, user_id, project_id, source, kind, summary, questions, parts, secret, rules, "
+        "messages_unchecked, changes, files, answerable_in, state, opened_at, memory_change) "
+        f"VALUES ('{ask_id}', 'owner', 'alpha', 'sidecar', 'memory_change', 'Changed outside Cowork', '[]', '[]', 0, "
+        f"'[]', 0, '[]', '[]', '[\"inbox\"]', 'open', CURRENT_TIMESTAMP, '{change}')"
+    )
+
+
 def test_the_standards_revision_adds_the_source_and_the_memory_folders_and_its_downgrade_drops_them(factory_home):
-    """A slot version stored before the revision has no source, and the downgrade drops the column and the table."""
+    """A slot version stored before the revision has no source, and the downgrade drops the column and the table.
+    It first deletes the standards' versions and their outside-edit cards, which the code before it can't parse, and
+    keeps every memory slot's version and card."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1403,6 +1416,17 @@ def test_the_standards_revision_adds_the_source_and_the_memory_folders_and_its_d
         assert factory_home.rows(sql="SELECT * FROM factory_memory_folders") == []
 
         with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO factory_memory_slot_versions (project_key, slot, version, sha256, actor, created_at, "
+                "source_name) VALUES "
+                "('standards', 'coding', 1, 'digest', '{\"kind\": \"external\"}', '2026-12-01', NULL), "
+                "('standards', 'coding', 2, 'digest', '{\"kind\": \"user\", \"id\": \"owner\"}', '2026-12-01', "
+                "'coding.md')"
+            )
+            connection.exec_driver_sql(_memory_change_card(ask_id="standard-card", scope="standards", slot="coding"))
+            connection.exec_driver_sql(_memory_change_card(ask_id="rules-card", scope="global", slot="rules"))
+
+        with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "38b1a02451e9")
@@ -1410,7 +1434,12 @@ def test_the_standards_revision_adds_the_source_and_the_memory_folders_and_its_d
             assert "source_name" not in {
                 column["name"] for column in inspect(connection).get_columns("factory_memory_slot_versions")
             }
-            assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_memory_slot_versions").scalar() == 1
+            assert connection.exec_driver_sql(
+                "SELECT project_key, slot, version FROM factory_memory_slot_versions",
+            ).fetchall() == [("", "rules", 1)]
+            assert connection.exec_driver_sql(
+                "SELECT ask_id FROM asks WHERE kind = 'memory_change'",
+            ).fetchall() == [("rules-card",)]
     finally:
         engine.dispose()
 

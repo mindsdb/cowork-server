@@ -21,6 +21,7 @@ from cowork.factory.models import AskRow, FactorySessionRow, MemorySlotVersion, 
 from cowork.factory.notifier import notifier_for
 from cowork.factory.watched_files import MANAGED_PROJECT_KEY, STANDARDS_KEY
 from cowork.factory.write_path import read_transaction
+from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from cowork.models.project import Project
 
 
@@ -236,8 +237,10 @@ def upsert_memory_change(*, session: Session, external: MemorySlotVersion, row: 
     if row is None:
         identity = "\0".join([owner, key, external.slot, str(external.version)])
         ask_id = "memory-change-" + sha256(identity.encode()).hexdigest()
-        summary = (f"Your {external.slot} standard changed outside Cowork" if scope == "standards"
-                   else f"Your {external.slot} changed outside Cowork")
+        # A standard goes by the name Settings gives it, such as "coding standards".
+        changed = (STANDARD_REGISTRY[StandardSlot(external.slot)].description.lower() if scope == "standards"
+                   else external.slot)
+        summary = f"Your {changed} changed outside Cowork"
         card = Ask(ask_id=ask_id, kind="memory_change", summary=summary,
                    opened_at=external.created_at, memory_change=change, answerable_in=["inbox"])
         _, opened = record_opening_in_transaction(db=session, ask=card, user_id=owner, project_id=project_id,
