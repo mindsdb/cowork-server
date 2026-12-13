@@ -237,6 +237,12 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                                        results=[items[i] for i in ids])
             same_selection = action != "reopen" and all(
                 (row.lifecycle_receipt or {}).get("selection") == selection for row in rows)
+            if len(rows) > 1 and action != "reopen" and not same_selection:
+                # A terminal item may retry its own cleanup or its original group's cleanup.
+                # Including it in a different bulk action would mix two independent Undo groups.
+                previous = next((row for row in rows if row.pending_close == "cleanup"), None)
+                if previous is not None:
+                    raise InvalidTransition(previous.state)
             if same_selection and choice.confirmation_token and all(
                 row.lifecycle_receipt["confirmation_token"] == choice.confirmation_token for row in rows
             ):

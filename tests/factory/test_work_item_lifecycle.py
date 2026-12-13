@@ -378,3 +378,29 @@ def test_reopen_and_group_undo_preserve_the_grant_on_a_restore_collision(work_it
     monkeypatch.setattr(lifecycle, "restore_item", recovered)
     restored = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": group})
     assert [row["state"] for row in restored.json()["results"]] == ["draft", "draft"]
+
+
+def test_new_bulk_cannot_consume_an_unrelated_pending_cleanup_or_undo_group(work_item_api, factory_home, monkeypatch):
+    client, first = work_item_api
+    uri = factory_home.db_uri
+    second = create_work_item(db_uri=uri, owner_user_id="owner", project_id=first.project_id,
+                              item=WorkItemCreate(title="A new draft"))
+    dropped = client.post(f"{ROOT}/{first.id}/drop", headers=PROVED).json()
+    original_undo = dropped["undo_token"]
+    with write_transaction(db_uri=uri) as db:
+        db.get(FactoryWorkItemRow, first.id).pending_close = "cleanup"
+    before = events_after(db_uri=uri, after=0)[-1].seq
+    with monkeypatch.context() as check:
+        check.setattr(lifecycle, "inspect_item", lambda **_: pytest.fail("inspected an unrelated cleanup group"))
+        response = client.post(f"{ROOT}/bulk", headers=PROVED, json={"action": "drop", "ids": [first.id, second.id]})
+    assert response.status_code == 409 and response.json() == {"error": "invalid_transition", "state": "dropped"}
+    assert events_after(db_uri=uri, after=before) == []
+    item = get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=first.id)
+    assert (item.state, item.pending_close) == ("dropped", "cleanup")
+    assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=second.id).state == "draft"
+
+    independent = client.post(f"{ROOT}/{second.id}/drop", headers=PROVED).json()
+    assert independent["undo_token"] != original_undo
+    for undo, key in [(independent["undo_token"], second.id), (original_undo, first.id)]:
+        result = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": undo}).json()
+        assert [(row["id"], row["state"]) for row in result["results"]] == [(key, "draft")]
