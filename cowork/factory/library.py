@@ -1592,7 +1592,7 @@ def restore_page_version(
 
 
 def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bool:
-    """Move the page to the Trash and withdraw its open asks, in the caller's write."""
+    """Archive the page and withdraw its open asks, in the caller's write."""
     if page.kind not in DELETABLE_KINDS:
         return False
     page.trashed_at = at
@@ -1610,10 +1610,10 @@ def take_out_of_trash(*, session: Session, page: LibraryPageRow) -> None:
 
 
 def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Move a listed page to the Trash. Its versions and its file stay where
-    they are until Restore, or until the purge after ``TRASH_RETENTION``. A
-    work item's note and the project's own pages refuse with
-    ``kind_not_deletable``."""
+    """Archive a listed page. Its versions and its file stay where they are
+    until Restore, or until the user deletes the page with
+    ``delete_archived``. A work item's note and the project's own pages
+    refuse with ``kind_not_deletable``."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         if not move_to_trash(session=session, page=page, at=datetime.now(UTC)):
@@ -1627,8 +1627,8 @@ def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
 
 
 def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Put a page in the Trash back in its list, with every version, then
-    publish the pending write it held while in the Trash, if any."""
+    """Put an archived page back in its list, with every version, then
+    publish the pending write it held while archived, if any."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
         take_out_of_trash(session=session, page=page)
@@ -1640,6 +1640,30 @@ def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> No
     notifier_for(db_uri=db_uri).publish_state_change()
     if pending:
         publish_pending_page(db_uri=db_uri, page_id=page_id)
+
+
+def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
+    """Delete an archived page for good: its file, its versions, its row and
+    each of its blobs that no other version names. A listed page refuses with
+    ``not_archived``, and a page the owner doesn't have with ``not_found``. A
+    file the delete can't remove, such as one behind a link, refuses with
+    ``page_file_unwritable`` and leaves the page archived with its rows."""
+    from cowork.factory.library_purge import delete_archived_page
+    from cowork.factory.library_watcher import refresh_watch_targets
+
+    with write_transaction(db_uri=db_uri) as session:
+        try:
+            owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
+        except LibraryError:
+            # Not archived: a listed page refuses, and owned_page raises not_found for any other id.
+            owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+            raise LibraryError("not_archived") from None
+        try:
+            delete_archived_page(session=session, directory=_library_directory(db_uri=db_uri), page_id=page_id)
+        except OSError as error:
+            raise LibraryError("page_file_unwritable") from error
+    refresh_watch_targets(db_uri=db_uri)
+    notifier_for(db_uri=db_uri).publish_state_change()
 
 
 def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirmed: bool) -> None:
