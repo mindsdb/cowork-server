@@ -85,7 +85,7 @@ from cowork.factory.start_box import (
     notify_proposer_in_transaction,
 )
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind, short_work_item_id
+from cowork.factory.work_item_contracts import FlowAgent, WorkItem, WorkKind, makes_branch, short_work_item_id
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
@@ -295,7 +295,7 @@ class PermissionChanged(GoRefused):
 
 
 def _checkouts_ready(proposal: Proposal, item: WorkItem) -> bool:
-    branch_ready = proposal.flow_agent not in CODE_FIRST_AGENTS or (
+    branch_ready = not makes_branch(flow_agent=proposal.flow_agent, work_kind=item.work_kind) or (
         item.branch and item.repositories and all(repo.branch_created_at for repo in item.repositories)
     )
     return bool(branch_ready) and proposal_matches_checkouts(proposal, item)

@@ -341,8 +341,8 @@ ClaudeStartEffort = Literal["low", "medium", "high", "xhigh", "max"]
 CodexEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 
 #: The agent a work item's first Start launches, by its kind of work: PR
-#: review for ``pr_review``, and Start work for every other kind.
-FirstAgent = Literal["start_work", "pr_review"]
+#: review for ``pr_review``, Review for ``pr_fix``, and Start work for every other kind.
+FirstAgent = Literal["start_work", "pr_review", "review"]
 
 #: The agents a work item's first Start launches. Mirrored in cowork's
 #: src/shared/factory-contract.ts.

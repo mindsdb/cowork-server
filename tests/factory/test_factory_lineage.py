@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "3c7a9e1d5b20"
+FACTORY_HEAD = "7e41c2a9d5f3"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -132,6 +132,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("b4e7d2a91c06", set()),
     ("38b1a02451e9", set()),
     ("3c7a9e1d5b20", set()),
+    ("7e41c2a9d5f3", set()),
 ]
 
 
@@ -261,6 +262,13 @@ def test_a_store_at_each_published_head_reaches_head_applying_only_what_it_lacks
         "INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('existing-owner')",
         "SELECT owner_user_id FROM factory_kind_of_work_seeds",
         ("existing-owner",),
+    ),
+    (
+        "3c7a9e1d5b20",
+        "INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('seeded-owner')",
+        "SELECT owner_user_id, json_array_length(kinds), "
+        "EXISTS (SELECT 1 FROM json_each(kinds) WHERE value = 'pr_fix') FROM factory_kind_of_work_seeds",
+        ("seeded-owner", 12, 0),
     ),
     (
         "56817de38c73",

@@ -19,7 +19,7 @@ from cowork.factory.events import HarnessPick
 from cowork.factory.kind_of_work import _DEFAULT_FAMILY, list_kind_of_work, resolve_start_prefill, seed_kind_of_work
 from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH, FACTORY_START_PREFILL_PATH, DefaultFamily
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import KindOfWorkRow
+from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from cowork.server import create_app
@@ -44,7 +44,7 @@ def test_boot_seeds_each_owner_once_and_preserves_edits_and_deletions(factory_ho
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "alex")
     run_dev_setup()
     first = factory_home.rows(sql=query, parameters=("alex",))
-    assert len(first) == 12
+    assert len(first) == 13
     for _ in range(10):
         run_dev_setup()
     assert factory_home.rows(sql=query, parameters=("alex",)) == first
@@ -55,10 +55,10 @@ def test_boot_seeds_each_owner_once_and_preserves_edits_and_deletions(factory_ho
     run_dev_setup()
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "blair")
     run_dev_setup()
-    assert len(factory_home.rows(sql=query, parameters=("blair",))) == 12
+    assert len(factory_home.rows(sql=query, parameters=("blair",))) == 13
     with read_transaction(db_uri=factory_home.db_uri) as db:
         edited = {row.work_kind: row for row in list_kind_of_work(session=db, owner="alex", project_id=None)}
-    assert len(edited) == 11
+    assert len(edited) == 12
     assert "feature" not in edited
     assert edited["docs"].model == "edited"
 
@@ -69,8 +69,30 @@ def test_concurrent_initialization_commits_one_seed(factory_home):
         results = [pool.submit(seed_kind_of_work, db_uri=factory_home.db_uri, owner="alex") for _ in range(2)]
         for result in results:
             result.result()
-    assert factory_home.rows(sql="SELECT count(*) FROM factory_kind_of_work_picks") == [(12,)]
+    assert factory_home.rows(sql="SELECT count(*) FROM factory_kind_of_work_picks") == [(13,)]
     assert factory_home.rows(sql="SELECT owner_user_id FROM factory_kind_of_work_seeds") == [("alex",)]
+
+
+def test_a_kind_shipped_after_an_owners_seed_arrives_once_and_stays_removed(factory_home):
+    """An owner seeded before Fix my PR shipped holds the twelve older kinds, as the seed revision records them."""
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    seed_kind_of_work(db_uri=factory_home.db_uri, owner="alex")
+    kinds = "SELECT work_kind FROM factory_kind_of_work_picks WHERE owner_user_id = 'alex' ORDER BY work_kind"
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.delete(db.exec(select(KindOfWorkRow).where(KindOfWorkRow.work_kind == "pr_fix")).one())
+        db.delete(db.exec(select(KindOfWorkRow).where(KindOfWorkRow.work_kind == "docs")).one())
+        seed = db.get(KindOfWorkSeedRow, "alex")
+        seed.kinds = [kind for kind in seed.kinds if kind != "pr_fix"]
+    seed_kind_of_work(db_uri=factory_home.db_uri, owner="alex")
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        row = db.exec(select(KindOfWorkRow).where(KindOfWorkRow.work_kind == "pr_fix")).one()
+        assert (row.harness, row.model, row.effort, row.mode) == ("claude_code", "claude-opus-5-5", "high", "manual")
+    after = [kind for (kind,) in factory_home.rows(sql=kinds)]
+    assert "pr_fix" in after and "docs" not in after
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.delete(db.exec(select(KindOfWorkRow).where(KindOfWorkRow.work_kind == "pr_fix")).one())
+    seed_kind_of_work(db_uri=factory_home.db_uri, owner="alex")
+    assert "pr_fix" not in [kind for (kind,) in factory_home.rows(sql=kinds)]
 
 
 @pytest.mark.parametrize("project_id", [None, "project-1"])
@@ -111,7 +133,7 @@ def test_get_lists_shipped_rows_then_only_this_owners_project_overrides(picks, f
     reply = picks.get(FACTORY_KIND_OF_WORK_PATH, headers=headers)
     assert reply.status_code == 200
     rows = reply.json()
-    assert len(rows) == len({row["id"] for row in rows}) == 12
+    assert len(rows) == len({row["id"] for row in rows}) == 13
     assert all(row["project_id"] is None and row["owner_user_id"] == "alex" for row in rows)
     sonnet, opus, sol = "claude-sonnet-5-5", "claude-opus-5-5", "gpt-sol-6-1"
     assert {r["work_kind"]: (r["harness"], r["model"], r["effort"]) for r in rows} == {
@@ -253,7 +275,7 @@ def test_unrecognized_stored_harness_skips_only_its_row(picks, factory_home, fac
     headers = {"Authorization": f"Bearer {TOKEN}"}
     rows = picks.get(FACTORY_KIND_OF_WORK_PATH, headers=headers, params={"project_id": project})
     assert rows.status_code == 200
-    assert len(rows.json()) == 12 and all(row["id"] != "future-override" for row in rows.json())
+    assert len(rows.json()) == 13 and all(row["id"] != "future-override" for row in rows.json())
     reply = picks.get(FACTORY_START_PREFILL_PATH, headers=headers, params={"project_id": project, "work_kind": "docs"})
     assert reply.status_code == 200
     assert (reply.json()["prefill_source"], reply.json()["prefill"]["model"]) == ("kind_of_work_table", "claude-sonnet-5-5")

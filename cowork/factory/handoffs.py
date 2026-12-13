@@ -31,7 +31,7 @@ from cowork.factory.session_launches import (
 )
 from cowork.factory.starter_skills import approval_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
+    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -77,9 +77,16 @@ class GateRequest(BaseModel):
 def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
     if work_kind == "pr_review":
         return ("pr_review",)
+    if work_kind == PR_FIX:
+        return ("review",)
     if work_kind == "general":
         return ("start_work", "answer")
     return ("start_work", "debug" if work_kind == "debug" else "build", "review")
+
+
+def first_writer(work_kind: WorkKind | None) -> FlowAgent:
+    """The writer a sign-off's send back runs again: the first writer in the kind's flow, Review on Fix my PR."""
+    return next(agent for agent in flow_agents(work_kind) if agent in WRITERS)
 
 
 def following_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> FlowAgent | None:

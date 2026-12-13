@@ -205,6 +205,14 @@
     ],
     "version": 3
   },
+  "pr-fix": {
+    "current": "c150ad87f4a22b24c6667e2c446ff003e6b6ae02b21d62ef8b5a860f0f036712",
+    "introduced": 24,
+    "shipped": [
+      "c150ad87f4a22b24c6667e2c446ff003e6b6ae02b21d62ef8b5a860f0f036712"
+    ],
+    "version": 24
+  },
   "pr-review": {
     "current": "aaf22125d989b7a87f112284a6e94185189fa10dfcb0fe92399a0c16a01c7126",
     "introduced": 11,
