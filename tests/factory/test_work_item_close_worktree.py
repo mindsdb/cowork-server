@@ -1,7 +1,8 @@
 """A writer's live permission and Git checkout survive until the window confirms their current state."""
 
 import asyncio
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -11,7 +12,7 @@ from sqlmodel import select
 
 from cowork.coding.contracts import SessionStatus
 from cowork.coding.project_models import RepositoryResource
-from cowork.factory import work_item_lifecycle
+from cowork.factory import branch_worktrees, engine_branch_use, work_item_cleanup_stops, work_item_lifecycle
 from cowork.factory.engine_branch_use import engine_workspace_use
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.lifecycle_wake import cleanup_wake
@@ -122,6 +123,31 @@ async def cleanup_worker(uri, monkeypatch):
             await asyncio.gather(worker, return_exceptions=True)
 
 
+async def reopen_while_release_waits(client, root, url, headers, body, monkeypatch):
+    """Race the two actual HTTP routes after release authorized the stopped writer and before it locks."""
+    waiting = threading.Event()
+    proceed = threading.Event()
+    lock = work_item_cleanup_stops.work_item_lock
+
+    @contextmanager
+    def wait_for_reopen(key):
+        assert key == body["closed_work_item_id"]
+        waiting.set()
+        assert proceed.wait(15)
+        with lock(key):
+            yield
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work_item_cleanup_stops, "work_item_lock", wait_for_reopen)
+        release = asyncio.create_task(client.post(url, headers=headers, json=body))
+        try:
+            assert await asyncio.to_thread(waiting.wait, 15)
+            assert (await client.post(root + "/reopen", headers=START, json={})).status_code == 200
+        finally:
+            proceed.set()
+        return await release
+
+
 @pytest.mark.parametrize("finish", ["unchanged", "edited", "keep", "reopened", "resumed"])
 async def test_closed_writer_stays_held_until_its_acknowledged_stop(
     api, body, factory_home, factory_work_item_project, tmp_path, add_work_item_project_resources, monkeypatch, finish,
@@ -200,17 +226,36 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
                             {"closed_work_item_id": None, "stopped_since": None}, {"closed_work_item_id": item_id}):
                 assert (await client.post(release_url, headers=window, json={"session_id": sid, **invalid})).status_code == 422
             assert scratch.exists()
-        assert (await client.post(release_url, headers=START, json=release)).status_code == 428
-        assert (await client.post(release_url, headers={**window, LAUNCH_SEQ_HEADER: str(launch + 1)}, json=release)).status_code == 412
-        assert (await client.post(release_url, headers=window, json={**release, "stopped_since": datetime.now(UTC).isoformat()})).status_code == 409
+        with monkeypatch.context() as unauthorized:
+            def unexpected(*args, **kwargs):
+                pytest.fail("an unverified release entered a shared item lock")
+            unauthorized.setattr(work_item_cleanup_stops, "work_item_lock", unexpected)
+            unauthorized.setattr(branch_worktrees, "branch_operation_lock", unexpected)
+            assert (await client.post(release_url, headers=START, json=release)).status_code == 428
+            assert (await client.post(release_url, headers={**window, LAUNCH_SEQ_HEADER: str(launch + 1)}, json=release)).status_code == 412
+            assert (await client.post(release_url, headers=window, json={**release, "stopped_since": datetime.now(UTC).isoformat()})).status_code == 409
+            if finish == "unchanged":
+                for missing in ("unknown", str(uuid4())):
+                    assert (await client.post(release_url, headers=window, json={**release, "closed_work_item_id": missing})).status_code == 409
+                unauthorized.setenv(FACTORY_OWNER_USER_ID_VAR, "another-owner")
+                assert (await client.post(release_url, headers=window, json=release)).status_code == 409
         if finish == "edited":
             scratch.write_text("new work")
-        elif finish == "reopened":
-            assert (await client.post(root + "/reopen", headers=START, json={})).status_code == 200
-        elif finish == "resumed":
-            _turn(uri, scope, 3)
         if finish in {"reopened", "resumed"}:
-            response = await client.post(release_url, headers=window, json=release)
+            if finish == "reopened":
+                response = await reopen_while_release_waits(client, root, release_url, window, release, monkeypatch)
+            else:
+                # A new hook can enter even after the lease mutex is held. The write transaction
+                # must check the stop again after admission, before giving up the lease.
+                transfer = engine_branch_use.engine_transfer
+                @contextmanager
+                def new_turn(**kwargs):
+                    with transfer(**kwargs):
+                        _turn(uri, scope, 3)
+                        yield
+                with monkeypatch.context() as activity:
+                    activity.setattr(engine_branch_use, "engine_transfer", new_turn)
+                    response = await client.post(release_url, headers=window, json=release)
             assert response.status_code == 409, response.text
             assert scratch.read_text() == "confirmed"
             with read_transaction(db_uri=uri) as db:

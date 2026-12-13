@@ -94,7 +94,7 @@ def _status(db: Session, item: FactoryWorkItemRow, sid: str) -> tuple[CleanupHol
     if (not event or event.data["attempt_id"] != stop["attempt_id"] or event.at != row.state_since
             or event.harness != row.harness):
         return None, False
-    return CleanupHolder(work_item_id=item.id, session_id=sid, launch_seq=row.launch_seq,
+    return CleanupHolder(work_item_id=item.id, session_id=record.session_id, launch_seq=row.launch_seq,
                          harness=row.harness, stopped_since=row.state_since), False
 
 
@@ -120,11 +120,12 @@ def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id:
     """Desktop has frozen this hosted process group. Park a sidecar engine under its own admission guard."""
     from cowork.factory.branch_worktrees import branch_operation_lock, release_in_transaction
     from cowork.factory.engine_branch_use import engine_transfer, park_idle_engine
+    from cowork.factory.work_items import owned_work_item_id
 
     generation = _require_generation(seq)
 
-    def verify(db: Session) -> tuple[FactoryWorkItemRow, CleanupHolder]:
-        item = db.get(FactoryWorkItemRow, item_id)
+    def verify(db: Session, key: str) -> tuple[FactoryWorkItemRow, CleanupHolder]:
+        item = db.get(FactoryWorkItemRow, key)
         if not item or item.owner_user_id != owner:
             raise _stale()
         if session_id not in (item.lifecycle_receipt or {}).get("cleanup_stops", {}):
@@ -136,21 +137,28 @@ def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id:
             raise _stale()
         return item, holder
 
-    with work_item_lock(item_id), branch_operation_lock(db_uri=db_uri, work_item_id=item_id):
+    # Only a persisted item owned by this account, with a matching stopped writer, may enter the
+    # shared lock registry. A Reopen or a new turn can still win while this caller waits.
+    with read_transaction(db_uri=db_uri) as reader:
+        key = owned_work_item_id(session=reader, owner_user_id=owner, work_item_id=item_id)
+        if key is None:
+            raise _stale()
+        verify(reader, key)
+    with work_item_lock(key), branch_operation_lock(db_uri=db_uri, work_item_id=key):
         with read_transaction(db_uri=db_uri) as reader:
-            _, holder = verify(reader)
-        engine = session_id if holder.harness == "codex_engine" else None
+            _, holder = verify(reader, key)
+        engine = holder.session_id if holder.harness == "codex_engine" else None
         try:
             with engine_transfer(db_uri=db_uri, session_id=engine):
                 if engine:
                     park_idle_engine(db_uri=db_uri, session_id=engine)
                 with write_transaction(db_uri=db_uri) as db:
-                    item, _ = verify(db)
-                    if not release_in_transaction(session=db, owner=owner, session_id=session_id):
+                    item, current = verify(db, key)
+                    if not release_in_transaction(session=db, owner=owner, session_id=current.session_id):
                         raise _stale()
                     receipt = dict(item.lifecycle_receipt)
                     stops = dict(receipt.pop("cleanup_stops"))
-                    del stops[session_id]
+                    del stops[current.session_id]
                     if stops:
                         receipt["cleanup_stops"] = stops
                     item.lifecycle_receipt = receipt
