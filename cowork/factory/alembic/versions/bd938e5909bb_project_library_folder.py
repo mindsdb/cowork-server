@@ -240,17 +240,33 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 _COPY_CHUNK_BYTES = 1 << 16
 
 
+def _holds(*, target: Path, fd: int) -> bool:
+    """``cowork.common.paths._holds_open_file`` as this revision ships it:
+    whether ``target`` is the file ``fd`` is open on, unchanged from what
+    ``fd`` reports now (``_identity``). A name no entry has holds no file,
+    and any other error of the lstat raises."""
+    try:
+        named = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    return _identity(named) == _identity(os.fstat(fd))
+
+
 def _copy_exclusively(*, source: Path, target: Path) -> None:
     """Copy ``source`` to a new file at ``target``, created only where no
     entry is before a byte is read, a chunk at a time, so the copy holds one
     chunk in memory whatever the file's size, and sync it. The copy counts
     only while ``source``, opened following no link (``_no_link``), is still
-    the file its name held, unchanged, once copied (``_identity``). A copy
-    that fails part-way, or whose source changed meanwhile, raises, and
-    ``source`` stays as it is. It removes the file it made while ``target``
-    still holds it, unchanged from what the file it keeps open reports then,
-    so a file that took the name since stays: a new file on exFAT and FAT32
-    on macOS takes another inode number once its first bytes are written."""
+    the file its name held, unchanged, once copied (``_identity``), and
+    ``target`` still holds the copy (``_holds``). A copy that fails
+    part-way, or whose source changed meanwhile, raises, and ``source``
+    stays as it is. A sync that renamed its own file over ``target`` while
+    the copy ran, or a ``target`` that went meanwhile, leaves the copy in a
+    file no name holds, so the copy raises ``FileExistsError``. It removes
+    the file it made while ``target`` still holds it, so a file that took
+    the name since stays. A new file on exFAT and FAT32 on macOS takes
+    another inode number once its first bytes are written, so each
+    comparison takes the copy as it is after the last write."""
     with open(source, "rb", opener=_no_link) as reader:
         read = os.fstat(reader.fileno())
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, stat.S_IMODE(read.st_mode))
@@ -264,9 +280,11 @@ def _copy_exclusively(*, source: Path, target: Path) -> None:
                 os.fsync(writer.fileno())
                 if not _identity(read) == _identity(os.fstat(reader.fileno())) == _identity(os.lstat(source)):
                     raise OSError(errno.EAGAIN, "The file changed while it was copied", str(source))
+                if not _holds(target=target, fd=writer.fileno()):
+                    raise FileExistsError(errno.EEXIST, "The name no longer holds the file copied to it", str(target))
             except BaseException:
                 with suppress(OSError):
-                    if _identity(os.lstat(target)) == _identity(os.fstat(writer.fileno())):
+                    if _holds(target=target, fd=writer.fileno()):
                         os.unlink(target)
                 raise
 
@@ -277,7 +295,8 @@ def _publish(*, folder: Path, aside: str, name: str) -> None:
     exFAT and FAT32 on macOS, a copy to a file created only where no entry
     is (``_copy_exclusively``). Only then does ``aside`` go, so a crash
     mid-copy leaves the whole file under its hidden name. A name that an
-    entry has raises ``FileExistsError`` and leaves ``aside`` as it is."""
+    entry has, before the copy or while it runs, raises ``FileExistsError``
+    and leaves ``aside`` as it is."""
     source, target = folder / aside, folder / name
     follow = {"follow_symlinks": False} if os.link in os.supports_follow_symlinks else {}
     try:

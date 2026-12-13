@@ -234,12 +234,15 @@ def _publish_set_aside(*, folder: PinnedDir, aside: str, name: str) -> None:
     to a file created under ``name`` with ``O_EXCL`` before a byte is read
     (``dir_create_exclusively``). The copy goes a chunk at a time, so it
     holds one chunk in memory whatever the file's size, and it counts only
-    once it is synced and the file at ``aside`` is still the file it read,
-    unchanged (``_unchanged_since``). Only then does ``aside`` go, so a
-    crash mid-copy leaves the whole file under its hidden name. A copy that
-    fails part-way, or whose source changed meanwhile, removes the file it
-    made and raises, and ``aside`` stays. A name taken meanwhile raises
-    ``FileExistsError`` and leaves ``aside`` as it is. A crash between a
+    once it is synced, the file at ``aside`` is still the file it read,
+    unchanged (``_unchanged_since``), and ``name`` still holds the copy.
+    Only then does ``aside`` go, so a crash mid-copy leaves the whole file
+    under its hidden name. A copy that fails part-way, or whose source
+    changed meanwhile, removes the file it made and raises, and ``aside``
+    stays. A name taken meanwhile, before the copy or while it runs, as a
+    sync's rename over the copy takes it, raises ``FileExistsError`` and
+    leaves ``aside`` as it is, and so does a copy whose name went while it
+    ran. A crash between a
     hard link and the unlink leaves both names on one file, and a crash
     between the copy and the unlink leaves two files with the same bytes,
     which the next settle finds (``_given_back_already``)."""

@@ -2123,6 +2123,113 @@ def test_a_put_back_copy_that_stops_between_its_chunks_leaves_the_whole_edit_und
         assert _marker(db_uri=db_uri, page_id=page_id) is None
 
 
+@pytest.mark.parametrize("sync", ["renames-its-file-over-it", "removes-it"])
+@pytest.mark.parametrize("where", ["name", "kept-name"])
+@pytest.mark.parametrize("next_run", ["start", "restore", "purge", "downgrade"])
+def test_a_sync_that_takes_a_put_back_copys_name_while_the_copy_runs_never_costs_the_edit(
+    factory_home, factory_work_item_project, no_link_place, monkeypatch, next_run, where, sync,
+):
+    """A crash after the purge moved the person's edit of four chunks aside. On a volume with no hard link, such as
+    exFAT, the next start, Restore, purge or downgrade puts it back by a copy: at the page's name (``name``), or under
+    a kept name beside a sync's file that already holds the page's name (``kept-name``). Between the copy's chunks, a
+    sync renames its own file over the name the copy is writing, or removes it, so the copy's writes go on into a
+    file no name holds. Each copy counts only while its name still holds the file it wrote, compared after its last
+    write, since a new file on exFAT and FAT32 takes another inode number once its first bytes are written. So the
+    hidden name stays, and the put-back goes on as for a name taken before the copy. From the page's name, the edit
+    goes back under a kept name beside the sync's file. Where the sync removed its file instead, the start and a
+    Restore settle the hidden file as for a taken name, so the edit gets the free page's name, and the purge and the
+    downgrade give it a kept name. From a kept name, the edit stays under its hidden name, which the page's marker
+    still records, or the downgrade refuses and names it, as when files have both names. The next start or
+    downgrade then puts it back under another kept name."""
+    from alembic.util import CommandError
+
+    db_uri = factory_home.db_uri
+    page_id, file = _trashed_page_in_own_folder(
+        db_uri=db_uri, project_id=factory_work_item_project, tmp_path=no_link_place,
+    )
+    line = b"The person's long notes.\n"
+    words = b"# source\n\n" + line * (4 * 65536 // len(line))
+    landed = b"# source\n\nA sync's copy that took the name, other bytes.\n"
+    synced = b"# source\n\nThe sync's next copy, which it renamed over the put-back.\n"
+    _edit(file=file, body=words)
+    aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
+    marker = _marker(db_uri=db_uri, page_id=page_id)
+    before = {file.name: landed} if where == "kept-name" else {}
+    if before:
+        file.write_bytes(landed)
+    took: list[str] = []
+    fdopen = os.fdopen
+
+    class TakenAtItsSecondWrite:
+        """A new file's stream whose second write first lets a sync take the name the copy writes, once."""
+
+        def __init__(self, stream) -> None:
+            self._stream, self._writes = stream, 0
+
+        def __getattr__(self, name: str):
+            return getattr(self._stream, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *raised) -> None:
+            self._stream.__exit__(*raised)
+
+        def write(self, data: bytes) -> int:
+            self._writes += 1
+            if self._writes == 2 and not took:
+                [writing] = set(_files_in(file.parent)) - {aside, *before}
+                if sync == "removes-it":
+                    file.with_name(writing).unlink()
+                else:
+                    download = file.with_name(".sync-download")
+                    download.write_bytes(synced)
+                    download.replace(file.with_name(writing))
+                took.append(writing)
+            return self._stream.write(data)
+
+    def taking_fdopen(fd, mode="r", *arguments, **keywords):
+        stream = fdopen(fd, mode, *arguments, **keywords)
+        return TakenAtItsSecondWrite(stream) if "w" in mode else stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", taking_fdopen)
+        if where == "kept-name" and next_run == "downgrade":
+            with pytest.raises(CommandError) as refused:
+                _settle_by_copy(db_uri=db_uri, page_id=page_id, next_run=next_run)
+        else:
+            _settle_by_copy(db_uri=db_uri, page_id=page_id, next_run=next_run)
+
+    [writing] = took
+    assert (writing == file.name) if where == "name" else (writing != file.name)
+    left = _files_in(file.parent)
+    assert words in left.values(), "the edit is gone: its hidden name went while no name held the copy"
+    theirs = {writing: synced} if sync == "renames-its-file-over-it" else {}
+    if where == "name":
+        # The put-back went on past the taken name and gave the edit a visible name.
+        [kept] = set(left) - {*theirs, aside}
+        assert left == {**theirs, kept: words}
+        page_name_again = sync == "removes-it" and next_run in ("start", "restore")
+        assert (kept == file.name) if page_name_again else (kept != file.name)
+        if next_run != "downgrade":
+            assert _marker(db_uri=db_uri, page_id=page_id) is None
+        return
+    # Files took both names, so the edit stays under its hidden name for the next run.
+    assert left == {**before, **theirs, aside: words}
+    if next_run == "downgrade":
+        assert f"(page {page_id}, EEXIST: fix that error)" in str(refused.value)
+    else:
+        assert _marker(db_uri=db_uri, page_id=page_id) == marker
+
+    _settle_by_copy(db_uri=db_uri, page_id=page_id, next_run="downgrade" if next_run == "downgrade" else "start")
+
+    left = _files_in(file.parent)
+    [kept] = set(left) - {*before, *theirs}
+    assert left == {**before, **theirs, kept: words}
+    if next_run != "downgrade":
+        assert _marker(db_uri=db_uri, page_id=page_id) is None
+
+
 def _factory_alembic(*arguments: str, db_uri: str) -> subprocess.CompletedProcess[str]:
     """The factory lineage's alembic command line on the database ``DATABASE_URI`` names, as FACTORY.md has a
     person run the rollback: ``alembic -c cowork/factory/alembic.ini <arguments>``, from the repository's root."""

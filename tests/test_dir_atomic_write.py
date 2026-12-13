@@ -312,6 +312,30 @@ def test_a_failed_exclusive_create_removes_the_file_it_made(tmp_path, monkeypatc
     assert sorted(path.name for path in tmp_path.iterdir()) == []
 
 
+@POSIX
+@pytest.mark.parametrize("sync", ["renames-its-file-over-it", "removes-it"])
+def test_an_exclusive_create_whose_name_a_sync_takes_while_it_writes_raises_and_leaves_the_name_alone(tmp_path, sync):
+    """Between two chunks, a sync renames its own file over the name the write made, or removes it, so the second
+    chunk goes into a file no name holds. The write raises ``FileExistsError`` rather than count, and whatever the
+    sync left at the name stays."""
+    theirs = b"The sync's copy.\n"
+
+    def chunks():
+        yield b"The first chunk.\n"
+        if sync == "removes-it":
+            (tmp_path / "page.md").unlink()
+        else:
+            (tmp_path / ".sync-download").write_bytes(theirs)
+            (tmp_path / ".sync-download").replace(tmp_path / "page.md")
+        yield b"The second chunk.\n"
+
+    with pinned_dir(tmp_path) as folder, pytest.raises(FileExistsError):
+        paths.dir_create_exclusively(folder, "page.md", chunks=chunks())
+
+    left = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    assert left == ({"page.md": theirs} if sync == "renames-its-file-over-it" else {})
+
+
 def test_before_replace_runs_after_the_copy_is_synced_and_its_refusal_keeps_the_name(tmp_path, monkeypatch):
     (tmp_path / "record.json").write_bytes(b"old")
     order: list[str] = []

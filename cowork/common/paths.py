@@ -540,13 +540,15 @@ def dir_create_exclusively(
     For a volume that can't publish a staged file exclusively
     (``dir_publish_exclusively``), such as exFAT on macOS. A reader can see
     the file part-written until the write ends. *check* runs once the bytes
-    are synced, and an exception it raises fails the write. A failed write
-    removes the file it made while *name* still holds it, unchanged from
-    what the file it keeps open reports then (``file_identity``), so another
-    entry that took the name since stays. A new file on exFAT and FAT32 on
-    macOS takes another inode number once its first bytes are written, so
-    the file is compared as it is when the write fails, not as it was
-    made."""
+    are synced, and an exception it raises fails the write. The write counts
+    only while *name* still holds the file it wrote (``_holds_open_file``):
+    a sync that renamed its own file over the name meanwhile, or a name that
+    went, leaves the bytes in a file no name holds, so the write raises
+    FileExistsError. A failed write removes the file it made while *name*
+    still holds it, so another entry that took the name since stays. A new
+    file on exFAT and FAT32 on macOS takes another inode number once its
+    first bytes are written, so each comparison takes the file as it is
+    after the last write, not as it was made."""
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
     fd = dir_open(d, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
@@ -554,15 +556,28 @@ def dir_create_exclusively(
         _write_synced(d=d, fd=fd, chunks=chunks, mode=mode)
         if check is not None:
             check()
+        if not _holds_open_file(d=d, name=name, fd=fd):
+            raise FileExistsError(errno.EEXIST, "The name no longer holds the file written to it", name)
     except BaseException:
         try:
-            if file_identity(dir_lstat(d, name)) == file_identity(os.fstat(fd)):
+            if _holds_open_file(d=d, name=name, fd=fd):
                 dir_unlink(d, name)
         except OSError:
             pass
         raise
     finally:
         os.close(fd)
+
+
+def _holds_open_file(*, d: PinnedDir, name: str, fd: int) -> bool:
+    """Whether *name* in *d* is the file *fd* is open on, unchanged from what
+    *fd* reports now (``file_identity``). A name no entry has holds no file,
+    and any other error of the lstat raises."""
+    try:
+        named = dir_lstat(d, name)
+    except FileNotFoundError:
+        return False
+    return file_identity(named) == file_identity(os.fstat(fd))
 
 
 def file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
