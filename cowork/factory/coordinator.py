@@ -14,6 +14,7 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import proposal_of
+from cowork.factory.contract import HostedHarness
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
 from cowork.factory.models import AskRow
@@ -47,12 +48,19 @@ class CoordinatorProject(BaseModel):
 
 
 class FactoryCoordinatorSession(BaseModel):
-    """The project's running coordinator. Mirrored in cowork's src/shared/factory-contract.ts."""
+    """The project's coordinator whose launch is open, a Stopped one included. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
 
     session_id: str
     name: str
+    #: ``stopped`` after the user's Stop, which keeps the launch open, so a relaunch with intent ``resume``
+    #: brings it back on its own conversation.
     state: SessionState
     launched_at: AwareDatetime
+    #: The open launch's seq, which a relaunch names in ``X-Cowork-Launch-Seq``, as the Agents row's does.
+    launch_seq: int
+    #: The hosted harness it runs on: the coordinator starts only in a hosted tab.
+    harness: HostedHarness
 
 
 class FactoryCoordinatorReply(BaseModel):
@@ -174,7 +182,7 @@ def coordinator_project(*, session: Session, project_id: str) -> CoordinatorProj
 
 
 def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoordinator:
-    """The project's coordinator name, the owner's running coordinator there, its replies and the agents started
+    """The project's coordinator name, the owner's open coordinator there, its replies and the agents started
     from its proposals, from one snapshot."""
     with read_transaction(db_uri=db_uri) as session:
         project = coordinator_project(session=session, project_id=project_id)
@@ -198,6 +206,8 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         name=row.name if row is not None else SessionLaunchingData.model_validate(launch.data).name,
         state=row.state if row is not None else "starting",
         launched_at=launch.at,
+        launch_seq=launch.seq,
+        harness=launch.harness,
     )
     return FactoryCoordinator(
         project_id=project.project_id, name=project.name, coordinator=running, replies=replies, started=started,

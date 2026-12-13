@@ -265,6 +265,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/branch-prefix", ("PUT",)): (
         "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
     ),
+    ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
+        "decide whether the person's next Start also starts or resumes the project's coordinator"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"
     ),
@@ -1003,7 +1006,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # every agent of the Project can write.
     # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
     # that a box took back a closed record's words, which drops them.
-    assert len(proof_routes) <= 221, (
+    # Turning the coordinator for new work on or off adds one.
+    assert len(proof_routes) <= 222, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

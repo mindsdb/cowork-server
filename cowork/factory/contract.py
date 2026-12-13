@@ -294,6 +294,11 @@ FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
 #: src/shared/factory-contract.ts.
 FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 
+#: Whether the Start box starts the project's coordinator before new work: GET
+#: reads the user's setting and PUT stores it. Mirrored in cowork
+#: src/shared/factory-contract.ts.
+FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
+
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session.

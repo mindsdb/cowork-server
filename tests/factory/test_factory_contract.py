@@ -814,6 +814,7 @@ def test_the_coordinator_values():
         FactoryCoordinatorStart,
     )
     from cowork.factory.handoff_answers import CoordinatorProposalLink, HandoffStart
+    from cowork.factory.new_work_coordinator import FactoryNewWorkCoordinator
     from cowork.factory.start_box import FactoryCoordinatorStartReceipt, FactoryCoordinatorStartRequest
     from cowork.factory.work_item_contracts import NO_CODE_AGENTS
     from cowork.factory.worktree_routes import PrepareRequest
@@ -821,13 +822,18 @@ def test_the_coordinator_values():
     # The coordinator's contract arrived in version 7; test_factory_version.py pins the current one.
     assert FACTORY_API_VERSION >= 7
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
+    assert contract.FACTORY_NEW_WORK_COORDINATOR_PATH == "/api/v1/factory/new-work-coordinator"
+    assert list(FactoryNewWorkCoordinator.model_fields) == ["use_coordinator"]
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
     assert get_args(StartedBy) == ("user", "flow_step", "proposal", "library_update")
     assert list(FactoryCoordinatorStartRequest.model_fields) == ["request_id", "project_id", "pick", "memory_level"]
     assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
     assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "replies", "started"]
-    assert list(FactoryCoordinatorSession.model_fields) == ["session_id", "name", "state", "launched_at"]
+    assert list(FactoryCoordinatorSession.model_fields) == [
+        "session_id", "name", "state", "launched_at", "launch_seq", "harness",
+    ]
+    assert get_args(FactoryCoordinatorSession.model_fields["harness"].annotation) == ("claude_code", "codex_tab")
     assert list(FactoryCoordinatorReply.model_fields) == ["id", "sender", "subject", "body", "sent_at"]
     assert list(FactoryCoordinatorStart.model_fields) == [
         "ask_id", "flow_agent", "work_item_id", "work_item_title", "started_at",
