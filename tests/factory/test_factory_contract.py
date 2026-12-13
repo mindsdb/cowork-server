@@ -38,7 +38,7 @@ def test_the_mirrored_values():
         "library_folder_project_folder", "library_folder_in_use", "library_folder_too_large",
         "library_folder_file_exists", "library_folder_already_set", "library_folder_unreadable",
         "library_folder_unwritable", "library_folder_too_many_entries", "library_folder_page_file_unkept",
-        "library_folder_worktrees_folder",
+        "library_folder_worktrees_folder", "library_folder_memory_folder",
     )
     assert get_args(contract.WorktreesFolderRefusal) == (
         "worktrees_folder_private", "worktrees_folder_git", "worktrees_folder_unwritable", "worktrees_folder_overlap",

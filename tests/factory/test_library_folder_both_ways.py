@@ -51,6 +51,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.library_contracts import TRASH_RETENTION, path_key
 from cowork.factory.library_folder import LibraryFolderRefused
+from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH, MemoryFolderRefusal
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
 from cowork.services.project_repositories import ProjectRepositoryService
@@ -75,9 +76,9 @@ from tests.factory.test_library_folder import (
 from tests.factory.test_library_project_folder import _put, _row
 from tests.factory.test_library_watcher import _configured
 
-#: What a row may end in: a Library folder refusal's code, a worktrees folder pick refusal's code, or what the
-#: head did instead.
-Outcome = LibraryFolderRefusal | WorktreesFolderRefusal | Literal[
+#: What a row may end in: a Library folder refusal's code, a worktrees folder pick refusal's code, a memory folder
+#: pick refusal's code, or what the head did instead.
+Outcome = LibraryFolderRefusal | WorktreesFolderRefusal | MemoryFolderRefusal | Literal[
     # A Save or a listing that took the folder.
     "allow",
     # A listing that found the folder over a limit and listed nothing.
@@ -826,6 +827,54 @@ def _worktrees_pick(folder: Callable[[Scene], Path], *, own_project: bool = Fals
     return run
 
 
+# --- Claude Code's memory folder beside a Library folder ---------------------
+
+
+def _remember_in(scene: Scene, folder: Path, *, project_id: str | None = None) -> None:
+    """Pick ``folder`` as Claude Code's memory folder in Settings, or with ``project_id`` in that project's Project
+    settings."""
+    response = scene.api.put(FACTORY_MEMORY_FOLDER_PATH, json={"path": str(folder), "project_id": project_id})
+    assert response.status_code == 200, response.text
+
+
+def _the_notes_that_hold_claude_codes_memory_folder(scene: Scene) -> Pick:
+    _remember_in(scene, scene.notes / "claude-memory")
+    return Pick(folder=scene.notes)
+
+
+def _the_notes_that_hold_this_projects_own_memory_folder(scene: Scene) -> Pick:
+    _remember_in(scene, scene.notes / "people", project_id=scene.project_id)
+    return Pick(folder=scene.notes)
+
+
+def _a_folder_inside_claude_codes_memory_folder(scene: Scene) -> Pick:
+    _remember_in(scene, scene.notes)
+    return Pick(folder=scene.notes / "people")
+
+
+def _the_notes_beside_claude_codes_memory_folder(scene: Scene) -> Pick:
+    _remember_in(scene, scene.projects / "claude-memory")
+    return Pick(folder=scene.notes, listed=tuple(NOTES))
+
+
+def _memory_pick(folder: Callable[[Scene], Path], *, own_project: bool = False) -> Callable[[Scene], Seen]:
+    """Pick ``folder`` as Claude Code's memory folder in Settings › Standards and learning, or with ``own_project``
+    in this project's Project settings, and answer what the pick ended in."""
+    def run(scene: Scene) -> Seen:
+        project_id = scene.project_id if own_project else None
+        params = {"project_id": project_id} if own_project else {}
+        picked = folder(scene)
+        before = scene.api.get(FACTORY_MEMORY_FOLDER_PATH, params=params).json()
+        response = scene.api.put(FACTORY_MEMORY_FOLDER_PATH, json={"path": str(picked), "project_id": project_id})
+        if response.status_code == 422:
+            # Every refusal leaves the setting as it was.
+            return Seen(response.json()["detail"], got=scene.api.get(FACTORY_MEMORY_FOLDER_PATH, params=params).json(),
+                        want=before)
+        assert response.status_code == 200, response.text
+        return Seen("allow", got=response.json()["project" if own_project else "default"], want=str(picked))
+    return run
+
+
 # --- "Look for new files" after the person changed the saved folder ----------
 
 
@@ -1183,6 +1232,25 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _worktrees_pick(lambda scene: scene.user / DROPBOX)), ()),
     (Row("worktrees-in-the-dropbox-folder-for-this-project", "allow",
          _worktrees_pick(lambda scene: scene.user / DROPBOX, own_project=True)), ()),
+    # Claude Code's memory folder, where it writes any Markdown file with no ask, beside the notes next to it.
+    (Row("the-notes-that-hold-claude-codes-memory-folder", "library_folder_memory_folder",
+         _save_row(_the_notes_that_hold_claude_codes_memory_folder)), ()),
+    (Row("the-notes-that-hold-this-projects-own-memory-folder", "library_folder_memory_folder",
+         _save_row(_the_notes_that_hold_this_projects_own_memory_folder)), ()),
+    (Row("a-folder-inside-claude-codes-memory-folder", "library_folder_memory_folder",
+         _save_row(_a_folder_inside_claude_codes_memory_folder)), ()),
+    (Row("the-notes-beside-claude-codes-memory-folder", "allow",
+         _save_row(_the_notes_beside_claude_codes_memory_folder)), ()),
+    # A memory folder in another project's Library folder, or holding it, beside one next to it.
+    (Row("memory-folder-in-another-projects-library-folder", "memory_folder_overlaps_library",
+         _memory_pick(lambda scene: scene.team_notes / "claude-memory")), ()),
+    (Row("memory-folder-in-a-folder-inside-it-for-this-project", "memory_folder_overlaps_library",
+         _memory_pick(lambda scene: scene.team_notes / "standups", own_project=True)), ()),
+    (Row("memory-folder-in-the-dropbox-folder-that-holds-it", "memory_folder_overlaps_library",
+         _memory_pick(lambda scene: scene.user / DROPBOX)), ()),
+    (Row("memory-folder-beside-it", "allow", _memory_pick(lambda scene: scene.user / DROPBOX / "Claude memory")), ()),
+    (Row("memory-folder-beside-it-for-this-project", "allow",
+         _memory_pick(lambda scene: scene.user / DROPBOX / "Claude memory", own_project=True)), ()),
     # A folder that isn't there beside the one that is.
     (Row("a-folder-name-with-a-typo", "library_folder_not_found",
          _save_row(lambda scene: Pick(folder=scene.projects / "notse"))), ()),
@@ -1287,5 +1355,5 @@ def test_the_macos_row_gets_what_it_must(scene, record_property):
 
 def test_every_refusal_has_a_row_and_a_row_that_must_be_taken():
     musts = {row.must for row, _ in ROWS}
-    assert {*get_args(LibraryFolderRefusal), "worktrees_folder_library"} <= musts
+    assert {*get_args(LibraryFolderRefusal), "worktrees_folder_library", "memory_folder_overlaps_library"} <= musts
     assert {"allow", "list", "skip", "keep", "remove"} <= musts

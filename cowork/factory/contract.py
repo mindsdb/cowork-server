@@ -222,6 +222,11 @@ LibraryFolderRefusal = Literal[
     # one: the original root, the ``_cowork-factory`` folder of each chosen worktrees folder, and each root a
     # worktree recorded. A folder named ``_cowork-factory``, or one inside it, counts for any store.
     "library_folder_worktrees_folder",
+    # A Claude Code memory folder is the picked folder, sits inside it or holds it: the default or a project's
+    # own, of any project. Claude Code writes any Markdown file there with no permission ask, so a listing would
+    # add those files as source pages every agent in the project reads. The memory folder's save refuses the same
+    # overlap from its side (``memory_folder_overlaps_library`` in cowork/factory/standards_contract.py).
+    "library_folder_memory_folder",
 ]
 
 #: Why a picked worktrees folder was not saved, for the default in Settings ›

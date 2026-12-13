@@ -64,7 +64,7 @@ from cowork.factory.library import (
 )
 from cowork.factory.library_contracts import NameFolding, PageKind, created_page_id, path_key
 from cowork.factory.library_watcher import refresh_watch_targets
-from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile
+from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile, MemoryFolderRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
 from cowork.factory.watched_files import _check_parts, is_link
@@ -617,16 +617,25 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     folder Factory keeps worktrees in (``library_folder_worktrees_folder``
     again); one that equals, sits inside or holds a folder any project's
     agents work in in place (``_in_place_folders``), this project's
-    included (``library_folder_project_folder``); and one that equals, sits
+    included (``library_folder_project_folder``); one that equals, sits
     inside or holds another project's Library folder in this store
-    (``library_folder_in_use``).
+    (``library_folder_in_use``); and one that equals, sits inside or holds
+    a Claude Code memory folder stored in this store, any owner's default or
+    any project's own (``library_folder_memory_folder``).
 
     An agent's worktree holds a repository's own Markdown files. This store's
     worktrees folders are ``all_worktree_roots``; any folder named
     ``_cowork-factory`` counts too, since another organization's store keeps
     its own worktrees setting. The original root sits in Cowork's data
     folder, so a folder in it hears of the worktrees, and a folder that holds
-    both hears of the data folder."""
+    both hears of the data folder.
+
+    Claude Code writes any Markdown file under its memory folder with no
+    permission ask, and a listing adds each new file as a source page every
+    agent in the project reads, so the two may never share a folder. A
+    launch in any project takes that project's memory folder, else the
+    default, so every stored one counts. The memory folder's save refuses
+    the same overlap from its side (``standards.memory_folder_refusal``)."""
     real = real_folder(folder=folder)
     worktrees = [real_folder(folder=root) for root in all_worktree_roots(session)]
     if _WORKTREES_FOLDER_KEY in real.key or any(_within(folder=real, root=root) for root in worktrees):
@@ -645,6 +654,9 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
             raise LibraryFolderError(
                 code="library_folder_in_use", project_name=display_label(owner) if owner else str(row.project_id),
             )
+    for path in session.exec(select(MemoryFolderRow.path)):
+        if folders_overlap(left=real, right=real_folder(folder=Path(path))):
+            raise LibraryFolderError(code="library_folder_memory_folder")
 
 
 def _refuse_too_large(*, walk: FolderWalk, page_keys: Iterable[str]) -> None:
@@ -746,7 +758,7 @@ def save_library_folder(
     ``library_folder_worktrees_folder`` for a folder in Factory's worktrees,
     ``library_folder_data_folder``, ``library_folder_worktrees_folder``
     again for a folder that holds them, ``library_folder_project_folder``,
-    ``library_folder_in_use``,
+    ``library_folder_in_use``, ``library_folder_memory_folder``,
     ``library_folder_unreadable`` again for its walk,
     ``library_folder_too_many_entries``, ``library_folder_too_large``,
     ``library_folder_unwritable``, ``library_folder_page_file_unkept`` and
