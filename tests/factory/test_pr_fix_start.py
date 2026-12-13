@@ -92,6 +92,7 @@ def test_the_users_own_open_pr_names_its_repository_and_branches(start):
     ("a PR in another repository", {"text": "https://github.com/acme/other/pull/4"}, "pr_out_of_project"),
     ("an account GitHub refuses", {"status": 401}, "pr_unreadable"),
     ("an account GitHub doesn't name", {"user": {"login": ""}}, "pr_unreadable"),
+    ("a PR GitHub answers with no author", {"pull": _pull(user=None)}, "pr_unreadable"),
 ])
 def test_each_failed_check_refuses_with_its_own_reason(start, case, kwargs, reason):
     with pytest.raises(PrFixRefused) as refused:

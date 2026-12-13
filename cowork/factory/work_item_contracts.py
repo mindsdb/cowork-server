@@ -65,9 +65,10 @@ class SourceLink(WorkItemFields):
     provider: Literal["linear", "github"]
     ref: NonemptyText
     url: NonemptyText
-    #: GitHub numbers issues and pull requests from one sequence, so ``ref`` alone can't tell them apart.
+    #: GitHub numbers issues and pull requests from one sequence, so ``ref`` alone can't tell them apart. Left out
+    #: when it is ``issue``, so a source stores and sends as it did before pull requests counted.
     #: Mirrored in cowork's SourceLink (src/shared/factory-contract.ts).
-    kind: Literal["issue", "pull_request"] = "issue"
+    kind: Literal["issue", "pull_request"] = Field(default="issue", exclude_if=lambda value: value == "issue")
 
 
 class Origin(WorkItemFields):
