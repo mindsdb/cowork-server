@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -157,7 +158,7 @@ def test_adopted_project_spelling_preserves_slot_read_semantics(tmp_path):
     project = tmp_path / r"design\notes"
     store = ProjectMemoryStore(project)
     store.root.mkdir(parents=True)
-    with memory_tier_folder(directory=store.root, project_key="project") as folder:
+    with memory_tier_folder(directory=store.root, project_key=str(uuid4())) as folder:
         assert folder.path == store.root
     assert store.read_checked(MemorySlot.RULES) == (False, "")
     data = b"one\r\r\ntwo\rthree\r\n"

@@ -292,6 +292,20 @@ async def test_each_refusal_names_its_folder_and_changes_nothing(
         assert (await client.get(path, headers=BEARER)).json()["folders"] == [str(kept)]
 
 
+def test_the_config_folders_besides_claude_codes_are_every_user_config_folder_but_claude_codes(user, monkeypatch):
+    """Claude Code's memory folder refuses ``other_user_config_folders`` and checks Claude Code's own config folder by
+    a rule of its own, so the two together cover exactly the folders an extra folder may not reach."""
+    moved = {"CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex", "XDG_CONFIG_HOME": "xdg", "GNUPGHOME": "gnupg"}
+    for name, folder in moved.items():
+        monkeypatch.setenv(name, str(user / "tools" / folder))
+    home = Path.home()
+    claude = {(home / ".claude").resolve(), (user / "tools" / "claude").resolve()}
+    others = set(project_extra_folders.other_user_config_folders())
+    assert others.isdisjoint(claude)
+    assert {(home / ".codex").resolve(), (home / ".agents").resolve(), (user / "tools" / "codex").resolve()} <= others
+    assert set(project_extra_folders._user_config_folders()) == others | claude
+
+
 async def test_a_folder_beside_the_worktrees_root_in_the_chosen_folder_is_stored(api, body, user, factory_home):
     """The chosen worktrees folder holds Cowork's worktrees only in its ``FACTORY_FOLDER``, so a folder beside it
     stays free."""
