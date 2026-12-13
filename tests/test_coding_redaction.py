@@ -95,3 +95,19 @@ def test_redaction_alone_is_no_cut() -> None:
 
     assert report.value == {"output": "Authorization: Bearer [redacted]", "api_key": "[redacted]"}
     assert (report.cut, report.cut_keys) == (False, frozenset())
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ('{"content": "Authorization: Bearer sk-test-123", "n": 1}', '{"content": "Authorization: Bearer [redacted]", "n": 1}'),
+    ("the line `Authorization: Bearer sk-test-123`.", "the line `Authorization: Bearer [redacted]`."),
+    ("(token=abc123)", "(token=[redacted])"),
+    ("api_key=abc.def.ghi", "api_key=[redacted]"),
+])
+def test_an_unquoted_value_keeps_the_closers_it_ran_into(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
+@pytest.mark.parametrize("text", ['password="hunter2"', "password='hunter2'", "secret=`hunter2`", "token=(hunter2)", 'password="hunter2".'])
+def test_a_quoted_or_bracketed_value_is_redacted_whole(text: str) -> None:
+    assert redact_text(text) == text.split("=")[0] + "=[redacted]"
+    assert "hunter2" not in redact_text(text)

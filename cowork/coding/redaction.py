@@ -28,7 +28,26 @@ def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
     for secret in secrets:
         safe = safe.replace(secret, REDACTED)
     safe = _SENSITIVE_JSON_TEXT.sub(lambda match: match.group(1) + REDACTED + match.group(2), safe)
-    return _SENSITIVE_TEXT.sub(lambda match: match.group(1) + REDACTED, safe)
+    return _SENSITIVE_TEXT.sub(_redact_value, safe)
+
+
+#: What may close the text around a credential, such as the quote that ends a
+#: JSON string or the backtick and full stop after inline code.
+_CLOSERS = "\"'`)]}>."
+#: What may open a quoted or bracketed credential, which is redacted whole.
+_OPENERS = "\"'`([{<"
+
+
+def _redact_value(match: re.Match[str]) -> str:
+    """``_SENSITIVE_TEXT``'s label with its value redacted. An unquoted value
+    keeps the closers it ran into after its last other character, so
+    ``"Bearer sk-1",`` keeps its closing quote. A value that starts quoted or
+    bracketed is redacted whole, closers included."""
+    label, value = match.group(1), match.group(2)
+    kept = value.rstrip(_CLOSERS)
+    if not kept or value[0] in _OPENERS:
+        return label + REDACTED
+    return label + REDACTED + value[len(kept):]
 
 
 class SanitizedValue(NamedTuple):
