@@ -1,5 +1,6 @@
 """Release a closed item's checkout after the writer selected in its confirmation actually stops."""
 
+from contextlib import ExitStack
 from datetime import datetime
 from typing import Literal
 
@@ -8,6 +9,9 @@ from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import StateConflict
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import tenant_scope_required
+from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.session_launches import LaunchSequenceError, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
@@ -115,7 +119,7 @@ def stopped_holders(db: Session, owner: str) -> tuple[list[CleanupHolder], bool]
     return holders, pending
 
 
-def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id: str,
+def release_stopped_writer(*, registered_store: str, owner: str, item_id: str, session_id: str,
                            seq: int | None, stopped_since: datetime) -> None:
     """Desktop has frozen this hosted process group. Park a sidecar engine under its own admission guard."""
     from cowork.factory.branch_worktrees import branch_operation_lock, release_in_transaction
@@ -123,6 +127,15 @@ def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id:
     from cowork.factory.work_items import owned_work_item_id
 
     generation = _require_generation(seq)
+    # The authenticated registration identifies the requesting window's store. All database and
+    # shared lock operations below take their URI from this sidecar's configured local store.
+    store = get_app_settings().database.uri
+    if registered_store != store:
+        raise _stale()
+
+    def require_current_store() -> None:
+        if tenant_scope_required() or owner != factory_owner_user_id() or store != get_app_settings().database.uri:
+            raise _stale()
 
     def verify(db: Session, key: str) -> tuple[FactoryWorkItemRow, CleanupHolder]:
         item = db.get(FactoryWorkItemRow, key)
@@ -139,20 +152,29 @@ def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id:
 
     # Only a persisted item owned by this account, with a matching stopped writer, may enter the
     # shared lock registry. A Reopen or a new turn can still win while this caller waits.
-    with read_transaction(db_uri=db_uri) as reader:
+    require_current_store()
+    with read_transaction(db_uri=store) as reader:
         key = owned_work_item_id(session=reader, owner_user_id=owner, work_item_id=item_id)
         if key is None:
             raise _stale()
         verify(reader, key)
-    with work_item_lock(key), branch_operation_lock(db_uri=db_uri, work_item_id=key):
-        with read_transaction(db_uri=db_uri) as reader:
+    with ExitStack() as locks:
+        require_current_store()
+        locks.enter_context(work_item_lock(key))
+        require_current_store()
+        locks.enter_context(branch_operation_lock(db_uri=store, work_item_id=key))
+        require_current_store()
+        with read_transaction(db_uri=store) as reader:
             _, holder = verify(reader, key)
         engine = holder.session_id if holder.harness == "codex_engine" else None
         try:
-            with engine_transfer(db_uri=db_uri, session_id=engine):
+            require_current_store()
+            with engine_transfer(db_uri=store, session_id=engine):
                 if engine:
-                    park_idle_engine(db_uri=db_uri, session_id=engine)
-                with write_transaction(db_uri=db_uri) as db:
+                    park_idle_engine(db_uri=store, session_id=engine)
+                require_current_store()
+                with write_transaction(db_uri=store) as db:
+                    require_current_store()
                     item, current = verify(db, key)
                     if not release_in_transaction(session=db, owner=owner, session_id=current.session_id):
                         raise _stale()

@@ -294,7 +294,7 @@ def release(body: ReleaseRequest, db_uri: RegistrationStore, launch_seq: LaunchS
     try:
         if body.closed_work_item_id is not None and body.stopped_since is not None:
             work_item_cleanup_stops.release_stopped_writer(
-                db_uri=db_uri, owner=owner, session_id=body.session_id, item_id=body.closed_work_item_id,
+                registered_store=db_uri, owner=owner, session_id=body.session_id, item_id=body.closed_work_item_id,
                 seq=launch_seq, stopped_since=body.stopped_since,
             )
             return Released(removed=[])

@@ -12,7 +12,7 @@ from sqlmodel import select
 
 from cowork.coding.contracts import SessionStatus
 from cowork.coding.project_models import RepositoryResource
-from cowork.factory import branch_worktrees, engine_branch_use, work_item_cleanup_stops, work_item_lifecycle
+from cowork.factory import branch_worktrees, engine_branch_use, token_routes, work_item_cleanup_stops, work_item_lifecycle
 from cowork.factory.engine_branch_use import engine_workspace_use
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.lifecycle_wake import cleanup_wake
@@ -103,6 +103,31 @@ async def test_confirm_then_release_rechecks_the_writers_last_edit(
         assert (repo.checkout / "notes.txt").read_text() == "the user's own edit\n"
 
 
+async def test_conditional_release_refuses_stale_or_tenant_scoped_registration_before_store_access(
+    api, factory_home, tmp_path, monkeypatch,
+):
+    foreign_db = tmp_path / "stale-store.sqlite"
+    body = {"session_id": "writer", "closed_work_item_id": str(uuid4()), "stopped_since": datetime.now(UTC).isoformat()}
+    def unexpected(*args, **kwargs):
+        pytest.fail("an inactive store opened a database or shared lock")
+
+    monkeypatch.setattr(work_item_cleanup_stops, "read_transaction", unexpected)
+    monkeypatch.setattr(work_item_cleanup_stops, "write_transaction", unexpected)
+    monkeypatch.setattr(work_item_cleanup_stops, "work_item_lock", unexpected)
+    monkeypatch.setattr(branch_worktrees, "branch_operation_lock", unexpected)
+    async with api as client:
+        overrides = client._transport.app.dependency_overrides
+        monkeypatch.setitem(overrides, token_routes._registration_store, lambda: f"sqlite:///{foreign_db}")
+        path = "/api/v1/factory/worktrees/release"
+        headers = {**START, LAUNCH_SEQ_HEADER: "1"}
+        assert (await client.post(path, headers=headers, json=body)).status_code == 409
+        assert not foreign_db.exists()
+
+        monkeypatch.setitem(overrides, token_routes._registration_store, lambda: factory_home.db_uri)
+        monkeypatch.setattr(work_item_cleanup_stops, "tenant_scope_required", lambda: True)
+        assert (await client.post(path, headers=headers, json=body)).status_code == 409
+
+
 @asynccontextmanager
 async def cleanup_worker(uri, monkeypatch):
     """Wait for the real cleanup worker to finish its startup scan and then for a release to wake it."""
@@ -148,7 +173,7 @@ async def reopen_while_release_waits(client, root, url, headers, body, monkeypat
         return await release
 
 
-@pytest.mark.parametrize("finish", ["unchanged", "edited", "keep", "reopened", "resumed"])
+@pytest.mark.parametrize("finish", ["unchanged", "edited", "keep", "reopened", "resumed", "switched"])
 async def test_closed_writer_stays_held_until_its_acknowledged_stop(
     api, body, factory_home, factory_work_item_project, tmp_path, add_work_item_project_resources, monkeypatch, finish,
 ):
@@ -222,6 +247,17 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
                           "harness": "claude_code", "stopped_since": since}
         assert not stopped["pending"]
         if finish == "unchanged":
+            # Equal URIs can come from different sources. Only the configured store may enter
+            # the shared branch registry, even when registration names exactly that same store.
+            registered = uri.encode().decode()
+            seen_stores = []
+            branch_lock = branch_worktrees.branch_operation_lock
+            def check_registry_input(*, db_uri, work_item_id):
+                assert db_uri == uri and db_uri is not registered
+                seen_stores.append(db_uri)
+                return branch_lock(db_uri=db_uri, work_item_id=work_item_id)
+            monkeypatch.setitem(client._transport.app.dependency_overrides, token_routes._registration_store, lambda: registered)
+            monkeypatch.setattr(branch_worktrees, "branch_operation_lock", check_registry_input)
             for invalid in ({"stopped_since": None}, {"closed_work_item_id": None},
                             {"closed_work_item_id": None, "stopped_since": None}, {"closed_work_item_id": item_id}):
                 assert (await client.post(release_url, headers=window, json={"session_id": sid, **invalid})).status_code == 422
@@ -241,9 +277,23 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
                 assert (await client.post(release_url, headers=window, json=release)).status_code == 409
         if finish == "edited":
             scratch.write_text("new work")
-        if finish in {"reopened", "resumed"}:
+        if finish in {"reopened", "resumed", "switched"}:
             if finish == "reopened":
                 response = await reopen_while_release_waits(client, root, release_url, window, release, monkeypatch)
+            elif finish == "switched":
+                # Signing out while waiting on the item lock invalidates the request before it enters
+                # the shared branch registry or parks the writer.
+                item_lock = work_item_cleanup_stops.work_item_lock
+                with monkeypatch.context() as changed:
+                    @contextmanager
+                    def switch_while_waiting(key):
+                        with item_lock(key):
+                            changed.setenv(FACTORY_OWNER_USER_ID_VAR, "new-account")
+                            yield
+                    changed.setattr(work_item_cleanup_stops, "work_item_lock", switch_while_waiting)
+                    changed.setattr(branch_worktrees, "branch_operation_lock",
+                                    lambda **_: pytest.fail("entered the branch registry after a switch"))
+                    response = await client.post(release_url, headers=window, json=release)
             else:
                 # A new hook can enter even after the lease mutex is held. The write transaction
                 # must check the stop again after admission, before giving up the lease.
@@ -278,7 +328,7 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
                     assert response.status_code == 200 and response.json() == {"removed": []}, response.text
                     await asyncio.wait_for(swept.wait(), timeout=15)
                     if finish == "unchanged":
-                        assert scratch.read_text() == "confirmed"
+                        assert scratch.read_text() == "confirmed" and seen_stores
             assert (await client.post(release_url, headers=window, json=release)).status_code == 409
             if finish == "edited":
                 assert scratch.read_text() == "new work"
@@ -287,7 +337,11 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
                 # Reopening this store runs the same worker's startup pass with the original grant.
                 async with cleanup_worker(uri, monkeypatch):
                     assert not checkout.exists() and not git(repo.checkout, "branch", "--list", branch)
-        assert "cleanup_holders" not in (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
+        ready = (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
+        if finish == "switched":
+            assert ready["cleanup_holders"] == [holder]  # The original account can still settle its grant.
+        else:
+            assert "cleanup_holders" not in ready
 
 
 async def test_closed_engine_writer_uses_its_runtime_admission_guard(
