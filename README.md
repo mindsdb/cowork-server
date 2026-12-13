@@ -44,6 +44,8 @@ In Factory, Cmd+K searches the signed-in desktop account’s work items by title
 
 The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
 
+Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. After sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
+
 ## Factory Library
 
 The local Factory sidecar stores Library reminder times in SQLite. It returns due pages unread at startup and while the app runs. The desktop can apply one action to selected pages and undo the changes together. Both operations require the window’s proof. Protected project pages stay in place when a selection moves to Trash. The desktop's editor saves a page's exact text as a new version with `POST /api/v1/factory/library/pages/{page_id}/versions`, which requires the window's proof. [The save route, its refusals and a save sent again](FACTORY.md#factory-library)

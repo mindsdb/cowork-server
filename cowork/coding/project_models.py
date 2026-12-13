@@ -697,6 +697,23 @@ class PullRequestFeedback(BaseModel):
     outdated: bool = False
 
 
+class ReviewThreadComment(BaseModel):
+    id: str = Field(min_length=1)
+    database_id: int | None
+    author: str | None
+    body: str
+    url: str = Field(min_length=1)
+
+
+class UnresolvedReviewThread(BaseModel):
+    id: str = Field(min_length=1)
+    path: str
+    line: int | None
+    outdated: bool
+    # GitHub returns the original review comment first. Its database ID targets a REST reply.
+    comments: list[ReviewThreadComment] = Field(min_length=1)
+
+
 class PullRequestStatus(BaseModel):
     state: Literal["draft", "open", "merged", "closed"]
     review_state: Literal["approved", "changes_requested", "pending", "none"]
@@ -712,6 +729,8 @@ class PullRequestStatus(BaseModel):
     head_branch: str = Field(default="", exclude=True)
     base_branch: str = Field(default="", exclude=True)
     reviews: list[dict[str, str]] = Field(default_factory=list, exclude=True)
+    author: str | None = Field(default=None, exclude=True)
+    unresolved_threads: list[UnresolvedReviewThread] = Field(default_factory=list, exclude=True)
 
 
 class DeliveryPlanItem(BaseModel):

@@ -120,6 +120,15 @@ def test_stops_come_in_order_with_their_step_ids(flow_agent, kind, expected, har
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
+def test_review_thread_writes_need_the_person_even_after_sign_off(harness):
+    line = stop_line(agent_frame(item=work_item(kind="feature"), flow_agent="review", harness=harness), "ask_for_reviews")
+    assert "After Sign off, each reply or resolution" in line
+    assert "person's approval through the GitHub tool's own Reaches other people ask" in line
+    assert "Keep it pending if declined or unavailable" in line
+    assert "message to reviewers" in line
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
 def test_answer_has_no_stops(harness):
     frame = agent_frame(item=work_item(kind="general"), flow_agent="answer", harness=harness)
 
