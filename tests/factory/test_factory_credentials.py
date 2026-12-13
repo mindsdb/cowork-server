@@ -397,6 +397,16 @@ async def test_a_relaunch_cannot_rebind_an_expired_inference_hash(db_uri, monkey
         assert caps.lookup(token=f"{SESSION}-inference", db_uri=db_uri) is None
 
 
+async def test_legacy_close_before_restart_registration_still_retires_the_factory_session(db_uri):
+    session_id = str(uuid4())
+    _launch(db_uri, session=session_id)
+    async with _client(create_app()) as main:
+        assert (await main.delete(f"/api/v1/coding/anthropic/tokens/{session_id}", headers=MAIN)).status_code == 204
+        result = await main.put(f"/api/v1/factory/sessions/{session_id}/tokens",
+                                json=_hashes(session_id, inference=True), headers=MAIN)
+        assert result.status_code == 403
+
+
 async def test_conditional_close_arriving_before_a_restart_registration_retires_its_digest(db_uri):
     session_id = str(uuid4())
     _launch(db_uri, session=session_id)

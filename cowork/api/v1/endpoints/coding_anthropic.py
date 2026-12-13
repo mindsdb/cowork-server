@@ -56,10 +56,10 @@ async def mint(body: MintRequest) -> MintResponse | Response:
 
 
 @router.delete("/tokens/{session_id}", dependencies=[Depends(require(WindowProof))], status_code=204)
-async def revoke(session_id: UUID, if_match: Annotated[str | None, Header()] = None) -> Response:
+async def revoke(session_id: UUID, if_match: Annotated[str | None, Header()] = None, standalone: bool = False) -> Response:
     if not anthropic_access.is_desktop_sidecar():
         return anthropic_error(403, "permission_error", "Desktop session required.")
-    if not capability_tokens.revoke_anthropic_tab(session_id=str(session_id), if_match=if_match):
+    if not capability_tokens.revoke_anthropic_tab(session_id=str(session_id), if_match=if_match, standalone=standalone):
         return Response(status_code=412)
     return Response(status_code=204)
 

@@ -61,7 +61,7 @@ class _HostedLaunch:
 
 _lock = threading.Lock()
 _records: dict[bytes, CapabilityRecord] = {}
-# Once this process has seen a tab, only a fresh mint can replace its digest.
+# Once this process has seen a Factory tab, only a fresh mint can replace its digest.
 # A delayed registration after revoke must never bring the closed token back.
 _known_anthropic_sessions: set[str] = set()
 # Conditional closes can arrive at a fresh sidecar before the matching restore PUT.
@@ -86,8 +86,11 @@ def mint(
         with _lock:
             if anthropic_tab is not None:
                 _remove_tab(session_id)
-                _known_anthropic_sessions.add(session_id)
-                _pending_anthropic_closes.pop(session_id, None)
+                # Factory registers a mint with the session ID as its task ID. A
+                # standalone saved task gets a one-use session ID and never restores hashes.
+                if anthropic_tab.task_id == session_id:
+                    _known_anthropic_sessions.add(session_id)
+                    _pending_anthropic_closes.pop(session_id, None)
             _records[digest] = CapabilityRecord(
                 purpose=purpose, session_id=session_id, runtime_owned=lifetime is not None,
                 anthropic_tab=anthropic_tab,
@@ -264,7 +267,7 @@ def live_hook_sessions(*, db_uri: str) -> set[str]:
         }
 
 
-def revoke_anthropic_tab(*, session_id: str, if_match: str | None = None) -> bool:
+def revoke_anthropic_tab(*, session_id: str, if_match: str | None = None, standalone: bool = False) -> bool:
     """A late close for the previous process must leave a restored session's new token live."""
     with _lock:
         if if_match is not None and not any(
@@ -274,8 +277,11 @@ def revoke_anthropic_tab(*, session_id: str, if_match: str | None = None) -> boo
             if session_id not in _known_anthropic_sessions and len(if_match) == 66:
                 _pending_anthropic_closes.setdefault(session_id, set()).add(if_match)
             return False
-        _known_anthropic_sessions.add(session_id)
-        _pending_anthropic_closes.pop(session_id, None)
+        # Old desktops may close a Factory session before its hashes are restored.
+        # Only a standalone close can drop the token without leaving a tombstone.
+        if if_match is not None or not standalone:
+            _known_anthropic_sessions.add(session_id)
+            _pending_anthropic_closes.pop(session_id, None)
         _remove_tab(session_id)
         return True
 

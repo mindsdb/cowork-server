@@ -279,6 +279,20 @@ async def test_decision_is_current_when_the_last_body_chunk_arrives(handoff_held
         upstream.assert_not_called()
 
 
+def test_closed_standalone_sessions_leave_no_token_history(desktop):
+    handoff(desktop)
+    for _ in range(3):
+        session_id = str(uuid4())
+        token = mint(desktop, session_id).json()["token"]
+        close = f"{BASE}/tokens/{session_id}?standalone=true"
+        assert desktop.delete(close, headers=MAIN).status_code == 204
+        assert desktop.delete(close, headers=MAIN).status_code == 204
+        assert desktop.post(f"{BASE}/v1/messages", headers=agent_headers(token)).status_code == 401
+    assert not capability_tokens._records
+    assert not capability_tokens._known_anthropic_sessions
+    assert not capability_tokens._pending_anthropic_closes
+
+
 def test_a_delayed_close_leaves_the_restored_tab_live(desktop):
     handoff(desktop)
     first = mint(desktop).json()["token"]

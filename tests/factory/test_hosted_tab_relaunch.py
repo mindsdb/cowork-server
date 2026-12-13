@@ -43,6 +43,7 @@ from cowork.factory.records_delete import delete_agent_records, delete_all_recor
 from cowork.factory.session_launches import active_launch_named
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.work_item_contracts import short_work_item_id
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import kept_versions, library_call
@@ -181,8 +182,9 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         assert response.status_code == 200, response.text
         answer = response.json()
         first, second = launches_of(store)
+        name = f"start-work-{short_work_item_id(store.work_item_id)}"
         assert answer == {
-            "session_id": agent.session_id, "launch_seq": second.seq, "name": "start-work-1",
+            "session_id": agent.session_id, "launch_seq": second.seq, "name": name,
             "flow_agent": "start_work", "work_item_id": store.work_item_id, "harness": "claude_code",
             "harness_session_id": agent.conversation, "launch_mode": "own_login",
             "cwd": "/work/wt", "worktree": "wt-1", "extra_dirs": ["/work/other"], "model": "claude-opus-5-5",
@@ -204,7 +206,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         )
         assert second.data == {
             **{key: first.data[key] for key in ("launch", "started_by", "attempt", "redo_of", "continues")},
-            "name": "start-work-1", "flow_agent": "start_work", "launch_mode": "own_login",
+            "name": name, "flow_agent": "start_work", "launch_mode": "own_login",
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
             "telemetry": "cowork", "harness_version": HARNESS_VERSION, "relaunch": "restore",
         }
@@ -225,7 +227,9 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         assert listed["launch_seq"] == second.seq
 
 
-async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, monkeypatch):
+@pytest.mark.parametrize(("quitting", "recovery_intent"), [(False, "restore"), (True, "restore"), (True, "resume")],
+                         ids=["crash", "graceful-restore", "graceful-resume"])
+async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, monkeypatch, quitting, recovery_intent):
     """A recorded hosted conversation keeps its payer on restore until the user explicitly changes it."""
     async with _client() as client:
         recorded_go(store, pick=PICK.model_copy(update={"launch_mode": "mindshub"}))
@@ -238,7 +242,8 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
         agent = Agent(session_id, launch.json()["launch_seq"], str(uuid4()))
         await spawned(client=client, agent=agent)
         started(store=store, agent=agent, work_item_id=store.work_item_id)
-        await exited(client=client, agent=agent, quitting=True)
+        if quitting:
+            await exited(client=client, agent=agent, quitting=True)
         assert hosted_tab(store=store, session_id=session_id).launch_mode == "mindshub"
         held = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
         assert (held.status_code, held.json()) == (409, {"detail": "mindshub_cost_records_pending"})
@@ -252,12 +257,31 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
         assert (data["launch_mode"], data["project_id"], data["harness_session_id"]) == ("mindshub", store.project_id, agent.conversation)
         seq = data["launch_seq"]
         await spawned(client=client, agent=agent, seq=seq)
-        await exited(client=client, agent=agent, seq=seq, quitting=True)
-        fallback = dict(client=client, session_id=session_id, seq=seq, launch_mode="own_login")
-        assert (await relaunch(**fallback, intent="resume")).status_code == 403
-        proof = {**seq_headers(seq=seq), **WINDOW}
-        assert (await relaunch(**fallback, intent="restore", headers=proof)).status_code == 409
-        personal = await relaunch(**fallback, intent="resume", headers=proof)
+        if quitting:
+            await exited(client=client, agent=agent, seq=seq, quitting=True)
+
+        async def choose(payer, sequence, *, with_proof=True):
+            headers = seq_headers(seq=sequence)
+            if with_proof:
+                headers = {**headers, **WINDOW}
+            return await relaunch(client=client, session_id=session_id, seq=sequence, headers=headers,
+                                  intent=recovery_intent, launch_mode=payer)
+
+        for payer in ("own_login", "mindshub"):
+            assert (await choose(payer, seq, with_proof=False)).status_code == 403
+        retry = await choose("mindshub", seq)
+        assert (retry.status_code, retry.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        selected = await choose("own_login", seq)
+        assert (selected.status_code, selected.json()["launch_mode"]) == (200, "own_login")
+        seq = selected.json()["launch_seq"]
+        # Import fails before the personal process registers. Desktop closes this attempt as kept.
+        await exited(client=client, agent=agent, seq=seq, quitting=True, exit_code=None, pid=None)
+        assert hosted_tab(store=store, session_id=session_id).launch_mode == "mindshub"
+        automatic = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+        assert (automatic.status_code, automatic.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        retry = await choose("mindshub", seq)
+        assert (retry.status_code, retry.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        personal = await choose("own_login", seq)
         assert personal.status_code == 200, personal.text
         assert (personal.json()["launch_mode"], personal.json()["project_id"]) == ("own_login", store.project_id)
         assert personal.json()["harness_session_id"] == agent.conversation
@@ -632,7 +656,7 @@ async def test_a_relaunch_copies_the_attempt_so_a_later_redo_counts_on(store):
     first = append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
         user_id=OWNER, project_id=store.project_id, session_id=agent.session_id, work_item_id=store.work_item_id,
         harness="claude_code", source="launcher", data=ev.SessionLaunchingData(
-            name="build-1b", flow_agent="build", mode="auto", model="claude-opus-5-5", effort="high",
+            name="build-3f9a1c2e-b", flow_agent="build", mode="auto", model="claude-opus-5-5", effort="high",
             launch_mode="own_login", launch=launch_pick(launched=pick), started_by="flow_step", attempt=2,
             redo_of="earlier-build", continues="earlier-start",
         ),
@@ -960,16 +984,17 @@ async def test_a_relaunch_whose_name_another_open_agent_took_takes_a_fresh_one(s
             ended = await client.post(SESSION_END_PATH.format(session_id=agent.session_id), headers=DESKTOP)
             assert ended.status_code == 204
         await exited(client=client, agent=agent, quitting=False, exit_code=None if intent == "reopen" else 137)
-        other = launched_without_a_record(store=store, name="start-work-1", work_item_id=store.work_item_id).session_id
+        base = f"start-work-{short_work_item_id(store.work_item_id)}"
+        other = launched_without_a_record(store=store, name=base, work_item_id=store.work_item_id).session_id
         response = await relaunch(client=client, session_id=agent.session_id, intent=intent, seq=agent.launch_seq)
         assert response.status_code == 200, response.text
-    assert response.json()["name"] == launches_of(store)[-1].data["name"] == "start-work-1b"
+    assert response.json()["name"] == launches_of(store)[-1].data["name"] == f"{base}-b"
     names = {row.session_id: row.name for row in read_factory_state(db_uri=store.db_uri).sessions}
-    assert (names[agent.session_id], names[other]) == ("start-work-1b", "start-work-1")
+    assert (names[agent.session_id], names[other]) == (f"{base}-b", base)
     found = {name: active_launch_named(db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, name=name)
-             for name in ("start-work-1", "start-work-1b")}
+             for name in (base, f"{base}-b")}
     assert {name: launch.session_id for name, launch in found.items() if launch is not None} == {
-        "start-work-1": other, "start-work-1b": agent.session_id,
+        base: other, f"{base}-b": agent.session_id,
     }
 
 

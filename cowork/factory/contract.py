@@ -1241,8 +1241,8 @@ class RelaunchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     intent: RelaunchIntent
-    #: Only a user-initiated resume may switch a hosted conversation to their personal login.
-    launch_mode: Literal["own_login"] | None = None
+    #: A recovery click explicitly selects its payer and requires the window proof.
+    launch_mode: LaunchMode | None = None
     #: As ``GoCheckRequest`` takes them, for the new ``session.launching``.
     harness_version: HarnessVersionText | None
     telemetry: TelemetryChoice

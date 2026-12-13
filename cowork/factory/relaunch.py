@@ -432,10 +432,11 @@ def _relaunch_in_transaction(
     assert tab is not None and projection is not None
     codex = launch.harness == "codex_tab"
     started = newest.data
-    # A crash before registration leaves the tab row on its previous launch.
-    launch_mode = None if codex else (started.launch_mode or tab.launch_mode or "own_login")
+    # Only a registered process completed the switch. A failed transcript import
+    # leaves that conversation in its previous configuration and on its original payer.
+    launch_mode = None if codex else (tab.launch_mode or started.launch_mode or "own_login")
     if request.launch_mode is not None:
-        if codex or request.intent != "resume" or tab.launch_mode != "mindshub":
+        if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
     if waiting_for_served_model_records(mode=launch_mode):
@@ -469,13 +470,13 @@ def _relaunch_in_transaction(
         # name. Tools address an agent by name, so the relaunch takes a fresh one.
         name = unique_launch_name(
             session=session, user_id=launch.user_id, project_id=launch.project_id, flow_agent=started.flow_agent,
-            number=item.number,
+            work_item_id=item.id,
         )
     mode = "manual" if request.launch_mode is not None else pick.mode
     launch_pick = started.launch
-    if launch_pick is not None and request.launch_mode is not None:
-        personal = launch_pick.launched.model_copy(update={"launch_mode": launch_mode, "mode": mode})
-        launch_pick = launch_pick.model_copy(update={"launched": personal, "took": "own_pick"})
+    if launch_pick is not None and (request.launch_mode is not None or launch_pick.launched.launch_mode != launch_mode):
+        selected = launch_pick.launched.model_copy(update={"launch_mode": launch_mode, "mode": mode})
+        launch_pick = launch_pick.model_copy(update={"launched": selected, "took": "own_pick"})
     event = SessionLaunching(
         user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
         work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
@@ -499,7 +500,7 @@ def _relaunch_in_transaction(
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        # Only Claude Code reads memory.md today, so only its relaunch takes the frame.
+        # Claude Code takes its frame before the slots. Codex's SessionStart hook reads the slots.
         memory_md=memory_md if codex else with_frame(agent_frame(
             item=item, flow_agent=started.flow_agent, harness="claude_code",
             part_label=launch_part_label(session=session, session_id=session_id),

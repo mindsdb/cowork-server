@@ -17,7 +17,9 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_answers import AskError
-from cowork.factory.ask_broker import open_proposal_from, record_opening_in_transaction, settle_in_transaction
+from cowork.factory.ask_broker import (
+    open_proposal_from, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
+)
 from cowork.factory.ask_records import Ask, Harness, Proposal, ask_from_row, harness_offers, proposal_of
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
@@ -127,7 +129,6 @@ class FactoryStartReceipt(BaseModel):
     """Mirrored in cowork's src/shared/factory-contract.ts."""
 
     id: str
-    number: int
     proposal_ask_id: str
 
 
@@ -176,7 +177,9 @@ class AgentProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     flow_agent: ProposableAgent
-    work_item_id: str = Field(min_length=1, description="The work item's ID, such as wi_12.")
+    work_item_id: str = Field(
+        min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    )
     start_line: str = Field(
         min_length=1, max_length=MAX_SANITIZED_STRING_CHARS,
         description="The proposed agent's first prompt, which the user reads on the card before Start.",
@@ -433,7 +436,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
     # A crash after commit can leave the note pending. Replays finish publication too.
     assert item.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
-    return FactoryStartReceipt(id=item.id, number=item.number, proposal_ask_id=ask_id)
+    return FactoryStartReceipt(id=item.id, proposal_ask_id=ask_id)
 
 
 def answer_first_proposal(
@@ -486,6 +489,7 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
             original_opening=is_original_opening(session=session, row=row),
             work_kind=row.proposal["work_kind"], flow_agent=fields["flow_agent"],
             state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=row.launch_session_id,
+            launch_failure_reason=row.launch_failure_reason,
         )
 
 
@@ -559,6 +563,13 @@ def start_coordinator(
         project = coordinator_project(session=session, project_id=str(request.project_id))
         if row is None:
             check_coordinator_repositories(session=session, project_id=project.project_id)
+            # Older sidecars reopened a metering-held coordinator ask. This click replaces it.
+            for previous in session.exec(select(AskRow).where(
+                AskRow.user_id == owner, AskRow.project_id == project.project_id, AskRow.state == "open",
+                col(AskRow.work_item_id).is_(None), col(AskRow.proposal)["flow_agent"].as_string() == "coordinator",
+                AskRow.launch_failure_reason == "mindshub_cost_records_pending",
+            )).all():
+                withdraw_in_transaction(session=session, row=previous, reason="mindshub_cost_records_pending")
             proposal = Proposal(
                 flow_agent="coordinator", start_line=coordinator_start_line(label=project.label),
                 launch_mode=request.pick.launch_mode, working_folder="", **request.pick.model_dump(exclude={"launch_mode"}),

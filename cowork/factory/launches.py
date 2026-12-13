@@ -84,7 +84,7 @@ from cowork.factory.start_box import (
     notify_proposer_in_transaction,
 )
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind, short_work_item_id
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
@@ -147,16 +147,20 @@ def reinstall_mcp_shim_if_missing() -> None:
     install_mcp_shim(home=home)
 
 
-def _launch_names(*, flow_agent: FlowAgent, number: int) -> list[str]:
-    """Names to try in order: ``build-12``, then ``build-12b`` to ``build-12z``, then ``build-12-27`` on."""
-    base = f"{flow_agent.replace('_', '-')}-{number}"
-    letters = [f"{base}{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"]
+def _launch_names(*, flow_agent: FlowAgent, work_item_id: str) -> list[str]:
+    """Names to try in order: the agent and the work item's short ID, ``build-3f9a1c2e``, then
+    ``build-3f9a1c2e-b`` to ``build-3f9a1c2e-z``, then ``build-3f9a1c2e-27`` on. The letter keeps its hyphen:
+    ``b`` to ``f`` are hex digits, so a bare letter would read as a longer ID."""
+    base = f"{flow_agent.replace('_', '-')}-{short_work_item_id(work_item_id=work_item_id)}"
+    letters = [f"{base}-{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"]
     return [base, *letters]
 
 
-def unique_launch_name(*, session: Session, user_id: str, project_id: str, flow_agent: FlowAgent, number: int) -> str:
+def unique_launch_name(
+    *, session: Session, user_id: str, project_id: str, flow_agent: FlowAgent, work_item_id: str,
+) -> str:
     """The first name no open launch in the project holds, read under the write lock."""
-    candidates = _launch_names(flow_agent=flow_agent, number=number)
+    candidates = _launch_names(flow_agent=flow_agent, work_item_id=work_item_id)
     taken = taken_launch_names(session=session, user_id=user_id, project_id=project_id, prefix=candidates[0])
     for name in candidates:
         if name not in taken:
@@ -179,8 +183,6 @@ def _session_has_launched(*, session: Session, session_id: str) -> bool:
 
 def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, session_id: str) -> None:
     """Join the session to the work item and save the start line once, under the go's ask id as its launch id."""
-    if work_item.state not in ("draft", "in_progress"):
-        raise GoRefused(status_code=409, detail="go_work_item_closed")
     try:
         launch_work_item_in_transaction(
             session=session, owner_user_id=row.user_id, work_item_id=work_item.id, session_id=session_id,
@@ -401,14 +403,13 @@ def use_go_in_transaction(
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits."""
     row, pick, work_item = approved_launch(session=session, request=request)
-    if waiting_for_served_model_records(mode=pick.launch_mode):
-        reopen_launch_ask(session=session, row=row, reason="mindshub_cost_records_pending")
-        return "mindshub_cost_records_pending"
     proposal = proposal_of(row=row)
     if work_item is not None:
         refused = _first_agent_refused(session=session, row=row, proposal=proposal, pick=pick, item=work_item)
         if refused is not None:
             return refused
+        if work_item.state not in ("draft", "in_progress"):
+            raise GoRefused(status_code=409, detail="go_work_item_closed")
     redo_of = (row.handoff or {}).get("redo_of")
     attempt = 1
     if redo_of is not None:
@@ -440,6 +441,14 @@ def use_go_in_transaction(
         opening = StartPrefill.model_validate(row.start_opening)
         prefill, prefill_source = opening.prefill, opening.prefill_source
 
+    if waiting_for_served_model_records(mode=pick.launch_mode):
+        if work_item is None:
+            # The coordinator panel opens a fresh ask for its next Start click.
+            withdraw_in_transaction(session=session, row=row, reason="mindshub_cost_records_pending")
+        else:
+            reopen_launch_ask(session=session, row=row, reason="mindshub_cost_records_pending")
+        return "mindshub_cost_records_pending"
+
     # The PTY still needs setup and a process. Reserve this exact click first,
     # leaving the predecessor in charge until the desktop confirms the spawn.
     # The coordinator joins no work item.
@@ -454,7 +463,7 @@ def use_go_in_transaction(
     else:
         name = unique_launch_name(
             session=session, user_id=row.user_id, project_id=row.project_id,
-            flow_agent=pick.flow_agent, number=work_item.number,
+            flow_agent=pick.flow_agent, work_item_id=work_item.id,
         )
     approved = HarnessPick.model_validate(pick.model_dump())
     launched_pick = approved
@@ -475,8 +484,7 @@ def use_go_in_transaction(
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
     ))
     if pick.harness == "claude_code":
-        # The engine reads its frame when its runtime opens, and nothing reads a Codex tab's memory.md yet, so only
-        # Claude Code's memory.md takes it here.
+        # The engine reads its frame when its runtime opens. A Codex tab receives the memory slots on SessionStart.
         memory_md = with_frame(agent_frame(
             item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
             part_label=proposal.part_label if proposal is not None else None,
