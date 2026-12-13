@@ -150,11 +150,12 @@ class EngineStartEfforts:
 
 
 def resolve_start_prefill(
-    *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind,
+    *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None,
     harness: Harness | None = None, supported_harnesses: Sequence[Harness] = get_args(StartHarness),
     user_default: HarnessPick | None = None, fallback_harness: Harness | None = None,
 ) -> StartPrefill:
-    """Choose the first launchable pick. A harness selection narrows every source to that harness."""
+    """Choose the first launchable pick. A harness selection narrows every source to that harness. With no kind of
+    work, the kind-of-work table is skipped, since its read with no kind returns every kind's rows."""
     if not supported_harnesses or (harness is not None and harness not in supported_harnesses):
         raise ValueError("This Start box cannot launch the selected harness")
     engine_efforts = EngineStartEfforts(session)
@@ -172,7 +173,9 @@ def resolve_start_prefill(
             return False
         return pick.launch_mode is None and not pick.ultracode
 
-    rows = list_kind_of_work(session=session, owner=owner, project_id=project_id, work_kind=work_kind)
+    rows = [] if work_kind is None else list_kind_of_work(
+        session=session, owner=owner, project_id=project_id, work_kind=work_kind,
+    )
     for row in reversed(rows):
         if available(row):
             # Settings retains the kind's starting mode. The current first-agent go is always Manual.

@@ -63,7 +63,7 @@ TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
     "work_item_get": {"work_item_id"},
-    "step_done": {"agent_step", "summary", "next", "findings", "parts"},
+    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind"},
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},

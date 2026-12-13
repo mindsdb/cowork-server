@@ -11,7 +11,7 @@ from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
 from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
-from cowork.factory.first_start import reopen_for_kind
+from cowork.factory.first_start import first_start_row, reopen_for_kind
 from cowork.factory.library import create_work_item_note, publish_pending_page
 from cowork.factory.models import (
     AskRow,
@@ -32,6 +32,7 @@ from cowork.factory.work_item_contracts import (
     WorkItemRepository,
     WorkItemState,
     WorkItemSummary,
+    WorkKind,
     canonical_work_item_id,
 )
 from cowork.factory.work_item_repositories import resolve_work_item_repositories
@@ -125,7 +126,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         prompts[work_item_id].append(SavedPrompt(text=prompt.text, session_id=session_id, saved_at=prompt.saved_at))
     return [
         WorkItem.model_validate({
-            **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed", "line_key"}),
+            **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key"}),
             "session_ids": session_ids[row.id],
             "repositories": [repo.model_dump(exclude={"position", "work_item_id"}) for repo in repositories[row.id]],
             "prompts": prompts[row.id],
@@ -318,6 +319,16 @@ def report_agent_step(*, session: Session, item: WorkItem, agent_step: str) -> W
     return _change_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=apply)
 
 
+def set_agent_kind_pick(*, session: Session, item: WorkItem, work_kind: WorkKind) -> WorkItem:
+    """Set an agent's pick of the kind on a work item that has none, in the caller's write. The pick stays open to
+    the user's Change until the agent after Start work starts, and a kind already there stays."""
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if row.work_kind is None:
+            row.work_kind = work_kind
+
+    return _change_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=apply)
+
+
 def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: str) -> WorkItem:
     """Record the part's branch after every selected repository has its checkout."""
     def apply(db: Session, row: FactoryWorkItemRow) -> None:
@@ -328,8 +339,16 @@ def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: 
 
 def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch: WorkItemPatch) -> WorkItem:
     def apply(session: Session, row: FactoryWorkItemRow) -> None:
-        if "work_kind" in patch.model_fields_set and row.work_kind_fixed and row.work_kind != patch.work_kind:
+        kind_changed = "work_kind" in patch.model_fields_set and row.work_kind != patch.work_kind
+        if kind_changed and (row.work_kind_fixed or row.state in CLOSED_WORK_ITEM_STATES
+                             or (row.state != "draft" and patch.work_kind == "pr_review")):
+            # A closed work item runs no further agent, and PR review's flow has no Start work, so a started work
+            # item can't become one.
             raise WorkKindFixed
+        if "work_kind" in patch.model_fields_set and row.state != "draft":
+            # The user's Change is their own pick, so it is fixed at once, as one from the Start box is at the
+            # first start. A Draft's kind is fixed by that start.
+            row.work_kind_fixed = True
         if "repositories" in patch.model_fields_set:
             repositories = resolve_work_item_repositories(
                 session=session, project_id=row.project_id, selection=patch.repositories,
@@ -356,6 +375,18 @@ def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch
                         reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
         for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories"}).items():
             setattr(row, field, value)
+        if kind_changed and row.state != "draft":
+            from cowork.factory.handoffs import reopen_handoffs_for_kind
+
+            # A Draft's first start reopens on the kind in ``_changed``. A started work item's waiting asks reopen
+            # here for the new kind: a first start whose go hasn't launched, and each hand-off to a next agent.
+            item = _read(session=session, row=row)
+            first = first_start_row(session=session, owner=owner_user_id, work_item_id=work_item_id)
+            if first is not None and first.go_used_at is None and first.launch_session_id is not None:
+                # Start work is launching on the kind the first start showed.
+                raise WorkKindFixed
+            reopen_for_kind(session=session, item=item)
+            reopen_handoffs_for_kind(session=session, item=item)
 
     return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
 
@@ -526,6 +557,9 @@ def launch_work_item_in_transaction(
             if advance:
                 row.flow_step = flow_step
                 row.agent_step = None
+                if row.work_kind is not None and flow_step != "start_work":
+                    # The agent after Start work starts on the kind, so an agent's pick is fixed from here.
+                    row.work_kind_fixed = True
 
     return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
 
@@ -540,7 +574,7 @@ def restore_failed_handoff(*, session: Session, owner: str, item_id: str, launch
         return
 
     def restore(db: Session, row: FactoryWorkItemRow) -> None:
-        for field in ("flow_step", "agent_step", "mode"):
+        for field in ("flow_step", "agent_step", "mode", "work_kind_fixed"):
             if field in change.data:
                 setattr(row, field, change.data[field]["old"])
 
