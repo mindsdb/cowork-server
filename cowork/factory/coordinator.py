@@ -18,7 +18,7 @@ from cowork.factory.contract import HostedHarness
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
 from cowork.factory.models import AskRow
-from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
+from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction
 from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionState
 from cowork.factory.work_item_contracts import FlowAgent
@@ -48,16 +48,17 @@ class CoordinatorProject(BaseModel):
 
 
 class FactoryCoordinatorSession(BaseModel):
-    """The project's coordinator whose launch is open, a Stopped one included. Mirrored in cowork's
-    src/shared/factory-contract.ts."""
+    """The project's coordinator: the one whose launch is open, a Stopped one included, or else one whose process
+    exited while Cowork ran and that still offers Resume (``session_launches.coordinator_launch_in_transaction``).
+    Mirrored in cowork's src/shared/factory-contract.ts."""
 
     session_id: str
     name: str
-    #: ``stopped`` after the user's Stop, which keeps the launch open, so a relaunch with intent ``resume``
-    #: brings it back on its own conversation.
+    #: ``stopped`` after the user's Stop, which keeps the launch open, and ``failed`` after its process exited
+    #: while Cowork ran. Either way a relaunch with intent ``resume`` brings it back on its own conversation.
     state: SessionState
     launched_at: AwareDatetime
-    #: The open launch's seq, which a relaunch names in ``X-Cowork-Launch-Seq``, as the Agents row's does.
+    #: The newest launch's seq, which a relaunch names in ``X-Cowork-Launch-Seq``, as the Agents row's does.
     launch_seq: int
     #: The hosted harness it runs on: the coordinator starts only in a hosted tab.
     harness: HostedHarness
@@ -182,15 +183,13 @@ def coordinator_project(*, session: Session, project_id: str) -> CoordinatorProj
 
 
 def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoordinator:
-    """The project's coordinator name, the owner's open coordinator there, its replies and the agents started
-    from its proposals, from one snapshot."""
+    """The project's coordinator name, the owner's coordinator there (``coordinator_launch_in_transaction``), its
+    replies and the agents started from its proposals, from one snapshot."""
     with read_transaction(db_uri=db_uri) as session:
         project = coordinator_project(session=session, project_id=project_id)
         replies = _replies(session=session, owner=owner, project=project)
         started = _started(session=session, owner=owner, project=project)
-        launch = active_agent_launch_in_transaction(
-            session=session, user_id=owner, project_id=project.project_id, flow_agent="coordinator",
-        )
+        launch = coordinator_launch_in_transaction(session=session, user_id=owner, project_id=project.project_id)
         if launch is None or launch.session_id is None:
             return FactoryCoordinator(
                 project_id=project.project_id, name=project.name, coordinator=None, replies=replies, started=started,

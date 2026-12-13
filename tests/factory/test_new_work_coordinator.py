@@ -1,7 +1,12 @@
 """Use a coordinator for new work: on until the person turns it off, set only from the window."""
 
+from cryptography.fernet import Fernet
+from sqlmodel import Session
+
 from cowork import app_secret
+from cowork.db import session as db_session
 from cowork.factory.contract import FACTORY_NEW_WORK_COORDINATOR_PATH as PATH
+from cowork.models.setting import Setting
 from tests._launch_handoff import PROOF
 from tests.factory.test_branch_prefix import client  # noqa: F401 - the settings store's HTTP fixture.
 
@@ -41,3 +46,13 @@ def test_a_bad_body_is_refused(client, factory_home):
                  {"use_coordinator": False, "extra": 1}):
         assert client.put(PATH, headers=WINDOW, json=body).status_code == 422, body
     assert stored(factory_home) == []
+
+
+def test_another_settings_secret_the_key_file_cant_open_leaves_the_read_alone(client, factory_home, key_file):
+    foreign = Fernet(Fernet.generate_key()).encrypt(b"not this key's").decode()
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        session.add(Setting(key="anthropic_api_key", value=foreign))
+        session.commit()
+    assert client.get(PATH).json() == {"use_coordinator": True}
+    off = client.put(PATH, headers=WINDOW, json={"use_coordinator": False})
+    assert (off.status_code, off.json()) == (200, {"use_coordinator": False})

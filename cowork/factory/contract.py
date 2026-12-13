@@ -354,8 +354,9 @@ FirstAgent = Literal["start_work", "pr_review"]
 FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 
 #: The 409 ``reason`` of a coordinator start, and the go check's ``detail``,
-#: while the user's coordinator for the project is open. Mirrored in cowork's
-#: src/shared/factory-contract.ts.
+#: while the user's coordinator for the project is open. A coordinator start
+#: also answers it while the project's coordinator exited with an error and
+#: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
 
 #: What End agent's confirm reads before the user ends an agent

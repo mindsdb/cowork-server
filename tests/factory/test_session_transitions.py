@@ -536,20 +536,20 @@ def test_only_the_launchers_trust_step_event_makes_a_restores_exit_a_stop(degrad
     assert agent.apply("session.ended", "launcher", reason="process_exit").state == state
 
 
-def test_a_trust_step_in_place_of_a_stopped_agents_resume_keeps_it_stopped():
-    """A Resume of a Stopped agent keeps the row Stopped, the trust step desktop main runs in its place included,
-    so its exit has nothing to change. The Start again after it brings the agent back as a restore does, since
-    no agent ran in the trust step."""
+def test_a_trust_step_in_place_of_a_stopped_agents_resume_waits_on_trust():
+    """A Resume of a Stopped agent is the user's go, so the row leaves Stopped. When desktop main runs the trust
+    step in its place, the row waits on trust, as any trust step does. The Start again after it brings the agent
+    back as a restore does, since no agent ran in the trust step."""
     agent = codex_turn()
     assert agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="stop").state == "idle"
     agent.apply("stop.requested", "window", attempt_id="one", how="now")
     assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
     resumed = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
                           relaunch="resume")
-    assert (resumed.state, resumed.action_code) == ("stopped", "resume")
+    assert (resumed.state, resumed.action_code) == ("starting", None)
     row = agent.apply("adapter.degraded", "launcher", **TRUST_STEP_IN_PLACE)
-    assert (row.state, row.trust_step) == ("stopped", True)
-    assert agent.apply("session.trust_pending", "sidecar") is row
+    assert (row.state, row.trust_step) == ("starting", True)
+    assert agent.apply("session.trust_pending", "sidecar").state == "waiting_on_trust"
     start = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
                         relaunch="resume")
     assert (start.state, start.restoring) == ("starting", True)
@@ -881,16 +881,22 @@ def test_a_launch_whose_relaunch_names_no_intent_leaves_the_row_as_it_was():
     assert after == before
 
 
-def test_a_relaunch_keeps_a_stopped_agent_stopped():
+@pytest.mark.parametrize(("relaunch", "state", "restoring", "started"), [
+    # Must hold: the user's Resume takes the agent out of Stopped, and it waits at its prompt.
+    ("resume", "starting", True, "idle"),
+    # Must stay free: a later launch that isn't a Resume keeps a Stopped agent Stopped.
+    ("reopen", "stopped", False, "stopped"),
+])
+def test_only_a_resume_takes_a_relaunched_agent_out_of_stopped(relaunch, state, restoring, started):
     agent = Agent()
     agent.working()
     agent.apply("turn.ended", turn_index=1, reason="stop", background_tasks={"count": 2})
     agent.apply("stop.requested", "window", attempt_id="one", how="now")
     assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
     start = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
-                        launch_mode="own_login", relaunch="resume")
-    assert (start.state, start.restoring) == ("stopped", False)
-    assert agent.apply("session.started").state == "stopped"
+                        launch_mode="own_login", relaunch=relaunch)
+    assert (start.state, start.restoring) == (state, restoring)
+    assert agent.apply("session.started").state == started
 
 
 @pytest.mark.parametrize(("terminal", "state"), [

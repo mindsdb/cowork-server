@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
+from cowork.common.settings.user_settings import UserSettings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.units import run_db
 from cowork.factory.contract import FACTORY_NEW_WORK_COORDINATOR_PATH
@@ -31,7 +32,10 @@ class FactoryNewWorkCoordinator(BaseModel):
 
 
 def _read(session: ScopedSession) -> bool:
-    return unit_setting_service(session).load().factory_new_work_coordinator
+    # Reads this one row, as the branch prefix reads its own, so another
+    # setting's secret the key can't open never fails this read.
+    stored = unit_setting_service(session).get_setting(NEW_WORK_COORDINATOR_SETTING).value
+    return UserSettings.model_validate({NEW_WORK_COORDINATOR_SETTING: stored}).factory_new_work_coordinator
 
 
 def _write(session: ScopedSession, *, use_coordinator: bool) -> bool:

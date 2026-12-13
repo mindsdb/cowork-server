@@ -344,7 +344,10 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     fresh = launch.relaunch == "start_again" or launch.trust_step
     # A trust step's exit leaves the row Stopped, though no agent ran in its
     # process, so the relaunch after it brings the agent back as a restore does.
-    stopped = previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
+    # A Resume is the user's own go on a Stopped agent, so the agent leaves
+    # Stopped: it comes back at its prompt, and a later quit restores it.
+    stopped = (previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
+               and launch.relaunch != "resume")
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.

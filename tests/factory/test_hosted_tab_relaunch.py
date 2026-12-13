@@ -439,7 +439,7 @@ async def stop_now(*, client: httpx.AsyncClient, agent: Agent) -> None:
     assert stopped.status_code == 200, stopped.text
 
 
-async def test_a_stopped_agent_is_not_restored_and_its_resume_keeps_it_stopped(store):
+async def test_a_stopped_agent_is_not_restored_and_its_resume_takes_it_out_of_stopped(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)
         await stop_now(client=client, agent=agent)
@@ -450,13 +450,13 @@ async def test_a_stopped_agent_is_not_restored_and_its_resume_keeps_it_stopped(s
         assert (refused.status_code, refused.json()) == (409, {"detail": "not_restorable"})
         resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert resumed.status_code == 200, resumed.text
-    assert state_of(store=store, session_id=agent.session_id) == "stopped"
+    assert state_of(store=store, session_id=agent.session_id) == "starting"
 
 
-async def test_a_stopped_agent_left_by_a_crash_is_resumed_and_stays_stopped(store):
+async def test_a_stopped_agent_left_by_a_crash_is_resumed_out_of_stopped(store):
     """Stop keeps the process, so a crash or a power loss leaves a Stopped
     agent's launch open with no exit receipt. A restore leaves it Stopped,
-    and the user's Resume brings it back."""
+    and the user's Resume brings it back out of Stopped."""
     async with _client() as client:
         agent = await launched(client=client, store=store)
         await stop_now(client=client, agent=agent)
@@ -468,7 +468,7 @@ async def test_a_stopped_agent_left_by_a_crash_is_resumed_and_stays_stopped(stor
         resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert resumed.status_code == 200, resumed.text
     assert launches_of(store)[-1].data["relaunch"] == "resume"
-    assert state_of(store=store, session_id=agent.session_id) == "stopped"
+    assert state_of(store=store, session_id=agent.session_id) == "starting"
 
 
 async def test_a_codex_engine_session_is_never_relaunched(store):
@@ -1111,22 +1111,25 @@ async def test_a_row_delete_of_a_crashed_agent_takes_its_resume_with_its_launch(
 
 @pytest.mark.parametrize("deleted", [False, True], ids=["as_it_was", "after_its_row_delete"])
 async def test_a_resumed_stopped_agent_that_never_reaches_claude_code_fails_also_after_a_delete(store, deleted):
-    """A Stopped agent's resume keeps its row Stopped until the new process's
-    first start. A code-0 exit before it, as when the person declines a trust
+    """A Stopped agent's resume takes its row out of Stopped, and the row
+    waits for the new process's first start. A code-0 exit before it, as when the person declines a trust
     or managed-settings prompt, means Claude Code never started, so the agent
-    fails. The record a delete seeded for that launch stands for no start
-    there, since none happened."""
+    fails. A delete runs while the agent is Stopped, since a starting agent's
+    delete is refused, and the record it seeded stands for no start in the
+    resume's launch, since none happened."""
     async with _client() as client:
         agent = await launched(client=client, store=store, turns=2)
         await stop_now(client=client, agent=agent)
         await exited(client=client, agent=agent, quitting=True)
-        resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
-        seq = resumed.json()["launch_seq"]
-        await spawned(client=client, agent=agent, seq=seq, pid=PID + 1)
         if deleted:
             delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id=agent.session_id)
             row = projection(store=store, session_id=agent.session_id)
-            assert (row.state, row.awaiting_relaunch_start, row.reseeded_launch_seq) == ("stopped", True, seq)
+            assert (row.state, row.reseeded_launch_seq) == ("stopped", agent.launch_seq)
+        resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
+        seq = resumed.json()["launch_seq"]
+        await spawned(client=client, agent=agent, seq=seq, pid=PID + 1)
+        row = projection(store=store, session_id=agent.session_id)
+        assert (row.state, row.awaiting_relaunch_start) == ("starting", True)
         await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=0, pid=PID + 1)
     ends = [(event.kind, event.data.get("reason")) for event in events_after(db_uri=store.db_uri, after=seq)
             if event.kind in ("failed", "session.ended")]
