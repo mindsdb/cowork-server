@@ -68,6 +68,12 @@ _USER_CONFIG_NAMES = (
 #: The variables that move those folders: Claude Code's and Codex's settings, ``~/.config`` and ``~/.gnupg``.
 _USER_CONFIG_VARIABLES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "GNUPGHOME")
 
+#: Claude Code's config folder under the home folder, and the variable that moves it. Claude Code's memory folder has
+#: its own rule for this folder (``standards._in_claude_config``), since Claude Code keeps each repository's own auto
+#: memory inside it.
+CLAUDE_CONFIG_NAME = ".claude"
+CLAUDE_CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
+
 #: The characters a Codex · MindsHub engine can't take in a folder's path. Codex reads a permissions profile key
 #: that holds ``*``, ``?``, ``[`` or ``]`` as a pattern, which may only deny, so it refuses to start; and its
 #: sandbox can't write a folder whose path holds ``"``. No escape keeps either one literal.
@@ -106,7 +112,7 @@ class _Checked(NamedTuple):
 
 class _Reads(NamedTuple):
     """What a check reads from the store: the Project's list as Save stored it, and the folders no extra folder may
-    overlap (``_overlap_roots``)."""
+    overlap (``overlap_roots``)."""
 
     stored: list[str]
     overlaps: list[Path]
@@ -145,13 +151,13 @@ def _reads(*, session: Session, project_id: str) -> _Reads:
     row = session.get(FactoryProjectExtraFolders, key)
     if row is None or not row.folders:
         return _Reads(stored=[], overlaps=[])
-    return _Reads(stored=list(row.folders), overlaps=_overlap_roots(session=session))
+    return _Reads(stored=list(row.folders), overlaps=overlap_roots(session=session))
 
 
-def _overlap_roots(*, session: Session) -> list[Path]:
-    """The folders no extra folder may be, sit inside or hold: every Project's folders, the worktrees root under
-    Cowork's home, the root each saved worktrees folder makes, and the root of each worktree not yet removed, which
-    can sit under an earlier choice. A folder that doesn't exist still counts by name."""
+def overlap_folders(*, session: Session) -> list[Path]:
+    """The folders ``overlap_roots`` names, before their links resolve. It reads only the store, so a caller that
+    must not touch the disk inside its transaction resolves them afterwards, as Claude Code's memory folder does
+    (``standards.memory_folder_refusal``)."""
     in_use = session.exec(
         select(FactoryWorktree.root_path)
         .where(FactoryWorktree.removed_at.is_(None), FactoryWorktree.root_path.is_not(None))  # type: ignore[union-attr]
@@ -159,18 +165,40 @@ def _overlap_roots(*, session: Session) -> list[Path]:
     )
     roots = [Path(folder).expanduser() for folder in _project_folders(session=session)]
     roots += [legacy_root(), *saved_worktree_roots(session), *(Path(root) for root in in_use if root)]
-    return [root.resolve() for root in roots]
+    return roots
+
+
+def overlap_roots(*, session: Session) -> list[Path]:
+    """The folders no extra folder may be, sit inside or hold: every Project's folders, the worktrees root under
+    Cowork's home, the root each saved worktrees folder makes, and the root of each worktree not yet removed, which
+    can sit under an earlier choice. A folder that doesn't exist still counts by name."""
+    return [root.resolve() for root in overlap_folders(session=session)]
+
+
+def _config_folders(*, names: Iterable[str], variables: Iterable[str]) -> list[Path]:
+    """The folders ``names`` name under the home folder and the folders ``variables`` set, present or not."""
+    home = Path.home()
+    folders = [home / name for name in names]
+    folders += [Path(value).expanduser() for name in variables if (value := os.environ.get(name))]
+    return [folder.resolve() for folder in folders]
 
 
 def _user_config_folders() -> list[Path]:
     """The user's agent settings and keys, present or not."""
-    home = Path.home()
-    folders = [home / name for name in _USER_CONFIG_NAMES]
-    folders += [Path(value).expanduser() for name in _USER_CONFIG_VARIABLES if (value := os.environ.get(name))]
-    return [folder.resolve() for folder in folders]
+    return _config_folders(names=_USER_CONFIG_NAMES, variables=_USER_CONFIG_VARIABLES)
 
 
-def _overlaps(*, path: Path, folders: Sequence[Path]) -> bool:
+def other_user_config_folders() -> list[Path]:
+    """The user's agent settings and keys other than Claude Code's config folder, present or not: Codex's
+    ``~/.codex`` or ``$CODEX_HOME``, ``~/.agents``, ``~/.ssh``, ``~/.config`` and the rest of
+    ``_user_config_folders``."""
+    return _config_folders(
+        names=[name for name in _USER_CONFIG_NAMES if name != CLAUDE_CONFIG_NAME],
+        variables=[name for name in _USER_CONFIG_VARIABLES if name != CLAUDE_CONFIG_VARIABLE],
+    )
+
+
+def folders_overlap(*, path: Path, folders: Sequence[Path]) -> bool:
     """Whether ``path`` is one of ``folders``, sits inside one, or holds one."""
     return within(path=path, roots=folders) or any(within(path=folder, roots=(path,)) for folder in folders)
 
@@ -220,9 +248,9 @@ def _checked(*, folder: str, overlaps: Sequence[Path], library: Path) -> _Checke
         code = ExtraFolderRefusalCode.inside_private_storage
     elif contains_private_storage(path=checked.path):
         code = ExtraFolderRefusalCode.contains_private_storage
-    elif _overlaps(path=checked.path, folders=_user_config_folders()):
+    elif folders_overlap(path=checked.path, folders=_user_config_folders()):
         code = ExtraFolderRefusalCode.user_config_folder
-    elif _overlaps(path=checked.path, folders=overlaps):
+    elif folders_overlap(path=checked.path, folders=overlaps):
         code = ExtraFolderRefusalCode.overlaps_project_folder
     elif _UNSUPPORTED_CHARACTERS & set(str(checked.path)):
         code = ExtraFolderRefusalCode.unsupported_characters
@@ -258,7 +286,7 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
     ``ProjectNotFoundError`` for an unknown Project, having stored nothing."""
     with read_transaction(db_uri=db_uri) as session:
         ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
-        overlaps = _overlap_roots(session=session) if write.folders else []
+        overlaps = overlap_roots(session=session) if write.folders else []
     library = _library_folder(db_uri=db_uri)
     folders: list[str] = []
     seen: set[tuple[int, int]] = set()

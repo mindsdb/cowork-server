@@ -32,6 +32,11 @@ class SlotTooLarge(ValueError):
     """The file is larger than a version can hold."""
 
 
+class SlotNotRegular(ValueError):
+    """The slot's name holds a link, or a file that isn't regular, so it has no bytes to version. A link in the
+    folders above the slot reads the same way."""
+
+
 def slot_version_bytes(store: MemoryStore, name: str, limit: int) -> bytes | None:
     base, parts = _location(store, name)
     body = read_named_file(base=base, parts=parts, limit=limit, host_root=True)
@@ -41,7 +46,8 @@ def slot_version_bytes(store: MemoryStore, name: str, limit: int) -> bytes | Non
         return None
     if body == "too_large":
         raise SlotTooLarge("Memory slot cannot be versioned: too_large")
-    raise ValueError(f"Memory slot cannot be versioned: {body}")
+    # "link" or "not_regular".
+    raise SlotNotRegular(f"Memory slot cannot be versioned: {body}")
 
 
 @contextmanager

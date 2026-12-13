@@ -1,6 +1,9 @@
-"""The Factory desktop's launch variables the sidecar reads."""
+"""The Factory desktop's launch variables the sidecar reads, and the route dependency that needs its signed-in
+owner."""
 
 from __future__ import annotations
+
+from fastapi import HTTPException
 
 from cowork.common.launch_environment import launch_value
 from cowork.factory.contract import PROCESS_QUARANTINE_BUCKET_ENV
@@ -11,6 +14,17 @@ FACTORY_OWNER_USER_ID_VAR = "COWORK_FACTORY_OWNER_USER_ID"
 
 def factory_owner_user_id() -> str | None:
     return factory_desktop_owner() or None
+
+
+def require_factory_owner() -> str:
+    """A route dependency for a read that acts for the signed-in account: its user id. Answers 401
+    ``signed_in_account_required`` when the window has no signed-in account or the sidecar runs outside the Factory
+    desktop. A write takes ``cowork.factory.start_routes.start_owner``, which also checks the window. The Library's
+    ``signed_in_owner`` is another check, which reads the window's signed-in header."""
+    owner = factory_owner_user_id()
+    if owner is None:
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    return owner
 
 
 def factory_desktop_owner() -> str | None:

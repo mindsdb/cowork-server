@@ -133,7 +133,9 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
     elif stop.step == "create_ticket":
         how = "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits."
     elif stop.step == "ask_for_reviews":
-        how = "Present the message to reviewers as a Reaches other people ask, and respect Not now."
+        how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
+               "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
+               "Present the message to reviewers as a Reaches other people ask, and respect Not now.")
     elif stop.step == "post":
         how = "After Sign off, post only the approved comments, each through its tool's own ask."
     else:

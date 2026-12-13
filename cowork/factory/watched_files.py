@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Literal
+from uuid import UUID
 
 from cowork.common.paths import (
     O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_lstat, dir_mkdir, dir_open, is_child_name,
@@ -18,6 +19,18 @@ FileRead = bytes | Literal["missing", "link", "too_large", "not_regular"]
 
 # Project ids are UUIDs. This key identifies the operator tier in the slot-version table.
 MANAGED_PROJECT_KEY = "managed"
+# The user's standards in Cowork's home (``StandardsStore``), in the same table.
+STANDARDS_KEY = "standards"
+
+
+def is_project_key(*, key: str) -> bool:
+    """Whether a slot-version key names a Cowork project, whose id is a UUID. The global tier (""), the operator's
+    (``MANAGED_PROJECT_KEY``), the standards (``STANDARDS_KEY``) and any other key are no project."""
+    try:
+        UUID(key)
+    except ValueError:
+        return False
+    return True
 
 
 def is_link(*, info: os.stat_result) -> bool:
@@ -42,7 +55,7 @@ def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> None:
 
 
 def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextManager[PinnedDir]:
-    root = directory.parent.parent if project_key else directory
+    root = directory.parent.parent if is_project_key(key=project_key) else directory
     if project_key == MANAGED_PROJECT_KEY:
         root = directory.parent
     return named_folder(base=root.parent, parts=directory.relative_to(root.parent).parts, host_root=True)

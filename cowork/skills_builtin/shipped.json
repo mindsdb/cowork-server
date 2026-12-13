@@ -325,7 +325,7 @@
     "version": 16
   },
   "review-own-pr": {
-    "current": "59b4b5f03a0f98b38aeb25ae8b5d681c75e2800aeaab3ce76f1cca74c3dcfb90",
+    "current": "c5edaba4fa95f60ad0723066483f45cb68c6beb168dc9f7c1348a104b66b2828",
     "introduced": 11,
     "shipped": [
       "2f5cc7cfe5bbf15eb4856d855033e912b862261724e0f238bbf75bb512be728d",
@@ -334,16 +334,18 @@
       "59b4b5f03a0f98b38aeb25ae8b5d681c75e2800aeaab3ce76f1cca74c3dcfb90",
       "9c1b6aff459146dee61ba1a5fc07c018e8e90bd9ec6ac65ec7a946325452af61",
       "a93c97cfa8086bb793db218e7a7d4d225739613ab7e1f7eaac72e7d7c522fa5f",
-      "acb06a9bdd7866c7308faf77637ad54f5c2c1923e994abd4d3d0293c1de19d8f"
+      "acb06a9bdd7866c7308faf77637ad54f5c2c1923e994abd4d3d0293c1de19d8f",
+      "c5edaba4fa95f60ad0723066483f45cb68c6beb168dc9f7c1348a104b66b2828"
     ],
     "shipped_skills": [
+      "1cec1771af9a7244c821ac7ca8072f1d4c092ae6803f2a2f0b6ebbb6a53a8336",
       "2b21a45e9db66378def6ed8c58800e1f698411c49efd1b517cb84d0dce42c577",
       "5ad2016a24b5daf2f8c017c816bd3ef23f3d9c40eb713115b5e5a684d6e7c67b",
       "630201aca985998be0c358dd32420dd9d850395423107e8d0a4dfb27cc8e394c",
       "abe6198e029043503281c5dd076d810eae4a8316ef0210098673b2032596b599",
       "e007cda71c1af33f1863c798bde4aaa4dd80bcb5a44ce8c97bbff5ea22e9c326"
     ],
-    "version": 15
+    "version": 20
   },
   "scheduled-artifact-refresh": {
     "current": "6389e685490a1984f6a66f5926292ddf230e9791481a493421514fa9aeb2e509",

@@ -1,5 +1,6 @@
 """Check edits against the canonical global and project memory slot histories."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
@@ -40,10 +41,12 @@ def _history(*, uri: str) -> list:
 
 def test_registered_slots_cover_new_files_and_keep_exact_bytes_once(slots):
     uri, project, tier, global_tier = slots
+    standards = Path(os.environ["COWORK_HOME"]) / "standards"
     assert memory_watch_targets(db_uri=uri) == {
         global_tier / "profile.md": ("", "profile"), global_tier / "lessons.md": ("", "lessons"),
         global_tier / "rules.md": ("", "rules"), tier / "lessons.md": (project, "lessons"),
-        tier / "rules.md": (project, "rules"),
+        tier / "rules.md": (project, "rules"), standards / "coding.md": ("standards", "coding"),
+        standards / "writing.md": ("standards", "writing"), standards / "review.md": ("standards", "review"),
     }
     assert not memory_tier_exists(directory=tier, project_key=project)
     capture_outside_slots(db_uri=uri)

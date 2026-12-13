@@ -221,6 +221,15 @@ def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs()
     in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened")
 
 
+def test_review_reads_threads_at_picks_and_leaves_public_actions_to_the_person():
+    review = prose("review-own-pr")
+    in_order(review, "picks", "github_pr_status", "unresolved_threads", "fix, reply, resolve, or leave",
+             "fix plan", "fold each fix", "exact draft reply", "go before editing",
+             "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
+             "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
+             "unanswered ask", "missing tool", "keep the draft", "copy message")
+
+
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():
     body = prose("review-own-pr")
     in_order(body, "preceding agent's worktree", "debug's for a debug work item", "build's otherwise", "verify on a debug", "reproduction", "fix plan", "go before editing",

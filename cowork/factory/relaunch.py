@@ -73,6 +73,7 @@ from cowork.factory.contract import (
     ModelId,
     PermissionModeFlag,
     RelaunchAnswer,
+    RelaunchAnswerFields,
     RelaunchIntent,
     RelaunchRefusal,
     RelaunchRequest,
@@ -111,6 +112,7 @@ from cowork.factory.session_launches import (
     registered_on,
 )
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -431,9 +433,10 @@ class _Relaunched(NamedTuple):
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    memory_md: str, extra_folders: list[str],
+    memory_md: str, extra_folders: list[str], auto_memory_directory: str | None,
 ) -> _Relaunched:
-    """The relaunch's write."""
+    """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
+    checked before the write."""
     launch, active = _owned_newest_launch(
         session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
     )
@@ -514,17 +517,27 @@ def _relaunch_in_transaction(
     launched = append_in_transaction(session=session, event=event)
     withdrawn = withdraw_for_session_event(session=session, event=event)
     withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
-    common = dict(
+    shared = RelaunchAnswerFields(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        # Claude Code takes its frame before the slots. Codex's SessionStart hook reads the slots.
-        memory_md=memory_md if codex else with_frame(agent_frame(
-            item=item, flow_agent=started.flow_agent, harness="claude_code",
-            part_label=launch_part_label(session=session, session_id=session_id),
-        ), memory_md),
-        extra_folders=extra_folders, tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
+        # Claude Code takes its frame before the slots. Codex's SessionStart hook reads the slots. Both hosted
+        # harnesses take the standards after the memory, as the go does.
+        memory_md=with_standards(
+            memory_md=memory_md if codex else with_frame(agent_frame(
+                item=item, flow_agent=started.flow_agent, harness="claude_code",
+                part_label=launch_part_label(session=session, session_id=session_id),
+            ), memory_md),
+            standards=launch_standards(session=session), flow_agent=started.flow_agent,
+        ),
+        # Only Claude Code has a memory folder setting, as at the go.
+        auto_memory_directory=None if codex else auto_memory_directory,
+        extra_folders=extra_folders,
+        # Codex's resume loads no plugin. Claude Code's skills resolve last, below, so a relaunch that rolls back
+        # holds their snapshot by then.
+        plugin_skills=[],
+        tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
         sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
     )
     if codex:
@@ -533,11 +546,11 @@ def _relaunch_in_transaction(
         # so the go's start line tells the user which one is this agent's, or that its start line never ran.
         opens_the_picker = conversation is None and start_line is None and not trust_step
         pick_hint = (go.go_start_line or None) if opens_the_picker and go is not None else None
-        # Codex's resume loads no plugin. ``model`` is the agent's current model, which ``/model`` in the tab moves.
+        # ``model`` is the agent's current model, which ``/model`` in the tab moves.
         answer: RelaunchAnswer = CodexRelaunchAnswer(
-            **common, harness="codex_tab", harness_session_id=conversation,
+            **dict(shared), harness="codex_tab", harness_session_id=conversation,
             effort=_known(adapter=_CODEX_EFFORT, value=pick.effort),
-            resume_effort=_known(adapter=_CODEX_EFFORT, value=tab.resume_effort), plugin_skills=[],
+            resume_effort=_known(adapter=_CODEX_EFFORT, value=tab.resume_effort),
             start_line=start_line, trust_step=trust_step, ask_first=ask_first, plan_approved=plan_approved, pick_hint=pick_hint,
         )
     else:
@@ -558,7 +571,8 @@ def _relaunch_in_transaction(
             raise RelaunchRefused(status_code=409, detail="team_sources_unreadable") from error
         resolved_skills = skills.resolved_afresh
         answer = ClaudeRelaunchAnswer(
-            **common, harness="claude_code", harness_session_id=tab.harness_session_id, launch_mode=launch_mode,
+            **(dict(shared) | {"plugin_skills": skills.skills}), harness="claude_code",
+            harness_session_id=tab.harness_session_id, launch_mode=launch_mode,
             project_id=launch.project_id if "mindshub" in (launch_mode, tab.launch_mode) else None,
             effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
             resume_effort=_known(adapter=_CLAUDE_EFFORT, value=tab.resume_effort),
@@ -567,7 +581,6 @@ def _relaunch_in_transaction(
             )),
             permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
-            plugin_skills=skills.skills,
         )
     return _Relaunched(answer=answer, withdrawn=withdrawn, resolved_skills=resolved_skills)
 
@@ -579,12 +592,14 @@ def relaunch(
     what desktop main needs to start it. A refusal raises ``RelaunchRefused``
     or ``LaunchSequenceError`` and writes nothing.
 
-    The shim, the memory and the Project's extra folders are prepared before
-    the write, as the go check prepares them. The memory and the folders come
-    from the launch's project, since End agent can clear the go's
-    ``launch_session_id``. The folders are the list as it stands now, minus
-    the tab's own folders, and one that fails its check raises
-    ``ExtraFolderUnavailable`` before any write. A write that ends past
+    The shim, the memory, Claude Code's memory folder and the Project's extra
+    folders are prepared before the writer lock, as the go check prepares
+    them, since the folders' checks read the disk. The memory and the folders
+    come from the launch's project, since End agent can clear the go's
+    ``launch_session_id``. The extra folders are the list as it stands now,
+    minus the tab's own folders, and one that fails its check raises
+    ``ExtraFolderUnavailable`` before any write. A memory folder Cowork now
+    refuses answers None (``effective_memory_folder``). A write that ends past
     ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503, as the go check's.
     A write that rolls back after it resolved the agent's skills afresh removes
     that snapshot, as the go check's does, so the next relaunch resolves them
@@ -605,6 +620,11 @@ def relaunch(
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
     memory_md = FactoryLaunchMemory().compose(project_path=project_path)
+    # Only Claude Code has a memory folder setting, as at the go.
+    auto_memory_directory = (
+        effective_memory_folder(db_uri=db_uri, owner=launch.user_id, project_id=launch.project_id)
+        if launch.harness == "claude_code" else None
+    )
     extra_folders = launch_extra_folders(db_uri=db_uri, project_id=launch.project_id, besides=own_folders)
     relaunched: _Relaunched | None = None
     try:
@@ -612,7 +632,7 @@ def relaunch(
             with write_transaction(db_uri=db_uri) as db:
                 relaunched = _relaunch_in_transaction(
                     session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                    memory_md=memory_md, extra_folders=extra_folders,
+                    memory_md=memory_md, extra_folders=extra_folders, auto_memory_directory=auto_memory_directory,
                 )
                 # Raised inside the write, so it rolls back.
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:

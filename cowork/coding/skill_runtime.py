@@ -39,6 +39,7 @@ from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import retry_while_file_is_held
+from cowork.factory.contract import GUIDANCE_MAX_BYTES
 from cowork.models.skill import is_factory_skill
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, CodeSkillService
 
@@ -288,7 +289,7 @@ class SkillRuntimeResolver:
                             )
                             digest = self._content_hash(path=snapshot)
                         else:
-                            content = read_guidance_text(cache, spec.path, limit=48_000)
+                            content = read_guidance_text(cache, spec.path, limit=GUIDANCE_MAX_BYTES)
                             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
                         items.append(
                             ResolvedSkill(

@@ -99,6 +99,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction,
     taken_launch_names,
 )
+from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
 from cowork.factory.start_box import (
     NotStarted,
     coordinator_proposal_starts,
@@ -162,16 +163,28 @@ class LaunchNotFound(LookupError):
 
 
 def launch_memory(*, db_uri: str, ask_id: str) -> str:
-    """``memory.md``'s text for a launch from ``ask_id``: the user's global
+    """``memory.md``'s memory for a launch from ``ask_id``: the user's global
     ``profile.md`` and ``rules.md``, then the Cowork project's ``rules.md`` and
     ``lessons.md``. Empty when none holds text or the ask is unknown, and
-    global only when the ask's project has no row here."""
+    global only when the ask's project has no row here. The go check adds
+    the user's standards once it knows the agent (``use_go_in_transaction``)."""
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if row is None:
             return ""
         project_path = memory_project_path(session=db, project_id=row.project_id)
     return FactoryLaunchMemory().compose(project_path=project_path)
+
+
+def go_memory_folder(*, db_uri: str, ask_id: str) -> str | None:
+    """The Claude Code memory folder a go on ``ask_id`` takes (``effective_memory_folder``), read and checked before
+    the go's write, since the check reads the disk. None for an unknown ask, whose go the go check refuses."""
+    with read_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if row is None:
+            return None
+        owner, project_id = row.user_id, row.project_id
+    return effective_memory_folder(db_uri=db_uri, owner=owner, project_id=project_id)
 
 
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
@@ -582,9 +595,13 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
+    auto_memory_directory: str | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
-    go returns its code with its write made here, and the caller raises it once that write commits."""
+    go returns its code with its write made here, and the caller raises it once that write commits.
+
+    ``auto_memory_directory`` is the Claude Code memory folder the caller read and checked before the write
+    (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     proposal = proposal_of(row=row)
     if work_item is not None:
@@ -672,6 +689,12 @@ def use_go_in_transaction(
             item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
             part_label=proposal.part_label if proposal is not None else None,
         ), memory_md)
+    # A hosted tab's memory.md takes the standards here, where the pick names the agent. A Codex engine
+    # session gets its memory and standards in its instructions (``engine_memory_instructions``).
+    answer_memory = (
+        with_standards(memory_md=memory_md, standards=launch_standards(session=session), flow_agent=pick.flow_agent)
+        if pick.harness in HOSTED_HARNESSES else memory_md
+    )
     locked = sideload_locked(session=session, user_id=row.user_id)
     # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here. They resolve last, so a yes
     # holds their snapshot by the time ``use_go`` can roll the write back.
@@ -696,7 +719,10 @@ def use_go_in_transaction(
         project_id=row.project_id if pick.launch_mode == "mindshub" else None,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
-        memory_md=memory_md, extra_folders=extra_folders, plugin_skills=plugin_skills, sideload_locked=locked,
+        memory_md=answer_memory,
+        # Codex has no memory folder setting, so only Claude Code's answer names one.
+        auto_memory_directory=auto_memory_directory if pick.harness == "claude_code" else None,
+        extra_folders=extra_folders, plugin_skills=plugin_skills, sideload_locked=locked,
     )
 
 
@@ -725,10 +751,12 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     (``go_changed``), closes the go's ask and leaves a coordinator proposer its
     notice.
 
-    Prepare the shim, the memory and the Project's extra folders first. A
-    listed folder that fails its check raises ``ExtraFolderUnavailable``
-    before any write. Reading the approved bundle inside the transaction keeps
-    a failed plugin read from consuming the go.
+    Prepare the shim, the memory, Claude Code's memory folder and the
+    Project's extra folders first, outside the writer lock, since the
+    folders' checks read the disk. A listed folder that fails its check
+    raises ``ExtraFolderUnavailable`` before any write, and a memory folder
+    Cowork now refuses answers None. Reading the approved bundle inside the
+    transaction keeps a failed plugin read from consuming the go.
     """
     if request.harness not in HOSTED_HARNESSES:
         raise GoRefused(status_code=409, detail="go_unsupported")
@@ -738,6 +766,10 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
+    # The go check refuses a request whose harness isn't its go's pick, so only a Claude Code request needs the folder.
+    auto_memory_directory = (
+        go_memory_folder(db_uri=db_uri, ask_id=request.ask_id) if request.harness == "claude_code" else None
+    )
     extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
     answer: GoCheckAnswer | CommittedRefusal | None = None
     try:
@@ -745,6 +777,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
             with write_transaction(db_uri=db_uri) as db:
                 answer = use_go_in_transaction(
                     session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
+                    auto_memory_directory=auto_memory_directory,
                 )
                 # Raised inside the write, so it rolls back.
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:

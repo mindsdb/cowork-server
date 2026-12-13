@@ -179,7 +179,10 @@ class FactoryConnectorReader:
             pr = self.integrations.pull_request_status(self.project, url, connection, github_origin=target.origin)
             if pr.detail:
                 raise FactoryConnectorRefusal("provider_unavailable")
-            result = {"head": pr.head_branch, "base": pr.base_branch, "ci": pr.ci_state, "reviews": pr.reviews}
+            result = {
+                "head": pr.head_branch, "base": pr.base_branch, "ci": pr.ci_state, "reviews": pr.reviews,
+                "author": pr.author, "unresolved_threads": [thread.model_dump() for thread in pr.unresolved_threads],
+            }
             state, actual_url = pr.state, pr.url
         else:
             item = self.integrations.read(self.project, SourceContextRequest(
