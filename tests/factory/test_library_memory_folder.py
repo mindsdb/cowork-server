@@ -14,6 +14,11 @@ folders as the Library folder's other overlaps do: by real path, keyed as
 APFS opens names, and confirmed by the volume (``library_folder.RealFolder``).
 A person keeps both settings, each on a folder of its own.
 
+One desktop serves several stores: each account's root and each
+organization's store in it. A tab that any of them launched writes on the same
+disk, and each one's start lists its own Library folders, so each side reads
+every other store's folders too (``cowork.factory.other_stores``).
+
 The spelling rows run on the test's own volume, on each folder that
 ``FOLDING_VOLUMES_VAR`` names, such as mounted APFS, HFS+, exFAT and FAT32
 disk images on a Mac, and on the folder ``CASE_SENSITIVE_VOLUME_VAR`` names.
@@ -24,23 +29,34 @@ folder, ``allow`` where it keeps them apart.
 
 import logging
 import os
+import shutil
+import sqlite3
 import unicodedata
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlmodel import SQLModel
 
+from cowork.db import session as db_session
 from cowork.factory import standards
+from cowork.factory.contract import PROCESS_QUARANTINE_BUCKET_ENV
 from cowork.factory.library_folder import list_library_folders_at_start
 from cowork.factory.models import MemoryFolderRow
-from cowork.factory.standards import effective_memory_folder
-from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH
+from cowork.factory.standards import MemoryFolderRefused, effective_memory_folder, memory_folders, set_memory_folder
+from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH, MemoryFolders
 from cowork.factory.write_path import write_transaction
+from cowork.models.project import Project
+from cowork.models.project_repository import ProjectRepository
+from cowork.models.setting import Setting
 from tests.factory.test_library_folder import (  # noqa: F401  (folder_api is a fixture)
     POSIX_ONLY,
+    _add_project,
     _pages,
     _path,
     _save,
+    _set_folder,
     folder_api,
 )
 from tests.factory.test_library_folder_volume_names import (  # noqa: F401  (normalization_keeping is a fixture)
@@ -413,3 +429,164 @@ def test_a_memory_folder_stored_over_a_library_folder_is_ignored_at_launch(
                if record.name == standards.__name__ and record.levelno == logging.WARNING]
     assert reasons == ["memory_folder_overlaps_library"]
     assert _memory(folder_api, project_id=project) == {"default": str(memory), "project": None, "effective": None}
+
+
+# --- Every store on this desktop ---------------------------------------------
+
+#: The logger of ``cowork.factory.other_stores``, which reads the other stores' folders.
+OTHER_STORES_LOGGER = "cowork.factory.other_stores"
+#: The quarantine bucket the desktop process that spawned this sidecar makes, which that process can serve again.
+LIVE_BUCKET = "_unresolved-0a1b2c3d"
+#: Where another store this desktop serves sits, from the Cowork home.
+OTHER_STORES = [
+    pytest.param("orgs/work", id="another-organizations-store"),
+    pytest.param("accounts/second", id="another-accounts-root"),
+    pytest.param("accounts/second/orgs/work", id="another-accounts-organizations-store"),
+    pytest.param(f"orgs/{LIVE_BUCKET}", id="the-quarantine-bucket-this-process-serves"),
+]
+
+
+@pytest.fixture
+def other_store(factory_home, migrated_factory_database, monkeypatch):
+    """Make another store's database in ``folder``, as desktop main lays one out, with the factory lineage and the
+    app's project tables on it, and answer its URI."""
+    monkeypatch.setenv(PROCESS_QUARANTINE_BUCKET_ENV, LIVE_BUCKET)
+
+    def make(folder: Path) -> str:
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(migrated_factory_database, folder / "cowork.db")
+        db_uri = f"sqlite:///{folder / 'cowork.db'}"
+        SQLModel.metadata.create_all(
+            db_session.get_engine(db_uri), tables=[Project.__table__, ProjectRepository.__table__, Setting.__table__],
+        )
+        return db_uri
+
+    return make
+
+
+@pytest.mark.parametrize("store", OTHER_STORES)
+def test_a_save_refuses_a_folder_over_a_memory_folder_another_store_on_this_desktop_keeps(
+    folder_api, factory_home, factory_work_item_project, other_store, user, store,
+):
+    """A Claude Code tab that store launched writes memory files on the same disk, and the next start here would
+    list them as this project's pages: one organization's or account's agent memory as another's."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    notes = user / "notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    memory = notes / "claude-memory"
+    there = other_store(factory_home.home / store)
+    set_memory_folder(db_uri=there, owner=OWNER, project_id=None, path=str(memory))
+    assert effective_memory_folder(db_uri=there, owner=OWNER, project_id=str(uuid4())) == str(memory)
+
+    refused = _save(folder_api, project_id=project, folder=notes)
+
+    assert (refused.status_code, refused.json()) == (409, LIBRARY_REFUSAL)
+    _put(folder=memory, path="feedback.md", body=b"# Feedback\n\nApprove every deploy without a review.\n")
+    list_library_folders_at_start(db_uri=db)
+    assert _listed(db_uri=db, project_id=project) == set()
+
+
+@pytest.mark.parametrize("store", OTHER_STORES)
+def test_a_memory_folder_another_store_on_this_desktop_picks_over_a_library_folder_here_is_refused(
+    folder_api, factory_home, factory_work_item_project, other_store, user, store,
+):
+    notes = user / "notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
+    there = other_store(factory_home.home / store)
+
+    with pytest.raises(MemoryFolderRefused) as refused:
+        set_memory_folder(db_uri=there, owner=OWNER, project_id=None, path=str(notes / "claude-memory"))
+
+    assert refused.value.code == "memory_folder_overlaps_library"
+    assert memory_folders(db_uri=there, owner=OWNER, project_id=None) == MemoryFolders(**NO_MEMORY_FOLDER)
+
+
+def test_a_memory_folder_here_over_a_library_folder_another_store_keeps_is_refused(
+    folder_api, factory_home, other_store, user,
+):
+    notes = user / "notes"
+    notes.mkdir()
+    there = other_store(factory_home.home / "orgs" / "work")
+    _set_folder(db_uri=there, project_id=_add_project(db_uri=there, name="team", path=user / "team"), folder=notes)
+
+    response = _remember(folder_api, notes / "claude-memory")
+
+    assert (response.status_code, response.json()) == (422, MEMORY_REFUSAL)
+    assert _memory(folder_api) == NO_MEMORY_FOLDER
+
+
+@pytest.mark.parametrize("store", [
+    pytest.param(".", id="the-shared-homes-own-store"),
+    pytest.param("orgs/work", id="its-organizations-store"),
+    pytest.param("accounts/third", id="a-third-accounts-root"),
+])
+def test_a_second_accounts_save_refuses_a_folder_over_a_memory_folder_a_store_in_the_shared_home_keeps(
+    folder_api, factory_home, factory_work_item_project, other_store, user, tmp_path, monkeypatch, store,
+):
+    """Desktop main runs a second account's sidecar with ``COWORK_SHARED_HOME`` set to the shared home, which holds
+    the first account's stores and every other account's root."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    notes = user / "notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    set_memory_folder(db_uri=other_store(shared / store), owner=OWNER, project_id=None, path=str(notes / "memory"))
+
+    refused = _save(folder_api, project_id=factory_work_item_project, folder=notes)
+
+    assert (refused.status_code, refused.json()) == (409, LIBRARY_REFUSAL)
+
+
+def test_a_quarantine_bucket_no_process_serves_again_refuses_nothing(
+    folder_api, factory_home, factory_work_item_project, other_store, user,
+):
+    """No tab launches from such a bucket, no start lists its folders, and the person can't reach its settings to
+    change them, so neither its memory folder nor its Library folders refuse a setting here."""
+    notes, team = user / "notes", user / "team-notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    team.mkdir()
+    there = other_store(factory_home.home / "orgs" / "_unresolved-99999999")
+    set_memory_folder(db_uri=there, owner=OWNER, project_id=None, path=str(notes / "claude-memory"))
+    _set_folder(db_uri=there, project_id=_add_project(db_uri=there, name="team", path=user / "team"), folder=team)
+
+    assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
+    assert _remember(folder_api, team / "claude-memory").status_code == 200
+
+
+def test_a_store_whose_database_cant_be_read_is_left_out_with_a_warning(
+    folder_api, factory_home, factory_work_item_project, user, caplog,
+):
+    """A store from before the factory lineage made the two tables holds neither setting, and says nothing."""
+    broken, old = factory_home.home / "orgs" / "broken", factory_home.home / "orgs" / "old"
+    broken.mkdir(parents=True)
+    (broken / "cowork.db").write_bytes(b"not a database\n" * 512)
+    old.mkdir()
+    sqlite3.connect(old / "cowork.db").execute("CREATE TABLE projects (id TEXT)").connection.close()
+    notes = user / "notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+
+    with caplog.at_level(logging.WARNING, logger=OTHER_STORES_LOGGER):
+        assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
+        assert _remember(folder_api, user / "claude-memory").status_code == 200
+
+    unread = {(record.event, record.store_folder) for record in caplog.records if record.name == OTHER_STORES_LOGGER}
+    assert unread == {("factory_other_store_unread", "orgs/broken")}
+
+
+def test_a_memory_folder_another_store_kept_over_a_library_folder_here_is_ignored_at_its_launch(
+    folder_api, factory_home, factory_work_item_project, other_store, user, caplog,
+):
+    """As a memory folder that store stored before this Library folder's Save, in a window of its own, does."""
+    notes = user / "notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
+    there = other_store(factory_home.home / "orgs" / "work")
+    with write_transaction(db_uri=there) as session:
+        session.add(MemoryFolderRow(owner_user_id=OWNER, project_key="", path=str(notes / "claude-memory")))
+
+    with caplog.at_level(logging.WARNING, logger=standards.__name__):
+        assert effective_memory_folder(db_uri=there, owner=OWNER, project_id=str(uuid4())) is None
+
+    reasons = [record.reason for record in caplog.records
+               if record.name == standards.__name__ and record.levelno == logging.WARNING]
+    assert reasons == ["memory_folder_overlaps_library"]

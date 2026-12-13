@@ -14,11 +14,12 @@ permission ask. So the memory folder may not reach Cowork's private storage,
 a folder or repository a Project registers, Factory's worktrees, another
 agent's or tool's config folder, Claude Code's own config folder anywhere
 but strictly inside its ``projects`` folder, or any Project's own Library
-folder, whose Markdown files every start lists as source pages
-(``memory_folder_refusal``). Every comparison follows links and matches by
-file identity (``codex_config.within``), and the Library folder's by the
-Library folder's own rule (``library_folder.overlaps_a_folder``). A launch
-and Settings take the stored folder only while it still passes every rule
+folder in any store on this desktop (``other_stores``), whose Markdown files
+every start lists as source pages (``memory_folder_refusal``). Every
+comparison follows links and matches by file identity
+(``codex_config.within``), and the Library folder's by the Library folder's
+own rule (``library_folder.overlaps_a_folder``). A launch and Settings take
+the stored folder only while it still passes every rule
 (``effective_memory_folder``).
 """
 
@@ -40,6 +41,7 @@ from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, GUIDANCE_MAX_BYTES
 from cowork.factory.library_folder import overlaps_a_folder
 from cowork.factory.memory_slot_files import SlotNotRegular, SlotTooLarge
 from cowork.factory.models import FactoryProjectLibraryFolder, MemoryFolderRow, MemorySlotVersion, PageBlobRow
+from cowork.factory.other_stores import other_stores_library_folders
 from cowork.factory.project_extra_folders import (
     CLAUDE_CONFIG_NAME,
     CLAUDE_CONFIG_VARIABLE,
@@ -261,7 +263,8 @@ def memory_folder_refusal(
 ) -> MemoryFolderRefusal | None:
     """Why Cowork refuses ``folder``, a path ``normalized_memory_folder`` answered, as Claude Code's memory folder;
     None when it doesn't. ``overlaps`` are the folders ``project_extra_folders.overlap_folders`` read, and
-    ``library_folders`` every Project's own Library folder as saved (``_library_folders``).
+    ``library_folders`` every Project's own Library folder as saved, in any store on this desktop
+    (``_library_folders``).
 
     ``memory_folder_private``: the folder is inside Cowork's private storage or holds it.
     ``memory_folder_overlaps_code``: the folder is, holds or sits inside one of ``overlaps``: a Project's folder, a
@@ -294,7 +297,8 @@ def memory_folder_refusal(
 
 class _StoredFolders(NamedTuple):
     """The owner's memory folders as stored, and the folders no memory folder may overlap before their links resolve
-    (``project_extra_folders.overlap_folders`` and ``_library_folders``), which only a stored folder's check needs."""
+    (``project_extra_folders.overlap_folders``, and every store's Library folders), which only a stored folder's check
+    needs."""
 
     default: str | None
     project: str | None
@@ -315,7 +319,8 @@ def _folder(*, session: Session, owner: str, project_key: str) -> str | None:
 
 
 def _library_folders(*, session: Session) -> list[Path]:
-    """Every Project's own Library folder, as its Save kept it. It reads only the store."""
+    """Every Project's own Library folder in this store, as its Save kept it. It reads only the store, so a caller adds
+    the other stores' (``other_stores.other_stores_library_folders``) outside its transaction."""
     return [Path(folder) for folder in session.exec(select(FactoryProjectLibraryFolder.folder))]
 
 
@@ -326,6 +331,8 @@ def _stored_folders(*, db_uri: str, owner: str, project_id: UUID | str | None) -
         stored = project or default
         overlaps = overlap_folders(session=session) if stored else []
         library_folders = _library_folders(session=session) if stored else []
+    if stored:
+        library_folders += other_stores_library_folders(db_uri=db_uri)
     return _StoredFolders(default=default, project=project, overlaps=overlaps, library_folders=library_folders)
 
 
@@ -380,6 +387,7 @@ def set_memory_folder(*, db_uri: str, owner: str, project_id: UUID | None, path:
         _project_key(session=session, project_id=project_id)
         overlaps = overlap_folders(session=session)
         library_folders = _library_folders(session=session)
+    library_folders += other_stores_library_folders(db_uri=db_uri)
     refusal = memory_folder_refusal(folder=folder, overlaps=overlaps, library_folders=library_folders)
     if refusal is not None:
         raise MemoryFolderRefused(code=refusal)

@@ -146,7 +146,9 @@ EVENT_FIELDS = frozenset(
         "deleted_events",
         # The store a records marker belongs to, as its folder from the
         # account root: "." or orgs/<organization id or bucket name>
-        # (cowork.factory.records_delete._store_folder).
+        # (cowork.factory.records_delete._store_folder); or a store whose
+        # folders an overlap check could not read, as its folder from the
+        # desktop's shared home (cowork.factory.other_stores._store_label).
         "store_folder",
         # A Factory ask whose stored deadline More time could not move
         # (cowork.factory.ask_routes.more_time).

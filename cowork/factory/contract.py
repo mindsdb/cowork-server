@@ -223,10 +223,11 @@ LibraryFolderRefusal = Literal[
     # worktree recorded. A folder named ``_cowork-factory``, or one inside it, counts for any store.
     "library_folder_worktrees_folder",
     # A Claude Code memory folder is the picked folder, sits inside it or holds it: the default or a project's
-    # own, of any project, or Claude Code's config folder, which holds each repository's own memory folder while
-    # none is stored. Claude Code writes any Markdown file there with no permission ask, so a listing would
-    # add those files as source pages every agent in the project reads. The memory folder's save refuses the same
-    # overlap from its side (``memory_folder_overlaps_library`` in cowork/factory/standards_contract.py).
+    # own, of any project in any store on this desktop, or Claude Code's config folder, which holds each
+    # repository's own memory folder while none is stored. Claude Code writes any Markdown file there with no
+    # permission ask, so a listing would add those files as source pages every agent in the project reads. The
+    # memory folder's save refuses the same overlap from its side (``memory_folder_overlaps_library`` in
+    # cowork/factory/standards_contract.py).
     "library_folder_memory_folder",
 ]
 
@@ -578,6 +579,22 @@ ORGS_FOLDER = "orgs"
 #: store's records marker removes a deleted engine agent's Code task under it.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 STORE_CODING_FOLDER = "coding"
+
+#: An account's stores, as desktop main lays them out, are the account root,
+#: which is the sidecar's ``COWORK_HOME``, and each folder in the root's
+#: ``ORGS_FOLDER``, quarantine buckets (``_unresolved-*``) included. Each
+#: store keeps its database under this name and its Code root in
+#: ``STORE_CODING_FOLDER``.
+STORE_DATABASE = "cowork.db"
+
+#: The folder in the desktop's shared home that holds the root of each account
+#: but the one that owns the shared home, ``accounts/<id>`` (``ACCOUNTS_DIR``
+#: in cowork's src/main/account-data.ts). Desktop main runs such an account's
+#: sidecar with ``COWORK_HOME`` set to its root and ``COWORK_SHARED_HOME`` to
+#: the shared home (``cowork.common.paths.shared_cowork_home``), and each root
+#: holds its own ``ORGS_FOLDER``. A Library folder's Save and Claude Code's
+#: memory folder read the stores there (``cowork.factory.other_stores``).
+ACCOUNTS_FOLDER = "accounts"
 
 #: The environment variable in which desktop main names, to every sidecar it
 #: spawns, the folder of the quarantine bucket its own process makes

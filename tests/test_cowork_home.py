@@ -565,6 +565,11 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # folder in its orgs folder, as desktop main lists them, so a Delete all's marker reaches a store that
         # is never served again. Each marker applies on that store's own database and Code root.
         ("cowork/factory/records_delete.py", "_apply_account_markers.root", "cowork_home()"),
+        # The desktop's shared home and this sidecar's account root, from which an overlap check lists every
+        # store on the desktop. COWORK_HOME stays at the account root for every organization's store
+        # (orgStoreEnv), so neither changes with the store this sidecar serves.
+        ("cowork/factory/other_stores.py", "_home", "shared_cowork_home() or cowork_home()"),
+        ("cowork/factory/other_stores.py", "_other_databases.roots", "cowork_home()"),
         # The dotenv and provider config must survive organization switches.
         ("cowork/server.py", "create_app.env_path", "cowork_home() / '.env'"),
         ("cowork/migrations.py", "_ENV_PATH", "cowork_home() / '.env'"),
