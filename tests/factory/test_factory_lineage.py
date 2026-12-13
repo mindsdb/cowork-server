@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "3c7a9e1d5b20"
+FACTORY_HEAD = "b2c94ae75fd1"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 

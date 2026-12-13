@@ -163,6 +163,13 @@ def _lifecycle(
     return result
 
 
+def _writer_opener():
+    """The sidecar starts a mail turn that later hooks end without a UserPromptSubmit."""
+    return or_(FactoryEventRow.source == "hook", and_(
+        FactoryEventRow.source == "sidecar", col(FactoryEventRow.data)["opened_by"].as_string() == "mail",
+    ))
+
+
 def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
     """The writer's current turn by its own hooks: the newest turn a prompt of
     its hooks opened in this launch, and ``state.turn_index`` before the first.
@@ -171,7 +178,7 @@ def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
     hooks (``tray_turns``)."""
     newest = db.exec(select(func.max(col(FactoryEventRow.data)["turn_index"].as_integer())).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
-        FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        FactoryEventRow.kind == "turn.started", _writer_opener(),
     )).one()
     return state.turn_index if newest is None else newest
 
@@ -196,7 +203,7 @@ def _prompt_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookSta
     index = col(FactoryEventRow.data)["turn_index"].as_integer()
     openers = select(index, func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.harness_session_id == hook.payload.session_id,
-        FactoryEventRow.seq > state.launch_seq, FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        FactoryEventRow.seq > state.launch_seq, FactoryEventRow.kind == "turn.started", _writer_opener(),
     )
     newest = db.exec(openers.where(FactoryEventRow.prompt_id == hook.payload.prompt_id).group_by(index).order_by(
         index.desc(),
@@ -222,7 +229,7 @@ def _opener_seq(*, db: Session, state: FactoryClaudeHookState, turn_index: int) 
     """The stream order of the newest prompt of the writer's own hooks that opened ``turn_index``."""
     return db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
-        FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        FactoryEventRow.kind == "turn.started", _writer_opener(),
         col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
     )).one() or state.launch_seq
 
@@ -373,7 +380,7 @@ def _store_in_transaction(
         if matched is not None:
             turn_index = matched
         current = not stale_turn
-    if current and tab is not None and payload.permission_mode is not None:
+    if current and tab is not None and payload.agent_id is None and payload.permission_mode is not None:
         tab.permission_mode = payload.permission_mode
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)

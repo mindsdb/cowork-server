@@ -20,7 +20,9 @@ from cowork.factory.contract import TRAY_RECENT_PROMPTS, TRAY_TYPED_MAX_CHARS
 from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRow
 
 #: The box a text send came from: Chat or the coordinator's panel.
-SendBox = Literal["chat_view", "dock"]
+SendBox = Literal["chat_view", "dock", "mail_delivery"]
+#: Mirrors the fixed manual delivery text in the desktop send queue.
+FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
 
 #: Where a text send stands. ``queued`` waits in desktop main's queue and
 #: keeps its text; ``written`` is typed and entered, and keeps only the
@@ -105,6 +107,8 @@ class SendRecordWrite(BaseModel):
     def _fields_match_the_state(self) -> Self:
         if (self.state == "queued") != (self.text is not None):
             raise ValueError("text comes with a queued write, and only with it")
+        if self.box == "mail_delivery" and self.state == "queued" and self.text != FACTORY_MAIL_DELIVERY_TEXT:
+            raise ValueError("manual mail delivery requires its fixed text")
         if (self.state == "removed") != (self.reason is not None):
             raise ValueError("a reason comes with a removed write, and only with it")
         if self.reason is not None and self.reason not in _REMOVED_REASONS:

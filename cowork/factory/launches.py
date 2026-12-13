@@ -148,8 +148,7 @@ def plugin_skills(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> list[
 
 
 def reinstall_mcp_shim_if_missing() -> None:
-    """Repair ``<cowork home>/bin/cowork-mcp`` when absent or unusable. The session's
-    ``mcp.json`` starts it, and this sidecar owns its interpreter."""
+    """Install or repair the MCP bridge and mail-wait shims with this sidecar's interpreter."""
     if sys.platform == "win32":
         # The engine starts the installed Python module directly on Windows.
         from cowork.factory.windows_mcp import check_listener

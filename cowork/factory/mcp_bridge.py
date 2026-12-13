@@ -133,7 +133,7 @@ class HttpRefusal(RelayError):
         self.status = status
 
 
-def _connect(*, factory: Path, deadline: float) -> socket.socket:
+def _connect(*, factory: Path, deadline: float, retry: bool = True) -> socket.socket:
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -151,7 +151,7 @@ def _connect(*, factory: Path, deadline: float) -> socket.socket:
         except OSError as error:
             peer.close()
             remaining = deadline - time.monotonic()
-            if error.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET} or remaining <= 0:
+            if not retry or error.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET} or remaining <= 0:
                 raise
             time.sleep(min(0.1, remaining))
         except BaseException:
@@ -161,6 +161,40 @@ def _connect(*, factory: Path, deadline: float) -> socket.socket:
 
 def _token(*, folder: Path, expected_digest: str | None) -> str:
     return scoped_token(json.loads(read_token_bytes(folder)), expected_digest)
+
+
+def mail_wait(argv: list[str]) -> int:
+    """The standalone cowork-mail shim. One Stop waits on the sidecar that owns this launch."""
+    if len(argv) != 2 or argv[0] != "wait" or not os.path.isabs(argv[1]):
+        return 0
+    folder = Path(argv[1])
+    connection = http.client.HTTPConnection("localhost")
+    connection.auto_open = False
+    try:
+        token = _token(folder=folder, expected_digest=None)
+        connection.sock = _connect(factory=folder.parent.parent, deadline=time.monotonic() + CONNECT_SECONDS, retry=False)
+        connection.sock.settimeout(86400)
+        connection.request("POST", "/mcp/mail-wait", body=b"{}", headers={
+            "Content-Type": "application/json", "X-Cowork-MCP-Token": token,
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            return 0
+        raw = response.read(4097)
+        if len(raw) > 4096 or response.length:
+            return 0
+        answer = json.loads(raw)
+        if not isinstance(answer, dict) or type(answer.get("exit_code")) is not int or answer["exit_code"] != 2:
+            return 0
+        line = answer.get("line")
+        if not isinstance(line, str) or not line or not line.isprintable():
+            return 0
+        sys.stderr.write(line + "\n")
+        return 2
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        return 0
+    finally:
+        connection.close()
 
 
 def _unix_transport(folder: Path, expected_digest: str | None, deadline: float):

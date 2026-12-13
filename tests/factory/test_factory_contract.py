@@ -310,7 +310,7 @@ def test_the_queue_s_tray_bodies():
 def test_the_send_record_literals_and_bodies():
     """The send record's literals and bodies desktop main writes and reads under these names."""
     records = send_record_contracts
-    assert get_args(records.SendBox) == ("chat_view", "dock")
+    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery")
     assert get_args(records.SendRecordState) == ("queued", "written", "tab_gone", "removed")
     assert get_args(records.SendRecordReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",

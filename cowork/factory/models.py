@@ -458,6 +458,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     ultracode: bool
     #: The effort a resume passes; NULL when the launch passed none.
     resume_effort: str | None = None
+    #: Whether this Claude launch made bypass available. NULL for older spawn receipts.
+    bypass_available: bool | None = None
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.

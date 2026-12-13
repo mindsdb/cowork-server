@@ -24,7 +24,8 @@ from cowork.factory.contract import (
 )
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryEventRow, FactorySendRecordRow
+from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
+from cowork.factory.notifier import notifier_for
 from cowork.factory.records import read_interventions
 from cowork.factory.records_delete import delete_agent_records, delete_all_records
 from cowork.factory.send_records import record_key
@@ -124,6 +125,39 @@ def test_a_queued_write_to_an_idle_writer_answers_to_type_and_keeps_the_text(*, 
     assert (stored.owner_user_id, stored.harness, stored.writer_state, stored.launch_seq) == (
         OWNER, "claude_code", "idle", writer,
     )
+
+
+def test_mail_delivery_accepts_only_the_fixed_text_and_returns_no_draft_when_removed(*, store, library_api, writer):
+    fixed = "Read your new messages with mail_read."
+    assert _put(client=library_api, body=_queued(text="sender's subject", box="mail_delivery")).status_code == 422
+    set_state(db_uri=store.db_uri, state="needs_you")
+    held = _put(client=library_api, body=_queued(text=fixed, box="mail_delivery"))
+    assert held.json()["delivered"] == "queued", held.text
+    removed = _put(client=library_api, body=_closed(state="removed", reason="removed_by_user", box="mail_delivery"))
+    assert removed.json()["record"]["text"] is None, removed.text
+
+
+def test_written_mail_delivery_clears_only_earlier_holds_and_refreshes_the_window(store, library_api, writer, monkeypatch):
+    def add_message(mail_id):
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.add(MailMessage(id=mail_id, user_id=OWNER, project_id=PROJECT, from_session="review",
+                               to_session=WRITER, kind="mail", subject="review", body="ready", created_at=datetime.now(UTC)))
+
+    add_message("before-click")
+    body = _queued(text="Read your new messages with mail_read.", box="mail_delivery")
+    assert _put(client=library_api, body=body).json()["delivered"] == "to_type"
+    add_message("after-click")
+    observed = []
+
+    def on_refresh():
+        with read_transaction(db_uri=store.db_uri) as db:
+            observed.append(db.get(FactorySessionRow, WRITER).projection["mail_holds"])
+            assert db.get(MailMessage, "before-click").read_at is None
+
+    monkeypatch.setattr(notifier_for(db_uri=store.db_uri), "publish_state_change", on_refresh)
+    answer = _put(client=library_api, body=_written(box="mail_delivery"))
+    assert answer.status_code == 200, answer.text
+    assert observed == [{"after-click": "no_wait"}]
 
 
 @pytest.mark.parametrize(("state", "reason"), [

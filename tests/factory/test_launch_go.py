@@ -809,11 +809,15 @@ async def test_the_clicked_mode_reaches_the_item_and_event_together(store):
     assert change.data["mode"] == {"old": "manual", "new": "auto"}
 
 
-async def test_mcp_repair_recovers_a_damaged_shim(store):
-    shim = store.home / "bin" / "cowork-mcp"
+@pytest.mark.parametrize("name", ["cowork-mcp", "cowork-mail"])
+async def test_repair_recovers_a_missing_or_damaged_shim(store, name):
+    shim = store.home / "bin" / name
     async with _client() as client:
         assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP)).status_code == 204
         packaged = shim.read_bytes()
+        shim.unlink()
+        assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP)).status_code == 204
+        assert shim.read_bytes() == packaged
         shim.write_text("damaged")
         shim.chmod(0o600)
         assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP)).status_code == 204

@@ -24,6 +24,7 @@ from cowork.factory.events import (
     STREAM_SOURCES,
     TRUST_STEP_REASON,
     HarnessPick,
+    MailWakeReason,
     SessionLaunchingData,
 )
 from cowork.factory.models import FactoryEventRow
@@ -123,6 +124,10 @@ class SessionRow(BaseModel):
     pick: HarnessPick
     harness_session_id: str | None = None
     conversation_count: int = 0
+    unread_mail: NonNegativeInt = 0
+    held_mail: NonNegativeInt = 0
+    mail_badge: MailWakeReason | None = None
+    woken_by: str | None = None
     #: The harness's current permission mode, from its start and its later changes.
     permission_mode: str | None = None
     #: Number of running tasks reported by the latest Claude Stop hook.
@@ -202,6 +207,10 @@ class BlockingAsk(BaseModel):
 
 class SessionProjection(SessionRow):
     """Internal bookkeeping persisted with the public row for subsequent events."""
+
+    # A new message gets its own blocked event even when the displayed reason stays the same.
+    mail_holds: dict[str, MailWakeReason] = Field(default_factory=dict)
+    mail_delivered_through: AwareDatetime | None = None
 
     # Sequence survives lossy redaction and truncation of an ask's ID.
     blocking_asks: dict[int, BlockingAsk] = Field(default_factory=dict)
@@ -369,6 +378,9 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         harness_session_id=previous.harness_session_id if previous else None,
         turn_index=previous.turn_index if stopped else None,
         launched_at=event.at, launch_seq=event.seq,
+        unread_mail=previous.unread_mail if previous else 0, held_mail=previous.held_mail if previous else 0,
+        mail_badge=previous.mail_badge if previous else None, mail_holds=previous.mail_holds if previous else {},
+        mail_delivered_through=previous.mail_delivered_through if previous else None,
         relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
         conversation_had_turn=previous.conversation_had_turn if previous else False,
         restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
@@ -640,6 +652,8 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         engine_id = None
         if row.harness in STREAM_SOURCES:
             engine_id = (row.engine_turn_id if row.turn_index == index else None) or data.get("engine_turn_id")
+        if data.get("opened_by") != "mail" and row.woken_by is not None:
+            row = row.model_copy(update={"woken_by": None})
         if not row.awaiting_relaunch_start:
             row = _conversation(row, event, first=True)
         row = row.model_copy(update={"turn_index": index, "engine_turn_id": engine_id, "conversation_had_turn": True,
@@ -900,6 +914,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         data.get("phantom") is True or data.get("restored") is True
     ):
         return _phantom(row, event)
+    if claude and source == "sidecar" and kind == "turn.started" and data.get("opened_by") == "mail":
+        return _turn(row, event) if row.state == "idle" else row
     if source != harness_source and not fallback:
         return row
     if fallback and row.seen_hook:

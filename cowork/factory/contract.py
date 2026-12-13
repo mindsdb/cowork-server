@@ -1113,6 +1113,8 @@ class HostedTabSpawned(BaseModel):
     extra_dirs: list[str]
     resume_effort: str | None
     permission_pick: PermissionModeFlag | None
+    #: The actual Claude launch can offer bypass even when its current mode is plan.
+    bypass_available: bool | None = Field(default=None, strict=True)
     #: The tab row keeps none of it. ``none`` names the agent's missing tools
     #: on its Agents row (``hosted_tabs.record_spawned``).
     cowork_tools: CoworkTools

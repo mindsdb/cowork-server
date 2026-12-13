@@ -422,6 +422,10 @@ def store_hook(*, hook: ReceivedHook) -> bool:
                           prompt_id=payload.turn_id)
         observations: list[events.FactoryEvent] = []
         if seen is None:
+            if payload.agent_id is None and payload.permission_mode is not None:
+                tab = db.get(FactoryHostedTab, launch.session_id)
+                if tab is not None and tab.launch_seq == launch.seq:
+                    tab.permission_mode = payload.permission_mode
             if new_conversation:
                 # A conversation this launch never saw, whose SessionStart never reached Cowork, as after a /new in
                 # a sidecar gap. Compaction keeps the conversation's id.

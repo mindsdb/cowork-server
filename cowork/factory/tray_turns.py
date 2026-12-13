@@ -582,6 +582,8 @@ class LaunchTurns:
         ).where(
             *launch_events(launch=self._launch), or_(
                 and_(col(FactoryEventRow.kind).in_((*_HOOK_TURN_KINDS, *_FAILURE_KINDS)), FactoryEventRow.source == "hook"),
+                and_(FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "sidecar",
+                     data["opened_by"].as_string() == "mail"),
                 and_(FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "sidecar", or_(
                     data["phantom"].as_boolean().is_(True), data["restored"].as_boolean().is_(True),
                 )),

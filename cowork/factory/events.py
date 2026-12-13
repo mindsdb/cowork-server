@@ -516,6 +516,13 @@ class MailSentData(EventData):
     to_session_id: str
 
 
+MailWakeReason = Literal["stopped", "loop_stopped", "permission_class", "no_wait"]
+
+
+class MailWakeBlockedData(MailSentData):
+    reason: MailWakeReason
+
+
 class MailReadData(EventData):
     mail_id: str
 
@@ -888,6 +895,11 @@ class MailSent(_Envelope):
     data: MailSentData
 
 
+class MailWakeBlocked(_Envelope):
+    kind: Literal["mail.wake_blocked"] = "mail.wake_blocked"
+    data: MailWakeBlockedData
+
+
 class MailRead(_Envelope):
     kind: Literal["mail.read"] = "mail.read"
     data: MailReadData
@@ -1009,6 +1021,7 @@ FactoryEvent = Annotated[
     | TraySendChanged
     | MailSent
     | MailRead
+    | MailWakeBlocked
     | MemoryProposed
     | MemoryDecision
     | ResumeCardWritten

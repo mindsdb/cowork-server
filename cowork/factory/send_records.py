@@ -30,6 +30,8 @@ from sqlalchemy import and_, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.events import PromptSpan, TurnStarted
+from cowork.factory.mail_wake import acknowledge_delivery
+from cowork.factory.notifier import notifier_for
 from cowork.factory.models import FactorySendRecordRow
 from cowork.factory.send_record_contracts import (
     QueuedSends,
@@ -202,6 +204,9 @@ def write_send_record(
             record.written_at = min(write.entered_at.astimezone(UTC), now)
             record.launch_seq = launch.seq
             _close(record=record, state="written", reason=None)
+            if record.box == "mail_delivery":
+                acknowledge_delivery(session=session, session_id=write.session_id, user_id=owner_user_id,
+                                     through=record.created_at)
             if write.send_now:
                 redirect_at = record.written_at
         else:
@@ -209,6 +214,8 @@ def write_send_record(
         session.add(record)
         session.flush()
         answered = _answer(record=record, delivered=delivered, reads=reads)
+    if write.state == "written" and write.box == "mail_delivery":
+        notifier_for(db_uri=db_uri).publish_state_change()
     if redirect_at is not None:
         count_send_now(db_uri=db_uri, session_id=write.session_id, at=redirect_at)
     return answered
@@ -270,6 +277,8 @@ def _close(
         record.text = None
     else:
         record.writer_state = None
+        if record.box == "mail_delivery":
+            record.text = None
 
 
 def _answer(
