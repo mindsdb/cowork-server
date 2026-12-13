@@ -207,6 +207,18 @@ class GitRunner:
         child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
         return child_environment
 
+    def open_ref_transaction(self, cwd: Path, *, git_dir: Path, unset: Collection[str]) -> subprocess.Popen[str]:
+        """Open the local Git protocol used to hold a prepared reference transaction."""
+        if _org_mode():
+            raise WorkspaceError("Local coding workspaces are not available on this deployment")
+        return subprocess.Popen(
+            ["git", *_platform_config_args(), "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}",
+             f"--git-dir={self._working_directory(git_dir)}", "update-ref", "--no-deref", "--stdin"],
+            cwd=self._working_directory(cwd), env=self._child_environment(environment={}, unset=unset),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
     def run(
         self,
         cwd: Path,

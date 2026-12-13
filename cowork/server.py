@@ -903,6 +903,7 @@ async def lifespan(app: FastAPI):
             from cowork.factory.claude_agent_view import record_sidecar_restart
             from cowork.factory.codex_trust import watch_codex_trust
             from cowork.factory.engine_events import recover_asks_on_start
+            from cowork.factory.environment import factory_owner_user_id
 
             from cowork.factory.measurement_writer import settle_pending_requests
             from cowork.factory.mindshub_reads import read_due_totals
@@ -916,7 +917,8 @@ async def lifespan(app: FastAPI):
             library_purge = asyncio.create_task(purge_trash_hourly(db_uri=factory_store))
             library_reminders = asyncio.create_task(watch_library_reminders(db_uri=factory_store))
             library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
-            pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
+            if factory_owner_user_id():
+                pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
             work_item_cleanup = asyncio.create_task(follow_pending_cleanup(db_uri=factory_store))
             await asyncio.to_thread(recover_asks_on_start, db_uri=factory_store)
             from cowork.factory.anton_events import register_anton_hooks, sweep_interrupted_anton_agents

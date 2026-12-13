@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import stat
-import subprocess
 import threading
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -401,11 +400,7 @@ class _UnsupportedHeadLock(Exception):
 @contextmanager
 def _ref_transaction(source: Path, admin: Path, command: str, *, commit: bool = False):
     # Closing stdin aborts an uncommitted transaction and releases Git's locks after a process exit.
-    env = GitRunner._child_environment(environment={}, unset=REPOSITORY_VARIABLES)
-    args = ["git", "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}", f"--git-dir={admin}",
-            "update-ref", "--no-deref", "--stdin"]
-    with subprocess.Popen(args, cwd=source, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace") as proc:
+    with GitRunner().open_ref_transaction(source, git_dir=admin, unset=REPOSITORY_VARIABLES) as proc:
         assert proc.stdin and proc.stdout and proc.stderr
         timer = threading.Timer(GIT_TIMEOUT_SECONDS, proc.kill)
         timer.start()
