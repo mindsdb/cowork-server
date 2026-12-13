@@ -1,6 +1,7 @@
 """Fix my PR starts only on an open PR, in the Project's repository, that the Project's GitHub account opened."""
 
 from contextlib import closing
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ from cowork.factory.handoffs import first_writer
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.snapshot import _shows_permission_line
 from cowork.factory.start_box import AgentProposal, ProposalRefused, _draft, propose_agent
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import PrFixNeedsStart, create_work_item, get_work_item
@@ -199,3 +201,11 @@ def test_a_coordinator_cant_propose_fix_my_pr(factory_home, factory_work_item_pr
                                               ("pr_fix", "review"), (None, "build")])
 def test_a_send_back_runs_the_kinds_first_writer_again(kind, writer):
     assert first_writer(kind) == writer
+
+
+@pytest.mark.parametrize(("kind", "shows"), [("pr_fix", True), ("small_fix", False), (None, False)])
+def test_a_coordinators_review_proposal_shows_its_permission_line_only_as_fix_my_prs_first_agent(kind, shows):
+    row = SimpleNamespace(kind="next_agent", work_item_id="item", project_id="project")
+    proposal = Proposal(flow_agent="review", work_item_id="item", work_kind=kind, start_line="Review it.",
+                        harness="claude_code", launch_mode="own_login", working_folder="", proposed_by_session_id="coord")
+    assert _shows_permission_line(row=row, proposal=proposal, handoff=None, open_handoffs=set()) is shows
