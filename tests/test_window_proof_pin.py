@@ -188,8 +188,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/asks/{ask_id}/answer", ("POST",)): "answer a Factory ask on the person's behalf",
     ("/api/v1/skills/{skill_id}/adapt", ("POST",)): (
-        "replace a Factory built-in skill with text the agent wrote, so the agent writes the instructions "
-        "Factory's agents load"
+        "replace a Factory built-in skill with text the agent wrote. Factory's skill-layer loader, a separate "
+        "change that is not in this code, is to load that text in place of the built-in, so the agent would "
+        "write the instructions Factory's agents load; nothing here loads it"
     ),
     ("/api/v1/skills/{skill_id}/keep-mine", ("POST",)): (
         "mark the person's version of a Factory skill as checked against the built-in's change, so the "
@@ -245,6 +246,16 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/sessions/{session_id}/submitted-input", ("POST",)): (
         "mark submitted text as keyboard input on the person's behalf"
+    ),
+    ("/api/v1/factory/standards/{kind}", ("PUT",)): (
+        "rewrite the standards every Factory agent loads at its start, in the person's name"
+    ),
+    ("/api/v1/factory/standards/{kind}", ("DELETE",)): "clear a standard every Factory agent loads at its start",
+    ("/api/v1/factory/memory-folder", ("PUT",)): (
+        "point Claude Code agents at another auto memory folder, whose notes they then load and write"
+    ),
+    ("/api/v1/factory/memory-folder", ("DELETE",)): (
+        "clear the default or a Project's Claude Code memory folder, which changes where those agents keep auto memory"
     ),
     ("/api/v1/factory/worktrees-folder", ("PUT",)): (
         "choose where agents in every Project create worktrees on the person's computer"
@@ -1014,8 +1025,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # every agent of the Project can write.
     # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
     # that a box took back a closed record's words, which drops them.
+    # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
     # Adapting a Factory skill, keeping the person's version and resetting it add three.
-    assert len(proof_routes) <= 224, (
+    assert len(proof_routes) <= 228, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

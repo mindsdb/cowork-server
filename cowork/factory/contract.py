@@ -141,6 +141,13 @@ class NotifierCursor(BaseModel):
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
 
+#: The most UTF-8 bytes of one guidance document an agent gets: each of the
+#: user's standards (``cowork.factory.standards``), whose save over it is
+#: refused, and each team guidance document a Code session reads
+#: (``cowork.coding.skill_runtime``). Mirrored in cowork's
+#: src/shared/factory-contract.ts as ``STANDARD_MAX_BYTES``.
+GUIDANCE_MAX_BYTES = 48_000
+
 #: Maximum direct entries across a project's page folders before its page watches stop.
 #: Mirrored in the desktop Library contract.
 LIBRARY_WATCH_ENTRY_LIMIT = 10_000
@@ -999,8 +1006,16 @@ class GoCheckAnswer(BaseModel):
     #: main then passes the agent's Codex recommendation flags.
     ask_first: bool = False
     start_line: str
-    #: ``memory.md``'s text, composed by the sidecar.
+    #: ``memory.md``'s text, composed by the sidecar: on Claude Code the agent's frame
+    #: (``cowork.factory.launch_frame.agent_frame``), then on both hosted harnesses the user's memory and the
+    #: standards the agent takes. A Codex engine session reads its frame, memory and standards into its
+    #: instructions when its runtime opens (``cowork.factory.launch_memory.engine_memory_instructions``), so its
+    #: answer's ``memory_md`` is empty.
     memory_md: str
+    #: The memory folder Claude Code takes for the launch's project: the project's own, else the user's
+    #: default, else None (``cowork.factory.standards.effective_memory_folder``). Always None on Codex, which
+    #: has no such setting.
+    auto_memory_directory: str | None
     #: The Project's extra folders, which desktop main passes as ``--add-dir``:
     #: checked again at the go, and none that is the agent's working folder or
     #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
@@ -1018,6 +1033,12 @@ class GoCheckAnswer(BaseModel):
     def _only_the_coordinator_has_no_work_item(self) -> Self:
         if (self.flow_agent == "coordinator") != (self.work_item_id is None):
             raise ValueError("the coordinator launches on no work item, and every other agent on one")
+        return self
+
+    @model_validator(mode="after")
+    def _only_claude_code_takes_a_memory_folder(self) -> Self:
+        if self.harness != "claude_code" and self.auto_memory_directory is not None:
+            raise ValueError("only Claude Code takes a memory folder")
         return self
 
 
@@ -1250,8 +1271,9 @@ class RelaunchRequest(BaseModel):
     shell_effort_override: ClaudeStartEffort | None = None
 
 
-class _RelaunchAnswerFields(BaseModel):
-    """The fields a relaunch answers on either hosted harness."""
+class RelaunchAnswerFields(BaseModel):
+    """The fields a relaunch answers on either hosted harness. The relaunch builds them once and passes them to
+    the harness's own answer."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -1273,6 +1295,8 @@ class _RelaunchAnswerFields(BaseModel):
     #: ``/branch`` is never empty.
     conversation_empty: bool
     memory_md: str
+    #: As ``GoCheckAnswer.auto_memory_directory``, read when the relaunch writes.
+    auto_memory_directory: str | None
     #: The Project's extra folders as the list stands now, as
     #: ``GoCheckAnswer.extra_folders`` carries them.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
@@ -1285,7 +1309,7 @@ class _RelaunchAnswerFields(BaseModel):
     sideload_locked: bool
 
 
-class ClaudeRelaunchAnswer(_RelaunchAnswerFields):
+class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     """A Claude Code agent's relaunch: ``claude --resume`` on its recorded
     session. It carries a Codex tab's fields too, always empty, so both
     answers name the same fields. Mirrored in cowork's
@@ -1320,7 +1344,7 @@ class ClaudeRelaunchAnswer(_RelaunchAnswerFields):
     pick_hint: None = None
 
 
-class CodexRelaunchAnswer(_RelaunchAnswerFields):
+class CodexRelaunchAnswer(RelaunchAnswerFields):
     """A Codex tab's relaunch: ``codex resume``, Codex's trust step again,
     or Start again's first start. It carries Claude Code's fields too, always
     empty, so both answers name the same fields. Mirrored in cowork's
@@ -1367,6 +1391,8 @@ class CodexRelaunchAnswer(_RelaunchAnswerFields):
     resume_model: None = None
     permission_pick: None = None
     permission_mode: None = None
+    #: Codex has no memory folder setting, as ``GoCheckAnswer.auto_memory_directory`` says.
+    auto_memory_directory: None = None
 
     @model_validator(mode="after")
     def _one_way_to_start(self) -> Self:

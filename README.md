@@ -44,6 +44,8 @@ In Factory, Cmd+K searches the signed-in desktop account’s work items by title
 
 The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
 
+Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. After sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
+
 ## Factory Library
 
 The local Factory sidecar stores Library reminder times in SQLite. It returns due pages unread at startup and while the app runs. The desktop can apply one action to selected pages and undo the changes together. Both operations require the window’s proof. Protected project pages stay in place when a selection moves to Trash. The desktop's editor saves a page's exact text as a new version with `POST /api/v1/factory/library/pages/{page_id}/versions`, which requires the window's proof. [The save route, its refusals and a save sent again](FACTORY.md#factory-library)
@@ -1234,6 +1236,20 @@ In MindsHub mode every person in an organization reads one skill store, so who e
 - `PUT /api/v1/skills/{skill_id}/me` takes `{"enabled": false}` to turn a skill off for the caller alone, and `true` to turn it back on. It works for any skill the caller sees and takes no edit rights. It works in every mode; on the desktop the one person is the nil UUID (`LOCAL_PERSON_ID`).
 - The caller's teams and permissions come from MindsHub (`GET /v1/me/teams/` and `GET /v1/entitlements/me/`), cached per caller credential for 60 seconds once MindsHub answers, and 15 seconds when it doesn't. So a team or a capability MindsHub takes away still counts for up to 60 seconds. While MindsHub throttles the caller (a 429), its last answer is served for up to 120 seconds after it gave it. An artifact save that adds a team reads the caller's teams from MindsHub at the save instead ([Who an artifact is shared with in MindsHub mode](#who-an-artifact-is-shared-with-in-mindshub-mode)).
 - While MindsHub can't list the caller's teams, they are in no team: they see their own skills, the ones shared with everyone and the ones naming them, never one shared only with a team. A change whose answer rests on what MindsHub couldn't be asked answers 503 with `{"code": "mindshub_unreachable", "message": ...}`, never a 403. A 4xx from MindsHub is a refusal, never "unreachable".
+
+### Your own version of a Factory built-in
+
+On the desktop, and wherever the skills store isn't partitioned, a person replaces a Factory built-in skill with their own version under its name. [cowork/skills_builtin/README.md](cowork/skills_builtin/README.md) describes what each version records. A route's `skill_id` is the name or its catalog entry, `cowork-factory:<name>`.
+
+- `POST /api/v1/skills/{skill_id}/adapt` declares `WindowProof`, takes `{"form": "thin"}` or `{"form": "copy"}` with the whole body as `declarative`, and returns the skill. It answers 404 for a name outside the Factory set and 409 "Your <name> already replaces the built-in. Reset it to adapt it again." when the store holds anything but the built-in as shipped. It answers 422 for a thin body whose first line isn't ``Follow `replaced/built-in.md`, with these changes:``, or that lists no change under it.
+- `POST /api/v1/skills/{skill_id}/keep-mine` declares `WindowProof`, records that the caller's version answers the built-in shipped now, and returns the skill. It answers 409 "This skill doesn't replace a built-in." for a skill that isn't such a version.
+- `POST /api/v1/skills/{skill_id}/reset` declares `WindowProof`, puts the packaged built-in back, and returns it. It answers the same 409 when the store holds no version of the name. `DELETE /api/v1/skills/{skill_id}` of a version runs Reset too.
+- `GET /api/v1/skills/{skill_id}/update` answers `diff` and `current`: a unified diff of `SKILL.md` from the text the version started from to the built-in shipped now, `null` when that text isn't kept, and the shipped `SKILL.md`. It answers the same 409.
+- `PUT /api/v1/skills/{skill_id}` of the built-in as shipped answers 409 "'<name>' is a Factory built-in skill. Adapt it in Skills, or save yours under another name.", whatever it changes. `PUT /api/v1/skills/{skill_id}/me` stays free. An edit of a thin version answers 422 for a body that drops its first line or lists no change, and writes nothing.
+- Adapt, Keep mine, Reset, the update view, and a `PUT` or `DELETE` of a Factory built-in's name answer 503 "Packaged skill is unavailable." when the server can't read the package, or can't tell whether the store's copy is the built-in as shipped.
+- Adapt, Keep mine, Reset and the update view answer 403 "Adapting a built-in skill isn't available here." where the skills store is partitioned, in an organization or a person's partition, since the built-in copy stays read-only there.
+
+A skill in `GET /api/v1/skills/` and in these routes' answers carries `adaptation` when it is the caller's version: its `form`, its `state` (`up_to_date`, `update_available` for a copy whose built-in changed, or `source_changed` for a thin version whose built-in changed), and `adaptedFrom` and `current` as `built-in@<fingerprint>`. `canAdapt` is true on the caller's copy of the built-in as shipped when they may change it, and that copy's `canEdit` and `capabilities.canDisable` are false, since an edit of it answers 409. Each field is left out where it doesn't apply.
 
 ### Always-on skills
 

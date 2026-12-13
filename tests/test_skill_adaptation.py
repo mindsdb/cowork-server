@@ -12,6 +12,7 @@ import errno
 import logging
 import os
 import shutil
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -22,14 +23,17 @@ from fastapi.testclient import TestClient
 import cowork.services.skills as skills_mod
 from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.structured_logging import EVENT_FIELDS
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.db.session import get_open_session
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
+from cowork.schemas.skills import SkillUpdateRequest
 from cowork.services.skill_adaptation import (
     ADAPT_UNAVAILABLE,
     ADAPTED_FORM,
     ADAPTED_FROM,
     NOT_ADAPTED,
+    THIN_CHANGES_MISSING,
     THIN_HEADER,
     THIN_HEADER_MISSING,
     AdaptationConflict,
@@ -39,10 +43,12 @@ from cowork.services.skill_adaptation import (
     adapt,
     adaptation_of,
     already_replaces,
+    builtin_edit_refusal,
     is_builtin_as_shipped,
     builtin_update,
     keep_mine,
     reset,
+    thin_body_refusal,
 )
 from cowork.services.skills import (
     BUILTIN_SKILLS_VERSION,
@@ -136,6 +142,14 @@ def starting_texts(service: SkillService, slug: str = SLUG) -> Path:
     return service.root.parent / "skill-bases" / slug
 
 
+def tree(root: Path) -> dict[str, bytes | None]:
+    """Every entry under ``root`` by relative path, with a file's bytes and None for a folder."""
+    return {
+        path.relative_to(root).as_posix(): None if path.is_dir() else path.read_bytes()
+        for path in sorted(root.rglob("*"))
+    }
+
+
 # ── the per-skill comparison ─────────────────────────────────────────────────
 
 
@@ -148,6 +162,9 @@ def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, 
         for slug in sorted(FACTORY_SKILL_SLUGS):
             adapt(service=service, slug=slug, form=form, body=body_for(slug, form))
 
+    # The release that ships the change raises the set's version too, as every release that
+    # changes a built-in does; no state reads it.
+    monkeypatch.setattr(skills_mod, "BUILTIN_SKILLS_VERSION", BUILTIN_SKILLS_VERSION + 1)
     ship_a_change(package, SLUG)
 
     states = {
@@ -331,16 +348,42 @@ def test_adapt_writes_the_package_frontmatter_the_body_and_the_two_keys(package,
     assert next(kept.iterdir()).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
 
 
-def test_a_thin_body_without_its_first_line_is_refused_and_writes_nothing(package, desktop):
+def test_a_thin_body_without_its_first_line_or_a_change_is_refused_and_writes_nothing(package, desktop):
     service = seeded()
     before = skill_md(service).read_bytes()
-    for body in ("Keep it short.", f"Intro.\n{THIN_HEADER}\n", f"{THIN_HEADER} and more\n", ""):
-        with pytest.raises(ThinHeaderMissing, match="starts with the line"):
+    for body in ("Keep it short.", f"Intro.\n{THIN_HEADER}\n", f"{THIN_HEADER} and more\n- Short.\n", ""):
+        with pytest.raises(ThinHeaderMissing, match=f"^{THIN_HEADER_MISSING}$"):
+            adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body)
+    for body in (THIN_HEADER, f"{THIN_HEADER}\n", f"\ufeff{THIN_HEADER}\r\n \r\n\t\n"):
+        with pytest.raises(ThinHeaderMissing, match=f"^{THIN_CHANGES_MISSING}$"):
             adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body)
     assert skill_md(service).read_bytes() == before
     assert not starting_texts(service).exists()
-    # Leading whitespace and a Windows line ending still begin with the line.
-    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=f"\n  {THIN_HEADER}\r\n- Short.\r\n")
+    # A byte order mark, leading whitespace, trailing spaces and a Windows line ending still
+    # begin with the line.
+    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=f"\ufeff\n  {THIN_HEADER} \t\r\n- Short.\r\n")
+
+
+THIN_BODIES = {
+    "plain": (f"{THIN_HEADER}\n- Short.\n", None),
+    "trailing-space": (f"{THIN_HEADER}  \n- Short.\n", None),
+    "carriage-return": (f"{THIN_HEADER}\r\n- Short.\r\n", None),
+    "byte-order-mark": (f"\ufeff{THIN_HEADER}\n- Short.\n", None),
+    "all-three": (f"\ufeff\n {THIN_HEADER} \r\n\n- Short.\n", None),
+    "header-only": (f"{THIN_HEADER}\n", THIN_CHANGES_MISSING),
+    "header-no-newline": (THIN_HEADER, THIN_CHANGES_MISSING),
+    "header-then-blank-lines": (f"{THIN_HEADER}\r\n  \r\n\t\n", THIN_CHANGES_MISSING),
+    "byte-order-mark-header-only": (f"\ufeff{THIN_HEADER} \r\n", THIN_CHANGES_MISSING),
+    "no-header": ("- Short.\n", THIN_HEADER_MISSING),
+    "header-with-more": (f"{THIN_HEADER} now\n- Short.\n", THIN_HEADER_MISSING),
+    "header-second": (f"Intro.\n{THIN_HEADER}\n- Short.\n", THIN_HEADER_MISSING),
+}
+
+
+@pytest.mark.parametrize("case", list(THIN_BODIES))
+def test_the_thin_check_reads_the_first_line_and_wants_a_change(case):
+    body, refusal = THIN_BODIES[case]
+    assert thin_body_refusal(body) == refusal
 
 
 def test_adapt_refuses_a_name_already_replaced_and_a_name_outside_the_factory_set(package, desktop):
@@ -375,15 +418,50 @@ def test_adapt_refuses_a_folder_it_cant_read_as_the_packaged_copy(package, deskt
 
 
 def test_adapt_into_a_folder_made_since_it_looked_is_refused(package, desktop, monkeypatch):
-    """A folder another request creates between the check and the write."""
+    """A folder another request creates between the check and the write. The starting texts
+    stay exactly as they were: the new one goes again, and an older one is never pruned."""
     import cowork.services.skill_adaptation as adaptation_mod
 
     service = seeded()
     before = skill_md(service).read_bytes()
+    # A starting text kept from before, as a Reset whose last step failed leaves it.
+    older = starting_texts(service) / ("0" * 64 + ".md")
+    older.parent.mkdir(parents=True)
+    older.write_text("An earlier release's text.\n", encoding="utf-8")
+    texts = tree(service.root.parent / "skill-bases")
     monkeypatch.setattr(adaptation_mod.os.path, "lexists", lambda path: False)
     with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
         adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     assert skill_md(service).read_bytes() == before
+    assert tree(service.root.parent / "skill-bases") == texts
+
+
+@pytest.mark.parametrize("leftover", ["empty", "write-temp"])
+def test_adapt_over_a_folder_a_crashed_create_left_adapts_as_if_it_were_absent(package, desktop, leftover):
+    """A create that stops before its rename leaves the folder and at most its temp file,
+    with no SKILL.md. Adapt discards it, as the store discards such a folder."""
+    service = seeded()
+    shutil.rmtree(service.root / SLUG)
+    (service.root / SLUG).mkdir()
+    if leftover == "write-temp":
+        (service.root / SLUG / ".SKILL.md.k2j3q9.tmp").write_text("---\nname: kick", encoding="utf-8")
+
+    adapted = adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+
+    assert sorted(path.name for path in (service.root / SLUG).iterdir()) == ["SKILL.md"]
+    assert adaptation_of(service, adapted).state == AdaptationState.UP_TO_DATE
+
+
+def test_adapt_keeps_a_folder_that_holds_a_persons_files_but_no_skill(package, desktop):
+    """Both ways: a folder with no SKILL.md that holds anything but a write's temp file is
+    someone's, so Adapt refuses it and leaves it as it is."""
+    service = seeded()
+    shutil.rmtree(service.root / SLUG)
+    (service.root / SLUG).mkdir()
+    (service.root / SLUG / "notes.md").write_text("Mine.\n", encoding="utf-8")
+    with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
+        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert sorted(path.name for path in (service.root / SLUG).iterdir()) == ["notes.md"]
 
 
 def test_every_change_refuses_a_name_the_managed_folder_holds(package, desktop, managed_dir):
@@ -456,6 +534,32 @@ def test_keep_mine_and_the_update_view_refuse_a_skill_that_replaces_no_built_in(
         keep_mine(service=service, slug="pdf")
 
 
+def test_a_keep_mine_whose_write_fails_keeps_the_text_the_update_view_diffs(package, desktop, monkeypatch):
+    """The new starting text is written first and the older one dropped only after the
+    skill is written, so a failed write leaves Review its diff."""
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    started = source_of(package).removeprefix("built-in@") + ".md"
+    ship_a_change(package, SLUG)
+    before = skill_md(service).read_bytes()
+    real = SkillService._write
+    failed: list[bool] = []
+
+    def fails_once(self, *args, **kwargs):
+        if not failed:
+            failed.append(True)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(SkillService, "_write", fails_once)
+    with pytest.raises(OSError):
+        keep_mine(service=service, slug=SLUG)
+
+    assert failed and skill_md(service).read_bytes() == before
+    assert [path.name for path in starting_texts(service).iterdir()] == [started]
+    assert "+A step the next release adds.\n" in builtin_update(service=service, slug=SLUG).diff
+
+
 # ── the update view ──────────────────────────────────────────────────────────
 
 
@@ -482,6 +586,23 @@ def test_the_update_view_diffs_the_starting_text_against_the_built_in_shipped_no
 
     shutil.rmtree(starting_texts(service))
     assert builtin_update(service=service, slug=SLUG).model_dump() == {"diff": None, "current": new}
+
+
+def test_the_update_view_ends_the_last_line_of_a_text_with_no_final_newline(package, desktop):
+    """A starting text whose last line has no newline never runs into the diff's next line."""
+    path = package / SLUG / "SKILL.md"
+    path.write_bytes(path.read_bytes().rstrip(b"\n"))
+    skills_mod._packaged_factory_skill.cache_clear()
+    last = path.read_text(encoding="utf-8").rsplit("\n", 1)[1]
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert builtin_update(service=service, slug=SLUG).diff == ""
+    ship_a_change(package, SLUG)
+
+    diff = builtin_update(service=service, slug=SLUG).diff
+
+    assert f" {last}\n+A step the next release adds.\n" in diff
+    assert all(line[:1] in (" ", "+", "-", "@") for line in diff.splitlines(keepends=True)), diff
 
 
 def test_the_update_view_has_no_diff_without_a_recorded_source(package, desktop):
@@ -586,6 +707,28 @@ def test_reset_with_no_starting_text_kept_still_puts_the_package_back(package, d
     assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
 
 
+def test_a_reset_whose_restore_fails_keeps_the_starting_text(package, desktop, monkeypatch):
+    """Reset puts the package back first and drops the starting text after, so a failed
+    restore leaves the version and its text as they were."""
+    import cowork.services.skill_adaptation as adaptation_mod
+
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    texts = tree(starting_texts(service))
+    adapted = skill_md(service).read_bytes()
+
+    def unwritable(**kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(adaptation_mod, "_restore_package", unwritable)
+    with pytest.raises(OSError):
+        reset(service=service, slug=SLUG)
+
+    assert texts and tree(starting_texts(service)) == texts
+    assert skill_md(service).read_bytes() == adapted
+    assert builtin_update(service=service, slug=SLUG).diff == ""
+
+
 # ── seeding ──────────────────────────────────────────────────────────────────
 
 
@@ -608,6 +751,52 @@ def test_seeding_a_new_version_leaves_an_adapted_skill_as_it_is(package, desktop
 
     assert skill_md(service, "debug").read_bytes() == (package / "debug" / "SKILL.md").read_bytes()
     assert skill_md(service).read_bytes() == adapted
+
+
+def test_a_copy_a_failed_refresh_left_at_an_earlier_release_is_still_the_built_in(api, package, monkeypatch):
+    """The next release changes kickoff-ticket's frontmatter and text, and seeding's refresh
+    of the unedited copy fails, so the store keeps the text an earlier release shipped. That
+    copy is the built-in as shipped: no adaptation, Adapt offered, and Adapt writes the
+    package shipped now."""
+    service = seeded()
+    earlier = skill_md(service).read_bytes()
+    shipped_md = package / SLUG / "SKILL.md"
+    text = shipped_md.read_text(encoding="utf-8")
+    shipped_md.write_text(
+        text.replace("\ndescription: ", "\ndescription: Newer. ", 1) + "\nA step the next release adds.\n",
+        encoding="utf-8",
+    )
+    skills_mod._packaged_factory_skill.cache_clear()
+    real = skills_mod.dir_atomic_write
+    failed: list[str] = []
+
+    def fails_once(folder, name, **kwargs):
+        if not failed:
+            failed.append(name)
+            raise OSError(errno.EIO, "Input/output error")
+        return real(folder, name, **kwargs)
+
+    monkeypatch.setattr(skills_mod, "dir_atomic_write", fails_once)
+    service._copy_builtin_skills(seeded_version=BUILTIN_SKILLS_VERSION)
+    assert failed == ["SKILL.md"] and skill_md(service).read_bytes() == earlier
+
+    stale = service.get_skill(SLUG)
+    assert not service.is_packaged_skill(stale)
+    assert is_builtin_as_shipped(service, stale)
+    assert adaptation_of(service, stale) is None
+    listed = _listed(api)[SLUG]
+    assert listed["canAdapt"] is True and "adaptation" not in listed
+    refused = api.put(f"{SKILLS}/{SLUG}", json={"declarative": "My own steps."}, headers=WINDOW)
+    assert (refused.status_code, refused.json()["detail"]) == (409, builtin_edit_refusal(SLUG))
+
+    adapted = api.post(f"{SKILLS}/{SLUG}/adapt", json={"form": "copy", "declarative": "Mine."}, headers=WINDOW)
+
+    assert adapted.status_code == 200, adapted.text
+    frontmatter, _ = frontmatter_and_body(skill_md(service))
+    assert frontmatter["description"].startswith("Newer. ")
+    assert frontmatter["description"] == frontmatter_and_body(shipped_md)[0]["description"]
+    assert frontmatter["metadata"][ADAPTED_FROM] == source_of(package)
+    assert adapted.json()["adaptation"]["state"] == "up_to_date"
 
 
 # ── routes ───────────────────────────────────────────────────────────────────
@@ -641,7 +830,13 @@ def test_the_routes_adapt_compare_keep_and_reset(api, package):
     seeded()
     listed = _listed(api)
     assert listed[SLUG]["canAdapt"] is True and "adaptation" not in listed[SLUG]
+    # The built-in as shipped takes no edit (PUT answers 409), so the listing offers none:
+    # the person adapts it, deletes it, or turns it off for themselves.
+    capabilities = listed[SLUG]["capabilities"]
+    assert (listed[SLUG]["canEdit"], capabilities["canEdit"], capabilities["canDisable"]) == (False, False, False)
+    assert capabilities["canDelete"] is True
     assert "canAdapt" not in listed["pdf"] and "adaptation" not in listed["pdf"]
+    assert listed["pdf"]["canEdit"] is True and listed["pdf"]["capabilities"]["canDisable"] is True
     thin = body_for(SLUG, AdaptedForm.THIN)
 
     adapted = api.post(f"{SKILLS}/cowork-factory:{SLUG}/adapt", json={"form": "thin", "declarative": thin}, headers=WINDOW)
@@ -651,7 +846,7 @@ def test_the_routes_adapt_compare_keep_and_reset(api, package):
     current = source_of(package)
     assert answer["adaptation"] == {"form": "thin", "state": "up_to_date", "adaptedFrom": current, "current": current}
     assert (answer["id"], answer["declarative"], answer["isBuiltin"]) == (SLUG, thin, False)
-    assert "canAdapt" not in answer
+    assert "canAdapt" not in answer and answer["canEdit"] is True
     listed = _listed(api)
     assert listed[SLUG]["adaptation"]["state"] == "up_to_date" and "canAdapt" not in listed[SLUG]
     catalog = listed[f"cowork-factory:{SLUG}"]
@@ -713,12 +908,46 @@ def test_the_listing_leaves_out_an_adaptation_it_cant_read(api, package, monkeyp
     monkeypatch.setattr(SkillService, "_matches_factory_files", unreadable)
     with caplog.at_level(logging.WARNING):
         listed = _listed(api)
-    assert "adaptation" not in listed[SLUG]
+    assert "adaptation" not in listed[SLUG] and "canAdapt" not in listed[SLUG]
     records = [
         record for record in caplog.records
         if record.name == "cowork.api.v1.endpoints.skills" and record.levelno == logging.WARNING
     ]
-    assert records and records[0].getMessage() == "Could not read a Factory skill's adaptation"
+    assert {record.getMessage() for record in records} == {"Could not read a Factory skill's adaptation"}
+    # One line per skill, naming it in a field the JSON formatter keeps.
+    per_skill = Counter(record.skill for record in records)
+    assert per_skill[SLUG] == 1 and set(per_skill) == set(FACTORY_SKILL_SLUGS) and set(per_skill.values()) == {1}
+    assert "skill" in EVENT_FIELDS
+
+
+def test_the_listing_reads_each_factory_skill_against_the_package_once(api, package, monkeypatch):
+    """Each listed skill's adaptation and Adapt offer come from one read: one comparison
+    with the built-in as shipped and at most one fingerprint of its package."""
+    import cowork.services.skill_adaptation as adaptation_mod
+
+    service = seeded()
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    service.update_skill("debug", enabled=False)
+    hashed: Counter[str] = Counter()
+    compared: Counter[str] = Counter()
+    real_fingerprint = adaptation_mod.builtin_fingerprint
+    real_as_shipped = adaptation_mod.is_builtin_as_shipped
+
+    def fingerprint(folder):
+        hashed[folder.name] += 1
+        return real_fingerprint(folder)
+
+    def as_shipped(service, skill):
+        compared[skill.name] += 1
+        return real_as_shipped(service, skill)
+
+    monkeypatch.setattr(adaptation_mod, "builtin_fingerprint", fingerprint)
+    monkeypatch.setattr(adaptation_mod, "is_builtin_as_shipped", as_shipped)
+    listed = _listed(api)
+
+    assert listed[SLUG]["adaptation"]["state"] == "up_to_date" and listed["debug"]["canAdapt"] is True
+    assert hashed == Counter({SLUG: 1})
+    assert compared[SLUG] == compared["debug"] == 1 and set(compared.values()) == {1}
 
 
 def test_deleting_an_adapted_skill_puts_the_built_in_back(api, package):
@@ -758,9 +987,139 @@ def test_delete_never_picks_removal_on_a_read_it_couldnt_make(api, package, monk
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(SkillService, "_matches_factory_files", unreadable)
-    with pytest.raises(OSError):
-        api.delete(f"{SKILLS}/{SLUG}", headers=WINDOW)
+    answer = api.delete(f"{SKILLS}/{SLUG}", headers=WINDOW)
+    assert (answer.status_code, answer.json()["detail"]) == (503, "Packaged skill is unavailable.")
     assert skill_md(service).read_bytes() == before
+
+
+# ── edits through PUT ────────────────────────────────────────────────────────
+
+
+AS_SHIPPED_EDITS = {
+    "text": {"declarative": "My own steps."},
+    "description": {"description": "My own description."},
+    "name": {"name": "My kickoff"},
+    "label": {"label": "my-kickoff"},
+    "turned-off": {"enabled": False},
+    "projects": {"projects": ["auth"]},
+}
+
+
+@pytest.mark.parametrize("edit", list(AS_SHIPPED_EDITS))
+@pytest.mark.parametrize("slug", [SLUG, "debug"])
+def test_an_edit_of_a_factory_built_in_as_shipped_is_refused(api, package, slug, edit):
+    """Any change to the built-in as shipped would make a copy Adapt never recorded, so it
+    answers 409 and writes nothing. The person's own switch stays theirs."""
+    service = seeded()
+    before = tree(service.root)
+
+    refused = api.put(f"{SKILLS}/{slug}", json=AS_SHIPPED_EDITS[edit], headers=WINDOW)
+
+    assert (refused.status_code, refused.json()["detail"]) == (409, builtin_edit_refusal(slug))
+    assert tree(service.root) == before
+    off_for_me = api.put(f"{SKILLS}/{slug}/me", json={"enabled": False}, headers=WINDOW)
+    assert off_for_me.status_code == 200, off_for_me.text
+    assert off_for_me.json()["enabledForMe"] is False and tree(service.root) == before
+
+
+def test_an_edit_of_a_built_in_turned_off_is_refused_too(api, package):
+    """A built-in whose only change is the person's own settings is still the built-in."""
+    service = seeded()
+    service.update_skill(SLUG, enabled=False)
+    before = skill_md(service).read_bytes()
+    refused = api.put(f"{SKILLS}/{SLUG}", json={"enabled": True}, headers=WINDOW)
+    assert (refused.status_code, refused.json()["detail"]) == (409, builtin_edit_refusal(SLUG))
+    assert skill_md(service).read_bytes() == before
+
+
+def _thin_version(service: SkillService) -> None:
+    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body_for(SLUG, AdaptedForm.THIN))
+
+
+def _adapted_copy(service: SkillService) -> None:
+    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body=body_for(SLUG, AdaptedForm.COPY))
+
+
+def _edited_before_adapt(service: SkillService) -> None:
+    service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
+
+
+def _own_skill(service: SkillService) -> None:
+    service.create_skill("my-notes", "Notes.")
+
+
+FREE_EDITS = {
+    "thin-version-keeping-its-line": (SLUG, _thin_version, f"{THIN_HEADER}\n\n- Keep it to half a page.\n"),
+    "adapted-copy": (SLUG, _adapted_copy, "My copy, edited."),
+    "copy-edited-before-adapt": (SLUG, _edited_before_adapt, "Edited again."),
+    "non-factory-built-in": ("pdf", None, "My own PDF steps."),
+    "own-skill": ("my-notes", _own_skill, "More notes."),
+}
+
+
+@pytest.mark.parametrize("case", list(FREE_EDITS))
+def test_an_edit_of_anything_but_the_built_in_as_shipped_stays_free(api, package, case):
+    slug, setup, body = FREE_EDITS[case]
+    service = seeded()
+    if setup is not None:
+        setup(service)
+
+    edited = api.put(f"{SKILLS}/{slug}", json={"declarative": body}, headers=WINDOW)
+
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["declarative"] == body
+    assert frontmatter_and_body(skill_md(service, slug))[1] == body
+    turned_off = api.put(f"{SKILLS}/{slug}", json={"enabled": False}, headers=WINDOW)
+    assert turned_off.status_code == 200, turned_off.text
+    assert turned_off.json()["enabled"] is False
+
+
+def test_an_edit_of_a_thin_version_keeps_its_first_line_and_a_change(api, package):
+    service = seeded()
+    _thin_version(service)
+    before = skill_md(service).read_bytes()
+    for body, refusal in (
+        ("Just my own steps now.\n", THIN_HEADER_MISSING),
+        (f"Intro.\n{THIN_HEADER}\n- Short.\n", THIN_HEADER_MISSING),
+        (f"{THIN_HEADER}\n", THIN_CHANGES_MISSING),
+    ):
+        refused = api.put(f"{SKILLS}/{SLUG}", json={"declarative": body}, headers=WINDOW)
+        assert (refused.status_code, refused.json()["detail"]) == (422, refusal)
+        assert skill_md(service).read_bytes() == before
+
+    kept = f"\ufeff{THIN_HEADER} \r\n- Keep it to half a page.\r\n"
+    edited = api.put(f"{SKILLS}/{SLUG}", json={"declarative": kept}, headers=WINDOW)
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["adaptation"]["form"] == "thin"
+    # A change that leaves the body alone has nothing to check.
+    assert api.put(f"{SKILLS}/{SLUG}", json={"description": "Mine."}, headers=WINDOW).status_code == 200
+
+
+def test_adapting_a_catalog_entry_outside_the_factory_set_answers_404_and_writes_nothing(api, package):
+    service = seeded()
+    before = tree(service.root)
+    answer = api.post(
+        f"{SKILLS}/cowork-factory:pdf/adapt", json={"form": "copy", "declarative": "Mine."}, headers=WINDOW,
+    )
+    assert answer.status_code == 404, answer.text
+    assert tree(service.root) == before
+    assert not (service.root.parent / "skill-bases").exists()
+
+
+def test_reset_of_a_version_adapted_while_off_turns_the_built_in_on_again(api, package):
+    """Adapt carries the person's off over to their version; Reset puts the package's bytes
+    back, so the built-in is on again, as it shipped."""
+    service = seeded()
+    service.update_skill(SLUG, enabled=False)
+    adapted = api.post(f"{SKILLS}/{SLUG}/adapt", json={"form": "copy", "declarative": "Mine."}, headers=WINDOW)
+    assert adapted.status_code == 200, adapted.text
+    assert adapted.json()["enabled"] is False
+
+    restored = api.post(f"{SKILLS}/{SLUG}/reset", headers=WINDOW)
+
+    assert restored.status_code == 200, restored.text
+    assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
+    assert restored.json()["enabled"] is True
 
 
 def _adapted_first(service: SkillService) -> None:
@@ -873,6 +1232,16 @@ def test_where_skills_are_left_shared_a_person_cant_adapt_the_operators_copy(
             listed = skills_ep._list_skills(ScopedSession(raw, scope), principal=None, viewer=None)["skills"]
             assert {skill["id"]: skill.get("canAdapt", False) for skill in listed}[SLUG] is may
         packaged = skill_md(service).read_bytes()
+        # An edit: the person may change nothing there, which answers first; the operator
+        # view gets the built-in's own refusal.
+        for scope, answer in ((person, (403, SHARED_SKILL_REFUSAL)), (LOCAL_SCOPE, (409, builtin_edit_refusal(SLUG)))):
+            with pytest.raises(HTTPException) as edit:
+                skills_ep._update_skill(
+                    ScopedSession(raw, scope), skill_id=SLUG, body=SkillUpdateRequest(instructions="Mine."),
+                    principal=None, viewer=None,
+                )
+            assert (edit.value.status_code, edit.value.detail) == answer
+        assert skill_md(service).read_bytes() == packaged
         refused(lambda service, slug: adapt(service=service, slug=slug, form=AdaptedForm.COPY, body="Mine."))
         assert skill_md(service).read_bytes() == packaged
         assert not os.path.exists(service.root.parent / "skill-bases")

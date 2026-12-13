@@ -132,6 +132,17 @@ class SkillAdaptationView(CamelResponse):
     current: str
 
 
+class BuiltinUpdate(CamelResponse):
+    """GET /skills/{slug}/update: what changed in the Factory built-in since
+    the caller's version started from it (skill_adaptation.builtin_update).
+    ``diff`` is a unified diff of SKILL.md from the kept starting text to the
+    package shipped now, or None when no starting text is kept for the
+    version's ``adapted_from``; ``current`` is the shipped SKILL.md text."""
+
+    diff: str | None
+    current: str
+
+
 class SkillEnabledForMeRequest(CamelRequest):
     """PUT /skills/{slug}/me: the caller's own on/off for one skill they
     see. Off leaves it out of their turns only; on is the default."""

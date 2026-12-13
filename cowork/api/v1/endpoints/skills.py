@@ -21,8 +21,9 @@ from cowork.models.skill import Skill, is_factory_skill
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.schemas.skills import (
+    AdaptedForm,
+    BuiltinUpdate,
     SkillAccessView,
-    SkillAdaptationView,
     SkillAdaptRequest,
     SkillSection,
     SkillCreateRequest,
@@ -41,15 +42,19 @@ from cowork.services.shared_resources import (
 )
 from cowork.services.skill_adaptation import (
     ADAPT_UNAVAILABLE,
+    ADAPTED_FORM,
     AdaptationConflict,
-    BuiltinUpdate,
+    AdaptationRead,
     ThinHeaderMissing,
     adapt,
     adaptation_of,
+    builtin_edit_refusal,
     builtin_update,
     is_builtin_as_shipped,
     keep_mine,
+    read_adaptation,
     reset,
+    thin_body_refusal,
 )
 from cowork.services.skills import (
     FACTORY_CATALOG_PREFIX,
@@ -253,9 +258,14 @@ def _skill_response(
         shared = shared or theirs
     adaptation = None
     adaptable = False
+    # A Factory built-in as shipped takes no edit (_refuse_factory_skill_edit): the
+    # person adapts it, deletes it or turns it off for themselves (PUT /{skill_id}/me).
+    can_edit = can_change
     if visible.origin is SkillOrigin.OWN and not _builtins_immutable(access.session.scope):
-        adaptation = _adaptation_view(service, skill)
-        adaptable = can_change and _can_adapt(service, skill)
+        read = _read_adaptation(service, skill)
+        adaptation = read.adaptation
+        adaptable = can_change and read.as_shipped
+        can_edit = can_change and not read.as_shipped
     audience = _org_access_fields(visible, viewer=viewer, rule=rule)
     return SkillResponse(
         id=visible.catalog_id,
@@ -279,9 +289,9 @@ def _skill_response(
         factory_only=visible.origin is SkillOrigin.PACKAGED or is_factory_skill(skill.metadata),
         shared=shared,
         capabilities=SkillCapabilities(
-            can_edit=can_change,
+            can_edit=can_edit,
             can_delete=can_change,
-            can_disable=can_change,
+            can_disable=can_edit,
             # Only the caller's own skill, where sharing is available, and
             # never a packaged built-in's copy. A share check may still
             # refuse it, saying why, when the caller submits.
@@ -300,7 +310,7 @@ def _skill_response(
                 )
             ),
         ),
-        can_edit=can_change,
+        can_edit=can_edit,
         access=audience.access,
         section=audience.section,
         owner=audience.owner,
@@ -309,29 +319,20 @@ def _skill_response(
     )
 
 
-def _adaptation_view(service: SkillService, skill: Skill) -> SkillAdaptationView | None:
-    """``skill``'s adaptation as a response names it (skill_adaptation.adaptation_of). A
-    package or store that can't be read leaves it out and is logged, so one unreadable file
-    never fails the listing, as list_visible_skills does for a packaged Factory skill. A
-    change re-reads it strictly."""
-    try:
-        adaptation = adaptation_of(service, skill)
-    except OSError as exc:
-        logger.warning("Could not read a Factory skill's adaptation", extra={"error_type": type(exc).__name__})
-        return None
-    return None if adaptation is None else SkillAdaptationView.model_validate(adaptation, from_attributes=True)
-
-
-def _can_adapt(service: SkillService, skill: Skill) -> bool:
-    """Whether the caller can adapt ``skill``: the Factory built-in as shipped, apart from
-    the caller's own settings (skill_adaptation.is_builtin_as_shipped).
-    A package or store that can't be read offers no Adapt and is logged; Adapt itself re-reads
+def _read_adaptation(service: SkillService, skill: Skill) -> AdaptationRead:
+    """What a response's ``adaptation`` and ``canAdapt`` are built from, in one read
+    (skill_adaptation.read_adaptation). A package or store that can't be read reads as
+    neither adapted nor adaptable and logs one warning, so one unreadable file never fails
+    the listing, as list_visible_skills does for a packaged Factory skill. A change re-reads
     it strictly."""
     try:
-        return is_builtin_as_shipped(service, skill)
+        return read_adaptation(service, skill)
     except OSError as exc:
-        logger.warning("Could not read whether a Factory skill can be adapted", extra={"error_type": type(exc).__name__})
-        return False
+        logger.warning(
+            "Could not read a Factory skill's adaptation",
+            extra={"skill": skill.name, "error_type": type(exc).__name__},
+        )
+        return AdaptationRead(as_shipped=False, adaptation=None)
 
 
 def _visible_to_others(
@@ -888,6 +889,7 @@ def _update_skill(
                         attribution.created_by_id,
                         detail="Only the skill creator or an organization admin can edit this skill",
                     )
+                _refuse_factory_skill_edit(service, current, instructions=body.instructions)
                 original_skill_bytes = (
                     service._skill_dir(current.name) / "SKILL.md"
                 ).read_bytes()
@@ -991,6 +993,29 @@ def _update_skill(
     return _skill_response(
         service.as_own(skill), access=access, service=service
     ).model_dump(by_alias=True)
+
+
+def _refuse_factory_skill_edit(service: SkillService, current: Skill, *, instructions: str | None) -> None:
+    """The edit refusals a Factory built-in's name adds, judged on the copy the mutation
+    lock covers, before anything is written.
+
+    The built-in as shipped (skill_adaptation.is_builtin_as_shipped) takes no change at
+    all, its text, settings and name included, so an edit never makes a copy that Adapt
+    didn't record: 409, and the person adapts it or saves theirs under another name. Its
+    per-person switch (PUT /{skill_id}/me) is another route and stays free. A thin
+    version's new body must keep its first line and list a change
+    (skill_adaptation.thin_body_refusal): 422. Where builtins are immutable, the route has
+    refused every change to a built-in's name before this runs."""
+    # A person who may not change the skill at all gets that refusal, not Adapt's.
+    service._refuse_unless_changeable(current)
+    with _adaptation_refusals():
+        as_shipped = is_builtin_as_shipped(service, current)
+    if as_shipped:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=builtin_edit_refusal(current.name))
+    if instructions is not None and current.metadata.get(ADAPTED_FORM) == AdaptedForm.THIN:
+        refusal = thin_body_refusal(instructions)
+        if refusal is not None:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=refusal)
 
 
 def _set_enabled_for_me_or_log(scoped: ScopedSession, slug: str, enabled: bool) -> None:
@@ -1108,10 +1133,11 @@ def _delete_skill(
                         service.restore_staged_delete(skill.name, staged)
                         raise
                     service.finalize_staged_delete(staged)
-        elif adaptation_of(service, skill) is not None:
+        elif _replaces_a_builtin(service, skill):
             # The caller's version of a Factory built-in: deleting it puts the
             # built-in back. Builtins are mutable here, or the check above refused.
-            reset(service=service, slug=skill.name)
+            with _adaptation_refusals():
+                reset(service=service, slug=skill.name)
             found = True
         else:
             found = service.delete_skill(skill.name)
@@ -1137,6 +1163,15 @@ def _delete_skill(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Skill not found."
         )
+
+
+def _replaces_a_builtin(service: SkillService, skill: Skill) -> bool:
+    """Whether ``skill`` is the caller's version of a Factory built-in
+    (skill_adaptation.adaptation_of). A package or store it can't read answers as the
+    adaptation routes answer it (_adaptation_refusals), so DELETE never picks removal on a
+    read it couldn't make."""
+    with _adaptation_refusals():
+        return adaptation_of(service, skill) is not None
 
 
 @contextmanager
@@ -1247,4 +1282,4 @@ def _builtin_update(scoped: ScopedSession, *, skill_id: str, viewer: SkillViewer
     service = _adaptation_service(scoped, viewer)
     with _adaptation_refusals():
         update = builtin_update(service=service, slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX))
-    return update.model_dump()
+    return update.model_dump(by_alias=True)

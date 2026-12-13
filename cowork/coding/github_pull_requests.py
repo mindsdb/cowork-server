@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 import httpx
 
+from cowork.coding.github_review_threads import read_unresolved_threads
 from cowork.coding.project_models import (
     PullRequestAnnotation,
     PullRequestCheck,
@@ -51,6 +52,8 @@ class GitHubPullRequests:
         review_items, review_unavailable = self._status_items(f"{self._pull_url}/reviews", complete=not include_details)
         unavailable = ["review status"] if review_unavailable else []
         feedback = []
+        author = None
+        unresolved_threads = []
         if include_details:
             comments, comments_unavailable = self._optional_json(
                 f"{self._pull_url}/comments",
@@ -62,6 +65,12 @@ class GitHubPullRequests:
                 unavailable.append("review comments")
             if threads_unavailable:
                 unavailable.append("review threads")
+        else:
+            actor = pull["user"]
+            author = actor["login"] if actor is not None else None
+            unresolved_threads = read_unresolved_threads(
+                graphql=self._graphql, owner=self._owner, repository=self._repository, number=int(self._number),
+            )
         checks: dict[str, Any] = {}
         combined: dict[str, Any] = {}
         if head:
@@ -82,6 +91,8 @@ class GitHubPullRequests:
 
         return PullRequestStatus(
             state=self._state(pull),
+            author=author,
+            unresolved_threads=unresolved_threads,
             head_branch=str((pull.get("head") or {}).get("ref") or ""),
             base_branch=str((pull.get("base") or {}).get("ref") or ""),
             reviews=[
@@ -192,11 +203,8 @@ class GitHubPullRequests:
         return items, True
 
     def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        graph_url = (
-            "https://api.github.com/graphql"
-            if self._host == "github.com"
-            else f"https://{self._host}/api/graphql"
-        )
+        # Derive the GraphQL endpoint from the selected API, including an Enterprise port.
+        graph_url = f"{self._api.removesuffix('/v3')}/graphql"
         payload = self._request(
             "POST",
             graph_url,
