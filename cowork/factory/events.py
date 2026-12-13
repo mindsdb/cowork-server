@@ -37,7 +37,7 @@ from pydantic import (
 )
 
 from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
-from cowork.factory.contract import RelaunchIntent
+from cowork.factory.contract import RelaunchIntent, StopHow
 from cowork.factory.library_contracts import PageActorKind, PageId, PageKind
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.tray_contracts import TrayReason, TraySendState
@@ -311,6 +311,22 @@ class TurnEndedData(EventData):
     cut: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
+class ModelRequestObservedData(EventData):
+    """One sampling attempt observed by the hosted Codex hooks."""
+
+    phase: Literal["started", "completed", "failed"]
+    request_id: str | None = None
+    attempt_number: int | None = Field(default=None, ge=0)
+    model: str | None = None
+    kind: str | None = None
+    thread_id: str | None = None
+
+
+class ToolRequestedData(EventData):
+    tool_name: Literal["request_user_input"]
+    tool_use_id: str | None = None
+
+
 class ToolUsedData(EventData):
     tool_name: str
     tool_use_id: str | None = None
@@ -528,9 +544,22 @@ class SecurityDeniedData(EventData):
     reason: str
 
 
+#: The ``adapter.degraded`` reason that ``hosted_tabs.record_spawned`` stores,
+#: with source ``launcher``, once per launch, when the process that registers
+#: on a Codex tab's relaunch runs Codex's trust step in place of the process
+#: the launch asked for (``HostedTabSpawned.trust_step``), as desktop main does
+#: while Codex doesn't trust Cowork's hooks. The process carries no hook or
+#: telemetry token and runs no agent. The agent's row takes ``trust_step``
+#: from it (``session_state``), so the row ignores hooks and telemetry, and the
+#: process's own exit leaves the agent Stopped for Start again. A quit stores
+#: no end, so the next start's restore relaunches it.
+TRUST_STEP_REASON = "trust_step"
+
+
 class AdapterDegradedData(EventData):
     reason: str
     #: Claude's adapter knows whether the agent list still sees the process.
+    #: A Codex tab has no agent list, so its sidecar restart writes ``none``.
     watch_level: Literal["agent_list", "none"] | None = None
     #: The time range ``[from, to]`` in which events may be missing, such as
     #: ``[last_received_at, now]`` after the sidecar restarts.
@@ -662,26 +691,34 @@ class SessionEnded(_Envelope):
 
 class StopRequestedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
-    how: Literal["now"] = "now"
+    how: StopHow = "now"
     interrupt_pending: bool = False
 
 
+#: ``typed_not_sent`` is a Stop's wrap-up's alone: some of its text may sit in the agent's box without Enter.
 StopReceiptOutcome = Literal[
     "authorized", "force_authorized", "dispatched", "forced", "no_row", "dialog",
-    "unconfirmed", "awaiting_confirmation", "force_offered",
+    "unconfirmed", "awaiting_confirmation", "force_offered", "typed_not_sent",
 ]
 StopObservationOutcome = Literal[StopReceiptOutcome, "stopped"]
+#: Why desktop main typed none of a Stop's wrap-up: ``draft``, the agent's box holds the user's own input. Only an
+#: ``unconfirmed`` receipt for a wrap-up carries it. Mirrored as STOP_OBSERVATION_REASONS in cowork's
+#: src/shared/factory-contract.ts.
+StopReceiptReason = Literal["draft"]
 
 
 class StopUpdatedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
     outcome: Literal["claimed", "force_claimed", "idle_observed"] | StopReceiptOutcome
+    reason: StopReceiptReason | None = None
 
 
 class StoppedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
-    how: Literal["now", "force"]
+    how: Literal["now", "force", "wrap_up"]
     turn_index: int | None = Field(default=None, ge=0)
+    #: A Stop's wrap-up turn called ``resume_card_write`` before it ended.
+    wrote_note: bool = False
     #: A user's held prompt began a new turn as the key stopped the previous one.
     next_prompt: bool = False
     #: A late confirmation closes the recorded turn while a newer one is running.
@@ -714,6 +751,18 @@ class TurnStarted(_Envelope):
 class TurnEnded(_Envelope):
     kind: Literal["turn.ended"] = "turn.ended"
     data: TurnEndedData
+
+
+class ModelRequestObserved(_Envelope):
+    kind: Literal["model_request.observed"] = "model_request.observed"
+    source: Literal["hook"] = "hook"
+    data: ModelRequestObservedData
+
+
+class ToolRequested(_Envelope):
+    kind: Literal["tool.requested"] = "tool.requested"
+    source: Literal["hook"] = "hook"
+    data: ToolRequestedData
 
 
 class ToolUsed(_Envelope):
@@ -854,6 +903,19 @@ class MemoryDecision(_Envelope):
     data: RuleDecisionData
 
 
+class ResumeCardWrittenData(EventData):
+    #: The session's one ``resume`` page, which ``resume_card_write`` saved.
+    page_id: str
+    version: int = Field(ge=1)
+
+
+class ResumeCardWritten(_Envelope):
+    """An agent saved its resume card through Cowork's MCP server. A Stop's wrap-up reads it as the note written."""
+    kind: Literal["resume_card.written"] = "resume_card.written"
+    source: Literal["mcp"] = "mcp"
+    data: ResumeCardWrittenData
+
+
 class SecurityDenied(_Envelope):
     kind: Literal["security.denied"] = "security.denied"
     data: SecurityDeniedData
@@ -920,6 +982,8 @@ FactoryEvent = Annotated[
     | Stopped
     | TurnStarted
     | TurnEnded
+    | ModelRequestObserved
+    | ToolRequested
     | ToolUsed
     | AskOpened
     | AskSent
@@ -947,6 +1011,7 @@ FactoryEvent = Annotated[
     | MailRead
     | MemoryProposed
     | MemoryDecision
+    | ResumeCardWritten
     | SecurityDenied
     | AdapterDegraded
     | PRState

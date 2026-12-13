@@ -13,7 +13,7 @@ from cowork.factory.work_item_contracts import WorkItem
 #: it relies on any other factory route. cowork's
 #: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
 #: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 39
+FACTORY_API_VERSION = 64
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -75,13 +75,22 @@ class SnapshotSessionRow(SessionRow):
 
     #: The newest launch, the one ``launch_seq`` names, owes the agent its go's
     #: start line (``session_launches.owes_start_line``): it opened a Codex
-    #: tab's trust step, as ``trust_step`` says, or it is a Start again that no
-    #: process registered on. The trust step's own exit leaves such a row
-    #: Stopped, and a Start again whose start failed leaves it Failed; in both
-    #: the group is ``stopped``, and the relaunch accepts Start again on
-    #: ``launch_seq``. End agent leaves the flag as it was and moves the row to
-    #: Done (group ``ended``), and the relaunch then refuses Start again.
-    #: False on every other row.
+    #: tab's trust step, or it is a Start again that no process registered on,
+    #: or whose process ran the trust step in its place. The trust step's own
+    #: exit leaves such a row Stopped, and a Start again whose start failed
+    #: leaves it Failed; in both the group is ``stopped``, and the relaunch
+    #: accepts intent ``start_again`` on ``launch_seq``. End agent leaves the
+    #: flag as it was and moves the row to Done (group ``ended``), and the
+    #: relaunch then refuses Start again. False on every other row.
+    #:
+    #: A trust step desktop main opened in place of a restore's, Resume's or
+    #: Reopen's ``codex resume`` owes none, though ``trust_step`` is true on its
+    #: row too. Its own exit leaves a ``codex_tab`` row Stopped with
+    #: ``action_code`` ``resume``, ``trust_step`` true and this false, and the
+    #: relaunch accepts intent ``resume`` on ``launch_seq`` whether or not
+    #: desktop main still holds the tab. A quit during that trust step stores
+    #: no end, so the row keeps its state and the next start's restore
+    #: relaunches it.
     owes_start_line: bool
 
 
@@ -150,8 +159,8 @@ class FactoryState(BaseModel):
     #: saw the close's event, so this list is how it shows the card closed.
     recent_restarted_asks: list[OpenAsk] = Field(default_factory=list)
     sessions: list[SnapshotSessionRow] = Field(default_factory=list)
-    #: The signed-in owner's work items, open and closed, in number order;
-    #: empty when no owner is signed in.
+    #: The signed-in owner's work items, open and closed, oldest first by
+    #: creation time and then by ID; empty when no owner is signed in.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)
     #: The cost of each of the signed-in owner's agents in ``sessions`` that
     #: has a session record; empty when no owner is signed in.

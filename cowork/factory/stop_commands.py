@@ -1,21 +1,32 @@
 """Reserve desktop interrupts in the same transaction that records the user's request."""
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
-from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS
+from cowork.factory import session_wrap_up
+from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
-    STREAM_SOURCES, StopObservationOutcome, StopRequested, StopRequestedData, Stopped, StoppedData, StopUpdated,
+    STREAM_SOURCES,
+    StopObservationOutcome,
+    StopReceiptReason,
+    Stopped,
+    StoppedData,
+    StopRequested,
+    StopRequestedData,
+    StopUpdated,
     StopUpdatedData,
 )
 from cowork.factory.models import FactorySessionRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.tray_contracts import TrayPrompt
+from cowork.factory.tray_turns import NO_TYPING_READS, TypingReads, typing_reads
 from cowork.factory.write_path import read_transaction, write_transaction
 
 SessionId = Annotated[str, Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)]
@@ -26,8 +37,22 @@ StopHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
 class StopRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     session_id: SessionId
+    #: ``wrap_up`` is Stop: the agent writes its note, then stops. It takes neither ``force`` nor ``interrupt_pending``.
+    how: StopHow = "now"
     force: bool = False
     interrupt_pending: bool = False
+
+    @model_validator(mode="after")
+    def _wrap_up_alone(self) -> Self:
+        if self.how == "wrap_up" and (self.force or self.interrupt_pending):
+            raise ValueError("a wrap-up takes neither force nor interrupt_pending")
+        return self
+
+
+class StopAllRequest(BaseModel):
+    """Stop all's body. An empty body is Stop now's stop-everyone-now call."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    how: StopHow = "now"
 
 
 class StopObservation(BaseModel):
@@ -37,20 +62,36 @@ class StopObservation(BaseModel):
     outcome: StopObservationOutcome
     at: AwareDatetime
     watching: bool = False
+    #: Why desktop main typed none of a wrap-up. Only an ``unconfirmed`` receipt for a wrap-up takes it.
+    reason: StopReceiptReason | None = None
+
+    @model_validator(mode="after")
+    def _reason_only_unconfirmed(self) -> Self:
+        if self.reason is not None and self.outcome != "unconfirmed":
+            raise ValueError("only an unconfirmed receipt takes a reason")
+        return self
 
 
 class StopCommand(BaseModel):
     session_id: SessionId
     attempt_id: AttemptId
     harness: StopHarness
+    #: ``wrap_up``: type WRAP_UP_TEXT once instead of a key. Desktop main never gets one for ``codex_engine``.
+    how: StopHow = "now"
     force: bool
     turn_index: int | None
     harness_session_id: str | None
     engine_turn_id: str | None
+    #: A Claude Code wrap-up's prompt context, as a tray send carries it (``TraySendAnswer``): whether the user answered
+    #: a dialog in the tab since the latest prompt, so a lone digit there answered it, and the writer's recent prompts,
+    #: so a prompt the user typed and sent isn't read as a draft. Desktop main reads them only when it types.
+    asked_since_prompt: bool = False
+    recent_prompts: list[TrayPrompt] = Field(default_factory=list, max_length=TRAY_RECENT_PROMPTS)
 
 
 class StopWatch(StopCommand):
-    """Reconnect to an issued key. A watch never authorizes another write."""
+    """Reconnect to an issued key. A watch never authorizes another write. Only Stop now's key gets one, so its
+    ``how`` is ``now``: a wrap-up ends with the turn its text opened."""
     sent_at: AwareDatetime
     force_offered: bool
 
@@ -69,12 +110,28 @@ class StaleObservation(Exception):
     pass
 
 
+class InvalidObservation(Exception):
+    """A receipt with a ``reason`` for an attempt that isn't a wrap-up."""
+
+
+class WrapUpUnsupported(Exception):
+    """A Stop (``how`` ``wrap_up``) for an agent that can't write its note."""
+
+
+#: The harnesses whose agents can't write a resume card yet, so they take only Stop now: a single Stop of one gets
+#: ``WRAP_UP_UNSUPPORTED``, and Stop all's wrap-up stops it now.
+_NO_WRAP_UP = frozenset({"anton"})
+#: The 422 detail of a Stop for an agent in ``_NO_WRAP_UP``.
+WRAP_UP_UNSUPPORTED = "wrap_up_unsupported"
+
+
 _PHASE = col(FactorySessionRow.projection)["stop_attempt"]["phase"].as_string()
 _STATE = col(FactorySessionRow.projection)["state"].as_string()
 _ELIGIBLE = ("working", "needs_you", "limit_reached", "waiting_outside", "idle")
 _UNAUTHORIZED = ("claimed", "force_claimed")
 _WATCHABLE = ("dispatched", "force_offered", "forced")
-_PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED)
+# A wrap-up waiting for its turn's end, or for work outside its turn, keeps desktop main's ready poll going.
+_PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED, "awaiting_turn_end", "pending_outside")
 # Only a reservation that has never authorized a write can expire safely.
 _CLAIM_TIMEOUT = timedelta(minutes=1)
 
@@ -83,6 +140,14 @@ def _expired(row: SessionProjection, at: datetime) -> bool:
     attempt = row.stop_attempt
     return (attempt is not None and attempt.phase in _UNAUTHORIZED
             and at - (attempt.phase_at or attempt.requested_at) >= _CLAIM_TIMEOUT)
+
+
+def _claimable(row: SessionProjection, at: datetime) -> bool:
+    """Whether the row's attempt is ready for a claim at ``at``, past a wrap-up's wait after a receipt that typed
+    nothing (``session_wrap_up.claimable``)."""
+    attempt = row.stop_attempt
+    return (attempt is not None and attempt.phase == "ready"
+            and (attempt.how != "wrap_up" or session_wrap_up.claimable(attempt=attempt, at=at)))
 
 
 def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_only: bool) -> StopBatch:
@@ -97,9 +162,9 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
         for record in session.exec(issued):
             row = SessionProjection.model_validate(record.projection)
             attempt = row.stop_attempt
-            if attempt and attempt.sent_at:
+            if attempt and attempt.sent_at and attempt.how == "now":
                 watches.append(StopWatch(
-                    session_id=row.session_id, attempt_id=attempt.id, harness=row.harness,
+                    session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how,
                     force=attempt.phase == "forced", turn_index=attempt.turn_index,
                     harness_session_id=attempt.harness_session_id, engine_turn_id=None,
                     sent_at=(attempt.phase_at or attempt.sent_at) if attempt.phase == "forced" else attempt.sent_at,
@@ -127,10 +192,16 @@ def _append(session: Session, record: FactorySessionRow, data: StopRequestedData
 
 
 def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequest | None, ready_only: bool,
-           at: datetime) -> tuple[StopCommand | None, bool]:
+               at: datetime, how: StopHow = "now") -> tuple[StopCommand | None, bool]:
     row = SessionProjection.model_validate(record.projection)
     attempt = row.stop_attempt
     force = request is not None and request.force
+    how = request.how if request is not None else how
+    if how == "wrap_up" and row.harness in _NO_WRAP_UP:
+        if request is not None:
+            raise WrapUpUnsupported
+        # Stop all stops such an agent now, as Stop now on its row would.
+        how = "now"
     changed = False
     if row.awaiting_engine_cancel:
         # The engine accepted cancellation of this turn. Its event may arrive
@@ -144,34 +215,54 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         if row.harness != "claude_code" or attempt is None or attempt.phase != "force_offered":
             return None, False
     elif not ready_only:
-        if row.state not in _ELIGIBLE and not (row.state == "stopping" and request):
+        if row.state not in _ELIGIBLE and not (row.state == "stopping" and request and how == "now"):
             return None, False
-        if attempt is not None and not (
-            request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
+        # Stop now replaces a Stop's wrap-up; a second Stop, or a Stop over Stop now, changes nothing.
+        replaces_wrap_up = attempt is not None and attempt.how == "wrap_up" and how == "now"
+        if attempt is not None and not replaces_wrap_up and not (
+            how == "now" and request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
         ):
             return None, False
         row = _append(session, record, StopRequestedData(
-            attempt_id=attempt.id if attempt else str(uuid4()),
+            attempt_id=attempt.id if attempt and not replaces_wrap_up else str(uuid4()), how=how,
             interrupt_pending=bool(request and request.interrupt_pending),
         ), at=at)
         attempt = row.stop_attempt
         changed = True
     if attempt is None or (not force and attempt.phase != "ready"):
         return None, changed
+    if not force and not _claimable(row, at):
+        # A receipt that typed none of the wrap-up sent it back to ready a moment ago.
+        return None, changed
     # A records delete leaves idle a row whose agent may still run the turn it was in
     # (``SessionProjection.deleted_turn_index``), so that agent gets its key, as a Working one does.
     if row.state in {"idle", "waiting_outside"} and row.deleted_turn_index is None:
-        _append(session, record, StoppedData(attempt_id=attempt.id, how="now"), deferred=attempt.deferred, at=at)
+        # An idle agent stops with nothing typed, and keeps the note it wrote last.
+        _append(session, record, StoppedData(attempt_id=attempt.id, how=attempt.how), deferred=attempt.deferred, at=at)
         return None, True
     _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="force_claimed" if force else "claimed"),
             deferred=attempt.deferred, at=at)
-    return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, force=force,
+    context = NO_TYPING_READS
+    if attempt.how == "wrap_up" and row.harness == "claude_code":
+        context = _prompt_context(session=session, session_id=record.session_id)
+    return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how, force=force,
                        turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
                        # An Anton turn's id is its run_id, which its cancel names.
-                       engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None), True
+                       engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None,
+                       asked_since_prompt=context.asked_since_prompt, recent_prompts=context.recent_prompts), True
 
 
-def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False) -> StopBatch:
+def _prompt_context(*, session: Session, session_id: str) -> TypingReads:
+    """What desktop main reads of the session's tab before it types the wrap-up, read as a tray send reads it from
+    the session's newest launch."""
+    state = last_launch_state_in_transaction(session=session, session_id=session_id)
+    if state is None:
+        return NO_TYPING_READS
+    return typing_reads(session=session, launch=state[0])
+
+
+def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False,
+                  how: StopHow = "now") -> StopBatch:
     """A bulk click enumerates every agent of this owner, including coordinators without work items.
 
     A repeated click cannot claim a key twice. Ready polling only takes a write lock when there is work.
@@ -182,7 +273,7 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
         with read_transaction(db_uri=db_uri) as reader:
             at = datetime.now(UTC)
             candidates = (SessionProjection.model_validate(record.projection) for record in reader.exec(agents))
-            if not any(row.stop_attempt.phase == "ready" or _expired(row, at) for row in candidates):
+            if not any(_claimable(row, at) or _expired(row, at) for row in candidates):
                 return _batch(reader, owner, [], ready_only=True)
     elif request:
         agents = agents.where(FactorySessionRow.session_id == request.session_id)
@@ -196,14 +287,17 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
             raise NoSuchAgent
         at = datetime.now(UTC)
         for record in rows:
-            command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at)
+            command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how)
             changed |= updated
             if command:
                 commands.append(command)
         batch = _batch(session, owner, commands, ready_only=ready_only)
     if changed:
         notifier_for(db_uri=db_uri).publish()
-    return batch
+    # An engine agent has no terminal, so the sidecar gives it its wrap-up text once the claim has committed.
+    from cowork.factory.engine_wrap_up import deliver_engine_wrap_ups
+
+    return deliver_engine_wrap_ups(db_uri=db_uri, owner=owner, batch=batch)
 
 
 def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> None:
@@ -214,6 +308,11 @@ def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> No
         row = SessionProjection.model_validate(record.projection)
         attempt = row.stop_by_id(observation.attempt_id)
         if attempt is None:
+            raise StaleObservation
+        if observation.reason is not None and attempt.how != "wrap_up":
+            raise InvalidObservation
+        if attempt.how == "wrap_up" and (observation.outcome == "stopped" or observation.outcome.startswith("force")):
+            # A wrap-up ends with the turn its text opened (``session_wrap_up``), never on a key's receipt.
             raise StaleObservation
         if attempt != row.stop_attempt and observation.outcome not in {"dispatched", "forced", "awaiting_confirmation", "unconfirmed"}:
             raise StaleObservation
@@ -246,7 +345,9 @@ def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> No
                 return
             if observation.outcome == "forced" and attempt.phase == "forced" and attempt.phase_at == observed_at:
                 return
-            data = StopUpdatedData(attempt_id=attempt.id, outcome=observation.outcome)
+            if observation.outcome == "typed_not_sent" and attempt.phase == "typed_not_sent" and attempt.sent_at == observed_at:
+                return
+            data = StopUpdatedData(attempt_id=attempt.id, outcome=observation.outcome, reason=observation.reason)
         updated = _append(session, record, data, deferred=attempt.deferred, at=observed_at)
         if updated == row:
             if (observation.watching and force_pending and observation.outcome == "stopped" and attempt.confirmation_seq

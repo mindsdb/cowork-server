@@ -25,7 +25,7 @@ from cowork.coding.contracts import (
     WorkspaceMode,
     utc_now,
 )
-from cowork.coding.control_errors import StateConflict, UnconfirmedCancellation
+from cowork.coding.control_errors import NoActiveTurn, StateConflict, UnconfirmedCancellation, WrapUpInstruction
 from cowork.coding.control_models import TERMINAL_RUN_STATUSES, RunStatus, RuntimeCommand, RuntimeEvent, TaskRun
 from cowork.coding.engines.base import EngineCredentials, EngineInputReference, EngineSession
 from cowork.coding.project_activity import project_activity
@@ -722,7 +722,11 @@ class CodingTurnOperations:
         prompt: str,
         attachments: list[InputReference] | tuple[InputReference, ...] = (),
         *, factory_input: EngineSubmission | None = None,
+        first: bool = False,
     ) -> CodingSession:
+        """Queue ``prompt`` to run as its own turn after the running one, behind the queue, or with ``first`` at its
+        head, as a Factory Stop's wrap-up text goes (``cowork.factory.engine_wrap_up``). Raises ``NoActiveTurn``
+        when the task runs no turn."""
         self._refuse_deleted_engine_thread(session_id)
         intent = CommandIntent.parse(prompt)
         intent.validate_arguments()
@@ -746,11 +750,18 @@ class CodingTurnOperations:
                     RunStatus.running,
                     RunStatus.awaiting_approval,
                 }:
-                    raise RuntimeError("There is no active turn. Send this as a new turn instead")
+                    raise NoActiveTurn
             elif session_id not in self._running:
-                raise RuntimeError("There is no active turn. Send this as a new turn instead")
+                raise NoActiveTurn
             if len(session.queued_instructions) >= 20:
                 raise RuntimeError("This coding task already has 20 queued instructions")
+
+            def enqueue(current: CodingSession) -> None:
+                if first:
+                    current.queued_instructions.insert(0, instruction)
+                else:
+                    current.queued_instructions.append(instruction)
+
             self._emit(
                 session_id,
                 CodingEvent(
@@ -760,27 +771,43 @@ class CodingTurnOperations:
                     phase="pending",
                     data={"queueId": instruction.id, **message_attachments(attachments)},
                 ),
-                lambda current: current.queued_instructions.append(instruction),
+                enqueue,
             )
         return self.get_session(session_id)
 
     def remove_queued_turn(self, session_id: str, instruction_id: str) -> CodingSession:
         with self._lock:
             session = self.get_session(session_id)
-            if not any(item.id == instruction_id for item in session.queued_instructions):
+            instruction = next((item for item in session.queued_instructions if item.id == instruction_id), None)
+            if instruction is None:
                 raise KeyError("queued instruction not found")
-            self._emit(
-                session_id,
-                CodingEvent(
-                    type=EventType.session,
-                    title="Queued instruction removed",
-                    text="The instruction will not run after the active turn.",
-                    phase="completed",
-                    data={"queueId": instruction_id},
-                ),
-                lambda current: self._remove_queued_instruction(current, instruction_id),
-            )
+            if instruction.wrap_up_attempt_id is not None:
+                raise WrapUpInstruction
+            self._emit_queued_removal(session_id, instruction_id)
         return self.get_session(session_id)
+
+    def withdraw_wrap_up(self, session_id: str) -> CodingSession:
+        """Remove every queued text of a Factory Stop's wrap-up from the task, as Factory does when the wrap-up
+        ends before its text runs (``cowork.factory.engine_wrap_up``) and Code does when the turn it waits on
+        ends any way but completed (``cowork.coding.turns.TurnExecutor``)."""
+        with self._lock:
+            for item in self.get_session(session_id).queued_instructions:
+                if item.wrap_up_attempt_id is not None:
+                    self._emit_queued_removal(session_id, item.id)
+        return self.get_session(session_id)
+
+    def _emit_queued_removal(self, session_id: str, instruction_id: str) -> None:
+        self._emit(
+            session_id,
+            CodingEvent(
+                type=EventType.session,
+                title="Queued instruction removed",
+                text="The instruction will not run after the active turn.",
+                phase="completed",
+                data={"queueId": instruction_id},
+            ),
+            lambda current: self._remove_queued_instruction(current, instruction_id),
+        )
 
     def steer_queued_turn(self, session_id: str, instruction_id: str) -> CodingSession:
         """Promote one persisted queued instruction into the active turn."""
@@ -795,6 +822,8 @@ class CodingTurnOperations:
                 )
             except StopIteration as exc:
                 raise KeyError("queued instruction not found") from exc
+            if instruction.wrap_up_attempt_id is not None:
+                raise WrapUpInstruction
             remote = self._is_remote(session)
             if not remote and session_id not in self._running:
                 raise RuntimeError("There is no active turn to steer")
@@ -848,6 +877,12 @@ class CodingTurnOperations:
                 return session
             instruction = session.queued_instructions[0]
             target_id = instruction.id
+            attempt_id = instruction.wrap_up_attempt_id
+            if attempt_id is not None and not self._wrap_up_is_current(session_id, attempt_id):
+                # A Stop's wrap-up that ended before its text ran, as when Stop now replaced it.
+                with self._lock:
+                    self._emit_queued_removal(session_id, target_id)
+                continue
             self.store.update_session(
                 session_id,
                 lambda current, target_id=target_id: self._remove_queued_instruction(current, target_id),
@@ -869,8 +904,18 @@ class CodingTurnOperations:
                     lambda current, queued=queued_instruction: current.queued_instructions.insert(0, queued),
                 )
                 raise
-            if result.status in {SessionStatus.running, SessionStatus.awaiting_approval}:
+            # A Stop's wrap-up turn is the agent's last, so nothing queued runs after it.
+            if attempt_id is not None or result.status in {SessionStatus.running, SessionStatus.awaiting_approval}:
                 return result
+
+    def _wrap_up_is_current(self, session_id: str, attempt_id: str) -> bool:
+        """Whether ``attempt_id`` is still the Factory agent's current Stop wrap-up
+        (``cowork.factory.engine_wrap_up.wrap_up_is_current``). A task with no Factory store has none."""
+        if self.factory_db_uri is None:
+            return False
+        from cowork.factory.engine_wrap_up import wrap_up_is_current
+
+        return wrap_up_is_current(db_uri=self.factory_db_uri, session_id=session_id, attempt_id=attempt_id)
 
     @staticmethod
     def _require_queue_head(session: CodingSession, instruction_id: str | None) -> None:

@@ -1,0 +1,314 @@
+"""A Project's extra folders: folders outside the Project that its agents may read and write.
+
+Save checks each folder in ``ExtraFolderRefusalCode``'s order and stores its
+resolved path. A folder can vanish, move or turn into a link after Save, so
+every launch checks the list again the same way: the go check and a relaunch
+answer the folders to desktop main, which adds each one to the agent's launch, and
+a Codex engine's runtime adds them to its ``additional_dirs`` when it opens.
+A folder that fails there is ``extra_folder_unavailable``.
+
+Every comparison follows links and matches by file identity
+(``codex_config.within``), so another spelling of a folder on a
+case-insensitive disk is the same folder.
+
+The Library keeps its pages beside the database, inside Cowork's private
+storage, so the Library folder and the folders inside it are the one place
+there a user may list. The private stores no grant opens, such as the
+database and the keys, stay refused even there.
+"""
+
+import errno
+import os
+from collections.abc import Iterable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import quote
+from uuid import UUID
+
+from sqlmodel import Session, select
+
+from cowork.coding.context import EngineFailure, FolderUnavailable, NotAFolder, validate_directories
+from cowork.coding.engines.codex_config import (
+    contains_private_storage,
+    inside_private_storage,
+    private_workspace_roots,
+    within,
+)
+from cowork.coding.project_models import LocalFolderResource
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory.contract import (
+    ERROR_CODE_HEADER,
+    ERROR_FOLDER_HEADER,
+    EXTRA_FOLDER_MAX_CHARS,
+    EXTRA_FOLDER_UNAVAILABLE,
+    ExtraFolderRefusalCode,
+    ExtraFolderRefusalDetail,
+    ExtraFolders,
+    ExtraFoldersWrite,
+)
+from cowork.factory.library import _library_directory
+from cowork.factory.models import AskRow, FactoryProjectExtraFolders, FactoryWorktree
+from cowork.factory.worktree_folder_settings import saved_worktree_roots
+from cowork.factory.worktree_roots import legacy_root
+from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.services.project_repositories import ProjectRepositoryService
+from cowork.services.projects import ProjectService
+
+#: The errors that say a folder is gone or can't be read. Any other error is
+#: the disk failing to answer, and raises.
+_UNREADABLE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENAMETOOLONG})
+
+#: The user's agent settings and keys, under the home folder. Codex loads the user's own skills from
+#: ``~/.agents/skills`` in every session.
+_USER_CONFIG_NAMES = (
+    ".claude", ".codex", ".agents", ".ssh", ".aws", ".gnupg", ".kube", ".config", "Library/Keychains",
+)
+
+#: The variables that move those folders: Claude Code's and Codex's settings, ``~/.config`` and ``~/.gnupg``.
+_USER_CONFIG_VARIABLES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "GNUPGHOME")
+
+#: The characters a Codex · MindsHub engine can't take in a folder's path. Codex reads a permissions profile key
+#: that holds ``*``, ``?``, ``[`` or ``]`` as a pattern, which may only deny, so it refuses to start; and its
+#: sandbox can't write a folder whose path holds ``"``. No escape keeps either one literal.
+_UNSUPPORTED_CHARACTERS = frozenset('*?[]"')
+
+
+class ExtraFolderRefused(ValueError):
+    """Save's refusal of one folder. Save stores nothing."""
+
+    def __init__(self, *, code: ExtraFolderRefusalCode, folder: str) -> None:
+        self.detail = ExtraFolderRefusalDetail(code=code, folder=folder)
+        super().__init__(code.value)
+
+
+class ExtraFolderUnavailable(RuntimeError):
+    """A listed folder that is missing or can't be read, or that now fails a check Save runs."""
+
+    def __init__(self, *, folder: str) -> None:
+        self.folder = folder
+        super().__init__(
+            f"The Project's extra folder {folder} is missing, can't be read, or can no longer be listed. "
+            "Change it in the Project's settings."
+        )
+
+    def failure(self) -> EngineFailure:
+        """The failed turn as a Codex engine's task shows it."""
+        return EngineFailure(message=str(self), code=EXTRA_FOLDER_UNAVAILABLE, detail=self.folder)
+
+
+class _Checked(NamedTuple):
+    """A folder that passed every check: its resolved path and its file identity."""
+
+    path: Path
+    identity: tuple[int, int]
+
+
+class _Reads(NamedTuple):
+    """What a check reads from the store: the Project's list as Save stored it, and the folders no extra folder may
+    overlap (``_overlap_roots``)."""
+
+    stored: list[str]
+    overlaps: list[Path]
+
+
+def refusal_headers(*, code: str, folder: str) -> dict[str, str]:
+    """The headers that name a refusal's code and folder. The folder is percent-encoded, as Code's routes
+    encode theirs (``_reason_headers`` in ``cowork.api.v1.endpoints.coding``), because a header carries only
+    Latin-1."""
+    return {ERROR_CODE_HEADER: code, ERROR_FOLDER_HEADER: quote(folder, safe="")}
+
+
+def _project_folders(*, session: Session) -> list[str]:
+    """Every Project's own folder, each folder it lists and each of its repository checkouts, as stored.
+
+    These are the folders a Factory agent works in in place (``worktrees._ProjectFolders``) and the
+    checkouts its worktrees branch from."""
+    scoped = ScopedSession(session, LOCAL_SCOPE)
+    projects = ProjectService(scoped).list_org_projects()
+    folders = [project.path for project in projects]
+    for code in ProjectRepositoryService(scoped).code_projects_for(projects):
+        for resource in code.resources:
+            path = resource.path if isinstance(resource, LocalFolderResource) else resource.local_path
+            if path:
+                folders.append(path)
+    return folders
+
+
+def _reads(*, session: Session, project_id: str) -> _Reads:
+    """The Project's stored list and, when it lists any folder, every Project's folders. An ID that names no
+    Project has no list."""
+    try:
+        key = UUID(project_id)
+    except ValueError:
+        return _Reads(stored=[], overlaps=[])
+    row = session.get(FactoryProjectExtraFolders, key)
+    if row is None or not row.folders:
+        return _Reads(stored=[], overlaps=[])
+    return _Reads(stored=list(row.folders), overlaps=_overlap_roots(session=session))
+
+
+def _overlap_roots(*, session: Session) -> list[Path]:
+    """The folders no extra folder may be, sit inside or hold: every Project's folders, the worktrees root under
+    Cowork's home, the root each saved worktrees folder makes, and the root of each worktree not yet removed, which
+    can sit under an earlier choice. A folder that doesn't exist still counts by name."""
+    in_use = session.exec(
+        select(FactoryWorktree.root_path)
+        .where(FactoryWorktree.removed_at.is_(None), FactoryWorktree.root_path.is_not(None))  # type: ignore[union-attr]
+        .distinct(),
+    )
+    roots = [Path(folder).expanduser() for folder in _project_folders(session=session)]
+    roots += [legacy_root(), *saved_worktree_roots(session), *(Path(root) for root in in_use if root)]
+    return [root.resolve() for root in roots]
+
+
+def _user_config_folders() -> list[Path]:
+    """The user's agent settings and keys, present or not."""
+    home = Path.home()
+    folders = [home / name for name in _USER_CONFIG_NAMES]
+    folders += [Path(value).expanduser() for name in _USER_CONFIG_VARIABLES if (value := os.environ.get(name))]
+    return [folder.resolve() for folder in folders]
+
+
+def _overlaps(*, path: Path, folders: Sequence[Path]) -> bool:
+    """Whether ``path`` is one of ``folders``, sits inside one, or holds one."""
+    return within(path=path, roots=folders) or any(within(path=folder, roots=(path,)) for folder in folders)
+
+
+def _resolved(*, folder: str) -> _Checked:
+    """``folder`` with its links resolved, once it names a folder that can be read. Raises
+    ``ExtraFolderRefused`` with ``folder_not_absolute``, ``folder_missing`` or ``not_a_folder``."""
+    # validate_directories would resolve a relative path against the sidecar's own folder.
+    if "\x00" in folder or len(folder) > EXTRA_FOLDER_MAX_CHARS or not os.path.isabs(folder):
+        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.folder_not_absolute, folder=folder)
+    try:
+        [resolved] = validate_directories([folder])
+    except FolderUnavailable:
+        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.folder_missing, folder=folder) from None
+    except NotAFolder:
+        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.not_a_folder, folder=folder) from None
+    path = Path(resolved)
+    try:
+        found = path.stat()
+        # Resolving needs only the folders above it, so list the folder itself to know it can be read.
+        with os.scandir(path):
+            pass
+    except OSError as error:
+        if error.errno not in _UNREADABLE:
+            raise
+        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.folder_missing, folder=folder) from None
+    return _Checked(path=path, identity=(found.st_dev, found.st_ino))
+
+
+def _library_folder(*, db_uri: str) -> Path:
+    """Where the Library keeps its pages: beside the database, unless ``COWORK_LIBRARY_DIR`` moves it."""
+    return _library_directory(db_uri=db_uri).expanduser().resolve()
+
+
+def _in_the_library(*, path: Path, library: Path) -> bool:
+    """Whether ``path`` is the Library folder or a folder inside it, and inside none of the private stores no grant
+    opens and none of Cowork's private homes that sit in the Library, as ``COWORK_LIBRARY_DIR`` can place them."""
+    roots, protected = private_workspace_roots()
+    nested = [root for root in roots if within(path=root, roots=(library,))]
+    return within(path=path, roots=(library,)) and not within(path=path, roots=(*protected, *nested))
+
+
+def _checked(*, folder: str, overlaps: Sequence[Path], library: Path) -> _Checked:
+    """Run every check Save runs on one folder, in order. Raises ``ExtraFolderRefused`` with the first refusal."""
+    checked = _resolved(folder=folder)
+    if inside_private_storage(path=checked.path) and not _in_the_library(path=checked.path, library=library):
+        code = ExtraFolderRefusalCode.inside_private_storage
+    elif contains_private_storage(path=checked.path):
+        code = ExtraFolderRefusalCode.contains_private_storage
+    elif _overlaps(path=checked.path, folders=_user_config_folders()):
+        code = ExtraFolderRefusalCode.user_config_folder
+    elif _overlaps(path=checked.path, folders=overlaps):
+        code = ExtraFolderRefusalCode.overlaps_project_folder
+    elif _UNSUPPORTED_CHARACTERS & set(str(checked.path)):
+        code = ExtraFolderRefusalCode.unsupported_characters
+    else:
+        return checked
+    raise ExtraFolderRefused(code=code, folder=folder)
+
+
+def _identities(*, paths: Iterable[str]) -> set[tuple[int, int]]:
+    """The file identity of each path that exists."""
+    found = set()
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        found.add((info.st_dev, info.st_ino))
+    return found
+
+
+def get_extra_folders(*, db_uri: str, project_id: UUID) -> ExtraFolders:
+    """The Project's list as Save stored it, which is empty before its first Save. Raises
+    ``ProjectNotFoundError`` for an unknown Project."""
+    with read_transaction(db_uri=db_uri) as session:
+        ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
+        row = session.get(FactoryProjectExtraFolders, project_id)
+        return ExtraFolders(project_id=str(project_id), folders=list(row.folders) if row is not None else [])
+
+
+def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrite) -> ExtraFolders:
+    """Replace the Project's whole list with ``write.folders``, each resolved, in the user's order, and with no
+    two naming the same folder. Raises ``ExtraFolderRefused`` for the first folder that fails a check, and
+    ``ProjectNotFoundError`` for an unknown Project, having stored nothing."""
+    with read_transaction(db_uri=db_uri) as session:
+        ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
+        overlaps = _overlap_roots(session=session) if write.folders else []
+    library = _library_folder(db_uri=db_uri)
+    folders: list[str] = []
+    seen: set[tuple[int, int]] = set()
+    for folder in write.folders:
+        checked = _checked(folder=folder, overlaps=overlaps, library=library)
+        if checked.identity not in seen:
+            seen.add(checked.identity)
+            folders.append(str(checked.path))
+    with write_transaction(db_uri=db_uri) as session:
+        ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
+        row = session.get(FactoryProjectExtraFolders, project_id) or FactoryProjectExtraFolders(
+            project_id=project_id, folders=[], updated_at=datetime.now(UTC),
+        )
+        row.folders = folders
+        row.updated_at = datetime.now(UTC)
+        session.add(row)
+    return ExtraFolders(project_id=str(project_id), folders=folders)
+
+
+def _launch_folders(*, db_uri: str, reads: _Reads, besides: Iterable[str]) -> list[str]:
+    if not reads.stored:
+        return []
+    overlaps = reads.overlaps
+    library = _library_folder(db_uri=db_uri)
+    seen = _identities(paths=besides)
+    folders = []
+    for folder in reads.stored:
+        try:
+            checked = _checked(folder=folder, overlaps=overlaps, library=library)
+        except ExtraFolderRefused:
+            raise ExtraFolderUnavailable(folder=folder) from None
+        if checked.identity not in seen:
+            seen.add(checked.identity)
+            folders.append(str(checked.path))
+    return folders
+
+
+def launch_extra_folders(*, db_uri: str, project_id: str, besides: Iterable[str] = ()) -> list[str]:
+    """The Project's extra folders for a launch: each checked again as Save checks it and resolved again, minus
+    any that is one of ``besides`` (the agent's own folders). Raises ``ExtraFolderUnavailable`` naming the first
+    stored folder that fails. Empty for a Project with no list."""
+    with read_transaction(db_uri=db_uri) as session:
+        reads = _reads(session=session, project_id=project_id)
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=besides)
+
+
+def go_extra_folders(*, db_uri: str, ask_id: str) -> list[str]:
+    """``launch_extra_folders`` for a go on ``ask_id``'s Project. Empty for an unknown ask, whose go the go
+    check refuses."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+        reads = _reads(session=session, project_id=row.project_id) if row is not None else _Reads([], [])
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=())

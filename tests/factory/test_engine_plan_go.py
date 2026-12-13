@@ -30,7 +30,7 @@ from cowork.db import session as db_session
 from cowork.factory import ask_routes, engine_events, engine_plan_go
 from cowork.factory.ask_broker import record_opening_in_transaction
 from cowork.factory.ask_records import Ask, Handoff
-from cowork.factory.contract import GO_CHECK_PATH, SESSION_END_PATH
+from cowork.factory.contract import GO_CHECK_PATH, SESSION_END_PATH, STOP_NOW_PATH
 from cowork.factory.engine_mcp import engine_scope
 from cowork.factory.engine_plan_go import (
     build_line, build_turn_allowed, plan_holds_build, send_build_turn, send_due_build_turns, writers_with_plans,
@@ -40,7 +40,7 @@ from cowork.factory.handoffs import PLAN_STEPS, WRITER_PLANS, StepDoneInput, ste
 from cowork.factory.models import AskRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent, WorkItemCreate
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.skills import BUILTIN_SKILLS_DIR
@@ -84,12 +84,56 @@ def _agent(caller, project, *, role, harness, kind="feature"):
     original, _, client = caller
     item = create_work_item(db_uri=original.db_uri, owner_user_id=original.user_id, project_id=project,
                             item=WorkItemCreate(title="Retry the sync job", work_kind=kind))
-    name = f"{role}-{item.number}"
+    name = f"{role}-{short_work_item_id(item.id)}"
     scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role, harness=harness)
     token = mcp.agent_token(scope, name)
     start_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id,
                     session_id=name, flow_step=role, launch_id=name, start_line="Read the work item")
     return item, scope, name, token, client
+
+
+@pytest.mark.parametrize(("role", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
+async def test_a_hosted_codex_writer_can_submit_and_approve_an_unsplit_plan(
+    caller, factory_work_item_project, api, monkeypatch, role, kind,
+):
+    """No go reaches a Codex tab, so the approval sends no build turn. The restore that takes the write setting from
+    the go, with a registered tab for each writer, is in ``test_codex_tab_handoffs.py``."""
+    sent = []
+    monkeypatch.setattr(ask_routes, "reconcile_writer_now", lambda **call: sent.append(call))
+    _, scope, _, token, client = _agent(caller, factory_work_item_project, role=role, harness="codex_tab", kind=kind)
+    receipt = await mcp.library_call(client, token, "step_done", agent_step=PLAN_STEPS[role], summary=PLAN)
+    plan, = asks(scope)
+    assert (plan.ask_id, plan.harness, plan.plan, plan.parts) == (receipt["gate_ask_id"], "codex_tab", PLAN, [])
+    async with api as web:
+        response = await approve_plan(web, plan)
+        assert response.status_code == 200, response.text
+    assert sent == []
+
+
+async def test_a_codex_tab_writer_is_told_to_read_its_plans_go_with_work_item_get(
+    caller, factory_work_item_project, api,
+):
+    """A Codex tab start line carries no frame, so step_done's description is the writer's only word on the go. It
+    tells the writer to read the decision under plan_review with work_item_get, which shows it, and keeps the
+    engine's own words for Code."""
+    item, scope, _, token, client = _agent(caller, factory_work_item_project, role="build", harness="codex_tab")
+    tools = {tool["name"]: tool for tool in (await mcp.rpc(client, token, "tools/list"))["result"]["tools"]}
+    description = tools["step_done"]["description"]
+    assert ("In a Codex tab in the person's terminal, the person approves the plan in Cowork's Inbox and then tells "
+            "you to go on, so read plan_review with work_item_get before you build: the decision approve_review_edits "
+            "is the go.") in description
+    assert "In Code, the go starts your build turn, and Code refuses a move to build until then." in description
+
+    async def plan_review() -> dict:
+        return (await mcp.library_call(client, token, "work_item_get", work_item_id=item.id))["plan_review"]
+
+    receipt = await mcp.library_call(client, token, "step_done", agent_step="plan", summary=PLAN)
+    assert (await plan_review())["state"] == "open"
+    plan, = asks(scope)
+    async with api as web:
+        assert (await approve_plan(web, plan)).status_code == 200
+    decided = await plan_review()
+    assert (decided["gate_ask_id"], decided["state"], decided["decision"]) == (receipt["gate_ask_id"], "answered", APPROVE)
 
 
 @pytest.mark.parametrize(("role", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
@@ -807,6 +851,31 @@ async def test_the_sweep_sends_a_go_whose_claim_outlived_its_process(
     assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) not in (None, stranded.used_at)
 
 
+async def test_a_go_for_a_writer_factory_stopped_waits_for_its_resume(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """Stop on a writer that waits on its Plan ask holds the wrap-up on the ask. The plan's go then closes the ask,
+    and the row waits for its turn's end to write its note. The go starts no build turn, from the answer's reconcile,
+    the sweep or a send: it stays due for the agent's Resume."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+        plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service,
+                                       session_id=session_id, flow_agent="build")
+        await asyncio.to_thread(service.engine_events.drain, session_id=session_id)
+        stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id, "how": "wrap_up"})
+        assert stopped.status_code == 200, stopped.text
+        sent = len(engine.prompts)
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(send_due_build_turns, db_uri=factory_home.db_uri)
+    row, = [row for row in read_factory_state(db_uri=factory_home.db_uri).sessions if row.session_id == session_id]
+    assert (row.state, row.line_code) == ("stopping", "stopping_wrap_up")
+    assert send_build_turn(db_uri=factory_home.db_uri, session_id=session_id, service=service, credentials=CREDS) is False
+    assert (service.get_session(session_id).task_mode, engine.prompts[sent:]) == ("plan", [])
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is None
+
+
 async def test_a_refused_build_send_clears_its_claim_so_a_later_reconcile_sends(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
 ):
@@ -1127,7 +1196,7 @@ async def test_the_sweep_moves_only_the_desktops_own_code_tasks(caller, factory_
         return CREDS
 
     monkeypatch.setattr(coding_service, "get_coding_service", code_service)
-    monkeypatch.setattr(engine_plan_go, "_desktop_credentials", credentials)
+    monkeypatch.setattr(engine_plan_go, "desktop_credentials", credentials)
     with caplog.at_level(logging.WARNING):
         # A Code service that keeps another Factory store reads no task and no key for this one, from the sweep or
         # from a route's reconcile.
@@ -1155,7 +1224,7 @@ async def test_the_sweep_passes_over_a_writer_whose_code_task_was_deleted(
 
     monkeypatch.setattr(coding_service, "get_coding_service",
                         lambda: SimpleNamespace(factory_db_uri=writer.db_uri, get_session=deleted))
-    monkeypatch.setattr(engine_plan_go, "_desktop_credentials", lambda: CREDS)
+    monkeypatch.setattr(engine_plan_go, "desktop_credentials", lambda: CREDS)
     with caplog.at_level(logging.WARNING):
         send_due_build_turns(db_uri=writer.db_uri)
     # The hold and the send each looked for the task, and neither had anything to move.
@@ -1223,8 +1292,9 @@ async def test_a_launch_that_does_not_read_as_one_keeps_its_task_in_plan(caller,
 
 
 def test_every_agent_that_writes_code_has_a_plan_step():
-    """The desktop pairs its writer set with NO_CODE_AGENTS, so this table covers exactly the agents outside it."""
-    assert set(PLAN_STEPS) == set(WRITER_PLANS) == set(get_args(FlowAgent)) - NO_CODE_AGENTS
+    """The desktop pairs its writer set with NO_CODE_AGENTS, so this table covers exactly the agents outside it, and
+    so does WRITERS, which the branch folders and the relaunch contract read."""
+    assert set(PLAN_STEPS) == set(WRITER_PLANS) == WRITERS == set(get_args(FlowAgent)) - NO_CODE_AGENTS
 
 
 async def test_only_a_plan_go_sends_a_build_turn(caller, factory_work_item_project, api, monkeypatch):

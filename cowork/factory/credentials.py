@@ -23,8 +23,8 @@ from cowork.coding.inference_proxy import INFERENCE_PATHS
 from cowork.factory.ask_ids import decode_ask_id
 from cowork.factory.ask_refusals import record_window_refusal
 from cowork.factory.contract import (
-    GO_CHECK_PATH, HOSTED_TAB_PATH, OTLP_PATH, SESSION_END_PATH, SIDELOAD_PATH, STOP_ALL_NOW_PATH, STOP_NOW_PATH,
-    STOP_OBSERVATION_PATH, STOP_READY_PATH,
+    FACTORY_PROJECT_EXTRA_FOLDERS_PATH, GO_CHECK_PATH, HOSTED_TAB_PATH, OTLP_PATH, SESSION_END_PATH, SIDELOAD_PATH, STOP_ALL_NOW_PATH,
+    STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH,
 )
 from cowork.factory.engine_inference import observe_engine_response
 from cowork.factory.event_stream import append_event
@@ -49,6 +49,8 @@ _BRANCH_PATH = re.compile(r"/api/v1/factory/work-items/[^/]+/branch(?:-check)?/?
 _LAUNCH_PREFIXES = (GO_CHECK_PATH.rsplit("/", 1)[0] + "/", HOSTED_TAB_PATH.split("{", 1)[0])
 #: Desktop main's End agent, which takes the same bearer.
 _SESSION_END = re.compile(SESSION_END_PATH.format(session_id="[^/]+") + "/?")
+#: A Project's extra folders, which every agent of the Project may read and write.
+_EXTRA_FOLDERS = re.compile(FACTORY_PROJECT_EXTRA_FOLDERS_PATH.format(project_id="[^/]+") + "/?")
 _CODEX_INFERENCE = frozenset(f"/api/v1/coding/inference/{path}" for path in INFERENCE_PATHS)
 _CLAUDE_INFERENCE = frozenset({
     "/api/v1/coding/anthropic/v1/messages",
@@ -195,7 +197,7 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
 
         if (path.startswith("/api/v1/factory/sessions/") and path.rstrip("/").endswith("/tokens")) or (
             path.rstrip("/") == _WORKTREES_PATH or path.startswith(_WORKTREES_PATH + "/") or _BRANCH_PATH.fullmatch(path)
-            or path.startswith(_LAUNCH_PREFIXES) or _SESSION_END.fullmatch(path)
+            or path.startswith(_LAUNCH_PREFIXES) or _SESSION_END.fullmatch(path) or _EXTRA_FOLDERS.fullmatch(path)
             or path in (FACTORY_KIND_OF_WORK_PATH, FACTORY_DEFAULT_PICKS_PATH)
             or path.startswith((FACTORY_KIND_OF_WORK_PATH + "/", FACTORY_DEFAULT_PICKS_PATH + "/"))
             or path in {STOP_NOW_PATH, STOP_ALL_NOW_PATH, STOP_READY_PATH, STOP_OBSERVATION_PATH, SIDELOAD_PATH}

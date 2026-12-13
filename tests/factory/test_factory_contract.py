@@ -3,13 +3,14 @@ and the lines the sidecar writes for it. A change to a mirrored value needs
 the same change there."""
 
 from datetime import timedelta
+from pathlib import PureWindowsPath
 from typing import get_args
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory import ask_records, contract, hook_inputs, tray, tray_contracts
+from cowork.factory import ask_records, contract, hook_inputs, send_record_contracts, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 
@@ -115,6 +116,12 @@ def test_the_mirrored_tray_values():
     assert contract.DIALOG_PROMPT_GRACE_SECONDS == 2
     assert contract.TRAY_DRAIN_MARGIN_SECONDS == 2
     assert contract.TRAY_SENDING_TIMEOUT_SECONDS == 120
+    assert contract.FACTORY_TRAY_RELEASE_PATH == "/api/v1/factory/library/tray/sends/{send_id}/release"
+    assert contract.FACTORY_TRAY_SEND_NOTES_PATH == "/api/v1/factory/library/tray/sends/{send_id}/notes"
+    assert contract.FACTORY_SEND_RECORDS_PATH == "/api/v1/factory/send-records"
+    assert contract.FACTORY_SEND_RECORD_PATH == "/api/v1/factory/send-records/{record_id}"
+    assert contract.FACTORY_SEND_RECORD_TAKEN_PATH == "/api/v1/factory/send-records/{record_id}/taken"
+    assert contract.FACTORY_QUEUED_SENDS_PATH == "/api/v1/factory/queued-sends"
     # The tray's sweep returns a lost send on the mirrored clock.
     assert tray.TRAY_SENDING_TIMEOUT == timedelta(seconds=contract.TRAY_SENDING_TIMEOUT_SECONDS)
 
@@ -123,16 +130,21 @@ def test_the_tray_literals_and_bodies():
     """The send states, reasons and body fields the window and desktop main
     read under these names."""
     assert get_args(tray_contracts.TraySendState) == (
-        "sending", "typed", "next_step", "read", "answered", "returned", "resolved",
+        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
         "stale_passage", "no_writer", "harness_not_supported", "input_not_clear", "not_delivered", "taken_back",
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
+        "removed_by_user", "restarted", "switched_accounts",
     )
+    assert get_args(tray_contracts.TrayHoldReason) == (
+        "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
+    )
+    assert get_args(tray_contracts.TrayRemovedReason) == ("removed_by_user", "restarted", "switched_accounts")
     assert get_args(tray_contracts.TrayQueuedReason) == (
         "unsent_text", "input_not_clear", "not_delivered", "needs_you", "no_input_state", "writer_paused",
-        "open_sends_limit",
+        "open_sends_limit", "stopped",
     )
     assert tray_contracts.TRAY_REOPENABLE_REASONS == {"taken_back"}
     assert tray_contracts.TRAY_REOPENABLE_KEPT == 10
@@ -140,23 +152,30 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayTakeBackEvidence) == ("queued", "fresh", "restored", "stopped")
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
-        "delivery_pending", "page_check_failed", "invalid_argument",
+        "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
     assert get_args(tray_contracts.TrayWriterHarness) == get_args(ask_records.Harness)
     assert get_args(tray_contracts.TrayDeliveryResult) == (
-        "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done",
+        "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed",
     )
-    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "held")
+    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held")
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
-    assert tray_contracts.TRAY_OPEN_STATES == {"sending", "typed", "next_step", "read", "answered"}
+    assert tray_contracts.TRAY_OPEN_STATES == {"sending", "queued", "typed", "next_step", "read", "answered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
         "agent_name", "asked_since_prompt", "delivered", "harness", "inline", "parts", "reason", "recent_prompts",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
-    assert sorted(tray_contracts.TrayDelivery.model_fields) == ["at", "entered_at", "evidence", "reason", "result"]
+    assert sorted(tray_contracts.TrayDelivery.model_fields) == [
+        "after_keys", "at", "entered_at", "evidence", "reason", "result", "send_now",
+    ]
+    assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "screen", "send_now"]
+    assert tray_contracts.TRAY_RELEASE_ATTEMPT_ID_PATTERN == r"^ra_[0-9a-f]{32}$"
+    assert sorted(tray_contracts.TrayNotesEdit.model_fields) == ["notes"]
+    assert sorted(tray_contracts.TrayNoteEdit.model_fields) == ["note", "note_id"]
+    assert sorted(tray_contracts.TraySendRowNote.model_fields) == ["anchor", "line", "note", "note_id"]
     assert sorted(tray_contracts.TraySendRequest.model_fields) == ["notes", "page_id", "screen", "to"]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
@@ -164,8 +183,9 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "reason", "returned_at", "send_id"]
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
-        "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "page_id", "passages",
-        "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id", "state", "updated_at",
+        "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
+        "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id",
+        "state", "updated_at",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):
@@ -180,7 +200,7 @@ def test_the_tray_literals_and_bodies():
             {"note_id": "n", "resolved_version": 1, "line": contract.TRAY_LINE_MAX + 1},
         )
     with pytest.raises(ValidationError):
-        tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "stopped"})
+        tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "tab_gone"})
     note = {"note_id": "n", "resolved_version": 1, "line": 1}
     assert tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note]}).screen is None
     for turn in ("idle", "working"):
@@ -233,6 +253,120 @@ def test_the_tray_literals_and_bodies():
     assert entered.entered_at is not None and entered.entered_at.tzinfo is not None
     with pytest.raises(ValidationError):
         tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
+
+
+def test_the_queue_s_tray_bodies():
+    """A removed report names why desktop main took the send out of its
+    queue, a queued one keeps desktop main's queued reasons, Send now rides
+    only a written report, and ``after_keys`` only a queued one."""
+    for reason in get_args(tray_contracts.TrayRemovedReason):
+        assert tray_contracts.TrayDelivery.model_validate({"result": "removed", "reason": reason}).reason == reason
+    for reason in get_args(tray_contracts.TrayQueuedReason):
+        assert tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": reason}).reason == reason
+    after_keys = {"result": "queued", "reason": "input_not_clear", "after_keys": True}
+    assert tray_contracts.TrayDelivery.model_validate(after_keys).after_keys is True
+    assert tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "unsent_text"}).after_keys is False
+    for refused in (
+        {"result": "removed"},
+        {"result": "removed", "reason": "unsent_text"},
+        {"result": "queued", "reason": "removed_by_user"},
+        {"result": "tab_gone", "reason": "restarted"},
+        {"result": "queued", "reason": "unsent_text", "send_now": True},
+        {"result": "removed", "reason": "restarted", "send_now": True},
+        {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "after_keys": True},
+        {"result": "removed", "reason": "restarted", "after_keys": True},
+        {"result": "tab_gone", "after_keys": True},
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TrayDelivery.model_validate(refused)
+    written = {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "send_now": True}
+    assert tray_contracts.TrayDelivery.model_validate(written).send_now is True
+    assert tray_contracts.TrayRelease.model_validate({}) == tray_contracts.TrayRelease(
+        screen=None, send_now=False, attempt_id=None,
+    )
+    attempt = "ra_" + "0123456789abcdef" * 2
+    assert tray_contracts.TrayRelease.model_validate({"attempt_id": attempt}).attempt_id == attempt
+    for refused in (
+        {"send_now": True, "reason": "needs_you"},
+        {"attempt_id": "ra_1"},
+        {"attempt_id": "ra_" + "A" * 32},
+        {"attempt_id": "snd_" + "0" * 32},
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TrayRelease.model_validate(refused)
+    edit = {"note_id": "tn_1", "note": "x" * contract.TRAY_NOTE_MAX_CHARS}
+    assert tray_contracts.TrayNotesEdit.model_validate({"notes": [edit]}).notes[0].note == edit["note"]
+    assert tray_contracts.TrayNotesEdit.model_validate({"notes": [{"note_id": "tn_1", "note": None}]})
+    for refused in (
+        {"notes": [{"note_id": "", "note": "x"}]},
+        {"notes": [{"note_id": "tn_1", "note": "x" * (contract.TRAY_NOTE_MAX_CHARS + 1)}]},
+        {"notes": [{"note_id": "tn_1", "note": "x", "anchor": {}}]},
+        {"notes": [{"note_id": f"tn_{index}", "note": "x"} for index in range(contract.TRAY_SEND_MAX_NOTES + 1)]},
+    ):
+        with pytest.raises(ValidationError):
+            tray_contracts.TrayNotesEdit.model_validate(refused)
+
+
+def test_the_send_record_literals_and_bodies():
+    """The send record's literals and bodies desktop main writes and reads under these names."""
+    records = send_record_contracts
+    assert get_args(records.SendBox) == ("chat_view", "dock")
+    assert get_args(records.SendRecordState) == ("queued", "written", "tab_gone", "removed")
+    assert get_args(records.SendRecordReason) == (
+        "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
+        "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+    )
+    assert get_args(records.SendRecordRefusal) == (
+        "not_found", "send_record_closed", "invalid_argument", "harness_not_supported", "send_record_queued",
+    )
+    assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
+    assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
+    assert sorted(records.SendRecordWrite.model_fields) == [
+        "box", "entered_at", "reason", "screen", "send_now", "session_id", "state", "text",
+    ]
+    assert sorted(records.SendRecordRow.model_fields) == [
+        "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "taken_at", "text",
+        "updated_at", "written_at",
+    ]
+    assert sorted(records.SendRecordAnswer.model_fields) == [
+        "asked_since_prompt", "delivered", "harness", "recent_prompts", "record", "writer_state",
+    ]
+    assert sorted(records.SendRecordList.model_fields) == ["records"]
+    assert sorted(records.QueuedSends.model_fields) == ["records", "returned", "tray"]
+    base = {"session_id": "s", "box": "chat_view"}
+    accepted = [
+        {**base, "state": "queued", "text": "x" * records.SEND_RECORD_TEXT_MAX_CHARS},
+        {**base, "state": "queued", "text": "go", "send_now": True, "screen": {"session_id": "s", "turn": "idle"}},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00.120Z", "send_now": True},
+        {**base, "state": "tab_gone"},
+        *({**base, "state": "removed", "reason": reason}
+          for reason in ("removed_by_user", "restarted", "switched_accounts", "not_delivered")),
+    ]
+    for body in accepted:
+        records.SendRecordWrite.model_validate(body)
+    for refused in (
+        {**base, "state": "queued"},
+        {**base, "state": "queued", "text": ""},
+        {**base, "state": "queued", "text": "x" * (records.SEND_RECORD_TEXT_MAX_CHARS + 1)},
+        {**base, "state": "written", "text": "go", "entered_at": "2026-12-09T09:00:00Z"},
+        {**base, "state": "written"},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00"},
+        {**base, "state": "queued", "text": "go", "entered_at": "2026-12-09T09:00:00Z"},
+        {**base, "state": "removed"},
+        {**base, "state": "removed", "reason": "needs_you"},
+        {**base, "state": "queued", "text": "go", "reason": "restarted"},
+        {**base, "state": "queued", "text": "go", "reason": "not_delivered"},
+        {**base, "state": "tab_gone", "reason": "not_delivered"},
+        {**base, "state": "tab_gone", "send_now": True},
+        {**base, "state": "removed", "reason": "restarted", "send_now": True},
+        {**base, "state": "tab_gone", "screen": {"session_id": "s", "turn": "idle"}},
+        {**base, "state": "queued", "text": "go", "box": "sidebar"},
+        {**base, "state": "queued", "text": "go", "session_id": ""},
+        {**base, "state": "queued", "text": "go", "record_id": "rec_1"},
+        {**base, "state": "queued", "text": "\ud800"},
+    ):
+        with pytest.raises(ValidationError):
+            records.SendRecordWrite.model_validate(refused)
 
 
 def test_the_agent_rows_tools_cause_keeps_its_name_and_type():
@@ -380,6 +514,30 @@ def test_the_repository_without_remote_detail():
     }
 
 
+def test_the_extra_folders_values():
+    """A Project's extra folders, as the window saves them and desktop main reads its launch answers."""
+    assert contract.FACTORY_PROJECT_EXTRA_FOLDERS_PATH == "/api/v1/factory/projects/{project_id}/extra-folders"
+    assert (contract.EXTRA_FOLDERS_MAX, contract.EXTRA_FOLDER_MAX_CHARS) == (16, 1024)
+    assert contract.ERROR_FOLDER_HEADER == "X-MindsHub-Error-Folder"
+    assert contract.EXTRA_FOLDER_UNAVAILABLE == "extra_folder_unavailable"
+    assert [code.value for code in contract.ExtraFolderRefusalCode] == [
+        "folder_not_absolute", "folder_missing", "not_a_folder", "inside_private_storage", "contains_private_storage",
+        "user_config_folder", "overlaps_project_folder", "unsupported_characters",
+    ]
+    assert contract.ExtraFolderRefusalDetail(code="not_a_folder", folder="/f").model_dump(mode="json") == {
+        "code": "not_a_folder", "folder": "/f",
+    }
+    assert list(contract.ExtraFolders.model_fields) == ["project_id", "folders"]
+    assert list(contract.ExtraFoldersWrite.model_fields) == ["folders"]
+    with pytest.raises(ValidationError):
+        contract.ExtraFoldersWrite.model_validate({"folders": ["/f"] * (contract.EXTRA_FOLDERS_MAX + 1)})
+    with pytest.raises(ValidationError):
+        contract.ExtraFoldersWrite.model_validate({"folders": [], "project_id": "p"})
+    # An answer from a sidecar that sends no list reads as none.
+    assert contract.GoCheckAnswer.model_validate(_go_answer()).extra_folders == []
+    assert contract.GoCheckAnswer.model_validate(_go_answer(extra_folders=["/shared"])).extra_folders == ["/shared"]
+
+
 def test_the_launch_routes_and_codes():
     """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
     assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
@@ -390,14 +548,14 @@ def test_the_launch_routes_and_codes():
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_unsupported", "go_invalid_origin",
         "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
-        "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running",
+        "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     assert get_args(contract.LaunchFailedReason) == (
         "go_check_unanswered", "start_line_refused", "model_refused", "effort_refused", "permission_mode_refused",
         "agent_writes_code", "branch_missing", "worktree_failed", "worktrees_folder_project_unavailable",
         "worktrees_folder_default_unavailable", "port_name_reserved", "tokens_failed", "config_unreadable",
-        "files_failed", "spawn_failed", "sideload_unconfirmed",
+        "files_failed", "spawn_failed", "sideload_unconfirmed", "extra_folder_unavailable",
     )
     assert get_args(contract.PermissionModeFlag) == (
         "default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions",
@@ -447,6 +605,24 @@ CODEX_ANSWER = {**CLAUDE_ANSWER, "harness": "codex_tab", "harness_session_id": C
                 "resume_effort": "ultra"}
 
 
+@pytest.mark.parametrize(("home", "accepted"), [
+    # Must hold: a drive and a root, and a UNC share.
+    ("C:\\Users\\me\\.codex", True), ("D:/codex", True), ("\\\\server\\share\\codex", True),
+    # Must stay free: a rooted path with no drive, which Node's path.isAbsolute takes, a drive-relative path,
+    # and a relative one.
+    ("\\codex-home", False), ("/codex-home", False), ("C:codex", False), ("codex", False),
+])
+def test_a_windows_sidecar_takes_a_codex_home_only_with_its_drive(monkeypatch, home, accepted):
+    """The rule desktop main mirrors before it names a home in a spawn on Windows (``contract._absolute_path``)."""
+    monkeypatch.setattr(contract, "PurePath", PureWindowsPath)
+    adapter = TypeAdapter(contract.CodexHomeText)
+    if accepted:
+        assert adapter.validate_python(home) == home
+    else:
+        with pytest.raises(ValidationError):
+            adapter.validate_python(home)
+
+
 def test_the_launch_bodies():
     assert list(contract.GoCheckRequest.model_fields) == [
         "ask_id", "session_id", "telemetry", "harness_version", "expected_opened_seq",
@@ -454,15 +630,23 @@ def test_the_launch_bodies():
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "model",
-        "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md", "plugin_skills",
-        "sideload_locked",
+        "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md", "extra_folders",
+        "plugin_skills", "sideload_locked",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown"]
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
-        "cowork_tools",
+        "cowork_tools", "codex_home", "trust_step",
     ]
+    # A Codex tab names the Codex home its process runs with; a Claude Code tab names none.
+    assert contract.CODEX_HOME_MAX_CHARS == 4096
+    home = TypeAdapter(contract.CodexHomeText)
+    for accepted in ("/Users/me/.codex", "/" + "a" * 4095):
+        assert home.validate_python(accepted) == accepted
+    for refused in ("dotfiles/codex", "~/.codex", "", "/Users/me/\0codex", "/" + "a" * 4096):
+        with pytest.raises(ValidationError):
+            home.validate_python(refused)
     # A Codex tab registers with no conversation id, or with the Codex
     # conversation a restore resumed; ``hosted_tabs.record_spawned`` keeps
     # Claude Code on its v4 session id.
@@ -472,9 +656,20 @@ def test_the_launch_bodies():
         assert contract.HostedTabSpawned.model_validate(
             {**spawned, "harness_session_id": conversation},
         ).harness_session_id == conversation
+    assert contract.HostedTabSpawned.model_validate({**spawned, "harness_session_id": None}).codex_home is None
+    assert contract.HostedTabSpawned.model_validate(
+        {**spawned, "harness_session_id": None, "codex_home": None},
+    ).codex_home is None
     for conversation in REFUSED_CONVERSATIONS:
         with pytest.raises(ValidationError):
             contract.HostedTabSpawned.model_validate({**spawned, "harness_session_id": conversation})
+    # A spawn says whether its process runs Codex's trust step, which a relaunch's own answer may not say.
+    assert contract.HostedTabSpawned.model_validate({**spawned, "harness_session_id": None}).trust_step is False
+    assert contract.HostedTabSpawned.model_validate(
+        {**spawned, "harness_session_id": None, "trust_step": True},
+    ).trust_step is True
+    with pytest.raises(ValidationError):
+        contract.HostedTabSpawned.model_validate({**spawned, "harness_session_id": None, "trust_step": "true"})
     # A Codex tab's go check may open Codex's trust step.
     check = contract.GoCheckRequest.model_validate({
         "ask_id": "ask-1", "session_id": CLAUDE_SESSION, "telemetry": "cowork", "harness_version": "0.175.0",
@@ -504,6 +699,7 @@ def test_the_relaunch_routes_and_values():
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
+        "extra_folder_unavailable",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -524,8 +720,8 @@ def test_the_relaunch_bodies():
     fields = sorted([
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "plugin_skills", "tab_open", "ports", "sideload_locked", "start_line",
-        "trust_step", "ask_first", "pick_hint",
+        "permission_mode", "conversation_empty", "memory_md", "extra_folders", "plugin_skills", "tab_open", "ports", "sideload_locked", "start_line",
+        "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         assert sorted(model.model_fields) == fields
@@ -537,7 +733,8 @@ def test_the_relaunch_bodies():
     claude = RELAUNCH_ANSWER.validate_python(CLAUDE_ANSWER)
     assert (type(claude), claude.resume_effort) == (contract.ClaudeRelaunchAnswer, "xhigh")
     assert RELAUNCH_ANSWER.dump_python(claude, mode="json") == {
-        **CLAUDE_ANSWER, "ports": {}, "start_line": None, "trust_step": False, "ask_first": False, "pick_hint": None,
+        **CLAUDE_ANSWER, "ports": {}, "extra_folders": [], "start_line": None, "trust_step": False, "ask_first": False,
+        "plan_approved": False, "pick_hint": None,
     }
     codex = RELAUNCH_ANSWER.validate_python(CODEX_ANSWER)
     assert (type(codex), codex.harness_session_id, codex.effort) == (
@@ -555,7 +752,7 @@ def test_the_relaunch_bodies():
 @pytest.mark.parametrize("change", [
     *({"harness_session_id": conversation} for conversation in (None, CODEX_CONVERSATION, *REFUSED_CONVERSATIONS)),
     {"effort": "ultra"}, {"resume_effort": "ultra"}, {"resume_effort": "ultrathink"},
-    {"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}, {"pick_hint": "Build wi_1"},
+    {"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}, {"plan_approved": True}, {"pick_hint": "Build wi_1"},
 ])
 def test_a_claude_code_relaunch_answer_takes_only_what_claude_code_resumes(change):
     """A recorded v4 session at a Claude Code effort, and no Codex tab field."""
@@ -568,6 +765,10 @@ def test_a_claude_code_relaunch_answer_takes_only_what_claude_code_resumes(chang
     {"effort": "minimal"}, {"ultracode": True}, {"resume_model": "gpt-5.5"}, {"permission_pick": "default"},
     {"permission_mode": "default"},
     {"harness_session_id": None, "start_line": "Build wi_1", "trust_step": True},
+    {"plan_approved": True, "ask_first": False},
+    {"plan_approved": True, "ask_first": True, "flow_agent": "answer"},
+    {"plan_approved": True, "ask_first": True, "harness_session_id": None},
+    {"plan_approved": True, "ask_first": True, "trust_step": True},
     # The hint names the conversation to pick, so only a relaunch that opens Codex's picker carries one.
     {"pick_hint": "Build wi_1"},
     {"harness_session_id": None, "pick_hint": "Build wi_1", "start_line": "Build wi_1"},

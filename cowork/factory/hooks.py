@@ -7,8 +7,8 @@ import hashlib
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import monotonic, perf_counter
 from weakref import WeakValueDictionary
 
@@ -18,6 +18,8 @@ from starlette.requests import ClientDisconnect
 
 from cowork.capability_tokens import CapabilityRecord, live_hook_sessions
 from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionWait
+from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, CodexHook, CodexHookInput, hook_key
+from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
 from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, source_event_id
 from cowork.factory.mcp import router as mcp_router
@@ -33,7 +35,7 @@ _MAX_QUEUED_BYTES = 64 * 1024 * 1024
 @dataclass(frozen=True)
 class ReceivedHook:
     capability: CapabilityRecord
-    payload: ClaudeHook
+    payload: ClaudeHook | CodexHook
     received_at: datetime
     #: ``perf_counter()`` at ``received_at``; None for a hook no socket received.
     received_clock: float | None = None
@@ -133,7 +135,10 @@ class HookReceiver:
                 for expired in self._seen.keys() - live:
                     del self._seen[expired]
                 self._next_prune = now + 60
-            event_id = source_event_id(hook.payload)
+            if isinstance(hook.payload, CodexHookInput):
+                event_id = hook_key(payload=hook.payload, launch_seq=hook.capability.scope.launch_seq)
+            else:
+                event_id = source_event_id(hook.payload)
             if event_id is not None:
                 digest = hashlib.sha256(event_id.encode()).digest()
                 if digest in self._seen.get(session_id, ()):
@@ -153,7 +158,7 @@ class HookReceiver:
             self._seen.setdefault(session_id, set()).add(digest)
         return True, None
 
-    async def handle(self, request: Request, *, db_uri: str) -> dict[str, JsonValue]:
+    async def handle(self, request: Request, *, db_uri: str, account_home: Path | None = None) -> dict[str, JsonValue]:
         capability: CapabilityRecord = request.state.capability
         received_at = datetime.now(UTC)
         started = perf_counter()
@@ -163,7 +168,8 @@ class HookReceiver:
         async with lock:
             body = await _read_hook_body(request)
             try:
-                payload = HOOK_INPUT.validate_json(body)
+                adapter = CODEX_HOOK_INPUT if capability.scope and capability.scope.harness == "codex_tab" else HOOK_INPUT
+                payload = adapter.validate_json(body)
             except ValidationError:
                 # Pydantic's input/context can contain the prompt or tool input.
                 raise HTTPException(status_code=422, detail="Invalid hook input") from None
@@ -190,6 +196,11 @@ class HookReceiver:
         handler = self.permission_handler
         if wait is not None:
             response = wait.wait()
+        elif isinstance(payload, CodexSessionStart) and account_home is not None:
+            from cowork.factory.codex_hook_adapter import session_start_memory
+
+            memory = await asyncio.to_thread(session_start_memory, hook=hook, account_home=account_home, limit=MAX_HOOK_BYTES)
+            return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": memory}} if memory else {}
         elif admitted and isinstance(payload, PermissionRequest) and handler is not None:
             response = handler(hook)
         else:
@@ -225,13 +236,21 @@ async def _read_hook_body(request: Request) -> bytearray:
     return body
 
 
-def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None) -> FastAPI:
+def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, account_home: Path | None = None) -> FastAPI:
     """Mount only the private capability routes. Bind this app to the checked Unix socket."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     if receiver is None:
         from cowork.factory.claude_hook_adapter import store_hook_with_permissions
+        from cowork.factory.codex_hook_adapter import store_hook as store_codex_hook
 
-        receiver = HookReceiver(consumer=partial(store_hook_with_permissions, permissions=ClaudePermissions(db_uri)))
+        permissions = ClaudePermissions(db_uri)
+
+        def store(hook: ReceivedHook) -> tuple[bool, PermissionWait | None]:
+            if isinstance(hook.payload, CodexHookInput):
+                return store_codex_hook(hook=hook), None
+            return store_hook_with_permissions(hook, permissions=permissions)
+
+        receiver = HookReceiver(consumer=store)
     hook_receiver = receiver
     app.state.hook_receiver = hook_receiver
     app.add_middleware(SocketCapabilityMiddleware, db_uri=db_uri)
@@ -239,6 +258,6 @@ def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None) -> Fas
 
     @app.post(HOOKS_PATH, response_model=None)
     async def receive_hook(request: Request) -> dict[str, JsonValue]:
-        return await hook_receiver.handle(request, db_uri=db_uri)
+        return await hook_receiver.handle(request, db_uri=db_uri, account_home=account_home)
 
     return app

@@ -599,10 +599,12 @@ def _observe_hook(
     changes.closed = _settle(db, rows, hook)
     if isinstance(payload, Interrupt):
         _interrupt_list_closed(db, owned, payload)
-    # The generic notification might have come from a separate sandbox network
-    # dialog in the same turn. One Terminal card must survive the detailed tool's completion.
-    # An ask the window answered leaves none: Claude Code sends that notification for
-    # the dialog an Inbox answer waits on, and the agent list opens a card for any
+    # A generic notification that opened its card before a detailed report took
+    # the card over (``permission_notice``) might have come from a separate
+    # sandbox network dialog in the same turn, which no hook reports. One
+    # Terminal card must survive the detailed tool's completion. An ask the
+    # window answered leaves none: Claude Code sends that notification for the
+    # dialog an Inbox answer waits on, and the agent list opens a card for any
     # dialog that still waits (cowork.factory.claude_agent_view).
     unresolved_notice = any(row.state != "open" and row.hook_match.get("permission_notice") and row.sent_at is None
                             for row in rows)
@@ -650,9 +652,10 @@ def _observe_hook(
                 and not _writers_own(row)
             ]
         if matching:
-            own = [row for row in matching if _writers_own(row)]
-            if origin == "permission_prompt" and own and all(row.hook_match["origin"] != "permission_prompt" for row in matching):
-                own[0].hook_match = {**own[0].hook_match, "permission_notice": True}
+            # Claude Code reminds the user of the dialog on screen about 6 s
+            # after it opens, so a notification that finds a dialog's card open
+            # is that dialog's reminder, as desktop main reads it, and changes
+            # nothing: the dialog's own hooks close its card.
             return
         kind = "question" if origin in _ELICITATION_NOTICES else "permission"
         summary = "Permission" if kind == "permission" else "MCP"

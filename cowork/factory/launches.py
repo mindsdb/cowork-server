@@ -69,6 +69,7 @@ from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_pat
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.records import launch_pick
 from cowork.factory.session_launches import (
     active_agent_launch_in_transaction,
@@ -82,7 +83,7 @@ from cowork.factory.start_box import (
     notify_proposer_in_transaction,
 )
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind, short_work_item_id
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
@@ -145,16 +146,20 @@ def reinstall_mcp_shim_if_missing() -> None:
     install_mcp_shim(home=home)
 
 
-def _launch_names(*, flow_agent: FlowAgent, number: int) -> list[str]:
-    """Names to try in order: ``build-12``, then ``build-12b`` to ``build-12z``, then ``build-12-27`` on."""
-    base = f"{flow_agent.replace('_', '-')}-{number}"
-    letters = [f"{base}{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"]
+def _launch_names(*, flow_agent: FlowAgent, work_item_id: str) -> list[str]:
+    """Names to try in order: the agent and the work item's short ID, ``build-3f9a1c2e``, then
+    ``build-3f9a1c2e-b`` to ``build-3f9a1c2e-z``, then ``build-3f9a1c2e-27`` on. The letter keeps its hyphen:
+    ``b`` to ``f`` are hex digits, so a bare letter would read as a longer ID."""
+    base = f"{flow_agent.replace('_', '-')}-{short_work_item_id(work_item_id=work_item_id)}"
+    letters = [f"{base}-{letter}" for letter in "bcdefghijklmnopqrstuvwxyz"]
     return [base, *letters]
 
 
-def unique_launch_name(*, session: Session, user_id: str, project_id: str, flow_agent: FlowAgent, number: int) -> str:
+def unique_launch_name(
+    *, session: Session, user_id: str, project_id: str, flow_agent: FlowAgent, work_item_id: str,
+) -> str:
     """The first name no open launch in the project holds, read under the write lock."""
-    candidates = _launch_names(flow_agent=flow_agent, number=number)
+    candidates = _launch_names(flow_agent=flow_agent, work_item_id=work_item_id)
     taken = taken_launch_names(session=session, user_id=user_id, project_id=project_id, prefix=candidates[0])
     for name in candidates:
         if name not in taken:
@@ -390,7 +395,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 
 def use_go_in_transaction(
-    *, session: Session, request: GoCheckRequest, memory_md: str,
+    *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits."""
@@ -445,7 +450,7 @@ def use_go_in_transaction(
     else:
         name = unique_launch_name(
             session=session, user_id=row.user_id, project_id=row.project_id,
-            flow_agent=pick.flow_agent, number=work_item.number,
+            flow_agent=pick.flow_agent, work_item_id=work_item.id,
         )
     approved = HarnessPick.model_validate(pick.model_dump())
     launched_pick = approved
@@ -466,8 +471,7 @@ def use_go_in_transaction(
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
     ))
     if pick.harness == "claude_code":
-        # The engine reads its frame when its runtime opens, and nothing reads a Codex tab's memory.md yet, so only
-        # Claude Code's memory.md takes it here.
+        # The engine reads its frame when its runtime opens. A Codex tab receives the memory slots on SessionStart.
         memory_md = with_frame(agent_frame(
             item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
             part_label=proposal.part_label if proposal is not None else None,
@@ -477,7 +481,7 @@ def use_go_in_transaction(
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
-        memory_md=memory_md,
+        memory_md=memory_md, extra_folders=extra_folders,
         # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here.
         plugin_skills=(
             plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)
@@ -512,8 +516,10 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     (``go_changed``), closes the go's ask and leaves a coordinator proposer its
     notice.
 
-    Prepare the shim and memory first. Reading the approved bundle inside the
-    transaction keeps a failed plugin read from consuming the go.
+    Prepare the shim, the memory and the Project's extra folders first. A
+    listed folder that fails its check raises ``ExtraFolderUnavailable``
+    before any write. Reading the approved bundle inside the transaction keeps
+    a failed plugin read from consuming the go.
     """
     if request.harness not in HOSTED_HARNESSES:
         raise GoRefused(status_code=409, detail="go_unsupported")
@@ -523,9 +529,12 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
+    extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
-            answer = use_go_in_transaction(session=db, request=request, memory_md=memory_md)
+            answer = use_go_in_transaction(
+                session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
+            )
             # Raised inside the write, so it rolls back.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                 raise GoRefused(status_code=503, detail="go_check_late")

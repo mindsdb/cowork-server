@@ -13,7 +13,7 @@ from cowork.factory.contract import FACTORY_COORDINATOR_PATH, HOSTED_TAB_VISIBIL
 from cowork.factory.event_stream import append_event
 from cowork.factory.go_records import record_go
 from cowork.factory.relaunch import restorable_tabs
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item
 from tests.factory.test_hosted_tab_relaunch import (  # noqa: F401
     PID, Agent, exited, hosted_tab, launched, relaunch, restorable, seq_headers, signed_in, spawned, started, worked,
@@ -29,7 +29,8 @@ async def test_the_list_names_each_agent_as_its_row_shows_it(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)
         assert await restorable(client=client) == [{
-            "session_id": agent.session_id, "launch_seq": agent.launch_seq, "name": "start-work-1",
+            "session_id": agent.session_id, "launch_seq": agent.launch_seq,
+            "name": f"start-work-{short_work_item_id(store.work_item_id)}",
             "flow_agent": "start_work", "work_item_id": store.work_item_id,
             "work_item_title": "Add retry to the sync job", "project_label": None, "state": "idle",
             "tab_open": True, "pid": PID, "harness_session_id": agent.conversation, "harness": "claude_code",

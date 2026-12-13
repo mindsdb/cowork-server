@@ -33,7 +33,6 @@ class RecordedWork:
 
     def __init__(self, *, db_uri, project, item_id):
         self.db_uri, self.project, self.item_id = db_uri, project, item_id
-        self.item_number = int(item_id.removeprefix("wi_"))
         self.snapshots: dict[tuple[str, int], PRSnapshot] = {}
         self.calls = []
         self.unavailable = set()
@@ -49,10 +48,10 @@ class RecordedWork:
                 selection=[RepositorySelection(resource_id=name) for name in resource_ids],
             )
             session.exec(delete(FactoryWorkItemRepositoryRow).where(
-                FactoryWorkItemRepositoryRow.work_item_id == self.item_number,
+                FactoryWorkItemRepositoryRow.work_item_id == self.item_id,
             ))
             session.add_all([
-                FactoryWorkItemRepositoryRow(work_item_id=self.item_number, position=position, **repository.model_dump())
+                FactoryWorkItemRepositoryRow(work_item_id=self.item_id, position=position, **repository.model_dump())
                 for position, repository in enumerate(repositories)
             ])
 
@@ -64,9 +63,9 @@ class RecordedWork:
 
     def create_branch(self, *, created):
         with write_transaction(db_uri=self.db_uri) as session:
-            session.get(FactoryWorkItemRow, self.item_number).branch = BRANCH
+            session.get(FactoryWorkItemRow, self.item_id).branch = BRANCH
             for row in session.exec(select(FactoryWorkItemRepositoryRow).where(
-                FactoryWorkItemRepositoryRow.work_item_id == self.item_number
+                FactoryWorkItemRepositoryRow.work_item_id == self.item_id
             )):
                 row.branch_created_at = minute(created)
 

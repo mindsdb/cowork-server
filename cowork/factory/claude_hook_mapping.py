@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from datetime import datetime
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from pydantic import JsonValue
 
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.contract import HostedHarness
 from cowork.factory.measurement_contracts import TurnOpener
 from cowork.factory.resume_effort import stop_effort_level
 
@@ -17,23 +19,51 @@ if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
 
 
-def hook_envelope(*, hook: ReceivedHook) -> dict[str, Any]:
+class HookEnvelope(TypedDict):
+    """The envelope fields (``events._Envelope``) of every event that one observation of a hosted tab, Claude
+    Code's or Codex's, maps to. Each adapter keys its events' ``source_event_id`` its own way."""
+
+    session_id: str | None
+    user_id: str
+    project_id: str
+    work_item_id: str | None
+    harness: HostedHarness
+    harness_session_id: str
+    at: datetime
+    source: Literal["hook", "otel"]
+    prompt_id: str | None
+
+
+class ClaudeHookEnvelope(HookEnvelope):
+    """A Claude Code hook's envelope, with the dedupe key its payload gives (``hook_inputs.source_event_id``)."""
+
+    source_event_id: str | None
+
+
+def hook_envelope(*, hook: ReceivedHook) -> ClaudeHookEnvelope:
     scope = hook.capability.scope
     if scope is None or scope.harness != "claude_code":
         raise ValueError("a Claude hook requires its hosted Claude launch")
-    return {
-        "user_id": scope.user_id, "project_id": scope.project_id, "work_item_id": scope.work_item_id,
-        "session_id": hook.capability.session_id, "harness": scope.harness,
-        "harness_session_id": hook.payload.session_id, "prompt_id": hook.payload.prompt_id,
-        "at": hook.received_at, "source": "hook", "source_event_id": hook_inputs.source_event_id(hook.payload),
-    }
+    return ClaudeHookEnvelope(
+        user_id=scope.user_id, project_id=scope.project_id, work_item_id=scope.work_item_id,
+        session_id=hook.capability.session_id, harness=scope.harness,
+        harness_session_id=hook.payload.session_id, prompt_id=hook.payload.prompt_id,
+        at=hook.received_at, source="hook", source_event_id=hook_inputs.source_event_id(hook.payload),
+    )
 
 
 def _answer_lengths(*, data: dict[str, JsonValue]) -> list[int]:
-    # AskUserQuestion keys its answers by question text. Cowork's ask_user returns one answer.
+    # AskUserQuestion keys its answers by question text, and Codex's request_user_input keys
+    # each question's list of answers by question id. Cowork's ask_user returns one answer.
     answers = data.get("answers")
     if isinstance(answers, dict):
-        return [len(answer) for answer in answers.values() if isinstance(answer, str)]
+        lengths: list[int] = []
+        for answer in answers.values():
+            if isinstance(answer, str):
+                lengths.append(len(answer))
+            elif isinstance(answer, dict) and isinstance(listed := answer.get("answers"), list):
+                lengths.extend(len(item) for item in listed if isinstance(item, str))
+        return lengths
     answer = data.get("answer")
     return [len(answer)] if isinstance(answer, str) else []
 
@@ -76,27 +106,37 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
         response, success = payload.tool_response, True
     else:
         response, success = payload.error, False
-    if payload.tool_name in {"AskUserQuestion", "mcp__cowork__ask_user"}:
+    return tool_used_data(
+        tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
+        response=response, success=success, from_agent=payload.agent_id is not None,
+    )
+
+
+def tool_used_data(
+    *, tool_name: str, tool_use_id: str, tool_input: dict[str, JsonValue], response: JsonValue, success: bool,
+    from_agent: bool,
+) -> events.ToolUsedData:
+    """Project a hosted tab's tool observation before either side of the call enters the journal."""
+    if tool_name in {"AskUserQuestion", "mcp__cowork__ask_user", "request_user_input"}:
         # Selected labels can occur in the options, annotations, and free-form error echoes.
         # Build both views from counts alone. No unrecognized result text enters the event.
-        input_lengths = _answer_lengths(data=payload.tool_input)
+        input_lengths = _answer_lengths(data=tool_input)
         output_lengths = _response_lengths(response=response) if success else []
         tool_input = {"answer_chars": input_lengths}
         output = json.dumps({"answer_chars": output_lengths or input_lengths})
-    elif isinstance(command := payload.tool_input.get("command"), str) and displayable_command(command) is None:
+    elif isinstance(command := tool_input.get("command"), str) and displayable_command(command) is None:
         # A tool result or error can echo the same credential as its arguments.
         tool_input = {"command": REDACTED}
         output = REDACTED if response is not None else None
     else:
-        tool_input = payload.tool_input
         # Keep field names available to the redactor until it has inspected their values.
         if response is None or isinstance(response, str):
             output = response
         else:
             output = json.dumps(sanitize(response), ensure_ascii=False)
     return events.ToolUsedData(
-        tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=payload.agent_id is not None,
+        tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
+        from_agent=from_agent,
     )
 
 

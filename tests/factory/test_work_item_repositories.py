@@ -129,7 +129,9 @@ def test_invalid_branches_roll_back_draft_or_edit(
     item = create_work_item(
         **scope, project_id=factory_work_item_project, item=WorkItemCreate(title="Draft", repositories=[selected]),
     )
-    assert (item.number, item.repositories[0].base_branch) == (1, "release/café-v2")
+    # The refused creates left no work item behind.
+    assert factory_home.rows(sql="SELECT id FROM factory_work_items") == [(item.id,)]
+    assert item.repositories[0].base_branch == "release/café-v2"
     for invalid in ("release candidate", "release..v2", "-option", "refs/.private", "feature.lock/topic", "HEAD", "@{-1}"):
         patch = WorkItemPatch(title="Renamed", repositories=[RepositorySelection(resource_id="ok", base_branch=invalid)])
         with pytest.raises(WorkItemRepositoryError, match=r"Usable \(ok\).*invalid base branch"):
