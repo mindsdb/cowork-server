@@ -320,8 +320,17 @@ def test_pr_threads_keep_root_and_replies_across_pages(reader_for):
     assert last["comments"][0]["author"] is None
 
 
-@pytest.mark.parametrize("failure", ["null-pr", "missing-resolution", "missing-page-info", "same-cursor", "oversized", "incomplete-replies"])
+@pytest.mark.parametrize("failure", [
+    "null-pr", "missing-resolution", "missing-page-info", "same-cursor", "page-budget",
+    "oversized", "oversized-path", "incomplete-replies",
+])
 def test_incomplete_thread_reads_never_report_a_clear_pr(reader_for, monkeypatch, failure):
+    if failure == "page-budget":
+        monkeypatch.setattr("cowork.coding.github_review_threads._MAX_GRAPHQL_PAGES", 1)
+    if failure in {"oversized", "oversized-path"}:
+        budget = 10 if failure == "oversized" else 512
+        monkeypatch.setattr("cowork.coding.github_review_threads._MAX_DISCUSSION_BYTES", budget)
+
     def provider(request):
         if request.url.path != "/graphql":
             return None
@@ -331,15 +340,17 @@ def test_incomplete_thread_reads_never_report_a_clear_pr(reader_for, monkeypatch
             payload = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
         elif failure == "missing-resolution":
             payload = thread_page([{"id": "unknown"}])
-        elif failure == "same-cursor":
+        elif failure in {"same-cursor", "page-budget"}:
+            if failure == "page-budget":
+                assert json.loads(request.content)["variables"]["after"] is None
             payload = thread_page([{"isResolved": True}], "repeats")
         else:
             if "thread" in json.loads(request.content)["variables"]:
                 return httpx.Response(200, json={"errors": [{"message": "private provider detail"}]})
-            if failure == "oversized":
-                monkeypatch.setattr("cowork.coding.github_review_threads._MAX_DISCUSSION_BYTES", 10)
-            payload = thread_page([{"id": "open", "isResolved": False, "path": "a.py", "line": 1, "isOutdated": False,
-                                    "comments": connection([comment(1)], "another-page")}])
+            path = "x" * 1024 if failure == "oversized-path" else "a.py"
+            more = "another-page" if failure == "incomplete-replies" else None
+            payload = thread_page([{"id": "open", "isResolved": False, "path": path, "line": 1, "isOutdated": False,
+                                    "comments": connection([comment(1)], more)}])
         return httpx.Response(200, json=payload)
 
     with pytest.raises(FactoryConnectorRefusal, match="^provider_unavailable$"):
