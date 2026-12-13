@@ -1,7 +1,8 @@
 """Both ways for the user's standards: every flow agent on Claude Code, a Codex tab and a Codex · MindsHub engine
 session, at its go and at its relaunch, with Memory on and off, through the routes desktop calls
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured in an export
-of a30c72aec, the factory-m0 commit this branch merged in last, which has no standards.
+of a30c72aec, the factory-m0 commit this branch merged in last, which has no standards. A work item with no kind hands off
+with the no-kind hand-off line, so the fixture's no-kind cases carry that line in place of a30c72aec's.
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte. With all three
 saved, each agent gets exactly the standards it takes, with Memory on and off alike: after the rest of a hosted tab's
