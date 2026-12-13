@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlmodel import col, select
 
@@ -418,13 +419,15 @@ async def test_a_mixed_batch_counts_only_held_mail_and_a_new_launch_rechecks_it(
     assert (row["held_mail"], row["mail_badge"], row["woken_by"]) == (0, None, "start-12")
 
 
-@pytest.mark.parametrize("provenance", ["native", "typed", "restarted"])
+@pytest.mark.parametrize("provenance", ["native", "typed", "restarted", "delayed", "unavailable"])
 async def test_the_native_feedback_transcript_can_arrive_after_its_http_answer(mailroom, tmp_path, monkeypatch, provenance):
-    from cowork.factory.claude_mail_feedback import admit_feedback, recover_feedback
+    from cowork.factory.claude_mail_feedback import pending_feedback
     from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
     from cowork.factory.hook_inputs import UserPromptSubmit
-    from cowork.factory.hooks import ReceivedHook
+    from cowork.factory.hooks import create_hook_app
     from cowork.factory.models import FactoryPromptSubmission
+    if provenance == "unavailable":
+        monkeypatch.setattr("cowork.factory.hooks._FEEDBACK_TIMEOUT", 0.5)
 
     agent = mailroom.agents["start-13"]
     raw = capability_tokens.mint(purpose="hooks", session_id=agent.session_id, scope=agent.scope)
@@ -446,28 +449,59 @@ async def test_the_native_feedback_transcript_can_arrive_after_its_http_answer(m
 
     payload = UserPromptSubmit(hook_event_name="UserPromptSubmit", session_id=conversation, prompt=prompt,
                                prompt_id=prompt_id, transcript_path=str(path))
+    response = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json=payload.model_dump(mode="json"))
+    assert response.status_code == 200 and response.json() == {}
+    restart = None
     if provenance == "restarted":
-        # The durable admission committed but its ordered worker disappeared before classification.
-        assert admit_feedback(ReceivedHook(capability=hook, payload=payload, received_at=datetime.now(UTC)))
-    else:
-        response = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json=payload.model_dump(mode="json"))
-        assert response.status_code == 200 and response.json() == {}
+        await mailroom.client._transport.app.state.hook_receiver.stop_feedback()
+        restart = create_hook_app(db_uri=agent.scope.db_uri)
     with read_transaction(db_uri=agent.scope.db_uri) as db:
         pending = db.exec(select(FactoryPromptSubmission).where(FactoryPromptSubmission.kind == "mail_feedback")).one()
         assert pending.native_turn == prompt_id
-    path.write_bytes(contents)  # Claude flushes the authoritative row only after its UserPromptSubmit returns.
-    if provenance == "restarted":
-        await asyncio.to_thread(recover_feedback, db_uri=agent.scope.db_uri)
-    stop = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json={
-        "session_id": conversation, "hook_event_name": "Stop", "prompt_id": prompt_id, "last_assistant_message": "done",
-    })
+    if restart is not None:
+        receiver = restart.state.hook_receiver
+        for submit in pending_feedback(db_uri=agent.scope.db_uri):
+            receiver.defer_feedback(submit, recovered=True)
+    end = {"session_id": conversation, "hook_event_name": "Stop", "prompt_id": prompt_id, "last_assistant_message": "done"}
+    finish = None
+    if provenance == "delayed":
+        # The next same-launch hook must await the candidate, while another launch can commit immediately.
+        other = mailroom.agents["start-12"]
+        other_token = capability_tokens.mint(purpose="hooks", session_id=other.session_id, scope=other.scope)
+        finish = asyncio.create_task(mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json=end))
+        unrelated = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: other_token}, json={
+            "session_id": str(uuid4()), "hook_event_name": "SessionStart", "source": "startup",
+        })
+        assert unrelated.status_code == 200
+        await asyncio.sleep(1.3)  # Other installed hooks can outlast the sidecar's original 750 ms observation.
+        assert not finish.done()
+    if provenance != "unavailable":
+        path.write_bytes(contents)  # Claude flushes this row after UserPromptSubmit returns.
+    if provenance == "unavailable":
+        tool = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json={
+            "session_id": conversation, "hook_event_name": "PostToolUse", "prompt_id": prompt_id, "tool_name": "mcp__cowork__mail_read",
+            "tool_use_id": "read-unverified", "tool_input": {}, "tool_response": {"messages": []},
+        })
+        assert tool.status_code == 200 and _row(agent=agent)["turn_index"] == mail_index
+        _, sent = await mailroom.send("start-13", "start-12", "relay from the current turn")
+        with read_transaction(db_uri=agent.scope.db_uri) as db:
+            inbox = db.exec(select(MailMessage).where(MailMessage.to_session == agent.session_id)).one()
+            assert db.get(MailMessage, sent["id"]).chain_id == inbox.chain_id
+    if restart is not None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=restart), base_url="http://cowork") as restarted:
+            stop = await restarted.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json=end)
+    else:
+        stop = await (finish or mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json=end))
     assert stop.status_code == 200
     with read_transaction(db_uri=agent.scope.db_uri) as db:
         assert not db.exec(select(FactoryPromptSubmission).where(FactoryPromptSubmission.kind == "mail_feedback")).all()
         rows = db.exec(select(FactoryEventRow).where(
             FactoryEventRow.session_id == agent.session_id, FactoryEventRow.prompt_id == prompt_id,
         ).order_by(FactoryEventRow.seq)).all()
-        if provenance == "typed":
+        if provenance == "unavailable":
+            assert [row.kind for row in rows] == ["tool.used", "turn.ended"]
+            assert not rows[0].data.get("after_turn_end") and rows[1].data["turn_index"] == mail_index
+        elif provenance == "typed":
             assert [(row.kind, row.data["turn_index"]) for row in rows] == [
                 ("turn.started", mail_index + 1), ("turn.ended", mail_index + 1),
             ]

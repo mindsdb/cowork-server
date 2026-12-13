@@ -105,15 +105,29 @@ class _PromptMessage(BaseModel):
     content: str
 
 
-class _TaskNotification(BaseModel):
+class _PromptRecord(BaseModel):
     type: Literal["user"]
     isSidechain: StrictBool
     sessionId: str
     promptId: str
+    message: _PromptMessage
+
+
+class _TaskNotification(_PromptRecord):
     promptSource: Literal["system"]
     turnOrigin: Literal["task_notification"]
     origin: _TaskOrigin
-    message: _PromptMessage
+
+
+class _HumanOrigin(BaseModel):
+    kind: Literal["human"]
+    producer: None = None
+
+
+class _HumanPrompt(_PromptRecord):
+    promptSource: Literal["typed"]
+    turnOrigin: Literal["human"]
+    origin: _HumanOrigin
 
 
 class _ToolUse(BaseModel):
@@ -180,37 +194,33 @@ def transcript_conversation(path: str | None) -> str | None:
     return pure.stem or None
 
 
-def is_mail_task_notification(
+def mail_prompt_origin(
     *, path: str | None, conversation: str, prompt_id: str | None, prompt: str, config_dir: str | None = None,
-) -> bool:
-    """Whether the submitted Stop feedback is native to this Claude conversation and prompt.
-
-    The caller recognizes Cowork's mail notice. Claude records the same visible text when a person pastes it,
-    so only a matching main-thread transcript record can identify the native notification.
-    """
+) -> Literal["native", "human", "unknown"]:
+    """Classify an issued mail notice only when the corresponding primary transcript entry proves its source."""
     if not prompt.startswith("<task-notification>") or not path or not conversation or not prompt_id or not O_NOFOLLOW:
-        return False
+        return "unknown"
     if transcript_conversation(path) != conversation:
-        return False
+        return "unknown"
     transcript = Path(path)
     project_folder = transcript.parent.name
     if project_folder == "..":
-        return False
+        return "unknown"
     try:
         # Only desktop main supplies a launch directory. Older records fall back to the sidecar's own configuration.
         config = (Path(config_dir) if config_dir is not None else
                   Path(os.environ.get(CLAUDE_CONFIG_VARIABLE) or Path.home() / CLAUDE_CONFIG_NAME).expanduser())
         if not config.is_absolute():
-            return False
+            return "unknown"
         trusted = config.resolve()
         if transcript.parent.parent not in (config / "projects", trusted / "projects"):
-            return False
+            return "unknown"
         with opened_subdir_nofollow(trusted, "projects", project_folder) as folder:
             fd = dir_open(folder, transcript.name, os.O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-                    return False
+                    return "unknown"
                 start = max(0, info.st_size - _MAIL_TAIL_BYTES)
                 # Include one byte before the window to recognize a record starting exactly at its edge.
                 offset = max(0, start - 1)
@@ -219,17 +229,25 @@ def is_mail_task_notification(
             finally:
                 os.close(fd)
     except (OSError, RuntimeError, ValueError):
-        return False
+        return "unknown"
     # Skip an incomplete first line when the window begins within a record.
     lines = data.split(b"\n")
     for line in reversed(lines[1:] if start else lines):
-        if b'"task-notification"' not in line:
+        if b'"promptSource"' not in line:
             continue
-        notice = _validate(_TaskNotification, line)
-        if (notice is not None and not notice.isSidechain and notice.sessionId == conversation
-                and notice.promptId == prompt_id and notice.message.content == prompt):
-            return True
-    return False
+        record = _validate(_TaskNotification, line) or _validate(_HumanPrompt, line)
+        if (record is not None and not record.isSidechain and record.sessionId == conversation
+                and record.promptId == prompt_id and record.message.content == prompt):
+            return "native" if isinstance(record, _TaskNotification) else "human"
+    return "unknown"
+
+
+def is_mail_task_notification(
+    *, path: str | None, conversation: str, prompt_id: str | None, prompt: str, config_dir: str | None = None,
+) -> bool:
+    """Whether the exact notice was verified as a native task notification."""
+    return mail_prompt_origin(path=path, conversation=conversation, prompt_id=prompt_id,
+                              prompt=prompt, config_dir=config_dir) == "native"
 
 
 def read_transcript_calls(path: str) -> TranscriptCalls | None:

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import re
-import time
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import and_, func, or_
 from sqlmodel import Session, col, select
@@ -15,7 +14,7 @@ from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionChanges, PermissionWait
 from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import feedback_tab, finish_feedback
-from cowork.factory.claude_transcript import is_mail_task_notification
+from cowork.factory.claude_transcript import mail_prompt_origin
 from cowork.factory.mail_wake import NATIVE_FEEDBACK_PREFIX, NATIVE_FEEDBACK_SUFFIX, issued_wake_id
 from cowork.factory.contract import SESSION_ID_PATTERN, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction, bounded_data
@@ -287,26 +286,19 @@ def feedback_candidate(hook: ReceivedHook) -> str | None:
     return line if len(line) <= 512 and "\n" not in line else None
 
 
-def _native_wake_line(hook: ReceivedHook) -> str | None:
+def feedback_origin(hook: ReceivedHook) -> Literal["native", "human", "unknown"]:
     line = feedback_candidate(hook)
     if line is None:
-        return None
+        return "unknown"
     payload = hook.payload
     scope = hook.capability.scope
     with read_transaction(db_uri=scope.db_uri) as db:
         tab = feedback_tab(db, hook)
         if tab is None or _mail_feedback(db=db, hook=hook, line=line) is None:
-            return None
+            return "unknown"
         config_dir = tab.claude_config_dir
-    # Claude can dispatch UserPromptSubmit before its asynchronous transcript write lands.
-    # Only an exact, still-open sidecar issuance ever waits for evidence, outside the writer.
-    for delay in (0, 0.05, 0.1, 0.2, 0.4):
-        if delay:
-            time.sleep(delay)
-        if is_mail_task_notification(path=payload.transcript_path, conversation=payload.session_id, prompt_id=payload.prompt_id,
-                                     prompt=payload.prompt, config_dir=config_dir):
-            return line
-    return None
+    return mail_prompt_origin(path=payload.transcript_path, conversation=payload.session_id, prompt_id=payload.prompt_id,
+                              prompt=payload.prompt, config_dir=config_dir)
 
 
 def _mail_feedback(*, db: Session, hook: ReceivedHook, line: str) -> events.MailWakeObserved | None:
@@ -345,12 +337,19 @@ def store_hook_with_permissions(
     scope = hook.capability.scope
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
         return False, None
-    wake_line = _native_wake_line(hook)  # The socket has returned any durably admitted mail feedback.
+    origin = hook.feedback_origin or feedback_origin(hook)
+    wake_line = feedback_candidate(hook) if origin == "native" else None
     changes = PermissionChanges()
     with writer_lock(db_uri=scope.db_uri):
         with write_transaction(db_uri=scope.db_uri) as db:
             if hook.feedback_admitted and not finish_feedback(db, hook):
                 return False, None  # A concurrent recovery already committed this hook.
+            if hook.feedback_admitted and origin == "unknown" and feedback_tab(db, hook) is not None:
+                line = feedback_candidate(hook)
+                if line is not None and _mail_feedback(db=db, hook=hook, line=line) is not None:
+                    # An exact issued notice is still open, but who submitted it cannot be proven.
+                    # Keep the turn and its relay chain; mint neither a human opener nor native provenance.
+                    return False, None
             current, stored = _store_in_transaction(db, hook, permissions, changes, wake_line=wake_line)
         changes.after_commit(scope.db_uri, observed=stored)
     return current, changes.wait

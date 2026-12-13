@@ -918,9 +918,6 @@ async def lifespan(app: FastAPI):
             if factory_owner_user_id():
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
             await asyncio.to_thread(recover_asks_on_start, db_uri=factory_store)
-            from cowork.factory.claude_mail_feedback import recover_feedback
-
-            await asyncio.to_thread(recover_feedback, db_uri=factory_store)
             from cowork.factory.anton_events import register_anton_hooks, sweep_interrupted_anton_agents
 
             # After the recovery above closed their asks as "Cowork restarted", the
@@ -941,7 +938,7 @@ async def lifespan(app: FastAPI):
             # the code this process loaded.
             await asyncio.to_thread(read_checkout_revision)
         draft_listener = await start_draft_listener()
-        hook_listener = await start_hook_listener(app)
+        hook_listener = await start_hook_listener(app, factory_store=factory_store)
 
         from cowork.factory.price_refresh import refresh_prices_daily
 
@@ -979,6 +976,8 @@ async def lifespan(app: FastAPI):
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
         await stop_hook_listener(hook_listener)
+        if (receiver := getattr(app.state, "hook_receiver", None)) is not None:
+            await receiver.stop_feedback()
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes

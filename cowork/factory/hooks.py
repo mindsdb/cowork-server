@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, perf_counter
+from typing import Literal
 from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request
@@ -33,6 +34,10 @@ MAX_HOOK_BYTES = 4 * 1024 * 1024
 # catching up. Report overload before accepting a hook or reserving its retry ID.
 _MAX_QUEUED_HOOKS = 4096
 _MAX_QUEUED_BYTES = 64 * 1024 * 1024
+# CLI hooks in the user's profile can still be running after Cowork's hook returns.
+# Only the same launch waits. When evidence stays unavailable the adapter retains the open mail turn.
+_FEEDBACK_TIMEOUT = 10.0
+_FEEDBACK_RECHECK = 0.2
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,7 @@ class ReceivedHook:
     received_clock: float | None = None
     #: Only the sidecar sets this after a mail feedback admission commits.
     feedback_admitted: bool = False
+    feedback_origin: Literal["native", "human", "unknown"] | None = None
 
     def answered_at(self) -> datetime:
         """When the sidecar answers the hook if it answers now: its receipt
@@ -94,6 +100,8 @@ class HookReceiver:
         admit_feedback: Callable[[ReceivedHook], bool] | None = None,
     ) -> None:
         self._admit_feedback = admit_feedback
+        self._feedback: dict[tuple[str, int], tuple[asyncio.Event, asyncio.Task[None]]] = {}
+        self._closing = False
         self.permission_handler = permission_handler
         self._consumer = consumer
         self._drain_task: asyncio.Task[None] | None = None
@@ -112,6 +120,56 @@ class HookReceiver:
         self._queued_bytes -= item.size
         return item.hook
 
+    def defer_feedback(self, hook: ReceivedHook, *, recovered: bool = False) -> None:
+        """Observe an acknowledged, durable submit without occupying the socket's shared consumer."""
+        key = (hook.capability.session_id, hook.capability.scope.launch_seq)
+        previous = self._feedback.get(key)
+        observed = asyncio.Event()
+
+        async def settle() -> None:
+            from cowork.factory.claude_hook_adapter import feedback_origin
+
+            assert self._consumer is not None
+            if previous is not None:  # A restart may recover multiple receipts in order.
+                await asyncio.shield(previous[1])
+            age = max(0.0, (datetime.now(UTC) - hook.received_at).total_seconds()) if recovered else 0.0
+            deadline = monotonic() + max(0.0, _FEEDBACK_TIMEOUT - age)
+            while True:
+                if self._closing:
+                    return  # Keep the durable receipt for the next listener.
+                origin = await asyncio.to_thread(feedback_origin, hook)
+                remaining = deadline - monotonic()
+                if origin != "unknown" or remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(observed.wait(), min(_FEEDBACK_RECHECK, remaining))
+                    observed.clear()
+                except TimeoutError:
+                    pass
+            await asyncio.to_thread(self._consumer, replace(hook, feedback_origin=origin))
+
+        task = asyncio.create_task(settle())
+        self._feedback[key] = observed, task
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if done.cancelled():
+                return  # The durable submit survives shutdown.
+            if (error := done.exception()) is not None:
+                logger.error("Could not settle an admitted hook (%s)", type(error).__name__)
+                return  # Later hooks must not overtake an uncommitted submit.
+            if self._feedback.get(key) == (observed, done):
+                del self._feedback[key]
+
+        task.add_done_callback(finished)
+
+    async def stop_feedback(self) -> None:
+        self._closing = True
+        tasks = [task for _, task in self._feedback.values()]
+        for observed, _ in self._feedback.values():
+            observed.set()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _drain(self) -> None:
         # Each HTTP request waits for its own write. A bad write leaves the
         # next request and a retry free to commit.
@@ -124,11 +182,10 @@ class HookReceiver:
                     from cowork.factory.claude_hook_adapter import feedback_candidate
 
                     if feedback_candidate(item.hook) is not None and await asyncio.to_thread(self._admit_feedback, item.hook):
-                        # Claude writes the native origin only after this reply. The durable receipt
-                        # survives a crash; this same consumer settles it before taking the next hook.
-                        item.hook = replace(item.hook, feedback_admitted=True)
+                        self.defer_feedback(replace(item.hook, feedback_admitted=True))
                         if not item.committed.done():
                             item.committed.set_result((True, None))
+                        continue
                 accepted = await asyncio.to_thread(self._consumer, item.hook)
             except Exception:
                 if item.committed.done():
@@ -145,6 +202,30 @@ class HookReceiver:
         # The production consumer deduplicates with the write, including
         # after restart. A standalone queue has only its in-memory keys.
         session_id = hook.capability.session_id
+        if self._closing:
+            raise HTTPException(status_code=503, detail="Hook listener is stopping")
+        scope = hook.capability.scope
+        key = (session_id, scope.launch_seq if scope is not None else None)
+        pending = self._feedback.get(key)
+        if pending is not None and pending[1].done() and pending[1].exception() is not None:
+            # A transient store failure left this launch's source receipt intact. Reload and retry it.
+            from cowork.factory.claude_mail_feedback import pending_feedback
+
+            del self._feedback[key]
+            for retry in await asyncio.to_thread(pending_feedback, db_uri, launch_seq=key[1]):
+                self.defer_feedback(retry, recovered=True)
+            pending = self._feedback.get(key)
+        if pending is not None:
+            # This runs under the *session's* admission lock, before occupying the organization queue.
+            # A following native hook can expose freshly flushed evidence and must commit after the submit.
+            observed, settlement = pending
+            observed.set()
+            try:
+                await asyncio.shield(settlement)
+            except Exception as error:
+                raise HTTPException(status_code=503, detail="Hook storage unavailable") from error
+            if self._closing:
+                raise HTTPException(status_code=503, detail="Hook listener is stopping")
         digest = None
         if self._consumer is None:
             now = monotonic()

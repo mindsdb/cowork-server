@@ -134,18 +134,14 @@ def _restore(db: Session, db_uri: str, row: FactoryPromptSubmission) -> Received
     return hook if feedback_candidate(hook) is not None and feedback_tab(db, hook) is not None else None
 
 
-def recover_feedback(db_uri: str) -> None:
-    """Replay acknowledged submissions in receipt order through the same adapter as a live hook."""
-    from cowork.factory.claude_hook_adapter import store_hook_with_permissions
-    from cowork.factory.claude_permission_asks import ClaudePermissions
-
+def pending_feedback(db_uri: str, *, launch_seq: int | None = None) -> list[ReceivedHook]:
+    """Recover the original authenticated submissions, ordered for the new listener."""
     with read_transaction(db_uri=db_uri) as db:
-        keys = db.exec(select(FactoryPromptSubmission.launch_seq, FactoryPromptSubmission.id).where(
-            FactoryPromptSubmission.kind == _KIND,
-        ).order_by(FactoryPromptSubmission.at, FactoryPromptSubmission.launch_seq, FactoryPromptSubmission.id)).all()
-    if not keys:
-        return
-    permissions = ClaudePermissions(db_uri)
+        statement = select(FactoryPromptSubmission.launch_seq, FactoryPromptSubmission.id).where(FactoryPromptSubmission.kind == _KIND)
+        if launch_seq is not None:
+            statement = statement.where(FactoryPromptSubmission.launch_seq == launch_seq)
+        keys = db.exec(statement.order_by(FactoryPromptSubmission.at, FactoryPromptSubmission.launch_seq, FactoryPromptSubmission.id)).all()
+    pending = []
     for launch_seq, key in keys:
         with write_transaction(db_uri=db_uri) as db:
             row = db.get(FactoryPromptSubmission, (launch_seq, key))
@@ -154,6 +150,6 @@ def recover_feedback(db_uri: str) -> None:
             hook = _restore(db, db_uri, row)
             if hook is None:
                 db.delete(row)
-        # The transcript check may wait for Claude to append the record. It must run outside the writer.
         if hook is not None:
-            store_hook_with_permissions(hook, permissions=permissions)
+            pending.append(hook)
+    return pending

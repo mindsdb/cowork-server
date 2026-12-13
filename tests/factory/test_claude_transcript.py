@@ -155,6 +155,11 @@ NATIVE_NOTIFICATION = {
 }
 
 
+def _origin(path, *, conversation="conversation", prompt_id="native-prompt", prompt=MAIL_PROMPT):
+    return claude_transcript.mail_prompt_origin(path=str(path) if path else None, conversation=conversation,
+                                              prompt_id=prompt_id, prompt=prompt)
+
+
 def _is_native(path, *, conversation="conversation", prompt_id="native-prompt", prompt=MAIL_PROMPT):
     return claude_transcript.is_mail_task_notification(
         path=str(path) if path else None, conversation=conversation, prompt_id=prompt_id, prompt=prompt,
@@ -174,6 +179,11 @@ def test_native_mail_prompt_with_the_same_text_pasted_later(mail_transcript):
     _write(mail_transcript, NATIVE_NOTIFICATION, typed)
     assert _is_native(mail_transcript)
     assert not _is_native(mail_transcript, prompt_id="typed-prompt")
+    assert _origin(mail_transcript) == "native"
+    assert _origin(mail_transcript, prompt_id="typed-prompt") == "human"
+    assert _origin(mail_transcript, prompt_id="other") == "unknown"
+    assert _origin(mail_transcript, conversation="other") == "unknown"
+    assert _origin(mail_transcript, prompt_id="typed-prompt", prompt=MAIL_PROMPT + " ") == "unknown"
     assert not _is_native(mail_transcript, prompt_id=None)
     assert not _is_native(mail_transcript, prompt=MAIL_PROMPT + " ")
     assert not _is_native(mail_transcript, conversation="other")
@@ -225,6 +235,7 @@ def test_a_link_under_the_config_folder_cannot_supply_native_evidence(mail_trans
         link.parent.mkdir(parents=True)
         link.symlink_to(target, target_is_directory=depth > 0)
     assert not _is_native(mail_transcript)
+    assert _origin(mail_transcript) == "unknown"
 
 
 @pytest.mark.skipif(not claude_transcript.O_NOFOLLOW, reason="native transcript evidence requires no-follow file reads")
@@ -253,3 +264,15 @@ def test_launch_config_pins_the_profile_even_when_the_sidecar_uses_another(mail_
     assert not claude_transcript.is_mail_task_notification(path=str(mail_transcript), config_dir=str(launch_config), **args)
     assert not claude_transcript.is_mail_task_notification(path=str(launched), **args)
     assert not claude_transcript.is_mail_task_notification(path=str(mail_transcript), config_dir="relative", **args)
+
+
+@pytest.mark.parametrize("change", [
+    {"isSidechain": True}, {"isSidechain": "false"}, {"origin": {"kind": "human", "producer": "session-task"}},
+    {"origin": None}, {"promptSource": "system"}, {"turnOrigin": "task_notification"},
+    {"message": {"role": "assistant", "content": MAIL_PROMPT}}, {"sessionId": "another"}, {"promptId": "mismatch"},
+])
+def test_unrecognized_or_other_thread_entries_do_not_prove_human_input(mail_transcript, change):
+    typed = {**NATIVE_NOTIFICATION, "promptId": "typed-prompt", "promptSource": "typed",
+             "turnOrigin": "human", "origin": {"kind": "human"}}
+    _write(mail_transcript, {**typed, **change})
+    assert _origin(mail_transcript, prompt_id="typed-prompt") == "unknown"
