@@ -17,8 +17,8 @@ from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySess
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_claude_hook_run_boundaries import send as send_hook
-from tests.factory.test_factory_mcp import end
-from tests.factory.test_mail import mailroom  # noqa: F401
+from tests.factory.test_factory_mcp import end, started_token
+from tests.factory.test_mail import Agent, mailroom  # noqa: F401
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "mail_wake_cases.json").read_text())
 QUIET = {"exit_code": 0, "line": ""}
@@ -173,13 +173,16 @@ async def test_idle_codex_gets_only_no_wait_and_read_clears_the_badge(mailroom):
 
 @pytest.mark.parametrize("ending", ["Stop", "Interrupt"])
 async def test_mail_turn_and_its_next_real_hook_share_one_index(mailroom, ending):
-    recipient = mailroom.agents["start-13"]
+    # Measurement clocks are created for launches carrying the user's start picks.
+    mcp = started_token(mailroom.agents["start-13"].scope, "measured")
+    scope = capability_tokens.lookup(token=mcp, db_uri=mailroom.home.db_uri).scope
+    recipient = Agent("measured", scope, mcp)
     token = CapabilityRecord(purpose="hooks", session_id=recipient.session_id, scope=recipient.scope)
     _tab(agent=recipient, mode="default", available=False)
     send_hook(token, "SessionStart", source="startup")
     send_hook(token, "UserPromptSubmit", prompt="finish a step", prompt_id="user-prompt")
     waiting = await _arm(room=mailroom, agent=recipient)
-    await mailroom.send("start-12", "start-13", "real handoff")
+    await mailroom.send("start-12", "measured", "real handoff")
     assert _row(agent=recipient)["state"] == "working" and not waiting.done()
     send_hook(token, "Stop", last_assistant_message="step done", prompt_id="user-prompt")
     assert (await asyncio.wait_for(waiting, 5))["exit_code"] == 2
@@ -198,7 +201,7 @@ async def test_mail_turn_and_its_next_real_hook_share_one_index(mailroom, ending
         ).order_by(FactoryEventRow.seq)).all()
         assert start.source == "sidecar" and start.data["opened_by"] == "mail"
         assert finish.source == "hook" and finish.kind == "turn.ended"
-    await mailroom.send("start-12", "start-13", "after the turn")
+    await mailroom.send("start-12", "measured", "after the turn")
     assert _row(agent=recipient)["mail_badge"] == "no_wait"
 
 
@@ -284,9 +287,11 @@ async def test_timeout_failure_and_stale_launch_exit_quietly(mailroom, monkeypat
     assert await _post(room=mailroom, token=recipient.token) == QUIET
     monkeypatch.setattr(mail_wake, "WAIT_TIMEOUT_SECONDS", 60)
     pending = await _arm(room=mailroom, agent=recipient)
-    stale = capability_tokens.mint(purpose="mcp", session_id=recipient.session_id,
-                                   scope=replace(recipient.scope, launch_seq=recipient.scope.launch_seq - 1))
-    assert await _post(room=mailroom, token=stale) == QUIET
+    stale_scope = replace(recipient.scope, launch_seq=recipient.scope.launch_seq - 1)
+    with pytest.raises(capability_tokens.LaunchClosed):
+        capability_tokens.mint(purpose="mcp", session_id=recipient.session_id, scope=stale_scope)
+    stale = CapabilityRecord(purpose="mcp", session_id=recipient.session_id, scope=stale_scope)
+    assert (await mail_wake.wait_for_idle_mail(capability=stale)).model_dump() == QUIET
     assert not pending.done()
     append_event(db_uri=recipient.scope.db_uri, event=events.Failed(
         **_envelope(recipient), source="hook", data=events.FailedData(reason="overloaded"),
@@ -321,7 +326,8 @@ async def test_a_mixed_batch_counts_only_held_mail_and_a_new_launch_rechecks_it(
         **_envelope(reopened), source="hook", data=events.SessionStartedData(cwd="/tmp", permission_mode="plan"),
     ))
     _finish(agent=reopened, index=3)
-    assert await _post(room=mailroom, token=receiver.token) == QUIET
+    revoked = await mailroom.client.post(MAIL_WAIT_PATH, headers={MCP_TOKEN_HEADER: receiver.token})
+    assert revoked.status_code == 401
     assert (await asyncio.wait_for(_post(room=mailroom, token=reopened.token), 5))["exit_code"] == 2
     row = _row(agent=reopened)
     assert (row["held_mail"], row["mail_badge"], row["woken_by"]) == (0, None, "start-12")
