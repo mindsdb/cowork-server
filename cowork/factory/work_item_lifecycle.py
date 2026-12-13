@@ -226,6 +226,15 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                 for row in rows
             ):
                 raise InvalidTransition("undo_expired")
+            # A deferred cleanup has its own consent. Its replay reports the settled state
+            # without authorizing any of the agents named by the original Close or Drop.
+            cleanup_receipt = {"selection": selection, "confirmation_token": choice.confirmation_token}
+            if choice.confirm and choice.confirmation_token and all(
+                (row.lifecycle_receipt or {}).get("cleanup") == cleanup_receipt for row in rows
+            ):
+                items = {row.id: _read(session=db, row=row) for row in rows}
+                return LifecycleResult(closed=action == "done", dropped=action == "drop", undo_token=group,
+                                       results=[items[i] for i in ids])
             same_selection = action != "reopen" and all(
                 (row.lifecycle_receipt or {}).get("selection") == selection for row in rows)
             if same_selection and choice.confirmation_token and all(
@@ -276,6 +285,12 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             when = datetime.now(UTC)
             result.results = [_commit(db, check=check, action=action, group=group, when=when,
                                       selection=selection, confirmed=choice.confirmation_token) for check in checks]
+            if all(check.cleanup_only for check in checks):
+                # An already settled sibling only receives this selection's replay receipt.
+                # Preserve its original Drop group, state, timestamps and asks.
+                for item_id in ordered:
+                    row = _owned_row(session=db, owner_user_id=owner, work_item_id=item_id)
+                    row.lifecycle_receipt = {**(row.lifecycle_receipt or {}), "cleanup": cleanup_receipt}
             result.closed, result.dropped, result.undo_token = action == "done", action == "drop", group
         released = [ask.ask_id for check in checks for ask in check.asks]
         if released:

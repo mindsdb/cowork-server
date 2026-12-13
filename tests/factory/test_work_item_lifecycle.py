@@ -198,6 +198,8 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     other = create_work_item(db_uri=db_uri, owner_user_id="owner", project_id=draft.project_id,
                              item=WorkItemCreate(title="Second item"))
     running(db_uri, other.id)
+    who, _ = launch(Store(db_uri, other.project_id, other.id))
+    join_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=other.id, session_id=who)
     target = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", paths=["dirty"], fingerprint="A")
     inventory = CleanupInventory(targets=[target])
     inspected = []
@@ -211,6 +213,7 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     committed = client.post(f"{ROOT}/bulk", headers=PROVED,
                             json={**selected, "confirm": True, "confirmation_token": check["confirmation_token"]}).json()
     assert committed["dropped"] and committed["results"][1]["pending_close"] == "cleanup"
+    assert [agent["session_id"] for agent in committed["running_agents"]] == [who]
     inspected.clear()
     target.fingerprint = "B"
     recheck = client.post(f"{ROOT}/bulk", headers=PROVED, json=selected).json()
@@ -219,6 +222,15 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     settled = client.post(f"{ROOT}/bulk", headers=PROVED,
                           json={**selected, "confirm": True, "confirmation_token": recheck["confirmation_token"]}).json()
     assert settled["undo_token"] == committed["undo_token"]
+    inspected.clear()
+    latest = events_after(db_uri=db_uri, after=0)[-1].seq
+    replay = client.post(f"{ROOT}/bulk", headers=PROVED,
+                         json={**selected, "confirm": True, "confirmation_token": recheck["confirmation_token"]})
+    assert replay.status_code == 200
+    response = replay.json()
+    assert response["results"] == settled["results"] and response["undo_token"] == settled["undo_token"]
+    assert response["dropped"] and not response["running_agents"] and not inspected
+    assert events_after(db_uri=db_uri, after=latest) == []
     undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": settled["undo_token"]}).json()
     assert {i["id"]: i["state"] for i in undo["results"]} == {draft.id: "draft", other.id: "in_progress"}
 

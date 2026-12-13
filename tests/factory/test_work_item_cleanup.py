@@ -374,3 +374,27 @@ def test_an_untracked_nested_repository_with_its_own_history_is_left_in_place(ma
     assert inventory.unavailable and "nested repository" in inventory.unavailable[0]
     assert cleanup.apply_item(**args, confirmed=inventory).status == "unavailable"
     assert git(nested, "rev-parse", "HEAD") == tip
+
+def test_open_file_changed_during_ignored_relocation_is_kept_for_fresh_consent(make_item, monkeypatch):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    git(folder, "config", "core.excludesFile", str(folder.parent / "ignore"))
+    (folder.parent / "ignore").write_text("cache/\n")
+    cache = folder / "cache"
+    cache.mkdir()
+    (cache / "saved").write_text("preserve")
+    edited = folder / "unfinished"
+    edited.write_text("confirmed")
+    consent = cleanup.inspect_item(**args)
+    move_ignored = cleanup._keep_ignored
+    with edited.open("r+b", buffering=0) as writer:
+        def change_while_staged(**kwargs):
+            move_ignored(**kwargs)
+            writer.write(b"written through the existing handle")
+        with monkeypatch.context() as patch:
+            patch.setattr(cleanup, "_keep_ignored", change_while_staged)
+            assert cleanup.apply_item(**args, confirmed=consent).status == "changed"
+    assert edited.read_text() == "written through the existing handle"
+    assert next((legacy_root() / "retained-ignored").glob("*/*/cache/saved")).read_text() == "preserve"
+    assert git(folder, "branch", "--show-current") == "factory-test"
+    assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"

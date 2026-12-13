@@ -571,6 +571,14 @@ def restore_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Clean
                     continue
 
 
+def _require_same_checkout(location: _Location, grant: CleanupTarget) -> None:
+    current = _snapshot(location)
+    if current is None or current.problem:
+        raise WorkspaceError(current.problem if current and current.problem else "The local branch disappeared.")
+    if current.fingerprint != grant.fingerprint:
+        raise _InventoryChanged
+
+
 def _retire_folder(*, db_uri: str, location: _Location, grant: CleanupTarget) -> None:
     row, source = location.row, location.source
     assert row is not None and source is not None and row.resource_id and row.public_id
@@ -587,11 +595,7 @@ def _retire_folder(*, db_uri: str, location: _Location, grant: CleanupTarget) ->
             dir_rename_exclusively(parent, public.name, private, "checkout")
         if dir_exists(private, "checkout"):
             try:
-                frozen = _snapshot(location)
-                if not frozen or frozen.problem:
-                    raise WorkspaceError(frozen.problem if frozen and frozen.problem else "The branch disappeared.")
-                if frozen.fingerprint != grant.fingerprint:
-                    raise _InventoryChanged
+                _require_same_checkout(location, grant)
                 if _checked_out(source, location.branch) != {staged}:
                     _git(source, "worktree", "repair", "--", str(staged))
                 if _checked_out(source, location.branch) != {staged} or dir_exists(parent, public.name):
@@ -600,6 +604,9 @@ def _retire_folder(*, db_uri: str, location: _Location, grant: CleanupTarget) ->
                     _keep_ignored(folder=folder, row=row)
                 dir_atomic_write(private, "retired", content=b"")
                 with managed_directory(root, "pending-removal", create=False) as queue:
+                    # An editor can retain an open file after the public name moves.
+                    # Git repair and the relocation of ignored files can take time.
+                    _require_same_checkout(location, grant)
                     dir_rename_exclusively(private, "checkout", queue, uuid4().hex)
             except Exception:
                 # Never overwrite a new arrival if an editor recreated the original path.
