@@ -16,7 +16,7 @@ from cowork.factory import measurement_rollup_tables as totals
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectGitHubScope, project_github_repository
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import CIState, CIStateData, PRState, PRStateData
-from cowork.factory.measurement_rollups import ensure_session_rollups, set_work_item_outcome
+from cowork.factory.measurement_rollups import ensure_session_rollups, ensure_work_item_rollup, set_work_item_outcome
 from cowork.factory.mindshub_reads import mark_read_due
 from cowork.factory.models import (
     FactoryEventRow, FactoryPullRequestRow, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRepositoryRow,
@@ -28,7 +28,7 @@ from cowork.factory.pr_provider import PRSnapshot
 from cowork.factory.project_connections import connector_read_scope_in_session
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.work_item_contracts import PullRequestRef, WorkItem
-from cowork.factory.work_items import WorkItemNotFound, _owned_row, _read
+from cowork.factory.work_items import WorkItemNotFound, _change_in_transaction, _owned_row, _read
 from cowork.factory.write_path import write_transaction
 from cowork.services.projects import ProjectNotFoundError
 
@@ -299,23 +299,32 @@ def _project(
         outcome = "merged" if finished is not None else "abandoned"
     for member in members.values():
         own_prs = ids[member.session_id]
-        changed = (outcome is not None and (member.outcome, member.outcome_source) != (outcome, "pr"))
+        changed = outcome is not None and (member.outcome, member.outcome_source, member.finished_at) != (outcome, "pr", finished)
         if changed and outcome != "open":
             # The work is finished, so mark each MindsHub-served member's total due.
             mark_read_due(session=session, session_id=member.session_id)
         if own_prs != member.prs or changed:
             member.prs = own_prs
             if outcome is not None:
-                member.outcome, member.outcome_source = outcome, "pr"
+                member.outcome, member.outcome_source, member.finished_at = outcome, "pr", finished
             member.record_version += 1
     if outcome is not None:
         current = session.execute(select(totals.items.c.outcome, totals.items.c.finished_at)
                                   .where(totals.items.c.work_item_id == item.id)).first()
-        if current is None and members:
-            first = min(members.values(), key=lambda member: member.started_at)
-            ensure_session_rollups(session=session, session_id=first.session_id)
+        if current is None:
+            if members:
+                first = min(members.values(), key=lambda member: member.started_at)
+                ensure_session_rollups(session=session, session_id=first.session_id)
+            ensure_work_item_rollup(session=session, work_item_id=item.id, work_kind=row.work_kind, started_at=row.created_at)
         if current != (outcome, finished):
             set_work_item_outcome(session=session, work_item_id=item.id, outcome=outcome, finished_at=finished)
+        first_merge = outcome == "merged" and (current is None or current.outcome != "merged")
+        if row.state == "in_progress" and (first_merge or (outcome != "merged" and (row.pending_close == "merge" or row.merge_check_due))):
+            def mark_check(db: Session, work: FactoryWorkItemRow) -> None:
+                # Only an actual finding presents a pending Close in the window.
+                work.pending_close = None
+                work.merge_check_due = first_merge
+            _change_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=mark_check)
 
 
 def apply_pr_observations(
@@ -391,5 +400,10 @@ def apply_pr_observations(
         _superseded(session=session, item=item, rows=rows)
         _project(session=session, row=row, item=item, records=rows, refs=list(refs.values()), members=members,
                  complete=complete)
-    if published:
+        merge_check_due = row.merge_check_due
+    if published or merge_check_due:
         notifier_for(db_uri=db_uri).publish()
+    if merge_check_due:
+        # Git inspection runs after the PR outcome commits. A restart retries the durable check.
+        from cowork.factory.work_item_lifecycle import check_merged_item
+        check_merged_item(db_uri=db_uri, owner=owner_user_id, work_item_id=work_item_id)

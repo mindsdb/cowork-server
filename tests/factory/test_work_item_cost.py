@@ -392,7 +392,7 @@ def test_every_write_to_a_work_items_rollup_goes_through_the_one_that_saves_its_
     assert _rollup_write_sites() == Counter({
         ("cowork/factory/measurement_rollups.py", "update_work_item_rollup"): 1,
         # Creates the row with no outcome, then calls update_work_item_rollup.
-        ("cowork/factory/measurement_rollups.py", "ensure_session_rollups"): 1,
+        ("cowork/factory/measurement_rollups.py", "ensure_work_item_rollup"): 1,
         # The saved line itself.
         ("cowork/factory/work_item_cost.py", "save_cost_line"): 2,
     })

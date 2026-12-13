@@ -1,0 +1,348 @@
+"""Confirm a selection once, commit its transitions together, then remove the approved local work."""
+
+import asyncio
+import hashlib
+import json
+import logging
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from sqlalchemy import or_
+from sqlmodel import Session, col, select
+
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import tenant_scope_required
+from cowork.factory.ask_broker import get_ask_broker, withdraw_in_transaction
+from cowork.factory.branch_worktrees import branch_operation_lock
+from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.lifecycle_contracts import (
+    Action, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
+)
+from cowork.factory.lifecycle_wake import cleanup_wake
+from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
+from cowork.factory.models import AskRow, FactoryBranchWorktree, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionRow
+from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
+from cowork.factory.work_item_contracts import WorkItem
+from cowork.factory.work_item_lock import work_item_lock
+from cowork.factory.work_items import _change_in_transaction, _owned_row, _read, get_work_item
+from cowork.factory.write_path import read_transaction, write_transaction
+
+
+logger = logging.getLogger(__name__)
+
+
+class InvalidTransition(Exception):
+    def __init__(self, state: str):
+        self.state = state
+        super().__init__(state)
+
+
+@dataclass
+class Check:
+    item: WorkItem
+    asks: list[AskRow]
+    agents: list[SessionRow]
+    inventory: CleanupInventory | None
+    cleanup_only: bool
+
+
+def _lifecycle_ask(ask: AskRow) -> bool:
+    """The hand-off itself can go silently. Rerun is an actionable proposal even though both use next_agent."""
+    return ask.kind == "next_agent" and bool(ask.handoff) and not ask.handoff.get("redo_of")
+
+
+def _asks(session: Session, item: WorkItem, action: Action) -> list[AskRow]:
+    # Older hook asks can name just their session. A row explicitly owned by another item stays there.
+    found = session.exec(select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.state == "open",
+        AskRow.kind != "rule_proposal",
+        or_(AskRow.work_item_id == item.id,
+            col(AskRow.work_item_id).is_(None) & col(AskRow.session_id).in_(item.session_ids)),
+    ).order_by(col(AskRow.ask_id))).all()
+    if action == "drop":
+        return [row for row in found if row.kind == "next_agent"]
+    return list(found)
+
+
+def _agents(session: Session, item: WorkItem) -> list[SessionRow]:
+    rows = session.exec(select(FactorySessionRow).where(
+        FactorySessionRow.user_id == item.owner_user_id, FactorySessionRow.project_id == item.project_id,
+        col(FactorySessionRow.session_id).in_(item.session_ids),
+    ).order_by(col(FactorySessionRow.session_id))).all()
+    projections = (SessionRow.model_validate(row.projection) for row in rows)
+    return [agent for agent in projections
+            if agent.work_item_id in (None, item.id) and agent.state not in INACTIVE_SESSION_STATES]
+
+
+def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None) -> Check:
+    if item.item_type != "work_item":
+        raise InvalidTransition(item.state)
+    if action == "reopen" and item.state in {"done", "dropped"}:
+        return Check(item, [], [], None, False)
+    dest = "done" if action == "done" else "dropped"
+    if action != "reopen" and item.state == dest and item.pending_close == "cleanup":
+        return Check(item, [], [], inventory, True)
+    if (action == "done" and item.state == "in_progress") or (action == "drop" and item.state in {"draft", "in_progress"}):
+        return Check(item, _asks(session, item, action), _agents(session, item), inventory, False)
+    raise InvalidTransition(item.state)
+
+
+def _findings(checks: list[Check], action: Action, selection: str) -> tuple[LifecycleResult, str]:
+    result = LifecycleResult()
+    facts = []
+    for check in checks:
+        item_id = check.item.id
+        asks = [a for a in check.asks if action == "done" and not _lifecycle_ask(a)]
+        result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary) for a in asks)
+        result.running_agents.extend(RunningAgent(work_item_id=item_id, session_id=a.session_id, name=a.name,
+                                                  harness=a.harness, launch_seq=a.launch_seq) for a in check.agents)
+        targets = []
+        if check.inventory is not None:
+            inventory = check.inventory
+            result.uncommitted_files.extend(LocalFile(work_item_id=item_id, **f) for f in inventory.files)
+            result.unpushed_branches.extend(LocalBranch(work_item_id=item_id, **b) for b in inventory.branches)
+            result.unavailable.extend(Unavailable(work_item_id=item_id, reason=p) for p in inventory.unavailable)
+            targets = [t.model_dump(mode="json", exclude={"held_by"}) for t in inventory.targets]
+        facts.append((item_id, check.item.state, check.item.title, check.item.updated_at.isoformat(), check.item.pending_close, targets,
+                      [(a.ask_id, a.opened_seq, a.summary) for a in asks],
+                      [(a.session_id, a.name, a.harness, a.launch_seq) for a in check.agents]))
+    token = hashlib.sha256(json.dumps([selection, facts], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return result, token
+
+
+def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime) -> None:
+    """PR-backed outcomes already belong to the observation worker; a pending first link counts as open."""
+    if item.prs:
+        outcome, finished = item.outcome, item.finished_at
+        if any(pr.state in {"draft", "open"} for pr in item.prs):
+            outcome, finished = "open", None
+        source = "pr"
+    else:
+        outcome = {"done": "accepted", "drop": "abandoned", "reopen": "open"}[action]
+        finished = when if action == "done" else None
+        source = "work_item"
+    members = db.exec(select(FactorySessionRecordRow).where(
+        FactorySessionRecordRow.work_item_id == item.id, FactorySessionRecordRow.user_id == item.owner_user_id,
+        FactorySessionRecordRow.project_id == item.project_id, col(FactorySessionRecordRow.session_id).in_(item.session_ids),
+    )).all()
+    for member in members:
+        if (member.outcome, member.finished_at, member.outcome_source) != (outcome, finished, source):
+            member.outcome, member.finished_at, member.outcome_source = outcome, finished, source
+            member.record_version += 1
+    ensure_work_item_rollup(session=db, work_item_id=item.id, work_kind=item.work_kind, started_at=item.created_at)
+    set_work_item_outcome(session=db, work_item_id=item.id, outcome=outcome, finished_at=finished)
+
+
+def _commit(db: Session, *, check: Check, action: Action, group: str | None, when: datetime, selection: str,
+            confirmed: str | None) -> WorkItem:
+    def change(session: Session, row: FactoryWorkItemRow) -> None:
+        if not check.cleanup_only:
+            if action == "reopen":
+                previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
+                row.state = previous if row.state == "dropped" else "in_progress"
+                row.closed_reason = row.undo_token = row.dropped_from = None
+            else:
+                if action == "drop":
+                    row.dropped_from, row.undo_token = row.state, group
+                row.state = row.closed_reason = "done" if action == "done" else "dropped"
+            _manual_outcome(session, check.item, action, when)
+            row.lifecycle_receipt = None if action == "reopen" else {
+                "selection": selection, "confirmation_token": confirmed,
+                "launches": {a.session_id: a.launch_seq for a in check.agents},
+            }
+        row.pending_close = None
+        row.merge_check_due = False
+        row.cleanup_consent = check.inventory.model_dump(mode="json") if check.inventory and check.inventory.targets else None
+
+    result = _change_in_transaction(session=db, owner_user_id=check.item.owner_user_id, work_item_id=check.item.id, apply=change)
+    for ask in check.asks:
+        withdraw_in_transaction(session=db, row=ask, reason="withdrawn at close" if action == "done" else "work item dropped")
+    return result
+
+
+def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
+    """Run under the item's lifecycle lock; a concurrent Reopen cannot race the removal."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = _owned_row(session=session, owner_user_id=owner, work_item_id=item_id)
+        consent = row.cleanup_consent
+        if consent is None:
+            return
+        approved = CleanupInventory.model_validate(consent)
+        # A release for another item can also wake the worker. An item whose remaining folders
+        # are all held needs no Git reads or database writes until one of its own holders releases.
+        held = set(session.exec(select(FactoryBranchWorktree.resource_id, FactoryBranchWorktree.branch).where(
+            FactoryBranchWorktree.work_item_id == item_id, col(FactoryBranchWorktree.holder_session_id).is_not(None),
+        )).all())
+        if approved.targets and all(t.key in held for t in approved.targets):
+            return
+    outcome = apply_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved)
+    def settle(session: Session, row: FactoryWorkItemRow) -> None:
+        row.cleanup_consent = None if outcome.status == "complete" else outcome.remaining.model_dump(mode="json")
+        row.pending_close = "cleanup" if outcome.status in {"changed", "unavailable"} else None
+    if outcome.status == "held" and consent == outcome.remaining.model_dump(mode="json"):
+        return
+    with write_transaction(db_uri=db_uri) as session:
+        _change_in_transaction(session=session, owner_user_id=owner, work_item_id=item_id, apply=settle)
+    notifier_for(db_uri=db_uri).publish()
+
+
+def _selection_key(action: Action, ordered: list[str]) -> str:
+    return hashlib.sha256(json.dumps([action, ordered]).encode()).hexdigest()
+
+
+def _receipt(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action: Action,
+             group: str | None) -> LifecycleResult:
+    result = LifecycleResult(closed=action == "done", dropped=action == "drop", undo_token=group)
+    items = {row.id: _read(session=db, row=row) for row in rows}
+    result.results = [items[i] for i in ids]
+    for row in rows:
+        launches = row.lifecycle_receipt["launches"]
+        for a in _agents(db, items[row.id]):
+            if a.session_id in launches and a.launch_seq == launches[a.session_id]:
+                result.running_agents.append(RunningAgent(work_item_id=row.id, session_id=a.session_id,
+                                                          name=a.name, harness=a.harness, launch_seq=a.launch_seq))
+    return result
+
+
+def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choice: Confirmation,
+               merge_check: bool = False, undo_token: str | None = None) -> LifecycleResult:
+    ordered = sorted(ids)
+    selection = _selection_key(action, ordered)
+    with ExitStack() as locks:
+        for item_id in ordered:
+            locks.enter_context(work_item_lock(item_id))
+            locks.enter_context(branch_operation_lock(db_uri=db_uri, work_item_id=item_id))
+        with read_transaction(db_uri=db_uri) as db:
+            rows = [_owned_row(session=db, owner_user_id=owner, work_item_id=i) for i in ordered]
+            if merge_check and not rows[0].merge_check_due:
+                return LifecycleResult()
+            group = rows[0].undo_token if action == "drop" else None
+            if undo_token is not None and any(
+                row.undo_token != undo_token or (row.lifecycle_receipt or {}).get("selection") != _selection_key("drop", ordered)
+                for row in rows
+            ):
+                raise InvalidTransition("undo_expired")
+            same_selection = action != "reopen" and all(
+                (row.lifecycle_receipt or {}).get("selection") == selection for row in rows)
+            if same_selection and choice.confirmation_token and all(
+                row.lifecycle_receipt["confirmation_token"] == choice.confirmation_token for row in rows
+            ):
+                # The durable commit succeeded but the window may have lost its response. Report only
+                # agents still on exactly the launch the user agreed to affect.
+                return _receipt(db, rows, ids, action, group)
+            # A mixed bulk retry rechecks only the folders that need fresh consent. Successful
+            # siblings retain their state, their Undo group, and any newly arrived asks.
+            active = [row for row in rows if row.pending_close == "cleanup"] if same_selection else rows
+            if not active:
+                raise InvalidTransition(rows[0].state)
+            for row in active:
+                _check(db, item=_read(session=db, row=row), action=action, inventory=None)
+            active_ids = [row.id for row in active]
+            restores = {row.id: CleanupInventory.model_validate(row.cleanup_consent)
+                        for row in active if action == "reopen" and row.cleanup_consent is not None}
+        # A crash may leave the approved checkout in Factory's private verification directory.
+        # Restore it before clearing the receipt that locates it; a collision leaves the receipt intact.
+        for item_id, approved in restores.items():
+            restore_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved)
+        inventories = ({i: inspect_item(db_uri=db_uri, owner=owner, work_item_id=i) for i in active_ids}
+                       if action != "reopen" else {})
+        with write_transaction(db_uri=db_uri) as db:
+            checks = []
+            for item_id in active_ids:
+                row = _owned_row(session=db, owner_user_id=owner, work_item_id=item_id)
+                if merge_check and not row.merge_check_due:
+                    return LifecycleResult()
+                checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id)))
+            result, token = _findings(checks, action, selection)
+            hazards = result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
+            stale = choice.confirm and choice.confirmation_token != token
+            prompted = any(c.cleanup_only or (action == "done" and c.item.pending_close == "merge") for c in checks)
+            if result.unavailable or stale or ((hazards or prompted) and not choice.confirm):
+                if merge_check:
+                    # Once findings reach the window their disappearance must not stand in for the user's click.
+                    def prompt(session: Session, item: FactoryWorkItemRow) -> None:
+                        item.merge_check_due = False
+                        item.pending_close = "merge"
+                    _change_in_transaction(session=db, owner_user_id=owner, work_item_id=row.id, apply=prompt)
+                result.needs_confirm = True
+                result.confirmation_token = None if result.unavailable else token
+                return result
+            if action == "drop" and any(not check.cleanup_only for check in checks):
+                group = uuid4().hex
+            when = datetime.now(UTC)
+            result.results = [_commit(db, check=check, action=action, group=group, when=when,
+                                      selection=selection, confirmed=choice.confirmation_token) for check in checks]
+            result.closed, result.dropped, result.undo_token = action == "done", action == "drop", group
+        released = [ask.ask_id for check in checks for ask in check.asks]
+        if released:
+            get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
+        notifier_for(db_uri=db_uri).publish()
+        for item_id in inventories:
+            _cleanup_locked(db_uri=db_uri, owner=owner, item_id=item_id)
+        result.results = [get_work_item(db_uri=db_uri, owner_user_id=owner, work_item_id=i) for i in ids]
+        return result
+
+
+def undo_group(*, db_uri: str, owner: str, undo_token: str) -> LifecycleResult:
+    with read_transaction(db_uri=db_uri) as db:
+        ids = list(db.exec(select(FactoryWorkItemRow.id).where(
+            FactoryWorkItemRow.owner_user_id == owner, FactoryWorkItemRow.undo_token == undo_token,
+        )).all())
+    if not ids:
+        raise InvalidTransition("undo_expired")
+    return transition(db_uri=db_uri, owner=owner, ids=ids, action="reopen", choice=Confirmation(), undo_token=undo_token)
+
+
+def check_merged_item(*, db_uri: str, owner: str, work_item_id: str) -> None:
+    result = transition(db_uri=db_uri, owner=owner, ids=[work_item_id], action="done", choice=Confirmation(), merge_check=True)
+    if result.needs_confirm:
+        notifier_for(db_uri=db_uri).publish()
+
+
+def retry_cleanup(*, db_uri: str, owner: str, work_item_id: str) -> None:
+    with work_item_lock(work_item_id), branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
+        _cleanup_locked(db_uri=db_uri, owner=owner, item_id=work_item_id)
+
+
+def _pending(db_uri: str) -> None:
+    owner = factory_owner_user_id()
+    if not owner or tenant_scope_required() or db_uri != get_app_settings().database.uri:
+        return
+    with read_transaction(db_uri=db_uri) as session:
+        items = session.exec(select(FactoryWorkItemRow.id, FactoryWorkItemRow.merge_check_due).where(
+            FactoryWorkItemRow.owner_user_id == owner,
+            or_(col(FactoryWorkItemRow.merge_check_due).is_(True),
+                col(FactoryWorkItemRow.cleanup_consent).is_not(None) & col(FactoryWorkItemRow.pending_close).is_(None)),
+        )).all()
+    for work_item_id, merge in items:
+        if owner != factory_owner_user_id() or db_uri != get_app_settings().database.uri or tenant_scope_required():
+            return
+        try:
+            if merge:
+                check_merged_item(db_uri=db_uri, owner=owner, work_item_id=work_item_id)
+            else:
+                retry_cleanup(db_uri=db_uri, owner=owner, work_item_id=work_item_id)
+        except Exception as error:
+            # Disk or a checkout may be unavailable. Preserve the exact consent for the next pass.
+            logger.warning("Factory lifecycle check for %s will retry (%s)", work_item_id, type(error).__name__)
+
+
+async def follow_pending_cleanup(*, db_uri: str) -> None:
+    """Recover interrupted close checks and clean released worktrees, including after a restart."""
+    async with cleanup_wake(db_uri).subscribe() as wake:
+        while True:
+            wake.clear()
+            sweep = asyncio.create_task(asyncio.to_thread(_pending, db_uri))
+            try:
+                await asyncio.shield(sweep)
+            except asyncio.CancelledError:
+                await asyncio.gather(sweep, return_exceptions=True)
+                raise
+            except Exception as error:
+                logger.warning("Factory lifecycle checks will retry (%s)", type(error).__name__)
+            # A folder release wakes this immediately. The long timeout also retries a transient I/O error.
+            await wake.wait(timeout=600)

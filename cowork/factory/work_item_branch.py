@@ -33,6 +33,7 @@ the branch.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -63,7 +64,7 @@ from cowork.factory.work_item_repositories import (
     WorkItemRepositoryError,
     resolve_work_item_repositories,
 )
-from cowork.factory.work_items import WorkItemNotFound, get_work_item, proposal_matches_checkouts, record_branch
+from cowork.factory.work_items import WorkItemNotFound, get_work_item, proposal_matches_checkouts, record_branch, retired_repositories
 from cowork.factory.worktrees import checkout_problem, git_failure, project_repositories, without_cowork_variables
 from cowork.factory.write_path import read_transaction
 
@@ -230,6 +231,12 @@ class _Git:
         if "origin" in remotes:
             return "origin"
         return remotes[0] if len(remotes) == 1 else None
+
+
+def checkout_identity(common: Path) -> str:
+    """Identify the Git store a branch belongs to, including a clone replaced at the same path."""
+    info = common.stat()
+    return hashlib.sha256(f"{common.resolve()}\0{info.st_dev}\0{info.st_ino}".encode()).hexdigest()
 
 
 def _conflict(name: str, branches: Iterable[str], *, fold: bool) -> str | None:
@@ -421,12 +428,15 @@ def _check_all(
     """Each repository in work item order: its own branch, or the free-name check's answer.
 
     A repository that holds the work item's own branch, unrecorded, answers ``own``."""
-    pending = [repository for repository in repositories if repository.branch_created_at is None]
+    with read_transaction(db_uri=db_uri) as session:
+        retired = retired_repositories(session=session, work_item_id=item.id)
+    pending = [repo for repo in repositories if repo.branch_created_at is None or repo.resource_id in retired]
     answers: dict[str, _Checked] = {}
     for checked in _checkouts(db_uri=db_uri, item=item, repositories=pending):
         if checked.checkout is not None:
             checked = _Checked(_check_one(
-                _Git(checkout=checked.checkout, environment=environment), name=name, own=name == item.branch,
+                _Git(checkout=checked.checkout, environment=environment), name=name,
+                own=name == item.branch and checked.check.resource_id not in retired,
             ), checked.checkout)
         answers[checked.check.resource_id] = checked
     return [
@@ -478,6 +488,7 @@ def _start_answers(
                 # Resume an approval whose branch is already recorded, without touching Git.
                 return bool(resume_opened_seq == row.opened_seq and row.go_pick and row.state == "answered" and item.branch and item.repositories
                             and all(repo.branch_created_at for repo in item.repositories)
+                            and not retired_repositories(session=session, work_item_id=item.id)
                             and row.work_item_id == item.id and row.user_id == item.owner_user_id
                             and row.project_id == item.project_id and row.go_pick.get("flow_agent") == flow_agent
                             and row.proposal and proposal_matches_checkouts(Proposal.model_validate(row.proposal), item))
@@ -560,9 +571,15 @@ def create_branch(
 
         if created or (approval is not None and failure is None):
             try:
+                receipts = {}
+                for entry in checked:
+                    if entry.checkout is not None and entry.check.resource_id in created:
+                        git = _Git(checkout=entry.checkout, environment=environment)
+                        common, = git.lines("rev-parse", "--path-format=absolute", "--git-common-dir")
+                        receipts[entry.check.resource_id] = checkout_identity(Path(common))
                 record_branch(
                     db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, branch=branch,
-                    created=created, adopt=repositories if from_project else None,
+                    created=created, adopt=repositories if from_project else None, checkout_receipts=receipts,
                     after_record=approve if approval is not None else None,
                 )
             except Exception as error:

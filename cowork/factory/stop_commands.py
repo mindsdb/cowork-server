@@ -23,7 +23,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.models import FactorySessionRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.session_launches import last_launch_state_in_transaction, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_contracts import TrayPrompt
 from cowork.factory.tray_turns import NO_TYPING_READS, TypingReads, typing_reads
@@ -262,7 +262,7 @@ def _prompt_context(*, session: Session, session_id: str) -> TypingReads:
 
 
 def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False,
-                  how: StopHow = "now") -> StopBatch:
+                  how: StopHow = "now", expected_seq: int | None = None) -> StopBatch:
     """A bulk click enumerates every agent of this owner, including coordinators without work items.
 
     A repeated click cannot claim a key twice. Ready polling only takes a write lock when there is work.
@@ -285,6 +285,10 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
         rows = session.exec(agents.order_by(FactorySessionRow.session_id)).all()
         if request and not rows:
             raise NoSuchAgent
+        if request and expected_seq is not None:
+            # A lifecycle confirmation authorizes only the selected launch. Check after the owner
+            # lookup and inside the same transaction that reserves its interrupt.
+            launch_for_sequence(session=session, session_id=request.session_id, expected_seq=expected_seq)
         at = datetime.now(UTC)
         for record in rows:
             command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how)

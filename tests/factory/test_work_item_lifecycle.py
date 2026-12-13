@@ -1,0 +1,368 @@
+"""The window's single and grouped transitions, with real asks, agent rows and PR observations."""
+
+from datetime import timedelta
+
+import pytest
+
+from cowork import app_secret
+from cowork.factory import work_item_lifecycle as lifecycle
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Handoff
+from cowork.factory.event_stream import events_after
+from cowork.factory.lifecycle_contracts import Confirmation
+from cowork.factory.models import FactoryWorkItemRow
+from cowork.factory.pr_records import apply_pr_observations
+from cowork.factory.records import read_session_record
+from cowork.factory.work_item_cleanup import CleanupInventory, CleanupResult, CleanupTarget
+from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_items import create_work_item, get_work_item, join_work_item
+from cowork.factory.write_path import dispose_engines, write_transaction
+from tests._launch_handoff import PROOF
+from tests.factory.test_ask_broker import Hold
+from tests.factory.test_pr_records import REPO, START, _confirm, _launch, _pr, scope
+from tests.factory.test_session_end import Store, ask_row, launch, open_ask
+from tests.factory.test_stop_commands import HEADERS as PROCESS_HEADERS, agent, desktop
+from tests.factory.test_work_item_patch import work_item_api
+
+
+pytestmark = pytest.mark.usefixtures("handoff_held")
+ROOT = "/api/v1/factory/work-items"
+PROVED = {app_secret.WINDOW_PROOF_HEADER: PROOF}
+
+
+def running(db_uri, item_id):
+    with write_transaction(db_uri=db_uri) as db:
+        db.get(FactoryWorkItemRow, item_id).state = "in_progress"
+
+
+def test_clean_close_and_group_undo(work_item_api, factory_home):
+    client, draft = work_item_api
+    other = create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=draft.project_id,
+                             item=WorkItemCreate(title="Draft a plan"))
+    running(factory_home.db_uri, other.id)
+    done = client.post(f"{ROOT}/{other.id}/done", headers=PROVED).json()
+    item = done["results"][0]
+    assert (done["closed"], done["needs_confirm"], item["state"], item["closed_reason"], item["outcome"]) == (
+        True, False, "done", "done", "accepted")
+    assert item["finished_at"]
+    refused = client.post(f"{ROOT}/{other.id}/drop", headers=PROVED)
+    assert (refused.status_code, refused.json()["error"]) == (409, "invalid_transition")
+    reopened = client.post(f"{ROOT}/{other.id}/reopen", headers=PROVED).json()["results"][0]
+    assert (reopened["state"], reopened["closed_reason"], reopened["outcome"], reopened["finished_at"]) == (
+        "in_progress", None, "open", None)
+    response = client.post(f"{ROOT}/bulk", headers=PROVED, json={"ids": [draft.id, other.id], "action": "drop"})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["dropped"] and [i["outcome"] for i in result["results"]] == ["abandoned", "abandoned"]
+    dispose_engines()
+    undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": result["undo_token"]})
+    assert {i["id"]: (i["state"], i["outcome"]) for i in undo.json()["results"]} == {
+        draft.id: ("draft", "open"), other.id: ("in_progress", "open")}
+
+
+def test_unproved_moves_and_other_owner_change_nothing(work_item_api, factory_home):
+    client, item = work_item_api
+    running(factory_home.db_uri, item.id)
+    for suffix, body in [(f"{item.id}/done", {}), (f"{item.id}/drop", {}), (f"{item.id}/reopen", {}),
+                         ("bulk", {"ids": [item.id], "action": "done", "confirm": True}),
+                         ("bulk/undo", {"undo_token": "unseen"})]:
+        assert client.post(f"{ROOT}/{suffix}", json=body).status_code == 403
+    foreign = create_work_item(db_uri=factory_home.db_uri, owner_user_id="another", project_id=item.project_id,
+                               item=WorkItemCreate(title="Other owner"))
+    result = client.post(f"{ROOT}/bulk", headers=PROVED, json={"action": "drop", "ids": [item.id, foreign.id]})
+    assert result.status_code == 404
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id).state == "in_progress"
+
+
+def test_group_confirmation_withdraws_held_asks_and_keeps_rules(work_item_api, factory_home):
+    client, item = work_item_api
+    db_uri = factory_home.db_uri
+    running(db_uri, item.id)
+    store = Store(db_uri, item.project_id, item.id)
+    agent_id, _ = launch(store)
+    join_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
+    permission = open_ask(store, agent_id, "permission")
+    hold = Hold()
+    get_ask_broker(db_uri=db_uri).attach_hold(permission, hold)
+    rule = open_ask(store, agent_id, "rule_proposal")
+    next_agent = open_ask(store, agent_id, "next_agent", handoff=Handoff(kind="next", flow_agent="build", report_written=True))
+    rerun = open_ask(store, agent_id, "next_agent",
+                     handoff=Handoff(kind="next", flow_agent="build", report_written=True, redo_of=agent_id))
+    other = create_work_item(db_uri=db_uri, owner_user_id="owner", project_id=item.project_id,
+                             item=WorkItemCreate(title="Clean item in the selection"))
+    running(db_uri, other.id)
+    body = {"action": "done", "ids": [other.id, item.id]}
+    before = client.post(f"{ROOT}/bulk", headers=PROVED, json=body).json()
+    assert before["needs_confirm"] and {a["ask_id"] for a in before["open_asks"]} == {permission, rerun}
+    assert [a["session_id"] for a in before["running_agents"]] == [agent_id]
+    assert get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=other.id).state == "in_progress"
+    later = open_ask(store, agent_id, "permission")
+    confirm = {**body, "confirm": True, "confirmation_token": before["confirmation_token"]}
+    again = client.post(f"{ROOT}/bulk", headers=PROVED, json=confirm).json()
+    assert again["needs_confirm"] and again["confirmation_token"] != before["confirmation_token"]
+    confirm["confirmation_token"] = again["confirmation_token"]
+    assert client.post(f"{ROOT}/bulk", headers=PROVED, json=confirm).json()["closed"]
+    assert ask_row(store, rule).state == "open"
+    for key in (permission, rerun, next_agent, later):
+        assert ask_row(store, key).state == "withdrawn"
+    reasons = {event.data["ask_id"]: event.data["reason"] for event in events_after(db_uri=db_uri, after=0)
+               if event.kind == "ask.withdrawn"}
+    assert all(reasons[key] == "withdrawn at close" for key in (permission, rerun, next_agent, later))
+    assert hold.releases == 1 and not hold.deliveries
+    # The response may have been lost. Replaying the same confirmed bulk action returns the receipt.
+    duplicate = client.post(f"{ROOT}/bulk", headers=PROVED, json=confirm)
+    assert duplicate.status_code == 200 and duplicate.json()["closed"]
+    assert hold.releases == 1 and not hold.deliveries
+    record = read_session_record(db_uri=db_uri, session_id=agent_id)
+    assert (record.outcome, record.outcome_source) == ("accepted", "work_item")
+    assert record.finished_at
+
+
+def test_rule_and_ordinary_handoff_close_silently(work_item_api, factory_home):
+    client, item = work_item_api
+    running(factory_home.db_uri, item.id)
+    store = Store(factory_home.db_uri, item.project_id, item.id)
+    gate = open_ask(store, None, "next_agent", handoff=Handoff(kind="next", flow_agent="build", report_written=True))
+    rule = open_ask(store, None, "rule_proposal")
+    result = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
+    assert result["closed"] and not result["needs_confirm"]
+    assert ask_row(store, gate).state == "withdrawn" and ask_row(store, rule).state == "open"
+
+
+def test_dirty_fingerprint_and_deferred_cleanup_require_fresh_consent(work_item_api, factory_home, monkeypatch):
+    client, item = work_item_api
+    running(factory_home.db_uri, item.id)
+    target = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", paths=["scratch.txt"],
+                           unpushed=True, tip="head", fingerprint="first")
+    current = CleanupInventory(targets=[target])
+    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: current)
+    seen = []
+    def apply(*, confirmed, **_):
+        seen.append(confirmed.targets[0].fingerprint)
+        return CleanupResult(status="changed", remaining=confirmed)
+    monkeypatch.setattr(lifecycle, "apply_item", apply)
+    url = f"{ROOT}/{item.id}/done"
+    check = client.post(url, headers=PROVED).json()
+    assert check["uncommitted_files"] == [{"work_item_id": item.id, "repo": "org/code", "branch": "fix", "path": "scratch.txt"}]
+    assert check["unpushed_branches"] == [{"work_item_id": item.id, "repo": "org/code", "branch": "fix"}]
+    target.fingerprint = "new contents at same path"
+    again = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": check["confirmation_token"]}).json()
+    assert again["needs_confirm"] and not seen
+    committed = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": again["confirmation_token"]}).json()
+    assert committed["closed"] and committed["results"][0]["pending_close"] == "cleanup"
+    assert seen == [target.fingerprint]
+    changed = client.post(url, headers=PROVED).json()
+    assert changed["needs_confirm"] and changed["confirmation_token"] != again["confirmation_token"]
+    monkeypatch.setattr(lifecycle, "apply_item", lambda **_: CleanupResult(status="complete", remaining=CleanupInventory()))
+    final = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": changed["confirmation_token"]})
+    assert final.json()["results"][0]["pending_close"] is None
+
+
+@pytest.mark.parametrize("has_ask", [False, True])
+def test_merged_outcome_check_and_reopen_survive_repoll(scope, has_ask):
+    db_uri, item_id = scope["db_uri"], scope["work_item_id"]
+    _launch(scope=scope)
+    _confirm(scope=scope, repos=(REPO,))
+    running(db_uri, item_id)
+    # A live launch holds its prompt. The other case has no findings at the merge.
+    from cowork.factory.session_end import end_session
+    store = Store(db_uri, scope["project_id"], item_id)
+    if has_ask:
+        open_ask(store, "build", "permission")
+    else:
+        end_session(db_uri=db_uri, session_id="build")
+    merged = _pr(state="merged", minute=4)
+    apply_pr_observations(**scope, observations=[merged])
+    item = get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item_id)
+    assert (item.outcome, item.finished_at) == ("merged", START + timedelta(minutes=4))
+    args = dict(db_uri=db_uri, owner="owner", ids=[item_id])
+    if has_ask:
+        assert (item.state, item.pending_close) == ("in_progress", "merge")
+        # Once the user has a merge confirmation, even an End that clears the findings cannot close for them.
+        end_session(db_uri=db_uri, session_id="build")
+        check = lifecycle.transition(**args, action="done", choice=Confirmation())
+        assert check.needs_confirm and not check.running_agents and not check.open_asks
+        lifecycle.transition(**args, action="done", choice=Confirmation(confirm=True, confirmation_token=check.confirmation_token))
+    else:
+        assert item.state == "done"
+    lifecycle.transition(**args, action="reopen", choice=Confirmation())
+    dispose_engines()
+    apply_pr_observations(**scope, observations=[merged])
+    reopened = get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item_id)
+    assert (reopened.state, reopened.pending_close, reopened.outcome) == ("in_progress", None, "merged")
+
+
+def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_item_api, factory_home, monkeypatch):
+    client, draft = work_item_api
+    db_uri = factory_home.db_uri
+    other = create_work_item(db_uri=db_uri, owner_user_id="owner", project_id=draft.project_id,
+                             item=WorkItemCreate(title="Second item"))
+    running(db_uri, other.id)
+    target = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", paths=["dirty"], fingerprint="A")
+    inventory = CleanupInventory(targets=[target])
+    inspected = []
+    def inspect(*, work_item_id, **_):
+        inspected.append(work_item_id)
+        return inventory if work_item_id == other.id else CleanupInventory()
+    monkeypatch.setattr(lifecycle, "inspect_item", inspect)
+    monkeypatch.setattr(lifecycle, "apply_item", lambda *, confirmed, **_: CleanupResult(status="changed", remaining=confirmed))
+    selected = {"ids": [draft.id, other.id], "action": "drop"}
+    check = client.post(f"{ROOT}/bulk", headers=PROVED, json=selected).json()
+    committed = client.post(f"{ROOT}/bulk", headers=PROVED,
+                            json={**selected, "confirm": True, "confirmation_token": check["confirmation_token"]}).json()
+    assert committed["dropped"] and committed["results"][1]["pending_close"] == "cleanup"
+    inspected.clear()
+    target.fingerprint = "B"
+    recheck = client.post(f"{ROOT}/bulk", headers=PROVED, json=selected).json()
+    assert recheck["needs_confirm"] and inspected == [other.id]
+    monkeypatch.setattr(lifecycle, "apply_item", lambda **_: CleanupResult(status="complete", remaining=CleanupInventory()))
+    settled = client.post(f"{ROOT}/bulk", headers=PROVED,
+                          json={**selected, "confirm": True, "confirmation_token": recheck["confirmation_token"]}).json()
+    assert settled["undo_token"] == committed["undo_token"]
+    undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": settled["undo_token"]}).json()
+    assert {i["id"]: i["state"] for i in undo["results"]} == {draft.id: "draft", other.id: "in_progress"}
+
+
+@pytest.mark.parametrize("pr_state", [None, "draft", "open", "closed"])
+def test_manual_outcomes_reach_both_members(scope, pr_state):
+    from cowork.factory.session_end import end_session
+
+    uri, item_id = scope["db_uri"], scope["work_item_id"]
+    members = ("build", "review")
+    for member in members:
+        _launch(scope=scope, who=member)
+        end_session(db_uri=uri, session_id=member)
+    if pr_state:
+        _confirm(scope=scope, repos=(REPO,))
+        apply_pr_observations(**scope, observations=[_pr(state=pr_state)])
+    running(uri, item_id)
+    args = dict(db_uri=uri, owner="owner", ids=[item_id], choice=Confirmation())
+
+    def check(item, outcome, *, finished=False):
+        assert item.outcome == outcome
+        assert (item.finished_at is not None) == finished
+        for key in members:
+            record = read_session_record(db_uri=uri, session_id=key)
+            assert (record.outcome, record.finished_at, record.outcome_source) == (
+                outcome, item.finished_at, "pr" if pr_state else "work_item")
+
+    by_pr = "abandoned" if pr_state == "closed" else "open"
+    closed = lifecycle.transition(**args, action="done")
+    assert closed.closed
+    check(closed.results[0], by_pr if pr_state else "accepted", finished=pr_state is None)
+    check(lifecycle.transition(**args, action="reopen").results[0], by_pr)
+    dropped = lifecycle.transition(**args, action="drop")
+    check(dropped.results[0], by_pr if pr_state else "abandoned")
+    restored = lifecycle.undo_group(db_uri=uri, owner="owner", undo_token=dropped.undo_token)
+    check(restored.results[0], by_pr)
+
+
+def test_dropping_keeps_permission_answerable_during_graceful_stop(work_item_api, factory_home):
+    from cowork.factory import events
+    from cowork.factory.event_stream import append_event
+    from cowork.factory.session_launches import LaunchSequenceError
+    from cowork.factory.stop_commands import StopRequest, request_stops
+
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    running(uri, item.id)
+    store = Store(uri, item.project_id, item.id)
+    who, generation = launch(store)
+    join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id=who)
+    permission = open_ask(store, who, "permission")
+    broker, hold = get_ask_broker(db_uri=uri), Hold()
+    broker.attach_hold(permission, hold)
+    url = f"{ROOT}/{item.id}/drop"
+    preview = client.post(url, headers=PROVED).json()
+    assert [agent["session_id"] for agent in preview["running_agents"]] == [who]
+    assert preview["running_agents"][0]["launch_seq"] == generation
+    assert preview["needs_confirm"] and not preview["open_asks"]
+    drop = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": preview["confirmation_token"]})
+    assert drop.json()["dropped"]
+    assert ask_row(store, permission).state == "open" and not hold.releases and not hold.deliveries
+    request = dict(db_uri=uri, owner="owner")
+    selected = StopRequest(session_id=who, how="wrap_up")
+    with pytest.raises(LaunchSequenceError) as stale:
+        request_stops(**request, request=selected, expected_seq=generation + 1)
+    assert stale.value.status_code == 412
+    stop = request_stops(**request, request=selected, expected_seq=generation)
+    assert stop.pending and not stop.commands
+    assert not request_stops(**request, ready_only=True).commands
+    broker.answer(ask_id=permission, body={"decision": "deny"})
+    assert len(hold.deliveries) == 1
+    broker.confirm(ask_id=permission)  # The harness acknowledges the delivered decision.
+    append_event(db_uri=uri, event=events.TurnEnded(
+        user_id="owner", project_id=item.project_id, work_item_id=item.id, session_id=who, harness="claude_code",
+        source="hook", data=events.TurnEndedData(turn_index=0, reason="stop"),
+    ))
+    batch = request_stops(**request, ready_only=True)
+    assert [(c.session_id, c.how) for c in batch.commands] == [(who, "wrap_up")]
+
+
+def test_recovery_only_opens_the_signed_in_owners_current_local_store(work_item_api, factory_home, monkeypatch):
+    from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+
+    _, item = work_item_api
+    ready = []
+    monkeypatch.setattr(lifecycle, "check_merged_item", lambda **kwargs: ready.append(kwargs["work_item_id"]))
+    uri = factory_home.db_uri
+    with write_transaction(db_uri=uri) as db:
+        db.get(FactoryWorkItemRow, item.id).merge_check_due = True
+    lifecycle._pending(uri)
+    assert ready == [item.id]
+    ready.clear()
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "other-account")
+    lifecycle._pending(uri)
+    assert not ready
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    # A stale store URI must be refused before a read could create or open its database.
+    monkeypatch.setattr(lifecycle, "read_transaction", lambda **_: pytest.fail("opened an inactive store"))
+    lifecycle._pending("sqlite:///:memory:")
+    monkeypatch.setattr(lifecycle, "tenant_scope_required", lambda: True)
+    lifecycle._pending(uri)
+
+
+def test_stop_header_cannot_reserve_an_interrupt_for_a_replacement_launch(desktop, factory_home):
+    from cowork.factory.contract import LAUNCH_SEQ_HEADER, STOP_NOW_PATH
+
+    uri = factory_home.db_uri
+    agent(uri, "replacement")
+    agent(uri, "replacement")
+    before = events_after(db_uri=uri, after=0)
+    first, latest = [event.seq for event in before if event.kind == "session.launching"]
+    url, request = STOP_NOW_PATH, {"session_id": "replacement"}
+    denied = desktop.post(url, headers={**PROCESS_HEADERS, LAUNCH_SEQ_HEADER: str(first)}, json=request)
+    assert denied.status_code == 412
+    assert events_after(db_uri=uri, after=before[-1].seq) == []
+    accepted = desktop.post(url, headers={**PROCESS_HEADERS, LAUNCH_SEQ_HEADER: str(latest)}, json=request)
+    assert accepted.status_code == 200 and accepted.json()["commands"][0]["session_id"] == "replacement"
+
+
+def test_reopen_and_group_undo_preserve_the_grant_on_a_restore_collision(work_item_api, factory_home, monkeypatch):
+    from cowork.factory.work_item_cleanup import RestoreRefused
+
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    other = create_work_item(db_uri=uri, owner_user_id="owner", project_id=item.project_id,
+                             item=WorkItemCreate(title="Draft with a restored folder"))
+    ids = [item.id, other.id]
+    group = client.post(f"{ROOT}/bulk", headers=PROVED, json={"action": "drop", "ids": ids}).json()["undo_token"]
+    receipt = CleanupInventory(targets=[CleanupTarget(
+        resource_id="repo", repo="org/code", branch="work", fingerprint="previously approved",
+    )])
+    with write_transaction(db_uri=uri) as db:
+        db.get(FactoryWorkItemRow, other.id).cleanup_consent = receipt.model_dump(mode="json")
+    def collide(*, work_item_id, confirmed, **_):
+        assert work_item_id == other.id and confirmed == receipt
+        raise RestoreRefused("Restore the original org/code folder to continue.")
+    monkeypatch.setattr(lifecycle, "restore_item", collide)
+    for url, body in ((f"{ROOT}/{other.id}/reopen", {}), (f"{ROOT}/bulk/undo", {"undo_token": group})):
+        refused = client.post(url, headers=PROVED, json=body)
+        assert refused.status_code == 409 and "org/code" in refused.json()["detail"]
+        for id_ in ids:
+            assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=id_).state == "dropped"
+    def recovered(*, work_item_id, confirmed, **_):
+        assert work_item_id == other.id and confirmed == receipt
+    monkeypatch.setattr(lifecycle, "restore_item", recovered)
+    restored = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": group})
+    assert [row["state"] for row in restored.json()["results"]] == ["draft", "draft"]

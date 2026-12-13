@@ -119,6 +119,7 @@ class _SessionRecordFields(BaseModel):
     interventions: dict[InterventionKind, int]
     outcome: Literal["merged", "accepted", "abandoned", "open"]
     outcome_source: Literal["pr", "work_item", "none"]
+    finished_at: AwareDatetime | None = None
     findings: FindingCounts | None
     started_at: AwareDatetime
     ended_at: AwareDatetime | None
@@ -595,7 +596,7 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
         )
         return
     work_kind = flow_step = source_ref = repo = branch = None
-    outcome, outcome_source = "open", "none"
+    outcome, outcome_source, finished_at = "open", "none", None
     item = _joined_work_item(session=session, session_id=event.session_id, work_item_id=event.work_item_id)
     if item is None and event.work_item_id and data.started_by in ("flow_step", "library_update"):
         # Hosted setup has reserved a hand-off's click, such as a run again of
@@ -619,14 +620,14 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
             .limit(1)
         ).first()
         branch = None if data.flow_agent in NO_CODE_AGENTS else item.branch
-        if item.prs:
-            from cowork.factory import measurement_rollup_tables as totals
+        from cowork.factory import measurement_rollup_tables as totals
 
-            inherited = session.scalar(select(totals.items.c.outcome).where(
-                totals.items.c.work_item_id == event.work_item_id
-            ))
-            if inherited in {"open", "merged", "abandoned"}:
-                outcome, outcome_source = inherited, "pr"
+        inherited = session.execute(select(totals.items.c.outcome, totals.items.c.finished_at).where(
+            totals.items.c.work_item_id == item.id
+        )).first()
+        if inherited and inherited.outcome in {"open", "accepted", "merged", "abandoned"}:
+            outcome, finished_at = inherited
+            outcome_source = "pr" if item.prs else "work_item"
     values: dict[str, Any] = dict(
         session_id=event.session_id, schema_version=SCHEMA_VERSION, record_version=1, started_by=data.started_by,
         update_page_id=data.update_page_id, user_id=event.user_id, project_id=event.project_id, work_item_id=event.work_item_id,
@@ -634,7 +635,7 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
         source_ref=source_ref, repo=repo, branch=branch, confirmed_worktrees=[], prs=[], attempt=data.attempt, redo_of=data.redo_of,
         continues=data.continues, launch=data.launch.model_dump(mode="json"), agent=event.harness,
         harness_version=data.harness_version, models=[], working_seconds=0.0, elapsed_seconds=0.0, usd_list=0,
-        usd_unpriced_requests=0, interventions={}, outcome=outcome, outcome_source=outcome_source, findings=None,
+        usd_unpriced_requests=0, interventions={}, outcome=outcome, outcome_source=outcome_source, finished_at=finished_at, findings=None,
         started_at=at, ended_at=None, last_activity_at=at,
     )
     # A value no read could parse fails here, inside the savepoint, and never commits.

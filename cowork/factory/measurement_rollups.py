@@ -53,6 +53,14 @@ def _plus(left, right):
     return {name: left.get(name, 0) + right.get(name, 0) for name in left.keys() | right.keys()}
 
 
+def ensure_work_item_rollup(*, session: Session, work_item_id: str, work_kind: str | None, started_at: datetime) -> None:
+    """A dropped draft can have a terminal outcome before its first agent starts."""
+    session.execute(
+        insert(tables.items).values(work_item_id=work_item_id, started_at=started_at, work_kind=work_kind)
+        .on_conflict_do_nothing()
+    )
+
+
 def ensure_session_rollups(*, session: Session, session_id: str) -> None:
     """Initialize totals even for a new session with no measured turns."""
     from cowork.factory.records import _joined_work_item, source_ref_without_title
@@ -81,15 +89,7 @@ def ensure_session_rollups(*, session: Session, session_id: str) -> None:
         for source in item.sources
     ]
     key = {"work_item_id": record.work_item_id}
-    session.execute(
-        insert(tables.items)
-        .values(
-            **key,
-            started_at=record.started_at,
-            work_kind=item.work_kind,
-        )
-        .on_conflict_do_nothing()
-    )
+    ensure_work_item_rollup(session=session, work_item_id=item.id, work_kind=item.work_kind, started_at=record.started_at)
     totals = _one(session, tables.items, **key)
     update_work_item_rollup(
         session=session,
@@ -111,11 +111,8 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     item's runs (``records_delete._delete_sessions``). Each counter is the
     sum over the item's remaining runs, as the increments made it, so
     ``usd_priced`` and ``unpriced_requests`` stay exact to the micro-USD.
-    ``outcome`` and ``finished_at`` stay as stored. Only
-    ``pr_records._project`` writes them, from the item's pull request
-    records, at each poll, and no records delete removes a pull request
-    record, so a recount from those records gives the stored values. No
-    other code writes either one, and the work item has no Close that does.
+    ``outcome`` and ``finished_at`` stay as stored. The PR
+    projection and the work item lifecycle write them, independent of which runs survive.
     ``first_estimate`` has no writer yet, so it stays as stored too. The
     change that adds its writer also recounts it here, from the runs the item
     still has. With no run left the counters go to zero and the row stays, so

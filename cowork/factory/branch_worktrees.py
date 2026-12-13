@@ -38,7 +38,7 @@ from cowork.factory.stop_commands import StopRequest, claim_stop
 from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, WRITERS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository,
 )
-from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch
+from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch, retired_repositories
 from cowork.factory.worktree_ports import acquire_ports, preview_ports, release_ports, saved_preview_ports, session_ports
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -515,7 +515,8 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
 
 
 def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, repository: WorkItemRepository,
-              resource: RepositoryResource, branch: str, part: bool, position: int, removed: FactoryWorktree | None = None) -> Checkout:
+              resource: RepositoryResource, branch: str, part: bool, position: int, removed: FactoryWorktree | None = None,
+              retired: bool = False) -> Checkout:
     problem = wt.checkout_problem(resource)
     if problem:
         raise wt.WorktreeRefused("checkout_failed", problem)
@@ -554,10 +555,12 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
         row.public_id, row.id = removed.public_id, removed.id
     result = Checkout(manager=manager, resource=resource, repository=repository, row=row, branch=branch, source_dirty=info.dirty)
     if os.path.lexists(folder):
+        if retired:
+            raise wt.WorktreeRefused("branch_taken", "A different folder now occupies the retired worktree's path")
         _paths(manager=manager, row=row, branch=branch)
         row.commit = manager.git.run(folder, "rev-parse", "--verify", "HEAD").stdout.strip()
         return result
-    create_part = part and removed is None
+    create_part = part and (removed is None or retired)
     if create_part:
         existing = manager.git.run(source, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
         if existing.returncode == 0:
@@ -620,6 +623,8 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     raise wt.WorktreeRefused("no_repository_selected" if remote else "no_remote_repository", None)
                 if not branch or not item.branch or not is_valid_branch_name(branch):
                     raise wt.WorktreeRefused("base_branch_missing", "The work item's branch is missing")
+                if retired_repositories(session=session, work_item_id=item.id).intersection(repo.resource_id for repo in repos):
+                    raise wt.WorktreeRefused("base_branch_missing", "Start the work item's branch again before preparing it")
                 pairs = _trees(session=session, item=item, branch=branch, repos=repos)
                 code = project.code
                 leases = branch_leases(session=session, session_id=session_id)
@@ -657,7 +662,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     else:
                         checkout = _checkout(manager=manager, db_uri=db_uri, item=item, repository=repo, resource=resource,
                                              branch=branch, part=part_label is not None, position=position,
-                                             removed=pair[1] if pair else None)
+                                             removed=pair[1] if pair else None, retired=bool(pair and pair[0].branch_retired_at))
                         made.append(checkout)
                     ordered.append(checkout)
                 with _handover(db_uri=db_uri, holder=held, expected=expected), write_transaction(db_uri=db_uri) as session:
@@ -687,6 +692,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                             stored = pairs[checkout.resource.id][1]
                             stored.removed_at, stored.prepared_at, stored.setup = None, None, None
                             stored.commit = row.commit
+                            pairs[checkout.resource.id][0].branch_retired_at = None
                         if session.get(FactoryBranchLease, (session_id, row.id)) is None:
                             session.add(FactoryBranchLease(session_id=session_id, worktree_id=row.id, position=pos,
                                                           ask_id=ask_id, opened_seq=opened_seq, acquired_at=now))
@@ -724,6 +730,8 @@ def release_in_transaction(*, session: Session, session_id: str, owner: str) -> 
     for entry in leases:
         if entry.tree.holder_session_id == session_id:
             entry.tree.holder_session_id = None
+            from cowork.factory.lifecycle_wake import notify_folder_release
+            notify_folder_release(session)
     release_ports(session=session, session_id=session_id)
     return True
 

@@ -7,6 +7,7 @@ from uuid import UUID
 
 from sqlmodel import Session, col, delete, func, select
 
+from cowork.factory import measurement_rollup_tables as totals
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
@@ -115,6 +116,12 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         .order_by(col(FactoryWorkItemRepositoryRow.position))
     ):
         repositories[repo.work_item_id].append(repo)
+    outcomes = {
+        key: (outcome or "open", finished_at) for key, outcome, finished_at in session.execute(
+            select(totals.items.c.work_item_id, totals.items.c.outcome, totals.items.c.finished_at)
+            .where(totals.items.c.work_item_id.in_(ids))
+        )
+    }
     prompts: dict[str, list[SavedPrompt]] = {row_id: [] for row_id in ids}
     for prompt, work_item_id, session_id in session.exec(
         select(FactoryWorkItemPrompt, FactoryWorkItemMember.work_item_id, FactoryWorkItemMember.session_id)
@@ -125,9 +132,12 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         prompts[work_item_id].append(SavedPrompt(text=prompt.text, session_id=session_id, saved_at=prompt.saved_at))
     return [
         WorkItem.model_validate({
-            **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed", "line_key"}),
+            **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed", "line_key",
+                                     "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt"}),
+            "outcome": outcomes.get(row.id, ("open", None))[0],
+            "finished_at": outcomes.get(row.id, ("open", None))[1],
             "session_ids": session_ids[row.id],
-            "repositories": [repo.model_dump(exclude={"position", "work_item_id"}) for repo in repositories[row.id]],
+            "repositories": [repo.model_dump(exclude={"position", "work_item_id", "branch_retired_at", "branch_checkout"}) for repo in repositories[row.id]],
             "prompts": prompts[row.id],
         })
         for row in rows
@@ -378,9 +388,16 @@ def _branch_created(*, session: Session, row: FactoryWorkItemRow) -> bool:
     )).first() is not None
 
 
+def retired_repositories(*, session: Session, work_item_id: str) -> set[str]:
+    return set(session.exec(select(FactoryWorkItemRepositoryRow.resource_id).where(
+        FactoryWorkItemRepositoryRow.work_item_id == work_item_id,
+        col(FactoryWorkItemRepositoryRow.branch_retired_at).is_not(None),
+    )))
+
+
 def record_branch(
     *, db_uri: str, owner_user_id: str, work_item_id: str, branch: str, created: dict[str, datetime],
-    adopt: list[WorkItemRepository] | None = None,
+    adopt: list[WorkItemRepository] | None = None, checkout_receipts: dict[str, str] | None = None,
     after_record: Callable[[Session, WorkItem], None] | None = None,
 ) -> WorkItem:
     """Record the work item's branch and when it was made in each repository
@@ -403,13 +420,17 @@ def record_branch(
             repository.resource_id: repository
             for repository in session.exec(select(FactoryWorkItemRepositoryRow).where(
                 FactoryWorkItemRepositoryRow.work_item_id == row.id,
-                col(FactoryWorkItemRepositoryRow.branch_created_at).is_(None),
+                (col(FactoryWorkItemRepositoryRow.branch_created_at).is_(None)
+                 | col(FactoryWorkItemRepositoryRow.branch_retired_at).is_not(None)),
             ))
         }
         if not created.keys() <= pending.keys():
             raise RepositoriesChanged
         for resource_id, created_at in created.items():
-            pending[resource_id].branch_created_at = created_at
+            repo = pending[resource_id]
+            repo.branch_created_at = repo.branch_created_at or created_at
+            repo.branch_retired_at = None
+            repo.branch_checkout = (checkout_receipts or {}).get(resource_id)
 
     if after_record is not None:
         with write_transaction(db_uri=db_uri) as session:
