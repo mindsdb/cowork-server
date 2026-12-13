@@ -229,6 +229,13 @@ LibraryFolderRefusal = Literal[
     # memory folder's save refuses the same overlap from its side (``memory_folder_overlaps_library`` in
     # cowork/factory/standards_contract.py).
     "library_folder_memory_folder",
+    # Another agent's or tool's config folder, which a Project's extra folders refuse as ``user_config_folder``, is
+    # the picked folder, sits inside it or holds it: ``~/.codex`` or ``$CODEX_HOME``, ``~/.agents``, ``~/.ssh``,
+    # ``~/.config`` and the rest of ``project_extra_folders.other_user_config_folders``. Cowork writes a page's
+    # file into its Library folder, so a page edit would write into that agent's settings or skills, and a listing
+    # would add their Markdown files as pages. Claude Code's config folder answers ``library_folder_memory_folder``,
+    # which comes first.
+    "library_folder_agent_config",
 ]
 
 #: Why a picked worktrees folder was not saved, for the default in Settings ›

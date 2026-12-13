@@ -857,6 +857,40 @@ def _the_notes_beside_claude_codes_memory_folder(scene: Scene) -> Pick:
     return Pick(folder=scene.notes, listed=tuple(NOTES))
 
 
+def _the_agents_config_folders(scene: Scene) -> None:
+    """The person's home folder as ~, with Codex's config folder and ``~/.agents``, where Codex loads the person's
+    own skills, each in its default place, and no variable that moves Codex's."""
+    _the_persons_home(user=scene.user, root=scene.user / "root", monkeypatch=scene.monkeypatch)
+    scene.monkeypatch.delenv("CODEX_HOME", raising=False)
+    _put(folder=scene.user / ".codex", path="AGENTS.md", body=b"# Codex\n\nRun the tests before every commit.\n")
+    _put(folder=scene.user / ".agents" / "skills" / "deploy", path="SKILL.md", body=b"# Deploy\n")
+
+
+def _codexs_config_folder(scene: Scene) -> Pick:
+    _the_agents_config_folders(scene)
+    return Pick(folder=scene.user / ".codex")
+
+
+def _the_folder_codex_loads_the_persons_skills_from(scene: Scene) -> Pick:
+    _the_agents_config_folders(scene)
+    return Pick(folder=scene.user / ".agents" / "skills")
+
+
+def _the_dotfiles_that_hold_codex_home(scene: Scene) -> Pick:
+    _the_agents_config_folders(scene)
+    dotfiles = scene.user / "dotfiles"
+    _put(folder=dotfiles / "codex", path="AGENTS.md", body=b"# Codex\n")
+    scene.monkeypatch.setenv("CODEX_HOME", str(dotfiles / "codex"))
+    return Pick(folder=dotfiles)
+
+
+def _the_notes_beside_the_agents_config_folders(scene: Scene) -> Pick:
+    _the_agents_config_folders(scene)
+    notes = scene.user / ".codex-notes"
+    _put(folder=notes, path="todo.md", body=b"# Todo\n")
+    return Pick(folder=notes, listed=("todo.md",))
+
+
 def _memory_pick(folder: Callable[[Scene], Path], *, own_project: bool = False) -> Callable[[Scene], Seen]:
     """Pick ``folder`` as Claude Code's memory folder in Settings › Standards and learning, or with ``own_project``
     in this project's Project settings, and answer what the pick ended in."""
@@ -1241,6 +1275,14 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _save_row(_a_folder_inside_claude_codes_memory_folder)), ()),
     (Row("the-notes-beside-claude-codes-memory-folder", "allow",
          _save_row(_the_notes_beside_claude_codes_memory_folder)), ()),
+    # Another agent's or tool's config folder, where a page edit would rewrite its settings, beside notes next to it.
+    (Row("codexs-config-folder", "library_folder_agent_config", _save_row(_codexs_config_folder)), ()),
+    (Row("the-folder-codex-loads-the-persons-skills-from", "library_folder_agent_config",
+         _save_row(_the_folder_codex_loads_the_persons_skills_from)), ()),
+    (Row("the-dotfiles-that-hold-codex-home", "library_folder_agent_config",
+         _save_row(_the_dotfiles_that_hold_codex_home)), ()),
+    (Row("the-notes-beside-the-agents-config-folders", "allow",
+         _save_row(_the_notes_beside_the_agents_config_folders)), ()),
     # A memory folder in another project's Library folder, or holding it, beside one next to it.
     (Row("memory-folder-in-another-projects-library-folder", "memory_folder_overlaps_library",
          _memory_pick(lambda scene: scene.team_notes / "claude-memory")), ()),

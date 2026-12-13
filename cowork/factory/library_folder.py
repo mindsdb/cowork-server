@@ -68,7 +68,7 @@ from cowork.factory.library_watcher import refresh_watch_targets
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile, MemoryFolderRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.other_stores import other_stores_memory_folders
-from cowork.factory.project_extra_folders import claude_config_folders
+from cowork.factory.project_extra_folders import claude_config_folders, other_user_config_folders
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
 from cowork.factory.watched_files import _check_parts, is_link
 from cowork.factory.work_item_repositories import in_place_folder
@@ -636,10 +636,12 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     agents work in in place (``_in_place_folders``), this project's
     included (``library_folder_project_folder``); one that equals, sits
     inside or holds another project's Library folder in this store
-    (``library_folder_in_use``); and one that equals, sits inside or holds
-    a Claude Code memory folder stored in any store on this desktop, any
+    (``library_folder_in_use``); one that equals, sits inside or holds a
+    Claude Code memory folder stored in any store on this desktop, any
     owner's default or any project's own, or Claude Code's config folder
-    (``library_folder_memory_folder``).
+    (``library_folder_memory_folder``); and one that equals, sits inside or
+    holds another agent's or tool's config folder
+    (``library_folder_agent_config``).
 
     An agent's worktree holds a repository's own Markdown files. This store's
     worktrees folders are ``all_worktree_roots``; any folder named
@@ -659,7 +661,15 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     elsewhere in that folder, so the whole config folder counts
     (``project_extra_folders.claude_config_folders``). The memory folder's
     save refuses the same overlap from its side
-    (``standards.memory_folder_refusal``)."""
+    (``standards.memory_folder_refusal``).
+
+    Cowork writes each page's file into the project's Library folder, and a
+    listing adds every Markdown file there as a page. So the folders a
+    Project's extra folders refuse as an agent's or tool's settings and keys
+    count too, other than Claude Code's, which the memory folder's check
+    already took (``project_extra_folders.other_user_config_folders``): a
+    page edit there would rewrite Codex's ``AGENTS.md`` or a skill in
+    ``~/.agents/skills``."""
     real = real_folder(folder=folder)
     worktrees = [real_folder(folder=root) for root in all_worktree_roots(session)]
     if _WORKTREES_FOLDER_KEY in real.key or any(_within(folder=real, root=root) for root in worktrees):
@@ -684,6 +694,8 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     ]
     if any(folders_overlap(left=real, right=real_folder(folder=memory)) for memory in memory_folders):
         raise LibraryFolderError(code="library_folder_memory_folder")
+    if any(folders_overlap(left=real, right=real_folder(folder=config)) for config in other_user_config_folders()):
+        raise LibraryFolderError(code="library_folder_agent_config")
 
 
 def _refuse_too_large(*, walk: FolderWalk, page_keys: Iterable[str]) -> None:
@@ -786,7 +798,8 @@ def save_library_folder(
     ``library_folder_data_folder``, ``library_folder_worktrees_folder``
     again for a folder that holds them, ``library_folder_project_folder``,
     ``library_folder_in_use``, ``library_folder_memory_folder``,
-    ``library_folder_unreadable`` again for its walk,
+    ``library_folder_agent_config``, ``library_folder_unreadable`` again
+    for its walk,
     ``library_folder_too_many_entries``, ``library_folder_too_large``,
     ``library_folder_unwritable``, ``library_folder_page_file_unkept`` and
     ``library_folder_file_exists``. The walk runs before the write, with no
