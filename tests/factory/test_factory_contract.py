@@ -627,6 +627,19 @@ def test_the_extra_folders_values():
     assert contract.GoCheckAnswer.model_validate(_go_answer(extra_folders=["/shared"])).extra_folders == ["/shared"]
 
 
+def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
+    """Desktop main reads ``library_folders`` from the go's and the relaunch's answers on both hosted harnesses, to
+    compare a tab's own config folders with them, so every answer carries the list."""
+    for model in (contract.GoCheckAnswer, contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        field = model.model_fields["library_folders"]
+        assert (field.annotation, field.is_required()) == (list[str], True), model.__name__
+    folders = ["/Users/me/notes", "/Users/me/Dropbox/Team notes"]
+    assert contract.GoCheckAnswer.model_validate(_go_answer(library_folders=folders)).library_folders == folders
+    without = {name: value for name, value in _go_answer().items() if name != "library_folders"}
+    with pytest.raises(ValidationError, match="library_folders"):
+        contract.GoCheckAnswer.model_validate(without)
+
+
 def test_the_launch_routes_and_codes():
     """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
     assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
@@ -689,7 +702,8 @@ CLAUDE_ANSWER = {
     "harness": "claude_code", "harness_session_id": CLAUDE_SESSION, "cwd": "/work", "worktree": None,
     "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
     "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
-    "auto_memory_directory": None, "plugin_skills": [], "tab_open": True, "sideload_locked": False,
+    "auto_memory_directory": None, "library_folders": [], "plugin_skills": [], "tab_open": True,
+    "sideload_locked": False,
 }
 CODEX_ANSWER = {**CLAUDE_ANSWER, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION, "effort": "ultra",
                 "resume_effort": "ultra"}
@@ -721,7 +735,7 @@ def test_the_launch_bodies():
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "plugin_skills", "sideload_locked",
+        "auto_memory_directory", "extra_folders", "library_folders", "plugin_skills", "sideload_locked",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown"]
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
@@ -810,8 +824,8 @@ def test_the_relaunch_bodies():
     fields = sorted([
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "plugin_skills",
-        "tab_open", "ports", "sideload_locked", "start_line",
+        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders",
+        "library_folders", "plugin_skills", "tab_open", "ports", "sideload_locked", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
@@ -1001,8 +1015,8 @@ def _go_answer(**fields):
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "coord-auth",
         "flow_agent": "coordinator", "work_item_id": None, "harness": "claude_code", "launch_mode": "own_login",
         "model": None, "effort": None, "ultracode": False, "mode": "manual", "permission_mode": "default",
-        "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "plugin_skills": [],
-        "sideload_locked": False, **fields,
+        "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "library_folders": [],
+        "plugin_skills": [], "sideload_locked": False, **fields,
     }
 
 
@@ -1123,7 +1137,7 @@ def _answer_fields() -> dict:
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "start", "flow_agent": "start_work",
         "work_item_id": "wi_1", "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None,
         "ultracode": False, "mode": "manual", "permission_mode": None, "start_line": "Start", "memory_md": "",
-        "auto_memory_directory": None, "sideload_locked": False,
+        "auto_memory_directory": None, "library_folders": [], "sideload_locked": False,
     }
 
 

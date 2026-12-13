@@ -264,7 +264,7 @@ def memory_folder_refusal(
     """Why Cowork refuses ``folder``, a path ``normalized_memory_folder`` answered, as Claude Code's memory folder;
     None when it doesn't. ``overlaps`` are the folders ``project_extra_folders.overlap_folders`` read, and
     ``library_folders`` every Project's own Library folder as saved, in any store on this desktop
-    (``_library_folders``).
+    (``desktop_library_folders``).
 
     ``memory_folder_private``: the folder is inside Cowork's private storage or holds it.
     ``memory_folder_overlaps_code``: the folder is, holds or sits inside one of ``overlaps``: a Project's folder, a
@@ -318,10 +318,14 @@ def _folder(*, session: Session, owner: str, project_key: str) -> str | None:
     return row.path if row else None
 
 
-def _library_folders(*, session: Session) -> list[Path]:
-    """Every Project's own Library folder in this store, as its Save kept it. It reads only the store, so a caller adds
-    the other stores' (``other_stores.other_stores_library_folders``) outside its transaction."""
-    return [Path(folder) for folder in session.exec(select(FactoryProjectLibraryFolder.folder))]
+def desktop_library_folders(*, db_uri: str) -> list[Path]:
+    """Every Project's own Library folder saved in any store on this desktop, as its Save kept it: this store's, then
+    the other stores' (``other_stores.other_stores_library_folders``), which it reads outside this store's read
+    transaction. The memory folder's ``PUT`` and every launch's check compare a memory folder with these, and the go
+    and the relaunch answer them to desktop main (``GoCheckAnswer.library_folders``)."""
+    with read_transaction(db_uri=db_uri) as session:
+        folders = [Path(folder) for folder in session.exec(select(FactoryProjectLibraryFolder.folder))]
+    return folders + other_stores_library_folders(db_uri=db_uri)
 
 
 def _stored_folders(*, db_uri: str, owner: str, project_id: UUID | str | None) -> _StoredFolders:
@@ -330,9 +334,7 @@ def _stored_folders(*, db_uri: str, owner: str, project_id: UUID | str | None) -
         project = _folder(session=session, owner=owner, project_key=str(project_id)) if project_id else None
         stored = project or default
         overlaps = overlap_folders(session=session) if stored else []
-        library_folders = _library_folders(session=session) if stored else []
-    if stored:
-        library_folders += other_stores_library_folders(db_uri=db_uri)
+    library_folders = desktop_library_folders(db_uri=db_uri) if stored else []
     return _StoredFolders(default=default, project=project, overlaps=overlaps, library_folders=library_folders)
 
 
@@ -386,8 +388,7 @@ def set_memory_folder(*, db_uri: str, owner: str, project_id: UUID | None, path:
     with read_transaction(db_uri=db_uri) as session:
         _project_key(session=session, project_id=project_id)
         overlaps = overlap_folders(session=session)
-        library_folders = _library_folders(session=session)
-    library_folders += other_stores_library_folders(db_uri=db_uri)
+    library_folders = desktop_library_folders(db_uri=db_uri)
     refusal = memory_folder_refusal(folder=folder, overlaps=overlaps, library_folders=library_folders)
     if refusal is not None:
         raise MemoryFolderRefused(code=refusal)

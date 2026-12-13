@@ -1155,6 +1155,16 @@ class GoCheckAnswer(BaseModel):
     #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
     #: runtime reads the list itself when it opens.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    #: Every Project's own Library folder saved in any store on this desktop, as
+    #: saved, read before the go's write as Claude Code's memory folder's
+    #: ``PUT`` reads them (``cowork.factory.standards.desktop_library_folders``).
+    #: A Library folder's Save refuses Claude Code's and the other agents' config
+    #: folders as the sidecar's own environment names them, and a tab runs with
+    #: the login shell's, which can move them, so the answer carries these for
+    #: desktop main, which knows the tab's environment, to compare with the
+    #: tab's own config folders. Empty for a Codex engine session, which the
+    #: sidecar starts with its own environment.
+    library_folders: list[str]
     #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     #: True when the last managed settings the user received whole turn on
@@ -1434,6 +1444,8 @@ class RelaunchAnswerFields(BaseModel):
     #: The Project's extra folders as the list stands now, as
     #: ``GoCheckAnswer.extra_folders`` carries them.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes.
+    library_folders: list[str]
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     tab_open: bool
     #: The ports the session reserved with its branch folders, by variable

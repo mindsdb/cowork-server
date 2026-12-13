@@ -192,6 +192,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "permission_pick": "default", "permission_mode": None, "conversation_empty": False, "memory_md": answer["memory_md"],
             "auto_memory_directory": None,
             "extra_folders": [],
+            "library_folders": [],
             "plugin_skills": [{
                 "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
             } for name in ("start-work", "findings-format")],

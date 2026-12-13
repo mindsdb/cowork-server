@@ -155,7 +155,9 @@ async def _go(*, client: httpx.AsyncClient, store: Store, case: StandardsCase) -
         )
         # As engine_launch.launch_engine binds the go before the engine's task starts.
         with writer_lock(db_uri=store.db_uri), write_transaction(db_uri=store.db_uri) as db:
-            answer = use_go_in_transaction(session=db, request=request, memory_md="", extra_folders=[])
+            answer = use_go_in_transaction(
+                session=db, request=request, memory_md="", extra_folders=[], library_folders=[],
+            )
         assert isinstance(answer, GoCheckAnswer), answer
         instructions = _engine_instructions(store, session_id=session_id)
         return StandardsLaunch(

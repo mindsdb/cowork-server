@@ -108,7 +108,7 @@ from cowork.factory.session_launches import (
     registered_on,
 )
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
+from cowork.factory.standards import desktop_library_folders, effective_memory_folder, launch_standards, with_standards
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -415,10 +415,11 @@ def _withdraw_ended_recovery(*, session: Session, launch: FactoryEventRow) -> li
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    memory_md: str, extra_folders: list[str], auto_memory_directory: str | None,
+    memory_md: str, extra_folders: list[str], library_folders: list[str], auto_memory_directory: str | None,
 ) -> tuple[RelaunchAnswer, list[str]]:
     """The relaunch's write, and the asks it withdrew. ``auto_memory_directory`` is the Claude Code memory folder
-    ``relaunch`` read and checked before the write."""
+    ``relaunch`` read and checked before the write, and ``library_folders`` every saved Library folder on this
+    desktop, which it read then too."""
     launch, active = _owned_newest_launch(
         session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
     )
@@ -515,6 +516,7 @@ def _relaunch_in_transaction(
         # Only Claude Code has a memory folder setting, as at the go.
         auto_memory_directory=None if codex else auto_memory_directory,
         extra_folders=extra_folders,
+        library_folders=library_folders,
         # Codex's resume loads no plugin.
         plugin_skills=[] if codex else plugin_skills(
             work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
@@ -558,15 +560,17 @@ def relaunch(
     what desktop main needs to start it. A refusal raises ``RelaunchRefused``
     or ``LaunchSequenceError`` and writes nothing.
 
-    The shim, the memory, Claude Code's memory folder and the Project's extra
-    folders are prepared before the writer lock, as the go check prepares
-    them, since the folders' checks read the disk. The memory and the folders
-    come from the launch's project, since End agent can clear the go's
-    ``launch_session_id``. The extra folders are the list as it stands now,
-    minus the tab's own folders, and one that fails its check raises
-    ``ExtraFolderUnavailable`` before any write. A memory folder Cowork now
-    refuses answers None (``effective_memory_folder``). A write that ends past
-    ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503, as the go check's.
+    The shim, the memory, Claude Code's memory folder, the Project's extra
+    folders and every saved Library folder on this desktop are prepared
+    before the writer lock, as the go check prepares them, since the
+    folders' checks read the disk. The memory, the memory folder and the
+    extra folders come from the launch's project, since End agent can clear
+    the go's ``launch_session_id``. The extra folders are the list as it
+    stands now, minus the tab's own folders, and one that fails its check
+    raises ``ExtraFolderUnavailable`` before any write. A memory folder
+    Cowork now refuses answers None (``effective_memory_folder``). A write
+    that ends past ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503,
+    as the go check's.
     """
     started = time.monotonic()
     with read_transaction(db_uri=db_uri) as db:
@@ -589,11 +593,13 @@ def relaunch(
         if launch.harness == "claude_code" else None
     )
     extra_folders = launch_extra_folders(db_uri=db_uri, project_id=launch.project_id, besides=own_folders)
+    library_folders = [str(folder) for folder in desktop_library_folders(db_uri=db_uri)]
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
             answer, withdrawn = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                memory_md=memory_md, extra_folders=extra_folders, auto_memory_directory=auto_memory_directory,
+                memory_md=memory_md, extra_folders=extra_folders, library_folders=library_folders,
+                auto_memory_directory=auto_memory_directory,
             )
             # Raised inside the write, so it rolls back.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:

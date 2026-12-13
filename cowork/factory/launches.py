@@ -77,7 +77,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction,
     taken_launch_names,
 )
-from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
+from cowork.factory.standards import desktop_library_folders, effective_memory_folder, launch_standards, with_standards
 from cowork.factory.start_box import (
     NotStarted,
     coordinator_proposal_starts,
@@ -412,13 +412,15 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
-    auto_memory_directory: str | None = None,
+    library_folders: list[str], auto_memory_directory: str | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
 
     ``auto_memory_directory`` is the Claude Code memory folder the caller read and checked before the write
-    (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none."""
+    (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none.
+    ``library_folders`` are every saved Library folder on this desktop, which the caller read before the write
+    (``standards.desktop_library_folders``); a Codex engine session's caller passes none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     proposal = proposal_of(row=row)
     if work_item is not None:
@@ -521,6 +523,7 @@ def use_go_in_transaction(
         # Codex has no memory folder setting, so only Claude Code's answer names one.
         auto_memory_directory=auto_memory_directory if pick.harness == "claude_code" else None,
         extra_folders=extra_folders,
+        library_folders=library_folders,
         # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here.
         plugin_skills=(
             plugin_skills(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent)
@@ -555,12 +558,14 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     (``go_changed``), closes the go's ask and leaves a coordinator proposer its
     notice.
 
-    Prepare the shim, the memory, Claude Code's memory folder and the
-    Project's extra folders first, outside the writer lock, since the
-    folders' checks read the disk. A listed folder that fails its check
-    raises ``ExtraFolderUnavailable`` before any write, and a memory folder
-    Cowork now refuses answers None. Reading the approved bundle inside the
-    transaction keeps a failed plugin read from consuming the go.
+    Prepare the shim, the memory, Claude Code's memory folder, the
+    Project's extra folders and every saved Library folder on this desktop
+    first, outside the writer lock, since the folders' checks read the disk
+    and the Library folders come from every store. A listed folder that
+    fails its check raises ``ExtraFolderUnavailable`` before any write, and
+    a memory folder Cowork now refuses answers None. Reading the approved
+    bundle inside the transaction keeps a failed plugin read from consuming
+    the go.
     """
     if request.harness not in HOSTED_HARNESSES:
         raise GoRefused(status_code=409, detail="go_unsupported")
@@ -575,11 +580,12 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
         go_memory_folder(db_uri=db_uri, ask_id=request.ask_id) if request.harness == "claude_code" else None
     )
     extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
+    library_folders = [str(folder) for folder in desktop_library_folders(db_uri=db_uri)]
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
             answer = use_go_in_transaction(
                 session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
-                auto_memory_directory=auto_memory_directory,
+                library_folders=library_folders, auto_memory_directory=auto_memory_directory,
             )
             # Raised inside the write, so it rolls back.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:

@@ -10,7 +10,8 @@ from uuid import UUID
 import pytest
 from pydantic import ValidationError
 
-from cowork.factory import launch_memory, standards, write_path
+from cowork.factory import launch_memory, launches, standards, write_path
+from cowork.factory import relaunch as relaunches
 from cowork.factory.contract import CodexRelaunchAnswer, GoCheckAnswer, GoCheckRequest
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.go_records import GoPick
@@ -25,6 +26,8 @@ from tests.factory.test_hosted_tab_relaunch import exited, launched, relaunch
 from tests.factory.test_launch_go import (  # noqa: F401
     ASK, OWNER, PICK, Store, _client, _session, check, plant_memory, store, store_go_directly,
 )
+from tests.factory.test_library_folder import _add_project, _set_folder
+from tests.factory.test_library_memory_folder import other_store  # noqa: F401  (a fixture)
 from tests.factory.test_standards import TEXTS, _expected, _headings, _save_all
 from tests.factory.test_standards_memory_folder import below_a_link_loop, link_loops_raise, posix_paths
 from tests.factory.test_start_box import api, body  # noqa: F401
@@ -83,7 +86,9 @@ def _engine_go(store: Store, *, session_id: str) -> GoCheckAnswer:
     request = GoCheckRequest(ask_id=ASK, session_id=session_id, telemetry="cowork", harness_version=None,
                              harness="codex_engine")
     with writer_lock(db_uri=store.db_uri), write_transaction(db_uri=store.db_uri) as db:
-        answer = use_go_in_transaction(session=db, request=request, memory_md="", extra_folders=[])
+        answer = use_go_in_transaction(
+            session=db, request=request, memory_md="", extra_folders=[], library_folders=[],
+        )
     assert isinstance(answer, GoCheckAnswer)
     return answer
 
@@ -259,3 +264,71 @@ async def test_a_codex_tab_relaunch_answers_no_memory_folder(store):
     assert (answer["harness"], answer["auto_memory_directory"]) == ("codex_tab", None)
     with pytest.raises(ValidationError):
         CodexRelaunchAnswer.model_validate({**answer, "auto_memory_directory": PROJECT_FOLDER})
+
+
+# Every saved Library folder on this desktop.
+
+
+def _library_folders_on_this_desktop(store: Store, other_store, tmp_path: Path) -> list[str]:
+    """Save a Library folder for a second Project in this store and one for a Project in another organization's
+    store on this desktop, and answer both as saved, sorted."""
+    here, there = tmp_path / "notes", tmp_path / "Dropbox" / "Team notes"
+    beta = _add_project(db_uri=store.db_uri, name="beta", path=tmp_path / "beta")
+    _set_folder(db_uri=store.db_uri, project_id=beta, folder=here)
+    other = other_store(store.home / "orgs" / "work")
+    _set_folder(db_uri=other, project_id=_add_project(db_uri=other, name="team", path=tmp_path / "team"), folder=there)
+    return sorted([str(here), str(there)])
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+async def test_a_hosted_tabs_go_answers_every_library_folder_saved_on_this_desktop(store, other_store, tmp_path, harness):
+    """A Library folder's Save refuses the agents' config folders as the sidecar's own environment names them, and a
+    tab runs with the login shell's, which can move them. So the go answers every saved Library folder, this store's
+    and every other store's, for desktop main to compare with the tab's own config folders."""
+    folders = _library_folders_on_this_desktop(store, other_store, tmp_path)
+    store_go_directly(store, pick=PICKS[harness].model_copy(update={"flow_agent": "build"}), go_by="click")
+    async with _client() as client:
+        response = await (check(client, session_id=_session()) if harness == "claude_code"
+                          else codex_check(client, session_id=_session()))
+    assert response.status_code == 200, response.text
+    assert sorted(response.json()["library_folders"]) == folders
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+async def test_a_relaunch_answers_every_library_folder_saved_on_this_desktop_when_it_writes(
+    store, other_store, tmp_path, harness,
+):
+    """A Library folder saved after the go counts at the relaunch, which reads the list again."""
+    async with _client() as client:
+        if harness == "claude_code":
+            agent = await launched(client=client, store=store)
+            await exited(client=client, agent=agent, quitting=True)
+            session_id, seq = agent.session_id, agent.launch_seq
+        else:
+            session_id, seq = await codex_launched(client, store)
+            await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
+        folders = _library_folders_on_this_desktop(store, other_store, tmp_path)
+        response = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+    assert response.status_code == 200, response.text
+    assert (response.json()["harness"], sorted(response.json()["library_folders"])) == (harness, folders)
+
+
+async def test_the_go_and_the_relaunch_read_the_library_folders_while_no_writer_lock_is_held(store, monkeypatch):
+    """Each reads every other store's database, which can wait on a busy disk, so each reads before it takes the
+    writer lock, as it checks the memory folder."""
+    lock = write_path._engines_for(db_uri=store.db_uri).write_lock
+    read = standards.desktop_library_folders
+    held: list[bool] = []
+
+    def reading(**kwargs):
+        held.append(lock._is_owned())
+        return read(**kwargs)
+
+    monkeypatch.setattr(launches, "desktop_library_folders", reading)
+    monkeypatch.setattr(relaunches, "desktop_library_folders", reading)
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        await exited(client=client, agent=agent, quitting=True)
+        response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert response.status_code == 200, response.text
+    assert held == [False, False]
