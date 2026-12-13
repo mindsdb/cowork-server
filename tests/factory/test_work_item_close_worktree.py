@@ -1,6 +1,7 @@
 """A writer's live permission and Git checkout survive until the window confirms their current state."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -10,7 +11,10 @@ from sqlmodel import select
 
 from cowork.coding.contracts import SessionStatus
 from cowork.coding.project_models import RepositoryResource
+from cowork.factory import work_item_lifecycle
 from cowork.factory.engine_branch_use import engine_workspace_use
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.contract import LAUNCH_SEQ_HEADER, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT
 from cowork.factory.models import FactoryBranchWorktree, FactorySessionRow
@@ -98,9 +102,29 @@ async def test_confirm_then_release_rechecks_the_writers_last_edit(
         assert (repo.checkout / "notes.txt").read_text() == "the user's own edit\n"
 
 
+@asynccontextmanager
+async def cleanup_worker(uri, monkeypatch):
+    """Wait for the real cleanup worker to finish its startup scan and then for a release to wake it."""
+    loop = asyncio.get_running_loop()
+    swept = asyncio.Event()
+    def observe(db_uri):
+        _pending(db_uri)
+        loop.call_soon_threadsafe(swept.set)
+    with monkeypatch.context() as patch:
+        patch.setattr(work_item_lifecycle, "_pending", observe)
+        worker = asyncio.create_task(work_item_lifecycle.follow_pending_cleanup(db_uri=uri))
+        try:
+            await asyncio.wait_for(swept.wait(), timeout=15)
+            swept.clear()
+            yield swept
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
 @pytest.mark.parametrize("finish", ["unchanged", "edited", "keep", "reopened", "resumed"])
 async def test_closed_writer_stays_held_until_its_acknowledged_stop(
-    api, body, factory_home, factory_work_item_project, tmp_path, add_work_item_project_resources, finish,
+    api, body, factory_home, factory_work_item_project, tmp_path, add_work_item_project_resources, monkeypatch, finish,
 ):
     repo = Repository(tmp_path, "writer")
     branch = "factory-writer"
@@ -185,8 +209,8 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
             assert (await client.post(root + "/reopen", headers=START, json={})).status_code == 200
         elif finish == "resumed":
             _turn(uri, scope, 3)
-        response = await client.post(release_url, headers=window, json=release)
         if finish in {"reopened", "resumed"}:
+            response = await client.post(release_url, headers=window, json=release)
             assert response.status_code == 409, response.text
             assert scratch.read_text() == "confirmed"
             with read_transaction(db_uri=uri) as db:
@@ -194,18 +218,35 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
                     FactoryBranchWorktree.work_item_id == item_id,
                 )).one() == sid
         else:
-            assert response.status_code == 200 and response.json() == {"removed": []}, response.text
+            async with cleanup_worker(uri, monkeypatch) as swept:
+                with monkeypatch.context() as switch:
+                    if finish == "unchanged":
+                        # The physical checkout still belongs to the previous signed-in store when a
+                        # switch happens between its SQLite commit and the post-commit cleanup wake.
+                        wake = cleanup_wake(uri)
+                        publish = wake.publish
+                        def switch_owner():
+                            switch.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")
+                            publish()
+                        switch.setattr(wake, "publish", switch_owner)
+                    response = await client.post(release_url, headers=window, json=release)
+                    assert response.status_code == 200 and response.json() == {"removed": []}, response.text
+                    await asyncio.wait_for(swept.wait(), timeout=15)
+                    if finish == "unchanged":
+                        assert scratch.read_text() == "confirmed"
             assert (await client.post(release_url, headers=window, json=release)).status_code == 409
             if finish == "edited":
                 assert scratch.read_text() == "new work"
                 assert get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id).pending_close == "cleanup"
             else:
-                assert not checkout.exists() and not git(repo.checkout, "branch", "--list", branch)
+                # Reopening this store runs the same worker's startup pass with the original grant.
+                async with cleanup_worker(uri, monkeypatch):
+                    assert not checkout.exists() and not git(repo.checkout, "branch", "--list", branch)
         assert "cleanup_holders" not in (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
 
 
 async def test_closed_engine_writer_uses_its_runtime_admission_guard(
-    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
 ):
     repo = Repository(tmp_path, "engine")
     branch = "engine-writer"
@@ -244,5 +285,7 @@ async def test_closed_engine_writer_uses_its_runtime_admission_guard(
             assert refused.status_code == 503 and folder.exists()
             ready = await client.post(STOP_READY_PATH, headers=DESKTOP)
             assert ready.json()["cleanup_holders"] == [holder]
-        assert (await client.post(route, headers=headers, json=release)).status_code == 200
+        async with cleanup_worker(factory_home.db_uri, monkeypatch) as swept:
+            assert (await client.post(route, headers=headers, json=release)).status_code == 200
+            await asyncio.wait_for(swept.wait(), timeout=15)
         assert not folder.exists() and not git(repo.checkout, "branch", "--list", branch)

@@ -120,7 +120,6 @@ def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id:
     """Desktop has frozen this hosted process group. Park a sidecar engine under its own admission guard."""
     from cowork.factory.branch_worktrees import branch_operation_lock, release_in_transaction
     from cowork.factory.engine_branch_use import engine_transfer, park_idle_engine
-    from cowork.factory.work_item_lifecycle import retry_cleanup
 
     generation = _require_generation(seq)
 
@@ -159,4 +158,3 @@ def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id:
             # An admitted engine operation can outlive its stopped journal entry. Desktop retries
             # this temporary refusal while a stale item, launch or stopped receipt ends the poll.
             raise LaunchSequenceError(status_code=503, detail="stopped writer is still releasing its runtime") from exc
-    retry_cleanup(db_uri=db_uri, owner=owner, work_item_id=item_id)

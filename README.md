@@ -50,6 +50,8 @@ Factory Review includes teammates’ open GitHub review threads in its findings 
 
 The Factory desktop can close, drop, or reopen a work item. With no PR, Close records an accepted outcome and a finish time on the work item and its session records. Drop records an abandoned outcome. Undo restores the previous state and leaves a stopped agent stopped. An open or draft PR keeps the outcome open.
 
+When a confirmed Close or Drop includes Stop, desktop main releases the writer’s checkout after its selected launch stops and the writer is parked. The release commits first. The signed-in store’s background worker then rechecks the saved confirmation before removing local files or branches. A changed file requires a fresh confirmation. If the store closes, cleanup resumes when its owner opens it again.
+
 Cleanup preserves Git-ignored files under the selected worktree root in `retained-ignored/<worktree id>/<recovery id>/`, using their original relative paths. If a Project points to a replacement clone, restore the original checkout and retry. For an older branch with no recorded checkout, rename the local branch to keep it and retry the close.
 
 When the last qualifying PR merges, the server records the merged outcome. The work item goes to Done once its close checks pass. If an ask needs attention, an agent is still running, or local work might be lost, the desktop shows the findings before the item moves to Done.
