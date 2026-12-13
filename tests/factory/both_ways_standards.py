@@ -17,9 +17,9 @@ planted, and records the text its agent gets at its go and at its relaunch (``St
 Nothing a case records names a session id, a path or a time. The work item's id, a new UUID in each store, and its
 short form stand as placeholders, so a capture holds each text as the agent got it otherwise.
 
-The module imports only what a30c72aec had. test_standards_both_ways.py runs it at the head, after it saves all three
-standards through the route desktop calls, or saves none. The same module ran in an export of a30c72aec, which has no
-standards, to capture the fixture fixtures/standards_launches_a30c72aec.json: run there as a test file, with
+The module imports only what bde243d45 had. test_standards_both_ways.py runs it at the head, after it saves all three
+standards through the route desktop calls, or saves none. The same module ran in an export of bde243d45, which has no
+standards, to capture the fixture fixtures/standards_launches_bde243d45.json: run there as a test file, with
 STANDARDS_BOTH_WAYS_CAPTURE naming the fixture's path and STANDARDS_BOTH_WAYS_COMMIT the commit,
 ``test_capture_launches`` runs every case and writes the fixture once all of them ran.
 """

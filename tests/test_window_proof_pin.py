@@ -187,6 +187,18 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "and close as written each text a prompt already took as typed, which drops its words"
     ),
     ("/api/v1/factory/asks/{ask_id}/answer", ("POST",)): "answer a Factory ask on the person's behalf",
+    ("/api/v1/skills/{skill_id}/adapt", ("POST",)): (
+        "replace a Factory built-in skill with text the agent wrote. Factory's skill-layer loader, a separate "
+        "change that is not in this code, is to load that text in place of the built-in, so the agent would "
+        "write the instructions Factory's agents load; nothing here loads it"
+    ),
+    ("/api/v1/skills/{skill_id}/keep-mine", ("POST",)): (
+        "mark the person's version of a Factory skill as checked against the built-in's change, so the "
+        "person never sees that change"
+    ),
+    ("/api/v1/skills/{skill_id}/reset", ("POST",)): (
+        "discard the person's version of a Factory skill and put the built-in back"
+    ),
     ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
         "refuse, on the person's behalf, an agent's request that the person end it"
     ),
@@ -1017,8 +1029,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
     # that a box took back a closed record's words, which drops them.
     # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
+    # Adapting a Factory skill, keeping the person's version and resetting it add three.
     # The agent tab's read of a file in an agent's working folders adds one.
-    assert len(proof_routes) <= 226, (
+    assert len(proof_routes) <= 229, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
