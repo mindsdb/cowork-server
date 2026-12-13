@@ -93,10 +93,10 @@ def test_transferred_repository_is_refused_before_its_redirect_is_followed(reade
     ("work", "https://github.com", "https://api.github.com"),
     ("enterprise", "https://93.184.216.34:8443", "https://93.184.216.34:8443/api/v3"),
 ])
-def test_pr_status_reads_only_summary_fields_at_the_selected_origin(reader_for, account, origin, api):
+def test_pr_status_reads_summary_and_threads_at_the_selected_origin(reader_for, account, origin, api):
     base = f"{api}/repos/acme/alpha"
     responses = {
-        f"{base}/pulls/4": {"draft": True, "head": {"sha": "abc", "ref": "feature"}, "base": {"ref": "main"},
+        f"{base}/pulls/4": {"user": {"login": "opener"}, "draft": True, "head": {"sha": "abc", "ref": "feature"}, "base": {"ref": "main"},
                             "html_url": f"{origin}/acme/alpha/pull/4"},
         f"{base}/pulls/4/reviews": [{"user": {"login": "reviewer"}, "state": "APPROVED"}],
         f"{base}/commits/abc/check-runs": {"check_runs": [{
@@ -105,10 +105,19 @@ def test_pr_status_reads_only_summary_fields_at_the_selected_origin(reader_for, 
         f"{base}/commits/abc/status": {},
     }
 
+    graphql_url = "https://api.github.com/graphql" if origin == "https://github.com" else f"{origin}/api/graphql"
+    responses[graphql_url] = thread_page([])
+
     def handler(request):
-        assert request.method == "GET"
         assert request.headers["Authorization"] == f"Bearer {account}-credential"
         url = str(request.url.copy_with(query=None))
+        if url == graphql_url:
+            assert request.method == "POST"
+            body = json.loads(request.content)
+            assert body["query"].strip().startswith("query FactoryReviewThreads")
+            assert body["variables"] == {"owner": "acme", "repository": "alpha", "number": 4, "after": None}
+        else:
+            assert request.method == "GET"
         assert url in responses
         return httpx.Response(200, json=responses.pop(url))
 
@@ -117,6 +126,7 @@ def test_pr_status_reads_only_summary_fields_at_the_selected_origin(reader_for, 
     assert not responses
     assert (result["state"], result["head"], result["base"], result["ci"]) == ("draft", "feature", "main", "failing")
     assert result["reviews"] == [{"author": "reviewer", "state": "approved"}]
+    assert result["author"] == "opener" and result["unresolved_threads"] == []
 
 
 @pytest.mark.parametrize("team,id,actual_team,actual_id,allow", [
@@ -248,9 +258,23 @@ def test_provider_errors_are_sanitized(reader_for):
         reader_for(handler=handler).call(name="linear_issue_get", arguments={"id": "ENG-4"})
 
 
+def connection(nodes, cursor=None):
+    return {"nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}}
+
+
+def thread_page(nodes, cursor=None):
+    return {"data": {"repository": {"pullRequest": {"reviewThreads": connection(nodes, cursor)}}}}
+
+
+def comment(identifier):
+    return {"id": f"comment-{identifier}", "fullDatabaseId": str(identifier), "author": {"login": "reviewer"},
+            "body": f"Comment {identifier}", "url": f"https://github.com/acme/alpha/pull/4#discussion_r{identifier}"}
+
+
 def pr_reader(reader_for, override):
     defaults = {
-        "/repos/acme/alpha/pulls/4": {"state": "open", "head": {"sha": "abcd", "ref": "feature"}, "base": {"ref": "main"}},
+        "/graphql": thread_page([]),
+        "/repos/acme/alpha/pulls/4": {"user": {"login": "opener"}, "state": "open", "head": {"sha": "abcd", "ref": "feature"}, "base": {"ref": "main"}},
         "/repos/acme/alpha/pulls/4/reviews": [],
         "/repos/acme/alpha/commits/abcd/check-runs": {"check_runs": []},
         "/repos/acme/alpha/commits/abcd/status": {"state": "success", "statuses": [{"state": "success"}]},
@@ -261,6 +285,65 @@ def pr_reader(reader_for, override):
         return replacement if replacement is not None else httpx.Response(200, json=defaults[request.url.path])
 
     return reader_for(handler=handler)
+
+
+def test_pr_threads_keep_root_and_replies_across_pages(reader_for):
+    def open_thread(key, **fields):
+        return {"id": key, "isResolved": False, "path": "main.py", "line": None,
+                "isOutdated": True, **fields}
+
+    def provider(request):
+        if request.url.path != "/graphql":
+            return None
+        body = json.loads(request.content)
+        args = body["variables"]
+        if "thread" in args:
+            assert args == {"thread": "first", "after": "more-comments"}
+            return httpx.Response(200, json={"data": {"node": {"comments": connection([comment(2)])}}})
+        if args["after"] is None:
+            return httpx.Response(200, json=thread_page([{"id": "closed", "isResolved": True}], "after-closed"))
+        if args["after"] == "after-closed":
+            nodes = [open_thread("first", comments=connection([comment(1)], "more-comments"))]
+            return httpx.Response(200, json=thread_page(nodes, "more-threads"))
+        assert args["after"] == "more-threads"
+        deleted = {**comment(3), "author": None}
+        return httpx.Response(200, json=thread_page([open_thread("last", comments=connection([deleted]))]))
+
+    result = pr_reader(reader_for, provider).call(name="github_pr_status", arguments={"repo": "acme/alpha", "number": 4})
+    first, last = result["unresolved_threads"]
+    assert [first["id"], last["id"]] == ["first", "last"]
+    assert first["path"] == "main.py" and first["line"] is None and first["outdated"]
+    assert [(c["id"], c["database_id"], c["body"]) for c in first["comments"]] == [
+        ("comment-1", 1, "Comment 1"), ("comment-2", 2, "Comment 2"),
+    ]
+    assert first["comments"][0]["url"].endswith("#discussion_r1")
+    assert last["comments"][0]["author"] is None
+
+
+@pytest.mark.parametrize("failure", ["null-pr", "missing-resolution", "missing-page-info", "same-cursor", "oversized", "incomplete-replies"])
+def test_incomplete_thread_reads_never_report_a_clear_pr(reader_for, monkeypatch, failure):
+    def provider(request):
+        if request.url.path != "/graphql":
+            return None
+        if failure == "null-pr":
+            payload = {"data": {"repository": {"pullRequest": None}}}
+        elif failure == "missing-page-info":
+            payload = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+        elif failure == "missing-resolution":
+            payload = thread_page([{"id": "unknown"}])
+        elif failure == "same-cursor":
+            payload = thread_page([{"isResolved": True}], "repeats")
+        else:
+            if "thread" in json.loads(request.content)["variables"]:
+                return httpx.Response(200, json={"errors": [{"message": "private provider detail"}]})
+            if failure == "oversized":
+                monkeypatch.setattr("cowork.coding.github_review_threads._MAX_DISCUSSION_BYTES", 10)
+            payload = thread_page([{"id": "open", "isResolved": False, "path": "a.py", "line": 1, "isOutdated": False,
+                                    "comments": connection([comment(1)], "another-page")}])
+        return httpx.Response(200, json=payload)
+
+    with pytest.raises(FactoryConnectorRefusal, match="^provider_unavailable$"):
+        pr_reader(reader_for, provider).call(name="github_pr_status", arguments={"repo": "acme/alpha", "number": 4})
 
 
 @pytest.mark.parametrize("endpoint", ["check-runs", "reviews", "status"])

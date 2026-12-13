@@ -702,7 +702,7 @@ CONNECTOR_READS = (
     _read_tool(name="github_issue_get", input_model=GitHubItemInput,
                description="Read an issue in a Project repository."),
     _read_tool(name="github_pr_status", input_model=GitHubItemInput,
-               description="Read the status of a PR in a Project repository."),
+               description="Read a Project PR's author, status, CI, reviews and unresolved review threads."),
     _read_tool(name="linear_issue_get", input_model=LinearIssueInput,
                description="Read an issue in the Project's Linear team."),
     _read_tool(name="search_work", input_model=SearchWorkInput,
