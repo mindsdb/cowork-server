@@ -66,6 +66,7 @@ from cowork.factory.library_contracts import NameFolding, PageKind, created_page
 from cowork.factory.library_watcher import refresh_watch_targets
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile, MemoryFolderRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.project_extra_folders import claude_config_folders
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
 from cowork.factory.watched_files import _check_parts, is_link
 from cowork.factory.work_item_repositories import in_place_folder
@@ -621,7 +622,8 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     inside or holds another project's Library folder in this store
     (``library_folder_in_use``); and one that equals, sits inside or holds
     a Claude Code memory folder stored in this store, any owner's default or
-    any project's own (``library_folder_memory_folder``).
+    any project's own, or Claude Code's config folder
+    (``library_folder_memory_folder``).
 
     An agent's worktree holds a repository's own Markdown files. This store's
     worktrees folders are ``all_worktree_roots``; any folder named
@@ -634,8 +636,13 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     permission ask, and a listing adds each new file as a source page every
     agent in the project reads, so the two may never share a folder. A
     launch in any project takes that project's memory folder, else the
-    default, so every stored one counts. The memory folder's save refuses
-    the same overlap from its side (``standards.memory_folder_refusal``)."""
+    default, so every stored one counts. While none is stored, or once a
+    launch drops the stored one, Claude Code keeps each repository's memory
+    in its config folder's ``projects`` folder, and it writes its own files
+    elsewhere in that folder, so the whole config folder counts
+    (``project_extra_folders.claude_config_folders``). The memory folder's
+    save refuses the same overlap from its side
+    (``standards.memory_folder_refusal``)."""
     real = real_folder(folder=folder)
     worktrees = [real_folder(folder=root) for root in all_worktree_roots(session)]
     if _WORKTREES_FOLDER_KEY in real.key or any(_within(folder=real, root=root) for root in worktrees):
@@ -654,9 +661,9 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
             raise LibraryFolderError(
                 code="library_folder_in_use", project_name=display_label(owner) if owner else str(row.project_id),
             )
-    for path in session.exec(select(MemoryFolderRow.path)):
-        if folders_overlap(left=real, right=real_folder(folder=Path(path))):
-            raise LibraryFolderError(code="library_folder_memory_folder")
+    memory_folders = [*(Path(path) for path in session.exec(select(MemoryFolderRow.path))), *claude_config_folders()]
+    if any(folders_overlap(left=real, right=real_folder(folder=memory)) for memory in memory_folders):
+        raise LibraryFolderError(code="library_folder_memory_folder")
 
 
 def _refuse_too_large(*, walk: FolderWalk, page_keys: Iterable[str]) -> None:
