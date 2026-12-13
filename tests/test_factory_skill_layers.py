@@ -425,7 +425,7 @@ def test_adapt_refuses_a_skill_md_without_frontmatter(text):
     ("---\nname: a\nmetadata:\n  - cowork.builtin\n---\nBody\n", "metadata is no mapping"),
     # Past Anton's frontmatter limit, so the result doesn't read back.
     ("---\nname: a\ndescription: " + "x" * 70_000 + "\n---\nBody\n", "Could not adapt"),
-])
+], ids=["no_mapping", "no_yaml", "metadata_no_mapping", "past_the_limit"])
 def test_adapt_refuses_a_frontmatter_it_cannot_change(text, refusal):
     with pytest.raises(SkillFrontmatterError, match=refusal):
         adapt_skill_markdown(text=text, name="a", inherit=REQUIRES)

@@ -4,7 +4,6 @@ source's applied revision: on the hosted go, on a relaunch and on the Codex engi
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -16,6 +15,7 @@ import pytest
 from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.skill_layers import REPLACED_BUILT_IN, REPLACED_TEAM, REPLACED_TEAM_FOLDER, read_bundle
 from cowork.coding.skill_library import SkillLibraryService
+from cowork.coding.skill_runtime import _remove_folder
 from cowork.common.paths import desktop_coding_root
 from cowork.common.structured_logging import make_formatter
 from cowork.db import session as db_session
@@ -67,9 +67,9 @@ class Team(NamedTuple):
 
 
 @pytest.fixture
-def team(store, tmp_path, monkeypatch) -> Team:
+def team(store, tmp_path, monkeypatch, native_windows_factory_listener) -> Team:
     """A team source in the desktop Code store with a claiming Start work and an ordinary skill, both switched on
-    for the work item's Project."""
+    for the work item's Project. On Windows the go checks the MCP listener the engine starts, so one runs here."""
     # The Code store's Projects are the desktop store's, where the work item's Project lives.
     monkeypatch.setattr(db_session.settings.database, "uri", store.db_uri)
     repo = repository(tmp_path, "team-skills")
@@ -162,7 +162,8 @@ def test_your_thin_skill_over_the_team_carries_the_teams_references(store, team)
 
 
 def test_a_source_whose_clone_is_gone_falls_to_the_built_in_with_a_warning(store, team, caplog):
-    shutil.rmtree(team.library.store.get(team.source_id).cache_path)
+    # Git leaves its objects read-only, which Windows refuses to delete until the bit is cleared.
+    _remove_folder(path=Path(team.library.store.get(team.source_id).cache_path), strict=True)
     assert launched(store, session_id="session")["start-work"].markdown == SHIPPED
     [logged] = [
         record for record in caplog.records if getattr(record, "event", None) == "factory_team_source_unavailable"
@@ -285,7 +286,7 @@ async def test_a_relaunch_that_resolves_afresh_refuses_a_catalog_it_cant_read(st
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
     async with _client() as client:
         agent = await hosted.launched(client=client, store=store)
-        shutil.rmtree(launches.hosted_skill_runtime().snapshots / agent.session_id)
+        _remove_folder(path=launches.hosted_skill_runtime().snapshots / agent.session_id, strict=True)
         await hosted.exited(client=client, agent=agent, quitting=True)
         _unreadable_catalog(library=team.library, text='{"schema_version": 2, "items": []}\n')
         before = hosted.launches_of(store)
