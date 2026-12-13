@@ -31,12 +31,17 @@ def test_the_mirrored_values():
     assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
     assert contract.LIBRARY_FOLDER_FILE_LIMIT == 10_000
     assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 200_000
+    assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
     assert get_args(contract.LibraryFolderRefusal) == (
         "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
         "library_folder_project_folder", "library_folder_in_use", "library_folder_too_large",
         "library_folder_file_exists", "library_folder_already_set", "library_folder_unreadable",
         "library_folder_unwritable", "library_folder_too_many_entries", "library_folder_page_file_unkept",
         "library_folder_worktrees_folder",
+    )
+    assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH == "/api/v1/factory/projects/{project_id}/library-folder"
+    assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH == (
+        "/api/v1/factory/projects/{project_id}/library-folder/listing"
     )
     assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
@@ -427,6 +432,63 @@ def test_the_anton_ask_wire_values():
         for method in route.methods
     }
     assert (contract.ASK_MORE_TIME_PATH, "POST") in served
+
+
+def test_the_library_folder_routes_and_bodies():
+    """A project's own Library folder, as cowork's src/shared/factory-contract.ts mirrors it: the
+    routes the setting row calls, their bodies, a refusal's detail, and the page summary's file origin."""
+    from fastapi.routing import APIRoute
+
+    from cowork.factory.library_contracts import LibraryPage
+    from cowork.factory.library_folder import (
+        LibraryFolderRefused,
+        ProjectLibraryFolder,
+        ProjectLibraryFolderListing,
+        ProjectLibraryFolderSave,
+    )
+    from cowork.server import create_app
+
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert {
+        (contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH, "GET"),
+        (contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH, "PATCH"),
+        (contract.FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH, "POST"),
+    } <= served
+    assert list(ProjectLibraryFolder.model_fields) == [
+        "project_id", "folder", "saved_at", "listed_at", "over_limit_at", "over_limit", "file_limit", "entry_limit",
+    ]
+    assert ProjectLibraryFolder.model_fields["over_limit"].annotation == contract.LibraryFolderLimit | None
+    assert ProjectLibraryFolder.model_fields["file_limit"].default == contract.LIBRARY_FOLDER_FILE_LIMIT
+    assert ProjectLibraryFolder.model_fields["entry_limit"].default == contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT
+    assert list(ProjectLibraryFolderListing.model_fields) == [*ProjectLibraryFolder.model_fields, "listed"]
+    assert list(ProjectLibraryFolderSave.model_fields) == ["folder"]
+    assert list(LibraryFolderRefused.model_fields) == ["error", "project_name", "limit", "path"]
+    assert LibraryFolderRefused(error="library_folder_link").model_dump() == {"error": "library_folder_link"}
+    assert get_args(LibraryPage.model_fields["file_origin"].annotation) == ("cowork", "folder")
+
+
+def test_a_watcher_stop_names_a_folder_path_in_the_projects_library_folder():
+    """A stopped watch, as cowork's ``WatcherStopped`` in library/pages.ts and the
+    ``library.watcher_stopped`` event mirror it: ``largest_folder`` is a path such
+    as ``reports/2026`` in a project's own folder, or ``.`` for that folder itself,
+    not only a page kind."""
+    from cowork.factory.events import LibraryWatcherStoppedData
+    from cowork.factory.library_routes import PageList, WindowPageDetail
+    from cowork.factory.library_watcher import WatcherStopStatus
+
+    assert list(WatcherStopStatus.model_fields) == ["entries", "largest_folder"]
+    assert WatcherStopStatus.model_fields["largest_folder"].annotation is str
+    assert PageList.model_fields["watcher_stopped"].annotation == WatcherStopStatus | None
+    assert WindowPageDetail.model_fields["watcher_stopped"].annotation == WatcherStopStatus | None
+    for folder in ("findings", "reports/2026", "."):
+        stop = WatcherStopStatus(entries=10_001, largest_folder=folder)
+        assert LibraryWatcherStoppedData(project_id="p", **stop.model_dump()).largest_folder == folder
+    with pytest.raises(ValidationError):
+        LibraryWatcherStoppedData(project_id="p", entries=10_001, largest_folder="")
 
 
 def test_the_redirect_bodies():
