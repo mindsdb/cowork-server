@@ -81,6 +81,7 @@ TOOL_FIELDS = {
     "mail_wait": {"timeout_seconds"},
     "ask_user": {"question", "options", "files"},
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces"},
+    "memory_read": {"scope", "slot"},
 }
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.

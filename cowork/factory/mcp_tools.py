@@ -41,6 +41,7 @@ from cowork.factory.mail import (
     wait_for_mail,
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.memory_reads import MemoryReadInput, read_memory
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
@@ -774,10 +775,18 @@ MEMORY_PROPOSE = Tool(
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=lambda caller, args: propose(scope=caller.scope, session_id=caller.session_id, args=args),
 )
+MEMORY_READ = Tool(
+    name="memory_read",
+    description="Read a memory slot's Markdown and latest recorded version. Project scope uses your Cowork project.",
+    input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT,
+    allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}), annotations={"readOnlyHint": True},
+    handler=lambda caller, args: read_memory(scope=caller.scope, args=args),
+)
 TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, STEP_DONE, LIBRARY_READ,
-        LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
+        LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS, SESSION_CLOSE,
+        *MAIL_TOOLS, ASK_USER,
     )
 }
