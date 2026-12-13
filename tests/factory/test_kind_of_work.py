@@ -139,6 +139,7 @@ def test_get_lists_shipped_rows_then_only_this_owners_project_overrides(picks, f
     assert {r["work_kind"]: (r["harness"], r["model"], r["effort"]) for r in rows} == {
         "feature": ("claude_code", opus, "high"), "small_fix": ("claude_code", sonnet, "medium"),
         "debug": ("claude_code", opus, "xhigh"), "pr_review": ("codex_engine", sol, "high"),
+        "pr_fix": ("claude_code", opus, "high"),
         "refactor": ("claude_code", opus, "high"), "tests": ("codex_engine", sol, "medium"),
         "docs": ("claude_code", sonnet, "low"), "dependency_update": ("codex_engine", sol, "low"),
         "security": ("claude_code", opus, "max"), "ops": ("claude_code", sonnet, "medium"),
@@ -413,7 +414,7 @@ def test_personal_default_survives_restarts_and_applies_to_every_project(
     for _ in range(10):
         run_dev_setup()
     rows = picks.get(FACTORY_KIND_OF_WORK_PATH, headers=BEARER).json()
-    assert len(rows) == 11 and all(r["work_kind"] != "refactor" for r in rows)
+    assert len(rows) == 12 and all(r["work_kind"] != "refactor" for r in rows)
     assert picks.get(FACTORY_DEFAULT_PICKS_PATH, headers=BEARER).json() == [line]
     for project in project_ids:
         assert _opening(picks, "refactor", project) == {

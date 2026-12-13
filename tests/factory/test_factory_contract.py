@@ -893,7 +893,7 @@ def test_the_startable_agents():
     from cowork.factory.first_start import first_agent
     from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 
-    assert contract.FIRST_AGENTS == {"start_work", "pr_review"}
+    assert contract.FIRST_AGENTS == {"start_work", "pr_review", "review"}
     assert {first_agent(kind) for kind in get_args(WorkKind)} == contract.FIRST_AGENTS
     assert start_box._STARTABLE_AGENTS == contract.FIRST_AGENTS | {"coordinator"}
     # A coordinator proposes any agent but itself.
