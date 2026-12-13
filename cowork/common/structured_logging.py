@@ -142,10 +142,12 @@ EVENT_FIELDS = frozenset(
         # A Factory ask whose stored deadline More time could not move
         # (cowork.factory.ask_routes.more_time).
         "ask_id",
-        # A Factory skill's slug and the layer it comes from: the one a launch
-        # refused (factory_skill_unavailable) and a linked folder in the
-        # Skills library that stays out (factory_skill_link_skipped), both in
-        # cowork.coding.skill_layers.
+        # A skill's folder name in its store: a Factory skill whose adaptation
+        # the skills listing couldn't read
+        # (cowork.api.v1.endpoints.skills._read_adaptation), and the Factory
+        # skill a launch refused (factory_skill_unavailable) or whose linked
+        # folder in the Skills library stays out (factory_skill_link_skipped),
+        # both in cowork.coding.skill_layers, with the layer it comes from.
         "skill",
         "layer",
         # A team Git skill source a Factory launch leaves out
