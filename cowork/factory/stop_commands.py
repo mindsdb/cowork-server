@@ -7,7 +7,7 @@ from uuid import uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
-from cowork.factory import session_wrap_up
+from cowork.factory import session_wrap_up, work_item_cleanup_stops
 from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -21,7 +21,7 @@ from cowork.factory.events import (
     StopUpdated,
     StopUpdatedData,
 )
-from cowork.factory.models import FactorySessionRow
+from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
@@ -41,6 +41,8 @@ class StopRequest(BaseModel):
     how: StopHow = "now"
     force: bool = False
     interrupt_pending: bool = False
+    #: Present only when the lifecycle dialog explicitly selected this launch to stop.
+    close_work_item_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def _wrap_up_alone(self) -> Self:
@@ -100,6 +102,9 @@ class StopBatch(BaseModel):
     commands: list[StopCommand]
     pending: bool
     watches: list[StopWatch] = Field(default_factory=list)
+    cleanup_holders: list[work_item_cleanup_stops.CleanupHolder] = Field(
+        default_factory=list, exclude_if=lambda holders: not holders,
+    )
 
 
 class NoSuchAgent(Exception):
@@ -170,7 +175,8 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
                     sent_at=(attempt.phase_at or attempt.sent_at) if attempt.phase == "forced" else attempt.sent_at,
                     force_offered=attempt.phase == "force_offered",
                 ))
-    return StopBatch(commands=commands, pending=pending, watches=watches)
+    holders, retiring = work_item_cleanup_stops.stopped_holders(session, owner)
+    return StopBatch(commands=commands, pending=pending or retiring, watches=watches, cleanup_holders=holders)
 
 
 def _append(session: Session, record: FactorySessionRow, data: StopRequestedData | StopUpdatedData | StoppedData,
@@ -192,7 +198,7 @@ def _append(session: Session, record: FactorySessionRow, data: StopRequestedData
 
 
 def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequest | None, ready_only: bool,
-               at: datetime, how: StopHow = "now") -> tuple[StopCommand | None, bool]:
+               at: datetime, how: StopHow = "now", closed_item: FactoryWorkItemRow | None = None) -> tuple[StopCommand | None, bool]:
     row = SessionProjection.model_validate(record.projection)
     attempt = row.stop_attempt
     force = request is not None and request.force
@@ -215,6 +221,8 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         if row.harness != "claude_code" or attempt is None or attempt.phase != "force_offered":
             return None, False
     elif not ready_only:
+        if closed_item and attempt and attempt.how == how:
+            work_item_cleanup_stops.bind_attempt(closed_item, record, attempt.id)
         if row.state not in _ELIGIBLE and not (row.state == "stopping" and request and how == "now"):
             return None, False
         # Stop now replaces a Stop's wrap-up; a second Stop, or a Stop over Stop now, changes nothing.
@@ -223,11 +231,14 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
             how == "now" and request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
         ):
             return None, False
+        attempt_id = attempt.id if attempt and not replaces_wrap_up else str(uuid4())
         row = _append(session, record, StopRequestedData(
-            attempt_id=attempt.id if attempt and not replaces_wrap_up else str(uuid4()), how=how,
+            attempt_id=attempt_id, how=how,
             interrupt_pending=bool(request and request.interrupt_pending),
         ), at=at)
         attempt = row.stop_attempt
+        if closed_item and attempt and attempt.id == attempt_id:
+            work_item_cleanup_stops.bind_attempt(closed_item, record, attempt_id)
         changed = True
     if attempt is None or (not force and attempt.phase != "ready"):
         return None, changed
@@ -291,7 +302,10 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
             launch_for_sequence(session=session, session_id=request.session_id, expected_seq=expected_seq)
         at = datetime.now(UTC)
         for record in rows:
-            command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how)
+            closed_item = (work_item_cleanup_stops.selected_stop(session, record, item_id=request.close_work_item_id, seq=expected_seq)
+                           if request and request.close_work_item_id else None)
+            command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how,
+                                          closed_item=closed_item)
             changed |= updated
             if command:
                 commands.append(command)

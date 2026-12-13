@@ -1,23 +1,38 @@
 """A writer's live permission and Git checkout survive until the window confirms their current state."""
 
+import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
+import pytest
+from sqlmodel import select
+
+from cowork.coding.contracts import SessionStatus
 from cowork.coding.project_models import RepositoryResource
+from cowork.factory.engine_branch_use import engine_workspace_use
 from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.contract import LAUNCH_SEQ_HEADER, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT
+from cowork.factory.models import FactoryBranchWorktree, FactorySessionRow
+from cowork.factory.write_path import read_transaction
 from cowork.factory.work_item_lifecycle import _pending
 from cowork.factory.work_items import get_work_item
-from tests.factory import test_start_box
+from tests.factory import test_engine_launch, test_start_box
 from tests.factory.test_ask_broker import Hold
 from tests.factory.test_handoff_answers import _branch_start, _gate, _launch_writer, _only_card, _release, _start_item
-from tests.factory.test_launch_go import OWNER
+from tests.factory.test_handoff_engine_roles import ENGINE, _go
+from tests.factory.test_launch_go import DESKTOP, OWNER
 from tests.factory.test_start_box import START
 from tests.factory.test_worktrees import worktree_list
 from tests.factory.test_session_end import Store, ask_row, open_ask
 from tests.factory.test_work_item_branch import Repository, git
+from tests.factory.test_wrap_up import _card, _end, _turn
+from tests.support.coding.service_fakes import wait_for_status
 
 
 api = test_start_box.api
 body = test_start_box.body
+local_engine = test_engine_launch.local_engine
 
 
 async def test_confirm_then_release_rechecks_the_writers_last_edit(
@@ -81,3 +96,146 @@ async def test_confirm_then_release_rechecks_the_writers_last_edit(
         assert settled.json()["closed"] and get_work_item(**scope).pending_close is None
         assert not checkout.exists() and not git(repo.checkout, "branch", "--list", branch)
         assert (repo.checkout / "notes.txt").read_text() == "the user's own edit\n"
+
+
+@pytest.mark.parametrize("finish", ["unchanged", "edited", "keep", "reopened", "resumed"])
+async def test_closed_writer_stays_held_until_its_acknowledged_stop(
+    api, body, factory_home, factory_work_item_project, tmp_path, add_work_item_project_resources, finish,
+):
+    repo = Repository(tmp_path, "writer")
+    branch = "factory-writer"
+    add_work_item_project_resources(RepositoryResource(
+        id="writer", name="writer", source_url="https://github.com/example/writer",
+        local_path=str(repo.checkout), default_branch="staging",
+    ))
+    uri = factory_home.db_uri
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        started = await _branch_start(client, card, pick=test_start_box.PICK, name=branch)
+        assert started.status_code == 200, started.text
+        sid = await _launch_writer(client, card)
+        checkout, = (Path(entry["worktree"]) for entry in worktree_list(repo.checkout)
+                     if entry.get("branch") == "refs/heads/" + branch)
+        scratch = checkout / "scratch.txt"
+        scratch.write_text("confirmed")
+        scope = dict(user_id=OWNER, project_id=factory_work_item_project, work_item_id=item_id,
+                     session_id=sid, harness="claude_code")
+        _turn(uri, scope, 1)
+        root = f"/api/v1/factory/work-items/{item_id}"
+        check = (await client.post(root + "/done", headers=START, json={})).json()
+        launch = next(a["launch_seq"] for a in check["running_agents"] if a["session_id"] == sid)
+        saved = await client.post(root + "/done", headers=START, json={
+            "confirm": True, "confirmation_token": check["confirmation_token"],
+        })
+        assert saved.json()["closed"]
+        stop = {"session_id": sid, "how": "wrap_up"}
+        desktop = {**DESKTOP, LAUNCH_SEQ_HEADER: str(launch)}
+        window = {**START, LAUNCH_SEQ_HEADER: str(launch)}
+        if finish != "keep":
+            stop["close_work_item_id"] = item_id
+            assert (await client.post(STOP_NOW_PATH, headers=DESKTOP, json=stop)).status_code == 428
+            assert (await client.post(STOP_NOW_PATH, headers=desktop, json={**stop, "close_work_item_id": str(uuid4())})).status_code == 409
+        reply = await client.post(STOP_NOW_PATH, headers=desktop, json=stop)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["pending"] and "cleanup_holders" not in reply.json()
+        _end(uri, scope, 1)
+        ready = (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
+        command, = ready["commands"]
+        for outcome in ("authorized", "dispatched"):
+            observed = await client.post(STOP_OBSERVATION_PATH, headers=DESKTOP, json={
+                "session_id": sid, "attempt_id": command["attempt_id"], "outcome": outcome, "at": datetime.now(UTC).isoformat(),
+            })
+            assert observed.status_code == 204, observed.text
+        _turn(uri, scope, 2, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
+        writing = (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
+        if finish != "keep":
+            assert writing["pending"] and "cleanup_holders" not in writing
+        _card(uri, scope)
+        _end(uri, scope, 2)
+        stopped = (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
+        assert scratch.read_text() == "confirmed"
+        with read_transaction(db_uri=uri) as db:
+            record = db.get(FactorySessionRow, sid)
+            assert record.projection["line_code"] == "stopped_wrote_note"
+            since = record.projection["state_since"]
+        release = {"session_id": sid, "closed_work_item_id": item_id, "stopped_since": since}
+        release_url = "/api/v1/factory/worktrees/release"
+        if finish == "keep":
+            assert "cleanup_holders" not in stopped
+            assert (await client.post(release_url, headers=window, json=release)).status_code == 409
+            assert scratch.exists()
+            return
+        holder, = stopped["cleanup_holders"]
+        assert holder == {"work_item_id": item_id, "session_id": sid, "launch_seq": launch,
+                          "harness": "claude_code", "stopped_since": since}
+        assert not stopped["pending"]
+        assert (await client.post(release_url, headers=START, json=release)).status_code == 428
+        assert (await client.post(release_url, headers={**window, LAUNCH_SEQ_HEADER: str(launch + 1)}, json=release)).status_code == 412
+        assert (await client.post(release_url, headers=window, json={**release, "stopped_since": datetime.now(UTC).isoformat()})).status_code == 409
+        if finish == "edited":
+            scratch.write_text("new work")
+        elif finish == "reopened":
+            assert (await client.post(root + "/reopen", headers=START, json={})).status_code == 200
+        elif finish == "resumed":
+            _turn(uri, scope, 3)
+        response = await client.post(release_url, headers=window, json=release)
+        if finish in {"reopened", "resumed"}:
+            assert response.status_code == 409, response.text
+            assert scratch.read_text() == "confirmed"
+            with read_transaction(db_uri=uri) as db:
+                assert db.exec(select(FactoryBranchWorktree.holder_session_id).where(
+                    FactoryBranchWorktree.work_item_id == item_id,
+                )).one() == sid
+        else:
+            assert response.status_code == 200 and response.json() == {"removed": []}, response.text
+            assert (await client.post(release_url, headers=window, json=release)).status_code == 409
+            if finish == "edited":
+                assert scratch.read_text() == "new work"
+                assert get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id).pending_close == "cleanup"
+            else:
+                assert not checkout.exists() and not git(repo.checkout, "branch", "--list", branch)
+        assert "cleanup_holders" not in (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()
+
+
+async def test_closed_engine_writer_uses_its_runtime_admission_guard(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    repo = Repository(tmp_path, "engine")
+    branch = "engine-writer"
+    add_work_item_project_resources(RepositoryResource(
+        id="engine", name="engine", source_url="https://github.com/example/engine",
+        local_path=str(repo.checkout), default_branch="staging",
+    ))
+    service, _ = local_engine
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=ENGINE, name=branch)).status_code == 200
+        sid, folders, started = await _go(client, card)
+        assert started.status_code == 200, started.text
+        task = await asyncio.to_thread(wait_for_status, service, sid, SessionStatus.completed, timeout=10)
+        await asyncio.to_thread(service.engine_events.drain, session_id=sid)
+        folder = Path(folders["worktrees"][0]["path"])
+        url = f"/api/v1/factory/work-items/{item_id}/done"
+        preview = (await client.post(url, headers=START, json={})).json()
+        seq = next(a["launch_seq"] for a in preview["running_agents"] if a["session_id"] == sid)
+        assert (await client.post(url, headers=START, json={
+            "confirm": True, "confirmation_token": preview["confirmation_token"],
+        })).json()["closed"]
+        stop = await client.post(STOP_NOW_PATH, headers={**DESKTOP, LAUNCH_SEQ_HEADER: str(seq)}, json={
+            "session_id": sid, "close_work_item_id": item_id, "how": "now",
+        })
+        assert stop.status_code == 200, stop.text
+        holder, = stop.json()["cleanup_holders"]
+        assert holder["session_id"] == sid and holder["harness"] == "codex_engine" and not stop.json()["commands"]
+        release = {"session_id": sid, "closed_work_item_id": item_id, "stopped_since": holder["stopped_since"]}
+        route = "/api/v1/factory/worktrees/release"
+        headers = {**START, LAUNCH_SEQ_HEADER: str(seq)}
+        with engine_workspace_use(db_uri=factory_home.db_uri, task=task):
+            refused = await client.post(route, headers=headers, json=release)
+            assert refused.status_code == 409 and folder.exists()
+        assert (await client.post(route, headers=headers, json=release)).status_code == 200
+        assert not folder.exists() and not git(repo.checkout, "branch", "--list", branch)

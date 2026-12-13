@@ -14,13 +14,13 @@ from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
 
 from cowork import app_secret
 from cowork.coding.control_errors import EngineRecordsDeleted
 from cowork.coding.workspace import WorkspaceError
 from cowork.factory.branch_names import is_factory_branch_key
-from cowork.factory import branch_worktrees
+from cowork.factory import branch_worktrees, work_item_cleanup_stops
 from cowork.factory.contract import ERROR_CODE_HEADER
 from cowork.factory.write_path import read_transaction
 from cowork.api.v1.endpoints.guards import require_single_user
@@ -124,6 +124,14 @@ class ReleaseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     session_id: SessionId
+    closed_work_item_id: str | None = None
+    stopped_since: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def _stopped_writer(self) -> Self:
+        if (self.closed_work_item_id is None) != (self.stopped_since is None):
+            raise ValueError("a conditional release requires the closed item and the stopped timestamp")
+        return self
 
 
 class Removed(BaseModel):
@@ -275,12 +283,19 @@ async def restore(body: RestoreRequest, db_uri: RegistrationStore) -> PreparedFo
 
 
 @router.post("/worktrees/release", response_model=Released, responses={
-    404: {"model": WorktreeMissing}, 422: {"model": WorktreeRefusal}, 412: {"description": "Obsolete launch"}, 428: {"description": "Launch sequence required"},
+    404: {"model": WorktreeMissing}, 409: {"description": "Closed work item or stopped writer changed"},
+    422: {"model": WorktreeRefusal}, 412: {"description": "Obsolete launch"}, 428: {"description": "Launch sequence required"},
 })
 def release(body: ReleaseRequest, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> Released | JSONResponse:
     """Release the agent's ports and branch holds, or remove its private detached folders."""
     owner = _owner()
     try:
+        if body.closed_work_item_id is not None and body.stopped_since is not None:
+            work_item_cleanup_stops.release_stopped_writer(
+                db_uri=db_uri, owner=owner, session_id=body.session_id, item_id=body.closed_work_item_id,
+                seq=launch_seq, stopped_since=body.stopped_since,
+            )
+            return Released(removed=[])
         return Released(removed=release_worktrees(
             db_uri=db_uri, owner_user_id=owner, session_id=body.session_id, expected_seq=launch_seq,
         ))
