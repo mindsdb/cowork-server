@@ -308,7 +308,8 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "asks": "the person's asks and answers stay, hand-off asks included",
     "factory_memory_rule_quotes": "memory stays, with the turns its rules quote",
     "factory_memory_sources": (
-        "memory stays, with the command each repository fact cites and the agent that saved each lesson"
+        "memory stays, with the command each repository fact cites and the agent behind each lesson Cowork saved, "
+        "on a card or by Autopilot"
     ),
     "factory_mail": "mail stays, with the agents that sent and received it",
     "library_pages": "Library pages stay, with the agent that wrote them",

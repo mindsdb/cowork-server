@@ -1481,8 +1481,8 @@ FactSavedBy = Literal["card", "automatically"]
 
 
 class MemorySource(FactoryModel, table=True):
-    """Where a saved repository fact or project lesson came from, keyed by its tier (the repository's key or the
-    project's id) and the hash of its normalized text.
+    """Where each repository fact and each project lesson Cowork saved came from, on a card or by Autopilot, keyed
+    by its tier (the repository's key or the project's id) and the hash of its normalized text.
 
     It copies a fact's command and its ``tool.used`` event's data without the
     output, so a delete of the agent's events leaves the source intact. A card

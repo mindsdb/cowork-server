@@ -437,9 +437,10 @@ def _base_and_own_texts(*, session: Session, version: MemorySlotVersion) -> tupl
 
 
 def forget_unsaved_sources(*, session: Session, staged: MemorySlotVersion) -> None:
-    """Delete the source of each fact that only ``staged`` added, a stage Cowork took back before the file kept its
-    bytes, such as a card's Save that an outside edit returned to review. The line never reached the file, so
-    Memories never lists it as that save's, even when the same text reaches the file another way later."""
+    """Delete the source of each fact or lesson that only ``staged`` added, a stage Cowork took back before the file
+    kept its bytes, such as a card's Save that an outside edit returned to review, or an Autopilot save that lost to
+    an outside edit. The line never reached the file, so Memories never lists it as that save's, even when the same
+    text reaches the file another way later."""
     before, after = _base_and_own_texts(session=session, version=staged)
     _forget_sources(session=session, key=staged.project_key,
                     identities=_fact_ids(markdown=after) - _fact_ids(markdown=before))
@@ -509,9 +510,11 @@ def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
                 logger.warning("Could not read a project's lessons", extra={"reason": error.body["detail"]})
                 continue
             lessons = {}
-            for text in entry_texts(markdown=markdown, slot="lessons"):
+            texts = entry_texts(markdown=markdown, slot="lessons")
+            landed = _landed_ids(session=db, key=project_id, version=version, markdown=markdown, texts=texts)
+            for text in texts:
                 identity = fact_id(text)
-                if identity in sources:
+                if identity in sources and identity in landed:
                     # A listed lesson always has its source row, so it needs no first-held time.
                     lessons.setdefault(identity, RepositoryFact(id=identity, text=text, source=_source(
                         session=db, owner=owner, row=sources[identity], added_at=None)))
@@ -521,25 +524,31 @@ def list_repository_facts(*, db_uri: str, owner: str) -> RepositoryFactList:
 
 
 def finish_removal(*, session: Session, removed: MemorySlotVersion) -> None:
-    """Finish a Remove whose version reached the file: delete the source of each fact the version took out of the
-    tier, and record the user's word against it (``fact_drop_hash``), so an agent's proposal of the same text for
-    this repository is refused from then on, as after a card's Drop."""
+    """Finish a Remove whose version reached the file: delete the source of each fact or project lesson the version
+    took out of the tier, and record the user's word against it, so an agent's proposal of it is refused from then
+    on, as after a card's Drop. A fact's word refuses its text, however spaced, for this repository only
+    (``fact_drop_hash``). A lesson's refuses the exact text of each line taken out everywhere, as a rule's Drop does
+    (``rule_text_hash``), so Autopilot can't save it straight back."""
     from cowork.factory.models import FactoryDroppedRule
-    from cowork.factory.rule_proposals import fact_drop_hash
+    from cowork.factory.rule_proposals import fact_drop_hash, rule_text_hash
 
     key = removed.project_key
     before, after = _base_and_own_texts(session=session, version=removed)
     identities = _fact_ids(markdown=before) - _fact_ids(markdown=after)
     _forget_sources(session=session, key=key, identities=identities)
-    for identity in identities:
-        session.merge(FactoryDroppedRule(user_id=removed.actor["id"],
-                                         text_hash=fact_drop_hash(key=key, fact_id=identity)))
+    if key.startswith(REPOSITORY_KEY_PREFIX):
+        dropped = {fact_drop_hash(key=key, fact_id=identity) for identity in identities}
+    else:
+        dropped = {rule_text_hash(text=text) for text in entry_texts(markdown=before, slot="lessons")
+                   if fact_id(text) in identities}
+    for text_hash in dropped:
+        session.merge(FactoryDroppedRule(user_id=removed.actor["id"], text_hash=text_hash))
 
 
 def remove_repository_fact(*, db_uri: str, owner: str, removal: RepositoryFactRemoval) -> RepositoryFactRemoved:
     """Write a version of the tier's ``lessons.md`` without the fact or project lesson, and refuse an agent's
-    proposal of the same text for this tier from then on, as a card's Drop does. Raises ``AskError``: 404 for an
-    unknown repository, project or fact, 409 when the file changed before the new version reached it, and 503 when
+    proposal of the same text from then on, as a card's Drop does (``finish_removal``). Raises ``AskError``: 404 for
+    an unknown repository, project or fact, 409 when the file changed before the new version reached it, and 503 when
     the write failed. A Remove that fails never writes the file later. When Cowork can't read the file to settle it
     either, the Remove answers 409 ``memory_slot_unreadable`` and waits for the next start, which settles it
     (``settle_failed_change``): a Remove whose bytes reached the file by then finishes, with its drop, and any

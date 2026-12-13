@@ -119,6 +119,22 @@ SUPERSEDED_SUMMARY = "Superseded decision for "
 #: Starts the change id of a Remove, the user's change from no card that takes a repository fact out.
 REMOVE_CHANGE_PREFIX = "memory-remove-"
 
+#: Starts the change id of an Autopilot save, an agent's change from no card.
+AUTOMATIC_SAVE_CHANGE_PREFIX = "memory-auto-"
+
+#: Starts the change id of an Autopilot save whose proposal answered that nothing was saved before Cowork could
+#: settle it (``refuse_unsettled_save``), so a start settles it as a Remove and never writes it.
+REFUSED_SAVE_CHANGE_PREFIX = AUTOMATIC_SAVE_CHANGE_PREFIX + "refused-"
+
+
+def refuse_unsettled_save(*, session: Session, change_id: str) -> None:
+    """Mark the Autopilot save ``change_id``, still staged because its settle couldn't read its file, as one its
+    proposal refused, so a start settles it and never writes it (``recover_pending_rule_slots``)."""
+    refused = REFUSED_SAVE_CHANGE_PREFIX + change_id.removeprefix(AUTOMATIC_SAVE_CHANGE_PREFIX)
+    for version in _pending_versions(session=session, ask_id=change_id):
+        version.ask_id = refused
+        session.add(version)
+
 
 def _supersede(*, session: Session, version: MemorySlotVersion) -> None:
     """Keep a staged version Cowork took back in history, marked so, without its publication or its change id. It
@@ -229,6 +245,16 @@ def _publish(*, session: Session, head: MemorySlotVersion, store: MemoryStore) -
     head.publish_from = None
     session.add(head)
     session.flush()
+    _record_agent_save(session=session, version=head)
+
+
+def _record_agent_save(*, session: Session, version: MemorySlotVersion) -> None:
+    """Append an Autopilot save's ``saved`` memory.proposed in the transaction that clears its ``publish_from``, so a
+    crash between the two can't lose the event. A version of any other change records nothing here."""
+    if (version.ask_id or "").startswith(AUTOMATIC_SAVE_CHANGE_PREFIX):
+        from cowork.factory.rule_proposals import append_automatic_save
+
+        append_automatic_save(session=session, version=version)
 
 
 def _revert_pending(*, session: Session, key: str, slot: str) -> bool:
@@ -238,7 +264,10 @@ def _revert_pending(*, session: Session, key: str, slot: str) -> bool:
     return bool(row and row.memory_change.get("pending_revert_at"))
 
 
-def _baseline(*, session: Session, key: str, slot: str, at: datetime) -> tuple[MemorySlotVersion, bytes | None]:
+def _baseline(*, session: Session, key: str, slot: str, at: datetime,
+              outside_edit_stops: bool = False) -> tuple[MemorySlotVersion, bytes | None]:
+    """The slot's head and the bytes its file holds, recording them first as an outside edit when they differ. With
+    ``outside_edit_stops``, such an edit raises ``memory_slot_changed`` instead and records nothing."""
     store = _store(session=session, key=key)
     head = _head(session=session, key=key, slot=slot)
     # A staged Revert may already have written its bytes. Its retry, the watcher or startup finishes it
@@ -246,6 +275,8 @@ def _baseline(*, session: Session, key: str, slot: str, at: datetime) -> tuple[M
     if (head is not None and head.publish_from is not None) or _revert_pending(session=session, key=key, slot=slot):
         raise _conflict("memory_publication_pending")
     body = _disk(store=store, slot=slot)
+    if outside_edit_stops and head is not None and _slot_differs(head=head, body=body):
+        raise _conflict("memory_slot_changed")
     if head is None or _slot_differs(head=head, body=body):
         head = _version(session=session, key=key, slot=slot, prior=head, body=body, at=at, outside_edit=True)
     return head, body
@@ -340,6 +371,20 @@ def read_landed_slot(*, session: Session, key: str, slot: str) -> tuple[str, int
 def slot_markdown(*, session: Session, key: str, slot: str) -> str:
     """The text the slot's file holds. Refuses while a staged change to it waits to reach the file."""
     return read_slot(session=session, key=key, slot=slot)[0]
+
+
+def saved_lesson_text(*, session: Session, project_id: str, text: str) -> str | None:
+    """The text of the project lesson the file holds as ``text``, however spaced (``normalized_fact``), or None when
+    it holds none. Refuses while a staged change to the file waits to reach it."""
+    from cowork.factory.repository_facts import normalized_fact
+
+    key = memory_slot_key(scope="project", project_id=project_id)
+    if not key:
+        raise _conflict("memory_project_unavailable")
+    wanted = normalized_fact(text)
+    markdown = slot_markdown(session=session, key=key, slot="lessons")
+    return next((entry for entry in entry_texts(markdown=markdown, slot="lessons")
+                 if normalized_fact(entry) == wanted), None)
 
 
 def stage_removal(*, session: Session, key: str, slot: str, user_id: str, change_id: str, at: datetime,
@@ -473,8 +518,11 @@ def _stage_selected(*, session: Session, ask: AskRow, head: MemorySlotVersion, b
 
 def stage_agent_save(*, session: Session, key: str, item: RuleItem, agent: AgentActor, change_id: str,
                      at: datetime) -> None:
-    """Stage Autopilot's save of one item, with its quote, for ``publish_rule_slots(change_id)``."""
-    head, body = _baseline(session=session, key=key, slot=item.slot, at=at)
+    """Stage Autopilot's save of one item, with its quote, for ``publish_rule_slots(change_id)``. The proposal
+    recorded any outside edit just before (``rule_proposals._outside_edit_waits``). One that reached the file since
+    stops the save: staged on it, the save's publication would take back the edit's Keep or Revert card, which the
+    watcher opens."""
+    head, body = _baseline(session=session, key=key, slot=item.slot, at=at, outside_edit_stops=True)
     markdown = _add_line(markdown=_slot_text(body=body), item=item)
     version = _version(session=session, key=key, slot=item.slot, prior=head, body=markdown.encode(), at=at,
                        publish_from=_disk_hash(body), change_id=change_id, agent=agent)
@@ -560,9 +608,12 @@ def _reconcile_files(*, session: Session, ask_id: str) -> None:
             continue
         external = _version(session=session, key=key, slot=slot, prior=staged, body=body, at=now, outside_edit=True)
         if row is None:
+            from cowork.factory.repository_facts import forget_unsaved_sources
+
             # A version from no card, a Remove's, an Autopilot save's or a legacy import's, can't authorize a new
             # write. History keeps it superseded, so it can't block an Undo or be an outside edit's comparison base.
             _supersede(session=session, version=staged)
+            forget_unsaved_sources(session=session, staged=staged)
             continue
         staged.publish_from = None
         session.add(staged)
@@ -604,8 +655,8 @@ def _reopen_conflict(*, session: Session, row: AskRow) -> None:
         if version.slot == "lessons":
             from cowork.factory.repository_facts import forget_unsaved_sources
 
-            # A fact only this Save added never reached the file, so it keeps no source, even when the outside edit
-            # wrote the same words.
+            # A fact or lesson only this Save added never reached the file, so it keeps no source, even when the
+            # outside edit wrote the same words.
             forget_unsaved_sources(session=session, staged=version)
         _supersede(session=session, version=version)
     refresh_replacements(session=session, row=row)
@@ -688,15 +739,19 @@ def publish_rule_slots(*, db_uri: str, ask_id: str) -> AskRow | None:
 
 
 def settle_failed_change(*, session: Session, change_id: str) -> bool:
-    """Settle a change from no card, such as a Remove, after its publication failed, so its slot takes new changes
-    again and the change never writes the file later. Call it under the writer lock the publication took.
+    """Settle a change from no card, a Remove or an Autopilot save, after its publication failed, so its slot takes
+    new changes again and the change never writes the file later. Call it under the writer lock the publication
+    took.
 
-    True when every slot already holds the change's bytes, so the change stands. Otherwise each slot whose file
-    lacks them keeps the change's version in history, superseded, and a new version records the bytes the file
-    holds: an outside edit when they aren't the bytes the change replaced. A file that can't be read raises, and a
-    Remove then waits until a start settles it the same way (``recover_pending_rule_slots``), never writing it.
+    True when every slot already holds the change's bytes, so the change stands, and an Autopilot save records its
+    ``saved`` event (``_record_agent_save``). Otherwise each slot whose file lacks them keeps the change's version
+    in history, superseded, with no source for a fact or lesson only it added, and a new version records the bytes
+    the file holds: an outside edit when they aren't the bytes the change replaced. A file that can't be read
+    raises, and a Remove then waits until a start settles it the same way (``recover_pending_rule_slots``), never
+    writing it.
     """
     from cowork.factory.memory_change_asks import rebind_compensated_change, supersede_memory_change
+    from cowork.factory.repository_facts import forget_unsaved_sources
 
     pending = _pending_versions(session=session, ask_id=change_id)
     landed = bool(pending)
@@ -707,14 +762,17 @@ def settle_failed_change(*, session: Session, change_id: str) -> bool:
             staged.publish_from = None
             session.add(staged)
             supersede_memory_change(session=session, version=staged)
+            _record_agent_save(session=session, version=staged)
             continue
         landed = False
         _supersede(session=session, version=staged)
+        forget_unsaved_sources(session=session, staged=staged)
         outside = current != replaced
         recovered = _version(session=session, key=staged.project_key, slot=staged.slot, prior=staged, body=body,
                              at=datetime.now(UTC), outside_edit=outside)
         if not outside:
-            rebind_compensated_change(session=session, owner=staged.actor["id"], recovered=recovered)
+            # An Autopilot save's actor is the agent, and the owner's card reviews the slot either way.
+            rebind_compensated_change(session=session, owner=factory_owner_user_id(), recovered=recovered)
     return landed
 
 
@@ -730,8 +788,9 @@ def _settle_removal_at_start(*, session: Session, change_id: str) -> None:
 
 
 def recover_pending_rule_slots(*, db_uri: str) -> None:
-    """Recover each signed card independently before the Factory store starts serving requests. A Remove is settled
-    instead, so one the user saw fail never applies at a start."""
+    """Recover each signed card independently before the Factory store starts serving requests. A Remove, and an
+    Autopilot save its proposal refused, are settled instead, so a change the user or the agent saw fail never applies
+    at a start."""
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
             ask_ids = reader.exec(select(MemorySlotVersion.ask_id).distinct().where(
@@ -742,6 +801,10 @@ def recover_pending_rule_slots(*, db_uri: str) -> None:
                 if ask_id.startswith(REMOVE_CHANGE_PREFIX):
                     with writer_lock(db_uri=db_uri), writer.begin():
                         _settle_removal_at_start(session=writer, change_id=ask_id)
+                    continue
+                if ask_id.startswith(REFUSED_SAVE_CHANGE_PREFIX):
+                    with writer_lock(db_uri=db_uri), writer.begin():
+                        settle_failed_change(session=writer, change_id=ask_id)
                     continue
                 with writer.begin():
                     conflict = _prepare_publication(session=writer, ask_id=ask_id)
