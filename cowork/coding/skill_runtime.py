@@ -11,6 +11,7 @@ from cowork.coding.guidance_items import discover_guidance_items, factory_docume
 from cowork.coding.project_models import CodeProject
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SkillResolution
+from cowork.factory.contract import GUIDANCE_MAX_BYTES
 from cowork.models.skill import is_factory_skill
 from cowork.services.skills import BUILTIN_SKILLS_DIR, CodeSkillService
 
@@ -106,7 +107,7 @@ class SkillRuntimeResolver:
                             snapshot = self._copy_skill(source_file.parent, staging, spec.name, item_id, used_names)
                             digest = self._content_hash(snapshot)
                         else:
-                            content = read_guidance_text(cache, spec.path, limit=48_000)
+                            content = read_guidance_text(cache, spec.path, limit=GUIDANCE_MAX_BYTES)
                             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
                         items.append(
                             ResolvedSkill(
