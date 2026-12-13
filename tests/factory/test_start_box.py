@@ -362,6 +362,10 @@ async def test_failed_later_spawn_preserves_previous_agent_and_reopens_exact_app
     ("Please fix https://github.com/acme/widgets/issues/45.", "acme/widgets#45", None),
     ("https://linear.app.example.com/issue/ENG-1", None, None),
     ("https://github.com/acme/widgets/pull/45", "acme/widgets#45", "acme/widgets#45"),
+    ("https://github.com/acme/widgets/pull/45/files", "acme/widgets#45", "acme/widgets#45"),
+    ("https://github.com/acme/widgets/pull/45/commits/", "acme/widgets#45", "acme/widgets#45"),
+    ("https://github.com/acme/widgets/pull/45/merge", None, None),
+    ("https://github.com/acme/widgets/issues/45/files", None, None),
     ("https://github.com@elsewhere.invalid/acme/widgets/issues/45", None, None),
     ("https://outsider.test/path?url=https://github.com/acme/widgets/issues/45", None, None),
 ])

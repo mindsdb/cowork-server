@@ -240,7 +240,9 @@ class ProposalRefused(ValueError):
 
 _URL = re.compile(r"""(?<![\w/:])https?://[^\s<>"']+""", re.IGNORECASE)
 _LINEAR_ISSUE = re.compile(r"/[A-Za-z0-9_-]+/issue/([A-Za-z][A-Za-z0-9]*-[0-9]+)(?:/[^/]+)?/?")
-_GITHUB_ITEM = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)/?")
+_GITHUB_ITEM = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)(?:/([a-z]+))?/?")
+#: A PR's tabs, which a link copied from one of them names after the PR's number.
+_PR_TABS = frozenset({"files", "commits", "checks", "changes"})
 
 
 def _source(*, url: str) -> SourceLink | None:
@@ -255,7 +257,7 @@ def _source(*, url: str) -> SourceLink | None:
     if parsed.hostname == "linear.app" and (match := _LINEAR_ISSUE.fullmatch(parsed.path)):
         return SourceLink(provider="linear", ref=match[1].upper(), url=url)
     if parsed.hostname == "github.com" and (match := _GITHUB_ITEM.fullmatch(parsed.path)):
-        if match[2] not in {".", ".."}:
+        if match[2] not in {".", ".."} and (match[5] is None or (match[3] == "pull" and match[5] in _PR_TABS)):
             return SourceLink(
                 provider="github", ref=f"{match[1]}/{match[2]}#{match[4]}", url=url,
                 kind="pull_request" if match[3] == "pull" else "issue",
