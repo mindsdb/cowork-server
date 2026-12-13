@@ -2,9 +2,10 @@
 
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, Field, NonNegativeInt, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk
+from cowork.factory.go_records import GoPick
 from cowork.factory.measurement_contracts import Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
@@ -13,7 +14,7 @@ from cowork.factory.work_item_contracts import WorkItem
 #: it relies on any other factory route. cowork's
 #: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
 #: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 76
+FACTORY_API_VERSION = 91
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -166,6 +167,46 @@ class FactoryState(BaseModel):
     #: has a session record; empty when no owner is signed in.
     session_costs: list[SessionCost] = Field(default_factory=list)
     today: TodayTotals
+
+
+class AnswerHistoryQuery(BaseModel):
+    """Which closed asks ``GET /api/v1/factory/answers`` lists: one work item's, or one agent's."""
+
+    work_item_id: str | None = None
+    #: The agent, as ``AskRow.session_id`` names it.
+    session_id: str | None = None
+    #: The ``opened_seq`` cursor: only asks opened before it. A page's ``next_before`` gives the next one.
+    before: PositiveInt | None = None
+    limit: int = Field(default=100, ge=1, le=200)
+
+    @model_validator(mode="after")
+    def _one_subject(self) -> Self:
+        if (self.work_item_id is None) == (self.session_id is None):
+            raise ValueError("name exactly one of work_item_id and session_id")
+        return self
+
+
+class AnsweredAsk(OpenAsk):
+    """A closed ask as the answer history carries it."""
+
+    #: The picks the user clicked Start on, for a next-agent ask whose go is recorded; None for every other
+    #: ask, such as one closed with Not now.
+    go_pick: GoPick | None = None
+
+
+class AnswerHistory(BaseModel):
+    """One page of the signed-in owner's closed asks of a work item or an agent, newest opening first.
+
+    Each ask is answered, answered in its tab, withdrawn or expired, and carries ``closed_at``. A withdrawn ask
+    carries ``withdrawal_reason`` when its reason is one ``OpenAsk`` names. An answered sign-off that Send back
+    answered carries the user's note as ``handoff.note``. A typed answer to a question keeps only its length,
+    ``answer_chars``. The page is empty when no owner is signed in.
+    """
+
+    asks: list[AnsweredAsk]
+    #: The last ask's ``opened_seq`` when the page is full, to pass as ``before`` for the next page; None on the
+    #: last page.
+    next_before: PositiveInt | None
 
 
 class StreamRefusal(BaseModel):

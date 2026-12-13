@@ -19,9 +19,10 @@ permission line until that hand-off can take its Start.
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
@@ -30,7 +31,7 @@ from cowork.factory.ask_broker import COWORK_RESTARTED, deadline_action, get_ask
 from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, proposal_of, terminal_reason,
 )
-from cowork.factory.contract import FIRST_AGENTS
+from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
@@ -38,7 +39,8 @@ from cowork.factory.permission_contracts import AgentFolder, EnginePermission, e
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
-    INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, FactoryState, SnapshotSessionRow, SnapshotWorkItem,
+    INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, AnsweredAsk, AnswerHistory, AnswerHistoryQuery, FactoryState,
+    SnapshotSessionRow, SnapshotWorkItem,
 )
 from cowork.factory.session_launches import start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
@@ -72,13 +74,18 @@ def _asks_with_agent_name():
     return select(AskRow, func.coalesce(name, row_name))
 
 
-def _closed_at(*, kind: str):
-    """The time of the ask's latest closing event of ``kind``."""
-    close = select(FactoryEventRow.at).where(
+def _closing_event(*, kind: str, value):
+    """``value`` read from the ask's latest closing event of ``kind``."""
+    close = select(value).where(
         FactoryEventRow.session_id == AskRow.session_id, FactoryEventRow.user_id == AskRow.user_id,
         FactoryEventRow.kind == kind, col(FactoryEventRow.data)["ask_id"].as_string() == AskRow.ask_id,
     )
     return close.order_by(col(FactoryEventRow.seq).desc()).limit(1).scalar_subquery()
+
+
+def _closed_at(*, kind: str):
+    """The time of the ask's latest closing event of ``kind``."""
+    return _closing_event(kind=kind, value=FactoryEventRow.at)
 
 
 def _recent_expired_asks(*, session: Session, owner: str | None) -> list[OpenAsk]:
@@ -156,6 +163,56 @@ def _recent_restarted_asks(*, session: Session, owner: str | None) -> list[OpenA
                 withdrawal_reason=COWORK_RESTARTED)
         for row, name, at in rows
     ]
+
+
+#: The states of a closed ask, which the answer history lists.
+_CLOSED_STATES = ("answered", "answered_in_tab", "withdrawn", "expired")
+#: The withdrawal reasons a card names (``OpenAsk.withdrawal_reason``). A withdrawal for another reason, such as
+#: a revised report's, carries none.
+_CARD_WITHDRAWALS = frozenset(get_args(EngineWithdrawal))
+
+
+def read_answer_history(*, db_uri: str, owner_user_id: str | None, query: AnswerHistoryQuery) -> AnswerHistory:
+    """One page of the owner's closed asks of a work item or an agent, newest opening first.
+
+    Each ask is named as the snapshot names it (``_asks_with_agent_name``). An answered ask closed at its
+    ``answered_at``, and a withdrawn or expired one at the time of its closing event.
+
+    Asks with ``opened_seq`` 0 are left out. Only rows stored before asks kept their opening's seq have it,
+    and the cursor could not page past them: their seq is no valid ``before``, and many of them share it.
+    """
+    if owner_user_id is None:
+        return AnswerHistory(asks=[], next_before=None)
+    withdrawn = AskRow.state == "withdrawn"
+    closed_at = case(
+        (withdrawn, _closed_at(kind="ask.withdrawn")),
+        (AskRow.state == "expired", _closed_at(kind="ask.expired")),
+        else_=AskRow.answered_at,
+    )
+    reason = case((withdrawn, _closing_event(
+        kind="ask.withdrawn", value=col(FactoryEventRow.data)["reason"].as_string(),
+    )))
+    subject = (AskRow.work_item_id == query.work_item_id if query.work_item_id is not None
+               else AskRow.session_id == query.session_id)
+    newest = select(AskRow.ask_id).where(
+        AskRow.user_id == owner_user_id, col(AskRow.state).in_(_CLOSED_STATES), AskRow.opened_seq > 0, subject,
+    )
+    if query.before is not None:
+        newest = newest.where(AskRow.opened_seq < query.before)
+    # The page's asks are picked first, so only they are named and read for their close.
+    page = newest.order_by(col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(query.limit).subquery()
+    with read_transaction(db_uri=db_uri) as session:
+        rows = session.exec(
+            _asks_with_agent_name().add_columns(closed_at, reason).join(page, page.c.ask_id == AskRow.ask_id)
+            .order_by(col(AskRow.opened_seq).desc(), AskRow.ask_id)
+        ).all()
+    asks = [
+        AnsweredAsk(**row.model_dump(), terminal_reason=terminal_reason(row=row), agent_name=name,
+                    queue_blocked=False, repeatedly_asking=False, repeatedly_asking_until=None, closed_at=at,
+                    withdrawal_reason=why if why in _CARD_WITHDRAWALS else None)
+        for row, name, at, why in rows
+    ]
+    return AnswerHistory(asks=asks, next_before=asks[-1].opened_seq if len(asks) == query.limit else None)
 
 
 def _recent_rule_saves(*, session: Session, owner: str | None, now: datetime) -> list[OpenAsk]:
