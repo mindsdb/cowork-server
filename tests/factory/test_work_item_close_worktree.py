@@ -171,6 +171,11 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
         assert holder == {"work_item_id": item_id, "session_id": sid, "launch_seq": launch,
                           "harness": "claude_code", "stopped_since": since}
         assert not stopped["pending"]
+        if finish == "unchanged":
+            for invalid in ({"stopped_since": None}, {"closed_work_item_id": None},
+                            {"closed_work_item_id": None, "stopped_since": None}, {"closed_work_item_id": item_id}):
+                assert (await client.post(release_url, headers=window, json={"session_id": sid, **invalid})).status_code == 422
+            assert scratch.exists()
         assert (await client.post(release_url, headers=START, json=release)).status_code == 428
         assert (await client.post(release_url, headers={**window, LAUNCH_SEQ_HEADER: str(launch + 1)}, json=release)).status_code == 412
         assert (await client.post(release_url, headers=window, json={**release, "stopped_since": datetime.now(UTC).isoformat()})).status_code == 409

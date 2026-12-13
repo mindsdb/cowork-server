@@ -129,7 +129,8 @@ class ReleaseRequest(BaseModel):
 
     @model_validator(mode="after")
     def _stopped_writer(self) -> Self:
-        if (self.closed_work_item_id is None) != (self.stopped_since is None):
+        supplied_condition = self.model_fields_set & {"closed_work_item_id", "stopped_since"}
+        if supplied_condition and (not self.closed_work_item_id or self.stopped_since is None):
             raise ValueError("a conditional release requires the closed item and the stopped timestamp")
         return self
 
