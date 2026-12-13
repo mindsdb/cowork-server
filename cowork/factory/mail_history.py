@@ -8,7 +8,7 @@ from sqlalchemy import or_
 from sqlmodel import col, select
 
 from cowork.factory.events import MailWakeReason
-from cowork.factory.models import FactoryEventRow, MailMessage
+from cowork.factory.models import FactoryEventRow, FactorySessionRow, MailMessage
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.write_path import read_transaction
 
@@ -53,6 +53,11 @@ def read_history(*, db_uri: str, owner: str, session_id: str) -> MailHistory | N
             FactoryEventRow.project_id == project, FactoryEventRow.session_id == session_id,
         ).order_by(FactoryEventRow.seq))
         reasons = {data["mail_id"]: data["reason"] for data in decisions}
+        # A previously recorded reason can recur without a second notification.
+        # The current projection is authoritative for mail that is still held.
+        recipient = db.get(FactorySessionRow, session_id)
+        if recipient is not None:
+            reasons.update(recipient.projection.get("mail_holds", {}))
         return MailHistory(messages=[HistoryMessage(
             id=row.id, from_session=row.from_session,
             from_name=names.get(row.from_session, row.from_session) if row.from_session else "another Claude Code session",

@@ -13,6 +13,7 @@ from cowork.capability_tokens import CapabilityRecord
 from cowork.factory import events, mail, mail_wake
 from cowork.factory.credentials import MAIL_WAIT_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
+from cowork.factory.mail_history import read_history
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySessionRow, MailMessage, MeasurementClock
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -241,6 +242,23 @@ async def test_chain_cuts_the_fourth_visit_and_manual_delivery_only_clears_earli
         while _row(agent=recipient)["mail_badge"] != "loop_stopped":
             await asyncio.sleep(0.002)
     assert _blocked(agent=recipient)[-1]["mail_id"] == "pass-3" and not next_wait.done()
+    for event in (
+        events.StopRequested(**_envelope(recipient), source="window", data=events.StopRequestedData(attempt_id="loop-stop")),
+        events.Stopped(**_envelope(recipient), source="window", data=events.StoppedData(attempt_id="loop-stop", how="now")),
+    ):
+        append_event(db_uri=recipient.scope.db_uri, event=event)
+    assert await asyncio.wait_for(next_wait, 5) == QUIET
+    assert _row(agent=recipient)["mail_badge"] == "stopped"
+    next_wait = await _arm(room=mailroom, agent=recipient)
+    append_event(db_uri=recipient.scope.db_uri, event=events.TurnStarted(
+        **_envelope(recipient), source="hook", data=events.TurnStartedData(turn_index=2, opened_by="user"),
+    ))
+    _finish(agent=recipient, index=2)
+    assert _row(agent=recipient)["mail_badge"] == "loop_stopped"
+    history = read_history(db_uri=recipient.scope.db_uri, owner=recipient.scope.user_id, session_id=recipient.session_id)
+    [held] = [message for message in history.messages if message.id == "pass-3"]
+    assert held.wake_blocked_reason == "loop_stopped"
+    assert [event["reason"] for event in _blocked(agent=recipient)] == ["loop_stopped", "stopped"]
     with write_transaction(db_uri=recipient.scope.db_uri) as db:
         mail_wake.acknowledge_delivery(session=db, user_id="owner", session_id=recipient.session_id,
                                        through=stamp.replace(microsecond=3))
