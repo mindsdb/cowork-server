@@ -236,6 +236,8 @@ async def test_closed_engine_writer_uses_its_runtime_admission_guard(
         headers = {**START, LAUNCH_SEQ_HEADER: str(seq)}
         with engine_workspace_use(db_uri=factory_home.db_uri, task=task):
             refused = await client.post(route, headers=headers, json=release)
-            assert refused.status_code == 409 and folder.exists()
+            assert refused.status_code == 503 and folder.exists()
+            ready = await client.post(STOP_READY_PATH, headers=DESKTOP)
+            assert ready.json()["cleanup_holders"] == [holder]
         assert (await client.post(route, headers=headers, json=release)).status_code == 200
         assert not folder.exists() and not git(repo.checkout, "branch", "--list", branch)

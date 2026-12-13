@@ -284,6 +284,7 @@ async def restore(body: RestoreRequest, db_uri: RegistrationStore) -> PreparedFo
 
 @router.post("/worktrees/release", response_model=Released, responses={
     404: {"model": WorktreeMissing}, 409: {"description": "Closed work item or stopped writer changed"},
+    503: {"description": "Stopped writer still has an admitted engine operation"},
     422: {"model": WorktreeRefusal}, 412: {"description": "Obsolete launch"}, 428: {"description": "Launch sequence required"},
 })
 def release(body: ReleaseRequest, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> Released | JSONResponse:

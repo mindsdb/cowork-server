@@ -156,5 +156,7 @@ def release_stopped_writer(*, db_uri: str, owner: str, item_id: str, session_id:
                         receipt["cleanup_stops"] = stops
                     item.lifecycle_receipt = receipt
         except StateConflict as exc:
-            raise _stale() from exc
+            # An admitted engine operation can outlive its stopped journal entry. Desktop retries
+            # this temporary refusal while a stale item, launch or stopped receipt ends the poll.
+            raise LaunchSequenceError(status_code=503, detail="stopped writer is still releasing its runtime") from exc
     retry_cleanup(db_uri=db_uri, owner=owner, work_item_id=item_id)
