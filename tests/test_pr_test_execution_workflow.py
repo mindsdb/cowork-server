@@ -467,3 +467,52 @@ def test_the_environment_comment_reads_the_deploy_label_in_any_case(tmp_path, la
     })
     assert result.returncode == 0, result.stderr
     assert output.read_text() == f"status={status}\n"
+
+
+# Stands in for git: it answers the exact lookup the pairing step makes with
+# LS_REMOTE's status, and any other call with 99, which fails the step.
+LS_REMOTE_STUB = (
+    'git() { [[ "$*" == "ls-remote --exit-code --heads https://github.com/mindsdb/cowork.git '
+    'refs/heads/$HEAD_REF" ]] || return 99; return "$LS_REMOTE"; }\n'
+)
+
+
+def pairing_steps():
+    steps = jobs("dev-build-deploy.yml")["factory-contract"]["steps"]
+    pick = next(step for step in steps if step.get("id") == "pair")
+    checkout = next(step for step in steps if step.get("with", {}).get("repository") == "mindsdb/cowork")
+    return pick, checkout
+
+
+def test_factory_contract_checks_out_the_cowork_branch_its_pairing_step_picks():
+    pick, checkout = pairing_steps()
+    assert pick["env"]["HEAD_REF"] == "${{ github.head_ref }}"
+    assert checkout["with"]["ref"] == "${{ steps.pair.outputs.ref }}"
+
+
+@pytest.mark.parametrize(
+    ("ls_remote", "ref"),
+    [
+        ("0", "ci/paired-change"),  # cowork has a branch of the same name
+        ("2", "factory-m0"),  # cowork has none
+    ],
+)
+def test_factory_contract_pairs_with_the_same_named_cowork_branch(tmp_path, ls_remote, ref):
+    pick, _ = pairing_steps()
+    output = tmp_path / "output"
+    result = run_shell(LS_REMOTE_STUB + pick["run"], {
+        "HEAD_REF": "ci/paired-change", "LS_REMOTE": ls_remote, "GITHUB_OUTPUT": str(output),
+    })
+    assert result.returncode == 0, result.stderr
+    assert output.read_text() == f"ref={ref}\n"
+    assert result.stdout == f"Pairing with cowork {ref}\n"
+
+
+def test_factory_contract_fails_when_it_cannot_list_coworks_branches(tmp_path):
+    pick, _ = pairing_steps()
+    output = tmp_path / "output"
+    result = run_shell(LS_REMOTE_STUB + pick["run"], {
+        "HEAD_REF": "ci/paired-change", "LS_REMOTE": "128", "GITHUB_OUTPUT": str(output),
+    })
+    assert result.returncode == 128
+    assert not output.exists()
