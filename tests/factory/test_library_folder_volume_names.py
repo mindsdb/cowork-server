@@ -41,6 +41,7 @@ from cowork.factory import library, library_contracts, library_folder, library_p
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.library_contracts import TRASH_RETENTION, path_key
 from cowork.factory.library_folder import (
+    RealFolder,
     folders_overlap,
     list_library_folder,
     overlaps_a_folder,
@@ -53,6 +54,7 @@ from cowork.factory.write_path import read_transaction
 from cowork.services.project_repositories import ProjectResourceConflictError
 from cowork.services.projects import ProjectService
 from tests.factory.test_library_folder import (  # noqa: F401  (folder_api is a fixture)
+    POSIX_ONLY,
     _add_project,
     _list_in,
     _pages,
@@ -743,6 +745,99 @@ def test_another_spelling_of_a_folder_is_that_folder_where_the_volume_folds_case
             409, {"detail": {"error": "library_folder_in_use", "project_name": "team"}},
         ), picked
     assert folders_overlap(left=real_folder(folder=shelf / "TEAM"), right=real_folder(folder=shelf / "team" / "sub"))
+
+
+# --- Another path to one folder ------------------------------------------------
+
+#: macOS's Data volume, which also opens each folder in the home folder and under ``/private`` by a path of its own
+#: (a firmlink), a path that resolving links leaves as it is.
+DATA_VOLUME = Path("/System/Volumes/Data")
+
+
+def data_volume_path(folder: Path) -> Path:
+    """``folder`` by the Data volume's own path. Skips where no volume opens that path as ``folder``."""
+    real = Path(os.path.realpath(folder))
+    alias = DATA_VOLUME / real.relative_to(real.anchor)
+    if not (alias.is_dir() and os.path.samefile(alias, real)):
+        pytest.skip("needs macOS's Data volume, which opens a folder by a path of its own")
+    assert os.path.realpath(alias) == str(alias)
+    return alias
+
+
+def _unresolved(path: Path) -> RealFolder:
+    """``path`` as ``real_folder`` answers another path to a folder that resolving links leaves as it is, as for the
+    Data volume's path or a bind mount: here a link, handed over unresolved."""
+    return RealFolder(path=path, key=tuple(path_key(path=part) for part in path.parts))
+
+
+@POSIX_ONLY
+def test_another_path_to_a_folder_is_that_folder_and_holds_what_it_holds_whatever_its_length(tmp_path):
+    """A path's length tells nothing of its depth on disk when it is another path to a folder, so a comparison asks
+    both ways, and the volume answers which folder each path opens."""
+    notes = tmp_path / "a" / "b" / "c" / "notes"
+    (notes / "inside").mkdir(parents=True)
+    (tmp_path / "beside").mkdir()
+    short, long = tmp_path / "n", tmp_path / "x" / "y" / "z" / "w" / "v" / "a"
+    short.symlink_to(notes, target_is_directory=True)
+    long.parent.mkdir(parents=True)
+    long.symlink_to(tmp_path / "a", target_is_directory=True)
+    beside = real_folder(folder=tmp_path / "beside")
+
+    assert same_folder(left=_unresolved(short), right=real_folder(folder=notes))
+    assert same_folder(left=real_folder(folder=notes), right=_unresolved(short))
+    for left, right in [
+        (real_folder(folder=notes / "inside"), _unresolved(short)),
+        (real_folder(folder=notes), _unresolved(long)),
+        (real_folder(folder=notes / "inside"), _unresolved(long)),
+    ]:
+        assert folders_overlap(left=left, right=right), (left.path, right.path)
+        assert folders_overlap(left=right, right=left), (right.path, left.path)
+    for other in (_unresolved(short), _unresolved(long)):
+        assert not same_folder(left=other, right=beside)
+        assert not folders_overlap(left=other, right=beside)
+        assert not folders_overlap(left=beside, right=other)
+
+
+@pytest.mark.parametrize(("picked", "detail"), [
+    pytest.param("shelf/team", {"error": "library_folder_in_use", "project_name": "team"}, id="the-library-folder"),
+    pytest.param("shelf/team/sub", {"error": "library_folder_in_use", "project_name": "team"}, id="inside-it"),
+    pytest.param("shelf", {"error": "library_folder_in_use", "project_name": "team"}, id="holding-it"),
+    pytest.param("desk/work/docs", {"error": "library_folder_project_folder", "project_name": "work"},
+                 id="inside-the-project-folder"),
+    pytest.param("desk", {"error": "library_folder_project_folder", "project_name": "work"},
+                 id="holding-the-project-folder"),
+])
+def test_a_save_refuses_the_data_volumes_path_to_a_folder_as_that_folder(
+    folder_api, factory_home, factory_work_item_project, tmp_path, picked, detail,
+):
+    """macOS opens ``~/notes`` by ``/System/Volumes/Data/Users/<me>/notes`` too, so another project's Library folder
+    and a folder a project's agents work in refuse that path as they refuse their own."""
+    db = factory_home.db_uri
+    shelf, desk = tmp_path / "shelf", tmp_path / "desk"
+    (shelf / "team" / "sub").mkdir(parents=True)
+    (desk / "work" / "docs").mkdir(parents=True)
+    _add_project(db_uri=db, name="work", path=desk / "work")
+    _set_folder(db_uri=db, project_id=_add_project(db_uri=db, name="team", path=tmp_path / "team project"),
+                folder=shelf / "team")
+    alias = data_volume_path(tmp_path)
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=alias / picked)
+
+    assert (response.status_code, response.json()) == (409, {"detail": detail})
+    assert overlaps_a_folder(folder=alias / picked, folders=[shelf / "team", desk / "work"])
+
+
+def test_a_save_of_the_data_volumes_path_to_the_projects_own_folder_answers_its_setting(
+    folder_api, factory_home, factory_work_item_project, tmp_path,
+):
+    notes = tmp_path / "notes"
+    _write(notes / "plan.md", b"# Plan\n")
+    saved = _save(folder_api, project_id=factory_work_item_project, folder=notes)
+    assert (saved.status_code, saved.json()["listed"]) == (200, 1)
+
+    again = _save(folder_api, project_id=factory_work_item_project, folder=data_volume_path(notes))
+
+    assert (again.status_code, again.json()["listed"], again.json()["folder"]) == (200, 0, saved.json()["folder"])
 
 
 # --- A volume that keeps a name in NFC apart from the same name in NFD ---------

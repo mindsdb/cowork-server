@@ -28,6 +28,7 @@ from uuid import UUID, uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlmodel import Session, col, select
 
+from cowork.coding.engines.codex_config import within
 from cowork.common.paths import (
     O_NOFOLLOW,
     PinnedDir,
@@ -185,7 +186,10 @@ class RealFolder(NamedTuple):
     in NFD. The key folds more than other volumes do, so a key two folders
     share is a candidate that the volume confirms (``_one_folder``): a
     case-sensitive volume keeps ``Notes`` and ``notes`` as two folders, and
-    HFS+ keeps ``ſ`` and ``s`` apart."""
+    HFS+ keeps ``ſ`` and ``s`` apart. ``os.path.realpath`` leaves some other
+    paths to a folder as they are, as macOS's
+    ``/System/Volumes/Data/Users/<me>/notes`` for ``~/notes``, so the
+    comparisons also ask the volume which folder a path opens (``_within``)."""
 
     path: Path
     key: tuple[str, ...]
@@ -211,22 +215,33 @@ def _one_folder(*, left: Path, right: Path) -> bool:
 
 def same_folder(*, left: RealFolder, right: RealFolder) -> bool:
     """Whether ``left`` and ``right`` are one folder: their keys match and
-    the volume opens both as one folder (``_one_folder``)."""
-    return left.key == right.key and _one_folder(left=left.path, right=right.path)
+    the volume opens both as one folder (``_one_folder``), or both open and
+    the volume answers that they are one folder by another path."""
+    if left.key == right.key and _one_folder(left=left.path, right=right.path):
+        return True
+    try:
+        return os.path.samefile(left.path, right.path)
+    except OSError:
+        return False
 
 
 def _within(*, folder: RealFolder, root: RealFolder) -> bool:
     """Whether ``folder`` is ``root`` or sits inside it: its key starts with
     ``root``'s, and the volume opens its folder at ``root``'s depth as
-    ``root`` (``_one_folder``)."""
+    ``root`` (``_one_folder``); or ``root`` opens, and ``folder`` or a folder
+    above it is ``root`` on disk (``codex_config.within``), as for a path
+    ``os.path.realpath`` leaves as it is (``RealFolder``)."""
     depth = len(root.key)
-    return folder.key[:depth] == root.key and _one_folder(left=Path(*folder.path.parts[:depth]), right=root.path)
+    if folder.key[:depth] == root.key and _one_folder(left=Path(*folder.path.parts[:depth]), right=root.path):
+        return True
+    return within(path=folder.path, roots=(root.path,))
 
 
 def folders_overlap(*, left: RealFolder, right: RealFolder) -> bool:
-    """Whether two folders are one folder, or one holds the other."""
-    shorter, longer = sorted((left, right), key=lambda each: len(each.key))
-    return _within(folder=longer, root=shorter)
+    """Whether two folders are one folder, or one holds the other. Both ways
+    are asked, since a path's length tells nothing of its depth on disk when
+    it is another path to a folder."""
+    return _within(folder=left, root=right) or _within(folder=right, root=left)
 
 
 def overlaps_a_folder(*, folder: Path, folders: Iterable[Path]) -> bool:
