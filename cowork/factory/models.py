@@ -597,7 +597,7 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     combined_into: str | None
     closed_reason: str | None
     pending_close: str | None = None
-    merge_check_due: bool = False
+    merge_check_due: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     # Local Git grants and the previous state of a grouped Drop survive a restart.
     cleanup_consent: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     # Identify the selection that last closed this row to resume an interrupted grouped commit.
