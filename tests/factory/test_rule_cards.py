@@ -193,7 +193,8 @@ def test_a_proposal_result_has_either_a_state_or_an_error():
 
     pending = rule_proposals.ProposalResult(state="pending", ask_id="rule-1")
     assert pending.model_dump(exclude_none=True) == {"state": "pending", "ask_id": "rule-1"}
-    for neither_both_or_unknown in ({}, {"state": "pending", "error": "memory_off"}, {"state": "saved"}):
+    assert rule_proposals.ProposalResult(state="saved").model_dump(exclude_none=True) == {"state": "saved"}
+    for neither_both_or_unknown in ({}, {"state": "pending", "error": "memory_off"}, {"state": "kept"}):
         with pytest.raises(ValidationError):
             rule_proposals.ProposalResult(**neither_both_or_unknown)
 
