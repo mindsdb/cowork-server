@@ -1,15 +1,16 @@
 """Both ways for the user's standards: every flow agent on Claude Code, a Codex tab and a Codex · MindsHub engine
 session, at its go and at its relaunch, with Memory on and off, through the routes desktop calls
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured in an export
-of a30c72aec, the factory-m0 commit this branch merged in last, which has no standards. A work item with no kind hands off
-with the no-kind hand-off line, so the fixture's no-kind cases carry that line in place of a30c72aec's.
+of bde243d45. That commit has no standards, and its Review launches include the approval for GitHub thread actions.
+A work item with no kind hands off with the no-kind hand-off line, so the fixture's no-kind cases carry that line in
+place of bde243d45's.
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte. With all three
 saved, each agent gets exactly the standards it takes, with Memory on and off alike: after the rest of a hosted tab's
 memory.md, and in an engine session's instructions after its memory and before the memory proposal instruction. An
 engine session's go still answers an empty memory.md.
 
-To capture the base again, export a30c72aec with `git archive`, copy both_ways_standards.py into its tests/factory,
+To capture the base again, export bde243d45 with `git archive`, copy both_ways_standards.py into its tests/factory,
 and run that file there as a test file with STANDARDS_BOTH_WAYS_CAPTURE naming this fixture's path and
 STANDARDS_BOTH_WAYS_COMMIT the full commit.
 """
@@ -36,9 +37,9 @@ from tests.factory.both_ways_standards import (
 from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F401 - store is a fixture
 from tests.factory.test_start_box import START
 
-BASE_COMMIT = "a30c72aec7e93df79838dee0c83705f88e348c87"
+BASE_COMMIT = "bde243d450430bd507d4fd5e83f77040a3e7930f"
 BASE = StandardsLaunches.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "standards_launches_a30c72aec.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "standards_launches_bde243d45.json").read_text(encoding="utf-8"),
 )
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW
 #: Each standard as the user saves it.
