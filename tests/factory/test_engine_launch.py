@@ -8,18 +8,22 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+import yaml
 
 from cowork.api.v1.endpoints import coding
 from cowork.coding import service as coding_service
 from cowork.coding.contracts import PermissionMode, SessionCreateRequest, SessionStatus
+from cowork.coding.engines import codex_skills
 from cowork.coding.engines.base import SteerOutcome
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
 from cowork.coding import service_turns, skill_runtime
 from cowork.coding.workspace import WorkspaceManager
 from cowork.common.settings import runtime_credential, user_settings
+from cowork.common.structured_logging import make_formatter
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import engine_launch, launches
@@ -39,7 +43,7 @@ from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction, writer_lock
 from cowork.models.project import Project
 from cowork.services.skills import SkillService
-from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check
+from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check, skill_switches  # noqa: F401 - the fixture
 from tests.factory.test_handoff_answers import _gate
 from tests.factory import test_start_box
 from tests.factory.test_start_box import START
@@ -520,6 +524,119 @@ async def test_an_engine_agent_resolves_its_skills_through_the_layers(api, body,
     assert "start-work" in engine.configs[0].factory_skill_names
 
 
+def _codex_lists(*, root: Path) -> set[str]:
+    """The skills a Codex ``skills/list`` finds under ``root``: a ``SKILL.md`` without both a ``name`` and a
+    ``description`` is skipped as invalid, as Codex documents."""
+    found = set()
+    for document in root.glob("*/SKILL.md"):
+        frontmatter = yaml.safe_load(document.read_text(encoding="utf-8").split("---\n")[1])
+        if isinstance(frontmatter.get("name"), str) and str(frontmatter.get("description") or "").strip():
+            found.add(frontmatter["name"])
+    return found
+
+
+async def test_an_engine_agents_thin_skill_without_a_description_is_listed_under_its_name(
+    api, body, local_engine, factory_home,
+):
+    """A thin override that leaves out the name and description takes the slug and the built-in's description, so
+    Codex lists it, rather than skipping it and hiding every other skill of the name."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    folder = SkillService(LOCAL_SCOPE).root / "start-work"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        '---\nmetadata:\n  cowork.builtin: "start-work"\n---\nFollow `replaced/built-in.md`, and say hello.\n',
+        encoding="utf-8",
+    )
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert response.status_code == 200, response.text
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    [root] = engine.configs[0].skill_roots
+    assert {"start-work", "findings-format"} <= _codex_lists(root=Path(root))
+    assert "say hello" in (Path(root) / "start-work" / "SKILL.md").read_text(encoding="utf-8")
+
+
+async def test_an_engine_agent_lists_only_its_bundle_though_a_winner_holds_a_nested_skill(
+    api, body, local_engine, factory_home, tmp_path,
+):
+    """A winner's folder travels whole, with a ``SKILL.md`` nested in it that claims no name. Codex discovers that
+    one too, so the task's skill policy hides it, and the agent lists its bundle alone, as Claude Code's plugin
+    does."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    folder = SkillService(LOCAL_SCOPE).root / "start-work"
+    (folder / "examples" / "lint-only").mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        '---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: "start-work"\n---\n'
+        "My way to start. See examples/lint-only.\n", encoding="utf-8",
+    )
+    (folder / "examples" / "lint-only" / "SKILL.md").write_text(
+        "---\nname: lint-only\ndescription: Lint only.\n---\nLint, then stop.\n", encoding="utf-8",
+    )
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert response.status_code == 200, response.text
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    config = engine.configs[0]
+    [root] = config.skill_roots
+    nested = Path(root) / "start-work" / "examples" / "lint-only" / "SKILL.md"
+    assert nested.is_file()
+    # The policy as the Codex engine builds it at its start (``CodexEngine``), over every SKILL.md it would list.
+    allowed = frozenset((Path(root) / slug / "SKILL.md").resolve() for slug in config.factory_skill_names)
+    (tmp_path / "codex").mkdir()
+    policy = codex_skills.NativeSkillPolicy(
+        tmp_path / "codex", tmp_path / "profile", tmp_path, allowed,
+        bundled_names=frozenset(config.factory_skill_names),
+    )
+    found = [
+        SimpleNamespace(name=yaml.safe_load(document.read_text(encoding="utf-8").split("---\n")[1])["name"],
+                        path=SimpleNamespace(root=str(document)))
+        for document in sorted(Path(root).rglob("SKILL.md"))
+    ]
+    codex = Mock()
+    codex.request.return_value = SimpleNamespace(data=[SimpleNamespace(skills=found)])
+    policy.refresh(codex)
+    assert policy.hidden == {nested}
+    assert {skill.name for skill in found if Path(skill.path.root) not in policy.hidden} == set(
+        config.factory_skill_names,
+    )
+
+
+async def test_an_engine_agent_bundles_the_operators_managed_skill(
+    api, body, local_engine, factory_home, managed_dir, skill_switches,
+):
+    """The operator's claiming skill wins over the user's own of the name, which the Skills library hides."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    for root, who in ((managed_dir.skills_dir, "operator"), (SkillService(LOCAL_SCOPE).root, "user")):
+        folder = root / "start-work"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f'---\nname: start-work\ndescription: The {who}\'s Start work.\nmetadata:\n  cowork.builtin: "start-work"\n'
+            f"---\nThe {who}'s way to start.\n", encoding="utf-8",
+        )
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        assert response.status_code == 200, response.text
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    [start_work] = [item for item in task.resolved_skills if item.name == "start-work"]
+    assert (start_work.origin, start_work.source_name) == ("team", "Managed")
+    snapshot = service.skill_runtime.snapshots / session_id
+    assert "The operator's way to start." in (snapshot / "start-work" / "SKILL.md").read_text(encoding="utf-8")
+    [entry] = [skill for skill in service.skill_runtime.factory_bundle(session_id).skills if skill.name == "start-work"]
+    assert (entry.layer, entry.replaced) == ("managed", ["built_in"])
+
+
 async def test_an_engine_agent_bundles_the_teams_claiming_skill_and_still_skips_its_others(
     api, body, local_engine, factory_home, tmp_path, monkeypatch,
 ):
@@ -530,7 +647,7 @@ async def test_an_engine_agent_bundles_the_teams_claiming_skill_and_still_skips_
     # The engine's Code store is the desktop's, where the go reads the team's sources.
     monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.skill_library.root.parent)
     repo = repository(tmp_path, "team-skills")
-    commit_start_work(repo, "The team's way, one.")
+    commit_start_work(repo, body="The team's way, one.")
     (repo / "skills" / "notes").mkdir()
     (repo / "skills" / "notes" / "SKILL.md").write_text(
         "---\nname: notes\ndescription: Notes.\n---\nTake notes.\n", encoding="utf-8",
@@ -558,12 +675,51 @@ async def test_an_engine_agent_bundles_the_teams_claiming_skill_and_still_skips_
     assert "start-work" in engine.configs[0].factory_skill_names
 
 
+@pytest.mark.parametrize("gone", ["clone", "record"])
+async def test_an_engine_agent_whose_team_source_is_gone_starts_with_the_built_in(
+    api, body, local_engine, factory_home, tmp_path, monkeypatch, caplog, gone,
+):
+    """The go leaves out a switched-on source whose clone or record is gone, and so does the task's preparation,
+    which also reads the Project's sources, so the agent starts with the next layer's skill and a warning rather
+    than failing its start."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.skill_library.root.parent)
+    repo = repository(tmp_path, "team-skills")
+    commit_start_work(repo, body="The team's way, one.")
+    source = service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), "Team standards")
+    service.skill_library.set_project_items(body["project_id"], source.id, [START_WORK])
+    if gone == "clone":
+        shutil.rmtree(service.skill_library.store.get(source.id).cache_path)
+    else:
+        service.skill_library.store.delete(source.id)
+    session_id = str(uuid4())
+    with caplog.at_level(logging.WARNING):
+        async with api as client:
+            receipt = await _start(client=client, body=body)
+            await _prepare(client=client, receipt=receipt, session_id=session_id)
+            response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+            assert response.status_code == 200, response.text
+            task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    [start_work] = [item for item in task.resolved_skills if item.name == "start-work"]
+    assert (start_work.origin, start_work.source_id) == ("built_in", None)
+    assert (service.skill_runtime.snapshots / session_id / "start-work" / "SKILL.md").read_bytes() == (
+        skill_runtime.BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md"
+    ).read_bytes()
+    [logged] = [record for record in caplog.records if record.name == skill_runtime.__name__
+                and getattr(record, "event", None) == "factory_team_source_unavailable"]
+    # The JSON log line keeps only the fields ``EVENT_FIELDS`` names, so the source id must be one of them.
+    line = json.loads(make_formatter().format(logged))
+    assert (line["source_id"], line["error_class"]) == (source.id, "WorkspaceError" if gone == "clone" else "KeyError")
+
+
 async def test_an_engine_agents_skill_that_cant_go_in_fails_its_start_and_reopens_the_go(
-    api, body, local_engine, factory_home, monkeypatch,
+    api, body, local_engine, factory_home, monkeypatch, caplog,
 ):
     """The engine resolves its bundle while it prepares the task, after the yes, so a skill of the user's that
     can't go in fails that start as any preparation failure does: the launch fails as ``spawn_failed``, the go's
-    card opens again, and neither the task nor its snapshot stays."""
+    card opens again, and neither the task nor its snapshot stays. The refusal logs the event the hosted go and
+    the relaunch log, which names the skill and its layer."""
     service, engine = local_engine
     (factory_home.home / "projects" / "alpha").mkdir(parents=True)
     folder = SkillService(LOCAL_SCOPE).root / "start-work"
@@ -588,16 +744,51 @@ async def test_an_engine_agents_skill_that_cant_go_in_fails_its_start_and_reopen
                 prepared.set()
 
         monkeypatch.setattr(service, "_prepare_and_start", observe_preparation)
-        started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
-        assert started.status_code == 200, started.text
-        assert await asyncio.to_thread(prepared.wait, 60), "The launch's preparation worker did not finish"
+        with caplog.at_level(logging.WARNING):
+            started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+            assert started.status_code == 200, started.text
+            assert await asyncio.to_thread(prepared.wait, 60), "The launch's preparation worker did not finish"
         opening = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+    [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_skill_unavailable"]
+    # The JSON log line keeps only the fields ``EVENT_FIELDS`` names, so the skill and its layer must be among them.
+    line = json.loads(make_formatter().format(logged))
+    assert (line["session_id"], line["skill"], line["layer"], line["error_class"]) == (
+        session_id, "start-work", "yours", "SnapshotTooLarge",
+    )
     assert opening["state"] == "open" and opening["session_id"] is None
     assert not service.list_sessions().items and not engine.configs
     assert not (service.skill_runtime.snapshots / session_id).exists()
     failed = [event for event in events_after(db_uri=factory_home.db_uri, after=0)
               if event.session_id == session_id and event.kind == "session.ended"]
     assert [event.data.get("reason") for event in failed] == ["spawn_failed"]
+
+
+async def test_an_engine_go_whose_catalog_of_team_sources_cant_be_read_refuses_and_starts_nothing(
+    api, body, local_engine, factory_home, tmp_path, monkeypatch, caplog,
+):
+    """The task's preparation reads the same catalog, so a yes would only fail the start after the go was used. The
+    go refuses before any write instead, with a code of its own, and the go's card stays answered for a click once
+    the catalog is fixed."""
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.skill_library.root.parent)
+    repo = repository(tmp_path, "team-skills")
+    commit_start_work(repo, body="The team's way, one.")
+    source = service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), "Team standards")
+    service.skill_library.set_project_items(body["project_id"], source.id, [START_WORK])
+    service.skill_library.store.path.write_text('{"schema_version": 2, "items": []}\n', encoding="utf-8")
+    session_id = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+        opening = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+    assert (response.status_code, response.json()) == (409, {"detail": "team_sources_unreadable"})
+    assert opening["session_id"] is None
+    assert not service.list_sessions().items and not engine.configs
+    assert not [event for event in events_after(db_uri=factory_home.db_uri, after=0) if event.session_id == session_id]
+    [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_team_sources_unreadable"]
+    assert logged.error_class == "ValueError"
 
 
 async def test_failed_launch_commit_cannot_run_unbound_and_same_go_can_retry(api, body, local_engine, factory_home, monkeypatch):

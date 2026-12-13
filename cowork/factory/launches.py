@@ -29,12 +29,24 @@ import sys
 import time
 from collections.abc import Collection
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, NamedTuple
+from urllib.parse import quote
 
+from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.coding.project_store import CodeProjectStore
-from cowork.coding.skill_layers import SkillLayers, SkillUnavailable, TeamLayerSource, bundle_plugin_skills, read_bundle
+from cowork.coding.skill_layers import (
+    EXHAUSTED_ERRNOS,
+    ManagedLayer,
+    SkillLayers,
+    SkillUnavailable,
+    TeamLayerSource,
+    bundle_plugin_skills,
+    log_skill_unavailable,
+    read_bundle,
+)
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.coding.workspace import WorkspaceError
@@ -44,6 +56,9 @@ from cowork.factory.ask_broker import finish_in_transaction, reopen_launch_ask, 
 from cowork.factory.ask_records import Proposal, proposal_of
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
+    ERROR_SKILL_HEADER,
+    ERROR_SKILL_LAYER_HEADER,
+    ERROR_SKILL_SOURCE_HEADER,
     GO_CHECK_BUDGET_SECONDS,
     HOSTED_HARNESSES,
     GoCheckAnswer,
@@ -104,6 +119,7 @@ from cowork.factory.write_path import read_transaction, write_transaction, write
 from cowork.managed import managed_folder
 from cowork.models.project import Project
 from cowork.services.project_repositories import ProjectRepositoryService
+from cowork.services.skill_user_settings import off_for_me
 from cowork.services.skills import SkillService
 
 logger = logging.getLogger(__name__)
@@ -111,14 +127,33 @@ logger = logging.getLogger(__name__)
 
 class GoRefused(Exception):
     """The go check's no. ``detail`` is the contract's ``GoRefusal``, or
-    another code for a request desktop main should never send."""
+    another code for a request desktop main should never send. ``headers``
+    go on the answer, as ``skill_refusal_headers`` for ``skill_unavailable``."""
 
     def __init__(
         self, *, status_code: int, detail: GoRefusal | Literal["session_launched", "work_item_not_found", "go_check_late"],
+        headers: dict[str, str] | None = None,
     ):
         self.status_code = status_code
         self.detail = detail
+        self.headers = headers
         super().__init__(detail)
+
+
+class TeamSourcesUnreadable(Exception):
+    """The catalog of team Git skill sources that Code's Skills Library keeps can't be read, so the team layer of a
+    Project that switches a source on can't be resolved. A go or a relaunch refuses with
+    ``team_sources_unreadable`` rather than leave the layer out, which would read as a Project with no team skill."""
+
+
+def skill_refusal_headers(*, error: SkillUnavailable) -> dict[str, str]:
+    """The headers of a 409 ``skill_unavailable`` that name the refused skill, its layer and, for a team skill, its
+    source, each percent-encoded as ``project_extra_folders.refusal_headers`` encodes a folder, because a header
+    carries only Latin-1."""
+    headers = {ERROR_SKILL_HEADER: quote(error.name, safe=""), ERROR_SKILL_LAYER_HEADER: quote(error.layer, safe="")}
+    if error.source_name is not None:
+        headers[ERROR_SKILL_SOURCE_HEADER] = quote(error.source_name, safe="")
+    return headers
 
 
 class LaunchNotFound(LookupError):
@@ -140,18 +175,21 @@ def launch_memory(*, db_uri: str, ask_id: str) -> str:
 
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
     """The layers above the built-in for an agent in the Cowork Project ``project_id``: the operator's managed
-    skills and, where the server serves one desktop user, that user's own skills in Cowork's Skills library, which a
-    skill's ``projects`` limits by the Project's name, as in chat, and the team's Git skill sources switched on for
-    the Project (``team_layer_sources``). Org mode reserves the packaged slugs, so no store of a user's joins there.
-    A Project this store doesn't hold has no name and no team sources, so a skill limited to Projects stays out."""
+    skills, less the ones the desktop user turned off for themselves, as chat leaves them out, and, where the server
+    serves one desktop user, that user's own skills in Cowork's Skills library, which a skill's ``projects`` limits
+    by the Project's name, as in chat, and the team's Git skill sources switched on for the Project
+    (``team_layer_sources``). Org mode reserves the packaged slugs, so no store of a user's joins there, and has no
+    one person whose switches apply. A Project this store doesn't hold has no name and no team sources, so a skill
+    limited to Projects stays out."""
     try:
         project: Project | None = local_project_in_transaction(session=session, project_id=project_id)
     except WorkItemProjectNotFound:
         project = None
     local = not tenant_scope_required()
     folder = managed_folder()
+    off = off_for_me(ScopedSession(session, LOCAL_SCOPE)) if local and folder is not None else frozenset()
     return SkillLayers(
-        managed=folder.skill_dirs() if folder is not None else {},
+        managed=ManagedLayer.read(root=folder.skills_dir, off=off) if folder is not None else None,
         own=SkillService(LOCAL_SCOPE) if local else None,
         project_name=project.name if project is not None else None,
         team=team_layer_sources(session=session, project=project) if local and project is not None else (),
@@ -159,9 +197,13 @@ def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
 
 
 def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayerSource, ...]:
-    """The team's Git skill sources switched on for ``project`` in the desktop Code store, each at the revision
-    its clone's working tree holds, which Apply moves and a fetch doesn't. A source whose record or clone is gone
-    is left out with a warning, so its skills fall to the built-in until the user reconnects it."""
+    """The team's Git skill sources switched on for ``project`` in the desktop Code store, each with the revision
+    its record applied. The clone's working tree holds whatever its HEAD names, which Apply moves before it records
+    the revision, so the team layer reads a source only while the two agree (``skill_layers``). A source whose
+    record or clone is gone is left out with a warning, so its skills fall to the built-in until the user
+    reconnects it. A catalog that can't be read or parsed, such as a truncated ``sources.json`` or one a newer
+    build wrote, raises ``TeamSourcesUnreadable``, logged as ``factory_team_sources_unreadable``, since leaving
+    every source out would answer no team skills for could-not-read. The server's own exhaustion stays its error."""
     bindings = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_project_for(project).skill_sources
     if not bindings:
         return ()
@@ -178,20 +220,20 @@ def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayer
                        "source_id": binding.source_id, "error_class": type(error).__name__},
             )
             continue
+        except (OSError, ValueError) as error:
+            if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+                raise
+            logger.warning(
+                "The catalog of team skill sources can't be read, so the Factory launch is refused",
+                extra={"event": "factory_team_sources_unreadable", "project_id": str(project.id),
+                       "error_class": type(error).__name__},
+            )
+            raise TeamSourcesUnreadable("The catalog of team skill sources can't be read") from error
         sources.append(TeamLayerSource(
             source_id=source.id, name=source.name, applied_revision=source.applied_revision, cache=cache,
             enabled_paths=frozenset(binding.enabled_paths),
         ))
     return tuple(sources)
-
-
-def log_skill_unavailable(*, error: SkillUnavailable, session_id: str) -> None:
-    """Name the skill a refused launch couldn't bundle, which the refusal's code alone doesn't."""
-    logger.warning(
-        "A Factory launch was refused: a skill above the built-in can't go in its bundle",
-        extra={"event": "factory_skill_unavailable", "session_id": session_id, "skill": error.name,
-               "layer": error.layer, "error_class": type(error.__cause__).__name__},
-    )
 
 
 def hosted_skill_runtime() -> SkillRuntimeResolver:
@@ -226,19 +268,52 @@ def launch_plugin_skills(
     )
 
 
+class RelaunchSkills(NamedTuple):
+    """A relaunch's plugin skills, and where they came from."""
+
+    skills: list[PluginSkill]
+    #: True when the snapshot held no bundle to read back, so the layers resolved afresh into a snapshot of the
+    #: relaunch's own, which a relaunch that rolls back removes.
+    resolved_afresh: bool
+
+
+def _launched_plugin_skills(*, snapshot: Path, session_id: str) -> list[PluginSkill] | None:
+    """The plugin skills ``snapshot``'s bundle holds. None when the snapshot holds no ``bundle.json``, as for a
+    session that launched before bundles, and when it holds one it can't read back, which only a change from
+    outside, such as a crash before the disk took the go's writes, leaves: a ``bundle.json`` that fails validation,
+    or a bundled skill whose ``SKILL.md`` is gone or isn't UTF-8, logged as ``factory_skill_bundle_unreadable``.
+    Any other read error raises."""
+    unreadable: Exception
+    try:
+        bundle = read_bundle(snapshot=snapshot)
+    except FileNotFoundError:
+        return None
+    except ValidationError as error:
+        unreadable = error
+    else:
+        try:
+            return bundle_plugin_skills(snapshot=snapshot, bundle=bundle)
+        except (FileNotFoundError, UnicodeDecodeError) as error:
+            unreadable = error
+    logger.warning(
+        "A relaunch's skill snapshot holds a bundle it can't read back, so its skills resolve again",
+        extra={"event": "factory_skill_bundle_unreadable", "session_id": session_id,
+               "error_class": type(unreadable).__name__},
+    )
+    return None
+
+
 def relaunch_plugin_skills(
     *, session: Session, session_id: str, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
-) -> list[PluginSkill]:
+) -> RelaunchSkills:
     """The plugin skills the agent launched with, from the session's snapshot, whatever changed in its layers since.
-    A session that launched before bundles has none, and resolves its layers now."""
-    snapshot = hosted_skill_runtime().snapshots / session_id
-    try:
-        bundle = read_bundle(snapshot)
-    except FileNotFoundError:
-        return launch_plugin_skills(
-            session=session, session_id=session_id, project_id=project_id, work_kind=work_kind, flow_agent=flow_agent,
-        )
-    return bundle_plugin_skills(snapshot=snapshot, bundle=bundle)
+    A session whose snapshot holds no bundle it can read back (``_launched_plugin_skills``) resolves its layers afresh."""
+    launched = _launched_plugin_skills(snapshot=hosted_skill_runtime().snapshots / session_id, session_id=session_id)
+    if launched is not None:
+        return RelaunchSkills(skills=launched, resolved_afresh=False)
+    return RelaunchSkills(skills=launch_plugin_skills(
+        session=session, session_id=session_id, project_id=project_id, work_kind=work_kind, flow_agent=flow_agent,
+    ), resolved_afresh=True)
 
 
 def reinstall_mcp_shim_if_missing() -> None:
@@ -594,7 +669,11 @@ def use_go_in_transaction(
         except SkillUnavailable as error:
             # Raised inside the write, so the go stays unused for a click once the skill is fixed.
             log_skill_unavailable(error=error, session_id=request.session_id)
-            raise GoRefused(status_code=409, detail="skill_unavailable") from error
+            raise GoRefused(
+                status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error),
+            ) from error
+        except TeamSourcesUnreadable as error:
+            raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
     return GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
@@ -669,10 +748,13 @@ def fail_launch(
     expected_opened_seq: int | None = None, harnesses: Collection[StartHarness] = HOSTED_HARNESSES,
 ) -> None:
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
-    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one.
+    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A Claude
+    Code launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
+    refuses (``relaunch._relaunch_in_transaction``).
 
     ``harnesses`` names the harnesses the caller launches: the launch-failed route's hosted tabs by default,
     and the Codex engine for ``engine_launch``. A launch of any other harness is not the caller's to end."""
+    snapshot_owned = False
     with write_transaction(db_uri=db_uri) as db:
         prior = db.get(FactoryLaunchCancellation, session_id)
         if prior is not None:
@@ -689,6 +771,9 @@ def fail_launch(
             process_recorded = db.get(FactoryHostedTab, session_id) or db.get(FactoryHostedExit, session_id)
             if launch is None or launch.harness not in harnesses or process_recorded is not None:
                 raise LaunchNotFound(session_id)
+            # Only a Claude Code go resolves a snapshot here (``use_go_in_transaction``); an engine agent's belongs
+            # to its Code task.
+            snapshot_owned = launch.harness == "claude_code"
             if go.handoff is not None:
                 from cowork.factory.handoffs import current_flow_session
 
@@ -732,3 +817,5 @@ def fail_launch(
             else:
                 reopen_launch_ask(session=db, row=go, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    if snapshot_owned:
+        hosted_skill_runtime().cleanup(session_id)

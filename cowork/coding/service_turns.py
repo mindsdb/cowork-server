@@ -31,6 +31,7 @@ from cowork.coding.engines.base import EngineCredentials, EngineInputReference, 
 from cowork.coding.project_activity import project_activity
 from cowork.coding.reasoning import ModelLevels
 from cowork.coding.session_factory import FactoryTaskWorkspace, PendingLocalSession
+from cowork.coding.skill_layers import SkillUnavailable, log_skill_unavailable
 from cowork.coding.turns import RunningTurn, fail_turn, mark_running
 from cowork.coding.workspace import WorkspaceError
 from cowork.factory.input_contracts import EngineSubmission
@@ -184,6 +185,9 @@ class CodingTurnOperations:
             if preparing is not None and preparing.interruption_requested:
                 return
             logger.warning("Coding task %s could not prepare its workspace", session_id, exc_info=True)
+            if pending.factory_workspace is not None and isinstance(exc, SkillUnavailable):
+                # The event the hosted go and the relaunch log for the same refusal.
+                log_skill_unavailable(error=exc, session_id=session_id)
             # Reopen the approved Factory ask before a terminal Code event can
             # end its launch. Workspace cleanup runs outside the Code lock.
             if pending.factory_workspace is not None and self._discard_unprepared_factory_start(

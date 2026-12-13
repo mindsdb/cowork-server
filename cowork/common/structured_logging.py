@@ -142,6 +142,16 @@ EVENT_FIELDS = frozenset(
         # A Factory ask whose stored deadline More time could not move
         # (cowork.factory.ask_routes.more_time).
         "ask_id",
+        # A Factory skill's slug and the layer it comes from: the one a launch
+        # refused (factory_skill_unavailable) and a linked folder in the
+        # Skills library that stays out (factory_skill_link_skipped), both in
+        # cowork.coding.skill_layers.
+        "skill",
+        "layer",
+        # A team Git skill source a Factory launch leaves out
+        # (factory_team_source_unavailable, in cowork.coding.skill_layers,
+        # cowork.coding.skill_runtime and cowork.factory.launches).
+        "source_id",
     ]
 )
 HEALTH_PATHS = frozenset(

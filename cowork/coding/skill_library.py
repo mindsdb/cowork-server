@@ -11,6 +11,7 @@ from cowork.coding.guidance_items import GuidanceItemSpec, discover_guidance_ite
 from cowork.coding.project_models import CodeProject
 from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.skill_models import (
+    SKILL_LIBRARY_FOLDER,
     ProjectSkillSource,
     SkillLibraryDocument,
     SkillLibraryItem,
@@ -24,10 +25,12 @@ from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.models.skill import Skill
 from cowork.services.skills import CodeSkillService
 
-#: The skill library's folder under a Code store's root.
-SKILL_LIBRARY_FOLDER = "skill-library"
 _MAX_DOCUMENT_BYTES = 512_000
 _MAX_DOCUMENT_FILES = 100
+#: A source's clone keeps its refs in git's files format, whatever the user's git sets as the default
+#: (``init.defaultRefFormat`` or this variable, which wins over it), so a Factory launch reads its HEAD from its files
+#: (``cowork.coding.skill_layers``). Git before 2.45 knows no other format and ignores the variable.
+CLONE_ENVIRONMENT = {"GIT_DEFAULT_REF_FORMAT": "files"}
 
 
 class SkillLibraryService:
@@ -155,6 +158,7 @@ class SkillLibraryService:
                 "--",
                 repository,
                 str(staging),
+                environment=CLONE_ENVIRONMENT,
             )
             revision = self._revision(staging, "HEAD")
             specs = discover_guidance_items(staging)

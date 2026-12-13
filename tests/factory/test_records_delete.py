@@ -1377,6 +1377,38 @@ def test_a_start_applies_a_quarantine_buckets_marker_on_the_buckets_own_store_an
     assert read_session_record(db_uri=linked.db_uri, session_id="build") is not None
 
 
+def test_another_stores_marker_removes_its_claude_code_agents_snapshots_from_its_own_code_root(
+    store, factory_work_item_project, coding_root,
+):
+    """A Claude Code agent's skills sit in its own store's Code root. An organization's ended agent keeps no
+    launch, and no process serves a quarantine bucket again, so its live agent never relaunches, and both lose
+    their snapshots there. The organization's live agent keeps its own, and the served store's folder, which
+    holds snapshots of the same ids, is left alone."""
+    org = _other_store(home=store.home / "orgs" / "org-a", app_chain=True)
+    bucket = _other_store(home=store.home / "orgs" / "_unresolved-x", app_chain=True)
+    _ended(store=org, project=factory_work_item_project, session_id="ended")
+    for other, session_id in ((org, "live"), (bucket, "bucket-live")):
+        launch_without_item(store=other, project=factory_work_item_project, session_id=session_id, work_item_id=None,
+                            harness="claude_code", at=_at(0))
+    snapshots = {
+        (root, session_id): root / "skill-library" / "snapshots" / session_id / "start-work" / "SKILL.md"
+        for root in (org.home / "coding", bucket.home / "coding", coding_root)
+        for session_id in ("ended", "live", "bucket-live")
+    }
+    for document in snapshots.values():
+        document.parent.mkdir(parents=True)
+        document.write_text("The agent's skill.\n", encoding="utf-8")
+    for other in (org, bucket):
+        _marker(other).write_text(_asked_now())
+    dispose_engines()
+
+    apply_pending_records_delete_at_start(db_uri=store.db_uri)
+
+    gone = {(org.home / "coding", "ended"), (bucket.home / "coding", "bucket-live")}
+    assert {key for key, document in snapshots.items() if not document.exists()} == gone
+    assert not _marker(org).exists() and not _marker(bucket).exists()
+
+
 def _one_revision_behind(*, store: FactoryHome, lineage: str) -> None:
     """Take the store's ``lineage``, the app's chain or the factory's, back by its head revision, as an earlier
     build left a store that a later build added a revision to. A head that joins two lines changes no table, so

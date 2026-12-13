@@ -50,13 +50,13 @@ timeout never follows a committed launch.
 import logging
 import time
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
-from cowork.coding.skill_layers import SkillUnavailable
+from cowork.coding.skill_layers import SkillUnavailable, log_skill_unavailable
 from cowork.factory import branch_worktrees, handoffs
 from cowork.factory.ask_broker import (
     RELAUNCH_WITHDRAW_REASON, finish_in_transaction, get_ask_broker, withdraw_for_session_event,
@@ -87,7 +87,8 @@ from cowork.factory.go_records import GoPick
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.launches import (
-    log_skill_unavailable, reinstall_mcp_shim_if_missing, relaunch_plugin_skills, unique_launch_name,
+    TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
+    skill_refusal_headers, unique_launch_name,
 )
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
@@ -136,12 +137,17 @@ _MODEL_CHANGE_SOURCES = ("hook", "window")
 class RelaunchRefused(Exception):
     """The relaunch's no, having written nothing. ``detail`` is the contract's
     ``RelaunchRefusal``, or ``relaunch_late`` when the write ran past the go
-    check's budget."""
+    check's budget. ``headers`` go on the answer, as the go check's
+    ``skill_refusal_headers`` for ``skill_unavailable``."""
 
-    def __init__(self, *, status_code: int, detail: RelaunchRefusal | Literal["relaunch_late"]) -> None:
+    def __init__(
+        self, *, status_code: int, detail: RelaunchRefusal | Literal["relaunch_late"],
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.headers = headers
 
 
 class StaleRelaunch(LaunchSequenceError):
@@ -413,11 +419,20 @@ def _withdraw_ended_recovery(*, session: Session, launch: FactoryEventRow) -> li
     return withdrawn
 
 
+class _Relaunched(NamedTuple):
+    """The relaunch's write: its answer, the asks it withdrew, and whether it resolved the agent's skills into a
+    snapshot of its own (``launches.RelaunchSkills``)."""
+
+    answer: RelaunchAnswer
+    withdrawn: list[str]
+    resolved_skills: bool
+
+
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
     memory_md: str, extra_folders: list[str],
-) -> tuple[RelaunchAnswer, list[str]]:
-    """The relaunch's write, and the asks it withdrew."""
+) -> _Relaunched:
+    """The relaunch's write."""
     launch, active = _owned_newest_launch(
         session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
     )
@@ -456,6 +471,7 @@ def _relaunch_in_transaction(
                          and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan))
     pick = projection.pick
     name = projection.name
+    resolved_skills = False
     if item is not None and launch_name_held_in_transaction(
         session=session, user_id=launch.user_id, project_id=launch.project_id, name=name, session_id=session_id,
     ):
@@ -513,14 +529,19 @@ def _relaunch_in_transaction(
         assert tab.harness_session_id is not None
         try:
             # The files the agent launched with, though its skills changed since.
-            plugin_skills = relaunch_plugin_skills(
+            skills = relaunch_plugin_skills(
                 session=session, session_id=session_id, project_id=launch.project_id,
                 work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
             )
         except SkillUnavailable as error:
             # Raised inside the write, so the relaunch records nothing.
             log_skill_unavailable(error=error, session_id=session_id)
-            raise RelaunchRefused(status_code=409, detail="skill_unavailable") from error
+            raise RelaunchRefused(
+                status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error),
+            ) from error
+        except TeamSourcesUnreadable as error:
+            raise RelaunchRefused(status_code=409, detail="team_sources_unreadable") from error
+        resolved_skills = skills.resolved_afresh
         answer = ClaudeRelaunchAnswer(
             **common, harness="claude_code", harness_session_id=tab.harness_session_id,
             effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
@@ -530,9 +551,9 @@ def _relaunch_in_transaction(
             )),
             permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
-            plugin_skills=plugin_skills,
+            plugin_skills=skills.skills,
         )
-    return answer, withdrawn
+    return _Relaunched(answer=answer, withdrawn=withdrawn, resolved_skills=resolved_skills)
 
 
 def relaunch(
@@ -549,6 +570,9 @@ def relaunch(
     the tab's own folders, and one that fails its check raises
     ``ExtraFolderUnavailable`` before any write. A write that ends past
     ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503, as the go check's.
+    A write that rolls back after it resolved the agent's skills afresh removes
+    that snapshot, as the go check's does, so the next relaunch resolves them
+    again rather than read back files no launch ran with.
     """
     started = time.monotonic()
     with read_transaction(db_uri=db_uri) as db:
@@ -566,16 +590,24 @@ def relaunch(
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
     memory_md = FactoryLaunchMemory().compose(project_path=project_path)
     extra_folders = launch_extra_folders(db_uri=db_uri, project_id=launch.project_id, besides=own_folders)
-    with writer_lock(db_uri=db_uri):
-        with write_transaction(db_uri=db_uri) as db:
-            answer, withdrawn = _relaunch_in_transaction(
-                session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                memory_md=memory_md, extra_folders=extra_folders,
-            )
-            # Raised inside the write, so it rolls back.
-            if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
-                raise RelaunchRefused(status_code=503, detail="relaunch_late")
+    relaunched: _Relaunched | None = None
+    try:
+        with writer_lock(db_uri=db_uri):
+            with write_transaction(db_uri=db_uri) as db:
+                relaunched = _relaunch_in_transaction(
+                    session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
+                    memory_md=memory_md, extra_folders=extra_folders,
+                )
+                # Raised inside the write, so it rolls back.
+                if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
+                    raise RelaunchRefused(status_code=503, detail="relaunch_late")
+    except BaseException:
+        # The write rolled back, so no launch holds a snapshot it resolved; one it read back stays the agent's.
+        if relaunched is not None and relaunched.resolved_skills:
+            hosted_skill_runtime().cleanup(session_id)
+        raise
+    assert relaunched is not None
     notifier_for(db_uri=db_uri).publish()
-    if withdrawn:
-        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=withdrawn)
-    return answer
+    if relaunched.withdrawn:
+        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=relaunched.withdrawn)
+    return relaunched.answer
