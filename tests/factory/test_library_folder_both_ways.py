@@ -3,7 +3,7 @@
 The refusals and the walk's filters decide for the person, so this table
 builds realistic folders in ``tmp_path`` and runs each one through the real
 routes: PATCH library-folder and POST its listing with the window's proof,
-POST and DELETE on the Library's pages, and the Trash's purge. Each row that
+POST and DELETE on the Library's pages, and Delete of an archived page. Each row that
 must be refused sits beside a row that must be taken, and each entry the walk
 must skip sits beside one it must list. One run counts the wrong refusals and
 the missed ones together, and the bar is zero of each.
@@ -11,7 +11,7 @@ the missed ones together, and the bar is zero of each.
 Each row records what the code did as the ``outcome`` property, which
 ``--junitxml`` keeps, so a table of the rows reads its outcomes from a run.
 A build without the library-folder routes answers 404 to them, so only the
-purge rows compare with one: its purge deletes a page's file, and this code
+delete rows compare with one: its Delete removes a page's file, and this code
 keeps the file of a page listed from the person's folder byte for byte.
 
 A row named "scaled" monkeypatches its limit small. It keeps the same
@@ -26,7 +26,6 @@ import sys
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 from uuid import UUID, uuid4
@@ -42,7 +41,7 @@ from cowork.common.paths import rejoined_path
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import library_folder, library_purge
+from cowork.factory import library_folder
 from cowork.factory.contract import (
     FACTORY_LIBRARY_PAGES_PATH,
     LIBRARY_FOLDER_FILE_LIMIT,
@@ -51,7 +50,7 @@ from cowork.factory.contract import (
     LibraryFolderRefusal,
     WorktreesFolderRefusal,
 )
-from cowork.factory.library_contracts import TRASH_RETENTION, path_key
+from cowork.factory.library_contracts import path_key
 from cowork.factory.library_folder import LibraryFolderRefused
 from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH, MemoryFolderRefusal
 from cowork.managed import ManagedFolder
@@ -88,7 +87,7 @@ Outcome = LibraryFolderRefusal | WorktreesFolderRefusal | MemoryFolderRefusal | 
     "over_limit",
     # An entry the walk listed as a page, skipped, or left as the project's own page.
     "list", "skip", "own",
-    # A purge that kept the page's file, or removed it.
+    # A delete that kept the page's file, or removed it.
     "keep", "remove",
     # A watcher that watches every page folder, or stopped exactly the one past its limit.
     "watched", "stop_one_folder", "stop_more",
@@ -102,7 +101,7 @@ NOTES = {
     "areas/eng/2026/Q4 review/Login flake.md": b"# Login flake\n\nRetry the token refresh.\n",
     "people/Sam.md": b"# Sam\n\n1:1 notes.\n",
 }
-#: The note a team committed, in the same bytes as the base fixture's purge row.
+#: The note a team committed, in the same bytes as the base's delete row.
 COMMITTED = b"# Q4 planning\n\nWhat the team committed to.\n"
 #: The entry limit the "scaled" rows run.
 SCALED_ENTRY_LIMIT = 50
@@ -1056,25 +1055,25 @@ def _deep(parts: int) -> str:
     return "/".join([*(f"d{index}" for index in range(parts - 1)), "deep.md"])
 
 
-# --- The purge ---------------------------------------------------------------
+# --- The delete ---------------------------------------------------------------
 
 
 def _fingerprint(file: Path) -> tuple[str, int, int] | None:
-    """What a purge that removed, rewrote or replaced the file changes: its bytes' sha256, its inode and its mtime."""
+    """What a delete that removed, rewrote or replaced the file changes: its bytes' sha256, its inode and its mtime."""
     if not file.exists():
         return None
     info = os.lstat(file)
     return hashlib.sha256(file.read_bytes()).hexdigest(), info.st_ino, info.st_mtime_ns
 
 
-def _trash_and_purge(scene: Scene, *, page_id: str) -> None:
-    """Delete the page to the Trash through the route, then run the purge past ``TRASH_RETENTION``."""
+def _archive_and_delete(scene: Scene, *, page_id: str) -> None:
+    """Archive the page through the route, then delete it for good through the route, as the window does."""
     assert scene.api.delete(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").status_code == 204
-    later = datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)
-    assert library_purge.purge_trash(db_uri=scene.store.db_uri, now=later) == 1
+    deleted = scene.api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/delete")
+    assert deleted.status_code == 204, deleted.text
 
 
-def _purged(file: Path, before: tuple[str, int, int] | None, *, look: Callable[[], int] | None = None) -> Seen:
+def _after_the_delete(file: Path, before: tuple[str, int, int] | None, *, look: Callable[[], int] | None = None) -> Seen:
     after = _fingerprint(file)
     if after is None:
         return Seen("remove", got=before is not None, want=True)
@@ -1082,16 +1081,16 @@ def _purged(file: Path, before: tuple[str, int, int] | None, *, look: Callable[[
     return Seen("keep", got=(after, relisted), want=(before, 0))
 
 
-def _purge_a_listed_committed_note(scene: Scene) -> Seen:
+def _delete_a_listed_committed_note(scene: Scene) -> Seen:
     file = _put(folder=scene.notes, path="planning/Q4 planning.md", body=COMMITTED)
     assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
     page = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)["planning/Q4 planning.md"]
     before = _fingerprint(file)
-    _trash_and_purge(scene, page_id=page.page_id)
-    return _purged(file, before, look=lambda: _look(scene.api, project_id=scene.project_id).json()["listed"])
+    _archive_and_delete(scene, page_id=page.page_id)
+    return _after_the_delete(file, before, look=lambda: _look(scene.api, project_id=scene.project_id).json()["listed"])
 
 
-def _purge_a_listed_note_edited_in_cowork(scene: Scene) -> Seen:
+def _delete_a_listed_note_edited_in_cowork(scene: Scene) -> Seen:
     assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
     page = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)["people/Sam.md"]
     saved = scene.api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}/versions", json={
@@ -1102,26 +1101,26 @@ def _purge_a_listed_note_edited_in_cowork(scene: Scene) -> Seen:
     file = scene.notes / "people" / "Sam.md"
     assert file.read_bytes() == b"# Sam\n\n1:1 notes.\n\nEdited in Cowork.\n"
     before = _fingerprint(file)
-    _trash_and_purge(scene, page_id=page.page_id)
-    return _purged(file, before)
+    _archive_and_delete(scene, page_id=page.page_id)
+    return _after_the_delete(file, before)
 
 
-def _purge_a_cowork_page_in_the_store(scene: Scene) -> Seen:
+def _delete_a_cowork_page_in_the_store(scene: Scene) -> Seen:
     beta = _add_project(db_uri=scene.store.db_uri, name="beta", path=scene.store.home / "projects" / "beta")
     page_id, _ = _source_page(scene, project_id=beta, title="Vendor call", markdown="# Vendor call\n")
     file = _store_file(factory_home=scene.store, project_id=beta, page_id=page_id)
     before = _fingerprint(file)
-    _trash_and_purge(scene, page_id=page_id)
-    return _purged(file, before)
+    _archive_and_delete(scene, page_id=page_id)
+    return _after_the_delete(file, before)
 
 
-def _purge_a_cowork_page_in_the_persons_folder(scene: Scene) -> Seen:
+def _delete_a_cowork_page_in_the_persons_folder(scene: Scene) -> Seen:
     assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
     page_id, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
     file = scene.notes / path
     before = _fingerprint(file)
-    _trash_and_purge(scene, page_id=page_id)
-    return _purged(file, before)
+    _archive_and_delete(scene, page_id=page_id)
+    return _after_the_delete(file, before)
 
 
 # --- The watcher's per-folder limit ------------------------------------------
@@ -1390,11 +1389,11 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("walk-the-persons-own-findings-folder", "list", _file("Findings/my notes.md")), ()),
     (Row("walk-another-projects-page-file-copied-in", "list", _walked(_another_projects_page_file_copied_in)), ()),
     (Row("walk-this-projects-page-file-already-there", "own", _walked(_this_projects_page_file_already_there)), ()),
-    # The purge: the person's file beside a file Cowork wrote.
-    (Row("purge-a-listed-committed-note", "keep", _purge_a_listed_committed_note), ()),
-    (Row("purge-a-listed-note-edited-in-cowork", "keep", _purge_a_listed_note_edited_in_cowork), ()),
-    (Row("purge-a-cowork-page-in-the-store", "remove", _purge_a_cowork_page_in_the_store), ()),
-    (Row("purge-a-cowork-page-in-the-persons-folder", "remove", _purge_a_cowork_page_in_the_persons_folder), ()),
+    # The delete: the person's file beside a file Cowork wrote.
+    (Row("delete-a-listed-committed-note", "keep", _delete_a_listed_committed_note), ()),
+    (Row("delete-a-listed-note-edited-in-cowork", "keep", _delete_a_listed_note_edited_in_cowork), ()),
+    (Row("delete-a-cowork-page-in-the-store", "remove", _delete_a_cowork_page_in_the_store), ()),
+    (Row("delete-a-cowork-page-in-the-persons-folder", "remove", _delete_a_cowork_page_in_the_persons_folder), ()),
     # The watcher's per-folder limit, four levels down.
     (Row("watch-a-deep-folder-at-the-entry-limit", "watched", _watched(entries=LIBRARY_WATCH_ENTRY_LIMIT)), ()),
     (Row("watch-a-deep-folder-past-the-entry-limit", "stop_one_folder",

@@ -97,7 +97,7 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
                                  headers=BEARER)
         assert empty.json() == {
             "project_id": factory_work_item_project, "name": "coord-alpha", "coordinator": None, "replies": [],
-            "started": [],
+            "started": [], "lifecycle": None,
         }
         posted, replay = await asyncio.gather(*[
             client.post(FACTORY_COORDINATOR_PATH, headers=START, json=body) for _ in range(2)
@@ -148,7 +148,12 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
         before = _kinds(factory_home)
         second = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
         assert (second.status_code, second.json()) == (409, {"reason": "coordinator_running"})
-        assert _kinds(factory_home) == before
+        assert _kinds(factory_home) == [*before, "ask.opened", "ask.opened", "ask.withdrawn"]
+        stale_card = (await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": factory_work_item_project},
+                                       headers=BEARER)).json()["lifecycle"]
+        assert (stale_card["kind"], stale_card["stage"], stale_card["session_id"]) == (
+            "coordinator_replace", "offer", session_id,
+        )
 
         _end(factory_home, project_id=factory_work_item_project, session_id=session_id)
         assert (await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": factory_work_item_project},
@@ -227,9 +232,13 @@ async def test_a_second_go_recorded_before_the_first_launch_is_refused(api, fact
             (await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))).json()
             for _ in range(2)
         ]
-        assert (await check(client, session_id=str(uuid4()), ask_id=first["proposal_ask_id"])).status_code == 200
+        incumbent = str(uuid4())
+        assert (await check(client, session_id=incumbent, ask_id=first["proposal_ask_id"])).status_code == 200
         refused = await check(client, session_id=str(uuid4()), ask_id=second["proposal_ask_id"])
         assert (refused.status_code, refused.json()["detail"]) == (409, "coordinator_running")
+        panel = await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": factory_work_item_project}, headers=BEARER)
+        card = panel.json()["lifecycle"]
+        assert (card["kind"], card["session_id"], card["stage"]) == ("coordinator_replace", incumbent, "offer")
     assert _kinds(factory_home).count("session.launching") == 1
 
 

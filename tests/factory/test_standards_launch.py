@@ -28,7 +28,7 @@ from tests.factory.test_launch_go import (  # noqa: F401
 )
 from tests.factory.test_library_folder import _add_project, _set_folder
 from tests.factory.test_library_memory_folder import other_store  # noqa: F401  (a fixture)
-from tests.factory.test_standards import TEXTS, _expected, _headings, _save_all
+from tests.factory.test_standards import TEXTS, _expected, _fit_kind, _headings, _save_all
 from tests.factory.test_standards_memory_folder import below_a_link_loop, link_loops_raise, posix_paths
 from tests.factory.test_start_box import api, body  # noqa: F401
 from tests.factory.test_writer_relaunch import _build, _exit, _relaunch, repository  # noqa: F401
@@ -135,6 +135,7 @@ async def test_a_build_that_comes_back_after_cowork_quits_still_holds_its_coding
 async def test_the_engine_instructions_read_the_sessions_launch_once(store, monkeypatch):
     """The frame and the standards both follow the session's launch, and one read gives both."""
     _save_all(store.db_uri)
+    _fit_kind(store, "build")
     store_go_directly(store, pick=ENGINE_PICK, go_by="click")
     session_id = _session()
     _engine_go(store, session_id=session_id)
@@ -234,6 +235,7 @@ async def test_a_go_leaves_claude_code_its_own_folder_once_the_stored_one_fails_
 ])
 async def test_only_a_claude_code_go_answers_the_memory_folder(store, harness, folder):
     _choose_folders(store)
+    _fit_kind(store, "build")
     store_go_directly(store, pick=PICKS[harness].model_copy(update={"flow_agent": "build"}), go_by="click")
     if harness == "codex_engine":
         answer = _engine_go(store, session_id=_session()).model_dump(mode="json")
@@ -286,6 +288,7 @@ async def test_a_hosted_tabs_go_answers_every_library_folder_saved_on_this_deskt
     tab runs with the login shell's, which can move them. So the go answers every saved Library folder, this store's
     and every other store's, for desktop main to compare with the tab's own config folders."""
     folders = _library_folders_on_this_desktop(store, other_store, tmp_path)
+    _fit_kind(store, "build")
     store_go_directly(store, pick=PICKS[harness].model_copy(update={"flow_agent": "build"}), go_by="click")
     async with _client() as client:
         response = await (check(client, session_id=_session()) if harness == "claude_code"

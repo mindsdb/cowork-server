@@ -1,4 +1,4 @@
-"""Serve the image files a Library page's Markdown names, read-only.
+"""Serve the image files a Library page's Markdown names, and store the images the user pastes into a page.
 
 A page names an image by a path relative to its project's Library folder,
 the same coordinates as the page row's own ``path``: the project's own
@@ -8,19 +8,32 @@ only the page row and the project's folder row, never the page's file, so it
 starts no outside-change check and writes nothing. The file is read through
 the pinned no-follow walk the artifact drafts use, and it is served only as
 the image type its own bytes say it is.
+
+A pasted image is stored in the project's Library folder under ``images/``,
+by the same folder lookup the read uses, so a page links it by a path
+relative to its own folder. The sidecar names the file: a uuid4 hex plus the
+extension of the type its bytes show, as a comment image is named.
 """
 
+import contextlib
 import errno
 import os
+import posixpath
 import re
+import uuid
 from typing import Literal
 
 from pydantic import BaseModel
 
+from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_fsync, dir_open, dir_unlink
+from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from cowork.factory.library import (
     LibraryError,
     _page_folder,
+    _refuse_without_room,
+    _store_folder,
     library_roots,
+    store_library_folder,
     owned_page,
 )
 from cowork.factory.write_path import read_transaction
@@ -30,12 +43,17 @@ from cowork.services.artifact_files import (
     read_artifact_file_entry,
     split_relative_path,
 )
+from cowork.services.comment_images import _EXTENSIONS as IMAGE_EXTENSIONS
 from cowork.services.comment_images import IMAGE_RESPONSE_HEADERS, sniff_image_type
 
-#: The largest image file a page may name. This limit lives here and not in
-#: ``contract.py``, whose Library limits the desktop mirrors: the desktop never
-#: reads this one and acts only on the 413 answer.
-LIBRARY_MAX_FILE_BYTES = 10 * 1024 * 1024
+#: The folder of a project's Library folder that holds the images the user pastes.
+PASTED_IMAGES_DIRNAME = "images"
+
+#: The errors a paste's walk or write fails with when the sidecar may not
+#: change a folder on the way to ``images/``: a mode that refuses the write
+#: (EACCES), a lock flag such as Finder's Locked (EPERM), and a read-only
+#: volume (EROFS).
+_CANNOT_WRITE_FOLDER = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 
 #: The headers a page image answers with. A page's image can change in place
 #: under the same path, so no copy is kept.
@@ -170,7 +188,7 @@ def read_page_image(
 ) -> PageImage:
     """The image file at *path* in the project Library folder of the owner's listed page.
 
-    Raises ``LibraryError("not_found")`` for an unknown, trashed or another
+    Raises ``LibraryError("not_found")`` for an unknown, archived or another
     owner's page, for a path that isn't plain names, names a hidden part,
     names a ``.md`` file or holds a character a Windows volume refuses in a
     name (``<>"|?*`` or a control character), for anything the pinned walk
@@ -236,3 +254,108 @@ def read_page_image(
     if media_type is None:
         raise LibraryError("not_found")
     return PageImage(data=data, media_type=media_type)
+
+
+class PastedImage(BaseModel):
+    """A pasted image as stored: its path in the project's Library folder,
+    the link the page writes, relative to the page's own folder, its size and
+    the type its bytes show."""
+
+    path: str
+    link: str
+    size: int
+    media_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+
+def _write_new_image(*, folder: PinnedDir, name: str, data: bytes) -> None:
+    """Write *data* to a new file at *name* in *folder*, refusing one that exists.
+
+    The name is a fresh uuid4 that no page links until the paste answers, so
+    the file may show at its name while it is written, and the write needs no
+    hard link or exclusive rename, which exFAT and FAT32 lack. ``O_EXCL |
+    O_NOFOLLOW`` refuses any existing entry, a link included, and a failed
+    write removes the file.
+    """
+    fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            dir_unlink(folder, name)
+        raise
+    # A folder the volume can't sync loses only the new name's durability.
+    with contextlib.suppress(OSError):
+        dir_fsync(folder)
+
+
+def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: bytes) -> PastedImage:
+    """Store *data* under ``images/`` in the project Library folder of the owner's listed page.
+
+    The file's name comes from the sidecar alone, never from the request, so
+    every write lands in ``images/`` and no name overwrites another. Raises
+    ``LibraryError("too_large", max_bytes=...)`` past
+    ``LIBRARY_MAX_FILE_BYTES``, ``LibraryError("unsupported_image")`` for
+    bytes that are no PNG, JPEG, GIF or WebP, ``LibraryError("not_found")``
+    for an unknown, archived or another owner's page, and
+    ``LibraryError("disk_full")`` when the disk has no room. On the way to
+    ``images/``, a link in place of the Library folder, the project's folder
+    or ``images/`` raises ``LibraryError("images_folder_link")``, and a file,
+    FIFO or socket in place of one raises
+    ``LibraryError("images_folder_not_a_folder")``. A folder the sidecar may
+    not write, or a read-only volume, raises
+    ``LibraryError("images_folder_read_only")``. Each refusal writes nothing.
+    The image is not a page version: the page's next save keeps the link the
+    window inserts.
+    """
+    if len(data) > LIBRARY_MAX_FILE_BYTES:
+        raise LibraryError("too_large", max_bytes=LIBRARY_MAX_FILE_BYTES)
+    media_type = sniff_image_type(data)
+    if media_type is None:
+        raise LibraryError("unsupported_image")
+    with read_transaction(db_uri=db_uri) as session:
+        page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        project_id = page.project_id
+        page_path = page.path
+    name = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[media_type]}"
+    path = f"{PASTED_IMAGES_DIRNAME}/{name}"
+    # Both paths are rooted, so ``relpath`` never reads the working folder.
+    link = posixpath.relpath(f"/{path}", start=f"/{posixpath.dirname(page_path)}")
+    images = _store_folder(store=store_library_folder(db_uri=db_uri), project_id=project_id).below(
+        PASTED_IMAGES_DIRNAME,
+    )
+    # The room check reads the deepest folder that already exists on the way
+    # to ``images/``, before the walk creates any, so a disk without room
+    # leaves no empty folder behind. It descends as the walk does: it follows
+    # links above the Library folder and stops at a link or a Windows
+    # junction from the Library folder down, which the walk then refuses as
+    # ``images_folder_link``, so it never reads the disk a link leads to.
+    nearest = images.base
+    for part in images.names:
+        step = nearest / part
+        if os.path.islink(step) or os.path.isjunction(step) or not os.path.isdir(step):
+            break
+        nearest = step
+    while nearest != nearest.parent and not os.path.isdir(nearest):
+        nearest = nearest.parent
+    try:
+        _refuse_without_room(folder=nearest, needed=len(data))
+        with _page_folder(folder=images, create=True) as folder:
+            _write_new_image(folder=folder, name=name, data=data)
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            raise LibraryError("disk_full") from error
+        # The walk opens each folder without following a link, and a link
+        # there fails with ELOOP.
+        if error.errno == errno.ELOOP:
+            raise LibraryError("images_folder_link") from None
+        # A file, FIFO or socket stands where the walk needs a folder.
+        if error.errno == errno.ENOTDIR:
+            raise LibraryError("images_folder_not_a_folder") from None
+        # The sidecar may not create a folder or a file on the way.
+        if error.errno in _CANNOT_WRITE_FOLDER:
+            raise LibraryError("images_folder_read_only") from None
+        raise
+    return PastedImage(path=path, link=link, size=len(data), media_type=media_type)

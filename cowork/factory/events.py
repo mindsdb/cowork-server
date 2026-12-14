@@ -41,6 +41,7 @@ from cowork.factory.contract import LaunchMode as LaunchMode
 from cowork.factory.contract import RelaunchIntent, StopHow
 from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
+from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkKind
 
@@ -77,6 +78,10 @@ PrefillSource = Literal["kind_of_work_table", "project_default", "user_default",
 
 #: What opened a conversation: the session's start, or a ``/clear``, ``/resume`` or fork.
 ConversationOpener = Literal["startup", "clear", "resume", "fork"]
+
+#: What a memory proposal rests on: a quote the user typed, a lesson Anton
+#: learned, or, for a repository fact, a command the agent ran.
+MemoryOrigin = Literal["quoted", "learned_by_anton", "command"]
 
 #: A harness's permission mode name, such as Claude Code's ``acceptEdits`` or
 #: Code mode's ``read_only``: a letter, then up to 39 more letters, underscores
@@ -146,6 +151,8 @@ class SessionLaunchingData(EventData):
     redo_of: str | None = None
     #: The session this one continues from its resume card.
     continues: str | None = None
+    #: The previous coordinator's immutable session ID on a user-approved replacement launch.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
     #: (``cowork``) or left it out because the user already exports telemetry
     #: (``user_exporter``). The choice only, never a variable's value or an
@@ -261,6 +268,9 @@ ENGINE_INTERRUPTION_REASONS = ("interrupt", "interrupted")
 #: The harnesses whose own stream reports their turns, by that stream's event
 #: source. Their turn ends name a Stop, a failure and an interruption apart.
 STREAM_SOURCES: Mapping[str, EventSource] = MappingProxyType({"codex_engine": "engine", "anton": "anton_stream"})
+#: The source of the events each harness that proposes memory writes for its
+#: own turns and tool calls: Claude Code's hooks and the Codex engine's stream.
+NATIVE_SOURCES: Mapping[str, EventSource] = MappingProxyType({"claude_code": "hook", "codex_engine": "engine"})
 
 
 class TurnEndedData(EventData):
@@ -336,7 +346,8 @@ class ToolUsedData(EventData):
     after_process_exit: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The hook reported a tool from an earlier conversation after a clear, resume, or fork.
     after_conversation_end: bool = Field(default=False, exclude_if=lambda value: not value)
-    #: The reported prompt no longer owns the current turn.
+    #: The reported prompt no longer owns the current turn, or a Codex engine
+    #: item finished after the turn it names ended.
     after_turn_end: bool = Field(default=False, exclude_if=lambda value: not value)
     #: A subagent's or a teammate's tool step, whose hook names its agent. It
     #: folds no queued prompt into the writer's turn (``tray_turns``).
@@ -347,9 +358,33 @@ class ToolUsedData(EventData):
     input: Any = None
     #: The tool's output; the append keeps its first 8 KiB.
     output: str | None = None
+    #: A Codex engine command's exit code, when the engine reported one.
+    exit_code: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The folder the call ran in, as the harness reports it: the Codex
+    #: engine command's ``cwd``, or the ``cwd`` of Claude Code's hook input.
+    cwd: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A Claude Code Bash call that went on in the background: run that way, or
+    #: moved there while it ran. Its output is not the finished command's.
+    background: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: A Claude Code Bash call whose response says it was interrupted before it finished.
+    interrupted: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: A Claude Code Bash call that exited 1 where Claude Code reads exit 1 as
+    #: no error, as for test, [, grep, diff and git diff: it reports the call
+    #: as a success whose response carries ``returnCodeInterpretation``.
+    nonzero_exit: bool = Field(default=False, exclude_if=lambda value: not value)
     #: An Anton ``ask_user`` call the person answered by typing: the typed
     #: answer's length in characters. The answer's text is never stored.
     answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+
+
+def ran_late(data: ToolUsedData) -> bool:
+    """Whether a hook reported the call after its process exited, its conversation ended or its turn ended, or a
+    Codex engine command finished after its turn ended.
+
+    The Agents row (``session_state.reduce_session``), the measurement clock (``measurement_timing.observe_event``)
+    and a fact's cited run (``repository_facts``) each ask this helper, so a new late flag belongs here alone.
+    """
+    return data.after_process_exit or data.after_conversation_end or data.after_turn_end
 
 
 class AskUpdatedData(EventData):
@@ -510,6 +545,17 @@ class TraySendChangedData(EventData):
     note_count: int = Field(ge=0)
 
 
+class SendRecordChangedData(EventData):
+    # A text send's record, its box, its state and its reason, written at
+    # each move of a record that exists: desktop main's writes (source
+    # ``window``), the sidecar's checks and joins, and the user's Resolve.
+    # The event's envelope names the session the text went to.
+    record_id: str
+    box: SendBox
+    state: SendRecordState
+    reason: SendRecordReason | None = None
+
+
 class MailSentData(EventData):
     mail_id: str
     #: The receiving session, or ``user`` for a message to the user.
@@ -535,7 +581,7 @@ class MemoryProposedData(EventData):
     #: ``pending``, ``saved``, ``duplicate`` or the refusal's code.
     result: str
     quote_passed: bool
-    origin: Literal["quoted", "learned_by_anton"] = "quoted"
+    origin: MemoryOrigin = "quoted"
     ask_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     slot: str
     scope: str
@@ -545,7 +591,7 @@ class MemoryProposedData(EventData):
 class RuleDecisionData(EventData):
     ask_id: str
     index: int = Field(ge=0)
-    origin: Literal["quoted", "learned_by_anton"]
+    origin: MemoryOrigin
     decision: Literal["save", "edit", "drop", "undo"]
     waited_seconds: float = Field(ge=0)
 
@@ -908,6 +954,14 @@ class TraySendChanged(_Envelope):
     data: TraySendChangedData
 
 
+class SendRecordChanged(_Envelope):
+    """A text send's record moved. ``session_id`` names the session the text
+    went to."""
+
+    kind: Literal["send_record.changed"] = "send_record.changed"
+    data: SendRecordChangedData
+
+
 class MailSent(_Envelope):
     kind: Literal["mail.sent"] = "mail.sent"
     data: MailSentData
@@ -1051,6 +1105,7 @@ FactoryEvent = Annotated[
     | PermissionModeChanged
     | ReportWritten
     | TraySendChanged
+    | SendRecordChanged
     | MailSent
     | MailRead
     | MailWakeBlocked

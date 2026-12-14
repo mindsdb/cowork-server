@@ -1,12 +1,10 @@
-"""A page moves to the Trash for 30 days, comes back with every version on Restore, and then goes for good."""
+"""An archived page comes back with every version on Restore, and stays until the user deletes it."""
 
 import asyncio
 import hashlib
 import logging
 import sys
-import time
 import uuid
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -16,7 +14,7 @@ from alembic.script import ScriptDirectory
 
 from cowork import app_secret, server
 from cowork.common import paths
-from cowork.factory import connection_rules, library, library_purge, start, write_path
+from cowork.factory import library, library_purge, start, write_path
 from cowork.factory.ask_records import Ask, RuleItem, ask_row
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.launch_memory import memory_project_path
@@ -71,8 +69,12 @@ def _trash(*, library_api, page_id, headers=WINDOW):
     return library_api.delete(f"{PAGES}/{page_id}", headers=headers)
 
 
+def _delete(*, library_api, page_id, headers=WINDOW):
+    return library_api.post(f"{PAGES}/{page_id}/delete", headers=headers)
+
+
 def _trashed_at(*, factory_home, page_id, at):
-    """Set when the page moved to the Trash, stored in the column's own format, as a Delete stores it."""
+    """Set when the page was archived, stored in the column's own format, as a Delete stores it."""
     with write_transaction(db_uri=factory_home.db_uri) as session:
         session.get(LibraryPageRow, page_id).trashed_at = at
 
@@ -85,7 +87,7 @@ def _page_ids(*, factory_home):
     return {page_id for (page_id,) in factory_home.rows(sql="SELECT page_id FROM library_pages")}
 
 
-def _purge_warnings(*, caplog):
+def _delete_warnings(*, caplog):
     return [
         record for record in caplog.records
         if record.name in (library.__name__, library_purge.__name__) and record.levelno == logging.WARNING
@@ -129,7 +131,7 @@ def test_a_page_in_the_trash_leaves_every_list_and_library_read_and_keeps_its_fi
     trashed = _listed_ids(library_api=library_api, include_trashed="true")[clock_test]
     trashed_at = datetime.fromisoformat(trashed["trashed_at"])
     assert before <= trashed_at <= after
-    assert datetime.fromisoformat(trashed["purge_at"]) == trashed_at + timedelta(days=30)
+    assert "purge_at" not in trashed
     assert path.read_bytes() == b"three"
     with pytest.raises(LibraryError) as refused:
         _read_as_agent(factory_home=factory_home, page_id=clock_test)
@@ -156,19 +158,23 @@ def test_restore_puts_the_page_back_with_every_version(factory_home, clock_test,
     restored = library_api.post(f"{PAGES}/{clock_test}/restore", headers=WINDOW)
     assert restored.status_code == 204
     listed = _listed_ids(library_api=library_api)[clock_test]
-    assert (listed["trashed_at"], listed["purge_at"], listed["head_version"]) == (None, None, 3)
+    assert (listed["trashed_at"], listed["head_version"]) == (None, 3)
+    assert "purge_at" not in listed
     assert _read_as_agent(factory_home=factory_home, page_id=clock_test).version == 3
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
     assert library_api.post(f"{PAGES}/{clock_test}/restore", headers=WINDOW).status_code == 404
 
 
 @pytest.mark.usefixtures("handoff_held")
-def test_trash_and_restore_tell_an_open_library(factory_home, clock_test, library_api, monkeypatch):
+def test_archive_restore_and_delete_tell_an_open_library(factory_home, clock_test, library_api, monkeypatch):
     calls = []
     monkeypatch.setattr(notifier_for(db_uri=factory_home.db_uri), "publish_state_change", lambda: calls.append("state"))
     _trash(library_api=library_api, page_id=clock_test)
     library_api.post(f"{PAGES}/{clock_test}/restore", headers=WINDOW)
     assert calls == ["state", "state"]
+    _trash(library_api=library_api, page_id=clock_test)
+    assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
+    assert calls == ["state"] * 4
 
 
 # write_report runs the factory migrations.
@@ -198,7 +204,7 @@ def test_the_kept_kinds_are_the_note_and_the_project_pages():
 
 
 @pytest.mark.parametrize("held", [True, False], ids=["handoff", "no-handoff"])
-def test_trash_restore_and_restore_file_without_the_window_proof_are_403_and_change_nothing(
+def test_archive_restore_delete_and_restore_file_without_the_window_proof_are_403_and_change_nothing(
     factory_home, clock_test, library_api, request, held,
 ):
     if held:
@@ -219,20 +225,31 @@ def test_trash_restore_and_restore_file_without_the_window_proof_are_403_and_cha
     else:
         _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(1))
     for headers in ({}, {app_secret.WINDOW_PROOF_HEADER: "incorrect"}):
-        refused = library_api.post(f"{PAGES}/{clock_test}/restore", headers=headers)
-        assert refused.status_code == 403
-        assert refused.json()["detail"] == "window_proof_required"
+        for refused in (
+            library_api.post(f"{PAGES}/{clock_test}/restore", headers=headers),
+            _delete(library_api=library_api, page_id=clock_test, headers=headers),
+        ):
+            assert refused.status_code == 403
+            assert refused.json()["detail"] == "window_proof_required"
     (trashed_at,), = factory_home.rows(sql="SELECT trashed_at FROM library_pages WHERE page_id = ?", parameters=(clock_test,))
     assert trashed_at is not None
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
 
 
 @pytest.mark.usefixtures("handoff_held")
-def test_trash_is_404_for_an_unknown_page_and_another_owners_page(write_report, library_api):
+def test_archive_restore_and_delete_are_404_for_an_unknown_page_and_another_owners_page(
+    factory_home, write_report, library_api,
+):
     others = write_report(owner="someone-else", title="Not yours")
     for page_id in ("pg_missing", others.page_id, "pg_é"):
         assert _trash(library_api=library_api, page_id=page_id).status_code == 404
         assert library_api.post(f"{PAGES}/{page_id}/restore", headers=WINDOW).status_code == 404
+        deleted = _delete(library_api=library_api, page_id=page_id)
+        assert (deleted.status_code, deleted.json()["detail"]) == (404, "not_found")
+    _trashed_at(factory_home=factory_home, page_id=others.page_id, at=_days_ago(1))
+    assert _delete(library_api=library_api, page_id=others.page_id).status_code == 404
+    assert others.page_id in _page_ids(factory_home=factory_home)
+    assert _version_count(factory_home=factory_home, page_id=others.page_id) == 1
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -328,34 +345,61 @@ def test_restore_publishes_the_write_its_page_held_in_the_trash(factory_home, he
 
 
 @pytest.mark.usefixtures("handoff_held")
-def test_the_next_start_purges_a_page_due_with_its_file_and_keeps_a_blob_another_page_names(
-    factory_home, clock_test, write_report, library_api,
-):
-    # Fixture notes shares version 1's body with Clock test, so that blob must stay.
-    fixture_notes = write_report(title="Fixture notes", markdown="one")
-    recent = write_report(title="Trashed yesterday", markdown="recent")
+def test_a_page_archived_31_days_ago_stays_through_a_start(factory_home, clock_test, library_api):
     path = _file(factory_home=factory_home, page_id=clock_test)
-    for page_id in (clock_test, recent.page_id):
-        assert _trash(library_api=library_api, page_id=page_id).status_code == 204
+    assert _trash(library_api=library_api, page_id=clock_test).status_code == 204
     _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(31))
-    _trashed_at(factory_home=factory_home, page_id=recent.page_id, at=_days_ago(29))
 
     write_path.dispose_engines()
     start.after_public_migrations(db_uri=factory_home.db_uri)
 
+    assert clock_test in _listed_ids(library_api=library_api, include_trashed="true")
+    assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
+    assert path.read_bytes() == b"three"
+    # Nothing removes an archived page on a timer while the sidecar runs either.
+    assert not hasattr(library_purge, "purge_trash_hourly")
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_delete_removes_an_archived_page_with_its_file_and_keeps_a_blob_another_page_names(
+    factory_home, clock_test, write_report, library_api,
+):
+    # Fixture notes shares version 1's body with Clock test, so that blob must stay.
+    fixture_notes = write_report(title="Fixture notes", markdown="one")
+    other = write_report(title="Archived too", markdown="other")
+    path = _file(factory_home=factory_home, page_id=clock_test)
+    for page_id in (clock_test, other.page_id):
+        assert _trash(library_api=library_api, page_id=page_id).status_code == 204
+
+    deleted = _delete(library_api=library_api, page_id=clock_test)
+
+    assert (deleted.status_code, deleted.content) == (204, b"")
     assert clock_test not in _page_ids(factory_home=factory_home)
+    assert clock_test not in _listed_ids(library_api=library_api, include_trashed="true")
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 0
     assert not path.exists()
     blobs = {row[0] for row in factory_home.rows(sql="SELECT sha256 FROM page_blobs")}
     assert _sha256(b"one") in blobs
     assert not {_sha256(b"two"), _sha256(b"three")} & blobs
     assert _version_count(factory_home=factory_home, page_id=fixture_notes.page_id) == 1
-    assert _version_count(factory_home=factory_home, page_id=recent.page_id) == 1
-    assert _file(factory_home=factory_home, page_id=recent.page_id).read_bytes() == b"recent"
+    assert _version_count(factory_home=factory_home, page_id=other.page_id) == 1
+    assert _file(factory_home=factory_home, page_id=other.page_id).read_bytes() == b"other"
+    assert _delete(library_api=library_api, page_id=clock_test).status_code == 404
 
 
 @pytest.mark.usefixtures("handoff_held")
-def test_purging_a_page_keeps_the_bytes_of_a_saved_project_rule(
+def test_delete_refuses_a_listed_page_with_409_not_archived_and_changes_nothing(factory_home, clock_test, library_api):
+    path = _file(factory_home=factory_home, page_id=clock_test)
+    refused = _delete(library_api=library_api, page_id=clock_test)
+    assert (refused.status_code, refused.json()["detail"]) == (409, {"error": "not_archived"})
+    assert clock_test in _listed_ids(library_api=library_api)
+    assert factory_home.rows(sql="SELECT trashed_at FROM library_pages WHERE page_id = ?", parameters=(clock_test,)) == [(None,)]
+    assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
+    assert path.read_bytes() == b"three"
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_deleting_a_page_keeps_the_bytes_of_a_saved_project_rule(
     factory_home, factory_work_item_project, write_report, library_api,
 ):
     uri = factory_home.db_uri
@@ -375,8 +419,7 @@ def test_purging_a_page_keeps_the_bytes_of_a_saved_project_rule(
         save_rule_items(session=session, db_uri=uri, ask=ask, items=[item], at=datetime.now(UTC))
 
     assert _trash(library_api=library_api, page_id=page_id).status_code == 204
-    _trashed_at(factory_home=factory_home, page_id=page_id, at=_days_ago(31))
-    assert library_purge.purge_trash(db_uri=uri) == 1
+    assert _delete(library_api=library_api, page_id=page_id).status_code == 204
     assert page_id not in _page_ids(factory_home=factory_home)
     assert _version_count(factory_home=factory_home, page_id=page_id) == 0
     assert not page_file.exists()
@@ -385,71 +428,10 @@ def test_purging_a_page_keeps_the_bytes_of_a_saved_project_rule(
 
 
 @pytest.mark.usefixtures("handoff_held")
-def test_the_purge_takes_a_page_a_minute_past_its_30_days_and_keeps_one_a_minute_short(
-    factory_home, clock_test, write_report, library_api,
-):
-    short = write_report(title="A minute short", markdown="short")
-    for page_id in (clock_test, short.page_id):
-        assert _trash(library_api=library_api, page_id=page_id).status_code == 204
-    now = datetime.now(UTC)
-    _trashed_at(factory_home=factory_home, page_id=clock_test, at=now - timedelta(days=30, minutes=1))
-    _trashed_at(factory_home=factory_home, page_id=short.page_id, at=now - timedelta(days=30) + timedelta(minutes=1))
-    assert library_purge.purge_trash(db_uri=factory_home.db_uri, now=now) == 1
-    remaining = _page_ids(factory_home=factory_home)
-    assert clock_test not in remaining
-    assert short.page_id in remaining
-    assert _file(factory_home=factory_home, page_id=short.page_id).read_bytes() == b"short"
-
-
-@pytest.mark.usefixtures("handoff_held")
-def test_the_running_purge_counts_its_pages_and_tells_an_open_library(factory_home, clock_test, library_api, monkeypatch):
-    calls = []
-    _trash(library_api=library_api, page_id=clock_test)
-    _file(factory_home=factory_home, page_id=clock_test).unlink()
-    monkeypatch.setattr(notifier_for(db_uri=factory_home.db_uri), "publish_state_change", lambda: calls.append("state"))
-    now = datetime.now(UTC)
-    assert library_purge.purge_trash(db_uri=factory_home.db_uri, now=now + timedelta(days=29)) == 0
-    assert calls == []
-    assert library_purge.purge_trash(db_uri=factory_home.db_uri, now=now + timedelta(days=31)) == 1
-    assert calls == ["state"]
-    assert _version_count(factory_home=factory_home, page_id=clock_test) == 0
-
-
-@pytest.mark.usefixtures("handoff_held")
-def test_a_running_purge_that_fails_partway_still_tells_an_open_library(
-    factory_home, clock_test, write_report, library_api, monkeypatch,
-):
-    also_due = write_report(title="Also due", markdown="also due")
-    for page_id in (clock_test, also_due.page_id):
-        assert _trash(library_api=library_api, page_id=page_id).status_code == 204
-        _trashed_at(factory_home=factory_home, page_id=page_id, at=_days_ago(31))
-    calls = []
-    monkeypatch.setattr(notifier_for(db_uri=factory_home.db_uri), "publish_state_change", lambda: calls.append("state"))
-    purge_page = library_purge._purge_page
-    purged = []
-
-    def fails_after_the_first(**kwargs):
-        if purged:
-            raise RuntimeError("the store went away")
-        purged.append(kwargs["page_id"])
-        return purge_page(**kwargs)
-
-    monkeypatch.setattr(library_purge, "_purge_page", fails_after_the_first)
-    with pytest.raises(RuntimeError):
-        library_purge.purge_trash(db_uri=factory_home.db_uri)
-    assert calls == ["state"]
-    first, = purged
-    remaining = _page_ids(factory_home=factory_home)
-    assert first not in remaining
-    assert {clock_test, also_due.page_id} - {first} <= remaining
-
-
-@pytest.mark.usefixtures("handoff_held")
-def test_a_purge_that_cannot_remove_the_file_leaves_the_page_for_the_next_purge(
+def test_a_delete_that_cannot_remove_the_file_is_409_and_leaves_the_page_archived(
     factory_home, clock_test, library_api, monkeypatch,
 ):
     _trash(library_api=library_api, page_id=clock_test)
-    _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(31))
     path = _file(factory_home=factory_home, page_id=clock_test)
 
     def refused(*_):
@@ -457,49 +439,45 @@ def test_a_purge_that_cannot_remove_the_file_leaves_the_page_for_the_next_purge(
 
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "dir_unlink", refused)
-        library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
+        response = _delete(library_api=library_api, page_id=clock_test)
+    assert (response.status_code, response.json()["detail"]) == (409, {"error": "page_file_unwritable"})
     assert path.exists()
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
-    library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
+    assert clock_test in _listed_ids(library_api=library_api, include_trashed="true")
+    assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
     assert not path.exists()
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
 @pytest.mark.usefixtures("handoff_held")
-def test_a_link_on_the_way_to_the_file_leaves_the_page_for_the_next_purge(
-    factory_home, clock_test, library_api, caplog,
-):
+def test_a_link_on_the_way_to_the_file_refuses_the_delete(factory_home, clock_test, library_api):
     _trash(library_api=library_api, page_id=clock_test)
-    _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(31))
     path = _file(factory_home=factory_home, page_id=clock_test)
     kind_folder = path.parent
     elsewhere = factory_home.home / "elsewhere"
     kind_folder.rename(elsewhere)
     kind_folder.symlink_to(elsewhere, target_is_directory=True)
-    with caplog.at_level(logging.WARNING):
-        library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
-    warning, = _purge_warnings(caplog=caplog)
-    assert (warning.event, warning.page_id) == ("factory_library_purge", clock_test)
+    response = _delete(library_api=library_api, page_id=clock_test)
+    assert (response.status_code, response.json()["detail"]) == (409, {"error": "page_file_unwritable"})
     assert (elsewhere / path.name).read_bytes() == b"three"
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
     kind_folder.unlink()
     elsewhere.rename(kind_folder)
-    library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
+    assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
     assert not path.exists()
     assert clock_test not in _page_ids(factory_home=factory_home)
 
 
 @pytest.mark.usefixtures("handoff_held")
 @pytest.mark.parametrize("file_there", [True, False], ids=["file", "already-gone"])
-def test_the_purge_syncs_the_folder_after_the_unlink_and_before_the_rows_go(
+def test_the_delete_syncs_the_folder_after_the_unlink_and_before_the_rows_go(
     factory_home, clock_test, library_api, monkeypatch, file_there,
 ):
     _trash(library_api=library_api, page_id=clock_test)
-    _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(31))
     path = _file(factory_home=factory_home, page_id=clock_test)
     if not file_there:
-        # An earlier purge's unlink, which a crash may have left unsynced.
+        # An earlier delete's unlink, which a crash may have left unsynced.
         path.unlink()
     steps = []
     unlink = library_purge.dir_unlink
@@ -515,7 +493,7 @@ def test_the_purge_syncs_the_folder_after_the_unlink_and_before_the_rows_go(
 
     monkeypatch.setattr(library_purge, "dir_unlink", recorded_unlink)
     monkeypatch.setattr(library_purge, "dir_fsync", recorded_sync)
-    library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
+    assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
     # The sync comes while the page's row is still committed, so the rows go only after it.
     assert steps == [("unlink", path.name), ("sync", path.parent, True)]
     assert not path.exists()
@@ -527,7 +505,6 @@ def test_a_folder_that_cannot_sync_is_logged_and_the_page_still_goes(
     factory_home, clock_test, library_api, monkeypatch, caplog,
 ):
     _trash(library_api=library_api, page_id=clock_test)
-    _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(31))
     path = _file(factory_home=factory_home, page_id=clock_test)
 
     def unsyncable(_folder):
@@ -535,15 +512,15 @@ def test_a_folder_that_cannot_sync_is_logged_and_the_page_still_goes(
 
     monkeypatch.setattr(library_purge, "dir_fsync", unsyncable)
     with caplog.at_level(logging.WARNING):
-        library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
-    warning, = _purge_warnings(caplog=caplog)
-    assert (warning.event, warning.page_id) == ("factory_library_purge_sync", clock_test)
+        assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
+    warning, = _delete_warnings(caplog=caplog)
+    assert (warning.event, warning.page_id) == ("factory_library_delete_sync", clock_test)
     assert not path.exists()
     assert clock_test not in _page_ids(factory_home=factory_home)
 
 
 @pytest.mark.usefixtures("handoff_held")
-def test_the_purge_removes_the_temporary_copy_a_crashed_publish_left(
+def test_the_delete_removes_the_temporary_copy_a_crashed_publish_left(
     factory_home, clock_test, write_report, library_api, monkeypatch,
 ):
     path = _file(factory_home=factory_home, page_id=clock_test)
@@ -568,64 +545,13 @@ def test_the_purge_removes_the_temporary_copy_a_crashed_publish_left(
     for other in others:
         other.write_bytes(b"not this page's")
     _trash(library_api=library_api, page_id=clock_test)
-    _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(31))
-    library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
+    assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
     assert not path.exists()
     assert not leftover.exists()
     assert all(other.read_bytes() == b"not this page's" for other in others)
 
 
-@pytest.mark.usefixtures("handoff_held")
-def test_a_held_writer_stops_the_start_purge_once_instead_of_waiting_per_page(
-    factory_home, write_report, library_api, monkeypatch, caplog,
-):
-    busy_timeout_s = 0.5
-    pages = [write_report(title=f"Page {index}", markdown=f"page {index}").page_id for index in range(8)]
-    for page_id in pages:
-        assert _trash(library_api=library_api, page_id=page_id).status_code == 204
-        _trashed_at(factory_home=factory_home, page_id=page_id, at=_days_ago(31))
-    write_path.dispose_engines()
-    monkeypatch.setattr(write_path, "APP_RULES", connection_rules.ConnectionRules(
-        foreign_keys=True, busy_timeout_ms=int(busy_timeout_s * 1000),
-    ))
-    # A start that waited once per page would take 8 busy timeouts.
-    bound_s = len(pages) * busy_timeout_s / 2
-    with closing(factory_home.connect()) as other:
-        other.execute("BEGIN IMMEDIATE")
-        with caplog.at_level(logging.WARNING):
-            began = time.monotonic()
-            library_purge.purge_trash_at_start(db_uri=factory_home.db_uri)
-            assert time.monotonic() - began < bound_s
-    warning, = _purge_warnings(caplog=caplog)
-    assert (warning.event, warning.unpurged_pages) == ("factory_library_start_purge_busy", len(pages))
-    assert set(pages) <= _page_ids(factory_home=factory_home)
-    assert all(_file(factory_home=factory_home, page_id=page_id).exists() for page_id in pages)
-
-
-async def test_the_running_purge_checks_every_hour_and_outlives_a_failed_run(monkeypatch):
-    waits = []
-    runs = []
-
-    async def wait(seconds):
-        waits.append(seconds)
-        if len(waits) > 2:
-            raise asyncio.CancelledError
-
-    def purge(*, db_uri):
-        runs.append(db_uri)
-        if len(runs) == 1:
-            raise OSError("the store is busy")
-        return 0
-
-    monkeypatch.setattr(library_purge, "asyncio", SimpleNamespace(sleep=wait, to_thread=asyncio.to_thread))
-    monkeypatch.setattr(library_purge, "purge_trash", purge)
-    with pytest.raises(asyncio.CancelledError):
-        await library_purge.purge_trash_hourly(db_uri="sqlite:///store.db")
-    assert waits == [3600.0] * 3
-    assert runs == ["sqlite:///store.db"] * 2
-
-
-async def test_the_lifespan_runs_the_purge_on_the_factory_store_and_stops_it(boot, factory_home, monkeypatch):  # noqa: F811
+async def test_the_lifespan_runs_no_library_purge(boot, factory_home, monkeypatch):  # noqa: F811
     from cowork.factory import ask_broker, environment, lineage
 
     app, _order, _probe = boot()
@@ -634,22 +560,10 @@ async def test_the_lifespan_runs_the_purge_on_the_factory_store_and_stops_it(boo
     monkeypatch.setattr(server, "run_dev_setup", lambda: store)
     monkeypatch.setattr(ask_broker, "get_ask_broker", lambda *, db_uri: SimpleNamespace(recover=lambda: None))
     monkeypatch.setattr(environment, "factory_owner_user_id", lambda: None)
-    monkeypatch.setattr(library_purge, "PURGE_CHECK_INTERVAL", timedelta(milliseconds=10))
-    ran = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    runs = []
-
-    def purge(*, db_uri):
-        runs.append(db_uri)
-        loop.call_soon_threadsafe(ran.set)
-        return 0
-
-    monkeypatch.setattr(library_purge, "purge_trash", purge)
     async with server.lifespan(app):
-        await asyncio.wait_for(ran.wait(), 3)
-        task, = (running for running in asyncio.all_tasks() if running.get_coro().__name__ == "purge_trash_hourly")
-    assert task.cancelled()
-    assert set(runs) == {store}
+        names = {running.get_coro().__name__ for running in asyncio.all_tasks()}
+    assert "watch_library" in names
+    assert "purge_trash_hourly" not in names
 
 
 @pytest.mark.usefixtures("handoff_held")

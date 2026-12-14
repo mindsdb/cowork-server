@@ -44,7 +44,6 @@ from cowork.factory.epoch import settle_stream_epoch
 from cowork.factory.foreign_keys import ForeignKeyCheckFailed, RepairAction, check_foreign_keys, repair_orphans
 from cowork.factory.library import capture_outside_edits, recover_pending_pages
 from cowork.factory.library_intake import recover_source_attachments
-from cowork.factory.library_purge import purge_trash_at_start
 from cowork.factory.library_reminders import expire_reminders_at_start
 from cowork.factory.lineage import (
     UNKNOWN_COMMIT,
@@ -438,5 +437,4 @@ def after_public_migrations(*, db_uri: str) -> None:
         recover_code_ports(db_uri=db_uri, root=desktop_coding_root())
         capture_outside_slots(db_uri=db_uri)
     capture_outside_edits(db_uri=db_uri)
-    purge_trash_at_start(db_uri=db_uri)
     expire_reminders_at_start(db_uri=db_uri)

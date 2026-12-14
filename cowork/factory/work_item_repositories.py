@@ -9,6 +9,7 @@ from cowork.coding.git_transport import is_local_git_source, is_valid_branch_nam
 from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.contract import RepositoryWithoutRemoteDetail
+from cowork.factory.repository_memory import resource_tier
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemRepository
 from cowork.models.project import Project
 from cowork.services.project_repositories import ProjectRepositoryService
@@ -83,13 +84,21 @@ def in_place_folder(*, resource: ProjectResource) -> str | None:
     return resource.local_path if runs_as_folder(resource=resource) else None
 
 
+def tier_key(*, resource: RepositoryResource | None, repo: str) -> str | None:
+    """``WorkItemRepository.tier_key`` for the work item's ``repo`` on the Project's ``resource``."""
+    tier = resource_tier(resource=resource, repo=repo)
+    return tier.path if tier is not None else None
+
+
 def _snapshot(resource: RepositoryResource, branch: str | None) -> WorkItemRepository:
     if not has_remote_identity(resource=resource):
         raise RepositoryWithoutRemote(resource)
     default_branch = _default_branch(resource)
     if branch is not None and not is_valid_branch_name(branch):
         raise WorkItemRepositoryError(f"Repository {resource.name} ({resource.id}) has an invalid base branch")
-    return WorkItemRepository(resource_id=resource.id, repo=resource.repository or "", base_branch=branch or default_branch)
+    repo = resource.repository or ""
+    return WorkItemRepository(resource_id=resource.id, repo=repo, base_branch=branch or default_branch,
+                              tier_key=tier_key(resource=resource, repo=repo))
 
 
 def _default_branch(resource: RepositoryResource) -> str:
@@ -103,14 +112,19 @@ def _default_branch(resource: RepositoryResource) -> str:
     return default_branch
 
 
-def _project_repositories(
-    *, session: Session, project_id: str, require_checkout: bool,
-) -> dict[str, RepositoryResource]:
+def project_repository_resources(*, session: Session, project_id: str) -> dict[str, RepositoryResource]:
+    """The Project's repositories by resource id. Raises ``WorkItemProjectNotFound``."""
     project = local_project_in_transaction(session=session, project_id=project_id)
-    resources = {
+    return {
         row.id: row for row in ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).list_resources(project)
         if isinstance(row, RepositoryResource)
     }
+
+
+def _project_repositories(
+    *, session: Session, project_id: str, require_checkout: bool,
+) -> dict[str, RepositoryResource]:
+    resources = project_repository_resources(session=session, project_id=project_id)
     if require_checkout and any(not resource.local_path for resource in resources.values()):
         raise WorkItemRepositoryError("Clone this repository to start an agent on it.")
     return resources

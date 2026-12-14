@@ -41,12 +41,12 @@ from cowork.factory.mail import (
     wait_for_mail,
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
-from cowork.factory.memory_reads import MemoryReadInput, read_memory
+from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
 from cowork.factory.session_end import SessionNotFound, request_close
-from cowork.factory.session_launches import active_launch, active_launch_named, latest_findings_page_id
+from cowork.factory.session_launches import active_project_launch, active_launch_named, latest_findings_page_id
 from cowork.factory.session_rows import (
     SESSION_LIST_ENDED_LIMIT,
     SessionSummary,
@@ -54,7 +54,7 @@ from cowork.factory.session_rows import (
     read_session_state,
 )
 from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
-from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes
+from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes, send_key
 from cowork.factory.work_item_contracts import WorkItem, WorkItemState, WorkItemSummary
 from cowork.factory.work_items import WorkItemNotFound, get_agent_work_item, list_project_work_items
 
@@ -105,7 +105,9 @@ class SessionProposeResult(ToolResult):
 
 
 class LibraryReadInput(ToolInput):
-    address: str = Field(min_length=1, description="A page ID or library: address, optionally with #L42 or #doc-heading.")
+    address: str = Field(min_length=1, description=(
+        "A page ID or library: address, optionally with #L42, #doc-heading or a tray send's #snd_ thread address."
+    ))
 
 
 class TrayReadInput(ToolInput):
@@ -209,11 +211,21 @@ class ToolRefusal(Exception):
     """A shared tool refusal code safe to return to the agent."""
 
 
+def _invalid_argument_text(*, error: ValidationError) -> str:
+    """``invalid_argument``, with the hint an input model's own check wrote when that check alone refused. Those
+    messages are Cowork's text, never the caller's input."""
+    checks = [detail["ctx"]["error"] for detail in error.errors() if detail["type"] == "value_error"]
+    if len(checks) != len(error.errors()):
+        return "invalid_argument"
+    return "invalid_argument: " + "; ".join(str(check) for check in checks)
+
+
 def _caller(capability: CapabilityRecord, request: QuestionRequest | None = None) -> Caller:
     scope = capability.scope
     if scope is None:
         raise ToolRefusal("unknown_session")
-    row = active_launch(db_uri=scope.db_uri, session_id=capability.session_id)
+    row = active_project_launch(db_uri=scope.db_uri, user_id=scope.user_id, project_id=scope.project_id,
+                                session_id=capability.session_id)
     if row is None or row.seq != scope.launch_seq or (row.user_id, row.project_id, row.work_item_id, row.harness) != (
         scope.user_id, scope.project_id, scope.work_item_id, scope.harness,
     ):
@@ -379,7 +391,8 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
     if separator:
         if re.fullmatch(r"L[1-9][0-9]{0,9}", anchor):
             line_number = int(anchor[1:])
-        elif not re.fullmatch(r"doc-[^\s#]*", anchor):
+        # A send's thread address names the whole page, as a heading's does.
+        elif not re.fullmatch(r"doc-[^\s#]*", anchor) and send_key(anchor) is None:
             raise ToolRefusal("invalid_argument")
     scope = caller.scope
     page = get_agent_page(
@@ -484,6 +497,9 @@ class Tool[Args: BaseModel]:
     #: ``\uXXXX`` escapes, which cost the agent several tokens a character.
     #: Only a tool whose result holds no hidden characters sets it.
     ensure_ascii: bool = True
+    #: True adds the hint an input model's own check wrote to its
+    #: ``invalid_argument``. Every other tool answers the bare code.
+    explains_invalid_arguments: bool = False
 
     def allows(self, scope: SessionScope) -> bool:
         return self.offered_to(flow_agent=scope.flow_agent, harness=scope.harness, work_item_id=scope.work_item_id)
@@ -509,7 +525,9 @@ class Tool[Args: BaseModel]:
             raise ToolRefusal("wrong_agent")
         try:
             return caller, self.input_model.model_validate(arguments)
-        except ValidationError:
+        except ValidationError as error:
+            if self.explains_invalid_arguments:
+                raise ToolRefusal(_invalid_argument_text(error=error)) from None
             raise ToolRefusal("invalid_argument") from None
 
     def _run(self, capability: CapabilityRecord, arguments: dict) -> dict:
@@ -529,9 +547,9 @@ class Tool[Args: BaseModel]:
                 payload = await self.handler(caller, args)
             else:
                 payload = await asyncio.to_thread(self._run, capability, arguments)
-        except HandoffError as refusal:
+        except (HandoffError, RuleRefusal) as refusal:
             return {"content": [{"type": "text", "text": refusal.agent_text()}], "isError": True}
-        except (ToolRefusal, QuestionError, RuleRefusal) as refusal:
+        except (ToolRefusal, QuestionError) as refusal:
             return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -584,7 +602,9 @@ SESSION_PROPOSE = Tool(
         "Propose an agent on a Draft or In progress work item in the project you coordinate. The user sees a"
         " card and decides whether to start it, and you keep working meanwhile. Opening the card starts nothing."
         " While your proposal of the same agent on the same work item is open, a second call returns its"
-        " proposal_ask_id and opens nothing."
+        " proposal_ask_id and opens nothing. To propose replacing yourself, set flow_agent to coordinator and"
+        " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."
+        " The user reviews the successor's start line and settings in the coordinator panel."
     ),
     input_model=SessionProposeInput,
     allowed_agents=frozenset({"coordinator"}),
@@ -610,7 +630,9 @@ STEP_DONE = Tool(
     description=(
         "Report progress with agent_step alone. For Your sign-off, send agent_step='sign_off' and summary, "
         "without next. Start work submits the full draft this way and ends its turn. Cowork saves it on the item "
-        "and opens the next prompt when the person signs off. Build and Debug also end their turn at sign-off "
+        "and opens the next prompt when the person signs off. On a work item with no kind of work, Start work also "
+        "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
+        "changes nothing. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
         "Only the user's Start can launch the proposed agent. "
@@ -771,13 +793,20 @@ ASK_USER = Tool(
 MEMORY_PROPOSE = Tool(
     name="memory_propose", description=MEMORY_PROPOSAL_INSTRUCTION, input_model=RuleProposalInput,
     allowed_agents=_EVERY_AGENT, allowed_harnesses=frozenset({"claude_code", "codex_engine"}),
-    needs_factory_context=True,
+    needs_factory_context=True, explains_invalid_arguments=True,
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=lambda caller, args: propose(scope=caller.scope, session_id=caller.session_id, args=args),
 )
 MEMORY_READ = Tool(
     name="memory_read",
-    description="Read a memory slot's Markdown and latest recorded version. Project scope uses your Cowork project.",
+    description=(
+        "Read a memory slot's Markdown and latest recorded version, or null when Cowork recorded none."
+        " global, project and managed take slot; project is your Cowork project's."
+        " repository reads the facts agents learned about one of your work item's repositories, named in repo as"
+        " owner/path or host/owner/path; a work item with one repository may leave repo out."
+        f" A repository read stops after {REPOSITORY_READ_LINES} lines or {REPOSITORY_READ_BYTES // 1000} KB and"
+        " then returns truncated true."
+    ),
     input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT,
     allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}), annotations={"readOnlyHint": True},
     handler=lambda caller, args: read_memory(scope=caller.scope, args=args),

@@ -26,7 +26,6 @@ import shutil
 import tempfile
 import unicodedata
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -38,9 +37,9 @@ from cowork.coding.project_models import LocalFolderResource
 from cowork.common.paths import rejoined_path
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import library, library_contracts, library_folder, library_purge, worktree_folder_settings
+from cowork.factory import library, library_contracts, library_folder, worktree_folder_settings
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
-from cowork.factory.library_contracts import TRASH_RETENTION, path_key
+from cowork.factory.library_contracts import path_key
 from cowork.factory.library_folder import (
     RealFolder,
     folders_overlap,
@@ -289,9 +288,9 @@ def _window_save(client, *, page_id: str, base_version: int, markdown: str):
     })
 
 
-def _purge_after_the_trash(*, db_uri: str, page_id: str) -> None:
+def _delete_after_the_archive(*, db_uri: str, page_id: str) -> None:
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-    assert library_purge.purge_trash(db_uri=db_uri, now=datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)) == 1
+    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
 
 
 # --- The rule ------------------------------------------------------------------
@@ -447,7 +446,7 @@ def test_a_name_rewritten_from_nfd_to_nfc_stays_one_page_where_the_volume_opens_
 ):
     """Finder names a file in NFD, and ``git pull`` writes it back in NFC (``core.precomposeunicode``), in any
     script. The volume opens both spellings as one file, so the file stays one page, which reads the pull's line,
-    and after a purge the file stays unlisted under either spelling."""
+    and after a delete the file stays unlisted under either spelling."""
     db, project = factory_home.db_uri, factory_work_item_project
     notes = _notes_on(place, tmp_path=tmp_path, request=request)
     if _tells_normalization_apart(notes):
@@ -462,7 +461,7 @@ def test_a_name_rewritten_from_nfd_to_nfc_stays_one_page_where_the_volume_opens_
 
     assert _look(db_uri=db, project_id=project) == 0
     assert list(_bodies(db_uri=db, project_id=project).values()) == [(pulled.decode(), "ok")]
-    _purge_after_the_trash(db_uri=db, page_id=page.page_id)
+    _delete_after_the_archive(db_uri=db, page_id=page.page_id)
     assert _look(db_uri=db, project_id=project) == 0
     assert _pages(db_uri=db, project_id=project) == {}
 
@@ -586,10 +585,10 @@ def test_a_case_only_rename_of_a_listed_files_folder_lists_its_new_spelling_as_a
     assert _look(db_uri=db, project_id=project) == 0
 
 
-def test_a_purged_listed_page_leaves_only_its_own_spelling_unlisted_where_the_volume_tells_case_apart(
+def test_a_deleted_listed_page_leaves_only_its_own_spelling_unlisted_where_the_volume_tells_case_apart(
     folder_api, factory_home, factory_work_item_project, case_sensitive,
 ):
-    """A purge records the listed page's path so no listing lists the file again, and that record holds the
+    """A delete records the listed page's path so no listing lists the file again, and that record holds the
     page's own file only: after a case-only rename of its folder, the file under the new spelling lists."""
     db, project = factory_home.db_uri, factory_work_item_project
     _write(case_sensitive / "Reports" / "q4.md", b"# Q4\n")
@@ -597,7 +596,7 @@ def test_a_purged_listed_page_leaves_only_its_own_spelling_unlisted_where_the_vo
     page = _pages(db_uri=db, project_id=project)["Reports/q4.md"]
     os.rename(case_sensitive / "Reports", case_sensitive / "reports")
 
-    _purge_after_the_trash(db_uri=db, page_id=page.page_id)
+    _delete_after_the_archive(db_uri=db, page_id=page.page_id)
 
     assert factory_home.rows(sql="SELECT path_key, path FROM library_unlisted_files") == [
         ("Reports/q4.md", "Reports/q4.md"),
@@ -864,7 +863,7 @@ def test_a_name_in_nfc_and_in_nfd_list_as_two_pages_where_the_volume_keeps_them_
     assert _rule(db_uri=db, project_id=project)[1] is False
 
 
-def test_a_purged_page_named_in_nfd_leaves_the_same_name_in_nfc_listable_where_the_volume_keeps_them_apart(
+def test_a_deleted_page_named_in_nfd_leaves_the_same_name_in_nfc_listable_where_the_volume_keeps_them_apart(
     folder_api, factory_home, factory_work_item_project, normalization_keeping,
 ):
     db, project = factory_home.db_uri, factory_work_item_project
@@ -873,7 +872,7 @@ def test_a_purged_page_named_in_nfd_leaves_the_same_name_in_nfc_listable_where_t
     assert _save(folder_api, project_id=project, folder=notes).status_code == 200
     page = _pages(db_uri=db, project_id=project)[f"people/{NFD}"]
 
-    _purge_after_the_trash(db_uri=db, page_id=page.page_id)
+    _delete_after_the_archive(db_uri=db, page_id=page.page_id)
     _write(notes / "people" / NFC, b"# Sam, by the other machine\n")
 
     assert _look(db_uri=db, project_id=project) == 1

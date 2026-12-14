@@ -13,6 +13,7 @@ from cowork.factory import branch_worktrees, library
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, LaunchMode, SessionIdText
 from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import STREAM_SOURCES, ReasonData, Resumed, ResumedData, SessionEnded
 from cowork.factory.go_records import GoPickInvalid, valid_start_line
 from cowork.factory.library_contracts import PageActor, PageActorKind
@@ -95,6 +96,8 @@ class ResumeEdit(BaseModel):
 class ResumeConfirm(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    replacement_ask_id: str | None = Field(default=None, min_length=1, max_length=255)
+    coordinator_prompt: str | None = Field(default=None, min_length=1)
     edits: list[ResumeEdit] = Field(default_factory=list, max_length=2)
     missing_transcript: bool = False
 
@@ -297,6 +300,7 @@ def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> Ses
             FactoryEventRow.user_id == owner, FactoryEventRow.project_id == row.project_id,
             FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
             col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator", uncancelled_launch(),
+            visible_coordinator(col(FactoryEventRow.session_id)),
         ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if current is None or current.session_id is None:
         return None
@@ -391,6 +395,26 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
         before = resume_preview_in_transaction(**scope)
         if before.revision != request.revision:
             raise ResumeError("resume_changed")
+        if request.coordinator_prompt is not None:
+            from cowork.factory.coordinator_lifecycle import current_launch, read_card
+
+            agent = before.agent
+            if (request.edits or request.missing_transcript or request.replacement_ask_id or before.coordinator
+                    or agent.flow_agent != "coordinator" or agent.harness not in HOSTED_HARNESSES
+                    or agent.state != "stopped" or not request.coordinator_prompt.strip()):
+                raise ResumeError("resume_changed")
+            current = current_launch(session=session, owner=owner, project_id=agent.project_id)
+            card = read_card(session=session, owner=owner, project_id=agent.project_id, session_id=session_id)
+            if current is None or current.session_id != session_id or card is None or card.kind != "coordinator_restart":
+                raise ResumeError("resume_changed")
+        if request.replacement_ask_id:
+            from cowork.factory.coordinator_lifecycle import reviewing_replacement
+
+            if (request.missing_transcript or before.agent.flow_agent != "coordinator"
+                    or before.agent.state != "stopped" or before.agent.note is None
+                    or not reviewing_replacement(session=session, owner=owner, project_id=before.agent.project_id,
+                                                 session_id=session_id, ask_id=request.replacement_ask_id)):
+                raise ResumeError("resume_changed")
         targets = {t.session_id: t for t in (before.agent, before.coordinator) if t is not None}
         for edit in request.edits:
             target = targets.get(edit.session_id)
@@ -420,9 +444,9 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
             if target.note is None:
                 stored = _owned(session=session, owner=owner, session_id=target.session_id)
                 stored.projection = {**stored.projection, "continuation_line_digest": start_lines.get(target.session_id)}
-            if target.state != "done":
+            if target.state != "done" and not request.replacement_ask_id:
                 mark_resume_confirmed_in_transaction(session=session, owner=owner, session_id=target.session_id,
-                                                     turn_seq=target.turn_seq, expected_input=target.input)
+                                                     turn_seq=target.turn_seq, expected_input=request.coordinator_prompt or target.input)
     for page_id in edited:
         library.publish_pending_page(db_uri=db_uri, page_id=page_id)
     if edited:

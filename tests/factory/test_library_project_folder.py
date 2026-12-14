@@ -8,7 +8,7 @@ import os
 import stat
 import sys
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -19,7 +19,7 @@ from sqlmodel import col, delete, select
 from cowork.factory import library
 from cowork.factory.library import LibraryError, LibraryRoots, PageLocationError
 from cowork.factory.library_contracts import (
-    PAGE_KINDS, TRASH_RETENTION, PageActor, created_page_id, initial_path, path_key,
+    PAGE_KINDS, PageActor, created_page_id, initial_path, path_key,
 )
 from cowork.factory.library_files import PageImage, read_page_image
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, PageVersionRow
@@ -370,7 +370,7 @@ def test_a_publish_onto_a_file_in_the_folder_keeps_its_permission_bits(factory_h
 def earlier_pages(factory_home, factory_work_item_project, monkeypatch) -> dict[str, bytes]:
     """The pages a project held before it had a folder of its own, by path,
     with each one's head: a finding, a work item's note, a source in the
-    Trash, and a plan whose last write never reached its file."""
+    Archived, and a plan whose last write never reached its file."""
     db_uri = factory_home.db_uri
     project_id = factory_work_item_project
     finding = _store_page(db_uri=db_uri, project_id=project_id, kind="findings", body=b"finding v1")
@@ -432,7 +432,7 @@ def test_each_file_the_copy_writes_keeps_its_pages_modification_time(
     factory_home, factory_work_item_project, earlier_pages, tmp_path,
 ):
     """A file the copy writes keeps the modification time of its page's file in the store when that file holds the
-    page's head, as the finding, the note and the source in the Trash do. The plan's file in the store still holds
+    page's head, as the finding, the note and the source archived do. The plan's file in the store still holds
     its first version, since its last write never reached it, so the plan's copy takes the time its head was saved.
     Either way the copy reads as no newer than the version it holds, which a resume preview needs to order an
     outside edit of a card (``session_resume._note``)."""
@@ -619,7 +619,7 @@ def test_path_key_folds_case_and_unicode_normalization():
     assert path_key(path="a/b.md") != path_key(path="a b.md")
 
 
-def test_a_listing_refuses_a_second_spelling_of_a_path_a_page_or_a_purge_holds(factory_home, own_folder):
+def test_a_listing_refuses_a_second_spelling_of_a_path_a_page_or_a_delete_holds(factory_home, own_folder):
     db_uri, project_id = factory_home.db_uri, own_folder.project_id
     page_id = _list_file(db_uri=db_uri, project_id=project_id, path="Findings/Login.md", body=b"one")
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
@@ -630,7 +630,7 @@ def test_a_listing_refuses_a_second_spelling_of_a_path_a_page_or_a_purge_holds(f
 
     unlisted = _list_file(db_uri=db_uri, project_id=project_id, path="notes/R\u00e9sum\u00e9.md", body=b"three")
     with write_transaction(db_uri=db_uri) as session:
-        # As a purge of the listed page will: record its file, then remove its versions and its row.
+        # As a delete of the listed page will: record its file, then remove its versions and its row.
         page = session.get(LibraryPageRow, unlisted)
         library.record_unlisted_file_in_transaction(session=session, page=page, at=datetime.now(UTC))
         session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == unlisted))
@@ -940,13 +940,30 @@ def test_a_page_cowork_copied_into_the_projects_own_folder_keeps_its_head_after_
     assert (folder / path).read_bytes() == b"# v2\n"
 
 
-def _past_retention() -> datetime:
-    return datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)
+def _delete_archived(*, db_uri: str) -> int:
+    """Delete each archived page for good, one at a time as the window's Delete
+    does (``library.delete_archived``), and count the pages that went. A
+    delete that answers ``page_file_unwritable`` leaves its page archived."""
+    with read_transaction(db_uri=db_uri) as session:
+        archived = session.exec(
+            select(LibraryPageRow.page_id).where(col(LibraryPageRow.trashed_at).is_not(None))
+            .order_by(col(LibraryPageRow.trashed_at), col(LibraryPageRow.page_id))
+        ).all()
+    deleted = 0
+    for page_id in archived:
+        try:
+            library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+        except LibraryError as error:
+            if error.code != "page_file_unwritable":
+                raise
+            continue
+        deleted += 1
+    return deleted
 
 
-def test_the_purge_of_a_page_no_folder_holds_removes_its_records_and_leaves_its_file(factory_home, own_folder, caplog):
+def test_the_delete_of_a_page_no_folder_holds_removes_its_records_and_leaves_its_file(factory_home, own_folder, caplog):
     """A page of a deleted project that had its own Library folder still goes
-    when its time in the Trash ends. Cowork can't reach its file, so the file
+    when the person deletes it. Cowork can't reach its file, so the file
     stays where it is."""
     from cowork.factory import library_purge
 
@@ -957,41 +974,35 @@ def test_the_purge_of_a_page_no_folder_holds_removes_its_records_and_leaves_its_
     _drop_folder_row(db_uri=db_uri, project_id=own_folder.project_id)
 
     with caplog.at_level(logging.INFO, logger=library_purge.__name__):
-        purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+        deleted = _delete_archived(db_uri=db_uri)
 
-    assert purged == 1
+    assert deleted == 1
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]
     assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(0,)]
     assert file.read_bytes() == b"listed"
     assert [
         (record.levelname, record.event) for record in caplog.records if record.name == library_purge.__name__
-    ] == [("WARNING", "factory_library_purge_unplaced"), ("INFO", "factory_library_purged")]
+    ] == [("WARNING", "factory_library_delete_unplaced"), ("INFO", "factory_library_page_deleted")]
 
 
-def test_a_purge_removes_a_file_where_the_folder_row_it_reads_under_the_writer_places_it(
-    factory_home, factory_work_item_project, tmp_path, monkeypatch,
+def test_a_delete_removes_a_file_where_the_folder_row_it_reads_under_the_writer_places_it(
+    factory_home, factory_work_item_project, tmp_path,
 ):
-    """A project's folder saved after the purge read its due pages, and before
-    it took the writer, holds a copy of every page, those in the Trash too.
-    The purge removes that copy, a file Cowork made there."""
-    from cowork.factory import library_purge
-
+    """A project's folder saved after the page was archived holds a copy of
+    every page, the archived ones too. The delete places the page's file by
+    the folder row it reads under the writer lock, so it removes that copy, a
+    file Cowork made there."""
     db_uri = factory_home.db_uri
     page_id = _store_page(db_uri=db_uri, project_id=factory_work_item_project, kind="source")
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
     copied = tmp_path / "notes" / _row(db_uri=db_uri, page_id=page_id).path
     copied.parent.parent.mkdir()
-    due_page_ids = library_purge._due_page_ids
+    _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=tmp_path / "notes")
+    assert _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=tmp_path / "notes") == 1
+    assert copied.exists()
 
-    def saved_meanwhile(*, session, now: datetime) -> list[str]:
-        due = due_page_ids(session=session, now=now)
-        _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=tmp_path / "notes")
-        assert _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=tmp_path / "notes") == 1
-        return due
+    deleted = _delete_archived(db_uri=db_uri)
 
-    monkeypatch.setattr(library_purge, "_due_page_ids", saved_meanwhile)
-    purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
-
-    assert purged == 1
+    assert deleted == 1
     assert not copied.exists()
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]

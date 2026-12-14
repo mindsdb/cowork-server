@@ -107,8 +107,8 @@ def test_mixed_directions_and_self_mail_page_by_index_even_when_every_timestamp_
         assert page.next_cursor == (ids[end - PAGE_SIZE] if end > PAGE_SIZE else None)
         plans = [[row[-1] for row in factory_home.rows(sql="EXPLAIN QUERY PLAN " + sql, parameters=params)]
                  for sql, params in statements]
-        assert len(plans) == 3, plans
-        for (sql, params), plan, direction in zip(statements, plans, ("incoming", "outgoing")):
+        assert len(plans) == 4, plans
+        for (sql, params), plan, direction in zip(statements, plans, ("incoming", "outgoing", "original")):
             assert "LIMIT" in sql and PAGE_SIZE + 1 in params
             assert len(plan) == 1 and f"ix_factory_mail_history_{direction}" in plan[0], plan
             if before is not None:
@@ -133,3 +133,70 @@ def test_retained_messages_after_records_delete_are_visible_only_to_the_owner(fa
     delete_agent_records(db_uri=db_uri, user_id=OWNER, session_id=WRITER)
     assert read_history(db_uri=db_uri, owner=OWNER, session_id=WRITER).messages[0].id == "retained"
     assert read_history(db_uri=db_uri, owner="someone_else", session_id=WRITER) is None
+
+
+def test_upgrade_forwards_older_unread_peer_mail_to_the_last_confirmed_recipient(factory_home, empty_factory_database):
+    from alembic import command
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.lineage import factory_alembic_config
+    from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
+    from cowork.factory.session_rows import read_session_rows
+    from cowork.factory.session_state import reduce_session
+
+    now = datetime.now(UTC)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as conn:
+            config = factory_alembic_config()
+            config.attributes["connection"] = conn
+            command.upgrade(config, "4d72b9ea6f31")
+            # The newest click has reserved a fourth session but has yet to confirm it.
+            for old, new, used in (("b", "c", now), ("a", "b", now), ("c", "reserved", None)):
+                conn.execute(AskRow.__table__.insert().values(
+                    ask_id=f"go-{new}", kind="next_agent", state="answered", user_id=OWNER, project_id=PROJECT,
+                    source="sidecar", summary="Continue", note_continuation={
+                        "replacement_ask_id": f"review-{old}", "target_session_id": old,
+                    }, launch_session_id=new, go_used_at=used, opened_at=now,
+                    questions=[], parts=[], secret=False, messages_unchecked=False, rules=[], changes=[], files=[],
+                    answerable_in=["inbox"],
+                ))
+            for session_id in ("a", "b", "c"):
+                projection = reduce_session(None, FactoryEventRow(
+                    kind="session.launching", source="launcher", session_id=session_id, user_id=OWNER,
+                    project_id=PROJECT, harness="claude_code", seq=1, at=now, received_at=now,
+                    data={"name": "coordinator", "flow_agent": "coordinator", "mode": "manual", "launch_mode": "own_login"},
+                ))
+                conn.execute(FactorySessionRow.__table__.insert().values(
+                    session_id=session_id, user_id=OWNER, project_id=PROJECT,
+                    projection=projection.model_dump(mode="json", exclude_computed_fields=True) | {"unread_mail": 0},
+                ))
+            for mail_id, owner, project, receiver, kind, read, announced in (
+                ("already-read", OWNER, PROJECT, "a", "mail", now, None),
+                ("announced", OWNER, PROJECT, "a", "mail", None, now),
+                ("held-peer", OWNER, PROJECT, "b", "peer_message", None, None),
+                ("notice", OWNER, PROJECT, "a", "notice", None, None),
+                ("other-owner", "other", PROJECT, "a", "mail", None, None),
+                ("other-project", OWNER, "other", "b", "mail", None, None),
+            ):
+                conn.exec_driver_sql("""
+                    INSERT INTO factory_mail (id, user_id, project_id, from_session, to_session, kind, subject, body,
+                                              read_at, announced_at, created_at) VALUES (?, ?, ?, 'peer', ?, ?, '', '', ?, ?, CURRENT_TIMESTAMP)
+                """, (mail_id, owner, project, receiver, kind, read.isoformat() if read else None,
+                      announced.isoformat() if announced else None))
+            command.upgrade(config, "937ea2d4569c")
+            assert conn.exec_driver_sql("""
+                SELECT id, to_session, original_to_session, prior_wake_session FROM factory_mail ORDER BY id
+            """).all() == [
+                ("already-read", "a", None, None), ("announced", "c", "a", "a"), ("held-peer", "c", "b", None),
+                ("notice", "a", None, None), ("other-owner", "a", None, None), ("other-project", "b", None, None),
+            ]
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert {row.session_id: row.unread_mail for row in read_session_rows(session=db)} == {"a": 0, "b": 0, "c": 2}
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.downgrade(config, "4d72b9ea6f31")
+            assert conn.exec_driver_sql("""
+                SELECT id, to_session FROM factory_mail WHERE id IN ('announced', 'held-peer') ORDER BY id
+            """).all() == [("announced", "a"), ("held-peer", "b")]
+    finally:
+        engine.dispose()

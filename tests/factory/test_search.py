@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event
-from sqlmodel import SQLModel, select
+from sqlmodel import SQLModel, delete, select
 
 from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
@@ -30,6 +30,7 @@ from cowork.factory.models import (
     FactoryWorkItemRow,
     LibraryPageRow,
     MailMessage,
+    PageVersionRow,
 )
 from cowork.factory.search import FACTORY_SEARCH_PATH, SEARCH_BLOCKING_ASK_KINDS, _agents, _work_items
 from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id, short_work_item_id
@@ -130,7 +131,9 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
     assert _search(client=library_api, q=short_work_item_id(foreign.id)) == []
     assert [hit["id"] for hit in _search(client=library_api, q="Start agent")] == ["agent-a"]
     assert _search(client=library_api, q="Old recipient")[0]["recipient_name"] is None
-    for negative in ("zebra", "start_work", "in the Trash", "private", "%", "_", "  "):
+    # The page's text holds the word, while a message's body never matches.
+    assert [(hit["type"], hit["id"]) for hit in _search(client=library_api, q="zebra")] == [("page", page.page_id)]
+    for negative in ("start_work", "in the Trash", "private", "%", "_", "  "):
         assert _search(client=library_api, q=negative) == []
 
     # The same window with a different active sidecar owner finds that account's work item by its ID.
@@ -375,6 +378,28 @@ def test_a_listed_source_is_never_the_persons_own_and_one_added_through_cowork_i
     })
     assert saved.status_code == 201, saved.text
     assert writers() == {"Onboarding notes": False, "Onboarding checklist": True}
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_page_matches_a_word_only_in_its_head_version_and_by_title_without_a_version(
+    factory_home, factory_work_item_project, write_report, library_api,
+):
+    uri = factory_home.db_uri
+    page = write_report("Quarterly notes", "An aardvark in the first version")
+    write_report("Quarterly notes", "The okapi appears only in the head", base_version=1)
+    archived = write_report("Archived notes", "An okapi in an archived page")
+    trash_page(db_uri=uri, owner_user_id="owner", page_id=archived.page_id)
+    write_report("Another owner's notes", "An okapi in another account", owner="other")
+    assert [(hit["type"], hit["id"], hit["title"]) for hit in _search(client=library_api, q=" OKAPI ")] == [
+        ("page", page.page_id, "Quarterly notes"),
+    ]
+    # Only the head version's text counts.
+    assert _search(client=library_api, q="aardvark") == []
+
+    versionless = write_report("Versionless report", "Body text")
+    with write_transaction(db_uri=uri) as db:
+        db.exec(delete(PageVersionRow).where(PageVersionRow.page_id == versionless.page_id))
+    assert [hit["id"] for hit in _search(client=library_api, q="versionless")] == [versionless.page_id]
 
 
 @pytest.mark.usefixtures("handoff_held")

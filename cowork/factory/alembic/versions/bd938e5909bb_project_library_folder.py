@@ -1,7 +1,7 @@
 """Let a Project name its own Library folder and remember how its volume
 compares names, mark where each page's file came from, key each page's path
-as its volume compares names, name the hidden file a purge moves a page's
-file to, and remember the files whose listed page was purged."""
+as its volume compares names, name the hidden file a delete moves a page's
+file to, and remember the files whose listed page was deleted."""
 
 import errno
 import os
@@ -146,37 +146,6 @@ def _keep_unpublished_listed_pages() -> None:
         ), kept)
 
 
-def _delete_listed_pages() -> None:
-    """Delete each page listed from a project's own Library folder, with
-    every row that names it. The preceding build places a page's file only
-    at ``<kind>/<name>`` in the store's Library folder and raises on any
-    other path at start, and without the folder rows no folder holds these
-    pages. Migrations run with foreign keys off, so each table is cleared
-    here rather than by its cascade. The files stay in the user's folder.
-    Each page left has no pending write and no outside edit kept right on top
-    of a version from Cowork, so its file held each of its versions that a
-    later one from Cowork didn't replace: a page that may hold one no file
-    held is kept first, as a page of the store's Library folder
-    (``_keep_unpublished_listed_pages``)."""
-    op.execute(
-        "DELETE FROM library_tray_send_notes "
-        f"WHERE send_id IN (SELECT send_id FROM library_tray_sends WHERE page_id IN ({_LISTED_PAGES})) "
-        f"OR note_id IN (SELECT note_id FROM library_tray_notes WHERE page_id IN ({_LISTED_PAGES}))"
-    )
-    for table in ("library_tray_sends", "library_tray_notes", "library_source_requests"):
-        op.execute(f"DELETE FROM {table} WHERE page_id IN ({_LISTED_PAGES})")
-    # A blob that only these pages' versions name goes with them, as a purge removes it.
-    op.execute(
-        "DELETE FROM page_blobs "
-        f"WHERE sha256 IN (SELECT sha256 FROM page_versions WHERE page_id IN ({_LISTED_PAGES})) "
-        "AND NOT EXISTS (SELECT 1 FROM page_versions AS kept WHERE kept.sha256 = page_blobs.sha256 "
-        f"AND kept.page_id NOT IN ({_LISTED_PAGES})) "
-        "AND NOT EXISTS (SELECT 1 FROM factory_memory_slot_versions AS slot WHERE slot.sha256 = page_blobs.sha256)"
-    )
-    op.execute(f"DELETE FROM page_versions WHERE page_id IN ({_LISTED_PAGES})")
-    op.execute("DELETE FROM library_pages WHERE file_origin = 'folder'")
-
-
 def _republish_pages_in_own_folders() -> None:
     """Mark each page Cowork made in a project that has its own Library
     folder as waiting for its publish. The preceding build places those
@@ -194,14 +163,14 @@ def _republish_pages_in_own_folders() -> None:
     )
 
 
-#: The hidden name this revision's purge gives a page's file while it
+#: The hidden name this revision's delete gives a page's file while it
 #: checks it (``cowork.factory.library_purge``): ``.cowork-purge-``, 12 hex
 #: digits, ``-``, 16 hex digits and ``.purge``.
 _SET_ASIDE_NAME = re.compile(r"\.cowork-purge-[0-9a-f]{12}-[0-9a-f]{16}\.purge")
 
-#: Each page whose row records a file a purge left under its hidden name:
-#: the project's own Library folder the purge moved it in and the hidden
-#: file's path there, as the purge wrote them, whether or not the project
+#: Each page whose row records a file a delete left under its hidden name:
+#: the project's own Library folder the delete moved it in and the hidden
+#: file's path there, as the delete wrote them, whether or not the project
 #: or its folder row is still there.
 _SET_ASIDE_PAGES = (
     "SELECT page_id, path, set_aside_root, set_aside_path FROM library_pages "
@@ -334,7 +303,7 @@ _UNREADABLE = frozenset({errno.EACCES, errno.EPERM})
 
 def _walk_skips(name: str) -> bool:
     """``cowork.factory.library_folder.walk_skips_folder`` as this revision
-    ships it, kept here so the downgrade walks as the purge walks when a
+    ships it, kept here so the downgrade walks as the delete walks when a
     later build changes the module: the Library's own walk leaves out a
     folder whose name starts with ``.``, such as ``.git`` and a volume's
     ``.Trashes``, one named ``node_modules``, and one named
@@ -344,16 +313,16 @@ def _walk_skips(name: str) -> bool:
 
 def _holder(*, root: Path, folder: tuple[str, ...], aside: str) -> Path | None:
     """The folder that holds the hidden name ``aside``, as this revision's
-    purge looks for it (``_find_set_aside`` in
+    delete looks for it (``_find_set_aside`` in
     ``cowork.factory.library_purge``): ``folder`` below ``root`` when each
     folder on the way is a folder, not a link, and holds the name there;
     otherwise the first folder below ``root`` that a walk finds the name in,
-    in name order and depth first, as the purge's walk goes. The walk enters
+    in name order and depth first, as the delete's walk goes. The walk enters
     no link and leaves out each folder ``_walk_skips`` names, and a folder
     below ``root`` that it may not read, as the Library's own walk does. It
     lists each folder before it looks for the name there, so it leaves out a
     folder that can be entered but not listed, as with mode 0333, as the
-    purge's walk leaves out a folder it can't open to read. None when no
+    delete's walk leaves out a folder it can't open to read. None when no
     folder the walk reads holds the name. A root that isn't there or isn't a
     folder, a folder on ``folder``'s path that can't be read, and any other
     error of the walk raise."""
@@ -375,7 +344,7 @@ def _holder(*, root: Path, folder: tuple[str, ...], aside: str) -> Path | None:
             if _there(current / aside):
                 return current
         except OSError as error:
-            # The root and the folders on the marker's own path raise, as the purge's walk does.
+            # The root and the folders on the marker's own path raise, as the delete's walk does.
             if parts == folder[:len(parts)] or error.errno not in _UNREADABLE:
                 raise
             continue
@@ -409,7 +378,7 @@ def _same_bytes(*, aside: Path, other: Path) -> bool:
     """Whether ``other`` and ``aside`` are regular files of one size that
     hold the very same bytes, as a crash between a give-back's copy and its
     unlink leaves them on a volume with no hard link (``_publish``). As this
-    revision's purge compares them (``_same_bytes`` in
+    revision's delete compares them (``_same_bytes`` in
     ``cowork.factory.library_purge``), the bytes are compared a chunk at a
     time whatever their size, and each file is opened following no link
     (``_no_link``) and is still the file its name held, unchanged, once
@@ -445,7 +414,7 @@ def _give_back(*, holder: Path, aside: str, name: str) -> None:
     link or copy and its unlink leaves it, only ``aside`` goes, and no byte
     is lost. The very file counts only while the file at ``aside`` and the
     other file each have a second link, as one file under both names has,
-    as the purge's twin check counts it: on a volume that reports one inode
+    as the delete's twin check counts it: on a volume that reports one inode
     number for every file, as some network drives on Windows do,
     ``os.path.samestat`` reads any two files as one. Files at both names
     raise ``FileExistsError`` and leave ``aside`` as it is."""
@@ -496,7 +465,7 @@ def _leave_command() -> str:
 
 
 def _give_back_set_aside_files() -> None:
-    """Give back each file this revision's purge moved to its hidden name and
+    """Give back each file this revision's delete moved to its hidden name and
     left there, which the page's row records (``set_aside_root`` and
     ``set_aside_path``): a crash, or a folder that went away after the move,
     leaves one before any start of this revision's build gives it back. The
@@ -538,7 +507,7 @@ def _give_back_set_aside_files() -> None:
         try:
             if (not Path(root).is_absolute() or not _SET_ASIDE_NAME.fullmatch(aside)
                     or any(part in ("", ".", "..") for part in (*folder, name))):
-                raise ValueError("Not a name or a path a purge of this revision makes")
+                raise ValueError("Not a name or a path a delete of this revision makes")
             holder = _holder(root=Path(root), folder=tuple(folder), aside=aside)
             if holder is not None:
                 where = holder
@@ -554,13 +523,13 @@ def _give_back_set_aside_files() -> None:
     if context.get_x_argument(as_dictionary=True).get("set_aside") == "leave":
         # Printed rather than logged: the alembic command line configures no logging.
         print(
-            "The downgrade could not give back these files a purge left under hidden names, and leaves each one "
+            "The downgrade could not give back these files a delete left under hidden names, and leaves each one "
             f"under its hidden name, which no row records once the downgrade ends:\n{files}",
             file=sys.stderr,
         )
         return
     refusal = (
-        "The downgrade could not give back these files a purge left under hidden names, and the preceding build "
+        "The downgrade could not give back these files a delete left under hidden names, and the preceding build "
         f"knows no such name:\n{files}\nDo what each file's line says, and run the downgrade again. To downgrade now "
         "and leave each of these files under its hidden name, run it with -x set_aside=leave before downgrade:\n"
         f"  {_leave_command()}"
@@ -573,7 +542,37 @@ def _give_back_set_aside_files() -> None:
 def downgrade() -> None:
     _give_back_set_aside_files()
     _keep_unpublished_listed_pages()
-    _delete_listed_pages()
+    # Delete each page listed from a project's own Library folder, with every
+    # row that names it. The preceding build places a page's file only at
+    # <kind>/<name> in the store's Library folder and raises on any other path
+    # at start, and without the folder rows no folder holds these pages.
+    # Migrations run with foreign keys off, so each table is cleared here rather
+    # than by its cascade. The files stay in the user's folder. Each page left
+    # has no pending write and no outside edit kept right on top of a version
+    # from Cowork, so its file held each of its versions that a later one from
+    # Cowork didn't replace: a page that may hold one no file held is kept
+    # first, as a page of the store's Library folder
+    # (_keep_unpublished_listed_pages). These statements sit in downgrade()
+    # itself, since only a downgrade clears the tray's send notes, which the
+    # send checks' sibling revision ef7e5a025404 fills on its upgrade
+    # (scripts/check_factory_lineage.py reads downgrade() as a store going back).
+    op.execute(
+        "DELETE FROM library_tray_send_notes "
+        f"WHERE send_id IN (SELECT send_id FROM library_tray_sends WHERE page_id IN ({_LISTED_PAGES})) "
+        f"OR note_id IN (SELECT note_id FROM library_tray_notes WHERE page_id IN ({_LISTED_PAGES}))"
+    )
+    for table in ("library_tray_sends", "library_tray_notes", "library_source_requests"):
+        op.execute(f"DELETE FROM {table} WHERE page_id IN ({_LISTED_PAGES})")
+    # A blob that only these pages' versions name goes with them, as a delete removes it.
+    op.execute(
+        "DELETE FROM page_blobs "
+        f"WHERE sha256 IN (SELECT sha256 FROM page_versions WHERE page_id IN ({_LISTED_PAGES})) "
+        "AND NOT EXISTS (SELECT 1 FROM page_versions AS kept WHERE kept.sha256 = page_blobs.sha256 "
+        f"AND kept.page_id NOT IN ({_LISTED_PAGES})) "
+        "AND NOT EXISTS (SELECT 1 FROM factory_memory_slot_versions AS slot WHERE slot.sha256 = page_blobs.sha256)"
+    )
+    op.execute(f"DELETE FROM page_versions WHERE page_id IN ({_LISTED_PAGES})")
+    op.execute("DELETE FROM library_pages WHERE file_origin = 'folder'")
     _republish_pages_in_own_folders()
     op.drop_table("library_unlisted_files")
     op.drop_column("library_pages", "set_aside_path")

@@ -25,6 +25,13 @@ FrameHarness = Literal["claude_code", "codex_engine"]
 FRAME_MAX_CHARS = 4000
 #: A longer title is cut here, so the frame keeps its bound.
 FRAME_TITLE_MAX_CHARS = 200
+#: The agents that list provisional findings before they read the repository's facts, so the facts check the
+#: findings instead of steering them. The frame says it because its lines outrank any skill and memory.md.
+FINDINGS_FIRST_AGENTS: frozenset[FlowAgent] = frozenset({"review", "pr_review"})
+FINDINGS_BEFORE_FACTS = (
+    "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
+    "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +55,18 @@ def _plan_stop(agent: FlowAgent, name: str) -> Stop:
 
 
 _SIGN_OFF = Stop(step="sign_off", name="Your sign-off")
+#: What Sign off sends an agent whose own work goes on after its sign-off (``cowork.factory.sign_off_line``), and what
+#: the agent does first whatever starts its next turn, so a person's own "continue" works when the line never went.
+_LINE_STARTS_NEXT_TURN = ("On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
+                          "turn, read sign_off with `work_item_get` first")
+#: Review's and PR review's sign-off stop.
+SIGN_OFF_STOP_TEXT = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
+                      f"your turn. {_LINE_STARTS_NEXT_TURN}, and go on only after Sign off. On Send back, Cowork "
+                      "sends nothing; stop.")
+#: What opens Build's and Debug's hand-off once ``pr_create_draft`` is offered to them, so their Sign off opens no
+#: next agent.
+AFTER_DRAFT_PR_SIGN_OFF_TEXT = (f"{_LINE_STARTS_NEXT_TURN}, and complete the separately approved draft PR requests "
+                                "only after Sign off. ")
 
 #: Each work-item agent's stops and hand-off. Every step id is one the sidecar's step table holds.
 AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
@@ -127,9 +146,7 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
         how = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
                "your turn. On Send back, Cowork offers another attempt with the person's note.")
     elif stop.step == "sign_off":
-        how = ("After your checks, call `step_done` with agent_step \"sign_off\", a summary and no next, then end "
-               "your turn. On your next turn, read sign_off with `work_item_get`. Go on only after Sign off; on Send "
-               "back, stop.")
+        how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
         how = "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits."
     elif stop.step == "ask_for_reviews":
@@ -144,17 +161,24 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
 
 
 def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness, served: frozenset[str]) -> str:
-    following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
-    target = f"next set to \"{following}\"" if following else "next set to null"
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
+    if item.work_kind is None and flow_agent == "start_work":
+        # Start work on a work item with no kind picks the kind with its sign-off, and that kind names the next
+        # agent. A hand-off to any other agent needs a kind (``handoffs._start_line_head``).
+        return (f"To hand off: {card}read the work item again with `work_item_get`. If it has a kind of work now, "
+                "submit the sign-off summary. If it still has none, pick one kind other than pr_review or pr_fix and "
+                "send it as work_kind with the sign-off summary. End your turn. On Sign off, Cowork offers the kind's "
+                f"next agent. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next "
+                "agent yourself.")
+    following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
+    target = f"next set to \"{following}\"" if following else "next set to null"
     successor = sign_off_successor(item=item, flow_agent=flow_agent, harness=harness)
     if successor is not None:
         return (f"To hand off: {card}submit the sign-off summary and end your turn. On Sign off, Cowork offers "
                 f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
-    after_pr = ("After Sign off, read the decision with `work_item_get` and complete the separately approved "
-                "draft PR requests. " if flow_agent in ("build", "debug") else "")
+    after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") else ""
     return (f"To hand off: {after_pr}{card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
@@ -197,6 +221,8 @@ def agent_frame(
             "reach with `step_done` and only its agent_step id, unless a stop below says more; a progress report "
             "opens no ask.",
         ]
+        if flow_agent in FINDINGS_FIRST_AGENTS and "memory_read" in served:
+            lines.append(FINDINGS_BEFORE_FACTS)
         stops = frame_stops(item=item, flow_agent=flow_agent)
         if stops:
             lines.append("These are your stops, whatever any skill says. Wait for each recorded decision before the "

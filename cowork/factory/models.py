@@ -259,14 +259,26 @@ class EngineAdapterCursor(FactoryModel, table=True):
     cancel_requested: bool = False
 
 
+# Shared with the timer query so SQLite can use its partial index on each tick.
+COORDINATOR_REMINDER_CANDIDATE = sa.text(
+    "json_extract(projection, '$.flow_agent') = 'coordinator' AND "
+    "json_extract(projection, '$.state') IN ('working', 'idle', 'needs_you', 'waiting_outside', 'limit_reached', 'stopped')"
+)
+
+
 class FactorySessionRow(FactoryModel, table=True):
     """The agent's current state, reduced from stored events in stream order."""
 
     __tablename__ = "factory_session_rows"
+    __table_args__ = (
+        sa.Index("ix_factory_coordinator_reminders", "coordinator_first_started_at", sqlite_where=COORDINATOR_REMINDER_CANDIDATE),
+    )
 
     session_id: str = Field(primary_key=True, max_length=255)
     user_id: str = Field(max_length=255)
     project_id: str = Field(max_length=255)
+    # A live coordinator keeps its original four-hour clock when the user deletes its journal.
+    coordinator_first_started_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: A SessionProjection, including the reducer's inputs for the next event.
     projection: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
 
@@ -629,7 +641,8 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     prs: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     combined_from: list[str] = Field(sa_type=sa.JSON)
-    # The first start fixes only a user-picked kind. The coordinator can classify an unpicked one later.
+    # The first start fixes only a user-picked kind. Start work picks an unpicked one with its sign-off, and that
+    # pick stays open to the user's Change until the agent after Start work starts.
     work_kind_fixed: bool = False
     first_session_id: str | None = None
     first_launch_id: str | None = None
@@ -682,6 +695,8 @@ class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     retired_remote: str | None = None
     branch_ownership_intervals: dict[str, list[list[str | None]]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     branch_retired_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: The facts tier the repository named when the work item selected it (``WorkItemRepository.tier_key``).
+    tier_key: str | None = None
 
 
 class FactoryPullRequestRow(FactoryModel, table=True):
@@ -1191,7 +1206,7 @@ class LibraryPageRow(FactoryModel, table=True):
         sa.Index("ix_library_trashed", "trashed_at"),
         sa.Index("ix_library_reminder_due", sa.text("json_extract(remind_later, '$.until')"),
                  sqlite_where=sa.text("remind_later IS NOT NULL AND trashed_at IS NULL")),
-        # Not partial: a page in the Trash keeps its key, so the file it leaves behind never lists again.
+        # Not partial: an archived page keeps its key, so the file it leaves behind never lists again.
         sa.Index("ux_library_pages_project_path_key", "project_id", "path_key", unique=True),
     )
 
@@ -1230,11 +1245,11 @@ class LibraryPageRow(FactoryModel, table=True):
     docs_artifact_id: str | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
     updated_at: datetime = Field(sa_type=UTCDateTime)
-    #: When the user moved the page to the Trash; None while it is listed.
+    #: When the user archived the page; None while it is listed.
     trashed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
-    #: Where the purge moves the page's file while it checks it
+    #: Where the delete moves the page's file while it checks it
     #: (``cowork.factory.library_purge``): the project's own Library folder
-    #: the purge moves it in, absolute, as the project's folder row gave it.
+    #: the delete moves it in, absolute, as the project's folder row gave it.
     #: Set with ``set_aside_path`` in a write committed before the move and
     #: cleared with it in the write that settles the file, so a file left
     #: there always has a row that records it; None otherwise.
@@ -1245,7 +1260,7 @@ class LibraryPageRow(FactoryModel, table=True):
 
 
 class LibraryUnlistedFile(FactoryModel, table=True):
-    """A file in a project's own Library folder whose listed page was purged.
+    """A file in a project's own Library folder whose listed page was deleted.
     The file stays where it is, and the listing never lists it again."""
 
     __tablename__ = "library_unlisted_files"
@@ -1432,6 +1447,11 @@ class LibraryTraySendRow(FactoryModel, table=True):
     #: more than ``TRAY_REOPENABLE_KEPT`` such sends, or a records delete of
     #: the writer removed the turns it waits on (``tray_joins``).
     closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When the sidecar's check of the send is next due: a ``typed`` or
+    #: ``next_step`` send's submit check (``TRAY_SUBMIT_CHECK_SECONDS``), or
+    #: a ``queued`` one's (``TRAY_QUEUED_CHECK_SECONDS``). None while no
+    #: check waits, as for a ``next_step`` send whose turn still runs.
+    check_due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
 
@@ -1447,6 +1467,8 @@ class LibraryTraySendNoteRow(FactoryModel, table=True):
     position: int
     resolved_version: int
     line: int
+    #: The note's number in the tray as the user saw it at Send.
+    number: int | None = None
 
 
 class FactorySendRecordRow(FactoryModel, table=True):
@@ -1504,11 +1526,20 @@ class FactorySendRecordRow(FactoryModel, table=True):
     #: ``send_record_closed`` rather than making it again
     #: (``send_records.close_send_records_at_records_delete``).
     records_deleted_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When the record's next check is due: a ``written`` record's submit
+    #: check, or a ``queued`` one's. None while no check waits.
+    check_due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: The writer's turn whose prompt held the record's text.
+    reading_turn_index: int | None = None
+    read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    resolved_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
 class MemorySlotVersion(FactoryModel, table=True):
     """The bytes of one version of a memory slot or a standard. ``project_key`` names its tier: the global tier
-    (empty), a project (its id), the operator's (``MANAGED_PROJECT_KEY``) or the standards (``STANDARDS_KEY``)."""
+    (empty), a project (its id), the operator's (``MANAGED_PROJECT_KEY``), the standards (``STANDARDS_KEY``) or a
+    repository's (``REPOSITORY_KEY_PREFIX`` and its host and path)."""
 
     __tablename__ = "factory_memory_slot_versions"
 
@@ -1544,6 +1575,39 @@ class MemoryRuleQuote(FactoryModel, table=True):
     turn_id: str | None
     session_id: str | None
     updated_at: datetime = Field(sa_type=UTCDateTime)
+
+
+#: ``card``: the user saved it from a rule card. ``automatically``: Autopilot saved it with no card.
+FactSavedBy = Literal["card", "automatically"]
+
+
+class MemorySource(FactoryModel, table=True):
+    """Where each repository fact and each project lesson Cowork saved came from, on a card or by Autopilot, keyed
+    by its tier (the repository's key or the project's id) and the hash of its normalized text.
+
+    It copies a fact's command and its ``tool.used`` event's data without the
+    output, so a delete of the agent's events leaves the source intact. A card
+    keeps the command and the agent's row keeps its name, so a delete before the
+    Save loses none of what Memories shows, only ``tool_use_id`` and
+    ``evidence``, which the event alone held.
+    """
+
+    __tablename__ = "factory_memory_sources"
+
+    project_key: str = Field(primary_key=True)
+    text_hash: str = Field(primary_key=True)
+    saved_by: FactSavedBy = Field(sa_type=sa.String)  # type: ignore[call-overload]
+    #: The agent's launch name, when its session row has one.
+    agent: str | None = None
+    work_item_id: str | None = None
+    session_id: str | None = None
+    #: When it was saved; a duplicate proposal moves it forward.
+    at: datetime = Field(sa_type=UTCDateTime)
+    command: str | None = None
+    tool_use_id: str | None = None
+    #: The evidence event's source: ``hook`` for Claude Code, ``engine`` for Codex.
+    source: str | None = None
+    evidence: dict | None = Field(default=None, sa_type=sa.JSON)
 
 
 class FactoryRequestRecordRow(FactoryModel, table=True):
@@ -1664,6 +1728,8 @@ class MailMessage(FactoryModel, table=True):
         sa.Index("ix_factory_mail_chain", "chain_id", "to_session"),
         sa.Index("ix_factory_mail_history_incoming", "user_id", "project_id", "to_session", "created_at", "id",
                  sqlite_where=sa.text(PEER_HISTORY_FILTER)),
+        sa.Index("ix_factory_mail_history_original", "user_id", "project_id", "original_to_session", "created_at", "id",
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER + " AND original_to_session IS NOT NULL")),
         sa.Index("ix_factory_mail_history_outgoing", "user_id", "project_id", "from_session", "created_at", "id",
                  sqlite_where=sa.text(PEER_HISTORY_FILTER)),
     )
@@ -1676,6 +1742,10 @@ class MailMessage(FactoryModel, table=True):
     from_session: str | None = Field(default=None, max_length=255)
     #: A session ID, or ``user`` for a message to the user.
     to_session: str = Field(max_length=255)
+    #: Immutable first recipient once an unread peer message follows a coordinator replacement.
+    original_to_session: str | None = Field(default=None, max_length=255)
+    #: A wake that happened before forwarding belongs to the session it actually woke.
+    prior_wake_session: str | None = Field(default=None, max_length=255)
     subject: str
     body: str
     in_reply_to: str | None = Field(default=None, max_length=64)

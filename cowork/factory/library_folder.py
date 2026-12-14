@@ -991,8 +991,8 @@ def _listing(*, db_uri: str, project_id: UUID, listed: int) -> ProjectLibraryFol
 class _Known(NamedTuple):
     """What the store already holds for a listing's files."""
 
-    #: The key of each page of the project, those in the Trash included, and
-    #: of each file a purge left unlisted, under the folder's rule.
+    #: The key of each page of the project, the archived ones included, and
+    #: of each file a delete left unlisted, under the folder's rule.
     project_keys: set[str]
     #: The key of every page in the store, for the files the walk found in
     #: Cowork's own file name pattern.
@@ -1039,10 +1039,10 @@ def _known(*, session: Session, project_id: UUID, walk: FolderWalk) -> _Known:
 
 def _new_files(*, walk: FolderWalk, known: _Known, names: NameFolding) -> list[FolderFile]:
     """The files a listing adds pages for: each one whose key under the
-    folder's rule (``names``) no page of the project holds and a purge didn't
+    folder's rule (``names``) no page of the project holds and a delete didn't
     leave unlisted, and that isn't in Cowork's own file name pattern with no
     page in this store (``_created_key``), which another store or an older
-    database made and deletes at its own purge. No two files on the folder's
+    database made and deletes when the person deletes its page there. No two files on the folder's
     volume share a key, so a name that volume tells apart from a page's, such
     as one in a folder renamed in case only on a volume that tells case
     apart, is a new file, as after any rename. One file can have two keys,

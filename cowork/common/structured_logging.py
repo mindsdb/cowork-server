@@ -41,12 +41,12 @@ EVENT_FIELDS = frozenset(
         # A Library page's version (cowork.factory.library).
         "version",
         # The Library folder and the hidden file in it that a Library page's
-        # purge marker records, when nothing could look for the file there
+        # delete marker records, when nothing could look for the file there
         # (cowork.factory.library_purge._set_aside_folder), and the hidden
-        # file a purge could not put back (_put_back).
+        # file a delete could not put back (_put_back).
         "library_folder",
         "set_aside_file",
-        # The file a Library page's purge put back beside a file that took
+        # The file a Library page's delete put back beside a file that took
         # its name, under a kept name (cowork.factory.library_purge._put_back).
         "kept_file",
         # Basename of a legacy Code project skipped by the desktop import.

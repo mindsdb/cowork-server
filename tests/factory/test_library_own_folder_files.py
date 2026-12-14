@@ -1,5 +1,5 @@
 """A project's own Library folder after the listing: the watcher watches each
-folder that holds a page, at any depth; the purge keeps a listed file byte for
+folder that holds a page, at any depth; the delete keeps a listed file byte for
 byte; and images and Restore file resolve against the folder."""
 
 import asyncio
@@ -19,28 +19,31 @@ import tracemalloc
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from cowork.common import paths
 from cowork.common.paths import rejoined_path
 from cowork.common.structured_logging import make_formatter
-from cowork.factory import library, library_actions, library_purge, library_watcher, write_path
+from cowork.factory import library, library_actions, library_purge, library_watcher, start, write_path
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library import LibraryError
 from cowork.factory.library_action_contracts import LibraryActionPage, LibraryActionRequest
-from cowork.factory.library_contracts import TRASH_RETENTION, PageActor, path_key
+from cowork.factory.library_contracts import PageActor, path_key
 from cowork.factory.library_folder import list_library_folder, save_library_folder
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
 from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory.test_factory_lineage import LIBRARY_FOLDER_ROLLBACK, LIBRARY_FOLDER_ROLLBACK_HEAD, _factory_heads
 from tests.factory.test_library_project_folder import (
     LISTED,
     OWNER,
     PNG,
+    _delete_archived,
     _delete_project,
     _list_file,
     _put,
@@ -89,13 +92,9 @@ def _edit(*, file: Path, body: bytes) -> None:
 
 
 def _fingerprint(*, file: Path) -> tuple[str, int, int]:
-    """What a purge that rewrote or replaced the file would change: its bytes' sha256, its inode and its mtime."""
+    """What a delete that rewrote or replaced the file would change: its bytes' sha256, its inode and its mtime."""
     info = os.lstat(file)
     return hashlib.sha256(file.read_bytes()).hexdigest(), info.st_ino, info.st_mtime_ns
-
-
-def _past_retention() -> datetime:
-    return datetime.now(UTC) + TRASH_RETENTION + timedelta(days=1)
 
 
 # --- The watcher -------------------------------------------------------------
@@ -230,10 +229,10 @@ def test_a_stop_past_the_entry_limit_in_one_subfolder_leaves_the_projects_other_
     assert watcher.refresh.is_set()
 
 
-# --- The purge and the Trash -------------------------------------------------
+# --- The delete and Archived -------------------------------------------------
 
 
-def test_the_purge_keeps_a_listed_file_byte_for_byte_and_no_later_listing_lists_it_again(
+def test_the_delete_keeps_a_listed_file_byte_for_byte_and_no_later_listing_lists_it_again(
     factory_home, factory_work_item_project, tmp_path,
 ):
     db_uri = factory_home.db_uri
@@ -246,7 +245,7 @@ def test_the_purge_keeps_a_listed_file_byte_for_byte_and_no_later_listing_lists_
     before = _fingerprint(file=file)
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _fingerprint(file=file) == before
     assert not leftover.exists()
@@ -261,13 +260,13 @@ def test_the_purge_keeps_a_listed_file_byte_for_byte_and_no_later_listing_lists_
 
 @POSIX_ONLY
 @pytest.mark.parametrize("broken", ["link", "unreadable"])
-def test_the_purge_of_a_listed_page_whose_folder_it_cant_read_still_purges_it_and_keeps_the_file(
+def test_the_delete_of_a_listed_page_whose_folder_it_cant_read_still_deletes_it_and_keeps_the_file(
     factory_home, factory_work_item_project, tmp_path, caplog, broken,
 ):
-    """A listed page's purge removes nothing of the user's, so a folder it
+    """A listed page's delete removes nothing of the user's, so a folder it
     can't open, now behind a link or one the sidecar may not read, holds no
     temporary copy it can reach. A page Cowork made in such a folder still
-    waits for the next purge, since its file is Cowork's to remove."""
+    waits for the next delete, since its file is Cowork's to remove."""
     if broken == "unreadable" and os.geteuid() == 0:
         pytest.skip("permission bits stop only a sidecar that doesn't run as root")
     db_uri = factory_home.db_uri
@@ -291,23 +290,23 @@ def test_the_purge_of_a_listed_page_whose_folder_it_cant_read_still_purges_it_an
         kept = file
     try:
         with caplog.at_level(logging.WARNING, logger=library_purge.__name__):
-            purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+            deleted = _delete_archived(db_uri=db_uri)
     finally:
         if broken == "unreadable":
             for broken_folder in broken_folders:
                 broken_folder.chmod(0o755)
 
-    assert purged == 1
+    assert deleted == 1
     assert factory_home.rows(sql="SELECT page_id FROM library_pages") == [(made_id,)]
     assert factory_home.rows(sql="SELECT path FROM library_unlisted_files") == [("reports/a.md",)]
     assert kept.read_bytes() == b"# A\n"
     assert [
         (record.event, record.page_id) for record in caplog.records
-        if record.name == library_purge.__name__ and record.event == "factory_library_purge_copies_unreachable"
-    ] == [("factory_library_purge_copies_unreachable", listed_id)]
+        if record.name == library_purge.__name__ and record.event == "factory_library_delete_copies_unreachable"
+    ] == [("factory_library_delete_copies_unreachable", listed_id)]
 
 
-def test_the_purge_of_a_page_cowork_made_in_the_folder_removes_its_file(
+def test_the_delete_of_a_page_cowork_made_in_the_folder_removes_its_file(
     factory_home, factory_work_item_project, tmp_path,
 ):
     db_uri = factory_home.db_uri
@@ -318,7 +317,7 @@ def test_the_purge_of_a_page_cowork_made_in_the_folder_removes_its_file(
     assert file.read_bytes() == b"# source\n"
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert not file.exists()
     assert file.parent.is_dir()
@@ -326,15 +325,15 @@ def test_the_purge_of_a_page_cowork_made_in_the_folder_removes_its_file(
 
 
 @pytest.mark.parametrize("change", [
-    "editor", "after-the-purge-scans-its-folder", pytest.param("link", marks=POSIX_ONLY), "folder",
+    "editor", "after-the-delete-scans-its-folder", pytest.param("link", marks=POSIX_ONLY), "folder",
 ])
-def test_the_purge_keeps_what_the_person_put_at_a_page_cowork_made_in_the_folder_while_it_sat_in_the_trash(
+def test_the_delete_keeps_what_the_person_put_at_a_page_cowork_made_in_the_folder_while_it_sat_archived(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, change,
 ):
-    """Nothing watches a page in the Trash, so an edit made in the folder meanwhile, by an editor, a git pull or
-    a sync, is in no version. The purge reads the file right before its unlink, so an edit that lands after the
-    purge scanned the folder for a crashed publish's copies stays too, and so does a link or a folder the person
-    put at the page's path. The page and its versions go, the copy goes, and the path is recorded as a purged
+    """Nothing watches a page archived, so an edit made in the folder meanwhile, by an editor, a git pull or
+    a sync, is in no version. The delete reads the file right before its unlink, so an edit that lands after the
+    delete scanned the folder for a crashed publish's copies stays too, and so does a link or a folder the person
+    put at the page's path. The page and its versions go, the copy goes, and the path is recorded as a deleted
     listed page's is, so no later listing lists it."""
     db_uri = factory_home.db_uri
     project = factory_work_item_project
@@ -349,7 +348,7 @@ def test_the_purge_keeps_what_the_person_put_at_a_page_cowork_made_in_the_folder
     outside = tmp_path / "theirs.md"
     if change == "editor":
         _edit(file=file, body=words)
-    elif change == "after-the-purge-scans-its-folder":
+    elif change == "after-the-delete-scans-its-folder":
         scan = library_purge.dir_scandir
 
         def edited_after_the_scan(pinned):
@@ -368,7 +367,7 @@ def test_the_purge_keeps_what_the_person_put_at_a_page_cowork_made_in_the_folder
         (file / "inside.md").write_bytes(words)
     assert library.page_watch_targets(db_uri=db_uri).pages == {}
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     if change == "link":
         assert file.is_symlink() and outside.read_bytes() == words
@@ -391,8 +390,8 @@ def test_the_purge_keeps_what_the_person_put_at_a_page_cowork_made_in_the_folder
     )
 
 
-def _trashed_page_in_own_folder(*, db_uri: str, project_id: str, tmp_path: Path) -> tuple[str, Path]:
-    """A page Cowork made in the project's own Library folder, in the Trash, and its file."""
+def _archived_page_in_own_folder(*, db_uri: str, project_id: str, tmp_path: Path) -> tuple[str, Path]:
+    """A page Cowork made in the project's own Library folder, archived, and its file."""
     folder = _own_folder(db_uri=db_uri, project_id=project_id, tmp_path=tmp_path)
     page_id = _store_page(db_uri=db_uri, project_id=project_id, kind="source")
     file = folder / _row(db_uri=db_uri, page_id=page_id).path
@@ -405,14 +404,14 @@ def _left_in(folder: Path) -> dict[str, bytes]:
 
 
 @pytest.mark.parametrize("when", ["after-the-scan", "after-the-move"])
-def test_a_folder_renamed_during_the_purge_keeps_the_persons_edit_in_the_renamed_folder(
+def test_a_folder_renamed_during_the_delete_keeps_the_persons_edit_in_the_renamed_folder(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, when,
 ):
-    """The purge acts on the folder it pinned, so a rename of that folder in Finder or by a sync, whenever it lands,
+    """The delete acts on the folder it pinned, so a rename of that folder in Finder or by a sync, whenever it lands,
     moves the person's edit with it, and the check reads the very file the unlink would remove. The edit is in no
     version, so it stays in the renamed folder under its own name."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nTwo weeks of the person's own notes, written in their editor.\n"
     _edit(file=file, body=words)
     renamed = file.parent.with_name("sources-renamed")
@@ -426,7 +425,7 @@ def test_a_folder_renamed_during_the_purge_keeps_the_persons_edit_in_the_renamed
 
     monkeypatch.setattr(library_purge, hooked, renamed_meanwhile)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(renamed) == {file.name: words}
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ?", parameters=(page_id,)) == [
@@ -438,10 +437,10 @@ def test_an_editor_save_that_moves_the_old_file_aside_first_keeps_its_new_file(
     factory_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
     """An editor that saves by moving the old file aside and writing the new one, as vim's backup does, can leave
-    the name empty while the purge looks. A missing file unlinks nothing, so the new file that lands before the
-    purge's first unlink, here of a crashed publish's copy, stays."""
+    the name empty while the delete looks. A missing file unlinks nothing, so the new file that lands before the
+    delete's first unlink, here of a crashed publish's copy, stays."""
     db_uri = factory_home.db_uri
-    _, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    _, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     copy = file.with_name(f"{paths._staged_copy_prefix(file.name)}{uuid4().hex[:16]}.tmp")
     copy.write_bytes(b"# source\n")
     words = b"# source\n\nThe person's new words, saved just now.\n"
@@ -463,21 +462,21 @@ def test_an_editor_save_that_moves_the_old_file_aside_first_keeps_its_new_file(
     monkeypatch.setattr(library_purge, "dir_scandir", moved_aside_after_the_scan)
     monkeypatch.setattr(library_purge, "dir_unlink", saved_before_the_first_unlink)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(file.parent) == {file.name: words, f"{file.name}~": b"# source\n"}
 
 
 @pytest.mark.parametrize("lands", ["before-the-move", "before-the-unlink"])
-def test_an_editor_save_during_the_purge_stays_and_only_coworks_own_bytes_go(
+def test_an_editor_save_during_the_delete_stays_and_only_coworks_own_bytes_go(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, lands,
 ):
-    """An editor's save that renames its new file over the page's file before the purge moves the name aside is the
-    file the purge moves and checks: it holds no version, so it goes back. One that lands after the move, as late
-    as right before the unlink, writes a new file at the name, which the purge never touches, while the moved
+    """An editor's save that renames its new file over the page's file before the delete moves the name aside is the
+    file the delete moves and checks: it holds no version, so it goes back. One that lands after the move, as late
+    as right before the unlink, writes a new file at the name, which the delete never touches, while the moved
     file, Cowork's own bytes, goes."""
     db_uri = factory_home.db_uri
-    _, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    _, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's new words, saved just now.\n"
     hooked = "dir_rename" if lands == "before-the-move" else "dir_unlink"
     original = getattr(library_purge, hooked)
@@ -492,25 +491,25 @@ def test_an_editor_save_during_the_purge_stays_and_only_coworks_own_bytes_go(
 
     monkeypatch.setattr(library_purge, hooked, saved_meanwhile)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(file.parent) == {file.name: words}
 
 
 @pytest.mark.parametrize("publish", ["exclusive", "copy"])
-def test_the_persons_edit_the_purge_moved_aside_takes_a_name_beside_a_file_that_took_its_name_meanwhile(
+def test_the_persons_edit_the_delete_moved_aside_takes_a_name_beside_a_file_that_took_its_name_meanwhile(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, publish,
 ):
-    """A file that lands at the page's name while the purge checks the person's edit it moved aside keeps the name,
+    """A file that lands at the page's name while the delete checks the person's edit it moved aside keeps the name,
     and the edit goes back beside it under a visible name, never over it, with a warning whose JSON log line names
     the kept file. A volume with no hard link and no exclusive rename, such as exFAT and FAT32 on macOS, gets the
     edit back by a copy to a file created only where no name is."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(
+    page_id, file = _archived_page_in_own_folder(
         db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path,
     )
     edited = b"# source\n\nThe person's edit from last week.\n"
-    landed = b"# source\n\nA sync's copy that landed during the purge.\n"
+    landed = b"# source\n\nA sync's copy that landed during the delete.\n"
     _edit(file=file, body=edited)
     check = library_purge._holds_a_stored_version
 
@@ -526,26 +525,26 @@ def test_the_persons_edit_the_purge_moved_aside_takes_a_name_beside_a_file_that_
         monkeypatch.setattr(library_purge, "dir_publish_exclusively", no_exclusive_publish)
 
     with caplog.at_level(logging.WARNING, logger=library_purge.__name__):
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+        assert _delete_archived(db_uri=db_uri) == 1
 
     left = _left_in(file.parent)
     beside = [name for name in left if name != file.name]
     assert len(beside) == 1 and beside[0].startswith(f"{file.stem} (kept ") and beside[0].endswith(".md")
     assert (left[file.name], left[beside[0]]) == (landed, edited)
     assert [_logged(record) for record in caplog.records if record.name == library_purge.__name__] == [
-        {"event": "factory_library_purge_kept_beside", "page_id": page_id, "kept_file": str(file.parent / beside[0])},
+        {"event": "factory_library_delete_kept_beside", "page_id": page_id, "kept_file": str(file.parent / beside[0])},
     ]
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ?", parameters=(page_id,)) == [
         (0,),
     ]
 
 
-#: The hidden name the purge gives a page's file while it checks it.
+#: The hidden name the delete gives a page's file while it checks it.
 SET_ASIDE = re.compile(r"\.cowork-purge-[0-9a-f]{12}-[0-9a-f]{16}\.purge")
 
 
 def _logged(record: logging.LogRecord) -> dict[str, object]:
-    """A purge warning's event, page and file, as the sidecar's JSON log line keeps them (``make_formatter``)."""
+    """A delete warning's event, page and file, as the sidecar's JSON log line keeps them (``make_formatter``)."""
     line = json.loads(make_formatter().format(record))
     return {field: line[field] for field in ("event", "page_id", "kept_file", "set_aside_file") if field in line}
 
@@ -557,21 +556,30 @@ def _marker(*, db_uri: str, page_id: str) -> tuple[str, str] | None:
 
 
 def _marker_of(*, own: Path, aside: str, folder: str = "source") -> tuple[str, str]:
-    """The marker a purge writes for a file it moves to ``aside`` in ``folder`` of the Library folder ``own``."""
+    """The marker a delete writes for a file it moves to ``aside`` in ``folder`` of the Library folder ``own``."""
     return str(own), f"{folder}/{aside}"
 
 
 def _hidden_below(root: Path) -> dict[str, bytes]:
-    """Every file under a purge's hidden name below ``root``, by its path there."""
+    """Every file under a delete's hidden name below ``root``, by its path there."""
     return {
         path.relative_to(root).as_posix(): path.read_bytes()
         for path in sorted(root.rglob("*")) if SET_ASIDE.fullmatch(path.name) and path.is_file()
     }
 
 
+def _delete_refusal(*, db_uri: str, page_id: str) -> str | None:
+    """The code the window's Delete of ``page_id`` answers (``library.delete_archived``), or None when the page went."""
+    try:
+        library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    except library.LibraryError as error:
+        return error.code
+    return None
+
+
 def _crash_after_the_move(*, home, page_id: str, file: Path, monkeypatch) -> str:
-    """A purge of the page alone that stops right after it moved the page's file aside, as a crash does: the file
-    sits under the purge's hidden name, alone in its folder, and the page stays in the Trash. Returns the hidden
+    """A delete of the page alone that stops right after it moved the page's file aside, as a crash does: the file
+    sits under the delete's hidden name, alone in its folder, and the page stays archived. Returns the hidden
     name."""
 
     class Crash(Exception):
@@ -582,9 +590,8 @@ def _crash_after_the_move(*, home, page_id: str, file: Path, monkeypatch) -> str
 
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "_settle_set_aside", crash)
-        patch.setattr(library_purge, "_due_page_ids", lambda **_arguments: [page_id])
         with pytest.raises(Crash):
-            library_purge.purge_trash(db_uri=home.db_uri, now=_past_retention())
+            library.delete_archived(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)
     left = _files_in(file.parent)
     assert len(left) == 1 and SET_ASIDE.fullmatch(next(iter(left)))
     assert home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ? AND trashed_at IS NOT NULL",
@@ -593,14 +600,14 @@ def _crash_after_the_move(*, home, page_id: str, file: Path, monkeypatch) -> str
 
 
 @pytest.mark.parametrize("held", ["edit", "version"])
-def test_the_next_purge_settles_a_file_a_crashed_purge_left_aside(
+def test_the_next_delete_settles_a_file_a_crashed_delete_left_aside(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, held,
 ):
-    """A crash after the purge moved the page's file aside leaves it under a hidden name in the folder, and the page
-    stays in the Trash. The next purge puts the person's edit back at its name, where it stays, or removes the file
+    """A crash after the delete moved the page's file aside leaves it under a hidden name in the folder, and the page
+    stays archived. The next delete puts the person's edit back at its name, where it stays, or removes the file
     when it holds one of the page's versions."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(
+    page_id, file = _archived_page_in_own_folder(
         db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path,
     )
     words = b"# source\n\nThe person's own notes.\n"
@@ -611,14 +618,14 @@ def test_the_next_purge_settles_a_file_a_crashed_purge_left_aside(
     assert _left_in(file.parent) == {aside: words if held == "edit" else b"# source\n"}
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=file.parent.parent, aside=aside)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(file.parent) == ({file.name: words} if held == "edit" else {})
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_unlisted_files") == [(1 if held == "edit" else 0,)]
 
 
 def _trash_by_action(*, db_uri: str, project_id: str, page_id: str) -> UUID:
-    """Move the page to the Trash as the window's selection does, so its toast's Undo can take it out again."""
+    """Move the page to Archived as the window's selection does, so its toast's Undo can take it out again."""
     request = LibraryActionRequest(
         request_id=uuid4(), project_id=project_id, action="trash",
         pages=[LibraryActionPage(page_id=page_id, head_version=1)],
@@ -629,12 +636,12 @@ def _trash_by_action(*, db_uri: str, project_id: str, page_id: str) -> UUID:
 
 @pytest.mark.parametrize("held", ["edit", "version"])
 @pytest.mark.parametrize("restore", ["restore", "undo"])
-def test_a_restore_after_a_crashed_purge_gives_the_page_its_file_back(
+def test_a_restore_after_a_crashed_delete_gives_the_page_its_file_back(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, held, restore,
 ):
-    """A crash after the purge moved the page's file aside, then a Restore of the page, or an Undo of its move to
-    the Trash, before the next purge: the file gets its name back first, so the page reads the person's edit, kept
-    as an external version, or its own head, and nothing stays under the purge's hidden name."""
+    """A crash after the delete moved the page's file aside, then a Restore of the page, or an Undo of its move to
+    Archived, before the next delete: the file gets its name back first, so the page reads the person's edit, kept
+    as an external version, or its own head, and nothing stays under the delete's hidden name."""
     db_uri = factory_home.db_uri
     project = factory_work_item_project
     if restore == "undo":
@@ -643,7 +650,7 @@ def test_a_restore_after_a_crashed_purge_gives_the_page_its_file_back(
         file = folder / _row(db_uri=db_uri, page_id=page_id).path
         action = _trash_by_action(db_uri=db_uri, project_id=project, page_id=page_id)
     else:
-        page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+        page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes.\n"
     if held == "edit":
         _edit(file=file, body=words)
@@ -664,14 +671,14 @@ def test_a_restore_after_a_crashed_purge_gives_the_page_its_file_back(
 
 
 @pytest.mark.parametrize("held", ["edit", "version"])
-def test_the_sidecars_start_gives_back_a_file_a_crashed_purge_left_aside(
+def test_the_sidecars_start_gives_back_a_file_a_crashed_delete_left_aside(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, held,
 ):
-    """The start's recovery puts the file a crashed purge left aside back at its name before it publishes pending
-    writes, so a Restore before the next purge finds the page's file, and the next purge settles it as any purge
+    """The start's recovery puts the file a crashed delete left aside back at its name before it publishes pending
+    writes, so a Restore before the next delete finds the page's file, and the next delete settles it as any delete
     does."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes.\n"
     if held == "edit":
         _edit(file=file, body=words)
@@ -688,13 +695,13 @@ def test_the_sidecars_start_gives_back_a_file_a_crashed_purge_left_aside(
 
 
 @pytest.mark.parametrize("held", ["edit", "version"])
-def test_a_restore_settles_a_file_left_aside_as_the_purge_does_when_another_file_took_its_name(
+def test_a_restore_settles_a_file_left_aside_as_the_delete_does_when_another_file_took_its_name(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, held,
 ):
     """A sync's copy lands at the page's name while the file sits aside. The file that took the name stays, the
     person's edit goes back beside it under a kept name, and Cowork's own bytes go, since a version holds them."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes.\n"
     if held == "edit":
         _edit(file=file, body=words)
@@ -711,7 +718,7 @@ def test_a_restore_settles_a_file_left_aside_as_the_purge_does_when_another_file
         assert len(beside) == 1 and beside[0].startswith(f"{file.stem} (kept ") and beside[0].endswith(".md")
         assert (left[file.name], left[beside[0]]) == (landed, words)
         assert [record.event for record in caplog.records if record.name == library_purge.__name__] == [
-            "factory_library_purge_kept_beside",
+            "factory_library_delete_kept_beside",
         ]
     else:
         assert left == {file.name: landed}
@@ -721,10 +728,10 @@ def test_a_restore_settles_a_file_left_aside_as_the_purge_does_when_another_file
 def test_a_file_a_restore_could_not_give_back_gets_its_name_back_at_the_next_start(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog,
 ):
-    """A file error while a Restore gives back a file left aside is logged, and the page still leaves the Trash,
+    """A file error while a Restore gives back a file left aside is logged, and the page still leaves Archived,
     reading its file as missing. The sidecar's next start gives the file back."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes.\n"
     _edit(file=file, body=words)
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -747,16 +754,16 @@ def test_a_file_a_restore_could_not_give_back_gets_its_name_back_at_the_next_sta
     assert (page.file_state, page.body_markdown) == ("ok", words.decode())
 
 
-def test_a_purge_that_cant_put_a_file_back_leaves_the_page_in_the_trash(
+def test_a_delete_that_cant_put_a_file_back_leaves_the_page_archived(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog,
 ):
-    """When files took both the page's name and the kept name while the purge checked the person's edit, the edit
-    stays under the purge's hidden name, with a warning whose JSON log line names the hidden file, and the page
-    stays in the Trash, so its row still finds the file: the sidecar's next start puts it back beside them."""
+    """When files took both the page's name and the kept name while the delete checked the person's edit, the edit
+    stays under the delete's hidden name, with a warning whose JSON log line names the hidden file, and the page
+    stays archived, so its row still finds the file: the sidecar's next start puts it back beside them."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     edited = b"# source\n\nThe person's edit from last week.\n"
-    landed = b"# source\n\nA sync's copy that landed during the purge.\n"
+    landed = b"# source\n\nA sync's copy that landed during the delete.\n"
     taken = file.with_name(f"{file.stem} (kept 000000).md")
     _edit(file=file, body=edited)
     check = library_purge._holds_a_stored_version
@@ -769,14 +776,14 @@ def test_a_purge_that_cant_put_a_file_back_leaves_the_page_in_the_trash(
     with monkeypatch.context() as patch, caplog.at_level(logging.WARNING, logger=library_purge.__name__):
         patch.setattr(library_purge, "_holds_a_stored_version", landed_meanwhile)
         patch.setattr(library_purge, "_kept_name", lambda name: taken.name)
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 0
+        assert _delete_archived(db_uri=db_uri) == 0
 
     assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
     left = _left_in(file.parent)
     aside = [name for name in left if SET_ASIDE.fullmatch(name)]
     assert len(aside) == 1 and left[aside[0]] == edited
     assert {
-        "event": "factory_library_purge_set_aside", "page_id": page_id, "set_aside_file": str(file.parent / aside[0]),
+        "event": "factory_library_delete_set_aside", "page_id": page_id, "set_aside_file": str(file.parent / aside[0]),
     } in [_logged(record) for record in caplog.records if record.name == library_purge.__name__]
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=file.parent.parent, aside=aside[0])
 
@@ -797,17 +804,17 @@ def _warnings(*, caplog, logger_name: str) -> list[tuple[str, str, str]]:
     ]
 
 
-def test_a_page_whose_file_sits_aside_in_a_library_folder_that_is_away_stays_in_the_trash_until_it_is_back(
+def test_a_page_whose_file_sits_aside_in_a_library_folder_that_is_away_stays_archived_until_it_is_back(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog,
 ):
-    """A crash after the purge moved the person's edit aside, then the drive with the project's own Library folder
+    """A crash after the delete moved the person's edit aside, then the drive with the project's own Library folder
     goes away before the next start. The page's marker still records the hidden file, and the folder it records is
-    away, so neither the start nor the purge reads the missing folder as "nothing of the page is left": each logs a
-    warning that names the folder and the hidden file, and the page stays in the Trash with its marker while the
-    folder is away. Once the folder is back under its name, the next purge puts the edit back at the page's name,
-    keeps it there as the person's file, and only then purges the page."""
+    away, so neither the start nor the delete reads the missing folder as "nothing of the page is left": each logs a
+    warning that names the folder and the hidden file, and the page stays archived with its marker while the
+    folder is away. Once the folder is back under its name, the next delete puts the edit back at the page's name,
+    keeps it there as the person's file, and only then deletes the page."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -817,14 +824,12 @@ def test_a_page_whose_file_sits_aside_in_a_library_folder_that_is_away_stays_in_
 
     with caplog.at_level(logging.WARNING):
         library.recover_pending_pages(db_uri=db_uri)
-        purged = [library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) for _ in range(2)]
+        refusals = [_delete_refusal(db_uri=db_uri, page_id=page_id) for _ in range(2)]
 
-    assert purged == [0, 0]
+    assert refusals == ["page_file_unwritable"] * 2
     assert _left_in(moved / file.parent.name) == {aside: words}
     assert _warnings(caplog=caplog, logger_name=library.__name__) == [
         ("factory_library_start_set_aside", page_id, "ENOENT"),
-        ("factory_library_purge", page_id, "ENOENT"),
-        ("factory_library_purge", page_id, "ENOENT"),
     ]
     assert [
         (record.event, record.library_folder, record.set_aside_file, record.reason) for record in caplog.records
@@ -835,7 +840,7 @@ def test_a_page_whose_file_sits_aside_in_a_library_folder_that_is_away_stays_in_
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=original, aside=aside)
 
     moved.rename(original)
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(file.parent) == {file.name: words}
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ?", parameters=(page_id,)) == [
@@ -844,15 +849,15 @@ def test_a_page_whose_file_sits_aside_in_a_library_folder_that_is_away_stays_in_
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_unlisted_files") == [(1,)]
 
 
-def test_a_drive_unplugged_during_the_purge_leaves_the_page_and_its_marker_until_the_drive_is_back(
+def test_a_drive_unplugged_during_the_delete_leaves_the_page_and_its_marker_until_the_drive_is_back(
     factory_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
     """No crash: the drive goes away right after the move, so the check and the put-back both fail with EIO, and the
-    page stays in the Trash with its marker naming the hidden file. The next purge runs while the drive is still away
+    page stays archived with its marker naming the hidden file. The next delete runs while the drive is still away
     and leaves the page again. Once the drive is back, the sidecar's next start gives the edit back at its name and
-    clears the marker, and the purge after it keeps the edit as the person's file."""
+    clears the marker, and the delete after it keeps the edit as the person's file."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     own = tmp_path / "Team notes"
@@ -864,12 +869,12 @@ def test_a_drive_unplugged_during_the_purge_leaves_the_page_and_its_marker_until
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "_holds_a_stored_version", yanked)
         patch.setattr(library_purge, "_publish_set_aside", yanked)
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 0
+        assert _delete_archived(db_uri=db_uri) == 0
     [aside] = _left_in(file.parent)
     assert SET_ASIDE.fullmatch(aside) and _left_in(file.parent)[aside] == words
     own.rename(away)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 0
+    assert _delete_archived(db_uri=db_uri) == 0
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=own, aside=aside)
 
     away.rename(own)
@@ -878,22 +883,22 @@ def test_a_drive_unplugged_during_the_purge_leaves_the_page_and_its_marker_until
     assert _left_in(file.parent) == {file.name: words}
     assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
     assert _marker(db_uri=db_uri, page_id=page_id) is None
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
     assert _left_in(file.parent) == {file.name: words}
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_unlisted_files") == [(1,)]
 
 
-@pytest.mark.parametrize("next_run", ["start", "purge"])
-def test_a_crash_between_the_purges_mark_and_its_move_leaves_a_marker_that_clears_and_the_purge_goes_on(
+@pytest.mark.parametrize("next_run", ["start", "delete"])
+def test_a_crash_between_the_deletes_mark_and_its_move_leaves_a_marker_that_clears_and_the_delete_goes_on(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, next_run,
 ):
-    """The purge commits the page's marker in a write of its own and moves the file in the next. A crash between the
+    """The delete commits the page's marker in a write of its own and moves the file in the next. A crash between the
     two leaves the marker with no file under its name, and the page's file where it was. The folder is there, the
     name is empty and a walk of the Library folder finds it nowhere, so the move never happened: the sidecar's next
-    start clears the marker and leaves the page in the Trash, and the next purge, with or without that start, goes
+    start clears the marker and leaves the page archived, and the next delete, with or without that start, goes
     on and removes Cowork's own bytes."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
 
     class Crash(Exception):
         pass
@@ -904,7 +909,7 @@ def test_a_crash_between_the_purges_mark_and_its_move_leaves_a_marker_that_clear
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "dir_rename", crash)
         with pytest.raises(Crash):
-            library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+            _delete_archived(db_uri=db_uri)
     assert _marker(db_uri=db_uri, page_id=page_id) is not None
     assert _left_in(file.parent) == {file.name: b"# source\n"}
 
@@ -913,7 +918,7 @@ def test_a_crash_between_the_purges_mark_and_its_move_leaves_a_marker_that_clear
         assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
         assert _marker(db_uri=db_uri, page_id=page_id) is None
         assert _left_in(file.parent) == {file.name: b"# source\n"}
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(file.parent) == {}
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ?", parameters=(page_id,)) == [
@@ -921,16 +926,16 @@ def test_a_crash_between_the_purges_mark_and_its_move_leaves_a_marker_that_clear
     ]
 
 
-def test_the_purge_of_a_page_whose_kind_folder_the_person_deleted_goes_on(
+def test_the_delete_of_a_page_whose_kind_folder_the_person_deleted_goes_on(
     factory_home, factory_work_item_project, tmp_path,
 ):
-    """A page with no marker whose folder isn't there has nothing left in it to settle, so the purge gives it no
-    marker and goes on: a kind folder the person deleted never keeps its pages in the Trash."""
+    """A page with no marker whose folder isn't there has nothing left in it to settle, so the delete gives it no
+    marker and goes on: a kind folder the person deleted never keeps its pages archived."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     shutil.rmtree(file.parent)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ?", parameters=(page_id,)) == [
         (0,),
@@ -943,10 +948,10 @@ def test_the_start_looks_only_in_the_folder_of_a_page_whose_marker_names_a_file(
 ):
     """The start reads only the pages that have a marker, gives back only their files, opens only their folders,
     and looks there for exactly the name each marker holds. A page Cowork made in the same project's folder with no
-    marker is never looked at, and a file beside it that looks like a purge's hidden name stays as it is."""
+    marker is never looked at, and a file beside it that looks like a delete's hidden name stays as it is."""
     db_uri = factory_home.db_uri
     project = factory_work_item_project
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -955,7 +960,7 @@ def test_the_start_looks_only_in_the_folder_of_a_page_whose_marker_names_a_file(
     lookalike = other.with_name(
         f".cowork-purge-{hashlib.sha256(os.fsencode(other.name)).hexdigest()[:12]}-{'0' * 16}.purge",
     )
-    lookalike.write_bytes(b"Not a file any purge moved.\n")
+    lookalike.write_bytes(b"Not a file any delete moved.\n")
     given, opened = [], []
     give_back, page_folder = library_purge.return_set_aside_files_in_transaction, library_purge._page_folder
 
@@ -974,20 +979,20 @@ def test_the_start_looks_only_in_the_folder_of_a_page_whose_marker_names_a_file(
 
     assert (given, opened) == ([page_id], [file.parent])
     assert _left_in(file.parent) == {file.name: words}
-    assert _left_in(other.parent) == {other.name: b"# answer\n", lookalike.name: b"Not a file any purge moved.\n"}
+    assert _left_in(other.parent) == {other.name: b"# answer\n", lookalike.name: b"Not a file any delete moved.\n"}
     assert _marker(db_uri=db_uri, page_id=page_id) is None
 
 
 def test_the_start_gives_back_without_removing_the_file_of_a_page_whose_projects_own_folder_no_row_places(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog,
 ):
-    """The marker records the Library folder the purge moved the file in, so the start finds the file there when no
+    """The marker records the Library folder the delete moved the file in, so the start finds the file there when no
     folder row places the page in that folder any more and the store's Library folder has a folder of the same kind.
     That folder is no longer Cowork's, so the start gives the file back at the page's name even though it holds one
     of the page's versions, unlinks nothing, and clears the marker."""
     db_uri = factory_home.db_uri
     project = factory_work_item_project
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
     with write_transaction(db_uri=db_uri) as session:
         session.delete(session.get(FactoryProjectLibraryFolder, UUID(project)))
@@ -1003,8 +1008,8 @@ def test_the_start_gives_back_without_removing_the_file_of_a_page_whose_projects
 
 
 def _downgrade_here(*, db_uri: str) -> tuple[str, ...]:
-    """Downgrade the factory lineage to ``a6e9c78b1510`` in this process, as the alembic command line does, and
-    return the heads it reaches."""
+    """Roll the Library folder back in this process (``LIBRARY_FOLDER_ROLLBACK``), as the alembic command line does,
+    and return the heads it reaches."""
     from alembic import command
 
     from cowork.factory import lineage
@@ -1015,17 +1020,17 @@ def _downgrade_here(*, db_uri: str) -> tuple[str, ...]:
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, "a6e9c78b1510")
+            command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
             return lineage.factory_heads(connection=connection)
     finally:
         engine.dispose()
 
 
 @pytest.mark.parametrize("case", ["name", "kept", "kept-same-size", "copy", "renamed", "twin"])
-def test_the_downgrade_gives_back_a_file_a_purge_left_aside_before_any_start_of_this_build(
+def test_the_downgrade_gives_back_a_file_a_delete_left_aside_before_any_start_of_this_build(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, case,
 ):
-    """A crash after the purge moved the person's edit aside, then a downgrade to the preceding build before any
+    """A crash after the delete moved the person's edit aside, then a downgrade to the preceding build before any
     start of this one gives the file back. The preceding build knows no hidden name, so the downgrade puts the file
     back at the page's name, or beside a file that took the name under a kept name, and a volume with no hard link
     gets it by a copy to a file created only where no name is. In a kind folder the person renamed, a walk of the
@@ -1034,7 +1039,7 @@ def test_the_downgrade_gives_back_a_file_a_purge_left_aside_before_any_start_of_
     other bytes at the page's name is never read as the hidden file. Each case ends at the preceding build's head,
     with no marker columns."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     landed = b"# source\n\nA sync's copy that took the name.\n"
     _edit(file=file, body=words)
@@ -1067,22 +1072,22 @@ def test_the_downgrade_gives_back_a_file_a_purge_left_aside_before_any_start_of_
         assert (left[file.name], left[beside[0]]) == (landed, words)
     else:
         assert left == {file.name: words}
-    assert heads == ("a6e9c78b1510",)
+    assert heads == (LIBRARY_FOLDER_ROLLBACK_HEAD,)
     columns = [row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_pages)")]
     assert not {"set_aside_root", "set_aside_path"} & set(columns)
 
 
-def test_a_kind_folder_renamed_and_kept_gets_the_edit_back_in_it_at_the_next_start_and_the_page_purges(
+def test_a_kind_folder_renamed_and_kept_gets_the_edit_back_in_it_at_the_next_start_and_the_page_is_deleted(
     factory_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
-    """A crash after the purge moved the person's edit aside, then the person renames the page's kind folder and
+    """A crash after the delete moved the person's edit aside, then the person renames the page's kind folder and
     keeps the new name. The marker records the hidden file's path in the project's own Library folder, so the next
     start finds no file there, walks the Library folder for the hidden name, and gives the edit back at the page's
-    name in the renamed folder, where it stays the person's file. The marker clears, and the next purge reads the
-    page's missing kind folder as nothing of the page left and purges it."""
+    name in the renamed folder, where it stays the person's file. The marker clears, and the next delete reads the
+    page's missing kind folder as nothing of the page left and deletes it."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1096,7 +1101,7 @@ def test_a_kind_folder_renamed_and_kept_gets_the_edit_back_in_it_at_the_next_sta
     assert _marker(db_uri=db_uri, page_id=page_id) is None
     assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(renamed) == {file.name: words}
     assert not file.parent.exists()
@@ -1110,15 +1115,15 @@ def test_a_kind_folder_renamed_and_kept_gets_the_edit_back_in_it_at_the_next_sta
 def test_a_kind_folder_cowork_makes_again_under_a_renamed_ones_name_never_strands_the_edit(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, remade_by,
 ):
-    """A crash after the purge moved the person's edit aside, then the person renames the kind folder while the
+    """A crash after the delete moved the person's edit aside, then the person renames the kind folder while the
     sidecar is down. Cowork makes the kind folder again under its old name when it publishes another page of that
     kind, or when the person restores the page and runs Restore file or saves it. Neither the start, the Restore,
-    nor the purge after them reads the new folder's missing hidden name as settled: each walk of the Library folder
+    nor the delete after them reads the new folder's missing hidden name as settled: each walk of the Library folder
     finds the edit in the renamed folder, gives it back there at the page's name, and no file stays under a hidden
     name with no row recording it."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1136,25 +1141,25 @@ def test_a_kind_folder_cowork_makes_again_under_a_renamed_ones_name_never_strand
             _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# source\n\nTyped in Cowork.\n")
     assert file.parent.is_dir()
     library.recover_pending_pages(db_uri=db_uri)
-    library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+    _delete_archived(db_uri=db_uri)
 
     assert _hidden_below(own) == {}
     assert _left_in(renamed) == {file.name: words}
     assert _marker(db_uri=db_uri, page_id=page_id) is None
 
 
-@pytest.mark.parametrize("then", ["save", "trash-again-and-purge"])
+@pytest.mark.parametrize("then", ["save", "archive-again-and-delete"])
 def test_a_restore_and_a_save_after_a_kind_folder_rename_leave_no_hidden_file(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, then,
 ):
-    """A crash after the purge moved the person's edit aside, then the person renames the kind folder and keeps the
-    new name, restores the page from the Trash and saves it from the window, which makes the kind folder again
+    """A crash after the delete moved the person's edit aside, then the person renames the kind folder and keeps the
+    new name, restores the page from Archived and saves it from the window, which makes the kind folder again
     under its old name. The Restore's give-back walks the Library folder and gives the edit back in the renamed
-    folder, so the save writes a new file in the new folder, and a later trip to the Trash and purge settles only
+    folder, so the save writes a new file in the new folder, and a later trip to Archived and delete settles only
     that file."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1166,9 +1171,9 @@ def test_a_restore_and_a_save_after_a_kind_folder_rename_leave_no_hidden_file(
     row = _row(db_uri=db_uri, page_id=page_id)
     _save(db_uri=db_uri, page_id=page_id, base_version=row.head_version, markdown="# source\n\nTyped in the window.\n")
     library.recover_pending_pages(db_uri=db_uri)
-    if then == "trash-again-and-purge":
+    if then == "archive-again-and-delete":
         library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+        assert _delete_archived(db_uri=db_uri) == 1
         assert not file.exists()
     else:
         assert file.read_bytes() == b"# source\n\nTyped in the window.\n"
@@ -1178,18 +1183,18 @@ def test_a_restore_and_a_save_after_a_kind_folder_rename_leave_no_hidden_file(
 
 
 @pytest.mark.parametrize("held", ["edit", "version"])
-@pytest.mark.parametrize("next_run", ["purge", "start-then-purge"])
+@pytest.mark.parametrize("next_run", ["delete", "start-then-delete"])
 def test_a_new_page_of_the_same_kind_after_a_kind_folder_rename_never_strands_the_moved_file(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, next_run, held,
 ):
     """No action on the page at all: after the person renames the kind folder, an agent's new page of that kind is
-    published into a new kind folder under the old name before any start or purge settles the marker, so the page
-    lives in the folder its marker names again. That folder lacks the hidden name, so the next start or purge walks
+    published into a new kind folder under the old name before any start or delete settles the marker, so the page
+    lives in the folder its marker names again. That folder lacks the hidden name, so the next start or delete walks
     the Library folder, finds the moved file in the renamed folder, gives it back there as a visible file, even one
-    that holds a version of the page, since the renamed folder is the person's, and only then purges the page."""
+    that holds a version of the page, since the renamed folder is the person's, and only then deletes the page."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n" if held == "edit" else b"# source\n"
     if held == "edit":
         _edit(file=file, body=words)
@@ -1199,10 +1204,10 @@ def test_a_new_page_of_the_same_kind_after_a_kind_folder_rename_never_strands_th
     other = _store_page(db_uri=db_uri, project_id=project, kind="source")
     assert file.parent.is_dir()
 
-    if next_run == "start-then-purge":
+    if next_run == "start-then-delete":
         library.recover_pending_pages(db_uri=db_uri)
         assert _marker(db_uri=db_uri, page_id=page_id) is None
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _hidden_below(own) == {}
     assert _left_in(renamed) == {file.name: words}
@@ -1220,20 +1225,20 @@ LEFT_OUT = {
 
 
 @pytest.mark.parametrize("moved_into", ["link", *LEFT_OUT])
-@pytest.mark.parametrize("next_run", ["start-then-purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start-then-delete", "downgrade"])
 def test_the_walk_enters_no_link_and_no_folder_the_librarys_own_walk_leaves_out(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, next_run, moved_into,
 ):
-    """A crash after the purge moved the person's edit aside, then the person moves the kind folder out of the
+    """A crash after the delete moved the person's edit aside, then the person moves the kind folder out of the
     Library folder and links it back in under another name, or moves it into a folder the Library's own walk
     leaves out: the Library folder's ``.git`` folder, a dot folder further down, ``node_modules``, or the folder
     Factory keeps worktrees in, in another case. The start's walk and the downgrade's leave out the same folders, so
-    neither finds the hidden name: the start clears the marker and the purge then purges the page, or the downgrade
+    neither finds the hidden name: the start clears the marker and the Delete then removes the page, or the downgrade
     reaches the preceding build's head, and the file stays where the person put it, under its hidden name, byte for
     byte."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1248,13 +1253,13 @@ def test_the_walk_enters_no_link_and_no_folder_the_librarys_own_walk_leaves_out(
         file.parent.rename(holder)
 
     if next_run == "downgrade":
-        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+        down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
     else:
         library.recover_pending_pages(db_uri=db_uri)
         assert _marker(db_uri=db_uri, page_id=page_id) is None
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+        assert _delete_archived(db_uri=db_uri) == 1
     assert _left_in(holder) == {aside: words}
 
 
@@ -1262,14 +1267,14 @@ def test_the_walk_enters_no_link_and_no_folder_the_librarys_own_walk_leaves_out(
 def test_the_start_and_the_downgrade_give_the_file_back_in_the_first_folder_depth_first_in_name_order(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, next_run,
 ):
-    """A crash after the purge moved the person's edit aside, then the person moves the kind folder to
+    """A crash after the delete moved the person's edit aside, then the person moves the kind folder to
     ``Archive/Sources`` and copies it to ``Notes``, so two folders below the Library folder hold the hidden name,
     two levels down and one level down. The start and the downgrade walk the same way, depth first in name order,
     so each gives the edit back in ``Archive/Sources``, and the copy in ``Notes`` stays under the hidden name where
     the person put it."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1282,7 +1287,7 @@ def test_the_start_and_the_downgrade_give_the_file_back_in_the_first_folder_dept
         library.recover_pending_pages(db_uri=db_uri)
         assert _marker(db_uri=db_uri, page_id=page_id) is None
     else:
-        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+        down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
 
     assert _left_in(first) == {file.name: words}
@@ -1294,17 +1299,17 @@ def test_the_start_and_the_downgrade_give_the_file_back_in_the_first_folder_dept
 def test_a_walk_leaves_out_a_folder_it_cant_read_unless_the_folder_is_on_the_markers_path(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, where,
 ):
-    """A crash after the purge moved the person's edit aside. Off the marker's path, the person moves the kind
+    """A crash after the delete moved the person's edit aside. Off the marker's path, the person moves the kind
     folder into a folder the sidecar may not read: the walk leaves that folder out, as the Library's own walk does,
-    so the start finds the hidden name nowhere and clears the marker, the purge purges the page, and the edit stays
+    so the start finds the hidden name nowhere and clears the marker, the Delete removes the page, and the edit stays
     under its hidden name where the person put it. On the marker's path, the person makes the kind folder itself
     unreadable, or renames the kind folder and makes the Library folder one that can be entered but not listed
     (mode 0333): the start keeps the marker with a warning that names the Library folder and the hidden file's
-    recorded path, the purge leaves the page in the Trash, and the downgrade refuses and says to make the folder
+    recorded path, the delete leaves the page archived, and the downgrade refuses and says to make the folder
     readable. Once the folder can be read, the next start gives the edit back at the page's name."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1321,31 +1326,30 @@ def test_a_walk_leaves_out_a_folder_it_cant_read_unless_the_folder_is_on_the_mar
     try:
         with caplog.at_level(logging.WARNING):
             library.recover_pending_pages(db_uri=db_uri)
-            purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
-        refused = None if where == "off-its-path" else _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+            refusal = _delete_refusal(db_uri=db_uri, page_id=page_id)
+        refused = None if where == "off-its-path" else _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
     finally:
         locked.chmod(0o755)
 
     if where == "off-its-path":
-        assert purged == 1
+        assert refusal is None
         assert _warned_about(caplog=caplog, page_id=page_id) == []
         assert _row(db_uri=db_uri, page_id=page_id) is None
         assert _left_in(holder) == {aside: words}
         return
-    assert purged == 0
+    assert refusal == "page_file_unwritable"
     assert [
         (record.event, record.library_folder, record.set_aside_file, record.reason) for record in caplog.records
         if record.name == library_purge.__name__
     ] == [("factory_library_set_aside_unreachable", str(own), str(file.parent / aside), "EACCES")] * 2
     assert _warnings(caplog=caplog, logger_name=library.__name__) == [
         ("factory_library_start_set_aside", page_id, "EACCES"),
-        ("factory_library_purge", page_id, "EACCES"),
     ]
     assert refused.returncode != 0
     assert "EACCES: a folder on its path is there but can't be read or written: make it readable and writable" in (
         refused.stderr
     )
-    assert _factory_head(home=factory_home) == [("bd938e5909bb",)]
+    assert _factory_head(home=factory_home) == [(head,) for head in _factory_heads()]
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=own, aside=aside)
     assert _left_in(holder) == {aside: words}
 
@@ -1357,17 +1361,17 @@ def test_a_walk_leaves_out_a_folder_it_cant_read_unless_the_folder_is_on_the_mar
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a folder it may not read")
 @pytest.mark.parametrize("mode", [0o333, 0o111], ids=["0333", "0111"])
-@pytest.mark.parametrize("next_run", ["start-then-purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start-then-delete", "downgrade"])
 def test_the_start_and_the_downgrade_leave_out_a_folder_off_the_markers_path_that_can_be_entered_but_not_listed(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, next_run, mode,
 ):
-    """A crash after the purge moved the person's edit aside, then the person renames the kind folder to ``Sources``
+    """A crash after the delete moved the person's edit aside, then the person renames the kind folder to ``Sources``
     and makes it a folder that can be entered but not listed (mode 0333 or 0111), off the marker's path. Both walks
     read a folder before they look in it, so the start's walk and the downgrade's leave it out alike: the start
-    clears the marker and the purge then purges the page, or the downgrade reaches the preceding build's head, and
+    clears the marker and the Delete then removes the page, or the downgrade reaches the preceding build's head, and
     the edit stays under its hidden name where the person put it."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1376,20 +1380,20 @@ def test_the_start_and_the_downgrade_leave_out_a_folder_off_the_markers_path_tha
     holder.chmod(mode)
     try:
         if next_run == "downgrade":
-            down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+            down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
         else:
             library.recover_pending_pages(db_uri=db_uri)
             marker = _marker(db_uri=db_uri, page_id=page_id)
-            purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+            deleted = _delete_archived(db_uri=db_uri)
     finally:
         holder.chmod(0o755)
 
     if next_run == "downgrade":
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
     else:
         assert marker is None
-        assert purged == 1
+        assert deleted == 1
         assert _row(db_uri=db_uri, page_id=page_id) is None
     assert _left_in(holder) == {aside: words}
 
@@ -1411,17 +1415,17 @@ def _crash(**_arguments) -> None:
 
 
 def _mark_with_nothing_aside(*, home, page_id: str, monkeypatch, trigger: str) -> None:
-    """One purge that commits the page's marker and leaves no file under its hidden name: another process holds the
-    writer when the purge's own write starts (``busy-writer``), the sidecar ends between the mark and the move
-    (``crash-before-the-move``), or it ends after the purge unlinked the file, Cowork's own bytes, and before its
-    write committed (``crash-after-the-unlink``)."""
+    """One delete that commits the page's marker and leaves no file under its hidden name: another process holds the
+    writer when the delete's own write starts (``busy-writer``), so the Delete fails with SQLite's busy error, the
+    sidecar ends between the mark and the move (``crash-before-the-move``), or it ends after the delete unlinked the
+    file, Cowork's own bytes, and before its write committed (``crash-after-the-unlink``)."""
     db_uri = home.db_uri
     with monkeypatch.context() as patch:
         if trigger == "busy-writer":
-            write, writes = library_purge.write_transaction, []
+            write, writes = library.write_transaction, []
 
             @contextmanager
-            def busy_at_the_purges_write(*, db_uri: str) -> Iterator:
+            def busy_at_the_deletes_write(*, db_uri: str) -> Iterator:
                 writes.append(db_uri)
                 other = None
                 if len(writes) == 2:
@@ -1435,32 +1439,33 @@ def _mark_with_nothing_aside(*, home, page_id: str, monkeypatch, trigger: str) -
                         other.rollback()
                         other.close()
 
-            patch.setattr(library_purge, "write_transaction", busy_at_the_purges_write)
-            assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 0
+            patch.setattr(library, "write_transaction", busy_at_the_deletes_write)
+            with pytest.raises(OperationalError, match="database is locked"):
+                library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
         else:
             crashes = "_remove_page_file" if trigger == "crash-before-the-move" else "_sync_folder"
             patch.setattr(library_purge, crashes, _crash)
             with pytest.raises(_Crash):
-                library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+                library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
     assert _marker(db_uri=db_uri, page_id=page_id) is not None
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a folder it may not read")
 @pytest.mark.parametrize("blocker", [".Trashes", "postgres-data"])
 @pytest.mark.parametrize("trigger", ["busy-writer", "crash-before-the-move", "crash-after-the-unlink"])
-@pytest.mark.parametrize("next_run", ["start-then-purge", "downgrade"])
-def test_a_folder_the_sidecar_may_not_read_beside_the_page_never_keeps_a_marked_page_in_the_trash(
+@pytest.mark.parametrize("next_run", ["start-then-delete", "downgrade"])
+def test_a_folder_the_sidecar_may_not_read_beside_the_page_never_keeps_a_marked_page_archived(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, next_run, trigger, blocker,
 ):
-    """A purge left a page's marker with no file under its hidden name, and the Library folder also holds a folder
+    """A delete left a page's marker with no file under its hidden name, and the Library folder also holds a folder
     the sidecar may not read, beside the page's kind folder: ``.Trashes`` with the mode Finder gives it at a
     volume's root (01333), or a database's data folder (mode 000). The walk for the hidden name leaves that folder
     out, as the Library's own walk does, so the next start finds the name nowhere and clears the marker, and the
-    purge removes the page with Cowork's own bytes; or the downgrade finds nothing to give back and reaches the
+    delete removes the page with Cowork's own bytes; or the downgrade finds nothing to give back and reaches the
     preceding build's head. The folder the sidecar may not read stays as it was."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     blocked = own / blocker
     blocked.mkdir()
     (blocked / "unrelated").write_bytes(b"Not the page's.\n")
@@ -1469,22 +1474,22 @@ def test_a_folder_the_sidecar_may_not_read_beside_the_page_never_keeps_a_marked_
         _mark_with_nothing_aside(home=factory_home, page_id=page_id, monkeypatch=monkeypatch, trigger=trigger)
         caplog.clear()
         if next_run == "downgrade":
-            down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+            down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
         else:
             with caplog.at_level(logging.WARNING):
-                purged = []
+                deleted = []
                 for _ in range(2):
                     library.recover_pending_pages(db_uri=db_uri)
-                    purged.append(library_purge.purge_trash(db_uri=db_uri, now=_past_retention()))
+                    deleted.append(_delete_archived(db_uri=db_uri))
     finally:
         blocked.chmod(0o755)
 
     if next_run == "downgrade":
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
         assert file.exists() == (trigger != "crash-after-the-unlink")
     else:
-        assert purged == [1, 0]
+        assert deleted == [1, 0]
         assert _warned_about(caplog=caplog, page_id=page_id) == []
         assert _row(db_uri=db_uri, page_id=page_id) is None
         assert not file.exists()
@@ -1496,13 +1501,13 @@ def test_a_folder_the_sidecar_may_not_read_beside_the_page_never_keeps_a_marked_
 def test_a_renamed_kind_folders_edit_comes_back_past_a_trashes_folder_the_sidecar_may_not_read(
     factory_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
-    """A crash after the purge moved the person's edit aside, then the person renames the kind folder, in a Library
+    """A crash after the delete moved the person's edit aside, then the person renames the kind folder, in a Library
     folder that holds ``.Trashes`` as Finder makes it at a volume's root. The walk leaves ``.Trashes`` out, which
     sorts before the renamed folder, so the start gives the edit back at the page's name in the renamed folder, and
-    the next purge purges the page."""
+    the next Delete removes the page."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1514,7 +1519,7 @@ def test_a_renamed_kind_folders_edit_comes_back_past_a_trashes_folder_the_sideca
     try:
         library.recover_pending_pages(db_uri=db_uri)
         assert _marker(db_uri=db_uri, page_id=page_id) is None
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+        assert _delete_archived(db_uri=db_uri) == 1
     finally:
         trashes.chmod(0o755)
 
@@ -1525,35 +1530,35 @@ def test_a_renamed_kind_folders_edit_comes_back_past_a_trashes_folder_the_sideca
 def test_a_second_sidecars_move_under_a_fresh_marker_then_a_kind_folder_rename_never_strands_the_edit(
     factory_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
-    """Sidecar A's purge commits the page's marker. Before A's purge write, sidecar B on the same store purges the
+    """Sidecar A's delete commits the page's marker. Before A's delete write, sidecar B on the same store deletes the
     same page: B finds A's marker, so its own mark writes nothing, moves the person's edit under A's hidden name, and
     ends before it settles it. The person then renames the kind folder. A's write finds its own marker unchanged and
     the folder that marker names missing, so it walks the Library folder all the same, gives the edit back at the
-    page's name in the renamed folder, and only then purges the page."""
+    page's name in the renamed folder, and only then deletes the page."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     renamed = file.parent.with_name("Sources")
-    write, writes = library_purge.write_transaction, []
+    write, writes = library.write_transaction, []
 
     @contextmanager
-    def b_runs_between_as_mark_and_as_purge(*, db_uri: str) -> Iterator:
+    def b_runs_between_as_mark_and_as_delete(*, db_uri: str) -> Iterator:
         writes.append(db_uri)
         if len(writes) == 2:
             with monkeypatch.context() as patch:
-                patch.setattr(library_purge, "write_transaction", write)
+                patch.setattr(library, "write_transaction", write)
                 patch.setattr(library_purge, "_settle_set_aside", _crash)
                 with pytest.raises(_Crash):
-                    library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+                    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
             assert [SET_ASIDE.fullmatch(name) is not None for name in _left_in(file.parent)] == [True]
             file.parent.rename(renamed)
         with write(db_uri=db_uri) as session:
             yield session
 
     with monkeypatch.context() as patch:
-        patch.setattr(library_purge, "write_transaction", b_runs_between_as_mark_and_as_purge)
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+        patch.setattr(library, "write_transaction", b_runs_between_as_mark_and_as_delete)
+        assert _delete_refusal(db_uri=db_uri, page_id=page_id) is None
 
     assert _left_in(renamed) == {file.name: words}
     assert _row(db_uri=db_uri, page_id=page_id) is None
@@ -1563,15 +1568,15 @@ def test_a_second_sidecars_move_under_a_fresh_marker_then_a_kind_folder_rename_n
 def test_a_library_folder_the_person_moved_away_keeps_the_marker_and_the_page_until_it_is_back(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, then,
 ):
-    """A crash after the purge moved the person's edit aside, then the person moves the whole Library folder
+    """A crash after the delete moved the person's edit aside, then the person moves the whole Library folder
     elsewhere and puts nothing in its place, with the project kept or deleted. A Library folder that isn't there
-    reads as a drive that is away, never as a file the person moved: each start and each purge warns with the folder
-    and the hidden file's recorded path, and the page stays in the Trash with its marker, its edit under the hidden
+    reads as a drive that is away, never as a file the person moved: each start and each delete warns with the folder
+    and the hidden file's recorded path, and the page stays archived with its marker, its edit under the hidden
     name in the moved folder. Once the folder is back, the next start gives the edit back at the page's name, and
-    the purge purges the page."""
+    the Delete removes the page."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1582,12 +1587,12 @@ def test_a_library_folder_the_person_moved_away_keeps_the_marker_and_the_page_un
         _delete_project(db_uri=db_uri, project_id=project)
 
     with caplog.at_level(logging.WARNING):
-        purged = []
+        deleted = []
         for _ in range(2):
             library.recover_pending_pages(db_uri=db_uri)
-            purged.append(library_purge.purge_trash(db_uri=db_uri, now=_past_retention()))
+            deleted.append(_delete_archived(db_uri=db_uri))
 
-    assert purged == [0, 0]
+    assert deleted == [0, 0]
     assert [
         (record.event, record.library_folder, record.set_aside_file) for record in caplog.records
         if record.name == library_purge.__name__
@@ -1597,26 +1602,26 @@ def test_a_library_folder_the_person_moved_away_keeps_the_marker_and_the_page_un
 
     moved.rename(own)
     library.recover_pending_pages(db_uri=db_uri)
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(file.parent) == {file.name: words}
     assert _row(db_uri=db_uri, page_id=page_id) is None
 
 
 @pytest.mark.parametrize("held", ["edit", "version"])
-@pytest.mark.parametrize("next_run", ["start-then-purge", "purge"])
+@pytest.mark.parametrize("next_run", ["start-then-delete", "delete"])
 @pytest.mark.parametrize("gone", ["project", "folder-row"])
 def test_a_page_whose_project_went_while_its_file_sits_aside_gives_the_file_back_before_it_goes(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, held, next_run, gone,
 ):
-    """A crash after the purge moved the page's file aside, then the person deletes the project, whose cascade
+    """A crash after the delete moved the page's file aside, then the person deletes the project, whose cascade
     takes its Library folder's row, so the page now lives in the store's Library folder. The marker still records
-    the project's former Library folder, so the start, or the purge with no start before it, gives the file back
+    the project's former Library folder, so the start, or the delete with no start before it, gives the file back
     there at the page's name, as a visible file, never unlinked, since that folder is no longer Cowork's: the
-    person's edit and Cowork's own bytes alike. Only then does the purge remove the page."""
+    person's edit and Cowork's own bytes alike. Only then does the delete remove the page."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     body = b"# source\n\nThe person's own notes, in no version.\n" if held == "edit" else b"# source\n"
     if held == "edit":
         _edit(file=file, body=body)
@@ -1628,11 +1633,11 @@ def test_a_page_whose_project_went_while_its_file_sits_aside_gives_the_file_back
             session.delete(session.get(FactoryProjectLibraryFolder, UUID(project)))
     assert factory_home.rows(sql="SELECT COUNT(*) FROM factory_project_library_folders") == [(0,)]
 
-    if next_run == "start-then-purge":
+    if next_run == "start-then-delete":
         library.recover_pending_pages(db_uri=db_uri)
         assert _left_in(file.parent) == {file.name: body}
         assert _marker(db_uri=db_uri, page_id=page_id) is None
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert _left_in(file.parent) == {file.name: body}
     assert _hidden_below(own) == {}
@@ -1641,16 +1646,16 @@ def test_a_page_whose_project_went_while_its_file_sits_aside_gives_the_file_back
     ]
 
 
-def test_a_purge_write_that_fails_before_its_move_then_a_deleted_kind_folder_lets_the_page_go(
+def test_a_delete_write_that_fails_before_its_move_then_a_deleted_kind_folder_lets_the_page_go(
     factory_home, factory_work_item_project, tmp_path, caplog,
 ):
-    """No crash: the purge's own write fails before its move, as on EACCES or SQLITE_BUSY, so its marker is
+    """No crash: the delete's own write fails before its move, as on EACCES or SQLITE_BUSY, so its marker is
     committed and no file moved. The person then deletes the kind folder. The marker's folder isn't there while its
-    Library folder is, and a walk finds the hidden name nowhere, so the next purge clears the marker and purges the
+    Library folder is, and a walk finds the hidden name nowhere, so the next delete clears the marker and deletes the
     page, as it does a page with no marker in a deleted kind folder."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     remove = library_purge._remove_page_file
 
     def refused(**_arguments):
@@ -1658,14 +1663,14 @@ def test_a_purge_write_that_fails_before_its_move_then_a_deleted_kind_folder_let
 
     library_purge._remove_page_file = refused
     try:
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 0
+        assert _delete_archived(db_uri=db_uri) == 0
     finally:
         library_purge._remove_page_file = remove
     assert _marker(db_uri=db_uri, page_id=page_id) is not None
     assert _left_in(file.parent) == {file.name: b"# source\n"}
     shutil.rmtree(file.parent)
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ?", parameters=(page_id,)) == [
         (0,),
@@ -1674,17 +1679,17 @@ def test_a_purge_write_that_fails_before_its_move_then_a_deleted_kind_folder_let
 
 
 @pytest.mark.parametrize("length", ["short", "over-the-read-limit"])
-@pytest.mark.parametrize("next_run", ["start", "restore", "purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start", "restore", "delete", "downgrade"])
 def test_a_file_of_the_same_size_that_took_the_pages_name_never_reads_as_the_hidden_file(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, next_run, length,
 ):
-    """A crash after the purge moved the person's edit aside, then a file with other bytes of the very same size
+    """A crash after the delete moved the person's edit aside, then a file with other bytes of the very same size
     takes the page's name, as a sync's copy can, also an edit over the 2 MiB that a page's file may hold
     (``LIBRARY_MAX_BODY_BYTES``) with a copy whose bytes differ only at its end. Only the very same bytes, compared
-    to the end, make a visible name hold the hidden file, so the next start, Restore, purge or downgrade puts the
+    to the end, make a visible name hold the hidden file, so the next start, Restore, delete or downgrade puts the
     edit back beside that file under a kept name, and both stay."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     if length == "over-the-read-limit":
         words *= LIBRARY_MAX_BODY_BYTES // len(words) + 1
@@ -1697,10 +1702,10 @@ def test_a_file_of_the_same_size_that_took_the_pages_name_never_reads_as_the_hid
         library.recover_pending_pages(db_uri=db_uri)
     elif next_run == "restore":
         library.restore_trashed_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-    elif next_run == "purge":
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    elif next_run == "delete":
+        assert _delete_archived(db_uri=db_uri) == 1
     else:
-        assert _downgrade_here(db_uri=db_uri) == ("a6e9c78b1510",)
+        assert _downgrade_here(db_uri=db_uri) == (LIBRARY_FOLDER_ROLLBACK_HEAD,)
 
     left = _left_in(file.parent)
     [kept] = set(left) - {file.name}
@@ -1719,19 +1724,19 @@ class _OneInodeNumber:
 
 
 @pytest.mark.parametrize("hidden_links", ["one-link", "second-link-elsewhere"])
-@pytest.mark.parametrize("next_run", ["start", "restore", "purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start", "restore", "delete", "downgrade"])
 def test_a_volume_that_reports_one_inode_number_for_every_file_never_reads_another_file_as_the_hidden_one(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, next_run, hidden_links,
 ):
-    """A crash after the purge moved the person's edit aside, then a sync's copy with other bytes and another size
-    takes the page's name, on a volume that reports one inode number for every file. The purge's lstat reports
+    """A crash after the delete moved the person's edit aside, then a sync's copy with other bytes and another size
+    takes the page's name, on a volume that reports one inode number for every file. The delete's lstat reports
     ``st_ino`` 0 for every file, and for the downgrade, run in this process, ``os.path.samestat`` reads any two files
     on the device as one. The hidden file may also have a second link the person made outside the Library folder, as
     a backup by ``cp -al`` makes. The very file counts only while the hidden file and the file at the page's name
-    each have a second link, so the next start, Restore, purge or downgrade puts the edit back beside the copy under
+    each have a second link, so the next start, Restore, delete or downgrade puts the edit back beside the copy under
     a kept name, in the Library folder, and both stay, and so does the person's own link."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     landed = b"# source\n\nA sync's copy that took the name, other bytes.\n"
     _edit(file=file, body=words)
@@ -1746,7 +1751,7 @@ def test_a_volume_that_reports_one_inode_number_for_every_file_never_reads_anoth
     with monkeypatch.context() as patch:
         if next_run == "downgrade":
             patch.setattr(os.path, "samestat", lambda first, second: first.st_dev == second.st_dev)
-            assert _downgrade_here(db_uri=db_uri) == ("a6e9c78b1510",)
+            assert _downgrade_here(db_uri=db_uri) == (LIBRARY_FOLDER_ROLLBACK_HEAD,)
         else:
             patch.setattr(library_purge, "dir_lstat", lambda folder, name: _OneInodeNumber(lstat(folder, name)))
             if next_run == "start":
@@ -1754,7 +1759,7 @@ def test_a_volume_that_reports_one_inode_number_for_every_file_never_reads_anoth
             elif next_run == "restore":
                 library.restore_trashed_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
             else:
-                assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+                assert _delete_archived(db_uri=db_uri) == 1
 
     left = _left_in(file.parent)
     assert words in left.values(), "the person's edit left the Library folder"
@@ -1764,19 +1769,19 @@ def test_a_volume_that_reports_one_inode_number_for_every_file_never_reads_anoth
         assert backup.read_bytes() == words
 
 
-@pytest.mark.parametrize("next_run", ["start-then-purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start-then-delete", "downgrade"])
 def test_a_walk_that_meets_any_other_error_below_the_library_folder_keeps_the_marker(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, next_run,
 ):
-    """A crash after the purge moved the person's edit aside, then the person renames the kind folder, and reading
+    """A crash after the delete moved the person's edit aside, then the person renames the kind folder, and reading
     another folder of the Library folder fails with an error other than a refused read, as EIO from a failing disk.
     The walk can't tell whether that folder holds the edit, so the start keeps the marker with a warning that gives
-    the reason, and the purge leaves the page in the Trash; or the downgrade refuses and names the reason."""
+    the reason, and the delete leaves the page archived; or the downgrade refuses and names the reason."""
     from alembic.util import CommandError
 
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -1807,11 +1812,10 @@ def test_a_walk_that_meets_any_other_error_below_the_library_folder_keeps_the_ma
         monkeypatch.setattr(library_purge, "open_pinned_child", failing_open)
         with caplog.at_level(logging.WARNING):
             library.recover_pending_pages(db_uri=db_uri)
-            assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 0
+            assert _delete_refusal(db_uri=db_uri, page_id=page_id) == "page_file_unwritable"
 
         assert _warnings(caplog=caplog, logger_name=library.__name__) == [
             ("factory_library_start_set_aside", page_id, "EIO"),
-            ("factory_library_purge", page_id, "EIO"),
         ]
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=own, aside=aside)
     assert _left_in(renamed) == {aside: words}
@@ -1845,9 +1849,9 @@ def _no_exclusive_publish(**_arguments) -> None:
 
 @pytest.fixture
 def no_link_place(tmp_path, monkeypatch, request, record_property) -> Path:
-    """A place for a project's Library folder on a volume with no hard link and no exclusive rename, where the purge
+    """A place for a project's Library folder on a volume with no hard link and no exclusive rename, where the delete
     puts a file back by a copy: a new folder on the first folder ``FOLDING_VOLUMES_VAR`` names whose volume links no
-    file, such as a mounted exFAT or FAT32 disk image on a Mac, else ``tmp_path``, with the purge's exclusive publish
+    file, such as a mounted exFAT or FAT32 disk image on a Mac, else ``tmp_path``, with the delete's exclusive publish
     refused as such a volume refuses it. The test's ``no_link_place`` property says which."""
     for place in filter(None, os.environ.get(FOLDING_VOLUMES_VAR, "").split(os.pathsep)):
         if not _links_files(rejoined_path(place)):
@@ -1863,20 +1867,20 @@ def no_link_place(tmp_path, monkeypatch, request, record_property) -> Path:
 
 @pytest.mark.parametrize("publish", ["link", "copy"])
 @pytest.mark.parametrize("taken", ["name", "kept-name"])
-@pytest.mark.parametrize("next_run", ["start", "restore", "purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start", "restore", "delete", "downgrade"])
 def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visible_name(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, request, taken, next_run, publish,
 ):
-    """The purge puts the person's edit back by a hard link, or by a copy on a volume with no hard link, such as
+    """The delete puts the person's edit back by a hard link, or by a copy on a volume with no hard link, such as
     exFAT, then unlinks the hidden name. A crash between the two leaves the hidden name and a visible name on one
     file, or on two files with the same bytes, at the page's name or, when a file took that name meanwhile, at a
-    kept name. The next start, Restore, purge or downgrade finds that the visible name holds the hidden file, so it
+    kept name. The next start, Restore, delete or downgrade finds that the visible name holds the hidden file, so it
     unlinks only the hidden name and makes no second kept name of the same bytes."""
     db_uri = factory_home.db_uri
     place = request.getfixturevalue("no_link_place") if publish == "copy" else tmp_path
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=place)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=place)
     words = b"# source\n\nThe person's own notes, in no version.\n"
-    landed = b"# source\n\nA sync's copy that landed during the purge.\n"
+    landed = b"# source\n\nA sync's copy that landed during the delete.\n"
     _edit(file=file, body=words)
 
     class Crash(Exception):
@@ -1898,7 +1902,7 @@ def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visi
         if taken == "kept-name":
             patch.setattr(library_purge, "_holds_a_stored_version", landed_meanwhile)
         with pytest.raises(Crash):
-            library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+            _delete_archived(db_uri=db_uri)
     left = _files_in(file.parent)
     [aside] = [name for name in left if SET_ASIDE.fullmatch(name)]
     visible = set(left) - {aside}
@@ -1909,10 +1913,10 @@ def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visi
         library.recover_pending_pages(db_uri=db_uri)
     elif next_run == "restore":
         library.restore_trashed_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-    elif next_run == "purge":
-        assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    elif next_run == "delete":
+        assert _delete_archived(db_uri=db_uri) == 1
     else:
-        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+        down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
 
     left = _files_in(file.parent)
@@ -1929,12 +1933,12 @@ def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visi
 def test_a_crash_between_a_put_backs_copy_and_its_unlink_leaves_one_visible_name_for_a_file_over_the_read_limit(
     factory_home, factory_work_item_project, no_link_place, monkeypatch, next_run,
 ):
-    """The person's edit is over the 2 MiB that a page's file may hold (``LIBRARY_MAX_BODY_BYTES``). The purge puts
+    """The person's edit is over the 2 MiB that a page's file may hold (``LIBRARY_MAX_BODY_BYTES``). The delete puts
     it back by a copy on a volume with no hard link, such as exFAT, and a crash comes before it unlinks the hidden
     name. The twin check compares the two files whatever their size, so the next start or downgrade unlinks only
     the hidden name, and no kept name of the same bytes appears."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(
+    page_id, file = _archived_page_in_own_folder(
         db_uri=db_uri, project_id=factory_work_item_project, tmp_path=no_link_place,
     )
     words = b"# source\n\n" + b"The person's long notes.\n" * (LIBRARY_MAX_BODY_BYTES // 24 + 10)
@@ -1950,7 +1954,7 @@ def test_a_crash_between_a_put_backs_copy_and_its_unlink_leaves_one_visible_name
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "_unlink_unless_gone", crash_on_the_hidden_name)
         with pytest.raises(_Crash):
-            library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+            _delete_archived(db_uri=db_uri)
     left = _files_in(file.parent)
     [aside] = [name for name in left if SET_ASIDE.fullmatch(name)]
     assert left == {aside: words, file.name: words}
@@ -1958,7 +1962,7 @@ def test_a_crash_between_a_put_backs_copy_and_its_unlink_leaves_one_visible_name
     if next_run == "start":
         library.recover_pending_pages(db_uri=db_uri)
     else:
-        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+        down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
 
     assert _files_in(file.parent) == {file.name: words}
@@ -1969,15 +1973,15 @@ def _no_hard_link(*_arguments, **_keywords) -> None:
 
 
 def _settle_by_copy(*, db_uri: str, page_id: str, next_run: str) -> None:
-    """Run the next start, Restore, purge or downgrade in this process, where a put-back goes by a copy: the
-    downgrade's hard link is refused, as a volume with no hard link refuses it, and the purge's is refused too where
+    """Run the next start, Restore, delete or downgrade in this process, where a put-back goes by a copy: the
+    downgrade's hard link is refused, as a volume with no hard link refuses it, and the delete's is refused too where
     the test's place has links (``no_link_place``)."""
     if next_run == "start":
         library.recover_pending_pages(db_uri=db_uri)
     elif next_run == "restore":
         library.restore_trashed_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-    elif next_run == "purge":
-        library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+    elif next_run == "delete":
+        _delete_archived(db_uri=db_uri)
     else:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(os, "link", _no_hard_link)
@@ -1988,17 +1992,17 @@ def _settle_by_copy(*, db_uri: str, page_id: str, next_run: str) -> None:
 LARGE_EDIT_BYTES = 32 << 20
 
 
-@pytest.mark.parametrize("next_run", ["start", "restore", "purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start", "restore", "delete", "downgrade"])
 def test_a_put_back_by_copy_holds_a_chunk_in_memory_whatever_the_files_size(
     factory_home, factory_work_item_project, no_link_place, monkeypatch, record_property, next_run,
 ):
-    """A crash after the purge moved the person's 32 MiB edit aside, then a sync's copy takes the page's name. On a
-    volume with no hard link, such as exFAT, the next start, Restore, purge or downgrade puts the edit back beside
+    """A crash after the delete moved the person's 32 MiB edit aside, then a sync's copy takes the page's name. On a
+    volume with no hard link, such as exFAT, the next start, Restore, delete or downgrade puts the edit back beside
     the copy under a kept name by a copy. Each copy creates its file with ``O_EXCL`` before it reads a byte, so the
     taken name costs no read, and it goes a chunk at a time, so what the run holds in memory at its peak stays far
     below the file's size, where a copy of the whole file at once held it twice."""
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(
+    page_id, file = _archived_page_in_own_folder(
         db_uri=db_uri, project_id=factory_work_item_project, tmp_path=no_link_place,
     )
     line = b"The person's long notes.\n"
@@ -2023,12 +2027,12 @@ def test_a_put_back_by_copy_holds_a_chunk_in_memory_whatever_the_files_size(
 
 
 @pytest.mark.parametrize("meanwhile", ["write-fails", "edit-changes", "sync-takes-the-name"])
-@pytest.mark.parametrize("next_run", ["start", "restore", "purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start", "restore", "delete", "downgrade"])
 def test_a_put_back_copy_that_stops_between_its_chunks_leaves_the_whole_edit_under_its_hidden_name(
     factory_home, factory_work_item_project, no_link_place, monkeypatch, next_run, meanwhile,
 ):
-    """A crash after the purge moved the person's edit of four chunks aside. On a volume with no hard link, such as
-    exFAT, the next start, Restore, purge or downgrade puts it back at the page's name by a copy, and between the
+    """A crash after the delete moved the person's edit of four chunks aside. On a volume with no hard link, such as
+    exFAT, the next start, Restore, delete or downgrade puts it back at the page's name by a copy, and between the
     copy's chunks its write fails, as a disk error or a crash there makes it, or the person's editor writes to the
     moved file, or a sync renames its own file over the part-written copy and then the write fails, on a volume that
     reports one inode number for every file. While the copy is part-written, the whole edit is still under its hidden
@@ -2039,7 +2043,7 @@ def test_a_put_back_copy_that_stops_between_its_chunks_leaves_the_whole_edit_und
     from alembic.util import CommandError
 
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(
+    page_id, file = _archived_page_in_own_folder(
         db_uri=db_uri, project_id=factory_work_item_project, tmp_path=no_link_place,
     )
     line = b"The person's long notes.\n"
@@ -2126,26 +2130,26 @@ def test_a_put_back_copy_that_stops_between_its_chunks_leaves_the_whole_edit_und
 
 @pytest.mark.parametrize("sync", ["renames-its-file-over-it", "removes-it"])
 @pytest.mark.parametrize("where", ["name", "kept-name"])
-@pytest.mark.parametrize("next_run", ["start", "restore", "purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start", "restore", "delete", "downgrade"])
 def test_a_sync_that_takes_a_put_back_copys_name_while_the_copy_runs_never_costs_the_edit(
     factory_home, factory_work_item_project, no_link_place, monkeypatch, next_run, where, sync,
 ):
-    """A crash after the purge moved the person's edit of four chunks aside. On a volume with no hard link, such as
-    exFAT, the next start, Restore, purge or downgrade puts it back by a copy: at the page's name (``name``), or under
+    """A crash after the delete moved the person's edit of four chunks aside. On a volume with no hard link, such as
+    exFAT, the next start, Restore, delete or downgrade puts it back by a copy: at the page's name (``name``), or under
     a kept name beside a sync's file that already holds the page's name (``kept-name``). Between the copy's chunks, a
     sync renames its own file over the name the copy is writing, or removes it, so the copy's writes go on into a
     file no name holds. Each copy counts only while its name still holds the file it wrote, compared after its last
     write, since a new file on exFAT and FAT32 takes another inode number once its first bytes are written. So the
     hidden name stays, and the put-back goes on as for a name taken before the copy. From the page's name, the edit
     goes back under a kept name beside the sync's file. Where the sync removed its file instead, the start and a
-    Restore settle the hidden file as for a taken name, so the edit gets the free page's name, and the purge and the
+    Restore settle the hidden file as for a taken name, so the edit gets the free page's name, and the delete and the
     downgrade give it a kept name. From a kept name, the edit stays under its hidden name, which the page's marker
     still records, or the downgrade refuses and names it, as when files have both names. The next start or
     downgrade then puts it back under another kept name."""
     from alembic.util import CommandError
 
     db_uri = factory_home.db_uri
-    page_id, file = _trashed_page_in_own_folder(
+    page_id, file = _archived_page_in_own_folder(
         db_uri=db_uri, project_id=factory_work_item_project, tmp_path=no_link_place,
     )
     line = b"The person's long notes.\n"
@@ -2251,7 +2255,7 @@ def _factory_head(*, home) -> list[tuple[str]]:
 def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, why,
 ):
-    """A crash after the purge moved the person's edit aside, then the person runs the documented downgrade while
+    """A crash after the delete moved the person's edit aside, then the person runs the documented downgrade while
     the project's own Library folder is away, or while the kind folder is read-only. The downgrade can't give the
     file back, so it refuses before it changes anything: the alembic command line fails with a message that names
     the hidden file's path and the name it should take, the reason and what to do for that reason, says to run the
@@ -2260,7 +2264,7 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
     the page's name and reaches the preceding build's head."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
@@ -2270,7 +2274,7 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
     else:
         file.parent.chmod(0o555)
     try:
-        refused = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+        refused = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
     finally:
         if why == "folder-away":
             away.rename(own)
@@ -2285,7 +2289,7 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
     }[why]
     command = (
         f"DATABASE_URI={shlex.quote(db_uri)} uv run alembic -c cowork/factory/alembic.ini -x set_aside=leave "
-        "downgrade a6e9c78b1510"
+        f"downgrade {LIBRARY_FOLDER_ROLLBACK}"
     )
     assert refused.returncode != 0
     assert (
@@ -2293,14 +2297,14 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
         "Do what each file's line says, and run the downgrade again. To downgrade now and leave each of these files "
         f"under its hidden name, run it with -x set_aside=leave before downgrade:\n  {command}\n"
     ) in refused.stderr
-    assert _factory_head(home=factory_home) == [("bd938e5909bb",)]
+    assert _factory_head(home=factory_home) == [(head,) for head in _factory_heads()]
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=own, aside=aside)
     assert _left_in(file.parent) == {aside: words}
 
-    again = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+    again = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     assert again.returncode == 0, again.stdout + again.stderr
-    assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
     assert _left_in(file.parent) == {file.name: words}
 
 
@@ -2312,18 +2316,18 @@ def test_the_downgrade_with_the_override_prints_each_file_it_leaves_and_goes_on(
     the preceding build's head with no marker columns. The file stays under its hidden name."""
     db_uri = factory_home.db_uri
     own = tmp_path / "Team notes"
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     aside = _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
     away = own.with_name("Team notes (drive away)")
     own.rename(away)
 
-    left = _factory_alembic("-x", "set_aside=leave", "downgrade", "a6e9c78b1510", db_uri=db_uri)
+    left = _factory_alembic("-x", "set_aside=leave", "downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     assert left.returncode == 0, left.stdout + left.stderr
     assert str(file.parent / aside) in left.stderr and str(file) in left.stderr
-    assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
     columns = [row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_pages)")]
     assert not {"set_aside_root", "set_aside_path"} & set(columns)
     assert _left_in(away / file.parent.name) == {aside: words}
@@ -2364,14 +2368,14 @@ def volume_root(tmp_path, record_property) -> Iterator[Path]:
 
 
 @POSIX_ONLY
-@pytest.mark.parametrize("next_run", ["start-then-purge", "downgrade"])
+@pytest.mark.parametrize("next_run", ["start-then-delete", "downgrade"])
 def test_a_marker_in_a_library_folder_at_a_volumes_root_settles_past_its_trashes_folder(
     factory_home, factory_work_item_project, volume_root, monkeypatch, caplog, next_run,
 ):
     """A project's own Library folder is a volume's root, beside Finder's ``.Trashes``, and the Save accepts it,
-    since the Library's own walk leaves dot folders out. A purge's write fails after its mark and before its move,
-    as when another process holds the store's writer, so the page's marker names a hidden file no purge made. The
-    walk for that name leaves ``.Trashes`` out as well, so the next start clears the marker and the purge after it
+    since the Library's own walk leaves dot folders out. A delete's write fails after its mark and before its move,
+    as when another process holds the store's writer, so the page's marker names a hidden file no delete made. The
+    walk for that name leaves ``.Trashes`` out as well, so the next start clears the marker and the delete after it
     removes the page's file, Cowork's own bytes; or the documented downgrade finds nothing to give back and reaches
     the preceding build's head."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
@@ -2383,17 +2387,17 @@ def test_a_marker_in_a_library_folder_at_a_volumes_root_settles_past_its_trashes
     caplog.clear()
 
     if next_run == "downgrade":
-        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+        down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
         assert _left_in(file.parent) == {file.name: b"# source\n"}
         return
     with caplog.at_level(logging.WARNING):
         library.recover_pending_pages(db_uri=db_uri)
-        purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
+        deleted = _delete_archived(db_uri=db_uri)
 
-    assert purged == 1
+    assert deleted == 1
     assert _warned_about(caplog=caplog, page_id=page_id) == []
     assert _row(db_uri=db_uri, page_id=page_id) is None
     assert not file.exists()
@@ -2404,7 +2408,7 @@ def test_a_marker_in_a_library_folder_at_a_volumes_root_settles_past_its_trashes
 def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_it_gave_back_at_a_volumes_root(
     factory_home, factory_work_item_project, add_factory_project, volume_root, tmp_path, monkeypatch, caplog, then,
 ):
-    """Two projects each have a page whose file a crashed purge left aside: alpha's Library folder is a volume's
+    """Two projects each have a page whose file a crashed delete left aside: alpha's Library folder is a volume's
     root, beside Finder's ``.Trashes``, and beta's is away. The downgrade gives alpha's edit back at its page's name
     and refuses for beta's file, before it changes the schema, so both markers stay. For beta's file, its message
     gives the reason, what to do, and the whole command that runs the downgrade again with the override. Once
@@ -2430,11 +2434,11 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
     away = beta_notes.with_name("Beta notes (drive away)")
     beta_notes.rename(away)
 
-    refused = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+    refused = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     command = (
         f"DATABASE_URI={shlex.quote(db_uri)} uv run alembic -c cowork/factory/alembic.ini -x set_aside=leave "
-        "downgrade a6e9c78b1510"
+        f"downgrade {LIBRARY_FOLDER_ROLLBACK}"
     )
     assert refused.returncode != 0
     assert (
@@ -2444,16 +2448,16 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
         f"under its hidden name, run it with -x set_aside=leave before downgrade:\n  {command}\n"
     ) in refused.stderr
     assert str(alpha_file) not in refused.stderr
-    assert _factory_head(home=factory_home) == [("bd938e5909bb",)]
+    assert _factory_head(home=factory_home) == [(head,) for head in _factory_heads()]
     assert None not in (_marker(db_uri=db_uri, page_id=alpha_id), _marker(db_uri=db_uri, page_id=beta_id))
     assert _left_in(alpha_file.parent) == {alpha_file.name: alpha_words}
     away.rename(beta_notes)
 
     if then == "downgrade-again":
-        again = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+        again = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
         assert again.returncode == 0, again.stdout + again.stderr
-        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
     else:
         with caplog.at_level(logging.WARNING):
             library.recover_pending_pages(db_uri=db_uri)
@@ -2467,29 +2471,29 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
 def test_the_downgrade_gives_back_the_file_of_a_page_whose_project_was_deleted(
     factory_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
-    """A crash after the purge moved the person's edit aside, then the person deletes the project, whose cascade
+    """A crash after the delete moved the person's edit aside, then the person deletes the project, whose cascade
     takes its Library folder's row, and runs the documented downgrade before any start of this build. The marker
     records the former Library folder, so the downgrade finds the file there with no folder row and gives the edit
     back at the page's name."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
-    page_id, file = _trashed_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
     words = b"# source\n\nThe person's own notes, in no version.\n"
     _edit(file=file, body=words)
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
     _delete_project(db_uri=db_uri, project_id=project)
 
-    down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
+    down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     assert down.returncode == 0, down.stdout + down.stderr
-    assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
+    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
     assert _left_in(file.parent) == {file.name: words}
 
 
-def test_the_purge_removes_a_page_cowork_made_in_the_folder_while_its_file_holds_an_earlier_version(
+def test_the_delete_removes_a_page_cowork_made_in_the_folder_while_its_file_holds_an_earlier_version(
     factory_home, factory_work_item_project, tmp_path,
 ):
-    """A save that never reached the file, kept pending while the page went to the Trash, leaves the file at an
-    earlier version of the page. Those bytes are Cowork's own, so the purge removes the file."""
+    """A save that never reached the file, kept pending while the page went to Archived, leaves the file at an
+    earlier version of the page. Those bytes are Cowork's own, so the delete removes the file."""
     db_uri = factory_home.db_uri
     project = factory_work_item_project
     folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
@@ -2499,17 +2503,17 @@ def test_the_purge_removes_a_page_cowork_made_in_the_folder_while_its_file_holds
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
     assert file.read_bytes() == b"# source\n"
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert not file.exists()
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_unlisted_files") == [(0,)]
 
 
-def test_the_purge_removes_a_pages_file_in_the_stores_library_folder_whatever_it_holds(
+def test_the_delete_removes_a_pages_file_in_the_stores_library_folder_whatever_it_holds(
     factory_home, factory_work_item_project,
 ):
-    """The store's Library folder is Cowork's own, so the purge removes a page's file there even when someone
-    edited it while the page sat in the Trash."""
+    """The store's Library folder is Cowork's own, so the delete removes a page's file there even when someone
+    edited it while the page sat archived."""
     db_uri = factory_home.db_uri
     page_id = _store_page(db_uri=db_uri, project_id=factory_work_item_project, kind="source")
     file = factory_home.home / "library" / factory_work_item_project / _row(db_uri=db_uri, page_id=page_id).path
@@ -2517,13 +2521,13 @@ def test_the_purge_removes_a_pages_file_in_the_stores_library_folder_whatever_it
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
     _edit(file=file, body=b"# source\n\nAn edit in the store's folder.\n")
 
-    assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
+    assert _delete_archived(db_uri=db_uri) == 1
 
     assert not file.exists()
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_unlisted_files") == [(0,)]
 
 
-def test_the_trash_alone_leaves_every_file_in_the_folder(factory_home, factory_work_item_project, tmp_path):
+def test_archived_alone_leaves_every_file_in_the_folder(factory_home, factory_work_item_project, tmp_path):
     db_uri = factory_home.db_uri
     project = factory_work_item_project
     folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
@@ -2534,8 +2538,9 @@ def test_the_trash_alone_leaves_every_file_in_the_folder(factory_home, factory_w
 
     for page_id in (listed_id, made_id):
         library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-    # Not yet due: the purge leaves both.
-    assert library_purge.purge_trash(db_uri=db_uri) == 0
+    # Nothing removes an archived page on a timer: a start leaves both pages and both files.
+    write_path.dispose_engines()
+    start.after_public_migrations(db_uri=db_uri)
 
     assert {file: _fingerprint(file=file) for file in before} == before
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE trashed_at IS NOT NULL") == [(2,)]

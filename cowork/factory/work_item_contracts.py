@@ -90,6 +90,12 @@ class WorkItemRepository(WorkItemFields):
     repo: str
     base_branch: str
     branch_created_at: AwareDatetime | None = None
+    #: The repository's facts tier as ``host/owner/path``, lowercased, such as ``github.com/mindsdb/cowork-server``:
+    #: the name an outside edit's ``memory_change.repo`` and Memories' list give it. The sidecar stores the tier the
+    #: Project's repository named when the work item selected it, and answers it while the Project's repository still
+    #: names that tier. None when the Project no longer holds the repository, or its remote names no tier or another
+    #: one, on another host or at another path. Mirrored as tier_key in cowork's src/renderer/cowork/factory/workItems.ts.
+    tier_key: str | None = None
 
 
 class ConfirmedWorktree(WorkItemFields):
@@ -147,6 +153,10 @@ class WorkItem(WorkItemFields):
     origin: Origin | None = None
     repositories: list[WorkItemRepository] = Field(default_factory=list)
     work_kind: WorkKind | None = None
+    #: Whether the kind is fixed: a kind the user picked, in the Start box once Start work started or with Change
+    #: on a started work item, or an agent's pick once the agent after Start work started. An agent's pick that
+    #: isn't fixed yet takes the user's Change.
+    work_kind_fixed: bool = False
     owner_user_id: NonemptyText
     session_ids: list[str] = Field(default_factory=list)
     parts_requested: int | None = None
