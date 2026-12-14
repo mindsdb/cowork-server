@@ -1030,11 +1030,11 @@ def test_branch_revision_preserves_legacy_reader_and_guards_live_branch_folder(a
             move(command.downgrade, "0584b2e637c0")
         assert Path(folder["path"]).is_dir()
         # The running sidecar removes the folder against its own schema.
-        move(command.upgrade, "head")
+        move(command.upgrade, "heads")
         assert api.delete(folder["worktree_id"]).json() == {"removed": True}
         assert not Path(folder["path"]).exists()
         move(command.downgrade, "0584b2e637c0")
-        move(command.upgrade, "head")
+        move(command.upgrade, "heads")
         restored = api.restore("legacy-reader").json()["worktrees"][0]
         assert (restored["path"], restored["worktree_id"]) == (reader["path"], reader["worktree_id"])
     finally:

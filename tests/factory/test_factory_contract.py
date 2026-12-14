@@ -844,7 +844,7 @@ def test_the_coordinator_values():
     from typing import get_args
 
     from cowork.factory.events import StartedBy
-    from cowork.factory.schemas import FACTORY_API_VERSION
+    from cowork.factory.schemas import factory_api_markers
     from cowork.factory.coordinator import (
         FactoryCoordinator,
         FactoryCoordinatorReply,
@@ -856,8 +856,10 @@ def test_the_coordinator_values():
     from cowork.factory.work_item_contracts import NO_CODE_AGENTS
     from cowork.factory.worktree_routes import PrepareRequest
 
-    # The coordinator's contract arrived in version 7; test_factory_version.py pins the current one.
-    assert FACTORY_API_VERSION >= 7
+    # The coordinator's contract arrived in Factory API 7, so the factory-api-110
+    # marker, which stands for every change up to 110, covers it;
+    # test_factory_version.py pins the current markers.
+    assert "factory-api-110" in factory_api_markers()
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
