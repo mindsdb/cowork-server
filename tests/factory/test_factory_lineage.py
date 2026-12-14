@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "d1a76f53be90"
+FACTORY_HEAD = "c9df607abc41"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -132,6 +132,8 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("b4e7d2a91c06", set()),
     ("38b1a02451e9", set()),
     ("3c7a9e1d5b20", set()),
+    ("6b35af0c1ed8", set()),
+    ("ca86e8fbff19", {"9ab608e54f31"}),
 ]
 
 
@@ -368,11 +370,15 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             config.attributes["connection"] = connection
             # Seed through the application at the head published before the notifier.
             command.upgrade(config, "b7f2c8104d96")
-            # The current launch seed reads the page and mail delivery fields.
-            # Supply them for the seed, then restore the published schema before upgrading.
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN update_page_id VARCHAR")
-            connection.exec_driver_sql("ALTER TABLE factory_mail ADD COLUMN manually_delivered_at DATETIME")
+            # Only the seed uses current ORM mappings. Restore the original schema before testing
+            # the upgrade and rollback with the rows that the published head could actually store.
+            seed_columns = (("asks", "update_page_id", "VARCHAR"),
+                            ("factory_mail", "manually_delivered_at", "DATETIME"),
+                            ("factory_session_records", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "finished_at", "DATETIME"),
+                            ("factory_session_records", "verified_launch_item", "BOOLEAN NOT NULL DEFAULT 0"))
+            for table, column, type_ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
         # The historical ask schema cannot serve the current broker's relaunch query.
         # Seed the launch and its session record before adding the historical ask rows below.
         with write_transaction(db_uri=factory_home.db_uri) as session:
@@ -386,9 +392,8 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             ))
         with engine.begin() as connection:
             config.attributes["connection"] = connection
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN update_page_id")
-            connection.exec_driver_sql("ALTER TABLE factory_mail DROP COLUMN manually_delivered_at")
+            for table, column, _ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
             connection.exec_driver_sql(
                 "INSERT INTO factory_pending_claude_observations "
                 "(session_id, launch_seq, digest, prompt_id, at, observation) "
@@ -516,7 +521,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_send_records", "factory_memory_folders"} | {"factory_work_item_counters"})
+                head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -688,6 +693,64 @@ def test_mail_history_and_delivery_upgrade_downgrade_preserve_legacy_rows(factor
         engine.dispose()
 
 
+@pytest.mark.parametrize("old_tip", ["b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90"])
+def test_mail_preview_stores_gain_the_published_lifecycle_schema_once(factory_home, old_tip):
+    from alembic import command
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    item = "74a0e78d-d923-4927-99b9-53ea01ded379"
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            command.upgrade(config, "3c7a9e1d5b20")
+            # These three mail revisions originally followed the standards revision directly.
+            script = lineage.factory_script()
+            with Operations.context(MigrationContext.configure(db)):
+                for revision in ("b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90"):
+                    script.get_revision(revision).module.upgrade()
+                    if revision == old_tip:
+                        break
+            command.stamp(config, old_tip)
+            db.exec_driver_sql(
+                "INSERT INTO factory_work_items(id, owner_user_id, project_id, title, item_type, state, mode, priority, "
+                "created_at, updated_at, sources, parts, prs, combined_from, work_kind_fixed) VALUES "
+                "(?, 'owner', 'project', 'Existing work', 'work_item', 'in_progress', 'manual', 1, "
+                "'2026-12-01', '2026-12-02', '[]', '[]', '[]', '[]', 0)", (item,),
+            )
+            db.exec_driver_sql(
+                "INSERT INTO factory_work_item_rollups(work_item_id, started_at, finished_at, outcome) "
+                "VALUES (?, '2026-12-01', '2026-12-02', 'merged')", (item,),
+            )
+            db.exec_driver_sql(
+                "INSERT INTO factory_mail(id, user_id, project_id, to_session, subject, body, kind, created_at) "
+                "VALUES ('existing', 'owner', 'project', 'agent', 'Fixture', 'Existing mail', 'mail', '2026-12-01')"
+            )
+            db.exec_driver_sql("CREATE TABLE alembic_version(version_num TEXT PRIMARY KEY)")
+            db.exec_driver_sql("INSERT INTO alembic_version VALUES ('other-lineage')")
+            assert not inspect(db).has_table("factory_lifecycle_operations")
+
+            command.upgrade(config, "head")
+            assert db.exec_driver_sql("SELECT title, merge_check_due FROM factory_work_items").all() == [("Existing work", 1)]
+            assert db.exec_driver_sql("SELECT body FROM factory_mail").all() == [("Existing mail",)]
+            assert inspect(db).has_table("factory_lifecycle_operations")
+            assert "branch_generation" in {col["name"] for col in inspect(db).get_columns("factory_branch_worktrees")}
+            # After the application consumes the check, revisiting the repair must preserve that decision.
+            db.exec_driver_sql("UPDATE factory_work_items SET merge_check_due = 0")
+            command.downgrade(config, "d1a76f53be90")
+            command.upgrade(config, "head")
+            assert db.exec_driver_sql("SELECT merge_check_due FROM factory_work_items").scalar_one() == 0
+            assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "other-lineage"
+            assert lineage.factory_heads(connection=db) == (FACTORY_HEAD,)
+    finally:
+        engine.dispose()
+
+
 def test_the_agents_view_revision_adds_the_failover_column_and_request_indexes_and_its_downgrade_drops_them(
     factory_home,
 ):
@@ -822,7 +885,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
-        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports",
+        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports", "factory_lifecycle_operations",
         "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
         "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
         "factory_hosted_tabs", "factory_launch_cancellations", "factory_hosted_exits",
@@ -1290,7 +1353,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
-                "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders",
+                "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1341,7 +1404,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_project_worktree_folders", "factory_memory_folders"} - tray_tables
+                head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1413,7 +1476,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders",
+                "factory_memory_folders", "factory_lifecycle_operations",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:

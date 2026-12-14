@@ -324,9 +324,11 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
 @router.post(factory_route(STOP_NOW_PATH), responses={
     422: {"description": "WRAP_UP_UNSUPPORTED: a Stop (how wrap_up) for an Anton agent, which takes only Stop now"},
 })
-def stop_agent(body: StopRequest, db_uri: RegistrationStore) -> StopBatch:
+def stop_agent(body: StopRequest, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> StopBatch:
     try:
-        return request_stops(db_uri=db_uri, owner=_owner(), request=body)
+        return request_stops(db_uri=db_uri, owner=_owner(), request=body, expected_seq=launch_seq)
+    except LaunchSequenceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from None
     except NoSuchAgent:
         raise HTTPException(status_code=404, detail="unknown_agent") from None
     except WrapUpUnsupported:
