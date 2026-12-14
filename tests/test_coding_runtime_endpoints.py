@@ -362,3 +362,15 @@ def test_a_claimed_turn_of_a_remote_run_with_web_search_drops_it_once_zdr_is_on(
     assert (start["kind"], start["drop_web_search"]) == ("start", True)
     # The flag rides on the reply only; the stored command stays as queued.
     assert service.control.store.get_command(start["id"]).drop_web_search is False
+
+
+async def test_a_remote_turn_keeps_web_search_when_its_setting_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    def unreadable(_run_id):
+        raise KeyError("run-zdr")
+
+    monkeypatch.setattr(coding_runtime, "_run_wants_web_search", unreadable)
+    commands = _start_and_operation()
+
+    assert await coding_runtime._starts_without_zdr_web_search("run-zdr", commands, LOCAL_SCOPE) == commands

@@ -70,8 +70,9 @@ class CodeOnlyRuntime:
         self._pending_lock = threading.Lock()
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._approval_timeout_seconds = max(0, approval_timeout_seconds)
-        # A /compact runs in the background, so the next turn keeps the agent open.
+        # A /compact runs in the background, so the next started turn keeps the agent open.
         self._compacting = False
+        self._turn_started = False
 
     def run_once(self, wait_seconds: float = 0) -> bool:
         self.client.heartbeat()
@@ -225,6 +226,7 @@ class CodeOnlyRuntime:
         session = open_engine(web_search, None)
         operations = RuntimeWorkspaceOperations(lease, self.workspaces, prepared, session)
         self._compacting = False
+        self._turn_started = False
         try:
             while True:
                 start = self._wait_for_start(lease, operations)
@@ -238,12 +240,21 @@ class CodeOnlyRuntime:
                     self.client.event(lease, "status", {"status": "completed", "detail": "Workspace released"})
                     return
                 # The turn right after a compaction keeps the agent, so a restart can't cut the compaction short.
-                after_compaction, self._compacting = self._compacting, False
-                if start.drop_web_search and web_search and not after_compaction and not operations.has_running_terminal():
-                    session = self._reopen_without_web_search(session, open_engine)
-                    operations.engine = session
+                reopen = (
+                    start.drop_web_search and web_search
+                    and not self._compacting and not operations.has_running_terminal()
+                )
+                if reopen:
+                    self.client.event(lease, "status", {"status": "running"})
+                    try:
+                        session = self._reopen_without_web_search(session, open_engine, self._turn_started)
+                    except Exception as exc:
+                        detail = f"Could not reopen the agent without web search after ZDR came on: {exc}"[:4_000]
+                        self.client.acknowledge(lease, start, error=detail)
+                        raise RuntimeError(detail) from exc
+                    operations.replace_engine(session)
                     web_search = False
-                self._run_turn(lease, session, operations, start)
+                self._run_turn(lease, session, operations, start, announce=not reopen)
         finally:
             session.close()
             connector_config_path.unlink(missing_ok=True)
@@ -252,6 +263,7 @@ class CodeOnlyRuntime:
     def _reopen_without_web_search(
         session: EngineSession,
         open_engine: Callable[[bool, str | None], EngineSession],
+        has_history: bool,
     ) -> EngineSession:
         """ZDR came on mid-run: reopen the agent without web search on the same thread."""
         thread_id = session.session_id
@@ -259,9 +271,9 @@ class CodeOnlyRuntime:
         try:
             return open_engine(False, thread_id)
         except Exception:
-            if not thread_id:
+            if has_history or not thread_id:
                 raise
-            # A thread with no turn yet has no history to resume; start a fresh one.
+            # No turn has run, so there is no history to lose: start a fresh thread.
             return open_engine(False, None)
 
     def _run_setup(self, lease: RuntimeLease, prepared: PreparedProjectWorkspace) -> str:
@@ -327,10 +339,17 @@ class CodeOnlyRuntime:
         session: EngineSession,
         operations: RuntimeWorkspaceOperations,
         start: RuntimeCommand,
+        *,
+        announce: bool = True,
     ) -> None:
-        self.client.event(lease, "status", {"status": "running"})
+        if announce:
+            self.client.event(lease, "status", {"status": "running"})
         turn_id = self._start_turn(lease, session, start)
         self.client.acknowledge(lease, start)
+        if turn_id is not None:
+            # A started turn gives the thread history and lets a compaction finish first.
+            self._turn_started = True
+            self._compacting = False
         if turn_id is None:
             self.client.event(lease, "turn_completed", {"status": "completed"})
             return

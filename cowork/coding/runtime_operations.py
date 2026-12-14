@@ -92,6 +92,10 @@ class RuntimeWorkspaceOperations:
                 del self._completed[next(iter(self._completed))]
             return result
 
+    def replace_engine(self, engine: EngineSession) -> None:
+        with self._lock:
+            self.engine = engine
+
     def has_running_terminal(self) -> bool:
         with self._lock:
             return any(terminal.is_running for terminal in self._terminals.values())
