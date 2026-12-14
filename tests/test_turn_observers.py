@@ -97,6 +97,18 @@ def _isolated():
     registry.reset()
 
 
+@pytest.fixture(autouse=True)
+def _observer_logger_on():
+    """Keep this module's logger on, so caplog reads its records. An earlier test in the worker that runs the app's
+    migrations leaves it disabled, because cowork/db/alembic/env.py calls fileConfig() with its default
+    disable_existing_loggers=True. Same trap as tests/test_turn_errors.py's ``_records_from``."""
+    logger = logging.getLogger(turn_observers.__name__)
+    disabled = logger.disabled
+    logger.disabled = False
+    yield
+    logger.disabled = disabled
+
+
 def _recording(*, seen: list[_Recorder], frame_types: frozenset[str] = _ALL_TYPES):
     """A factory that gives every turn a recorder of ``frame_types`` and keeps it in ``seen``."""
 
