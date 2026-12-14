@@ -4,7 +4,9 @@ For each packaged builtin it records the fingerprint of every version committed
 on the release branches (and the working tree), plus the BUILTIN_SKILLS_VERSION
 the skill first shipped in. Seeding uses it to update a store's copy only when
 that copy is exactly a version we shipped, and to leave a deleted builtin
-deleted.
+deleted. For a Factory built-in it also records each version's skill without
+the store's bookkeeping (`shipped_skill_fingerprint`), so a copy that a switch
+or a Projects pick rewrote still counts as the version it was seeded from.
 
     python scripts/builtin_skills_shipped.py          # rewrite the file
     python scripts/builtin_skills_shipped.py --check  # exit 1 if it is stale
@@ -41,9 +43,12 @@ from cowork.services.skills import (  # noqa: E402
     BUILTIN_SKILLS_DIR,
     BUILTIN_SKILLS_SHIPPED,
     CODE_ONLY_BUILTIN_SKILL_NAMES,
+    FACTORY_SKILL_SLUGS,
+    SHIPPED_SKILLS_KEY,
     SKILL_FILE,
     builtin_fingerprint,
     fingerprint_skill_files,
+    shipped_skill_fingerprint,
 )
 
 REL_DIR = BUILTIN_SKILLS_DIR.relative_to(ROOT).as_posix()
@@ -63,10 +68,11 @@ def existing_refs() -> list[str]:
     return refs
 
 
-def committed_fingerprints(slug: str, refs: list[str]) -> set[str]:
+def committed_versions(*, slug: str, refs: list[str]) -> list[dict[str, bytes]]:
+    """Each committed version of the builtin `slug` on `refs`, as its files by path in the skill folder."""
     path = f"{REL_DIR}/{slug}"
     commits = git("log", "--format=%H", *refs, "--", path).decode().split()
-    found = set()
+    found = []
     for commit in commits:
         listing = git("ls-tree", "-r", "-z", commit, "--", f"{path}/").split(b"\0")
         files = {}
@@ -78,7 +84,23 @@ def committed_fingerprints(slug: str, refs: list[str]) -> set[str]:
             rel = name.decode()[len(path) + 1:]
             files[rel] = git("cat-file", "blob", blob.decode())
         if SKILL_FILE in files:
-            found.add(fingerprint_skill_files(files))
+            found.append(files)
+    return found
+
+
+def committed_fingerprints(slug: str, refs: list[str]) -> set[str]:
+    return {fingerprint_skill_files(files) for files in committed_versions(slug=slug, refs=refs)}
+
+
+def committed_skill_fingerprints(*, slug: str, refs: list[str]) -> set[str]:
+    """The `shipped_skill_fingerprint` of each committed version of the Factory built-in `slug` that is one
+    `SKILL.md`, as a seeded copy of it is."""
+    found = set()
+    for files in committed_versions(slug=slug, refs=refs):
+        if set(files) == {SKILL_FILE}:
+            fingerprint = shipped_skill_fingerprint(slug=slug, document=files[SKILL_FILE])
+            if fingerprint is not None:
+                found.add(fingerprint)
     return found
 
 
@@ -179,6 +201,13 @@ def build(*, own_history_only: bool = False) -> dict:
         shipped = committed_fingerprints(slug, shipped_refs) | set(previous.get(slug, {}).get("shipped", ()))
         shipped.add(fingerprint)
         manifest[slug] = {**entry, "shipped": sorted(shipped)}
+        if slug in FACTORY_SKILL_SLUGS:
+            skills = committed_skill_fingerprints(slug=slug, refs=shipped_refs)
+            skills |= set(previous.get(slug, {}).get(SHIPPED_SKILLS_KEY, ()))
+            current = shipped_skill_fingerprint(slug=slug, document=(src / SKILL_FILE).read_bytes())
+            if current is not None:
+                skills.add(current)
+            manifest[slug][SHIPPED_SKILLS_KEY] = sorted(skills)
     return manifest
 
 

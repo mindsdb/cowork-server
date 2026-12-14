@@ -207,6 +207,18 @@ class GitRunner:
         child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
         return child_environment
 
+    def open_ref_transaction(self, cwd: Path, *, git_dir: Path, unset: Collection[str]) -> subprocess.Popen[str]:
+        """Open the local Git protocol used to hold a prepared reference transaction."""
+        if _org_mode():
+            raise WorkspaceError("Local coding workspaces are not available on this deployment")
+        return subprocess.Popen(
+            ["git", *_platform_config_args(), "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}",
+             f"--git-dir={self._working_directory(git_dir)}", "update-ref", "--no-deref", "--stdin"],
+            cwd=self._working_directory(cwd), env=self._child_environment(environment={}, unset=unset),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
     def run(
         self,
         cwd: Path,
@@ -512,6 +524,7 @@ class WorkspaceManager:
         base_branch: str | None = None,
         *,
         include_local_changes: bool = False,
+        preferred_commit: str | None = None,
     ) -> PreparedWorkspace:
         """Create an isolated worktree for a task."""
         with self._mutation_lock:
@@ -523,7 +536,15 @@ class WorkspaceManager:
 
             repo = Path(inspection.repository_root or inspection.path)
             revision = inspection.revision
-            if base_branch:
+            if preferred_commit and len(preferred_commit) in (40, 64) and all(c in "0123456789abcdef" for c in preferred_commit):
+                resolved = self.git.run(repo, "rev-parse", "--verify", "--end-of-options", f"{preferred_commit}^{{commit}}", check=False)
+                if resolved.returncode == 0 and resolved.stdout.strip() == preferred_commit:
+                    revision = preferred_commit
+                else:
+                    preferred_commit = None
+            else:
+                preferred_commit = None
+            if base_branch and not preferred_commit:
                 revision = self.branch_revision(repo, base_branch)
                 if revision is None:
                     raise WorkspaceError(f"Base branch is unavailable: {base_branch}")
