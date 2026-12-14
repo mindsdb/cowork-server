@@ -13,6 +13,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt
 from cowork.factory.ask_records import Harness, OpenAsk
 from cowork.factory.contract import ClaudeStartEffort, ModelId
 from cowork.factory.go_records import GoPick
+from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
@@ -107,15 +108,13 @@ class FactoryVersion(BaseModel):
     commit: str | None = Field(default=None, pattern=FACTORY_COMMIT_PATTERN)
 
 
-#: The event kinds that mark an Inbox entry New, plus ``ask.answered``, the
-#: user's answer to an ask, which is the user's last action on the item.
-#: ``ci.state`` is left out: only some of its changes are New. cowork's
+#: The event kinds that order an Inbox entry without marking it New: the
+#: user's answer to an ask, the user's last action on the item, and the end of
+#: an agent's wait. The New rule (``inbox_new``) decides which events mark New,
+#: and its marks order the entry too; cowork's
 #: src/renderer/cowork/factory/inbox/inboxModel.ts orders the In progress and
-#: Idle groups by the ``changed_seq`` these give.
-INBOX_CHANGE_KINDS = frozenset({
-    "ask.opened", "session.trust_pending", "waiting.user", "waiting.cleared", "report.written",
-    "limit.resume_needed", "failed", "interrupted", "pr.state", "ask.answered",
-})
+#: Idle groups by the ``changed_seq`` both give.
+INBOX_ORDER_ONLY_KINDS = frozenset({"ask.answered", "waiting.cleared"})
 
 #: Fields whose changes update an Inbox entry. The pending reason also advances the
 #: generation used to distinguish a new Close prompt from one another window resolved.
@@ -125,10 +124,10 @@ INBOX_USER_FIELDS = ("title", "priority", "due", "work_kind", "repositories", "s
 class SnapshotWorkItem(WorkItem):
     """A work item as the snapshot carries it, with where its Inbox entry last changed."""
 
-    #: The seq of the item's last event of a kind in ``INBOX_CHANGE_KINDS``
-    #: (a New kind or the user's answer to an ask), its own or one of its
+    #: The seq of the item's newest New mark (``inbox_new``), or of its last
+    #: event of a kind in ``INBOX_ORDER_ONLY_KINDS``, its own or one of its
     #: agents', or of its creation or the user's last change to a field in
-    #: ``INBOX_USER_FIELDS``; 0 when no such event is left.
+    #: ``INBOX_USER_FIELDS``, whichever is newest; 0 when none is left.
     changed_seq: NonNegativeInt
 
 
@@ -243,6 +242,9 @@ class FactoryState(BaseModel):
     #: The signed-in owner's work items, open and closed, oldest first by
     #: creation time and then by ID; empty when no owner is signed in.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)
+    #: The signed-in owner's New Inbox entries at ``as_of_seq``, each with its
+    #: line's code and values; empty when no owner is signed in.
+    unread: list[UnreadEntry] = Field(default_factory=list)
     #: The cost of each of the signed-in owner's agents in ``sessions`` that
     #: has a session record; empty when no owner is signed in.
     session_costs: list[SessionCost] = Field(default_factory=list)

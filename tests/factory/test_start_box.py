@@ -89,7 +89,8 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
         assert posted.status_code == replay.status_code == 201, posted.text
         receipt = posted.json()
         assert replay.json() == receipt
-        assert set(receipt) == {"id", "proposal_ask_id"}
+        assert set(receipt) == {"id", "proposal_ask_id", "last_seq"}
+        assert receipt["last_seq"] == _events(home=factory_home)[-1].seq
         assert canonical_work_item_id(work_item_id=receipt["id"]) == receipt["id"]
         assert [event.kind for event in _events(home=factory_home)] == ["work_item.created", "ask.opened", "ask.answered"]
         answered = _events(home=factory_home)[-1].data

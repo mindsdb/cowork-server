@@ -223,6 +223,10 @@ class SessionRow(BaseModel):
     #: The user deleted this agent's records (``cowork.factory.records_delete``).
     #: Its next launch, or a turn the user opens, clears it.
     records_deleted: bool = False
+    #: The summary line of the agent's newest findings page
+    #: (``library_contracts.summary_line``), read with the row and never stored
+    #: in its projection; None when it saved none.
+    last_finding: str | None = None
 
     @computed_field
     @property

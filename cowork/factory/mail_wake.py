@@ -180,9 +180,23 @@ def legacy_mail_fields(*, db: Session, row: FactorySessionRow) -> dict:
 
 def _apply_mailbox(*, db: Session, row: FactorySessionRow, box: _Mailbox) -> bool:
     changed = False
-    offered = {mail_id for offer in row.projection.get("mail_wake_offers", ()) for mail_id in offer["mail_ids"]}
+    before = row.projection
+    offered = {mail_id for offer in before.get("mail_wake_offers", ()) for mail_id in offer["mail_ids"]}
+    # If some of a batch can wake, the remaining held messages still have a badge.
+    badge = next((reason for reason in ("stopped", "loop_stopped", "permission_class", "no_wait")
+                  if reason in box.held.values()), None)
+    batch_id = held_batch_id(box.held)
+    fields = {"unread_mail": box.unread, "held_mail": len(box.held), "mail_badge": badge, "mail_holds": box.held,
+              "mail_batch_id": batch_id}
+    if (before.get("unread_mail", 0) != box.unread or before.get("mail_badge") != badge
+            or before.get("held_mail", 0) != len(box.held) or before.get("mail_holds", {}) != box.held
+            or before.get("mail_batch_id") != batch_id):
+        # Before the events below: the Inbox's New rule (``inbox_new.new_line``) runs in each append and counts the
+        # held messages from this row, so each blocked wake counts every message this refresh holds.
+        row.projection = {**before, **fields}
+        changed = True
     for mail_id, reason in box.held.items():
-        if row.projection.get("mail_holds", {}).get(mail_id) == reason:
+        if before.get("mail_holds", {}).get(mail_id) == reason:
             continue
         if reason == "no_wait" and mail_id in offered:
             # A lost reply must remain visible, but an ordinary two-phase delivery is not a blocked-wake event.
@@ -193,17 +207,6 @@ def _apply_mailbox(*, db: Session, row: FactorySessionRow, box: _Mailbox) -> boo
             data=events.MailWakeBlockedData(mail_id=mail_id, to_session_id=row.session_id, reason=reason),
         ))
         changed |= result.stored
-    # If some of a batch can wake, the remaining held messages still have a badge.
-    badge = next((reason for reason in ("stopped", "loop_stopped", "permission_class", "no_wait")
-                  if reason in box.held.values()), None)
-    batch_id = held_batch_id(box.held)
-    fields = {"unread_mail": box.unread, "held_mail": len(box.held), "mail_badge": badge, "mail_holds": box.held,
-              "mail_batch_id": batch_id}
-    if (row.projection.get("unread_mail", 0) != box.unread or row.projection.get("mail_badge") != badge
-            or row.projection.get("held_mail", 0) != len(box.held) or row.projection.get("mail_holds", {}) != box.held
-            or row.projection.get("mail_batch_id") != batch_id):
-        row.projection = {**row.projection, **fields}
-        changed = True
     return changed
 
 

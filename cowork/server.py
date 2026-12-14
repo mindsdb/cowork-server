@@ -888,6 +888,7 @@ async def lifespan(app: FastAPI):
     codex_trust_watch = None
     coordinator_watch = None
     library_reminders = None
+    inbox_watch = None
     tray_checks = None
     mindshub_reads = None
     library_watch = None
@@ -913,6 +914,7 @@ async def lifespan(app: FastAPI):
             from cowork.factory.measurement_writer import settle_pending_requests
             from cowork.factory.mindshub_reads import read_due_totals
             from cowork.factory.coordinator_lifecycle import watch_coordinators
+            from cowork.factory.inbox_watch import watch_inbox
             from cowork.factory.library_reminders import watch_library_reminders
             from cowork.factory.library_watcher import watch_library
             from cowork.factory.pr_worker import follow_work_item_prs
@@ -922,6 +924,7 @@ async def lifespan(app: FastAPI):
             request_settlement = asyncio.create_task(settle_pending_requests(db_uri=factory_store))
             coordinator_watch = asyncio.create_task(watch_coordinators(db_uri=factory_store))
             library_reminders = asyncio.create_task(watch_library_reminders(db_uri=factory_store))
+            inbox_watch = asyncio.create_task(watch_inbox(db_uri=factory_store))
             # Its first pass settles the send checks that fell due while no sidecar ran.
             tray_checks = asyncio.create_task(watch_send_checks(db_uri=factory_store))
             library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
@@ -975,6 +978,7 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(codex_trust_watch)
         await _cancel_and_wait(coordinator_watch)
         await _cancel_and_wait(library_reminders)
+        await _cancel_and_wait(inbox_watch)
         await _cancel_and_wait(tray_checks)
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)

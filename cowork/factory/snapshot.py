@@ -39,13 +39,14 @@ from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
+from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
-    INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, AnswerCursor, AnsweredAsk, AnswerHistory, AnswerHistoryQuery, FactoryState,
+    INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, AnswerCursor, AnsweredAsk, AnswerHistory, AnswerHistoryQuery, FactoryState,
     LatestPage, SnapshotSessionRow, SnapshotWorkItem,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
@@ -441,8 +442,7 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
             FactoryEventRow.user_id == owner_user_id,
             or_(col(FactoryEventRow.work_item_id).is_not(None), col(FactoryWorkItemMember.work_item_id).is_not(None)),
             or_(
-                col(FactoryEventRow.kind).in_(INBOX_CHANGE_KINDS),
-                (FactoryEventRow.kind == "mail.wake_blocked") & (col(FactoryEventRow.data)["reason"].as_string() != "no_wait"),
+                col(FactoryEventRow.kind).in_(INBOX_ORDER_ONLY_KINDS),
                 FactoryEventRow.kind == "work_item.created",
                 (FactoryEventRow.kind == "work_item.changed") & user_change,
             ),
@@ -458,6 +458,10 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
         # it counts for the item its session joined.
         item_id = event_item_id if event_item_id is not None else member_item_id
         changed[item_id] = max(seq, changed.get(item_id, 0))
+    # A New mark orders its entry; an event the rule left unmarked moves nothing.
+    for item_id, seq in marked_seqs(session=session, user_id=owner_user_id).items():
+        if work_item_id is None or item_id == work_item_id:
+            changed[item_id] = max(seq, changed.get(item_id, 0))
     return changed
 
 
@@ -518,6 +522,7 @@ def _read_snapshot(
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),
+            unread=read_unread(session=session, user_id=owner_user_id) if owner_user_id is not None else [],
             session_costs=read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id),
             today=read_today(session=session, owner_user_id=owner_user_id, since=local_midnight(now=now)),
         )
