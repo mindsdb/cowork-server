@@ -67,6 +67,7 @@ from cowork.coding.control_errors import (
     EngineRecordsDeleted,
     ModelDiscoveryAuthenticationError,
     ModelDiscoveryUnavailableError,
+    StaleProjectSettings,
     StateConflict,
     UnconfirmedCancellation,
     WaitStopped,
@@ -257,7 +258,7 @@ def _http_error(exc: Exception) -> HTTPException:
             detail=str(exc),
             headers={"X-MindsHub-Error-Code": exc.code},
         )
-    if isinstance(exc, (GitIdentityMissingError, EngineRecordsDeleted)):
+    if isinstance(exc, (GitIdentityMissingError, EngineRecordsDeleted, StaleProjectSettings)):
         return HTTPException(
             status_code=409,
             detail=str(exc),

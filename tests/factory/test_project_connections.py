@@ -350,6 +350,7 @@ def test_code_settings_revision_protects_other_writers(project_api, factory_work
     })
     assert stale.status_code == 409, stale.text
     assert stale.json()["detail"] == "Project settings changed. Reload the project and apply your changes again."
+    assert stale.headers["X-MindsHub-Error-Code"] == "settings_changed"
     assert snapshot() == updated
 
     rename = client.patch(code_path, headers=PROOF_HEADERS, json={
