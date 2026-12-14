@@ -132,6 +132,8 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("b4e7d2a91c06", set()),
     ("38b1a02451e9", set()),
     ("3c7a9e1d5b20", set()),
+    ("6b35af0c1ed8", set()),
+    ("ca86e8fbff19", {"9ab608e54f31"}),
 ]
 
 
@@ -320,8 +322,8 @@ def test_upgrades_preserve_published_data(factory_home, tip, insert, read, expec
 
 
 def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_pages_cowork_made(factory_home):
-    """An upgrade from the standards revision's head keys each page's path as APFS compares
-    names and marks its file as Cowork's. The rollback drops the folder tables
+    """An upgrade from the preceding head, the work item lifecycle's, keys each page's path as APFS
+    compares names and marks its file as Cowork's. The rollback drops the folder tables
     and both columns. It keeps each page Cowork made, and deletes each page
     listed from a project's own folder, which the preceding build can't place,
     with its versions, the blobs only they name, and its tray notes and sends.
@@ -344,7 +346,7 @@ def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_p
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.upgrade(config, "3c7a9e1d5b20")
+            command.upgrade(config, "ca86e8fbff19")
             connection.exec_driver_sql(
                 "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, head_version, "
                 "open_asks, created_at, updated_at) VALUES ('pg_kept', 'owner', 'project', 'findings', 'Resume', ?, "
@@ -390,8 +392,8 @@ def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_p
         with engine.begin() as connection:
             config.attributes["connection"] = connection
             assert added <= set(inspect(connection).get_table_names())
-            command.downgrade(config, "3c7a9e1d5b20")
-            assert lineage.factory_heads(connection=connection) == ("3c7a9e1d5b20",)
+            command.downgrade(config, "ca86e8fbff19")
+            assert lineage.factory_heads(connection=connection) == ("ca86e8fbff19",)
             assert not added & set(inspect(connection).get_table_names())
             assert not {"path_key", "file_origin"} & page_columns(connection)
 
@@ -448,7 +450,7 @@ def test_the_library_folder_rollback_marks_each_page_cowork_made_in_an_own_folde
                 )
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, "3c7a9e1d5b20")
+            command.downgrade(config, "ca86e8fbff19")
             assert [tuple(row) for row in run("SELECT page_id, pending_version FROM library_pages ORDER BY page_id")] == [
                 ("pg_moved", 3), ("pg_store", None),
             ]
@@ -508,7 +510,7 @@ def test_the_library_folder_rollback_keeps_a_listed_page_whose_head_never_reache
             )
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, "3c7a9e1d5b20")
+            command.downgrade(config, "ca86e8fbff19")
 
             def rows(sql: str) -> list[tuple]:
                 return [tuple(row) for row in connection.exec_driver_sql(sql).all()]
@@ -607,7 +609,7 @@ def test_the_library_folder_rollback_keeps_a_listed_page_whose_window_save_an_ou
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, "3c7a9e1d5b20")
+            command.downgrade(config, "ca86e8fbff19")
             pages = [tuple(r) for r in connection.exec_driver_sql(
                 "SELECT page_id, path, head_version, pending_version FROM library_pages",
             ).all()]
@@ -681,11 +683,14 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             config.attributes["connection"] = connection
             # Seed through the application at the head published before the notifier.
             command.upgrade(config, "b7f2c8104d96")
-            # The current models read update_page_id on asks and session records,
-            # which this schema lacks, so the column stands in on both tables for
-            # the seed alone, and the next block drops it again.
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN update_page_id VARCHAR")
+            # Only the seed uses current ORM mappings. Restore the original schema before testing
+            # the upgrade and rollback with the rows that the published head could actually store.
+            seed_columns = (("asks", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "finished_at", "DATETIME"),
+                            ("factory_session_records", "verified_launch_item", "BOOLEAN NOT NULL DEFAULT 0"))
+            for table, column, type_ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
         # The historical ask schema cannot serve the current broker's relaunch query.
         # Seed the launch and its session record before adding the historical ask rows below.
         with write_transaction(db_uri=factory_home.db_uri) as session:
@@ -699,8 +704,8 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             ))
         with engine.begin() as connection:
             config.attributes["connection"] = connection
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN update_page_id")
+            for table, column, _ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
             connection.exec_driver_sql(
                 "INSERT INTO factory_pending_claude_observations "
                 "(session_id, launch_seq, digest, prompt_id, at, observation) "
@@ -798,11 +803,12 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
 
 def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone_and_upgrades_again(factory_home):
     """Rolling back the send records revision, once the Library folder's,
-    standards and work item UUID revisions above it are rolled back, drops
-    ``factory_send_records`` and ``library_tray_sends.release_attempt_id`` and
-    nothing else of its own. The UUID revision's downgrade brings back
-    ``factory_work_item_counters``, and the standards revision's drops
-    ``factory_memory_folders``. The next upgrade adds them again, the record's
+    work item lifecycle's, standards and work item UUID revisions above it are
+    rolled back, drops ``factory_send_records`` and
+    ``library_tray_sends.release_attempt_id`` and nothing else of its own. The
+    UUID revision's downgrade brings back ``factory_work_item_counters``, the
+    standards revision's drops ``factory_memory_folders``, and the lifecycle's
+    drops ``factory_lifecycle_operations``. The next upgrade adds them again, the record's
     ``taken_at`` included, and drops the counters again."""
     from alembic import command
     from sqlalchemy import inspect
@@ -825,16 +831,16 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert {"taken_at", "typed_at", "text"} <= {
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
-            # The Library folder's revision sits at the head, above the
-            # standards revision; drop it first, so the next downgrade drops
-            # only the standards' and the UUID revision's changes and the send
-            # records' own.
-            command.downgrade(config, "3c7a9e1d5b20")
+            # The Library folder's revision sits at the head, above the work
+            # item lifecycle's; drop it first, so the next downgrade drops only
+            # the lifecycle's, the standards' and the UUID revision's changes
+            # and the send records' own.
+            command.downgrade(config, "ca86e8fbff19")
             send_records_tables = set(inspect(connection).get_table_names())
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                send_records_tables - {"factory_send_records", "factory_memory_folders"}
+                send_records_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations"}
                 | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
@@ -1103,7 +1109,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
         "factory_project_library_folders", "library_unlisted_files",
-        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports",
+        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports", "factory_lifecycle_operations",
         "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
         "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
         "factory_hosted_tabs", "factory_launch_cancellations", "factory_hosted_exits",
@@ -1572,7 +1578,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
-                "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders",
+                "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1623,7 +1629,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_project_worktree_folders", "factory_memory_folders"} - tray_tables
+                head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1686,9 +1692,10 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             config.attributes["connection"] = connection
             # The Library folder's revision sits at the head; drop it first, so
             # the next downgrade drops only the worktree folders', the Project
-            # extra folders', the send records' and the standards' tables and
-            # the note count, and brings back the work item counters.
-            command.downgrade(config, "3c7a9e1d5b20")
+            # extra folders', the send records', the standards' and the work
+            # item lifecycle's tables and the note count, and brings back the
+            # work item counters.
+            command.downgrade(config, "ca86e8fbff19")
             tables = set(inspect(connection).get_table_names())
             command.downgrade(config, "e3005ebe55c5")
             assert lineage.factory_heads(connection=connection) == ("e3005ebe55c5",)
@@ -1700,7 +1707,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders",
+                "factory_memory_folders", "factory_lifecycle_operations",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
@@ -1791,10 +1798,10 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
                 "CURRENT_TIMESTAMP, 'project', ?, ?)",
                 (root + "/workspaces/coord", root, "2026-12-10" if removed else None),
             )
-            # The Library folder's revision sits above the standards revision;
-            # drop it first, so the refused downgrade is the worktree folders'
-            # own.
-            command.downgrade(config, "3c7a9e1d5b20")
+            # The Library folder's revision sits at the head, above the work
+            # item lifecycle's; drop it first, so the refused downgrade is the
+            # worktree folders' own.
+            command.downgrade(config, "ca86e8fbff19")
             with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
                 command.downgrade(config, "9983229dba77")
             # The Project extra folders', hosted Codex plan approval's, send records', work item UUID and standards'

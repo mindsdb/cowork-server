@@ -888,6 +888,7 @@ async def lifespan(app: FastAPI):
     library_watch = None
     library_folder_listing = None
     pr_worker = None
+    work_item_cleanup = None
     price_refresh = None
     try:
         # Doc events reach the other replicas' editors; only where replicas share Redis.
@@ -903,15 +904,16 @@ async def lifespan(app: FastAPI):
             from cowork.factory.claude_agent_view import record_sidecar_restart
             from cowork.factory.codex_trust import watch_codex_trust
             from cowork.factory.engine_events import recover_asks_on_start
+            from cowork.factory.environment import factory_owner_user_id
 
             from cowork.factory.measurement_writer import settle_pending_requests
             from cowork.factory.mindshub_reads import read_due_totals
-            from cowork.factory.environment import factory_owner_user_id
             from cowork.factory.library_folder import list_library_folders_after_start
             from cowork.factory.library_purge import purge_trash_hourly
             from cowork.factory.library_reminders import watch_library_reminders
             from cowork.factory.library_watcher import watch_library
             from cowork.factory.pr_worker import follow_work_item_prs
+            from cowork.factory.work_item_lifecycle import follow_pending_cleanup
 
             request_settlement = asyncio.create_task(settle_pending_requests(db_uri=factory_store))
             library_purge = asyncio.create_task(purge_trash_hourly(db_uri=factory_store))
@@ -921,6 +923,7 @@ async def lifespan(app: FastAPI):
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
                 # Beside the port, not before it: each project's own Library folder the owner saved lists its new files.
                 library_folder_listing = asyncio.create_task(list_library_folders_after_start(db_uri=factory_store))
+            work_item_cleanup = asyncio.create_task(follow_pending_cleanup(db_uri=factory_store))
             await asyncio.to_thread(recover_asks_on_start, db_uri=factory_store)
             from cowork.factory.anton_events import register_anton_hooks, sweep_interrupted_anton_agents
 
@@ -962,6 +965,7 @@ async def lifespan(app: FastAPI):
     finally:
         # Turns still draining queue their pages for the other replicas; this
         # replica stops taking new uploads it would have to abandon.
+        await _cancel_and_wait(work_item_cleanup)
         await _cancel_and_wait(pr_worker)
         await _cancel_and_wait(request_settlement)
         await _cancel_and_wait(codex_trust_watch)

@@ -12,6 +12,7 @@ from cowork.coding.contracts import PermissionMode, TerminalShellPreference
 from cowork.coding.engines.base import EngineInputReference, EngineSessionConfig
 from cowork.coding.private_state import deny_other_children, private_filesystem, private_roots
 from cowork.coding.shells import resolve_shell, shell_environment
+from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER
 from cowork.common.launch_environment import launch_value
 from cowork.common.private_stores import private_stores
 from cowork.common.settings.app_settings import get_app_settings
@@ -353,7 +354,7 @@ def task_private_rules(
         cache_rules = deny_other_children(repositories / "*", {".git"})
         home = persistent_home(root, factory=config.factory_mcp is not None)
         granted.update((home / "shell_snapshots", home / "skills"))
-        snapshot = root / "skill-library" / "snapshots" / config.session_id
+        snapshot = root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / config.session_id
         if task_id and any(Path(path).resolve() == snapshot for path in config.skill_roots or ()):
             granted.add(snapshot)
         if config.skill_roots is None:

@@ -140,8 +140,9 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
         "go_used, go_auto_own_login, go_auto_skips_asks, go_unsupported, mindshub_cost_records_pending, "
-        "or extra_folder_unavailable with the folder in "
-        "X-MindsHub-Error-Folder"
+        "extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, skill_unavailable with the skill in "
+        "X-MindsHub-Error-Skill, its layer in X-MindsHub-Error-Skill-Layer and a team skill's source in "
+        "X-MindsHub-Error-Skill-Source, or team_sources_unreadable"
     )},
     503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
 })
@@ -160,7 +161,7 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore) -> GoCheckAnswer:
         reopen_changed_permission(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
     except GoRefused as refusal:
-        raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
+        raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except ExtraFolderUnavailable as unavailable:
         raise _extra_folder_unavailable(unavailable) from None
 
@@ -292,7 +293,9 @@ def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
     )},
     409: {"description": (
         "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, not_startable_again, "
-        "branch_not_held, conversation_unknown, extra_folder_unavailable or mindshub_cost_records_pending; nothing was written"
+        "branch_not_held, conversation_unknown, extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, "
+        "mindshub_cost_records_pending, skill_unavailable with the go check's skill headers, or "
+        "team_sources_unreadable; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": (
@@ -309,7 +312,7 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
     try:
         return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
     except RelaunchRefused as refusal:
-        raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
+        raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except StaleRelaunch as stale:
         raise HTTPException(
             status_code=stale.status_code, detail=str(stale), headers={NEWEST_LAUNCH_SEQ_HEADER: str(stale.newest_seq)},
@@ -321,9 +324,11 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
 @router.post(factory_route(STOP_NOW_PATH), responses={
     422: {"description": "WRAP_UP_UNSUPPORTED: a Stop (how wrap_up) for an Anton agent, which takes only Stop now"},
 })
-def stop_agent(body: StopRequest, db_uri: RegistrationStore) -> StopBatch:
+def stop_agent(body: StopRequest, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> StopBatch:
     try:
-        return request_stops(db_uri=db_uri, owner=_owner(), request=body)
+        return request_stops(db_uri=db_uri, owner=_owner(), request=body, expected_seq=launch_seq)
+    except LaunchSequenceError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from None
     except NoSuchAgent:
         raise HTTPException(status_code=404, detail="unknown_agent") from None
     except WrapUpUnsupported:

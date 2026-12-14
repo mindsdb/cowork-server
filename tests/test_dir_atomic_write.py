@@ -233,13 +233,13 @@ def test_a_hard_link_refused_with_enotsup_falls_back_to_the_exclusive_rename(tmp
     EOPNOTSUPP (102), so the exclusive rename must take ENOTSUP too."""
     monkeypatch.setattr(paths, "dir_link", _unsupported(errno.ENOTSUP))
     renamed: list[str] = []
-    rename = paths._rename_exclusively
+    rename = paths.dir_rename_exclusively
 
-    def spy(**arguments):
-        renamed.append(arguments["name"])
-        rename(**arguments)
+    def spy(source, name, dest, new_name):
+        renamed.append(new_name)
+        rename(source, name, dest, new_name)
 
-    monkeypatch.setattr(paths, "_rename_exclusively", spy)
+    monkeypatch.setattr(paths, "dir_rename_exclusively", spy)
     (tmp_path / "taken.md").write_bytes(b"theirs")
 
     with pinned_dir(tmp_path) as folder:
@@ -264,7 +264,7 @@ def test_a_volume_with_neither_a_hard_link_nor_an_exclusive_rename_creates_the_n
     O_NOFOLLOW: a free name gets the bytes and the mode, and anything at the
     name stays as it is and is never written through."""
     monkeypatch.setattr(paths, "dir_link", _unsupported(errno.ENOTSUP))
-    monkeypatch.setattr(paths, "_rename_exclusively", _unsupported(code))
+    monkeypatch.setattr(paths, "dir_rename_exclusively", _unsupported(code))
     victim = tmp_path / "victim.md"
     if planted == "file":
         (tmp_path / "taken.md").write_bytes(b"theirs")
@@ -294,7 +294,7 @@ def test_a_volume_with_neither_a_hard_link_nor_an_exclusive_rename_creates_the_n
 @POSIX
 def test_a_failed_exclusive_create_removes_the_file_it_made(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "dir_link", _unsupported(errno.ENOTSUP))
-    monkeypatch.setattr(paths, "_rename_exclusively", _unsupported(errno.ENOTSUP))
+    monkeypatch.setattr(paths, "dir_rename_exclusively", _unsupported(errno.ENOTSUP))
     synced: list[int] = []
     real_fsync = os.fsync
 

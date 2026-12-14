@@ -5,8 +5,10 @@ used and records no launch.
 """
 
 import asyncio
+import errno
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,14 +16,25 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from sqlmodel import SQLModel
 
 from cowork import app_secret
 from cowork import capability_tokens as caps
+from cowork.coding.project_store import CodeProjectStore
+from cowork.coding.skill_layers import SkillLayers, read_bundle
+from cowork.coding.skill_library import SkillLibraryService
+from cowork.coding import skill_runtime
+from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import launches
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.ask_records import Ask, Grant, Proposal
 from cowork.factory.contract import (
+    ERROR_SKILL_HEADER,
+    ERROR_SKILL_LAYER_HEADER,
+    ERROR_SKILL_SOURCE_HEADER,
     FACTORY_SIGNED_IN_HEADER,
     FACTORY_WORK_ITEMS_PATH,
     GO_CHECK_PATH,
@@ -36,6 +49,7 @@ from cowork.factory.contract import (
     SESSION_END_PATH,
     SIDELOAD_PATH,
     GoCheckRequest,
+    PluginSkill,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
@@ -55,10 +69,14 @@ from cowork.factory.records import (
     read_session_record,
 )
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.starter_skills import starter_skill_names
 from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.skill_user_setting import SkillUserSetting
 from cowork.server import create_app
+from cowork.services.skill_user_settings import stage_enabled_for_me
+from cowork.services.skills import BUILTIN_SKILLS_DIR, SkillService
 
 HANDOFF = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
 BEARER = {"Authorization": "Bearer " + HANDOFF.auth_token}
@@ -229,8 +247,8 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "extra_folders": [],
             "library_folders": [],
             "plugin_skills": [{
-                "name": name,
-                "markdown": (launches.BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
+                "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
+                "files": [],
             } for name in ("start-work", "findings-format")],
             "sideload_locked": False,
         }
@@ -578,8 +596,12 @@ async def test_a_failed_launch_reopens_the_go_and_a_retry_answers_yes(store, rea
     first, second = _session(), _session()
     async with _client() as client:
         assert (await check(client, session_id=first)).status_code == 200
+        snapshot = launches.hosted_skill_runtime().snapshots / first
+        assert (snapshot / "bundle.json").is_file()
         failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=first), headers=DESKTOP, json={"reason": reason})
         assert failed.status_code == 204
+        # The cancelled launch never relaunches, so the skill snapshot its go resolved goes with it.
+        assert not snapshot.exists()
         row = stored_ask(store)
         assert (row.go_used_at, row.launch_session_id, row.go_recorded_at, row.state) == (None, None, None, "open")
         snapshot = read_factory_state(db_uri=store.db_uri)
@@ -662,11 +684,263 @@ def test_a_failure_inside_the_write_leaves_the_go_unused_and_the_work_item_unjoi
 async def test_a_go_check_past_its_budget_answers_503_and_leaves_the_go_unused(store, monkeypatch):
     recorded_go(store)
     monkeypatch.setattr(launches, "GO_CHECK_BUDGET_SECONDS", -1.0)
+    session = _session()
     async with _client() as client:
-        response = await check(client, session_id=_session())
+        response = await check(client, session_id=session)
     assert (response.status_code, response.json()) == (503, {"detail": "go_check_late"})
     assert_nothing_used(store)
     assert get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id).state == "draft"
+    # The yes rolled back, and so did the skill snapshot it resolved.
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
+
+
+def _your_start_work(*, metadata: str = "") -> Path:
+    """The user's own Start work skill in Cowork's Skills library, which replaces the built-in."""
+    folder = SkillService(LOCAL_SCOPE).root / "start-work"
+    (folder / "references").mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        "---\nname: start-work\ndescription: My Start work.\ndisable-model-invocation: true\nmetadata:\n"
+        f'  cowork.builtin: "start-work"\n{metadata}---\nMy way to start.\n', encoding="utf-8",
+    )
+    (folder / "references" / "checklist.md").write_text("Check twice.\n", encoding="utf-8")
+    return folder
+
+
+async def test_a_yes_bundles_your_skill_in_place_of_the_built_in(store):
+    _your_start_work()
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        response = await check(client, session_id=session)
+    assert response.status_code == 200, response.text
+    start_work, findings = response.json()["plugin_skills"]
+    assert start_work == {
+        "name": "start-work",
+        # Without Claude Code's switch, and with the built-in's requirement the skill leaves out.
+        "markdown": "---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: start-work\n"
+                    "  cowork.requires: findings-format\n---\nMy way to start.\n",
+        # The bundle's own file first, which the plugin's file cap never drops.
+        "files": [
+            {"path": "replaced/built-in.md",
+             "text": (BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md").read_text(encoding="utf-8"), "executable": False},
+            {"path": "references/checklist.md", "text": "Check twice.\n", "executable": False},
+        ],
+    }
+    assert findings["files"] == []
+    bundle = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / session)
+    assert [(skill.name, skill.layer, skill.replaced) for skill in bundle.skills] == [
+        ("start-work", "yours", ["built_in"]), ("findings-format", "built_in", []),
+    ]
+
+
+@pytest.mark.parametrize(("projects", "org", "yours"), [
+    ("alpha", False, True), ("beta", False, False), (None, True, False),
+])
+async def test_your_skill_joins_only_in_desktop_mode_where_its_projects_reach(store, monkeypatch, projects, org, yours):
+    """The work item's Project is named alpha. Org mode holds no single user's Skills library."""
+    _your_start_work(metadata=f'  projects: "{projects}"\n' if projects else "")
+    monkeypatch.setattr(launches, "tenant_scope_required", lambda: org)
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    markdown = response.json()["plugin_skills"][0]["markdown"]
+    assert ("My way to start." in markdown) is yours
+
+
+def test_a_project_this_store_lacks_limits_the_layers_to_skills_for_every_project(store):
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert launches.factory_skill_layers(session=db, project_id=str(uuid4())).project_name is None
+        assert launches.factory_skill_layers(session=db, project_id=store.project_id).project_name == "alpha"
+
+
+@pytest.mark.parametrize(("work_kind", "flow_agent"), [("small_fix", "build"), ("pr_review", "pr_review")])
+def test_the_launch_resolves_an_agents_shipped_bundle_under_any_runtime(tmp_path, work_kind, flow_agent):
+    runtime = SkillRuntimeResolver(SkillLibraryService(tmp_path, CodeProjectStore(tmp_path)))
+    skills = launches.resolve_plugin_skills(
+        runtime=runtime, session_id="session", work_kind=work_kind, flow_agent=flow_agent, layers=SkillLayers(),
+    )
+    names = starter_skill_names(work_kind, flow_agent)
+    assert skills == [
+        PluginSkill(name=name, markdown=(BUILTIN_SKILLS_DIR / name / "SKILL.md").read_bytes().decode("utf-8"))
+        for name in names
+    ]
+    assert [skill.name for skill in read_bundle(snapshot=runtime.snapshots / "session").skills] == list(names)
+
+
+def refused_skill(*, response: httpx.Response) -> dict[str, str]:
+    """The headers a 409 ``skill_unavailable`` names its skill in, as sent."""
+    return {
+        name: response.headers[name] for name in (ERROR_SKILL_HEADER, ERROR_SKILL_LAYER_HEADER, ERROR_SKILL_SOURCE_HEADER)
+        if name in response.headers
+    }
+
+
+async def test_your_skill_past_the_limit_per_skill_refuses_the_go_and_leaves_it_unused(store, caplog):
+    folder = _your_start_work()
+    with (folder / "data.bin").open("wb") as stream:
+        stream.truncate(8 * 1024 * 1024 + 1)
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        response = await check(client, session_id=session)
+    assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+    # The card names the skill and the Skills library, where the person fixes or turns it off.
+    assert refused_skill(response=response) == {ERROR_SKILL_HEADER: "start-work", ERROR_SKILL_LAYER_HEADER: "yours"}
+    assert_nothing_used(store)
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
+    [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_skill_unavailable"]
+    assert (logged.skill, logged.layer, logged.error_class) == ("start-work", "yours", "SnapshotTooLarge")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+async def test_a_script_your_skill_runs_by_its_path_keeps_its_executable_bit(store):
+    """Claude Code's skills run a bundled script by its path, as Codex's snapshot lets them, so the plugin's copy
+    must be executable too."""
+    folder = _your_start_work()
+    (folder / "scripts").mkdir()
+    (folder / "scripts" / "check.sh").write_text("#!/bin/sh\necho checked\n", encoding="utf-8")
+    (folder / "scripts" / "check.sh").chmod(0o755)
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    files = {file["path"]: file["executable"] for file in response.json()["plugin_skills"][0]["files"]}
+    assert files == {"replaced/built-in.md": False, "references/checklist.md": False, "scripts/check.sh": True}
+
+
+async def test_a_linked_folder_of_yours_leaves_the_go_the_built_in(store, tmp_path):
+    """A chat skill kept in a dotfiles repository and linked into the store, under a name the agent loads."""
+    elsewhere = tmp_path / "dotfiles" / "start-work"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "SKILL.md").write_text("---\nname: start-work\ndescription: Mine.\n---\nMy chat way.\n", encoding="utf-8")
+    store_root = SkillService(LOCAL_SCOPE).root
+    store_root.mkdir(parents=True, exist_ok=True)
+    (store_root / "start-work").symlink_to(elsewhere, target_is_directory=True)
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    assert response.json()["plugin_skills"][0]["markdown"] == (BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md").read_text(
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX modes, enforced for non-root")
+async def test_a_folder_of_yours_the_server_cant_search_refuses_the_go_and_leaves_it_unused(store, caplog):
+    folder = _your_start_work()
+    folder.chmod(0)
+    session = _session()
+    try:
+        recorded_go(store)
+        async with _client() as client:
+            response = await check(client, session_id=session)
+    finally:
+        folder.chmod(0o700)
+    assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+    assert_nothing_used(store)
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
+    [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_skill_unavailable"]
+    assert (logged.skill, logged.layer, logged.error_class) == ("start-work", "yours", "PermissionError")
+
+
+@pytest.fixture
+def skill_switches(factory_home) -> None:
+    """The person's own skill switches, in the app's database, where the go reads them beside its records."""
+    SQLModel.metadata.create_all(db_session.get_engine(factory_home.db_uri), tables=[SkillUserSetting.__table__])
+
+
+def _managed_start_work(*, managed_dir, oversized: bool = False) -> None:
+    """The operator's Start work in the managed folder, which claims the built-in."""
+    folder = managed_dir.skills_dir / "start-work"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(
+        "---\nname: start-work\ndescription: The operator's Start work.\nmetadata:\n"
+        '  cowork.builtin: "start-work"\n---\nThe operator\'s way to start.\n', encoding="utf-8",
+    )
+    if oversized:
+        with (folder / "data.bin").open("wb") as stream:
+            stream.truncate(8 * 1024 * 1024 + 1)
+
+
+@pytest.mark.parametrize("org", [False, True])
+async def test_the_operators_managed_skill_wins_the_go_in_desktop_and_org_mode(
+    store, managed_dir, skill_switches, monkeypatch, org,
+):
+    _managed_start_work(managed_dir=managed_dir)
+    _your_start_work()
+    monkeypatch.setattr(launches, "tenant_scope_required", lambda: org)
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        response = await check(client, session_id=session)
+    assert response.status_code == 200, response.text
+    assert "The operator's way to start." in response.json()["plugin_skills"][0]["markdown"]
+    bundle = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / session)
+    assert [(skill.name, skill.layer, skill.replaced) for skill in bundle.skills] == [
+        ("start-work", "managed", ["built_in"]), ("findings-format", "built_in", []),
+    ]
+
+
+@pytest.mark.parametrize("turned_off", [False, True])
+async def test_a_managed_skill_that_cant_go_in_refuses_until_the_person_turns_it_off(
+    store, managed_dir, skill_switches, caplog, turned_off,
+):
+    """The refusal card tells the person to turn the skill off, and the Skills library's switch on a managed skill
+    is their own."""
+    _managed_start_work(managed_dir=managed_dir, oversized=True)
+    if turned_off:
+        with write_transaction(db_uri=store.db_uri) as db:
+            stage_enabled_for_me(ScopedSession(db, LOCAL_SCOPE), "start-work", False)
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    if turned_off:
+        assert response.status_code == 200, response.text
+        assert response.json()["plugin_skills"][0]["markdown"] == (
+            BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        return
+    assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+    assert refused_skill(response=response) == {ERROR_SKILL_HEADER: "start-work", ERROR_SKILL_LAYER_HEADER: "managed"}
+    assert_nothing_used(store)
+    [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_skill_unavailable"]
+    assert (logged.skill, logged.layer, logged.error_class) == ("start-work", "managed", "SnapshotTooLarge")
+
+
+async def test_a_full_disk_while_your_skill_is_copied_answers_500_and_leaves_the_go_unused(store, monkeypatch):
+    """Cowork's own disk is no fault of the skill's, so the go answers the server's error, not a card that tells the
+    person to fix or turn off their skill."""
+    _your_start_work()
+
+    def full(source, target, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device", str(source), None, str(target))
+
+    monkeypatch.setattr(skill_runtime.shutil, "copy2", full)
+    recorded_go(store)
+    session = _session()
+    transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8769") as client:
+        response = await check(client, session_id=session)
+    assert response.status_code == 500
+    assert_nothing_used(store)
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
+
+
+def test_a_failed_bundle_read_leaves_no_snapshot_and_the_go_unused(store, monkeypatch):
+    recorded_go(store)
+
+    def refuse(**kwargs):
+        raise OSError("the snapshot went away")
+
+    monkeypatch.setattr(launches, "bundle_plugin_skills", refuse)
+    session = _session()
+    with pytest.raises(OSError):
+        launches.use_go(db_uri=store.db_uri, request=GoCheckRequest(
+            ask_id=ASK, session_id=session, telemetry="cowork", harness_version=HARNESS_VERSION,
+        ))
+    assert_nothing_used(store)
+    assert not (launches.hosted_skill_runtime().snapshots / session).exists()
 
 
 def _hosted_tab(store: Store, session_id: str) -> FactoryHostedTab | None:

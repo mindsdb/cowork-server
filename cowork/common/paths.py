@@ -459,8 +459,7 @@ def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
     rename instead. A volume that has neither raises one of
     ``NO_EXCLUSIVE_PUBLISH_ERRNOS``."""
     if os.name == "nt":
-        # Windows rename refuses an existing destination even on FAT.
-        dir_rename(root, stage, root, name)
+        dir_rename_exclusively(root, stage, root, name)
         return
     try:
         dir_link(root, stage, name)
@@ -468,14 +467,18 @@ def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
     except OSError as error:
         if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS | {errno.EPERM}:
             raise
-        if sys.platform not in {"darwin", "linux"} or root.fd is None:
-            raise
-    _rename_exclusively(root=root, stage=stage, name=name)
+    dir_rename_exclusively(root, stage, root, name)
 
 
-def _rename_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
-    """Rename ``stage`` to ``name`` in ``root`` only while ``name`` is absent,
-    with the platform's exclusive rename."""
+def dir_rename_exclusively(source: PinnedDir, name: str, dest: PinnedDir, new_name: str) -> None:
+    """Move a pinned direct child, including a directory, without replacing its destination."""
+    if not (is_child_name(name) and is_child_name(new_name)):
+        raise ValueError("Rename paths must be direct-child names")
+    if os.name == "nt":
+        dir_rename(source, name, dest, new_name)
+        return
+    if sys.platform not in {"darwin", "linux"} or source.fd is None or dest.fd is None:
+        raise OSError(errno.ENOTSUP, "The volume cannot move a directory exclusively")
     # Desktop users can select a volume without hard links. Use its atomic
     # exclusive rename where supported. A plain POSIX rename would overwrite.
     import ctypes
@@ -487,7 +490,7 @@ def _rename_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
         raise OSError(errno.ENOTSUP, "The volume cannot publish a file exclusively")
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
-    if rename(root.fd, os.fsencode(stage), root.fd, os.fsencode(name), flag) != 0:
+    if rename(source.fd, os.fsencode(name), dest.fd, os.fsencode(new_name), flag) != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
 
