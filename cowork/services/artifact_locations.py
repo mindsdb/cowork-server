@@ -15,9 +15,10 @@ project holding the same id, such as one whose metadata a member rewrote, is
 a duplicate: it is logged, the row stays as it was, and a lookup that finds
 both answers with the row's folder. Every lookup opens the row's folder
 first, so a row whose folder no longer holds the id is found there, and the
-lookup's scan moves or drops it. An id is marked conflicted only when no row
-names one of the folders found holding it: two folders found before any row
-exists, or by a count that found the row's folder no longer holding the id.
+lookup's scan moves or drops it, though only to a folder with the same
+recorded owner (record_checked_folders). An id is marked conflicted only when
+no row can say which folder keeps it: two folders found before any row
+exists, or with a row a lookup just found no longer holding the id.
 Its lookups then list the project's roots and answer 409 when two of its
 folders are in the roots that decide the lookup (the caller's own, or every
 member's when the caller's own hold none), as before rows existed. The mark
@@ -125,6 +126,33 @@ def _log_duplicate(location: Location, *, duplicate: str) -> None:
             artifact_slugs=(location.slug, duplicate),
         ),
     )
+
+
+def _may_move(session: ScopedSession, stale: Location, to: Location) -> bool:
+    """Whether a row whose folder `stale` no longer holds its id may move to
+    `to`, the one folder found holding it: when `stale` has no recorded owner,
+    or `to` has the same one. A folder whose id is briefly unreadable or gone,
+    as while its owner's agent rewrites it, never hands the id to another
+    member's copy."""
+    from cowork.services.artifact_ownership import recorded_owner
+
+    def owner_of(folder: Location) -> str | None:
+        return recorded_owner(
+            session, project_id=folder.project_id, conversation_id=folder.conversation_id, slug=folder.slug,
+        )
+
+    owner = owner_of(stale)
+    if owner is None or owner_of(to) == owner:
+        return True
+    logger.warning(
+        "an artifact id's location row keeps naming its folder: the one folder found holding the id has another owner",
+        extra=log_context(
+            project_id=stale.project_id,
+            conversation_id=stale.conversation_id,
+            artifact_slugs=(stale.slug, to.slug),
+        ),
+    )
+    return False
 
 
 def _insert(
@@ -248,14 +276,17 @@ def record_checked_folders(
     An id with no row gets one: for its one folder, or marked conflicted for
     two or more. An existing row keeps the folder it names unless the writer
     has just found that folder no longer holds the id and says so in
-    `replaces`: then the row moves to what the writer found, or is dropped
-    when it found nothing. Two folders found keep a row that is not
-    conflicted and names one of them, and the others are logged as
-    duplicates; they mark any other row conflicted when it names a folder of
-    the same project. Otherwise the row stays as it was, since the folder it
-    names may still hold the id: one in another project, or one the writer
-    could not read. A conflicted row whose folder is the one folder found is
-    no longer conflicted, so a writer passes a lone
+    `replaces`: then the row moves to what the writer found, marked
+    conflicted for two or more folders, or is dropped when it found nothing.
+    It moves to one other folder only when that folder has the same recorded
+    owner, or the stale one has none (_may_move). Without `replaces`, two
+    folders found never mark a row that is not conflicted: the folders other
+    than the row's are logged as duplicates, since the row's folder may
+    still hold the id, as one the writer could not read does. Otherwise the
+    row stays as it was, since the folder it names may still hold the id:
+    one in another project, or one the writer could not read. A conflicted
+    row whose folder is the one folder found is no longer conflicted, so a
+    writer passes a lone
     folder that may change a row only from a count that read every root and
     folder past every cache (the lookup's _strictly_held, the backfill's
     walk): a folder whose read failed is never taken for one holding no id.
@@ -286,24 +317,22 @@ def record_checked_folders(
         session.commit()
         return RecordOutcome.DROPPED
     if len(folders) > 1:
-        if not stale and not row.conflicted and current in folders:
-            for folder in folders:
-                if folder != current:
-                    _log_duplicate(current, duplicate=folder.slug)
-            return RecordOutcome.KEPT
         if stale:
             _write(session, row, location=storable[0], conflicted=True)
-        elif current.project_id == storable[0].project_id:
-            if not row.conflicted:
-                _write(session, row, location=current, conflicted=True)
-        else:
+            return RecordOutcome.CONFLICTED
+        if current.project_id != storable[0].project_id:
             return RecordOutcome.KEPT
-        return RecordOutcome.CONFLICTED
+        if row.conflicted:
+            return RecordOutcome.CONFLICTED
+        for folder in folders:
+            if folder != current:
+                _log_duplicate(current, duplicate=folder.slug)
+        return RecordOutcome.KEPT
     if current == storable[0]:
         if row.conflicted:
             _write(session, row, location=current, conflicted=False)
         return RecordOutcome.RECORDED
-    if not stale:
+    if not stale or not _may_move(session, current, storable[0]):
         return RecordOutcome.KEPT
     _write(session, row, location=storable[0], conflicted=False)
     return RecordOutcome.RECORDED

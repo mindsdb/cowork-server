@@ -2004,8 +2004,8 @@ def publish_artifact(
     into the URL, so the key decides who owns the published artifact.
 
     `scope` selects the connector vault the publisher reads datasource secrets
-    from; it is org-keyed, so an unscoped lookup would resolve to the shared
-    namespace root. Optional because the loose-file and Markdown paths carry no
+    from; in org mode it is per member, so an unscoped lookup would resolve to
+    the shared namespace root. Optional because the loose-file and Markdown paths carry no
     datasources at all, and because `vault_for_scope` fail-closes on an org
     deployment when it is missing - a caller that forgets it gets an error, not
     another org's secrets.
@@ -2321,7 +2321,7 @@ def publish_artifact(
                 # (`~/.cowork/data-vault`), not anton's default
                 # (`~/.anton/data_vault`) — otherwise secrets are missed and
                 # the published artifact has no DB connection in the cloud.
-                # Org-keyed: the persisted vault is per organization, and an
+                # Scoped: in org mode the vault is per member, and an
                 # unscoped lookup would resolve to the shared namespace root.
                 vault=datasource_vault
                 if datasource_vault is not None

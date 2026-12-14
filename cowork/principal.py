@@ -121,19 +121,10 @@ class TrustedHeaderMiddleware(BaseHTTPMiddleware):
         self._personal_partitions = personal_partitions
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
-        # A genuine CORS preflight never carries identity headers — but
-        # OPTIONS alone doesn't prove that, and neither does
-        # Access-Control-Request-Method alone: it's caller-controlled, so an
-        # anonymous caller could set it on a bare OPTIONS request with no
-        # Origin to reopen the same bypass. A browser preflight always
-        # carries both together; require both.
-        if (
-            request.method == "OPTIONS"
-            and request.headers.get("origin")
-            and request.headers.get("access-control-request-method")
-        ):
-            return await call_next(request)
-
+        # No CORS preflight reaches this layer: CORSMiddleware sits outside it
+        # and answers every OPTIONS that carries Origin and
+        # Access-Control-Request-Method itself. So no request header, Origin
+        # included, decides whether identity is needed.
         if request.url.path in _EXEMPT_PATHS or request.url.path in self._exempt_paths:
             return await call_next(request)
 
