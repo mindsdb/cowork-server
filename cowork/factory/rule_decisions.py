@@ -11,10 +11,11 @@ from cowork.factory.agent_costs import local_midnight
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import RuleItem
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.events import MemoryDecision, RuleDecisionData
+from cowork.factory.events import MemoryDecision, MemoryOrigin, RuleDecisionData
 from cowork.factory.models import AskRow, FactoryDroppedRule, FactoryEventRow, FactoryRuleTurn, MemorySlotVersion
 from cowork.factory.notifier import notifier_for
-from cowork.factory.rule_proposals import RuleKind, memory_is_on, rule_text_hash, valid_rule_text
+from cowork.factory.rule_proposals import RuleKind, fact_drop_hash, memory_is_on, rule_text_hash, valid_rule_text
+from cowork.factory.watched_files import memory_slot_key
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 
@@ -117,10 +118,17 @@ def _choice_items(*, row: AskRow, body: object) -> list[RuleItem]:
 
 def _decision_event(*, session: Session, row: AskRow, index: int, item: RuleItem, at: datetime,
                     decision: Literal["save", "edit", "drop", "undo"]) -> None:
+    # A repository fact cites a command rather than a quote.
+    if item.learned_by_anton:
+        origin: MemoryOrigin = "learned_by_anton"
+    elif item.scope == "repository":
+        origin = "command"
+    else:
+        origin = "quoted"
     append_in_transaction(session=session, event=MemoryDecision(
         session_id=row.session_id, user_id=row.user_id, project_id=row.project_id,
         work_item_id=row.work_item_id, harness=row.harness, source="window", at=at, data=RuleDecisionData(
-            ask_id=row.ask_id, index=index, origin="learned_by_anton" if item.learned_by_anton else "quoted",
+            ask_id=row.ask_id, index=index, origin=origin,
             decision=decision, waited_seconds=max(0.0, (at - row.opened_at).total_seconds()),
         ),
     ))
@@ -207,6 +215,17 @@ def decide(*, session: Session, db_uri: str, row: AskRow, body: object, at: date
         finish_publication(session=session, row=row, restoring=False)
 
 
+def _dropped_hash(*, row: AskRow, item: RuleItem) -> str:
+    """A dropped item's ``FactoryDroppedRule`` key: a repository fact's blocks its text in its own repository only,
+    and any other item's blocks its exact text everywhere."""
+    from cowork.factory.repository_facts import fact_id
+
+    if item.scope != "repository":
+        return rule_text_hash(text=item.text)
+    key = memory_slot_key(scope=item.scope, project_id=row.project_id, repo=item.repo)
+    return fact_drop_hash(key=key, fact_id=fact_id(item.text))
+
+
 def save_pending(*, row: AskRow) -> bool:
     return row.kind == "rule_proposal" and row.state == "open" and any(item.get("decision") for item in row.rules)
 
@@ -231,7 +250,7 @@ def finish_publication(*, session: Session, row: AskRow, restoring: bool) -> Non
         if item.decision == "drop":
             if restoring:
                 continue
-            session.merge(FactoryDroppedRule(user_id=row.user_id, text_hash=rule_text_hash(text=item.text)))
+            session.merge(FactoryDroppedRule(user_id=row.user_id, text_hash=_dropped_hash(row=row, item=item)))
         assert item.decision is not None
         _decision_event(session=session, row=row, index=index, item=item,
                         at=now, decision="undo" if restoring else item.decision)

@@ -188,6 +188,16 @@ async def test_refused_origins_and_capacity(socket_caller, enabled, monkeypatch)
     assert outcomes.count("quote_not_typed") == 7 and outcomes[-1] == "too_many_proposals"
 
 
+def test_a_proposal_result_has_either_a_state_or_an_error():
+    from pydantic import ValidationError
+
+    pending = rule_proposals.ProposalResult(state="pending", ask_id="rule-1")
+    assert pending.model_dump(exclude_none=True) == {"state": "pending", "ask_id": "rule-1"}
+    for neither_both_or_unknown in ({}, {"state": "pending", "error": "memory_off"}, {"state": "saved"}):
+        with pytest.raises(ValidationError):
+            rule_proposals.ProposalResult(**neither_both_or_unknown)
+
+
 async def test_late_turn_end_and_replay_settle_only_their_own_card(caller, enabled):
     scope, token, private = caller
     boundary(scope, start=True, index=1)
@@ -414,7 +424,7 @@ async def test_validates_rule_text_and_scope_on_proposal_and_edit(caller, enable
     assert await call(private, token, slot="lessons", kind=None) == "read_only_scope"
     invalid = ["Use purple. <!-- note -->", "Use\u202epurple.", "Use\u200b purple.", "Use\x07purple."]
     for text in invalid:
-        assert await call(private, token, text=text) == "invalid_argument"
+        assert await call(private, token, text=text) == "invalid_argument: A memory item must be safe to display in full"
     proposal = await call(private, token)
     boundary(scope, start=False)
     path = f"/api/v1/factory/asks/{proposal['ask_id']}/answer"

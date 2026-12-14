@@ -13,6 +13,7 @@ from sqlmodel import select
 from cowork.coding import store as coding_store
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, WorkspaceKind
 from cowork.coding.engines.codex_events import map_codex_notification
+from cowork.coding.redaction import REDACTED
 from cowork.coding.store import CodingStore
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import engine_events, events
@@ -124,7 +125,8 @@ def test_live_turn_and_unowned_controls(db, code, factory_work_item_project):
             sdk(code=code, session=current, method="turn/started", turnId="t1")
             for name in ("a", "b"):
                 sdk(code=code, session=current, method="item/completed", turnId="t1",
-                    item={"id": name, "type": "commandExecution", "command": "private command", "aggregatedOutput": "private output"})
+                    item={"id": name, "type": "commandExecution", "command": "private command", "exitCode": 0,
+                          "aggregatedOutput": "private output"})
             last = sdk(code=code, session=current, method="turn/completed", turn={"id": "t1", "status": "completed"})
         code.copy_event_history(direct.id, fork)
         source(code=code, session=fork, title="Task forked")
@@ -134,7 +136,11 @@ def test_live_turn_and_unowned_controls(db, code, factory_work_item_project):
         assert [r.source_event_id for r in copied[1:]] == [f"engine:{n}" for n in range(1, 6)]
         assert copied[-1].data["reason"] == "stop"
         assert all(r.project_id == factory_work_item_project for r in copied)
-        assert "private" not in json.dumps([r.data for r in copied])
+        # A command keeps the text the agent ran, which it cites as a repository fact's evidence; never its output.
+        assert [(r.data.get("input"), r.data.get("exit_code")) for r in copied if r.kind == "tool.used"] == [
+            ({"command": "private command"}, 0)] * 2
+        assert "private output" not in json.dumps([r.data for r in copied])
+        assert "private prompt" not in json.dumps([r.data for r in copied])
         lag = max((r.received_at - r.at).total_seconds() for r in copied[1:])
         print(f"maximum engine-to-Factory delay: {1000 * lag:.1f} ms (5 events)")
         assert lag <= 1
@@ -146,6 +152,68 @@ def test_live_turn_and_unowned_controls(db, code, factory_work_item_project):
                 assert reader.get(FactorySessionRow, current.id) is None
     finally:
         adapter.close()
+
+
+@pytest.mark.parametrize("trimmed", [False, True], ids=["live", "compacted"])
+def test_a_command_is_stored_unwrapped_redacted_and_with_its_folder(db, code, factory_work_item_project, monkeypatch,
+                                                                    trimmed):
+    """The projection stores the command a fact cites without Codex's shell wrapper, hidden when it carries a
+    credential, and with the folder it ran in, from the live log and from what capture kept of a trimmed one."""
+    if trimmed:
+        monkeypatch.setattr(coding_store, "MAX_EVENTS", 8)
+    agent = task(code=code, project=factory_work_item_project)
+    launch(db=db, task=agent)
+    source(code=code, session=agent, type=EventType.user_message, title="You")
+    sdk(code=code, session=agent, method="turn/started", turnId="t1")
+    for name, command in (("plain", "/bin/zsh -lc 'make test'"),
+                          ("secret", "/bin/zsh -lc 'curl -u admin:hunter2 https://example.test'")):
+        last_item = sdk(code=code, session=agent, method="item/completed", turnId="t1", item={
+            "id": name, "type": "commandExecution", "command": command, "cwd": "/test/tree/web", "exitCode": 0,
+            "aggregatedOutput": "private output"})
+    if trimmed:
+        for _ in range(16):
+            source(code=code, session=agent, type=EventType.usage)
+        assert code.events_after(agent.id)[0].seq > last_item.seq
+        # The segment capture keeps of the trimmed log holds the credential hidden too.
+        kept = "".join(path.read_text() for path in (db.home / "coding").rglob("factory-pending/*.jsonl"))
+        assert "make test" in kept
+        assert "hunter2" not in kept
+    sdk(code=code, session=agent, method="turn/completed", turn={"id": "t1", "status": "completed"})
+    EngineEventAdapter(db_uri=db.db_uri, store=code).drain(session_id=agent.id)
+    rows = records(db=db, session=agent)
+    used = [(row.data["tool_use_id"], row.data["input"], row.data["cwd"]) for row in rows if row.kind == "tool.used"]
+    assert used == [("plain", {"command": "make test"}, "/test/tree/web"),
+                    ("secret", {"command": REDACTED}, "/test/tree/web")]
+    assert "hunter2" not in json.dumps([row.data for row in rows])
+
+
+@pytest.mark.parametrize("end", ["turn/completed", "Task interrupted"])
+def test_a_command_that_finishes_after_its_turn_ended_is_late(db, code, factory_work_item_project, end):
+    """A command item Codex completes after its turn ended carries the late flag a hook's late call carries, so a
+    fact can't cite it, while a command of the open turn doesn't."""
+    agent = task(code=code, project=factory_work_item_project)
+    launch(db=db, task=agent)
+
+    def command(item_id, turn_id):
+        sdk(code=code, session=agent, method="item/completed", turnId=turn_id, item={
+            "id": item_id, "type": "commandExecution", "command": "/bin/zsh -lc 'uv sync --locked'", "exitCode": 0})
+
+    source(code=code, session=agent, type=EventType.user_message, title="You")
+    sdk(code=code, session=agent, method="turn/started", turnId="t1")
+    command("live", "t1")
+    if end == "turn/completed":
+        sdk(code=code, session=agent, method="turn/completed", turn={"id": "t1", "status": "completed"})
+    else:
+        source(code=code, session=agent, title="Task interrupted", turn_id="t1")
+    command("after_its_end", "t1")
+    source(code=code, session=agent, type=EventType.user_message, title="You")
+    sdk(code=code, session=agent, method="turn/started", turnId="t2")
+    command("in_the_next_turn", "t1")
+    command("next", "t2")
+    EngineEventAdapter(db_uri=db.db_uri, store=code).drain(session_id=agent.id)
+    used = [(row.data["tool_use_id"], row.data.get("after_turn_end", False))
+            for row in records(db=db, session=agent) if row.kind == "tool.used"]
+    assert used == [("live", False), ("after_its_end", True), ("in_the_next_turn", True), ("next", False)]
 
 
 def test_fast_proposal_projects_its_persisted_engine_turn(db, code, factory_work_item_project, monkeypatch):

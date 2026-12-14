@@ -83,6 +83,7 @@ def test_the_version_answers_with_the_token(auth_on, checkout):
     assert FactoryVersion.model_validate(response.json()) == FactoryVersion(
         factory_api_version=DIGEST, factory_api_markers=MARKERS, branch="factory-m0", commit=COMMIT
     )
+    assert "repository-facts" in response.json()["factory_api_markers"]
 
 
 def test_the_version_answers_null_branch_and_commit_outside_a_checkout(auth_on, monkeypatch):

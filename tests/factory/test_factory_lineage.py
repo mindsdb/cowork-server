@@ -645,13 +645,14 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
 
 
 def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone_and_upgrades_again(factory_home):
-    """Rolling back the send records revision, once the work item UUID and
-    standards revisions above it are rolled back, drops ``factory_send_records``
-    and ``library_tray_sends.release_attempt_id`` and nothing else of its own.
-    The UUID revision's downgrade brings back ``factory_work_item_counters``, and
-    the standards revision's drops ``factory_memory_folders``. The next upgrade
-    adds them again, the record's ``taken_at`` included, and drops the counters
-    again."""
+    """Rolling back the send records revision, once the work item UUID,
+    standards and repository facts' revisions above it are rolled back, drops
+    ``factory_send_records`` and ``library_tray_sends.release_attempt_id`` and
+    nothing else of its own. The UUID revision's downgrade brings back
+    ``factory_work_item_counters``, the standards revision's drops
+    ``factory_memory_folders``, and the repository facts' revision's drops
+    their table. The next upgrade adds them again, the record's ``taken_at``
+    included, and drops the counters again."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -673,10 +674,13 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert {"taken_at", "typed_at", "text"} <= {
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
+            # The UUID, standards' and repository facts' revisions sit above the send records', so the same downgrade
+            # drops the standards' and the facts' tables and brings back the work item counters.
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations"} | {"factory_work_item_counters"})
+                head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
+                               "factory_memory_sources"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1041,7 +1045,7 @@ def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(fact
 def test_factory_tables_stay_out_of_the_apps_metadata():
     assert set(FACTORY_METADATA.tables) == {
         "factory_prompt_submissions", "factory_rule_turns", "factory_dropped_rules",
-        "factory_memory_slot_versions", "factory_memory_rule_quotes", "factory_memory_folders",
+        "factory_memory_slot_versions", "factory_memory_rule_quotes", "factory_memory_folders", "factory_memory_sources",
         "factory_kind_of_work_picks", "factory_kind_of_work_seeds", "factory_user_default_picks",
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
@@ -1492,8 +1496,9 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     ``b4e7d2a91c06`` come after ``3f6c2a9d8e14`` in the chain, so the first downgrade also drops the
     tray's three tables, ``factory_project_extra_folders`` and ``factory_send_records``. The work item
     UUID revision ``38b1a02451e9`` comes after them too, so the downgrade brings back
-    ``factory_work_item_counters``, and the standards' revision ``3c7a9e1d5b20`` after it, so the downgrade
-    drops ``factory_memory_folders``. The next upgrade creates each dropped table again with no row and
+    ``factory_work_item_counters``, the standards' revision ``3c7a9e1d5b20`` after it, so the downgrade
+    drops ``factory_memory_folders``, and the repository facts' revision ``9137e8a10e7d`` after that, so the
+    downgrade drops ``factory_memory_sources``. The next upgrade creates each dropped table again with no row and
     drops the counters again."""
     from alembic import command
     from sqlalchemy import inspect
@@ -1521,6 +1526,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
+                "factory_memory_sources",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1538,10 +1544,10 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     """FACTORY.md's rollback of the cost lines: downgrading the lineage to ``91ce472d89ce``, the
     revision below them, leaves it as the one head and drops ``factory_work_item_rollups.cost_line``.
     The Library tray's revisions, the Project extra folders' revision and the send records' sit above the
-    cost lines, so the same downgrade drops the tray's three tables, ``factory_project_extra_folders`` and
-    ``factory_send_records``, the standards' revision's downgrade drops ``factory_memory_folders``, and the
-    work item UUID revision's downgrade brings back ``factory_work_item_counters``. The next upgrade adds the
-    column, creates each dropped table again with
+    cost lines, so the same downgrade drops the tray's three tables, ``factory_project_extra_folders``,
+    ``factory_send_records`` and the repository facts' table, the standards' revision's downgrade drops
+    ``factory_memory_folders``, and the work item UUID revision's downgrade brings back
+    ``factory_work_item_counters``. The next upgrade adds the column, creates each dropped table again with
     no row and drops the counters again."""
     from alembic import command
     from sqlalchemy import inspect
@@ -1571,7 +1577,8 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations"} - tray_tables
+                head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
+                               "factory_memory_sources"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1638,12 +1645,12 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
                 "library_tray_sends",
             )}
-            # The worktree folders', Project extra folders', send records', work item UUID and standards' revisions
-            # sit above the tray's, so the same downgrade drops the tables of all but the UUID revision and
-            # brings back the work item counters.
+            # The worktree folders', Project extra folders', send records', work item UUID, standards' and repository
+            # facts' revisions sit above the tray's, so the same downgrade drops the tables of all but the UUID
+            # revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders", "factory_lifecycle_operations",
+                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
@@ -1714,6 +1721,58 @@ def test_the_standards_revision_adds_the_source_and_the_memory_folders_and_its_d
         engine.dispose()
 
 
+def _rule_card(*, ask_id: str, scopes: list[str]) -> str:
+    """An open rule card holding one item in each of ``scopes``, as the head stores it."""
+    items = ", ".join(f'{{"slot": "lessons", "text": "Run make test.", "scope": "{scope}"}}' for scope in scopes)
+    return (
+        "INSERT INTO asks (ask_id, user_id, project_id, source, kind, summary, questions, parts, secret, rules, "
+        "messages_unchecked, changes, files, answerable_in, state, opened_at) "
+        f"VALUES ('{ask_id}', 'owner', 'alpha', 'sidecar', 'rule_proposal', 'Save what it learned', '[]', '[]', 0, "
+        f"'[{items}]', 0, '[]', '[]', '[\"inbox\"]', 'open', CURRENT_TIMESTAMP)"
+    )
+
+
+def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_parse(factory_home):
+    """The downgrade drops the sources table. It first deletes a repository's outside-edit cards, every rule card that
+    holds a repository fact and the repository tiers' slot versions, and keeps every other card and version."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("INSERT INTO page_blobs (sha256, body) VALUES ('digest', x'')")
+            connection.exec_driver_sql(
+                "INSERT INTO factory_memory_slot_versions (project_key, slot, version, sha256, actor, created_at) VALUES "
+                "('', 'rules', 1, 'digest', '{\"kind\": \"external\"}', '2026-12-01'), "
+                "('repo:github.com/example-org/svc', 'lessons', 1, 'digest', '{\"kind\": \"external\"}', '2026-12-01')"
+            )
+            connection.exec_driver_sql(_memory_change_card(ask_id="facts-card", scope="repository", slot="lessons"))
+            connection.exec_driver_sql(_memory_change_card(ask_id="rules-card", scope="global", slot="rules"))
+            connection.exec_driver_sql(_rule_card(ask_id="fact-rule-card", scopes=["project", "repository"]))
+            connection.exec_driver_sql(_rule_card(ask_id="lesson-rule-card", scopes=["project"]))
+
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            # The facts' revision is a sibling on the standards' revision, and the join e97b69664e07 names it and the
+            # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both.
+            command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
+            assert lineage.factory_heads(connection=connection) == ("a6e9c78b1510",)
+            assert "factory_memory_sources" not in inspect(connection).get_table_names()
+            assert connection.exec_driver_sql(
+                "SELECT project_key, slot FROM factory_memory_slot_versions",
+            ).fetchall() == [("", "rules")]
+            assert connection.exec_driver_sql("SELECT ask_id FROM asks ORDER BY ask_id").fetchall() == [
+                ("lesson-rule-card",), ("rules-card",),
+            ]
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("removed", [False, True])
 def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
     """The chosen root must stay even after removal, since a restart can restore that folder."""
@@ -1736,9 +1795,9 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
             )
             with pytest.raises(RuntimeError, match="worktrees in a chosen folder"):
                 command.downgrade(config, "9983229dba77")
-            # The Project extra folders', hosted Codex plan approval's, send records', work item UUID and standards'
-            # revisions sit above the worktree folders', so they downgrade before the refusal, and the chosen-root
-            # revision stays applied.
+            # The Project extra folders', hosted Codex plan approval's, send records', work item UUID, standards' and
+            # repository facts' revisions sit above the worktree folders', so they downgrade before the refusal, and
+            # the chosen-root revision stays applied.
             assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
     finally:
