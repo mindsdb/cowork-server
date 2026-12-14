@@ -169,7 +169,7 @@
     "version": 25
   },
   "findings-format": {
-    "current": "9adcde94865c71ecc157f7e64552b60551d79d9d451ab517e428280a408b365e",
+    "current": "92d298eb546b3884260e3231c86c0d3b62a5a2c55096c0f94dafc11facf598ab",
     "introduced": 7,
     "shipped": [
       "01e7a3227d23995408e74766bd37174e2b9c77e110f940ecaff7ebd4d8d25568",
@@ -177,14 +177,16 @@
       "5f4fcb87e6c3aff163426b62404823359f9b4a477c7ce461712bd874cd04546b",
       "70bc8aff8b80653ae8f73372a0f67827cd822f950628a30490b8dee6d2c6a75a",
       "8b6e043097ec5f71f4a45b02bdb5dd6dd025cadbca206e41d90947d7440db5f3",
+      "92d298eb546b3884260e3231c86c0d3b62a5a2c55096c0f94dafc11facf598ab",
       "9adcde94865c71ecc157f7e64552b60551d79d9d451ab517e428280a408b365e",
       "b23ded9934e5dcf4582f96626045ede2cf802e90ab4a25058d6ec6f1ca2e30d3",
       "bcdeb9a69d92df375991406b4a0923b8a63b1090f2558d18d65add6a630f4e88"
     ],
     "shipped_skills": [
+      "c711f2feeade02a4104cc6eca7d2f2ebb1af830dbf131475f965f9aca65ea375",
       "cb7f2ff65cf30cf9425f5d9be1a1f5482a3b5dba4895d8c97267e26fa10f08cf"
     ],
-    "version": 11
+    "version": 25
   },
   "general": {
     "current": "ce17ed1264b6124a53befa2e7b535a0dd1edd3b01296cad6dc8a313e316ac52a",

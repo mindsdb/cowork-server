@@ -1362,6 +1362,11 @@ class LibraryTraySendRow(FactoryModel, table=True):
     #: more than ``TRAY_REOPENABLE_KEPT`` such sends, or a records delete of
     #: the writer removed the turns it waits on (``tray_joins``).
     closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When the sidecar's check of the send is next due: a ``typed`` or
+    #: ``next_step`` send's submit check (``TRAY_SUBMIT_CHECK_SECONDS``), or
+    #: a ``queued`` one's (``TRAY_QUEUED_CHECK_SECONDS``). None while no
+    #: check waits, as for a ``next_step`` send whose turn still runs.
+    check_due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
 
@@ -1377,6 +1382,8 @@ class LibraryTraySendNoteRow(FactoryModel, table=True):
     position: int
     resolved_version: int
     line: int
+    #: The note's number in the tray as the user saw it at Send.
+    number: int | None = None
 
 
 class FactorySendRecordRow(FactoryModel, table=True):
@@ -1434,6 +1441,14 @@ class FactorySendRecordRow(FactoryModel, table=True):
     #: ``send_record_closed`` rather than making it again
     #: (``send_records.close_send_records_at_records_delete``).
     records_deleted_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When the record's next check is due: a ``written`` record's submit
+    #: check, or a ``queued`` one's. None while no check waits.
+    check_due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: The writer's turn whose prompt held the record's text.
+    reading_turn_index: int | None = None
+    read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    resolved_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
 class MemorySlotVersion(FactoryModel, table=True):

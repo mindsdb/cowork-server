@@ -54,7 +54,7 @@ from cowork.factory.session_rows import (
     read_session_state,
 )
 from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
-from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes
+from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes, send_key
 from cowork.factory.work_item_contracts import WorkItem, WorkItemState, WorkItemSummary
 from cowork.factory.work_items import WorkItemNotFound, get_agent_work_item, list_project_work_items
 
@@ -105,7 +105,9 @@ class SessionProposeResult(ToolResult):
 
 
 class LibraryReadInput(ToolInput):
-    address: str = Field(min_length=1, description="A page ID or library: address, optionally with #L42 or #doc-heading.")
+    address: str = Field(min_length=1, description=(
+        "A page ID or library: address, optionally with #L42, #doc-heading or a tray send's #snd_ thread address."
+    ))
 
 
 class TrayReadInput(ToolInput):
@@ -388,7 +390,8 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
     if separator:
         if re.fullmatch(r"L[1-9][0-9]{0,9}", anchor):
             line_number = int(anchor[1:])
-        elif not re.fullmatch(r"doc-[^\s#]*", anchor):
+        # A send's thread address names the whole page, as a heading's does.
+        elif not re.fullmatch(r"doc-[^\s#]*", anchor) and send_key(anchor) is None:
             raise ToolRefusal("invalid_argument")
     scope = caller.scope
     page = get_agent_page(
