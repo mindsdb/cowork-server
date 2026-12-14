@@ -29,6 +29,7 @@ def test_the_mirrored_values():
     assert PAGE_ID_PATTERN == r"^pg_[0-9a-f]{32}$"
     assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
     assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
+    assert contract.LIBRARY_MAX_FILE_BYTES == 10 * 1024 * 1024
     assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
     assert contract.SESSION_CLOSE_CHECK_PATH == "/api/v1/factory/sessions/{session_id}/close-check"
@@ -51,12 +52,22 @@ def test_the_mirrored_values():
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
         "too_large", "store_busy", "disk_full",
     )
+    assert get_args(contract.PastedImageRefusal) == (
+        "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
+        "disk_full",
+    )
 
 
 def test_every_save_refusal_has_its_status():
     from cowork.factory.library_routes import _SAVE_REFUSALS
 
     assert set(_SAVE_REFUSALS) == set(get_args(contract.SaveRefusal))
+
+
+def test_every_pasted_image_refusal_has_its_status():
+    from cowork.factory.library_routes import _PASTED_IMAGE_REFUSALS
+
+    assert set(_PASTED_IMAGE_REFUSALS) == set(get_args(contract.PastedImageRefusal))
 
 
 def test_the_account_roots_own_code_root_is_the_mirrored_coding_folder(tmp_path, monkeypatch):
