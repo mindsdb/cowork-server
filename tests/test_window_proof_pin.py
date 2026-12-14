@@ -414,6 +414,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/publish/update", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/publish/activate", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PATCH",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/access", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/republish", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/restore", ("POST",)): (

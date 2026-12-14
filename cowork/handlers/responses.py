@@ -3913,6 +3913,12 @@ class ResponsesHandler:
                     only_touched=pod_touched is not None,
                 ):
                     yield ArtifactCreated(card)
+                from cowork.services.artifact_rename import sync_turn_link_titles
+
+                await sync_turn_link_titles(
+                    turn_artifacts.directory.base, scope,
+                    project_id=turn_artifacts.directory.project_id, tracked=pod_touched,
+                )
                 # Last, once the cards are out: the rows only spare the next
                 # turn end a folder check, so a full pool delays nothing the
                 # person waits for.

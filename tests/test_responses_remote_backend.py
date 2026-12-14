@@ -3156,6 +3156,71 @@ async def test_produce_remote_cards_an_artifact_the_worker_wrote(monkeypatch, tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("autopublish", [True, False], ids=["autopublish-on", "autopublish-off"])
+async def test_produce_remote_syncs_link_titles_after_its_cards(monkeypatch, tmp_path, autopublish):
+    """A rename rewrites only metadata.json of a published artifact; the turn
+    end hands the pod's list to the link title sync once the cards are out,
+    with autopublish on or off."""
+    saved = {}
+    handler = _remote_handler(monkeypatch, saved)
+
+    project_dir = tmp_path / "proj"
+    artifacts_base = project_dir / ".anton" / "artifacts"
+    artifacts_base.mkdir(parents=True)
+    conversation = _conversation_at(project_dir)
+    monkeypatch.setattr(
+        responses_mod.ResponsesHandler, "_remote_artifacts_context",
+        staticmethod(lambda session, conv_id: _RemoteArtifactsDir(
+            base=artifacts_base, project_id=str(conversation.project_id),
+            project_name=conversation.project.name, creator=conversation.created_by,
+        )),
+    )
+    if autopublish:
+        async def fake_autopublish(base, scope, *, touched, **kwargs):
+            return set(touched)
+
+        monkeypatch.setattr(
+            "cowork.services.artifact_autopublish.autopublish_project_artifacts", fake_autopublish,
+        )
+    conv_id = uuid4()
+    happened: list[tuple] = []
+
+    async def record(base, scope, *, project_id, tracked, **_kw):
+        happened.append(("sync", base, project_id, set(tracked or ())))
+
+    async def drop(*, conversation_id, repairs, checked, scope):
+        happened.append(("drop",))
+
+    monkeypatch.setattr("cowork.services.artifact_rename.sync_turn_link_titles", record)
+    monkeypatch.setattr("cowork.services.queued_repairs.forget_checked_repairs", drop)
+
+    class _RecordingBuffer(_FakeBuffer):
+        async def append(self, type_, data):
+            frame = data.get("sse", "")
+            if "response.artifact_created" in frame:
+                happened.append(("card", _payload(frame)["artifact"]["slug"]))
+
+    async def fake_replies(**kwargs):
+        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+        folder = _artifact(artifacts_base, "renamed", conversation_id=conv_id)
+        (folder / ".published.json").write_text("{}")
+        yield "turn_completed", {"artifacts_touched": ["renamed"]}
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+
+    await handler._produce_remote(
+        conv_id=conv_id, input_text="hi", original_content="hi",
+        model="anton", harness_id="anton", buffer=_RecordingBuffer(),
+    )
+
+    assert happened == [
+        ("card", "renamed"),
+        ("sync", artifacts_base, str(conversation.project_id), {"renamed"}),
+        ("drop",),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_produce_remote_does_not_claim_a_concurrent_siblings_artifact(monkeypatch, tmp_path):
     """ENG-2961: the project base is shared, so a folder that merely appeared
     during this turn may be a sibling turn's. Only artifacts whose provenance
