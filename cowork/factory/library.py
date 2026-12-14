@@ -2322,17 +2322,23 @@ def _keep_store_file_edit(
 
 def _copy_modified_ns(
     *, session: Session, page: LibraryPageRow, head: bytes, store_file: NamedFileSnapshot | None,
-) -> int:
+) -> int | None:
     """The modification time a copy gives a page's file in a new Library
     folder, so that the copy reads as no newer than what it holds: the time
-    of the page's file in the store when that file held the head, else the
-    time the head was saved. A resume preview orders an ``external`` head
-    by its file's time, which it trusts only up to the head's own
-    (``session_resume._note``)."""
+    of the page's file in the store when that file held the head with a
+    stable time, else the time the head was saved. A resume preview orders
+    an ``external`` head by its file's time, which it trusts only up to the
+    head's own (``session_resume._note``). An ``external`` head's own time
+    is when Cowork kept the edit, not when the edit was made, so for one
+    that no store file holds, None: the copy keeps the time of its write,
+    later than the head's, and the preview leaves the edit unordered, as it
+    did before the Save."""
     if store_file is not None and store_file.body == head and store_file.modified_ns is not None:
         return store_file.modified_ns
     version = session.get(PageVersionRow, (page.page_id, page.head_version))
     assert version is not None
+    if PageActor.model_validate(version.actor).kind == "external":
+        return None
     return int(version.created_at.timestamp() * 1_000_000_000)
 
 
@@ -2355,10 +2361,10 @@ def copy_pages_into_folder_in_transaction(
     earlier stored version of the same page is an earlier copy of the page,
     cut short by a crash, a quit or a failed commit, or left from before a
     rollback, and the head replaces it. Its bytes are in the page's
-    versions, so the replace loses nothing. Each file the copy writes keeps
-    its page's modification time (``_copy_modified_ns``), so a resume
-    preview still orders an outside edit of a card after the Save as it did
-    before. Anything else there refuses with
+    versions, so the replace loses nothing. Each file the copy writes takes
+    the modification time ``_copy_modified_ns`` gives it, so a resume
+    preview still answers on an outside edit of a card after the Save as it
+    did before. Anything else there refuses with
     ``LibraryError("library_folder_file_exists", path=...)``, naming the
     page's path, and nothing is written. A part-written file, as a crash
     inside the write on a volume with no exclusive publish leaves it

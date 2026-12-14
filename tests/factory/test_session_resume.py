@@ -143,6 +143,46 @@ async def test_an_outside_edit_of_the_card_after_the_stop_still_reads_as_changed
         assert (*_card(shown), shown["input"]) == edited
 
 
+@pytest.mark.parametrize("edited", ["before-the-last-turn", "after-the-stop"])
+async def test_an_outside_edit_of_a_card_whose_store_file_is_gone_reads_the_same_after_a_library_folder_save(
+    store, factory_home, tmp_path, edited,
+):
+    """A preview after the stop keeps the person's edit of the card's file as an ``external`` head, and then the
+    person removes the file from the store's Library folder. The preview can't read the file to place the edit
+    against the stop any more, so it shows no change since the stop and Resume sends ``continue``. The head was
+    saved when the preview kept the edit, after the stop, so a copy with that time would claim a change for an edit
+    before the last turn. The Save's copy keeps the time of its write instead, and the preview answers as before."""
+    async with _client() as client:
+        before_the_last_turn = edited == "before-the-last-turn"
+        agent = await launched(client=client, store=store, turns=0 if before_the_last_turn else 1)
+        card = write_note(store=store, agent=agent, text="First draft")
+        store_file = _page_file(factory_home, card.page_id)
+        if before_the_last_turn:
+            store_file.write_text("Outside edit")
+            worked(store=store, agent=agent, work_item_id=store.work_item_id, turns=1)
+        await stop_now(client=client, agent=agent)
+        if not before_the_last_turn:
+            store_file.write_text("Outside edit")
+        shown = (await preview(client=client, session_id=agent.session_id)).json()["agent"]
+        assert (*_card(shown), shown["input"]) == (
+            (2, "external", False, "continue") if before_the_last_turn
+            else (2, "external", True, "Continue from your resume card.")
+        )
+        store_file.unlink()
+        unordered = (2, "external", False, "continue")
+        shown = (await preview(client=client, session_id=agent.session_id)).json()["agent"]
+        assert (*_card(shown), shown["input"]) == unordered
+        notes = tmp_path / "Team notes"
+        notes.mkdir()
+        await asyncio.to_thread(
+            save_library_folder, db_uri=store.db_uri, owner_user_id=OWNER, project_id=UUID(store.project_id),
+            picked=str(notes),
+        )
+        assert (notes / "resume" / store_file.name).read_text() == "Outside edit"
+        shown = (await preview(client=client, session_id=agent.session_id)).json()["agent"]
+        assert (*_card(shown), shown["input"]) == unordered
+
+
 def _card(shown: dict) -> tuple:
     return shown["note"]["version"], shown["note"]["writer_kind"], shown["note"]["changed_since_stop"]
 
