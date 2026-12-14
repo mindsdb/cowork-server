@@ -28,7 +28,7 @@ from cowork.factory.models import (
     AskRow, FactoryBranchWorktree, FactoryLifecycleOperation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import newest_coordinator_session_id_in_transaction
+from cowork.factory.session_launches import coordinator_notice_session_id_in_transaction
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
@@ -198,15 +198,15 @@ _NOTICE_OUTCOMES: dict[Action, str] = {"done": "closed: Done", "drop": "closed: 
 
 
 def _notify_coordinators(*, session: Session, items: Sequence[WorkItem], action: Action) -> None:
-    """Tell each project's newest coordinator session, in the caller's write, that its ``items`` closed or
-    reopened, looking each project's coordinator up once. The notice names only the work item's ids and the
-    outcome, never its title. A project that never had a coordinator gets nothing."""
+    """Tell each project's coordinator (``coordinator_notice_session_id_in_transaction``), in the caller's write,
+    that its ``items`` closed or reopened, looking each project's coordinator up once. The notice names only the
+    work item's ids and the outcome, never its title. A project with no coordinator to tell gets nothing."""
     outcome = _NOTICE_OUTCOMES[action]
     coordinators: dict[tuple[str, str], str | None] = {}
     for item in items:
         project = (item.owner_user_id, item.project_id)
         if project not in coordinators:
-            coordinators[project] = newest_coordinator_session_id_in_transaction(
+            coordinators[project] = coordinator_notice_session_id_in_transaction(
                 session=session, user_id=item.owner_user_id, project_id=item.project_id,
             )
         to_session = coordinators[project]

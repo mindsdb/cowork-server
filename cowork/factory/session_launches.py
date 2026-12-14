@@ -367,15 +367,23 @@ def active_agent_launch_in_transaction(
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
 
 
-def newest_coordinator_session_id_in_transaction(*, session: Session, user_id: str, project_id: str) -> str | None:
-    """The session of the user's newest coordinator launch in the project, open or ended, read in the caller's
-    transaction: the newest launcher ``session.launching`` of the coordinator, which works on no work item. None
-    when the project never had a coordinator."""
+def coordinator_notice_session_id_in_transaction(*, session: Session, user_id: str, project_id: str) -> str | None:
+    """The session that gets the project's coordinator notices, read in the caller's transaction. It is the current
+    coordinator, the session of the newest open coordinator launch, since only that session keeps the project's
+    Context, State and Log. With no coordinator open, it is the session of the newest coordinator launch that wasn't
+    cancelled, so a reopened coordinator reads what happened while it was gone. None when no coordinator launch in
+    the project stands."""
+    current = active_agent_launch_in_transaction(
+        session=session, user_id=user_id, project_id=project_id, flow_agent="coordinator",
+    )
+    if current is not None:
+        return current.session_id
     return session.exec(select(FactoryEventRow.session_id).where(
         FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
         FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
         col(FactoryEventRow.work_item_id).is_(None),
         col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator",
+        uncancelled_launch(),
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
 
 

@@ -44,7 +44,7 @@ from cowork.factory.session_launches import (
     active_launch_named,
     agent_names,
     another_users_launch_named,
-    newest_coordinator_session_id_in_transaction,
+    coordinator_notice_session_id_in_transaction,
     open_agents,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -407,12 +407,12 @@ def write_notice_in_transaction(
 def notify_coordinator_in_transaction(
     *, session: Session, user_id: str, project_id: str, subject: str, body: str,
 ) -> str | None:
-    """Write one notice to the user's newest coordinator session in the project, open or ended
-    (``newest_coordinator_session_id_in_transaction``), in the caller's write, and return its id. A project that
-    never had a coordinator gets nothing, and the answer is None. ``write_notice``'s rule holds for the words: a
+    """Write one notice to the project's coordinator, the current one or else the last one that started
+    (``coordinator_notice_session_id_in_transaction``), in the caller's write, and return its id. A project with no
+    such coordinator gets nothing, and the answer is None. ``write_notice``'s rule holds for the words: a
     caller fills them only with Cowork's own fields, such as a work item's short id, an outcome, an agent's launch
     name and ``FLOW_AGENT_LABELS``, never a title or any text that a user or an agent wrote."""
-    to_session = newest_coordinator_session_id_in_transaction(session=session, user_id=user_id, project_id=project_id)
+    to_session = coordinator_notice_session_id_in_transaction(session=session, user_id=user_id, project_id=project_id)
     if to_session is None:
         return None
     return write_notice_in_transaction(

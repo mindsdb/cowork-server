@@ -14,7 +14,7 @@ from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.factory import events, mail
 from cowork.factory import work_item_lifecycle as lifecycle
-from cowork.factory.contract import FACTORY_COORDINATOR_PATH
+from cowork.factory.contract import FACTORY_COORDINATOR_PATH, LAUNCH_FAILED_PATH
 from cowork.factory.event_stream import append_event
 from cowork.factory.lifecycle_contracts import Confirmation
 from cowork.factory.models import MailMessage
@@ -27,10 +27,12 @@ from cowork.factory.work_item_contracts import WorkItem, WorkItemCreate, WorkKin
 from cowork.factory.work_items import create_work_item, get_work_item, start_work_item
 from cowork.factory.write_path import read_transaction
 from tests.factory import test_factory_mcp as mcp
+from tests.factory import test_project_notes_template as template
+from tests.factory import test_project_notes_write_read as notes
 from tests.factory import test_start_box as start_box
 from tests.factory.test_coordinator import _start as coordinator_card
 from tests.factory.test_handoffs import asks, end_event
-from tests.factory.test_launch_go import OWNER, check
+from tests.factory.test_launch_go import DESKTOP, OWNER, check
 from tests.factory.test_mail import Agent
 from tests.factory.test_mail_wake import _arm, _tab
 from tests.factory.test_pr_records import REPO, _confirm, _launch, _pr, scope  # noqa: F401
@@ -150,6 +152,47 @@ async def test_an_ended_coordinator_keeps_receiving_until_a_new_one_starts(api, 
         lifecycle_notice(first, first_item.id, "closed: Done"),
         lifecycle_notice(second, later_item.id, "closed: dropped"),
     ]
+
+
+async def test_notices_follow_the_coordinator_that_keeps_the_pages(api, factory_home, factory_work_item_project):
+    uri, project_id = factory_home.db_uri, factory_work_item_project
+    closed = started_item(uri, project_id)
+    async with api as client, notes.hooks(factory_home) as tools:
+        first = await notes.coordinator(client, factory_home, project_id=project_id)
+        await notes.end_agent(client, first)
+        second = await notes.coordinator(client, factory_home, project_id=project_id)
+        # The first one, reopened while the second runs, holds the newest launch and keeps the pages.
+        first = await notes.reopen(client, factory_home, first, project_id=project_id)
+        assert lifecycle.transition(db_uri=uri, owner=OWNER, ids=[closed.id], action="done",
+                                    choice=Confirmation()).closed
+        # Ending it hands the pages back to the second one, whose launch is older, and the notices go with them.
+        await notes.end_agent(client, first)
+        assert lifecycle.transition(db_uri=uri, owner=OWNER, ids=[closed.id], action="reopen",
+                                    choice=Confirmation()).results[0].state == "in_progress"
+        listed = await mcp.library_call(tools, second.token, "session_list")
+    assert notices(uri) == [
+        lifecycle_notice(first.session_id, closed.id, "closed: Done"),
+        lifecycle_notice(second.session_id, closed.id, "reopened"),
+    ]
+    assert [notice["subject"] for notice in listed["notices"]] == [lifecycle_notice(second.session_id, closed.id,
+                                                                                    "reopened")[1]]
+
+
+async def test_a_coordinator_start_that_fails_leaves_the_notices_with_the_last_one_that_started(
+    api, factory_home, factory_work_item_project,
+):
+    uri = factory_home.db_uri
+    item = started_item(uri, factory_work_item_project)
+    async with api as web:
+        first = await start_coordinator(web, factory_work_item_project)
+        end_session(db_uri=uri, session_id=first)
+        go = await template.start_and_go(web, project_id=factory_work_item_project)
+        assert go.answer.status_code == 200, go.answer.text
+        failed = await web.post(LAUNCH_FAILED_PATH.format(session_id=go.session_id), headers=DESKTOP,
+                                json={"reason": "spawn_failed", "ask_id": go.ask_id})
+        assert failed.status_code == 204, failed.text
+    assert lifecycle.transition(db_uri=uri, owner=OWNER, ids=[item.id], action="done", choice=Confirmation()).closed
+    assert notices(uri) == [lifecycle_notice(first, item.id, "closed: Done")]
 
 
 async def test_a_project_that_never_had_a_coordinator_gets_no_notice(
