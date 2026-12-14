@@ -1067,9 +1067,15 @@ def _fingerprint(file: Path) -> tuple[str, int, int] | None:
 
 
 def _archive_and_delete(scene: Scene, *, page_id: str) -> None:
-    """Archive the page through the route, then delete it for good through the route, as the window does."""
+    """Archive the page through the route, then delete it for good through the route, as the window does: the
+    Delete sends what the list said its dialog shows about the page's file (``delete_keeps_file``)."""
     assert scene.api.delete(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").status_code == 204
-    deleted = scene.api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/delete")
+    listed = scene.api.get(FACTORY_LIBRARY_PAGES_PATH, params={"include_trashed": "true"})
+    assert listed.status_code == 200, listed.text
+    (page,) = (page for page in listed.json()["pages"] if page["page_id"] == page_id)
+    deleted = scene.api.post(
+        f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/delete", json={"keep_file": page["delete_keeps_file"]},
+    )
     assert deleted.status_code == 204, deleted.text
 
 

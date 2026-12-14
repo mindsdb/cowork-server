@@ -7,7 +7,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from cowork import app_secret
@@ -96,6 +96,16 @@ class FileRestore(BaseModel):
     version. No body means not confirmed."""
 
     confirmed: bool = Field(default=False, strict=True)
+
+
+class ArchivedPageDelete(BaseModel):
+    """Delete for good's request. ``keep_file`` is what the window's Delete
+    dialog said about the page's file: true when it said the file stays in
+    the folder (``PageListItem.delete_keeps_file``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keep_file: bool = Field(strict=True)
 
 
 def library_owner() -> str:
@@ -274,12 +284,15 @@ def restore_library_page_from_trash(request: Request, page_id: str) -> Response:
 
 
 @router.post("/{page_id}/delete", status_code=204, dependencies=[Depends(require(WindowProof))])
-def delete_archived_library_page(request: Request, page_id: str) -> Response:
+def delete_archived_library_page(request: Request, page_id: str, delete: ArchivedPageDelete) -> Response:
     # Deleting an archived page removes the user's records for good, so only Cowork's window may.
     refuse_without_handoff(request)
     try:
         with _page_or_404():
-            delete_archived(db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id)
+            delete_archived(
+                db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id,
+                keep_file=delete.keep_file,
+            )
     except LibraryError as error:
         raise HTTPException(status_code=409, detail={"error": error.code}) from None
     return Response(status_code=204)

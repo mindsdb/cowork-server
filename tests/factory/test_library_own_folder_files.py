@@ -45,6 +45,7 @@ from tests.factory.test_library_project_folder import (
     PNG,
     _delete_archived,
     _delete_project,
+    _keeps_file,
     _list_file,
     _put,
     _row,
@@ -230,6 +231,136 @@ def test_a_stop_past_the_entry_limit_in_one_subfolder_leaves_the_projects_other_
 
 
 # --- The delete and Archived -------------------------------------------------
+
+
+def _window() -> dict[str, str]:
+    from cowork import app_secret
+    from tests._launch_handoff import PROOF
+
+    return {app_secret.WINDOW_PROOF_HEADER: PROOF}
+
+
+def _archived_list(*, library_api, project_id: str) -> dict[str, dict]:
+    """The window's Library list, archived pages included, by page id."""
+    response = library_api.get(FACTORY_LIBRARY_PAGES_PATH, params={"project_id": project_id, "include_trashed": "true"})
+    assert response.status_code == 200, response.text
+    return {page["page_id"]: page for page in response.json()["pages"]}
+
+
+def _route_delete(*, library_api, page_id: str, keep_file: bool):
+    return library_api.post(
+        f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/delete", headers=_window(), json={"keep_file": keep_file},
+    )
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_the_list_says_whose_file_delete_keeps_and_delete_does_what_its_dialog_said(
+    factory_home, factory_work_item_project, tmp_path, library_api,
+):
+    """The window's Delete dialog says whether the page's file stays, from the list's ``delete_keeps_file``, and
+    sends that back as ``keep_file``. A file the listing found stays byte for byte, and so does a file Cowork made
+    that the person edited while its page was archived. A file Cowork made that still holds its page's version
+    goes, as a file in the store's Library folder does. Each kept file is recorded, so no later listing lists it."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    listed_id, listed_file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Mine\n")
+    edited_id = _store_page(db_uri=db_uri, project_id=project, kind="source")
+    untouched_id = _store_page(db_uri=db_uri, project_id=project, kind="findings")
+    still_listed_id, still_listed_file = _listed(
+        db_uri=db_uri, project_id=project, folder=folder, path="notes/open.md", body=b"# Open\n",
+    )
+    edited_file, untouched_file = (folder / _row(db_uri=db_uri, page_id=page).path for page in (edited_id, untouched_id))
+    for page_id in (listed_id, edited_id, untouched_id):
+        assert library_api.delete(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}", headers=_window()).status_code == 204
+    edit = b"# source\n\nThe person's own words, written while the page was archived.\n"
+    _edit(file=edited_file, body=edit)
+
+    pages = _archived_list(library_api=library_api, project_id=project)
+    says = {page_id: pages[page_id]["delete_keeps_file"] for page_id in (listed_id, edited_id, untouched_id)}
+    assert says == {listed_id: True, edited_id: True, untouched_id: False}
+    assert pages[still_listed_id]["delete_keeps_file"] is False
+
+    for page_id, keep_file in says.items():
+        deleted = _route_delete(library_api=library_api, page_id=page_id, keep_file=keep_file)
+        assert deleted.status_code == 204, deleted.text
+
+    assert (listed_file.read_bytes(), edited_file.read_bytes()) == (b"# Mine\n", edit)
+    assert not untouched_file.exists()
+    assert factory_home.rows(sql="SELECT page_id FROM library_pages") == [(still_listed_id,)]
+    assert sorted(factory_home.rows(sql="SELECT path FROM library_unlisted_files")) == sorted(
+        [(LISTED,), (edited_file.relative_to(folder).as_posix(),)],
+    )
+    assert list_library_folder(db_uri=db_uri, project_id=UUID(project), owner_user_id=OWNER) == 0
+    assert still_listed_file.read_bytes() == b"# Open\n"
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_delete_whose_dialog_said_the_file_goes_refuses_when_the_person_changed_the_file_since(
+    factory_home, factory_work_item_project, tmp_path, library_api,
+):
+    """The list said the file goes, since it held its page's version, and the person edited it before they
+    confirmed the dialog. The delete keeps the edit and refuses with ``page_file_kept``: the page stays archived
+    with every version, the file holds the edit, no hidden file or marker is left, and the list now says the file
+    stays, so the next Delete keeps it and the page goes."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    assert _archived_list(library_api=library_api, project_id=project)[page_id]["delete_keeps_file"] is False
+    edit = b"# source\n\nThe person's edit, saved after the list was read.\n"
+    _edit(file=file, body=edit)
+
+    refused = _route_delete(library_api=library_api, page_id=page_id, keep_file=False)
+
+    assert (refused.status_code, refused.json()["detail"]) == (409, {"error": "page_file_kept"})
+    assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "user")]
+    assert _left_in(file.parent) == {file.name: edit}
+    assert _marker(db_uri=db_uri, page_id=page_id) is None
+    assert _archived_list(library_api=library_api, project_id=project)[page_id]["delete_keeps_file"] is True
+
+    assert _route_delete(library_api=library_api, page_id=page_id, keep_file=True).status_code == 204
+    assert _left_in(file.parent) == {file.name: edit}
+    assert _row(db_uri=db_uri, page_id=page_id) is None
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_delete_whose_dialog_said_the_file_stays_keeps_it_though_it_holds_coworks_bytes(
+    factory_home, factory_work_item_project, tmp_path, library_api,
+):
+    """The list said the file stays, since the person had edited it, and the person put Cowork's own bytes back
+    before they confirmed the dialog. The delete keeps the file the dialog said stays, and the page goes."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    cowork_bytes = file.read_bytes()
+    _edit(file=file, body=b"# source\n\nAn edit the person undoes.\n")
+    assert _archived_list(library_api=library_api, project_id=project)[page_id]["delete_keeps_file"] is True
+    _edit(file=file, body=cowork_bytes)
+
+    assert _route_delete(library_api=library_api, page_id=page_id, keep_file=True).status_code == 204
+
+    assert _left_in(file.parent) == {file.name: cowork_bytes}
+    assert _row(db_uri=db_uri, page_id=page_id) is None
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_delete_that_says_a_listed_file_goes_refuses_and_changes_nothing(
+    factory_home, factory_work_item_project, tmp_path, library_api,
+):
+    """Cowork never removes a file the listing found, whatever a request says: a Delete that says its file goes
+    refuses with ``page_file_kept``, and a body that says nothing about the file answers 422."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Mine\n")
+    before = _fingerprint(file=file)
+    assert library_api.delete(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}", headers=_window()).status_code == 204
+
+    refused = _route_delete(library_api=library_api, page_id=page_id, keep_file=False)
+    unsaid = library_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/delete", headers=_window())
+
+    assert (refused.status_code, refused.json()["detail"]) == (409, {"error": "page_file_kept"})
+    assert unsaid.status_code == 422
+    assert _fingerprint(file=file) == before
+    assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_unlisted_files") == [(0,)]
 
 
 def test_the_delete_keeps_a_listed_file_byte_for_byte_and_no_later_listing_lists_it_again(
@@ -500,10 +631,13 @@ def test_an_editor_save_during_the_delete_stays_and_only_coworks_own_bytes_go(
 def test_the_persons_edit_the_delete_moved_aside_takes_a_name_beside_a_file_that_took_its_name_meanwhile(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, publish,
 ):
-    """A file that lands at the page's name while the delete checks the person's edit it moved aside keeps the name,
-    and the edit goes back beside it under a visible name, never over it, with a warning whose JSON log line names
-    the kept file. A volume with no hard link and no exclusive rename, such as exFAT and FAT32 on macOS, gets the
-    edit back by a copy to a file created only where no name is."""
+    """The person edits the file after the window's list was read, so the Delete dialog said the file goes. A file
+    that lands at the page's name while the delete checks the edit it moved aside keeps the name, and the edit goes
+    back beside it under a visible name, never over it, with a warning whose JSON log line names the kept file. The
+    delete then keeps a file the dialog said goes, so it refuses with ``page_file_kept``: the page stays archived,
+    and the marker its first write recorded clears, since its move was undone. A volume with no hard link and no
+    exclusive rename, such as exFAT and FAT32 on macOS, gets the edit back by a copy to a file created only where no
+    name is."""
     db_uri = factory_home.db_uri
     page_id, file = _archived_page_in_own_folder(
         db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path,
@@ -525,7 +659,7 @@ def test_the_persons_edit_the_delete_moved_aside_takes_a_name_beside_a_file_that
         monkeypatch.setattr(library_purge, "dir_publish_exclusively", no_exclusive_publish)
 
     with caplog.at_level(logging.WARNING, logger=library_purge.__name__):
-        assert _delete_archived(db_uri=db_uri) == 1
+        assert _delete_refusal(db_uri=db_uri, page_id=page_id, keep_file=False) == "page_file_kept"
 
     left = _left_in(file.parent)
     beside = [name for name in left if name != file.name]
@@ -534,9 +668,8 @@ def test_the_persons_edit_the_delete_moved_aside_takes_a_name_beside_a_file_that
     assert [_logged(record) for record in caplog.records if record.name == library_purge.__name__] == [
         {"event": "factory_library_delete_kept_beside", "page_id": page_id, "kept_file": str(file.parent / beside[0])},
     ]
-    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ?", parameters=(page_id,)) == [
-        (0,),
-    ]
+    assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
+    assert _marker(db_uri=db_uri, page_id=page_id) is None
 
 
 #: The hidden name the delete gives a page's file while it checks it.
@@ -568,10 +701,13 @@ def _hidden_below(root: Path) -> dict[str, bytes]:
     }
 
 
-def _delete_refusal(*, db_uri: str, page_id: str) -> str | None:
-    """The code the window's Delete of ``page_id`` answers (``library.delete_archived``), or None when the page went."""
+def _delete_refusal(*, db_uri: str, page_id: str, keep_file: bool | None = None) -> str | None:
+    """The code the window's Delete of ``page_id`` answers (``library.delete_archived``), or None when the page went.
+    It sends ``keep_file``, by default what the page's dialog says about its file (``_keeps_file``)."""
+    if keep_file is None:
+        keep_file = _keeps_file(db_uri=db_uri, page_id=page_id)
     try:
-        library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+        library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=keep_file)
     except library.LibraryError as error:
         return error.code
     return None
@@ -579,8 +715,8 @@ def _delete_refusal(*, db_uri: str, page_id: str) -> str | None:
 
 def _crash_after_the_move(*, home, page_id: str, file: Path, monkeypatch) -> str:
     """A delete of the page alone that stops right after it moved the page's file aside, as a crash does: the file
-    sits under the delete's hidden name, alone in its folder, and the page stays archived. Returns the hidden
-    name."""
+    sits under the delete's hidden name, alone in its folder, and the page stays archived. The delete's dialog said
+    the file goes, as when the person edited it after the window's list was read. Returns the hidden name."""
 
     class Crash(Exception):
         pass
@@ -591,7 +727,7 @@ def _crash_after_the_move(*, home, page_id: str, file: Path, monkeypatch) -> str
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "_settle_set_aside", crash)
         with pytest.raises(Crash):
-            library.delete_archived(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)
+            library.delete_archived(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
     left = _files_in(file.parent)
     assert len(left) == 1 and SET_ASIDE.fullmatch(next(iter(left)))
     assert home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE page_id = ? AND trashed_at IS NOT NULL",
@@ -757,9 +893,11 @@ def test_a_file_a_restore_could_not_give_back_gets_its_name_back_at_the_next_sta
 def test_a_delete_that_cant_put_a_file_back_leaves_the_page_archived(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog,
 ):
-    """When files took both the page's name and the kept name while the delete checked the person's edit, the edit
-    stays under the delete's hidden name, with a warning whose JSON log line names the hidden file, and the page
-    stays archived, so its row still finds the file: the sidecar's next start puts it back beside them."""
+    """The person edits the file after the window's list was read, so the Delete dialog said the file goes. When
+    files took both the page's name and the kept name while the delete checked the edit, the edit stays under the
+    delete's hidden name, with a warning whose JSON log line names the hidden file, the delete answers
+    ``page_file_unwritable``, and the page stays archived, so its row still finds the file: the sidecar's next start
+    puts it back beside them."""
     db_uri = factory_home.db_uri
     page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     edited = b"# source\n\nThe person's edit from last week.\n"
@@ -776,7 +914,7 @@ def test_a_delete_that_cant_put_a_file_back_leaves_the_page_archived(
     with monkeypatch.context() as patch, caplog.at_level(logging.WARNING, logger=library_purge.__name__):
         patch.setattr(library_purge, "_holds_a_stored_version", landed_meanwhile)
         patch.setattr(library_purge, "_kept_name", lambda name: taken.name)
-        assert _delete_archived(db_uri=db_uri) == 0
+        assert _delete_refusal(db_uri=db_uri, page_id=page_id, keep_file=False) == "page_file_unwritable"
 
     assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
     left = _left_in(file.parent)
@@ -909,7 +1047,7 @@ def test_a_crash_between_the_deletes_mark_and_its_move_leaves_a_marker_that_clea
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "dir_rename", crash)
         with pytest.raises(Crash):
-            _delete_archived(db_uri=db_uri)
+            library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
     assert _marker(db_uri=db_uri, page_id=page_id) is not None
     assert _left_in(file.parent) == {file.name: b"# source\n"}
 
@@ -1441,12 +1579,12 @@ def _mark_with_nothing_aside(*, home, page_id: str, monkeypatch, trigger: str) -
 
             patch.setattr(library, "write_transaction", busy_at_the_deletes_write)
             with pytest.raises(OperationalError, match="database is locked"):
-                library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+                library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
         else:
             crashes = "_remove_page_file" if trigger == "crash-before-the-move" else "_sync_folder"
             patch.setattr(library_purge, crashes, _crash)
             with pytest.raises(_Crash):
-                library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+                library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
     assert _marker(db_uri=db_uri, page_id=page_id) is not None
 
 
@@ -1550,7 +1688,7 @@ def test_a_second_sidecars_move_under_a_fresh_marker_then_a_kind_folder_rename_n
                 patch.setattr(library, "write_transaction", write)
                 patch.setattr(library_purge, "_settle_set_aside", _crash)
                 with pytest.raises(_Crash):
-                    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+                    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
             assert [SET_ASIDE.fullmatch(name) is not None for name in _left_in(file.parent)] == [True]
             file.parent.rename(renamed)
         with write(db_uri=db_uri) as session:
@@ -1558,7 +1696,7 @@ def test_a_second_sidecars_move_under_a_fresh_marker_then_a_kind_folder_rename_n
 
     with monkeypatch.context() as patch:
         patch.setattr(library, "write_transaction", b_runs_between_as_mark_and_as_delete)
-        assert _delete_refusal(db_uri=db_uri, page_id=page_id) is None
+        assert _delete_refusal(db_uri=db_uri, page_id=page_id, keep_file=False) is None
 
     assert _left_in(renamed) == {file.name: words}
     assert _row(db_uri=db_uri, page_id=page_id) is None
@@ -1871,8 +2009,9 @@ def no_link_place(tmp_path, monkeypatch, request, record_property) -> Path:
 def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visible_name(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, request, taken, next_run, publish,
 ):
-    """The delete puts the person's edit back by a hard link, or by a copy on a volume with no hard link, such as
-    exFAT, then unlinks the hidden name. A crash between the two leaves the hidden name and a visible name on one
+    """The person edits the file after the window's list was read, so the Delete dialog said the file goes. The
+    delete puts the person's edit back by a hard link, or by a copy on a volume with no hard link, such as exFAT,
+    then unlinks the hidden name. A crash between the two leaves the hidden name and a visible name on one
     file, or on two files with the same bytes, at the page's name or, when a file took that name meanwhile, at a
     kept name. The next start, Restore, delete or downgrade finds that the visible name holds the hidden file, so it
     unlinks only the hidden name and makes no second kept name of the same bytes."""
@@ -1902,7 +2041,7 @@ def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visi
         if taken == "kept-name":
             patch.setattr(library_purge, "_holds_a_stored_version", landed_meanwhile)
         with pytest.raises(Crash):
-            _delete_archived(db_uri=db_uri)
+            library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
     left = _files_in(file.parent)
     [aside] = [name for name in left if SET_ASIDE.fullmatch(name)]
     visible = set(left) - {aside}
@@ -1933,8 +2072,8 @@ def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visi
 def test_a_crash_between_a_put_backs_copy_and_its_unlink_leaves_one_visible_name_for_a_file_over_the_read_limit(
     factory_home, factory_work_item_project, no_link_place, monkeypatch, next_run,
 ):
-    """The person's edit is over the 2 MiB that a page's file may hold (``LIBRARY_MAX_BODY_BYTES``). The delete puts
-    it back by a copy on a volume with no hard link, such as exFAT, and a crash comes before it unlinks the hidden
+    """The person's edit is over the 2 MiB that a page's file may hold (``LIBRARY_MAX_BODY_BYTES``), made after the
+    window's list was read, so the Delete dialog said the file goes. The delete puts it back by a copy on a volume with no hard link, such as exFAT, and a crash comes before it unlinks the hidden
     name. The twin check compares the two files whatever their size, so the next start or downgrade unlinks only
     the hidden name, and no kept name of the same bytes appears."""
     db_uri = factory_home.db_uri
@@ -1954,7 +2093,7 @@ def test_a_crash_between_a_put_backs_copy_and_its_unlink_leaves_one_visible_name
     with monkeypatch.context() as patch:
         patch.setattr(library_purge, "_unlink_unless_gone", crash_on_the_hidden_name)
         with pytest.raises(_Crash):
-            _delete_archived(db_uri=db_uri)
+            library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
     left = _files_in(file.parent)
     [aside] = [name for name in left if SET_ASIDE.fullmatch(name)]
     assert left == {aside: words, file.name: words}

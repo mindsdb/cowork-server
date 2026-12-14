@@ -290,7 +290,7 @@ def _window_save(client, *, page_id: str, base_version: int, markdown: str):
 
 def _delete_after_the_archive(*, db_uri: str, page_id: str) -> None:
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=True)
 
 
 # --- The rule ------------------------------------------------------------------

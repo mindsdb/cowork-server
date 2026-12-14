@@ -1395,6 +1395,7 @@ def project_labels(*, session: Session, project_ids: set[str]) -> dict[str, str]
 def _list_items(
     *, session: Session, rows: Sequence[tuple[LibraryPageRow, str | None, datetime | None]],
     owner_user_id: str, include_note_body: bool, file_states: dict[str, Literal["missing", "link"]],
+    keeps_file: set[str],
 ) -> list[PageListItem]:
     # Fetch display names in batches for the whole project list. Keep the stable ids if
     # a project or work item has since been removed.
@@ -1419,7 +1420,7 @@ def _list_items(
             project_name=projects.get(page.project_id), writer_name=writer_name,
             answered_at=answered_at if summary.asked is not None else None,
             file_missing=file_states.get(page.page_id) == "missing" and page.pending_version is None,
-            file_link=file_states.get(page.page_id) == "link", **extra,
+            file_link=file_states.get(page.page_id) == "link", delete_keeps_file=page.page_id in keeps_file, **extra,
         ))
     return results
 
@@ -1466,9 +1467,16 @@ def list_pages(
             roots=library_roots(session=session, db_uri=db_uri),
             pages=[page for page, _, _ in rows if page.trashed_at is None],
         )
+        from cowork.factory.library_purge import delete_keeps_file
+
+        # What each archived page's Delete dialog says about its file.
+        keeps_file = {
+            page.page_id for page, _, _ in rows
+            if page.trashed_at is not None and delete_keeps_file(session=session, page=page)
+        }
         results = _list_items(
             session=session, rows=rows, owner_user_id=owner_user_id, include_note_body=work_item_id is not None,
-            file_states=file_states,
+            file_states=file_states, keeps_file=keeps_file,
         )
     for page_id in pending:
         publish_pending_page(db_uri=db_uri, page_id=page_id)
@@ -1586,7 +1594,11 @@ def _read_page(*, db_uri: str, page_id: str, query: Select) -> PageDetail:
         if row is None:
             raise LibraryError("not_found")
         page = row[0]
-        item, = _list_items(session=session, rows=[row], owner_user_id=page.owner_user_id, include_note_body=False, file_states={})
+        # A read selects a listed page, which Delete for good refuses, so no dialog reads ``delete_keeps_file``.
+        item, = _list_items(
+            session=session, rows=[row], owner_user_id=page.owner_user_id, include_note_body=False, file_states={},
+            keeps_file=set(),
+        )
         attachment = None
         if page.kind == "source":
             attachment = session.exec(select(LibrarySourceRequestRow.attachment).where(
@@ -2053,7 +2065,7 @@ def _owned_archived_page(*, session: Session, owner_user_id: str, page_id: str) 
         raise LibraryError("not_archived") from None
 
 
-def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
+def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str, keep_file: bool) -> None:
     """Delete an archived page for good, in two writes. The first records
     where the delete moves the page's file to check it, for a page Cowork
     made in a project's own Library folder (``mark_the_move``), so a file
@@ -2067,17 +2079,38 @@ def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
     file the delete can't remove or settle, such as one behind a link,
     refuses with ``page_file_unwritable`` and leaves the page archived with
     its rows, and with any marker, which the sidecar's next start, a
-    Restore or the next delete settles."""
-    from cowork.factory.library_purge import delete_archived_page, mark_the_move
+    Restore or the next delete settles.
+
+    ``keep_file`` is what the window's Delete dialog said about the page's
+    file (``PageListItem.delete_keeps_file``), so the delete does what it
+    said or refuses. With it, the file stays wherever the page lives, and
+    the delete moves nothing. Without it, a file the delete keeps anyway,
+    as one the person changed after the list was read, refuses with
+    ``page_file_kept``: the second write rolls back, so the page stays
+    archived with every version and its file stays as it is, and a third
+    write clears the marker the first one wrote, whose move was undone."""
+    from cowork.factory.library_purge import (
+        PageFileKept,
+        clear_own_marker_in_transaction,
+        delete_archived_page,
+        mark_the_move,
+    )
     from cowork.factory.library_watcher import refresh_watch_targets
 
+    marked = None
     try:
         with write_transaction(db_uri=db_uri) as session:
             _owned_archived_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
-            marked = mark_the_move(session=session, page_id=page_id)
+            if not keep_file:
+                marked = mark_the_move(session=session, page_id=page_id)
         with write_transaction(db_uri=db_uri) as session:
             _owned_archived_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
-            delete_archived_page(session=session, page_id=page_id, marked=marked)
+            delete_archived_page(session=session, page_id=page_id, keep_file=keep_file, marked=marked)
+    except PageFileKept:
+        if marked is not None:
+            with write_transaction(db_uri=db_uri) as session:
+                clear_own_marker_in_transaction(session=session, page_id=page_id, marked=marked)
+        raise LibraryError("page_file_kept") from None
     except (OSError, PageLocationError) as error:
         raise LibraryError("page_file_unwritable") from error
     refresh_watch_targets(db_uri=db_uri)

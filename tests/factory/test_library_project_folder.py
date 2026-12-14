@@ -992,10 +992,21 @@ def test_a_page_cowork_copied_into_the_projects_own_folder_keeps_its_head_after_
     assert (folder / path).read_bytes() == b"# v2\n"
 
 
+def _keeps_file(*, db_uri: str, page_id: str) -> bool:
+    """What the archived page's Delete dialog says about its file, as the window reads it from the list."""
+    pages = library.list_pages(db_uri=db_uri, owner_user_id=OWNER, include_trashed=True, include_reminded=True)
+    (page,) = (page for page in pages if page.page_id == page_id)
+    return page.delete_keeps_file
+
+
 def _delete_archived(*, db_uri: str) -> int:
-    """Delete each archived page for good, one at a time as the window's Delete
-    does (``library.delete_archived``), and count the pages that went. A
-    delete that answers ``page_file_unwritable`` leaves its page archived."""
+    """Delete each archived page for good, one at a time as the person does
+    through the window (``library.delete_archived``), and count the pages
+    that went. Each delete sends what the page's dialog said about its file
+    (``_keeps_file``). One that answers ``page_file_kept``, as after the
+    person changed the file since the list was read, is deleted again with
+    what the list says then, as the person does after the window says so.
+    One that answers ``page_file_unwritable`` leaves its page archived."""
     with read_transaction(db_uri=db_uri) as session:
         archived = session.exec(
             select(LibraryPageRow.page_id).where(col(LibraryPageRow.trashed_at).is_not(None))
@@ -1003,13 +1014,20 @@ def _delete_archived(*, db_uri: str) -> int:
         ).all()
     deleted = 0
     for page_id in archived:
-        try:
-            library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-        except LibraryError as error:
-            if error.code != "page_file_unwritable":
-                raise
-            continue
-        deleted += 1
+        for _ in range(2):
+            try:
+                library.delete_archived(
+                    db_uri=db_uri, owner_user_id=OWNER, page_id=page_id,
+                    keep_file=_keeps_file(db_uri=db_uri, page_id=page_id),
+                )
+            except LibraryError as error:
+                if error.code == "page_file_kept":
+                    continue
+                if error.code != "page_file_unwritable":
+                    raise
+                break
+            deleted += 1
+            break
     return deleted
 
 

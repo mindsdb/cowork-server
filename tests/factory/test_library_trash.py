@@ -70,7 +70,9 @@ def _trash(*, library_api, page_id, headers=WINDOW):
 
 
 def _delete(*, library_api, page_id, headers=WINDOW):
-    return library_api.post(f"{PAGES}/{page_id}/delete", headers=headers)
+    """Delete for good as the window does once its dialog said the page's file goes, which it says for every page
+    of the store's Library folder."""
+    return library_api.post(f"{PAGES}/{page_id}/delete", headers=headers, json={"keep_file": False})
 
 
 def _trashed_at(*, factory_home, page_id, at):

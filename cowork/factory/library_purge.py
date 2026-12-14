@@ -703,6 +703,57 @@ def _archived(*, page: LibraryPageRow | None) -> bool:
     return page is not None and page.trashed_at is not None
 
 
+class PageFileKept(Exception):
+    """A delete told to remove the page's file found a file it keeps, as one
+    the person changed since the window's list read it: the caller's write
+    rolls back, so nothing of the page goes."""
+
+
+def clear_own_marker_in_transaction(*, session: Session, page_id: str, marked: SetAsideMarker) -> None:
+    """Clear the page's marker, in the caller's write, while it is still
+    ``marked``, the one a delete's own mark wrote, once that delete's write
+    rolled back on ``PageFileKept``: its move was undone, since the moved
+    file went back under a visible name, so no file sits under the hidden
+    name. Any other marker stays for its own settle."""
+    page = session.get(LibraryPageRow, page_id)
+    try:
+        own = page is not None and _marker(page) == marked
+    except PageLocationError:
+        own = False
+    if own:
+        _clear_marker(page)
+        session.add(page)
+
+
+def delete_keeps_file(*, session: Session, page: LibraryPageRow) -> bool:
+    """Whether Delete for good, with nothing changed meanwhile, leaves a file
+    at the archived page's path, which the window's Delete dialog says: a
+    page listed from a project's own Library folder (``file_origin``
+    ``folder``), a page no Library folder places, and a page Cowork made in
+    a project's own Library folder whose file holds none of the page's
+    stored versions, as after the person edited it while the page was
+    archived, or isn't a regular file, read as the delete reads it
+    (``_holds_a_stored_version``). False for a page in the store's Library
+    folder, a file that isn't there or can't be read, and a listed page."""
+    if page.trashed_at is None:
+        return False
+    if page.file_origin == "folder":
+        return True
+    try:
+        location = _location(session=session, page=page)
+    except PageLocationError:
+        return True
+    if not location.folder.picked:
+        return False
+    stored = _stored_versions(session=session, page_id=page.page_id)
+    try:
+        with _page_folder(folder=location.folder, create=False) as folder:
+            return not _holds_a_stored_version(folder=folder, name=location.name, stored=stored)
+    except OSError:
+        # Not there, or not readable: nothing stays, or the delete refuses with ``page_file_unwritable``.
+        return False
+
+
 def mark_the_move(*, session: Session, page_id: str) -> SetAsideMarker | None:
     """In a write of its own, before the delete's write
     (``delete_archived_page``): record in the row of an archived page where
@@ -742,12 +793,22 @@ def mark_the_move(*, session: Session, page_id: str) -> SetAsideMarker | None:
     return _marker(page)
 
 
-def delete_archived_page(*, session: Session, page_id: str, marked: SetAsideMarker | None = None) -> bool:
+def delete_archived_page(
+    *, session: Session, page_id: str, keep_file: bool, marked: SetAsideMarker | None = None,
+) -> bool:
     """Delete one archived page for good under the writer lock: its file
     first, then its versions, its row and each of its blobs that no other
     version names. A crash before the commit leaves the page archived with
     its file gone, and the next delete finishes it. A listed page stays.
     Returns whether the page was deleted.
+
+    ``keep_file`` is what the window's Delete dialog said about the file
+    (``delete_keeps_file``). With it, nothing removes the page's file, nor a
+    file an earlier delete left aside, which goes back under a visible name
+    (``_settle_marked_file``). Without it, a file the delete keeps anyway,
+    as one the person changed since the list read it, a listed page's or
+    one no Library folder places, raises ``PageFileKept``, so the caller's
+    write rolls back and the dialog's word holds either way.
 
     A page whose marker records a file an earlier delete left aside has that
     file settled first, wherever the page's file lives now
@@ -799,25 +860,24 @@ def delete_archived_page(*, session: Session, page_id: str, marked: SetAsideMark
     if marker is not None:
         _settle_marked_file(
             marker=marker, name=_page_name(page), stored=digests if in_its_folder else None, page_id=page_id,
-            delete=True, walk=marker != marked,
+            delete=not keep_file, walk=marker != marked,
         )
     if location is None:
+        if not keep_file:
+            raise PageFileKept
         logger.warning(
             "Deleting a Library page whose file no Library folder holds, so its file stays",
             extra={"event": "factory_library_delete_unplaced", "page_id": page_id},
         )
     else:
-        checked = location.folder.picked and not listed
+        checked = location.folder.picked and not listed and not keep_file
         kept = _remove_page_file(
-            location=location, page_id=page_id, keep_file=listed, stored=digests if checked else None,
+            location=location, page_id=page_id, keep_file=listed or keep_file, stored=digests if checked else None,
             aside=marker.name if marker is not None and in_its_folder else None,
         )
-        if checked and kept:
-            logger.info(
-                "Deleted a Library page Cowork made in a project's own Library folder and kept its file, "
-                "which holds no version of the page",
-                extra={"event": "factory_library_delete_kept_file", "page_id": page_id},
-            )
+        if kept and not keep_file:
+            raise PageFileKept
+        if kept and location.folder.picked:
             unlisted = True
     if unlisted:
         record_unlisted_file_in_transaction(session=session, page=page, at=datetime.now(UTC))

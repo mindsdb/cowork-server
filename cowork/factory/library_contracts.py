@@ -345,6 +345,13 @@ class PageListItem(LibraryPage):
     #: The list and detail distinguish an absent file from a refused link.
     file_missing: bool = False
     file_link: bool = False
+    #: For an archived page: whether Delete for good leaves a file at its
+    #: path, so the Delete dialog says the file stays. True for a page listed
+    #: from a project's own Library folder, a page no Library folder places,
+    #: and a page Cowork made there whose file holds none of its versions, as
+    #: after an edit while it was archived. The window sends it back as the
+    #: delete's ``keep_file``. False for a listed page.
+    delete_keeps_file: bool = False
 
 
 class LibraryAttachment(BaseModel):
