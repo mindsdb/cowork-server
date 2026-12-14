@@ -80,9 +80,11 @@ def _conversation(org_id: str, project_path: Path, owner: str) -> UUID:
 
 
 def _owned(org_id: str, project_path: Path, conversation_id: UUID | None, slug: str) -> None:
-    """Alice as the owner of the shared root's `slug`, whom the PUT and the
-    DELETE require there. A legacy root has no owner rows."""
+    """The shared root's folder `slug` on disk, owned by Alice, as her turn
+    leaves it: the PUT and the DELETE change it only for its owner. A legacy
+    root has no owner rows."""
     if conversation_id is None:
+        (project_path / ".anton" / "artifacts" / slug).mkdir(parents=True, exist_ok=True)
         _record_artifact_owner(org_id, project_path, ALICE, slug)
 
 

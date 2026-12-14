@@ -216,7 +216,7 @@ CAROL = "44444444-4444-4444-8444-444444444444"
 
 def _write_artifact(base: Path, slug: str) -> None:
     folder = base / slug
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     (folder / "index.html").write_text("<html></html>")
     (folder / "metadata.json").write_text(
         '{"slug": "%s", "name": "%s", "type": "html-app"}' % (slug, slug)

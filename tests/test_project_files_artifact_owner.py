@@ -5,6 +5,7 @@ is every entry of the root that is no artifact folder.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -125,6 +126,35 @@ def test_another_members_artifact_is_refused_even_beside_ones_own(client, org): 
     assert own.status_code == 200, own.text
     assert (other.status_code, other.json()) == (403, OWNER_ONLY)
     assert (path / ".anton" / "artifacts" / "alices" / "index.html").read_text() == PAGE
+
+
+def test_a_long_slug_is_checked_under_its_hashed_owner_key(client, org):  # noqa: F811
+    """A slug too long for the attribution key is stored under its hash, and
+    the check reads the same key."""
+    slug = "s" * 230
+    path = _artifact(client, org, ALICE, slug)
+
+    own = _put(client, org, ALICE, path, f".anton/artifacts/{slug}/index.html")
+    other = _put(client, org, BOB, path, f".anton/artifacts/{slug}/index.html")
+
+    assert own.status_code == 200, own.text
+    assert (other.status_code, other.json()) == (403, OWNER_ONLY)
+
+
+def test_a_folder_missing_on_disk_is_refused_without_logging_the_requests_name(
+    client, org, owned_logger  # noqa: F811
+):
+    """The owner log names only folders read from disk, never text a request
+    sent."""
+    from cowork.services import artifact_ownership
+
+    path = _project(client, org)
+    logged = owned_logger(artifact_ownership.logger.name, level=logging.WARNING)
+
+    response = _put(client, org, BOB, path, ".anton/artifacts/x%0Dforged line/metadata.json")
+
+    assert (response.status_code, response.json()) == (403, OWNER_UNKNOWN)
+    assert logged.output() == ""
 
 
 @pytest.mark.parametrize(
