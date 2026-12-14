@@ -494,13 +494,20 @@ def walk_library_folder(*, folder: Path) -> FolderWalk:
     managed folder (``COWORK_MANAGED_DIR``) wherever it meets it, as its
     volume tells it apart (``_managed_folder_id``), every file whose name
     doesn't end with ``.md`` in any case, and every path
-    ``folder_page_location`` refuses. A Save refuses a folder that holds the
-    managed folder, and the walk keeps out one named there after the Save,
-    so the operator's rules and skills never list as pages. It counts each
-    Markdown file it doesn't skip as a link or a hidden name, those under a
-    name a page can't hold included, and stops once it has counted
-    ``LIBRARY_FOLDER_FILE_LIMIT`` + 1 or visited more than
-    ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries (``FolderWalk.over_limit``).
+    ``folder_page_location`` refuses. A Save refuses a folder that is, sits
+    inside or holds the managed folder, but ``COWORK_MANAGED_DIR`` can name a
+    folder inside a saved one later. From then on the walk keeps that folder
+    out, so a listing after it is named never adds its files as pages. A page
+    that a listing made from a file there before stays a ``source`` page.
+    When ``COWORK_MANAGED_DIR`` later names ``folder`` itself or a folder
+    that holds it, the walk starts in the managed folder and meets none to
+    keep out, so the operator's files there list as pages too. No agent can
+    write a page that a listing made (``write_page`` refuses it with
+    ``not_your_page``). The walk counts each Markdown file it doesn't skip
+    as a link or a hidden name, those under a name a page can't hold
+    included, and stops once it has counted ``LIBRARY_FOLDER_FILE_LIMIT`` + 1
+    or visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries
+    (``FolderWalk.over_limit``).
 
     Raises ``LibraryFolderError`` ``library_folder_not_found`` when the
     folder isn't there or isn't a folder, ``library_folder_link`` when it is

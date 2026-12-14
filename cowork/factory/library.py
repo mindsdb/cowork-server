@@ -2326,13 +2326,14 @@ def _copy_modified_ns(
     """The modification time a copy gives a page's file in a new Library
     folder, so that the copy reads as no newer than what it holds: the time
     of the page's file in the store when that file held the head with a
-    stable time, else the time the head was saved. A resume preview orders
-    an ``external`` head by its file's time, which it trusts only up to the
-    head's own (``session_resume._note``). An ``external`` head's own time
-    is when Cowork kept the edit, not when the edit was made, so for one
-    that no store file holds, None: the copy keeps the time of its write,
-    later than the head's, and the preview leaves the edit unordered, as it
-    did before the Save."""
+    stable time, else, for a head a session or the person wrote, the time
+    the head was saved. A resume preview orders an ``external`` head by its
+    file's time, which it trusts only up to the head's own
+    (``session_resume._note``). An ``external`` head's own time is when
+    Cowork kept the edit, not when the edit was made, so for one that no
+    store file holds with a stable time, None: the copy keeps the time of
+    its write, later than the head's, and the preview leaves the edit
+    unordered, as it did before the Save."""
     if store_file is not None and store_file.body == head and store_file.modified_ns is not None:
         return store_file.modified_ns
     version = session.get(PageVersionRow, (page.page_id, page.head_version))
