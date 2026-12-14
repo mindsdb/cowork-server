@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.173.0"},"io.modelcontextprotocol/clientCapabilities":{"experimental":{"codex/auth-change":{}},"extensions":{"codex/connection-lease":{},"openai/elicitation":{}},"elicitation":{"form":{},"url":{}}}}}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"experimental":{"codex/auth-change":{}},"extensions":{"codex/connection-lease":{},"openai/elicitation":{}},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.173.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"threadId":"01a23646-30dc-7333-95f2-6e3f4af31df8"},"name":"permission_request","arguments":{"session_id":"01a23646-30dc-7333-95f2-6e3f4af31df8","tool_name":"Bash","tool_input":{"command":"echo p3 >> probe-p3.txt","description":"probe test"}}}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":"MCP request cancelled by caller"}}
