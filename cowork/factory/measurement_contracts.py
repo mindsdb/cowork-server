@@ -27,6 +27,8 @@ TurnSource = Literal["hook", "engine", "anton", "agent_view"]
 
 #: Who made a request: the session itself, one of its subagents, or a workflow.
 Maker = Literal["session", "subagent", "workflow"]
+ProxyMiss = Literal["served_unknown", "not_proxied"]
+ClaudeProxyOutcome = Literal["served", "error"] | ProxyMiss
 
 #: What a request was for: the main conversation, a subagent, a compaction, or anything else.
 QuerySource = Literal["main", "subagent", "compaction", "other"]
@@ -138,7 +140,7 @@ class RequestRecord(_RequestFields):
     working_seconds: Duration
     usd_list: Count | None
     price_source: Literal["vendor_estimate", "mindshub_catalog", "provider_page", "unpriced"]
-    unpriced_reason: Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown"] | None = None
+    unpriced_reason: Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown"] | ProxyMiss | None = None
 
 
 class RequestInput(_RequestFields):
@@ -147,6 +149,8 @@ class RequestInput(_RequestFields):
     conversation_index: PositiveIndex | None = None
     route: Literal["mindshub", "claude_own_sign_in"]
     cost_usd: Annotated[Decimal, Field(ge=0, le=Decimal("9223372036854.775807"), allow_inf_nan=False)] | None = None
+    # Only the hosted Claude receiver supplies this evidence. It survives deferred settlement.
+    claude_proxy: ClaudeProxyOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
     source_event_id: str | None = None
     prompt_id: str | None = None
 
@@ -165,10 +169,11 @@ class RequestInput(_RequestFields):
         return PricingRequest(
             route=self.route, model=self.model, requested_model=self.requested_model, tokens=self.tokens,
             cost_usd=self.cost_usd, speed=self.speed, effort=self.effort, search_calls=self.search_calls,
+            claude_proxy=self.claude_proxy,
         )
 
     def settled(self, *, working_seconds: float, price: RequestPrice) -> RequestRecord:
-        fields = self.model_dump(exclude={"route", "cost_usd", "source_event_id", "prompt_id"})
+        fields = self.model_dump(exclude={"route", "cost_usd", "source_event_id", "prompt_id", "claude_proxy"})
         return RequestRecord(**fields, working_seconds=working_seconds, **price.model_dump())
 
 

@@ -6,9 +6,8 @@ in that session and their list-price estimate. This module reads every id an
 agent used, sums the answers and stores the sum on the agent's run rollup
 (``usd_mindshub_total``, ``mindshub_unpriced_requests``, ``mindshub_truncated``).
 
-The read goes where the engine's calls went: the settings' ``minds_url``, with
-the same MindsHub key the engine's inference proxy sends. A redirect is never
-followed, so the key never reaches a host the engine doesn't already call.
+The worker uses the inference origin and credential for the paying harness. A redirect is never
+followed, so the key never reaches a host the harness does not already call.
 
 A 404 means MindsHub holds no request of the caller's in that session. Any other
 failure means the figure could not be read, and nothing is written, so an
@@ -192,7 +191,23 @@ def mindshub_total_missing(*, session: Session, session_id: str) -> bool:
     return stored is not None and stored.mindshub_unpriced_requests is None
 
 
-def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTotal) -> StoreOutcome:
+def clear_incomplete_mindshub_total(*, session: Session, session_id: str) -> None:
+    updated = session.execute(sa.update(tables.runs).where(
+        tables.runs.c.session_id == session_id, tables.runs.c.mindshub_unpriced_requests.is_not(None),
+    ).values(usd_mindshub_total=None, mindshub_unpriced_requests=None, mindshub_truncated=False))
+    if updated.rowcount:
+        save_cost_line(session=session, work_item_id=measurement_work_item_id(session=session, session_id=session_id))
+
+
+def keep_previous_total(usd_micros: int | None, unpriced_requests: int | None, total: MindshubTotal) -> bool:
+    return usd_micros is not None and (
+        total.usd_micros is None or (total.usd_micros < usd_micros
+                                     and (total.unpriced_requests > (unpriced_requests or 0) or total.truncated))
+    )
+
+
+def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTotal,
+                         from_payer_subtotals: bool = False) -> StoreOutcome:
     """Overwrite the run rollup's MindsHub figures with a newer read.
 
     A read never lowers a priced total while it counts more unpriced requests
@@ -201,7 +216,8 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
     requests while it can't price yet or while its price lookup fails, and a
     truncated answer sums only part of the session, so the stored figure is
     the better one. ``cowork.factory.mindshub_reads._settle`` reads a kept
-    answer again.
+    answer again. For an aggregate of separately metered payers, each subtotal
+    already applied this check against its own former figures.
     """
     stored = _stored_figures(session=session, session_id=session_id)
     if stored is None:
@@ -210,10 +226,8 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
         total.usd_micros, total.unpriced_requests, total.truncated,
     ):
         return "unchanged"
-    if stored.usd_mindshub_total is not None and (
-        total.usd_micros is None
-        or (total.usd_micros < stored.usd_mindshub_total
-            and (total.unpriced_requests > (stored.mindshub_unpriced_requests or 0) or total.truncated))
+    if not from_payer_subtotals and keep_previous_total(
+        stored.usd_mindshub_total, stored.mindshub_unpriced_requests, total,
     ):
         return "kept"
     session.execute(
@@ -248,14 +262,14 @@ def read_mindshub_total(*, minds_url: str, langfuse_ids: Sequence[str], api_key:
 
 
 @dataclass(frozen=True)
-class EngineInferenceCredential:
-    """The host and key the engine's inference proxy sends its MindsHub calls with."""
+class InferenceCredential:
+    """The host and billing credential used for a harness’s MindsHub calls."""
 
     minds_url: str
     api_key: str = field(repr=False)
 
 
-def engine_inference_credential() -> EngineInferenceCredential | None:
+def engine_inference_credential() -> InferenceCredential | None:
     """The read's host and key, or None while ``inference_api_key_str`` gives no MindsHub key.
 
     On a desktop that holds a MindsHub credential, the key is the mounted
@@ -269,4 +283,4 @@ def engine_inference_credential() -> EngineInferenceCredential | None:
 
     settings = get_user_settings()
     api_key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
-    return EngineInferenceCredential(minds_url=settings.minds_url, api_key=api_key) if api_key else None
+    return InferenceCredential(minds_url=settings.minds_url, api_key=api_key) if api_key else None
