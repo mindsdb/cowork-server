@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import partial
 from io import StringIO
 from itertools import islice
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -210,10 +210,19 @@ class ToolRefusal(Exception):
 
 
 def _caller(capability: CapabilityRecord, request: QuestionRequest | None = None) -> Caller:
+    """The MCP caller: the session the request's ``mcp`` token was minted for."""
     scope = capability.scope
     if scope is None:
         raise ToolRefusal("unknown_session")
-    row = active_launch(db_uri=scope.db_uri, session_id=capability.session_id)
+    return caller_for(session_id=capability.session_id, scope=scope, request=request)
+
+
+def caller_for(*, session_id: str, scope: SessionScope, request: QuestionRequest | None = None) -> Caller:
+    """The caller ``session_id``, while ``scope`` still describes its active launch.
+
+    Every path to a tool checks its caller here: an MCP token's session, and an
+    Anton agent's chat (``cowork.factory.anton_bridge``)."""
+    row = active_launch(db_uri=scope.db_uri, session_id=session_id)
     if row is None or row.seq != scope.launch_seq or (row.user_id, row.project_id, row.work_item_id, row.harness) != (
         scope.user_id, scope.project_id, scope.work_item_id, scope.harness,
     ):
@@ -221,7 +230,7 @@ def _caller(capability: CapabilityRecord, request: QuestionRequest | None = None
     launch = SessionLaunchingData.model_validate(row.data)
     if (launch.flow_agent, launch.launch_mode) != (scope.flow_agent, scope.launch_mode):
         raise ToolRefusal("unknown_session")
-    return Caller(capability.session_id, scope, launch, request)
+    return Caller(session_id, scope, launch, request)
 
 
 def _caller_name(caller: Caller) -> str:
@@ -501,19 +510,17 @@ class Tool[Args: BaseModel]:
             "annotations": dict(self.annotations),
         }
 
-    def _validated(
-        self, capability: CapabilityRecord, arguments: dict, request: QuestionRequest | None = None,
-    ) -> tuple[Caller, Args]:
-        caller = _caller(capability, request)
-        if not self.allows(caller.scope):
+    def _validated(self, caller: Callable[[], Caller], arguments: dict) -> tuple[Caller, Args]:
+        resolved = caller()
+        if not self.allows(resolved.scope):
             raise ToolRefusal("wrong_agent")
         try:
-            return caller, self.input_model.model_validate(arguments)
+            return resolved, self.input_model.model_validate(arguments)
         except ValidationError:
             raise ToolRefusal("invalid_argument") from None
 
-    def _run(self, capability: CapabilityRecord, arguments: dict) -> dict:
-        result = self.handler(*self._validated(capability, arguments))
+    def _run(self, caller: Callable[[], Caller], arguments: dict) -> dict:
+        result = self.handler(*self._validated(caller, arguments))
         if isinstance(result, ToolResult):
             return result.model_dump(mode="json")
         assert isinstance(result, dict)
@@ -522,21 +529,37 @@ class Tool[Args: BaseModel]:
     async def respond(
         self, *, capability: CapabilityRecord, arguments: dict, request: QuestionRequest | None = None,
     ) -> dict:
-        """Answer one call with the tool's result, or a refusal the agent reads."""
+        """Answer one MCP call with the tool's result, or a refusal the agent reads."""
+        return (await self.answer(caller=partial(_caller, capability, request), arguments=arguments)).mcp()
+
+    async def answer(self, *, caller: Callable[[], Caller], arguments: dict) -> "ToolAnswer":
+        """Answer one call as ``caller``, which resolves and checks the calling session on a worker thread
+        (``_caller`` for an MCP token, ``cowork.factory.anton_bridge`` for an Anton agent's chat)."""
         try:
             if inspect.iscoroutinefunction(self.handler):
-                caller, args = await asyncio.to_thread(self._validated, capability, arguments, request)
-                payload = await self.handler(caller, args)
+                resolved, args = await asyncio.to_thread(self._validated, caller, arguments)
+                payload = await self.handler(resolved, args)
             else:
-                payload = await asyncio.to_thread(self._run, capability, arguments)
+                payload = await asyncio.to_thread(self._run, caller, arguments)
         except HandoffError as refusal:
-            return {"content": [{"type": "text", "text": refusal.agent_text()}], "isError": True}
+            return ToolAnswer(text=refusal.agent_text(), is_error=True)
         except (ToolRefusal, QuestionError, RuleRefusal) as refusal:
-            return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
+            return ToolAnswer(text=str(refusal), is_error=True)
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
-            return {"content": [{"type": "text", "text": text}], "isError": True}
-        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=self.ensure_ascii)}], "isError": False}
+            return ToolAnswer(text=text, is_error=True)
+        return ToolAnswer(text=json.dumps(payload, ensure_ascii=self.ensure_ascii), is_error=False)
+
+
+class ToolAnswer(NamedTuple):
+    """One call's answer: the text the agent reads, and whether it is a refusal or an error."""
+
+    text: str
+    is_error: bool
+
+    def mcp(self) -> dict:
+        """The answer as an MCP ``tools/call`` result."""
+        return {"content": [{"type": "text", "text": self.text}], "isError": self.is_error}
 
 
 #: Mail writes only Cowork's own rows. The reads that change nothing also say so.

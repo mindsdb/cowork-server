@@ -51,7 +51,7 @@ from cowork.factory.anton_event_map import (
 )
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.event_stream import append_event, append_in_transaction
-from cowork.factory.events import SessionLaunchingData, TurnStartedData
+from cowork.factory.events import FlowAgent, LaunchMode, SessionLaunchingData, TurnStartedData
 from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow
 from cowork.factory.notifier import notifier_for
@@ -81,6 +81,9 @@ class AntonLaunch(BaseModel):
     scope: AntonScope
     launch_seq: int
     model: str | None
+    #: The agent the launch runs, such as ``start_work`` or ``coordinator``.
+    flow_agent: FlowAgent
+    launch_mode: LaunchMode | None
 
 
 def read_anton_launch(*, db: Session, session_id: str) -> AntonLaunch | None:
@@ -94,10 +97,11 @@ def read_anton_launch(*, db: Session, session_id: str) -> AntonLaunch | None:
     owner = ("anton", launch.user_id, launch.project_id)
     if record is None or (record.agent, record.user_id, record.project_id) != owner:
         return None
+    data = SessionLaunchingData.model_validate(launch.data)
     return AntonLaunch(
         scope=AntonScope(user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
                          session_id=session_id),
-        launch_seq=launch.seq, model=SessionLaunchingData.model_validate(launch.data).model,
+        launch_seq=launch.seq, model=data.model, flow_agent=data.flow_agent, launch_mode=data.launch_mode,
     )
 
 
@@ -660,6 +664,11 @@ def sweep_interrupted_anton_agents(*, db_uri: str) -> None:
 
 
 _registered: AntonEvents | None = None
+
+
+def registered_anton_store() -> str | None:
+    """The active Factory store, or None in an ordinary Cowork deployment."""
+    return _registered.db_uri if _registered is not None else None
 
 
 def register_anton_hooks(*, db_uri: str, drain_seconds: float) -> AntonEvents:

@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from anton.core.browser.config import BrowserConfig
     from anton.core.session import ChatSession
 
+    from cowork.capability_tokens import SessionScope
     from cowork.schemas.artifact_card import ArtifactCard
     from cowork.services.conversations import ReplayHistory
 
@@ -965,6 +966,18 @@ def _live_apps_rule(apps: TurnLiveApps | None) -> str:
             f"message: {app.stop_text}. Tell them once, and offer to relaunch it. "
         )
     return rule
+
+
+async def _factory_agent_scope(conversation_id: str) -> "SessionScope | None":
+    """The scope of the Factory Anton agent whose chat is ``conversation_id``, or
+    None for any other chat and in a deployment with no Factory store."""
+    from cowork.factory.anton_bridge import agent_scope
+    from cowork.factory.anton_events import registered_anton_store
+
+    db_uri = registered_anton_store()
+    if db_uri is None:
+        return None
+    return await asyncio.to_thread(agent_scope, db_uri=db_uri, session_id=conversation_id)
 
 
 async def _turn_zdr_state(user) -> ZdrState:
@@ -1870,6 +1883,8 @@ class AntonHarness:
         # Console and pops a webbrowser, both of which die in the FastAPI
         # process. The wrapper exposes the same schema to the LLM but
         # routes through a server-aware handler.
+        from cowork.factory.anton_bridge import agent_prompt, agent_tools
+
         from .tools import (
             build_cowork_connect_datasource_tool,
             build_cowork_publish_tool,
@@ -1973,6 +1988,10 @@ class AntonHarness:
         )
         if scheduled and not interactive and disabled_connections:
             schedule_tools.append(build_blocked_connector_tool(disabled_connections))
+        # A Factory Anton agent's chat gets Cowork's Factory tools and the
+        # Library line (cowork.factory.anton_bridge); every other chat, and a
+        # turn the agent's records don't follow, gets neither.
+        factory_scope = await _factory_agent_scope(str(conversation.id)) if interactive else None
 
         _apply_user_credentials(anton_settings, user)
 
@@ -2491,6 +2510,7 @@ class AntonHarness:
                         + _MESSAGE_TIME_CONTEXT
                         + f"{project_context}"
                         + f"{output_context}"
+                        + agent_prompt(factory_scope)
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
                     ),
@@ -2570,6 +2590,7 @@ class AntonHarness:
                     # UPDATE_FORM_TOOL,
                     *([RECALL_HISTORY_TOOL] if RECALL_HISTORY_TOOL else []),
                     *schedule_tools,
+                    *agent_tools(scope=factory_scope, session_id=str(conversation.id)),
                     *mcp_tool_defs,
                 ],
                 # Same gate as the discovery call above, not a second one:
