@@ -514,7 +514,7 @@ def test_a_folder_that_cannot_sync_is_logged_and_the_page_still_goes(
     with caplog.at_level(logging.WARNING):
         assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
     warning, = _delete_warnings(caplog=caplog)
-    assert (warning.event, warning.page_id) == ("factory_library_purge_sync", clock_test)
+    assert (warning.event, warning.page_id) == ("factory_library_delete_sync", clock_test)
     assert not path.exists()
     assert clock_test not in _page_ids(factory_home=factory_home)
 

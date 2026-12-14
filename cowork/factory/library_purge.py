@@ -28,16 +28,16 @@ def _unlink_unless_gone(*, folder: PinnedDir, name: str) -> None:
 
 
 def _sync_folder(*, folder: PinnedDir, page_id: str) -> None:
-    """Make the unlinks durable before the purge commits, so a host crash
+    """Make the unlinks durable before the delete commits, so a host crash
     can't bring the file back once its page is gone."""
     try:
         dir_fsync(folder)
     except OSError as error:
         # A volume that can't sync a folder only loses the unlinks' durability.
-        # Raising here would keep the page in the Trash for good.
+        # Raising here would leave the page archived, though its file is gone.
         logger.warning(
-            "Could not sync a Library folder after a purge",
-            extra={"event": "factory_library_purge_sync", "page_id": page_id, "error_class": type(error).__name__},
+            "Could not sync a Library folder after a delete",
+            extra={"event": "factory_library_delete_sync", "page_id": page_id, "error_class": type(error).__name__},
         )
 
 
@@ -47,8 +47,9 @@ def _remove_page_file(*, directory: Path, page: LibraryPageRow) -> None:
     folder, so the unlinks are durable before the rows go.
 
     Only ENOENT reads as already gone, for a name or for a folder on the way.
-    Any other error raises, so the page stays in the Trash for the next
-    purge: a link on the way to the file is refused, not read as gone.
+    Any other error raises, so the delete answers ``page_file_unwritable``
+    and the page stays archived: a link on the way to the file is refused,
+    not read as gone.
     """
     file = _page_file(page=page)
     copy = _leftover_copy(name=file.name)
@@ -58,7 +59,7 @@ def _remove_page_file(*, directory: Path, page: LibraryPageRow) -> None:
                 copies = [entry.name for entry in entries if copy.fullmatch(entry.name)]
             for name in (file.name, *copies):
                 _unlink_unless_gone(folder=folder, name=name)
-            # A file already gone may be an earlier purge's unlink that wasn't durable yet.
+            # A file already gone may be an earlier delete's unlink that wasn't durable yet.
             _sync_folder(folder=folder, page_id=page.page_id)
     except FileNotFoundError:
         # A folder on the way isn't there, so nothing of the page is left in it.
