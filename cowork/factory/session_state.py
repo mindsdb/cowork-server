@@ -57,7 +57,7 @@ LineCode = Literal[
     "stop_pending_ask", "stop_pending_limit", "stopped_then_sent", "stop_codex_unconfirmed",
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
     "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
-    "chat_deleted", "turn_cut", "model_request_failed", "ended_by_user",
+    "chat_deleted", "turn_cut", "model_request_failed", "ended_by_user", "interrupted_step", "transcript_missing",
     # A Stop's wrap-up: the agent writes its resume card, then stops (cowork.factory.session_wrap_up). Mirrored in
     # LINE_CODES in cowork's src/renderer/cowork/factory/inbox/inboxModel.ts, and each one that starts with "stop"
     # in the stop.lines of its factory.json catalogs.
@@ -269,6 +269,14 @@ class SessionProjection(SessionRow):
     last_stop_sent_at: AwareDatetime | None = None
     #: An interrupted session restored by the launcher opens without a new turn.
     restoring: bool = False
+    #: The restore found an open turn. Its first hook proves readiness, but only another turn consumes the offer.
+    interrupted_step_at: AwareDatetime | None = None
+    #: A user confirmed Resume for a particular prompt after this event. Its delivered turn consumes the receipt.
+    resume_after_seq: int | None = None
+    resume_confirmed_at: AwareDatetime | None = None
+    resume_input_digest: str | None = None
+    #: A user-supplied start line and exact target reviewed for a continuation without a saved note.
+    continuation_line_digest: str | None = None
     #: The usage limit a relaunch's first start shows again: the agent was at
     #: its limit when its process ended, and the limit had not reset by the relaunch.
     restoring_limit: LineArguments | None = None
@@ -363,6 +371,17 @@ class SessionProjection(SessionRow):
         the same index (``claude_agent_view._current_turn``), so desktop main's Stop sends its key."""
         return self.turn_index if self.turn_index is not None else self.deleted_turn_index
 
+    @property
+    def interrupted_on_restore(self) -> bool:
+        """A restore must keep an offer for work cut by quit or crash until the user's next turn."""
+        if self.interrupted_step_at is not None or self.state == "interrupted":
+            return True
+        # A usage limit already suspended the turn before the process closed.
+        return self.state != "limit_reached" and (
+            self.deleted_turn_index is not None
+            or (self.state in _TURN_STATES and self.turn_index is not None and not self.idle_under_ask)
+        )
+
     def in_a_deleted_turn(self, *, launch_seq: int) -> bool:
         """Whether the agent may still run the turn whose start a records delete removed from the open launch
         ``launch_seq``, with no turn started since (``without_deleted_turns``): the row was in that turn at the
@@ -404,6 +423,11 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
     resumed = previous is not None and not stopped and not fresh and launch.relaunch is not None
+    interrupted_step_at = None
+    if previous is not None and launch.relaunch in {"restore", "resume"} and not fresh:
+        interrupted_step_at = previous.interrupted_step_at
+        if launch.relaunch == "restore" and previous.interrupted_on_restore:
+            interrupted_step_at = interrupted_step_at or (previous.state_since if previous.state == "interrupted" else event.at)
     # The new process waits on the same usage limit until its reset, so the
     # relaunch keeps the limit and its reset time unless that time has passed.
     limit = previous.line_args if resumed and previous is not None and previous.state == "limit_reached" else None
@@ -418,7 +442,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         flow_agent=launch.flow_agent,
         harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
         state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
-        line_code="stopped" if stopped else "starting", action_code="resume" if stopped else None,
+        line_code=previous.line_code if stopped else "starting", action_code="resume" if stopped else None,
         watch_level="none" if event.harness in HOSTED_HARNESSES else "full",
         conversation_count=previous.conversation_count if previous else 0,
         harness_session_id=previous.harness_session_id if previous else None,
@@ -431,6 +455,10 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
         conversation_had_turn=previous.conversation_had_turn if previous else False,
         restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
+        interrupted_step_at=interrupted_step_at,
+        resume_after_seq=previous.resume_after_seq if previous and launch.relaunch == "resume" and not fresh else None,
+        resume_confirmed_at=previous.resume_confirmed_at if previous and launch.relaunch == "resume" and not fresh else None,
+        resume_input_digest=previous.resume_input_digest if previous and launch.relaunch == "resume" and not fresh else None,
         restoring_limit=LineArguments(until=limit.until) if limit is not None else None,
         # A relaunch reuses the task folder, so the removal still waits for an end.
         engine_files_pending=previous.engine_files_pending if previous else False,
@@ -451,7 +479,8 @@ def without_deleted_turns(row: SessionProjection, *, at: datetime) -> SessionPro
     start is gone. The agent's next tool use or turn makes it Working again.
     """
     deleted = row.stop_turn_index if row.state in _TURN_STATES else row.deleted_turn_index
-    row = row.model_copy(update={"turn_index": None, "deleted_turn_index": deleted})
+    row = row.model_copy(update={"turn_index": None, "deleted_turn_index": deleted,
+                                 "resume_after_seq": None, "resume_input_digest": None, "resume_confirmed_at": None})
     if row.state == "working":
         return _transition(row, "idle", "idle", at)
     return row
@@ -645,6 +674,8 @@ def _session_started(row: SessionProjection, event: FactoryEventRow) -> SessionP
         row = row.model_copy(update={"restoring": False, "restoring_limit": None})
         if limit is not None:
             return _transition(row, "limit_reached", "limit_reached", event.at, args=limit)
+        if row.interrupted_step_at is not None:
+            return _transition(row, "interrupted", "interrupted_step", event.at, action="resume")
         return _transition(row, "idle", "idle", event.at)
     if row.state in _STARTING:
         return _transition(row, "working", "working", event.at)
@@ -786,7 +817,9 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
     row = current
     kind, source, data = event.kind, event.source, event.data
     if kind == "session.started" and source == "hook" and data.get("legacy_restore") is True:
-        row = row.model_copy(update={"awaiting_relaunch_start": True, "restoring": row.state == "interrupted"})
+        interrupted_at = (row.interrupted_step_at or row.state_since) if row.interrupted_on_restore else None
+        row = row.model_copy(update={"awaiting_relaunch_start": True, "restoring": row.state != "stopped",
+                                     "interrupted_step_at": interrupted_at})
     if row.relaunched and event.at < row.launched_at:
         return row
     claude = row.harness == "claude_code"
@@ -802,6 +835,9 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
             and row.harness_session_id != event.harness_session_id):
         return row
     reduced = _reduce_signal(row=row, event=event, claude=claude, harness_source=harness_source, fallback=fallback)
+    if (row.interrupted_step_at is not None and kind == "turn.started" and reduced.state == "working"
+            and source == harness_source and data.get("opened_by") in {"user", "resume"}):
+        reduced = reduced.model_copy(update={"interrupted_step_at": None})
     if reduced.records_deleted and kind == "turn.started" and data.get("opened_by") in {"user", "resume"}:
         reduced = reduced.model_copy(update={"records_deleted": False})
     if (claude and row.state == "stopped" and reduced.state == "working" and row.last_stop_sent_at
@@ -843,7 +879,11 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     hosted_process_result = row.harness in HOSTED_HARNESSES and source == "launcher" and (
         kind == "interrupted" or (kind == "failed" and data.get("reason") == "process_exit")
     )
-    if row.state == "done" and (row.line_code == "ended_by_user" or not hosted_process_result):
+    if (kind == "session.ended" and claude and source == "launcher" and data.get("reason") == "transcript_missing"
+            and row.state != "done"):
+        return _transition(row.model_copy(update={"blocking_asks": {}, "interrupted_step_at": None}),
+                           "done", "transcript_missing", event.at, action="resume")
+    if row.state == "done" and (row.line_code in {"ended_by_user", "transcript_missing"} or not hosted_process_result):
         return row
     if codex_tab and kind == "adapter.degraded" and source == "sidecar" and data.get("reason") == "sidecar_restarted":
         if row.watch_level == "telemetry":

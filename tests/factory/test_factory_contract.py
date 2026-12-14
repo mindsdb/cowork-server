@@ -747,7 +747,8 @@ def test_the_relaunch_routes_and_values():
 def test_the_relaunch_bodies():
     assert list(contract.RestorableTab.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
-        "state", "tab_open", "pid", "harness_session_id", "harness",
+        "state", "interrupted_step", "inspect_only", "claude_config_dir", "project_id", "launch_mode", "conversation_empty",
+        "tab_open", "pid", "harness_session_id", "harness",
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
@@ -762,7 +763,7 @@ def test_the_relaunch_bodies():
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
-        extra = ["launch_mode", "project_id"] if model is contract.ClaudeRelaunchAnswer else []
+        extra = ["launch_mode", "project_id", "claude_config_dir"] if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort

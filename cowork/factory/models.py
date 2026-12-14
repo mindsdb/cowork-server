@@ -369,6 +369,8 @@ class AskRow(FactoryModel, table=True):
     update_page_id: str | None = None
     #: ``GoPick`` as JSON; NULL until a go is recorded.
     go_pick: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: The prior session's launch whose reviewed resume note supplies this opening.
+    note_continuation: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     go_start_line: str | None = Field(default=None, sa_type=sa.Text)
     #: ``click`` or ``auto``.
     go_by: str | None = None
