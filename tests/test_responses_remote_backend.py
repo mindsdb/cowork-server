@@ -1913,6 +1913,24 @@ async def test_produce_remote_failure_without_reset_at_keeps_its_shape(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "code", "refreshed"), [
+    ("ZdrRestrictedError: no 'sonnet' under ZDR", "zdr_restricted", True),
+    ("ModelRestrictedError: restricted", "model_restricted", False),
+])
+async def test_a_remote_zdr_refusal_refreshes_the_saved_model_list(monkeypatch, error, code, refreshed):
+    # The next turn must not pick the refused model from a stale saved list.
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    frame, _ = await _remote_failure_frames(monkeypatch, {"error": error, "code": code, "message": "refused"})
+    assert frame["code"] == code
+    assert len(scheduled) == (1 if refreshed else 0)
+    if refreshed:
+        assert isinstance(scheduled[0], _FakeScope)
+
+
+@pytest.mark.asyncio
 async def test_produce_remote_mints_a_request_id_when_none_was_resolved_upstream(monkeypatch):
     # Most turns never go through the router gate that pre-mints a correlation
     # id (_router_binding) — turn_llm is usually None. The failure frame must
