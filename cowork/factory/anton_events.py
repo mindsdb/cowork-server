@@ -13,6 +13,10 @@ before its ``response.created`` is recorded as the agent's when its request
 picked Anton, and dropped otherwise. Each turn of the agent's starts with a
 model or effort change when its picks (``TurnContext.picks``) differ from the
 agent's own, so a send on another harness changes none of the agent's picks.
+A turn the sidecar started for a Stop's wrap-up (``cowork.factory.anton_wrap_up``)
+carries that attempt in its ``TurnContext``, and opens with ``opened_by``
+"wrap_up" while the attempt is still the row's wrap-up; every other turn is
+the start line's or the person's.
 
 The observer reads each frame the turn's buffer writes on the event loop and
 hands what Factory keeps to one FIFO writer thread, which writes it in the
@@ -38,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.common.logger import log_context
-from cowork.factory import events
+from cowork.factory import events, session_wrap_up
 from cowork.factory.anton_asks import OpenedQuestion, ask_user_tool_used, close_anton_ask, open_anton_ask, withdraw_asks
 from cowork.factory.anton_capture import (
     ASK_USER_TOOL, CAPTURED_FRAME_TYPES, GENERIC_TOOL_ROLE, TOOL_END_ROLES, AntonAskAnswered, AntonAskUser,
@@ -159,11 +163,14 @@ class _HeldCall:
 class _AntonTurn:
     """What the writer knows of one turn. Only the writer thread reads or changes it."""
 
-    def __init__(self, *, launch: AntonLaunch, run_id: str, picks: TurnPicks | None) -> None:
+    def __init__(self, *, launch: AntonLaunch, run_id: str, picks: TurnPicks | None,
+                 wrap_up_attempt_id: str | None = None) -> None:
         self.launch = launch
         self.run_id = run_id
         #: The model and effort the turn runs on (``TurnContext.picks``).
         self.picks = picks
+        #: The Stop wrap-up the sidecar started this turn for (``TurnContext.wrap_up_attempt_id``).
+        self.wrap_up_attempt_id = wrap_up_attempt_id
         self.turn_index: int | None = None
         self.turn_seq: int | None = None
         #: The name of each tool call whose input has started and not ended, by its tool_use_id.
@@ -215,8 +222,13 @@ class _AntonTurn:
         last_index = TurnStartedData.model_validate(last.data).turn_index if last is not None else 0
         row_index = projection.turn_index if projection is not None and projection.turn_index is not None else 0
         index = max(last_index, row_index) + 1
+        opened_by: events.TurnOpener = "start_line" if first_since_launch else "user"
+        # Only the sidecar's own start carries a wrap-up attempt, and the turn is the wrap-up's only while that
+        # attempt is still the row's wrap-up: one a Stop now replaced opens a turn of the person's.
+        if projection is not None and session_wrap_up.is_current(row=projection, attempt_id=self.wrap_up_attempt_id):
+            opened_by = "wrap_up"
         row = write.append(event=turn_started(scope=scope, run_id=self.run_id, at=at, turn_index=index,
-                                              opened_by="start_line" if first_since_launch else "user"))
+                                              opened_by=opened_by))
         if row is not None:
             self.turn_index, self.turn_seq = index, row.seq
 
@@ -491,7 +503,8 @@ class AntonTurnObserver:
     def __init__(self, *, adapter: "AntonEvents", context: TurnContext, launch: AntonLaunch) -> None:
         self._adapter = adapter
         self._conversation_id = context.conversation_id
-        self._turn = _AntonTurn(launch=launch, run_id=context.run_id, picks=context.picks)
+        self._turn = _AntonTurn(launch=launch, run_id=context.run_id, picks=context.picks,
+                                wrap_up_attempt_id=context.wrap_up_attempt_id)
         #: Whether the request picked Anton, which says whose a turn is that ends before its
         #: ``response.created``, and whose Cowork's direct answer is.
         self._picked_anton = context.harness == "anton"

@@ -35,6 +35,7 @@ import pytest
 import cowork.handlers.responses as responses_mod
 from cowork.handlers.response_routing import DELEGATED_AGENTIC, DIRECT_CONTEXT, RouteDecision
 from cowork.handlers.responses import ResponsesHandler
+from cowork.schemas.responses import ResponsesRequest
 from cowork.server import create_app
 from cowork.streaming import registry, sse_frame
 from cowork.streaming import sse as sse_module
@@ -652,6 +653,66 @@ async def test_a_streaming_send_is_observed(monkeypatch, observed):
     assert created["run_id"] == handle.run_id
     assert "response.completed" in recorder.event_types
     assert recorder.endings == ["completed"]
+
+
+async def test_the_sidecar_s_wrap_up_handler_marks_its_turn_and_sends_it_to_the_agent(monkeypatch, observed):
+    """A Factory Stop's wrap-up starts in the sidecar's own process (cowork.factory.anton_wrap_up): its attempt
+    reaches the turn's context, and the router never answers the text itself."""
+    harness = PausedHarness()
+    harness.release.set()
+    monkeypatch.setattr(responses_mod, "get_harness", lambda name: harness)
+    asked: list[dict] = []
+
+    async def decide(**kwargs):
+        asked.append(kwargs)
+        return RouteDecision(route=DIRECT_CONTEXT, reason="test")
+
+    monkeypatch.setattr(responses_mod, "decide_route", decide)
+    history_reads: list[tuple] = []
+    monkeypatch.setattr(ResponsesHandler, "_reads_always_on_rows", lambda *args, **kwargs: history_reads.append(args))
+    conversation_id = str(uuid4())
+    handler = ResponsesHandler(principal=None, interactive=True, wrap_up_attempt_id="attempt-1")
+    stream = await handler.handle(ResponsesRequest(
+        input="Write your resume card, then stop.", conversation=conversation_id, stream=True, harness="anton",
+    ))
+    await stream.aclose()
+    handle = registry.get(conversation_id)
+    assert handle is handler.last_run_handle
+    await _ended(handle=handle)
+
+    (recorder,) = observed
+    assert (recorder.context.wrap_up_attempt_id, recorder.context.interactive) == ("attempt-1", True)
+    assert handle.lifecycle.wrap_up_attempt_id == "attempt-1"
+    # Nor does it read the history the router would answer from.
+    assert (asked, history_reads) == ([], [])
+    assert recorder.endings == ["completed"]
+
+
+async def test_a_send_cannot_mark_its_turn_a_wrap_up(monkeypatch, observed):
+    harness = PausedHarness()
+    harness.release.set()
+    monkeypatch.setattr(responses_mod, "get_harness", lambda name: harness)
+
+    async def decide(**kwargs):
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="test")
+
+    monkeypatch.setattr(responses_mod, "decide_route", decide)
+    conversation_id = str(uuid4())
+
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/api/v1/responses/",
+            json={"input": "hello", "stream": True, "conversation": conversation_id,
+                  "wrap_up_attempt_id": "attempt-1"},
+        )
+    assert response.status_code == 200, response.text
+    handle = registry.get(conversation_id)
+    await _ended(handle=handle)
+
+    (recorder,) = observed
+    assert recorder.context.wrap_up_attempt_id is None
+    assert handle.lifecycle.wrap_up_attempt_id is None
 
 
 async def test_a_scheduled_run_starts_its_turn_as_no_person_s_and_reaches_no_factory(monkeypatch, observed):

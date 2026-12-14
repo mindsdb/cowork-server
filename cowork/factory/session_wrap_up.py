@@ -27,6 +27,8 @@ opened it: Claude Code's agent list reports a turn's start as the user's.
 
 A Code mode engine agent has no terminal: the sidecar queues the text into its engine at the click
 (``cowork.factory.engine_wrap_up``), so its attempt starts ``ready`` and the engine runs the text as its next turn.
+An Anton agent's chat has no terminal either: once its reply ends, the sidecar claims the ready text and starts the
+chat's next turn on it in this process (``cowork.factory.anton_wrap_up``).
 """
 
 from __future__ import annotations
@@ -124,6 +126,13 @@ def show(*, row: SessionProjection, attempt: StopAttempt, at: datetime) -> Sessi
 def _phase(*, attempt: StopAttempt, phase: StopPhase, at: datetime, **changes) -> StopAttempt:
     """``attempt`` moved to ``phase`` at ``at``. Only a receipt that typed nothing sets ``retry``."""
     return attempt.model_copy(update={"phase": phase, "phase_at": at, "retry": False, **changes})
+
+
+def is_current(*, row: SessionProjection, attempt_id: str | None) -> bool:
+    """Whether ``attempt_id`` is still ``row``'s Stop wrap-up, so the text the sidecar gives for it may run and the
+    turn it opens is the wrap-up's. A turn that names no attempt is never the wrap-up's."""
+    attempt = row.stop_attempt
+    return attempt is not None and attempt.how == "wrap_up" and attempt.id == attempt_id
 
 
 def claimable(*, attempt: StopAttempt, at: datetime) -> bool:

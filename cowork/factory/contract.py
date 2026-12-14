@@ -528,7 +528,8 @@ STOP_SESSION_ID_MAX_CHARS = 255
 #: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
 #: src/shared/factory-contract.ts.
 StopHow = Literal["now", "wrap_up"]
-#: The fixed text Stop types into an agent once its running turn ends, and queues for a Code mode engine agent.
+#: The fixed text Stop types into an agent once its running turn ends, queues for a Code mode engine agent, and sends
+#: as an Anton agent's next turn.
 #: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
 #: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
 WRAP_UP_TEXT = "Write your resume card, then stop."

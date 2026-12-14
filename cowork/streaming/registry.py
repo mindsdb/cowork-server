@@ -194,6 +194,10 @@ class TurnLifecycle:
 
     ``zdr`` is the org's ZDR state read at the turn's start, so its push needn't ask
     again when it ends; None when the turn couldn't read it.
+
+    ``wrap_up_attempt_id`` names the Factory Stop wrap-up this turn was
+    started for (``ResponsesHandler.wrap_up_attempt_id``), which the turn's
+    observers read. None for every turn an HTTP request starts.
     """
 
     discarded: bool = False
@@ -211,6 +215,7 @@ class TurnLifecycle:
     picks: TurnPicks | None = None
     identity: RunIdentity = field(default_factory=RunIdentity)
     zdr: ZdrState | None = None
+    wrap_up_attempt_id: str | None = None
 
     def note_zdr(self, state: ZdrState) -> None:
         """Record the ZDR state the turn read, unless one is recorded already."""
@@ -792,7 +797,7 @@ class RunRegistry:
                 observation = await observe_turn(context=TurnContext(
                     conversation_id=conversation_id, turn_id=turn_id, run_id=lifecycle.identity.run_id,
                     interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
-                    picks=lifecycle.picks,
+                    picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id,
                 ))
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the
