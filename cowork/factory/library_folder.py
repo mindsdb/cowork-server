@@ -889,7 +889,8 @@ def save_library_folder(
     own path again under the writer lock, checks that Cowork may add a file
     to the folder and learns how its volume compares names
     (``_write_check``), then saves the folder's row with that rule and
-    copies each earlier page's head into the folder
+    copies each earlier page's head into the folder, and each image pasted
+    for the project's pages into ``images/`` there
     (``copy_pages_into_folder_in_transaction``), after it keeps any edit in
     the page's file in the store as a version, in the same transaction, so a
     refused copy saves nothing. A Save refused at the copy, or whose write

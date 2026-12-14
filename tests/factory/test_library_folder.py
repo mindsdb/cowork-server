@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 import sqlite3
+import stat
 import sys
 import threading
 import unicodedata
@@ -1417,6 +1418,152 @@ def test_a_save_whose_write_fails_after_the_copy_leaves_the_folder_as_it_found_i
     assert _tree(folder=notes) == {**{path: None for path in _folders(files)}, theirs.name: None, **files}
     assert [version for version, *_ in _versions(factory_home=factory_home, page_id=scene.first)] == [1, 2]
     assert folder_api.get(_path(project_id=project_id)).json()["folder"] is None
+
+
+#: Two images a person pastes, each a PNG by its first bytes.
+SHOT = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8
+DIAGRAM = b"\x89PNG\r\n\x1a\n" + bytes(reversed(range(256))) * 8
+
+
+def _paste(client: TestClient, *, page_id: str, data: bytes) -> dict[str, str]:
+    """Paste an image into the page's editor through the route the window calls, and return what it stored."""
+    response = client.post(
+        f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/images", files={"file": ("shot.png", data, "image/png")},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _umask() -> int:
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return mask
+
+
+def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A page links a pasted image relative to its own folder, so once the Save copies the page into the project's
+    own Library folder, its link reads the image there, in the window's reader and in the person's own editor. The
+    Save copies each image a paste stored for the project, a listed page's and an archived page's alike, to
+    ``images/`` in the folder, with the bits a new file there gets, and the store keeps its copies. A file the person
+    keeps in ``images/`` stays as it is, and a file in the store's ``images/`` that no paste made is not copied."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    shown_page = _store_page(db_uri=db_uri, project_id=project, kind="findings")
+    archived_page = _store_page(db_uri=db_uri, project_id=project, kind="source")
+    shot = _paste(folder_api, page_id=shown_page, data=SHOT)
+    diagram = _paste(folder_api, page_id=archived_page, data=DIAGRAM)
+    _save_page(db_uri=db_uri, page_id=shown_page, body=f"# Shot\n\n![The shot]({shot['link']})\n".encode())
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=archived_page)
+    store_images = factory_home.home / "library" / project / "images"
+    (store_images / "notes.txt").write_bytes(b"No paste made this file.\n")
+    _put(folder=notes, path="images/mine.png", body=b"The person's own image.")
+    before = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{shown_page}/files/{shot['path']}")
+
+    response = _save(folder_api, project_id=project, folder=notes)
+
+    assert response.status_code == 200, response.text
+    after = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{shown_page}/files/{shot['path']}")
+    assert (before.status_code, after.status_code, after.content) == (200, 200, SHOT)
+    page_file = notes / _row(db_uri=db_uri, page_id=shown_page).path
+    assert os.path.normpath(page_file.parent / shot["link"]) == str(notes / shot["path"])
+    assert _tree(folder=notes / "images") == {
+        "mine.png": b"The person's own image.", Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM,
+    }
+    if sys.platform != "win32":
+        modes = {stat.S_IMODE((notes / image["path"]).stat().st_mode) for image in (shot, diagram)}
+        assert modes == {0o666 & ~_umask()}
+    assert sorted(entry.name for entry in store_images.iterdir()) == sorted(
+        [Path(shot["path"]).name, Path(diagram["path"]).name, "notes.txt"],
+    )
+
+
+def test_a_save_leaves_an_image_already_at_its_name_and_makes_no_images_folder_without_a_paste(
+    folder_api, factory_home, factory_work_item_project, tmp_path,
+):
+    """A file in the folder's ``images/`` that has a pasted image's name, as an earlier copy cut short or one from
+    before a rollback leaves it, stays as it is, and the Save copies the rest. A project with no paste gets no
+    ``images/`` in its folder."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot, diagram = (_paste(folder_api, page_id=page_id, data=data) for data in (SHOT, DIAGRAM))
+    notes = tmp_path / "notes"
+    _put(folder=notes, path=shot["path"], body=b"The person's own edit of the shot.")
+    other = _add_project(db_uri=db_uri, name="beta", path=factory_home.home / "projects" / "beta")
+    _store_page(db_uri=db_uri, project_id=other)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    saved = _save(folder_api, project_id=project, folder=notes)
+    no_paste = _save(folder_api, project_id=other, folder=plain)
+
+    assert (saved.status_code, no_paste.status_code) == (200, 200)
+    assert _tree(folder=notes / "images") == {
+        Path(shot["path"]).name: b"The person's own edit of the shot.", Path(diagram["path"]).name: DIAGRAM,
+    }
+    assert not (plain / "images").exists()
+
+
+@pytest.mark.parametrize("held", [
+    pytest.param("file", id="file"),
+    pytest.param("link", id="link", marks=POSIX_ONLY),
+])
+def test_a_save_refuses_a_file_or_a_link_where_its_pasted_images_go_and_changes_nothing(
+    folder_api, factory_home, factory_work_item_project, notes, tmp_path, held,
+):
+    """The Save copies pasted images to ``images/`` in the folder, following no link, so a file or a link that has
+    that name refuses the Save with ``library_folder_file_exists`` and the path ``images``, as one on the way to a
+    page's file does. The setting stays, and so does the folder as the Save found it, the pages' files included."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    _paste(folder_api, page_id=page_id, data=SHOT)
+    if held == "file":
+        _put(folder=notes, path="images", body=b"A file named images.")
+    else:
+        (notes / "images").symlink_to(tmp_path)
+    before = _tree(folder=notes)
+
+    response = _save(folder_api, project_id=project, folder=notes)
+
+    assert (response.status_code, response.json()) == (
+        409, {"detail": {"error": "library_folder_file_exists", "path": "images"}},
+    )
+    assert _tree(folder=notes) == before
+    assert folder_api.get(_path(project_id=project)).json()["folder"] is None
+
+
+def test_a_save_whose_write_fails_after_the_copy_removes_the_images_it_copied(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """A commit that fails after the copy leaves the folder as the Save found it: each pasted image the copy made
+    goes, with ``images/`` when the copy made it, and the person's own ``images/`` stays with only their file."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    _paste(folder_api, page_id=page_id, data=SHOT)
+    other = _add_project(db_uri=db_uri, name="beta", path=factory_home.home / "projects" / "beta")
+    other_page = _store_page(db_uri=db_uri, project_id=other)
+    _paste(folder_api, page_id=other_page, data=DIAGRAM)
+    theirs = notes.with_name("theirs")
+    _put(folder=theirs, path="images/mine.png", body=b"The person's own image.")
+    real = library_folder.copy_pages_into_folder_in_transaction
+
+    def then_the_commit_fails(*, session, **options):
+        copied = real(session=session, **options)
+        assert len(copied.images) == 1
+
+        def full(_session):
+            raise OperationalError("COMMIT", {}, sqlite3.OperationalError("database or disk is full"))
+
+        event.listen(session, "before_commit", full)
+        return copied
+
+    monkeypatch.setattr(library_folder, "copy_pages_into_folder_in_transaction", then_the_commit_fails)
+    for project_id, folder in ((project, notes), (other, theirs)):
+        with pytest.raises(OperationalError):
+            _save(folder_api, project_id=project_id, folder=folder)
+
+    assert "images" not in _tree(folder=notes)
+    assert _tree(folder=theirs / "images") == {"mine.png": b"The person's own image."}
 
 
 @pytest.mark.parametrize("held", [

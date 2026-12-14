@@ -20,13 +20,20 @@ from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
 
 from cowork.common.paths import (
+    O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
     dir_atomic_write,
+    dir_create_exclusively,
     dir_lstat,
+    dir_open,
     dir_rmdir,
+    dir_scandir,
     dir_unlink,
     dir_utime,
+    file_identity,
     is_child_name,
+    read_bounded,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migration_backup import failure_reason
@@ -85,6 +92,7 @@ from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
+from cowork.services.comment_images import IMAGE_ID
 from cowork.services.projects import display_label
 
 logger = logging.getLogger(__name__)
@@ -2376,23 +2384,134 @@ def _remove_made_folder(*, folder: LibraryFolder) -> None:
             )
 
 
+#: The folder of a project's Library folder that holds the images the user
+#: pastes (``store_pasted_image`` in ``cowork/factory/library_files.py``).
+PASTED_IMAGES_DIRNAME = "images"
+
+
+class _ImageCopy(NamedTuple):
+    """A pasted image a copy made in a new Library folder."""
+
+    folder: LibraryFolder
+    name: str
+    #: The file the copy made (``file_identity``), the only file a put-back removes at the name.
+    identity: tuple[int, int, int, int, int]
+
+
+def _remove_copied_image(*, image: _ImageCopy) -> None:
+    """Undo one pasted image a copy made: unlink its name while it still
+    holds the very file the copy made, so a file that took the name since
+    stays. One that can't be removed logs a warning."""
+    try:
+        with _page_folder(folder=image.folder, create=False) as folder:
+            if file_identity(dir_lstat(folder, image.name)) == image.identity:
+                dir_unlink(folder, image.name)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        logger.warning(
+            "Could not put back a file a refused Library folder copy wrote",
+            extra={"event": "factory_library_copy_cleanup", "error_class": type(error).__name__},
+        )
+
+
+def _copy_pasted_image(*, source: PinnedDir, target: PinnedDir, name: str) -> tuple[int, int, int, int, int] | None:
+    """Copy the image at ``name`` in ``source`` to a new file of that name
+    in ``target``, made only where no entry has the name
+    (``dir_create_exclusively``) and given the bits a new file there gets
+    (``_NEW_FOLDER_FILE_MODE``). Returns the copy's ``file_identity``, or
+    None when it copies nothing: for a name gone meanwhile, a link or
+    anything else but a regular file, which no paste makes, and a name an
+    entry in ``target`` already has, which stays as it is."""
+    try:
+        fd = dir_open(source, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ELOOP):
+            return None
+        raise
+    try:
+        read = os.fstat(fd)
+        if not stat.S_ISREG(read.st_mode):
+            return None
+        dir_create_exclusively(target, name, chunks=read_bounded(fd, read.st_size), mode=_NEW_FOLDER_FILE_MODE)
+    except FileExistsError:
+        return None
+    finally:
+        os.close(fd)
+    return file_identity(dir_lstat(target, name))
+
+
+def _copy_pasted_images(
+    *, store: Path, project_id: str, folder: Path, images: list[_ImageCopy], folders: list[LibraryFolder],
+) -> None:
+    """Copy each image a paste stored for the project in the store's Library
+    folder, in ``images/`` in its folder there, to ``images/`` in ``folder``,
+    the project's new Library folder. A page links a pasted image relative
+    to its own folder, so once the page's file lives in the new folder, the
+    link, the image route (``LibraryRoots.project_folder``) and the person's
+    own editor all read the image there. Only a regular file under a name a
+    paste gives an image (``IMAGE_ID``) counts, and each copy is made only
+    where no entry has its name (``_copy_pasted_image``): an entry there
+    stays as it is, such as an earlier copy from a Save cut short or from
+    before a rollback, which holds the same image under its uuid4 name. The
+    images stay in the store's Library folder, as the pages' files do.
+
+    Each image the copy makes joins ``images`` once it is made, and
+    ``images/`` joins ``folders`` before the copy makes it, so a refused
+    Save removes them (``FolderCopy.put_back``). A file or a link where
+    ``images/`` belongs in the new folder refuses with
+    ``LibraryError("library_folder_file_exists", path="images")``, as one on
+    the way to a page's file does. The store's ``images/`` that isn't there,
+    or is a link or a file, holds no paste, since a paste never writes
+    through one."""
+    source = _store_folder(store=store, project_id=project_id).below(PASTED_IMAGES_DIRNAME)
+    try:
+        with _page_folder(folder=source, create=False) as pinned, dir_scandir(pinned) as entries:
+            names = sorted(entry.name for entry in entries if IMAGE_ID.fullmatch(entry.name))
+    except OSError as error:
+        if error.errno in (*_ABSENT_ERRNOS, errno.ELOOP):
+            return
+        raise
+    if not names:
+        return
+    target = _own_folder(folder=folder).below(PASTED_IMAGES_DIRNAME)
+    try:
+        folders.extend(made for made in _missing_folders(folder=target) if made not in folders)
+        with _page_folder(folder=source, create=False) as from_folder, _page_folder(
+            folder=target, create=True,
+        ) as to_folder:
+            for name in names:
+                made = _copy_pasted_image(source=from_folder, target=to_folder, name=name)
+                if made is not None:
+                    images.append(_ImageCopy(folder=target, name=name, identity=made))
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise LibraryError("library_folder_file_exists", path=PASTED_IMAGES_DIRNAME) from error
+        raise
+
+
 class FolderCopy(NamedTuple):
     """What ``copy_pages_into_folder_in_transaction`` wrote in a new Library folder."""
 
-    #: How many files it wrote.
+    #: How many page files it wrote.
     count: int
-    #: Each file it wrote, in the order it wrote them.
+    #: Each page file it wrote, in the order it wrote them.
     writes: tuple[_CopyWrite, ...]
-    #: Each folder it made, or set out to make, on the way to a page's file.
+    #: Each folder it made, or set out to make, on the way to a page's file or to ``images/``.
     folders: tuple[LibraryFolder, ...] = ()
+    #: Each pasted image it made in ``images/``.
+    images: tuple[_ImageCopy, ...] = ()
 
     def put_back(self) -> None:
         """Leave the folder as the copy found it, for a Save whose write
-        fails after the copy: undo each file it wrote (``_put_back``), then
+        fails after the copy: undo each page file it wrote (``_put_back``)
+        and each pasted image it made (``_remove_copied_image``), then
         remove each folder it made while it is empty, the deepest first
         (``_remove_made_folder``)."""
         for write in reversed(self.writes):
             _put_back(write=write)
+        for image in reversed(self.images):
+            _remove_copied_image(image=image)
         for folder in sorted(self.folders, key=lambda made: len(made.names), reverse=True):
             _remove_made_folder(folder=folder)
 
@@ -2488,7 +2607,10 @@ def copy_pages_into_folder_in_transaction(
     drops, never stays in the folder. Each page's pending marker clears,
     since its file in the new folder holds its head. Pages keep their paths
     and versions, and their files in the store's Library folder stay where
-    they are.
+    they are. Last, each image a paste stored for the project in the store's
+    Library folder is copied to ``images/`` in ``folder``, where its pages'
+    links read it (``_copy_pasted_images``), and a refused copy removes those
+    images too.
     """
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
@@ -2506,6 +2628,7 @@ def copy_pages_into_folder_in_transaction(
         copies.append(copy)
     writes: list[_CopyWrite] = []
     folders: list[LibraryFolder] = []
+    images: list[_ImageCopy] = []
     current: LibraryPageRow | None = None
     try:
         for copy in copies:
@@ -2526,8 +2649,10 @@ def copy_pages_into_folder_in_transaction(
                 ),
             )
             writes.append(_CopyWrite(location=copy.location, head=head, replaced=copy.earlier))
+        current = None
+        _copy_pasted_images(store=store, project_id=project_id, folder=folder, images=images, folders=folders)
     except BaseException as error:
-        FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders)).put_back()
+        FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders), images=tuple(images)).put_back()
         if current is not None and isinstance(error, OSError) and error.errno in (
             errno.EEXIST, errno.ENOTDIR, errno.ELOOP,
         ):
@@ -2537,4 +2662,4 @@ def copy_pages_into_folder_in_transaction(
         # Its file in the new folder holds its head.
         copy.page.pending_version = None
         session.add(copy.page)
-    return FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders))
+    return FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders), images=tuple(images))

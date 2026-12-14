@@ -29,6 +29,7 @@ from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_fsync, dir_open, dir_
 from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from cowork.factory.library import (
     _NEW_FOLDER_FILE_MODE,
+    PASTED_IMAGES_DIRNAME,
     LibraryError,
     _page_folder,
     _refuse_without_room,
@@ -44,9 +45,6 @@ from cowork.services.artifact_files import (
 )
 from cowork.services.comment_images import _EXTENSIONS as IMAGE_EXTENSIONS
 from cowork.services.comment_images import IMAGE_RESPONSE_HEADERS, sniff_image_type
-
-#: The folder of a project's Library folder that holds the images the user pastes.
-PASTED_IMAGES_DIRNAME = "images"
 
 #: The errors a paste's walk or write fails with when the sidecar may not
 #: change a folder on the way to ``images/``: a mode that refuses the write
