@@ -28,6 +28,7 @@ from .model import (
     name_key,
     to_number,
 )
+from .theme import theme_scheme
 
 _SHORT = {
     "paragraph": "p", "heading": "h", "bullet": "bullet", "numbered": "numbered",
@@ -1107,6 +1108,61 @@ d.querySelector('.doc-tabs__show').addEventListener('click',function(){fold(fals
 _PANEL_LEFT = "<rect width='18' height='18' x='3' y='3' rx='2'/><path d='M9 3v18'/>"
 _PANEL_LEFT_CLOSE = _PANEL_LEFT + "<path d='m16 15-3-3 3-3'/>"
 _PANEL_LEFT_OPEN = _PANEL_LEFT + "<path d='m14 9 3 3-3 3'/>"
+_PANEL_RIGHT = "<rect width='18' height='18' x='3' y='3' rx='2'/><path d='M15 3v18'/>"
+_PANEL_RIGHT_CLOSE = _PANEL_RIGHT + "<path d='m8 9 3 3-3 3'/>"
+_PANEL_RIGHT_OPEN = _PANEL_RIGHT + "<path d='m10 15-3-3 3-3'/>"
+
+# A doc theme's colour tokens: each one's share of the text colour mixed into
+# the background (tests/fixtures/doc_themes/doc_themes.json, "tokens").
+PAGE_TOKEN_MIX: dict[str, int] = {
+    "--bg": 0, "--surface": 0, "--surface-2": 4, "--ink": 100, "--ink-2": 85, "--ink-3": 62, "--ink-4": 45, "--line": 12,
+}
+_THEME_FONTS = {
+    "inter": FONT_STACK,
+    "sans": 'system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif',
+    # JetBrains Mono is not embedded: a reader without it gets their system's monospace.
+    "mono": '"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
+}
+# The rail on the right: the nav stays first in the markup, so row-reverse moves it.
+_TABS_RIGHT_CSS = ("@media screen{body.tabbed.tabs-right{flex-direction:row-reverse}"
+                   ".tabs-right .doc-tabs{border-right:0;border-left:1px solid var(--line);transform-origin:right center}"
+                   ".tabs-hidden .tabs-right .doc-tabs{border-left-color:transparent;transform:translateX(12px) scale(.985)}"
+                   ".tabs-right .doc-tabs__show{left:auto;right:12px}}")
+# The strip above the page at every width. Tabs can't be hidden there, so the
+# folded state _TABS_EARLY_JS restores shows no "Show tabs" button.
+_TABS_TOP_CSS = ("@media screen{body.tabbed.tabs-top{display:block}"
+                 "body.tabs-top .doc-tabs,.js body.tabs-top .doc-tabs__show{display:none}"
+                 "body.tabs-top .doc-tabstrip{display:flex}}")
+
+
+def _mix(text: str, background: str, share: int) -> str:
+    if share == 0:
+        return background
+    if share == 100:
+        return text
+    return f"color-mix(in srgb,{text} {share}%,{background})"
+
+
+def theme_css(theme: dict[str, Any] | None) -> str:
+    """The rules a doc's theme adds after PAGE_CSS; empty without a theme.
+
+    ``theme`` is one ``validate_theme`` built: hex colours, names from fixed
+    lists and an integer, so nothing in it needs escaping here.
+    """
+    if not theme:
+        return ""
+    parts = []
+    scheme = theme_scheme(theme)
+    if scheme is not None:
+        # Screen only: print keeps the light page PAGE_CSS gives it.
+        palette = ";".join(f"{name}:{value}" for name, value in PAGE_PALETTES[scheme].items())
+        tokens = ";".join(f"{name}:{_mix(theme['text'], theme['background'], share)}"
+                          for name, share in PAGE_TOKEN_MIX.items())
+        parts.append(f"@media screen{{:root{{color-scheme:{scheme};{palette};{tokens}}}{code_css(scheme)}}}")
+    width = f"{theme['pageWidth']}px" if theme["pageWidth"] else "100%"
+    parts.append(f"body{{font-family:{_THEME_FONTS[theme['font']]}}}.page{{max-width:{width}}}")
+    parts.append({"right": _TABS_RIGHT_CSS, "top": _TABS_TOP_CSS}.get(theme["tabs"], ""))
+    return "".join(parts)
 
 
 def _tab_links(doc: Doc) -> str:
@@ -1141,17 +1197,24 @@ def doc_html(doc: Doc) -> str:
     meta = f"<p class='meta'>Updated {html.escape(_date_label(updated))}</p>" if updated else ""
     main = (f"<main class='page'><h1 class='page-title'>{html.escape(doc['title'])}</h1>{meta}"
             + "".join(sections) + "<footer>Made with MindsHub Cowork</footer></main>")
+    theme = doc.get("theme")
+    extra = theme_css(theme)
     head = ("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-            f"<title>{html.escape(doc['title'])}</title><style>{PAGE_CSS}</style>")
+            f"<title>{html.escape(doc['title'])}</title><style>{PAGE_CSS}</style>"
+            + (f"<style>{extra}</style>" if extra else ""))
     if not multi:
         return head + f"</head><body>{main}</body></html>"
+    tabs = (theme or {}).get("tabs", "left")
+    hide_icon, show_icon = (_PANEL_RIGHT_CLOSE, _PANEL_RIGHT_OPEN) if tabs == "right" else (
+        _PANEL_LEFT_CLOSE, _PANEL_LEFT_OPEN)
+    body_class = "tabbed" + {"right": " tabs-right", "top": " tabs-top"}.get(tabs, "")
     links = _tab_links(doc)
     rail = ("<nav class='doc-tabs' aria-label='Tabs'><div class='doc-tabs__head'><div class='doc-tabs__label'>Tabs</div>"
             "<button type='button' class='doc-tabs__hide' aria-label='Hide tabs' title='Hide tabs'>"
-            f"{_icon(_PANEL_LEFT_CLOSE)}</button></div><div class='doc-tabs__list'>{links}</div></nav>")
+            f"{_icon(hide_icon)}</button></div><div class='doc-tabs__list'>{links}</div></nav>")
     show = (f"<button type='button' class='doc-tabs__show' aria-label='Show tabs' title='Show tabs'>"
-            f"{_icon(_PANEL_LEFT_OPEN)}</button>")
+            f"{_icon(show_icon)}</button>")
     strip = f"<nav class='doc-tabstrip' aria-label='Tabs'>{links}</nav>"
-    return (head + _TABS_EARLY_JS + "</head><body class='tabbed'>" + rail
+    return (head + _TABS_EARLY_JS + f"</head><body class='{body_class}'>" + rail
             + f"<div class='doc-content'>{show}{strip}{main}</div>" + _TABS_JS + "</body></html>")
