@@ -215,7 +215,7 @@ def _cancel_anton_turn(*, session_id: str) -> None:
     cancel.add_done_callback(log_failure)
 
 
-def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[str] | None = None) -> tuple[SessionRow, list[str]]:
+def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[str] | None = None) -> tuple[SessionRow, str, list[str]]:
     """End the current session in the caller's write; release the returned broker waits after commit."""
     released = []
     stored = _stored_row(db=db, session_id=session_id)
@@ -245,7 +245,7 @@ def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[st
         if claim is not None:
             db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
             reopen_launch_ask(session=db, row=claim, reason=END_AGENT_REASON)
-    return row, released
+    return row, stored.user_id, released
 
 
 def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = None) -> None:
@@ -262,7 +262,7 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     running turn, again.
     """
     with write_transaction(db_uri=db_uri) as db:
-        row, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
+        row, owner, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
@@ -272,7 +272,7 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
         _stop_engine_session(db_uri=db_uri, session_id=session_id)
         from cowork.factory.branch_worktrees import release_in_transaction
         with write_transaction(db_uri=db_uri) as db:
-            release_in_transaction(session=db, session_id=session_id, owner=stored.user_id)
+            release_in_transaction(session=db, session_id=session_id, owner=owner)
 
 
 def keep_running(*, db_uri: str, session_id: str) -> None:

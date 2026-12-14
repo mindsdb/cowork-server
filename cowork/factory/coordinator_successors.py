@@ -97,7 +97,7 @@ def confirm_replacement_spawn(*, session: Session, launch: FactoryEventRow, agen
     if reviewed != predecessor:
         raise ReplacementChanged
     finish_replacement(session=session, session_id=predecessor, ask_id=claim.note_continuation["replacement_ask_id"], **scope)
-    old, released = end_session_in_transaction(db=session, session_id=predecessor)
+    old, _, released = end_session_in_transaction(db=session, session_id=predecessor)
     claim.go_used_at = datetime.now(UTC)
     session.add(claim)
     write_replaced_notice(session=session, session_id=launch.session_id, predecessor_id=predecessor,
