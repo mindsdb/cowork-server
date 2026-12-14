@@ -34,6 +34,7 @@ from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, proposal_of, terminal_reason,
 )
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
+from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
@@ -375,7 +376,7 @@ def _open_asks(
         for row, name in session.exec(
             _asks_with_agent_name().where(
                 AskRow.state == "open",
-                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change")), AskRow.user_id == owner),
+                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change", "coordinator_replace", "coordinator_restart")), AskRow.user_id == owner),
             ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]
@@ -402,6 +403,11 @@ def _open_asks(
         result.append(OpenAsk(
             **(row.model_dump() | {"proposal": proposal, "handoff": handoff}),
             terminal_reason=terminal_reason(row=row), agent_name=name,
+            coordinator_writing=(
+                row.kind == "coordinator_replace" and row.sent_at is not None and not reviewing_replacement(
+                    session=session, owner=row.user_id, project_id=row.project_id, session_id=row.session_id, ask_id=row.ask_id,
+                )
+            ),
             rule_publication_pending=save_pending(row=row), queue_blocked=blocking and agent in queued,
             repeatedly_asking=agent in fold_deadlines,
             repeatedly_asking_until=fold_deadlines.get(agent),
