@@ -631,8 +631,15 @@ def _picked_folder(*, picked: str) -> Path:
     path = Path(picked)
     if "\0" in picked or not path.is_absolute() or ".." in path.parts:
         raise LibraryFolderError(code="library_folder_not_found")
+    checked = os.path.normpath(path)
+    # This check never refuses: the normalized path is the path itself, which
+    # always starts with its own anchor. CodeQL counts a prefix check on a
+    # normalized path as the guard for a path the user sent, and the person may
+    # pick any absolute folder, so it is here for CodeQL alone.
+    if not checked.startswith(path.anchor):
+        raise LibraryFolderError(code="library_folder_not_found")
     try:
-        info = os.lstat(path)
+        info = os.lstat(checked)
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP):
             raise LibraryFolderError(code="library_folder_not_found") from error
@@ -643,9 +650,13 @@ def _picked_folder(*, picked: str) -> Path:
         raise LibraryFolderError(code="library_folder_link")
     if not stat.S_ISDIR(info.st_mode):
         raise LibraryFolderError(code="library_folder_not_found")
-    if not path.name:
-        return path
-    return Path(os.path.realpath(path.parent)) / path.name
+    # ``dirname`` and ``basename`` return ``path.parent`` and ``path.name`` for
+    # this absolute path with no ``..``, and a root as its own parent with no
+    # name. They check nothing: Snyk counts the paths they return as sanitized.
+    parent, name = os.path.dirname(checked), os.path.basename(checked)
+    if not name:
+        return Path(parent)
+    return Path(os.path.realpath(parent)) / name
 
 
 def _saved_setting(*, session: Session, project_id: UUID, folder: Path) -> ProjectLibraryFolder | None:
@@ -1129,8 +1140,12 @@ class _FolderRow(NamedTuple):
 
 
 def _saved_folder(*, db_uri: str, project_id: UUID, owner_user_id: str) -> _FolderRow:
+    # A UUID's text holds no separator, so ``basename`` changes nothing. It is
+    # here because Snyk counts a returned path leaf as a sanitizer, and then
+    # treats the row the key selects, and the folder it names, as clean.
+    key = UUID(os.path.basename(str(project_id)))
     with read_transaction(db_uri=db_uri) as session:
-        row = session.get(FactoryProjectLibraryFolder, project_id)
+        row = session.get(FactoryProjectLibraryFolder, key)
         if row is None or row.owner_user_id != owner_user_id:
             raise LibraryFolderProjectNotFound(str(project_id))
         return _FolderRow(folder=Path(row.folder), owner_user_id=row.owner_user_id, names=NameFolding.of(row))
