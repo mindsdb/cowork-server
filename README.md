@@ -1,5 +1,7 @@
 # Cowork Server
 
+In the desktop Factory, the private mail wait wakes an eligible idle Claude Code agent once per announcement. The sidecar checks the agent's state, permission class, and message chain before recording a mail-opened turn. Viewing an agent's message history leaves its unread mail available to the agent.
+
 FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manages projects, conversations, files, scheduling, memory, and agent orchestration with a SQLite-backed data layer.
 
 This repo is the **Python backend**. The **frontend** (Electron shell + React SPA) lives in a separate repo: [`mindsdb/cowork`](https://github.com/mindsdb/cowork). They are developed and released independently. At runtime, the frontend spawns `cowork-server` as a local sidecar and communicates over HTTP (`127.0.0.1:26866`).

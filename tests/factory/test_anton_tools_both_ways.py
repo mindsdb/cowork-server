@@ -1,5 +1,5 @@
 """Both ways for Cowork's Factory tools on Anton agents (both_ways_anton_tools.py). The base comes from the fixture
-below, which the same module captured in an export of 09303061e, where no Anton chat lists a Cowork tool.
+below, which the same module captured in an export of c72b15ff2, where no Anton chat lists a Cowork tool.
 
 At the head both Claude Code agents' tool lists and every answer they read match the base byte for byte, and the
 composer chat still lists no tool and adds no prompt line. An Anton agent on a work item and an Anton coordinator
@@ -28,7 +28,7 @@ from tests.factory.both_ways_anton_tools import (
 )
 
 BASE = MatrixRun.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "anton_tools_both_ways_09303061e.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "anton_tools_both_ways_c72b15ff2.json").read_text(encoding="utf-8"),
 )
 #: The calls whose answer depends on which chat calls, which the twins can't share.
 OWN_PAGE_CALLS = frozenset({"write_claude_code_page"})

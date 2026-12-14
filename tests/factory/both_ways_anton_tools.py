@@ -19,9 +19,9 @@ tool list and each of its calls as None.
 Page ids are written as ``<page:N>`` in the order they first appear, session ids as the chat's name and times as
 ``<time>``, so a run reads the same at every commit.
 
-The module imports only what 09303061e had and reads the bridge through importlib. test_anton_tools_both_ways.py
-runs it at the head. The same module ran once in an export of 09303061e, the factory-m0 commit this branch starts
-from, to capture fixtures/anton_tools_both_ways_09303061e.json.
+The module imports only what the base had and reads the bridge through importlib. test_anton_tools_both_ways.py
+runs it at the head. The same module ran once in an export of c72b15ff2, the factory-m0 commit this branch last
+merged, to capture fixtures/anton_tools_both_ways_c72b15ff2.json.
 """
 
 import asyncio

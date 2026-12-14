@@ -169,6 +169,10 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
     if current is not None and updated.state != current.state and updated.state in {"failed", "interrupted"}:
         row.data = {**row.data, "session_state_transition": updated.state}
     payload = updated.model_dump(mode="json", exclude_computed_fields=True)
+    if stored is not None and "unread_mail" not in stored.projection:
+        from cowork.factory.mail_wake import legacy_mail_fields
+
+        payload.update(legacy_mail_fields(db=session, row=stored))
     if stored is None:
         stored = FactorySessionRow(
             session_id=row.session_id, user_id=row.user_id, project_id=row.project_id, projection=payload,
@@ -176,6 +180,10 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         session.add(stored)
     else:
         stored.projection = payload
+    if current is not None and (current.permission_mode != updated.permission_mode or current.launch_seq != updated.launch_seq):
+        from cowork.factory.mail_wake import notify_mail_permission_change
+
+        notify_mail_permission_change(session, session_id=row.session_id)
     if updated.harness in HOSTED_HARNESSES and (updated.state == "stopped" or (current and current.state == "stopped")):
         tab = session.get(FactoryHostedTab, row.session_id)
         if tab is not None:
@@ -185,15 +193,21 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
     return effects
 
 
-def _public_row(stored: FactorySessionRow) -> SessionRow:
-    # Validate into the public base type, which ignores the reducer's internal fields.
-    return SessionRow.model_validate(stored.projection)
+def _public_row(*, session: Session, stored: FactorySessionRow) -> SessionRow:
+    # Rows persisted before idle wakes have no counts. Use the snapshot's transaction
+    # to read their existing mail without marking it read or appending retrospective events.
+    row = SessionRow.model_validate(stored.projection)
+    if "unread_mail" not in stored.projection:
+        from cowork.factory.mail_wake import legacy_mail_fields
+
+        return row.model_copy(update=legacy_mail_fields(db=session, row=stored))
+    return row
 
 
 def read_session_rows(*, session: Session) -> list[SessionRow]:
     """Read the agents at the caller's snapshot cursor, including ended agents."""
     rows = session.exec(select(FactorySessionRow).order_by(FactorySessionRow.session_id))
-    return [_public_row(row) for row in rows]
+    return [_public_row(session=session, stored=row) for row in rows]
 
 
 def read_project_sessions_in_transaction(*, session: Session, user_id: str, project_id: str) -> list[SessionProjection]:
@@ -237,7 +251,7 @@ def read_session_row_in_transaction(
         FactorySessionRow.user_id == user_id,
         FactorySessionRow.project_id == project_id,
     )).one_or_none()
-    return _public_row(row) if row is not None else None
+    return _public_row(session=session, stored=row) if row is not None else None
 
 
 def read_session_state(*, db_uri: str, user_id: str, project_id: str, session_id: str) -> str | None:

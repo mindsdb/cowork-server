@@ -15,7 +15,7 @@ import asyncio
 import hmac
 import time
 from collections.abc import Callable, Coroutine
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -231,10 +231,10 @@ def hosted_tab_visibility(session_id: SessionIdText, body: HostedTabVisibility, 
 
 
 @router.post(factory_route(REPAIR_MCP_SHIM_PATH), status_code=204)
-def repair_mcp_shim(db_uri: RegistrationStore) -> Response:
+def repair_mcp_shim(db_uri: RegistrationStore, helper: Literal["cowork-mcp", "cowork-mail"] | None = None) -> Response:
     """Preflight can report the result of the same repair used at the go."""
     try:
-        reinstall_mcp_shim_if_missing()
+        reinstall_mcp_shim_if_missing(helper=helper)
     except OSError:
         raise HTTPException(status_code=503, detail="mcp_shim_unavailable") from None
     return Response(status_code=204)

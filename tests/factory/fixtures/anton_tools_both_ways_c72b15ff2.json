@@ -1,5 +1,5 @@
 {
-  "commit": "09303061ef90ae9cb29ec1e294e7cf97ef4f2f24",
+  "commit": "c72b15ff26550f5c8fb24e5160f86eb50d396f9f",
   "chats": [
     {
       "chat": "claude_code",
@@ -1207,6 +1207,7 @@
                       "small_fix",
                       "debug",
                       "pr_review",
+                      "pr_fix",
                       "refactor",
                       "tests",
                       "docs",

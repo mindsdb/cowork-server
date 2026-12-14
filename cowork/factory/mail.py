@@ -177,9 +177,9 @@ def reply_mail(*, scope: SessionScope, session_id: str, mail_id: str, body: str)
 def _deliver(
     *, scope: SessionScope, session_id: str, recipient: str, subject: str, body: str, in_reply_to: str | None,
 ) -> Sent:
-    now = _now()
     rate_key = (scope.db_uri, session_id, recipient)
     with write_transaction(db_uri=scope.db_uri) as session:
+        now = _now()
         _check_repeat_and_queue(session=session, scope=scope, session_id=session_id, recipient=recipient, body=body, now=now)
         wait = _SEND_RATE.wait_seconds(key=rate_key, now=_monotonic())
         if wait > 0:
@@ -243,7 +243,8 @@ def _sending_chain(*, session: Session, scope: SessionScope, session_id: str) ->
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
     if turn is not None and turn.data.get("opened_by") == "mail":
         inbox = (
-            MailMessage.user_id == scope.user_id, MailMessage.to_session == session_id, MailMessage.kind == "mail",
+            MailMessage.user_id == scope.user_id, MailMessage.project_id == scope.project_id,
+            MailMessage.to_session == session_id, col(MailMessage.kind).in_(("mail", "peer_message")),
         )
         # One wake stamps every message it announces with the same time.
         woken_at = session.exec(select(func.max(MailMessage.announced_at)).where(
@@ -254,9 +255,9 @@ def _sending_chain(*, session: Session, scope: SessionScope, session_id: str) ->
             # Across the chains one wake announced, continue the one that has
             # passed through this agent most, so interleaving can't reset a loop.
             chain = session.exec(select(MailMessage.chain_id).where(
-                *inbox, col(MailMessage.chain_id).in_(woken),
+                *inbox, col(MailMessage.chain_id).in_(woken), col(MailMessage.announced_at).is_not(None),
             ).group_by(MailMessage.chain_id).order_by(
-                func.count().desc(), func.max(MailMessage.created_at).desc(),
+                func.count(func.distinct(MailMessage.announced_at)).desc(), MailMessage.chain_id,
             ).limit(1)).first()
             if chain is not None:
                 return chain
