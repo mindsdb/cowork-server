@@ -681,7 +681,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_claude_usage_periods"} | {"factory_work_item_counters"})
-            assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
+            assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1796,9 +1796,9 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            # Downgrading the facts branch removes both joins. The receipt branch remains at its own tip.
+            # Downgrading the facts branch leaves the independent receipt and send-check branches in place.
             command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
-            assert lineage.factory_heads(connection=connection) == ("c6835d42ea91",)
+            assert lineage.factory_heads(connection=connection) == ("c6835d42ea91", "ef7e5a025404")
             assert "factory_memory_sources" not in inspect(connection).get_table_names()
             assert connection.exec_driver_sql(
                 "SELECT project_key, slot FROM factory_memory_slot_versions",

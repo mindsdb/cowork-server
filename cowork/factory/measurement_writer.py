@@ -95,7 +95,9 @@ def _ended_together(*, session: Session, event: FactoryEvent, row: FactoryEventR
 
 def observe_measurement_event(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> None:
     """Project session events inside their caller's write lock, including broker-generated asks."""
-    if event.session_id is None or event.kind in {"usage.request", "pr.state", "ci.state", "tray_send.changed"}:
+    if event.session_id is None or event.kind in {
+        "usage.request", "pr.state", "ci.state", "tray_send.changed", "send_record.changed",
+    }:
         return
     if session.get(FactorySessionRecordRow, event.session_id, options=[defer(FactorySessionRecordRow.models)]) is None:
         return

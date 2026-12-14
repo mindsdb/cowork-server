@@ -47,7 +47,9 @@ from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.library import write_page
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, FactoryWorkItemRow,
+)
 from cowork.factory.records import LibraryUpdateSessionRecord, launch_pick, read_session_record
 from cowork.factory.records_delete import RecordsDeleteCleanupFailed, delete_agent_records, delete_all_records
 from cowork.factory.session_launches import active_launch_named
@@ -717,6 +719,9 @@ async def test_only_desktop_main_relaunches_for_the_signed_in_account(store, mon
 
 
 async def test_a_relaunch_copies_the_attempt_so_a_later_redo_counts_on(store):
+    # A work item with no kind runs Start work alone, so Build's relaunch needs a kind whose flow holds Build.
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).work_kind = "feature"
     agent = Agent(session_id=str(uuid4()), launch_seq=0, conversation=str(uuid4()))
     pick = ev.HarnessPick(harness="claude_code", model="claude-opus-5-5", mode="auto", launch_mode="own_login", effort="high")
     first = append_event(db_uri=store.db_uri, event=ev.SessionLaunching(

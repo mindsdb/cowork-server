@@ -49,7 +49,7 @@ def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced
         assert store.rows(sql=settled) == [("opus", None, "not_proxied")]
 
         downgrade()
-        assert store.rows(sql=version) == [("e97b69664e07",)]
+        assert store.rows(sql=version) == [("a75b245539e9",)]
         assert store.rows(sql=settled) == [("opus", None, None)]
         assert store.rows(sql="""SELECT json_extract(data, '$.price_source'), json_extract(data, '$.unpriced_reason')
                                    FROM factory_events WHERE kind='usage.request' AND session_id='hosted'""") == [

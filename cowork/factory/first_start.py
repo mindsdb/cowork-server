@@ -75,7 +75,8 @@ class FactoryFirstStart(BaseModel):
     ask_id: str
     opened_seq: int
     original_opening: bool
-    work_kind: WorkKind
+    #: None for a work item started with no kind of work, whose Start work picks one at its sign-off.
+    work_kind: WorkKind | None
     flow_agent: FirstAgent
     state: Literal["open", "approved", "used"]
     pick: FactoryStartPick
@@ -113,10 +114,20 @@ def is_original_opening(*, session: Session, row: AskRow) -> bool:
     return first_seq == row.opened_seq
 
 
-def first_agent(kind: WorkKind) -> FirstAgent:
+def first_agent(kind: WorkKind | None) -> FirstAgent:
     if kind == "pr_review":
         return "pr_review"
     return "review" if kind == PR_FIX else "start_work"
+
+
+#: What a start line adds for Start work on a work item with no kind of work. ``handoffs.StepDoneInput.work_kind``
+#: takes the pick, and the start-work skill says how to choose it.
+PICK_KIND_INSTRUCTION = " Pick its kind of work and send it as work_kind with your sign-off."
+
+
+def kind_words(kind: WorkKind | None) -> str:
+    """The start line's ``(kind)`` after the work item's id, or nothing when the work item has no kind yet."""
+    return f" ({kind.replace('_', ' ')})" if kind else ""
 
 
 def update_page_instruction(page_id: str) -> str:
@@ -126,21 +137,20 @@ def update_page_instruction(page_id: str) -> str:
 
 
 def _first_start_line(*, item: WorkItem, agent: FirstAgent, harness: StartHarness, update_page_id: str | None) -> str:
-    assert item.work_kind is not None
-    kind = item.work_kind.replace("_", " ")
     # A Start that names a Library page has its agent update that page, not write a new one.
     then = update_page_instruction(update_page_id) if update_page_id else "save your findings with library_write."
     skills = skills_instruction(item.work_kind, agent, harness=harness)
     read = f"Read it with work_item_get for {item.id}" + (f", {skills}" if skills else "")
     short_id = short_work_item_id(work_item_id=item.id)
-    return (f"{FIRST_AGENT_LABELS[agent]} on work item {short_id} ({kind}). {read}. Then {then}"
-            f"{review_facts_instruction(agent, harness=harness)}{approval_instruction(agent, harness=harness)}")
+    pick_kind = PICK_KIND_INSTRUCTION if item.work_kind is None else ""
+    return (f"{FIRST_AGENT_LABELS[agent]} on work item {short_id}{kind_words(item.work_kind)}. {read}. Then {then}"
+            f"{pick_kind}{review_facts_instruction(agent, harness=harness)}{approval_instruction(agent, harness=harness)}")
 
 
 def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: str | None = None) -> Proposal:
     """The first agent's proposal on ``pick``'s harness. Its line is all the sidecar's words, so the line on each
-    harness the card can pick is its head there."""
-    assert item.work_kind is not None
+    harness the card can pick is its head there. A work item with no kind of work starts Start work, which picks
+    the kind at its sign-off."""
     agent = first_agent(item.work_kind)
     lines = {harness: _first_start_line(item=item, agent=agent, harness=harness, update_page_id=update_page_id)
              for harness in get_args(StartHarness)}

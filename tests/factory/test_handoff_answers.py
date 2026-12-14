@@ -80,13 +80,16 @@ def _next_gates(db_uri, item_id):
             if ask.work_item_id == item_id and ask.handoff and ask.handoff.kind == "next"]
 
 
-def _submit_draft(*, db_uri, item, sid, draft):
+def _submit_draft(*, db_uri, item, sid, draft, work_kind=None):
+    """The current agent's sign-off of ``draft``, with ``work_kind`` as Start work's pick on a work item with no
+    kind."""
     with read_transaction(db_uri=db_uri) as db:
         launch = active_launch_in_transaction(session=db, session_id=sid)
     scope = SessionScope(db_uri=db_uri, user_id=OWNER, project_id=item.project_id, work_item_id=item.id,
                          harness=launch.harness, flow_agent=item.flow_step, launch_mode=launch.data.get("launch_mode"),
                          launch_seq=launch.seq)
-    receipt = step_done(session_id=sid, scope=scope, args=StepDoneInput(agent_step="sign_off", summary=draft))
+    receipt = step_done(session_id=sid, scope=scope,
+                        args=StepDoneInput(agent_step="sign_off", summary=draft, work_kind=work_kind))
     return next(ask for ask in read_factory_state(db_uri=db_uri).open_asks if ask.ask_id == receipt["gate_ask_id"])
 
 
