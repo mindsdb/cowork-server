@@ -164,7 +164,7 @@ def _poll_item(*, db_uri: str, owner: str, work_item_id: str, stop: threading.Ev
         if row is None or row.owner_user_id != owner:
             return
         item = _read(session=session, row=row)
-        branches = branch_targets(item=item, sessions=branch_owners(session=session, item=item))
+        branches = branch_targets(item=item, sessions=branch_owners(session=session, item=item), db=session)
         if not branches and not item.prs:
             return
         project, _ = connector_read_scope_in_session(session=session, project_id=item.project_id)

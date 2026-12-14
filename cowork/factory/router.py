@@ -52,6 +52,7 @@ from cowork.factory.project_extra_folders import (
     refusal_headers,
     save_extra_folders,
 )
+from cowork.factory.lifecycle_routes import router as lifecycle_router
 from cowork.factory.prompt_origins import router as prompt_router
 from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
@@ -74,6 +75,7 @@ from cowork.services.projects import ProjectNotFoundError
 router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
 router.include_router(ask_router)
 router.include_router(start_router)
+router.include_router(lifecycle_router)
 router.include_router(kind_of_work_router)
 router.include_router(standards_router)
 router.include_router(library_router)

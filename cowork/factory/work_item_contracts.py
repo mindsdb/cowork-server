@@ -164,6 +164,9 @@ class WorkItem(WorkItemFields):
     created_at: AwareDatetime
     updated_at: AwareDatetime
     closed_reason: Literal["done", "dropped"] | None = None
+    pending_close: Literal["merge", "cleanup"] | None = None
+    outcome: Literal["open", "accepted", "abandoned", "merged", "combined"] = "open"
+    finished_at: AwareDatetime | None = None
 
 
 class WorkItemSummary(WorkItemFields):
