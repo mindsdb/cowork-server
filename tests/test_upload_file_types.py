@@ -29,14 +29,47 @@ def _zip(entries: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
+EXE_BYTES = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00" + bytes(range(256))
+EXE = EXE_BYTES
 PDF = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n\x00\xff trailer\n%%EOF\n"
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
 JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\xff\xd9"
 GIF = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,"
 WEBP = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00/\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00"
+def _patch_first_entry(archive: bytes, *, flag: int = 0, method: int | None = None) -> bytes:
+    """``archive`` with its first entry's flags or compression method rewritten,
+    in both its local header and its central directory record."""
+    data = bytearray(archive)
+    for signature, flag_at, method_at in ((b"PK\x03\x04", 6, 8), (b"PK\x01\x02", 8, 10)):
+        at = data.index(signature)
+        data[at + flag_at] |= flag
+        if method is not None:
+            data[at + method_at:at + method_at + 2] = method.to_bytes(2, "little")
+    return bytes(data)
+
+
 DOCX = _zip({"[Content_Types].xml": b"<Types/>", "word/document.xml": b"<w:document/>"})
+XLSX = _zip({"[Content_Types].xml": b"<Types/>", "xl/workbook.xml": b"<workbook/>"})
+PPTX = _zip({"[Content_Types].xml": b"<Types/>", "ppt/presentation.xml": b"<p:presentation/>"})
 ODT = _zip({"mimetype": b"application/vnd.oasis.opendocument.text", "content.xml": b"<office/>"})
-EXE = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00" + bytes(range(256))
+# Only the content types part beside an executable: a zip, not a document.
+OFFICE_SHELL = _zip({"[Content_Types].xml": b"<Types/>", "payload.exe": EXE_BYTES})
+ENCRYPTED_ODT = _patch_first_entry(ODT, flag=0x1)
+
+
+def _corrupt_odt(compression: int, skip: int) -> bytes:
+    """An odt whose compressed mimetype entry is garbage after its first ``skip`` bytes."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression) as archive:
+        archive.writestr("mimetype", b"application/vnd.oasis.opendocument.text" * 3)
+    data = bytearray(buffer.getvalue())
+    body = data.index(b"PK\x03\x04") + 30 + len("mimetype")
+    for at in range(body + skip, body + skip + 16):
+        data[at] ^= 0xFF
+    return bytes(data)
+
+
+UNKNOWN_COMPRESSION_ODT = _patch_first_entry(ODT, method=99)
 ZIP = _zip({"payload.bin": bytes(range(256))})
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
 
@@ -47,6 +80,8 @@ ALLOWED = [
     ("anim.gif", GIF),
     ("pic.webp", WEBP),
     ("memo.docx", DOCX),
+    ("sheet.xlsx", XLSX),
+    ("deck.pptx", PPTX),
     ("memo.odt", ODT),
     ("data.csv", b"a,b\n1,2\n"),
     ("main.py", b"def f():\n    return '\xc3\xa9'\n"),
@@ -61,6 +96,14 @@ REFUSED = [
     ("logo.svg", SVG, ".svg"),
     ("evil.pdf", EXE, "evil.pdf"),
     ("evil.docx", ZIP, "evil.docx"),
+    ("shell.docx", OFFICE_SHELL, "shell.docx"),
+    ("shell.xlsx", OFFICE_SHELL, "shell.xlsx"),
+    ("shell.pptx", OFFICE_SHELL, "shell.pptx"),
+    ("wrong.xlsx", DOCX, "wrong.xlsx"),
+    ("locked.odt", ENCRYPTED_ODT, "locked.odt"),
+    ("packed.odt", UNKNOWN_COMPRESSION_ODT, "packed.odt"),
+    ("deflate.odt", _corrupt_odt(zipfile.ZIP_DEFLATED, 0), "deflate.odt"),
+    ("lzma.odt", _corrupt_odt(zipfile.ZIP_LZMA, 4), "lzma.odt"),
     ("evil.PDF", ZIP, "evil.PDF"),
     ("blob", EXE, "blob"),
     ("LOGO.SVG", SVG, ".svg"),
@@ -144,6 +187,25 @@ async def test_an_attachment_request_with_a_refused_file_keeps_none_of_its_files
     assert listed.json() == []
 
 
+async def test_an_unreadable_odt_after_a_valid_attachment_answers_415_and_keeps_neither(org_deployment):
+    conversation_id = str(uuid4())
+    url = f"/api/v1/attachments/general/{conversation_id}"
+    async with _client() as client:
+        response = await client.post(
+            f"{url}/upload",
+            files=[
+                ("files", ("notes.txt", b"hello", "text/plain")),
+                ("files", ("locked.odt", ENCRYPTED_ODT, "application/vnd.oasis.opendocument.text")),
+            ],
+            headers=IDENTITY,
+        )
+        listed = await client.get(url, headers=IDENTITY)
+
+    assert response.status_code == 415, response.text
+    assert "locked.odt" in response.json()["detail"]
+    assert listed.json() == []
+
+
 async def test_an_allowed_attachment_is_stored(org_deployment):
     conversation_id = str(uuid4())
     async with _client() as client:
@@ -173,6 +235,7 @@ async def test_a_project_upload_refuses_each_unsupported_file_and_writes_the_res
                 ("files", ("memo.docx", DOCX, "application/octet-stream")),
                 ("files", ("evil.pdf", EXE, "application/pdf")),
                 ("files", ("logo.svg", SVG, "image/svg+xml")),
+                ("files", ("packed.odt", UNKNOWN_COMPRESSION_ODT, "application/octet-stream")),
                 ("files", ("main.py", b"print(1)\n", "text/x-python")),
             ],
             headers=IDENTITY,
@@ -185,6 +248,7 @@ async def test_a_project_upload_refuses_each_unsupported_file_and_writes_the_res
     assert results["memo.docx"]["ok"] and results["main.py"]["ok"]
     assert not results["evil.pdf"]["ok"] and "evil.pdf" in results["evil.pdf"]["error"]
     assert not results["logo.svg"]["ok"] and ".svg" in results["logo.svg"]["error"]
+    assert not results["packed.odt"]["ok"] and "isn't a valid .odt file" in results["packed.odt"]["error"]
     assert refused_read.status_code == 404
     assert written_read.content == DOCX
 
@@ -214,3 +278,4 @@ async def test_the_editor_still_writes_an_svg_inside_an_artifact_folder(org_depl
         )
 
     assert response.status_code == 200, response.text
+

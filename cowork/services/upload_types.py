@@ -12,7 +12,9 @@ behind: the writers remove a partial copy when its source raises.
 from __future__ import annotations
 
 import codecs
+import lzma
 import zipfile
+import zlib
 from pathlib import PurePath
 from typing import BinaryIO
 
@@ -21,7 +23,13 @@ SUPPORTED_KINDS = (
     "and plain text files such as code, Markdown, CSV, JSON, YAML or XML"
 )
 
-_OFFICE_ZIP = ("docx", "xlsx", "pptx")
+# The part each Office format's package is built around: a zip with only
+# [Content_Types].xml is not a document of any of them.
+_OFFICE_MAIN_PART = {
+    "docx": "word/document.xml",
+    "xlsx": "xl/workbook.xml",
+    "pptx": "ppt/presentation.xml",
+}
 _ODT_MIMETYPE = b"application/vnd.oasis.opendocument.text"
 
 _SIGNATURES: dict[str, tuple[bytes, ...]] = {
@@ -87,7 +95,7 @@ def check_text(filename: str, data: bytes) -> None:
 
 
 def _zip_has(source: BinaryIO, ext: str) -> bool:
-    """Whether the zip ``source`` holds the entry an ``ext`` document must.
+    """Whether the zip ``source`` holds the entries an ``ext`` document must.
     Reads only the zip's directory (and odt's few-byte mimetype entry), then
     puts ``source`` back where it was."""
     start = source.tell()
@@ -97,9 +105,13 @@ def _zip_has(source: BinaryIO, ext: str) -> bool:
                 try:
                     with archive.open("mimetype") as entry:
                         return entry.read(len(_ODT_MIMETYPE) + 1) == _ODT_MIMETYPE
-                except KeyError:
+                # RuntimeError: the entry is encrypted. NotImplementedError: its
+                # compression method is one zipfile can't read. zlib/lzma
+                # errors: its compressed bytes are corrupt.
+                except (KeyError, RuntimeError, NotImplementedError, zlib.error, lzma.LZMAError):
                     return False
-            return "[Content_Types].xml" in archive.namelist()
+            names = set(archive.namelist())
+            return "[Content_Types].xml" in names and _OFFICE_MAIN_PART[ext] in names
     except (zipfile.BadZipFile, OSError, ValueError, EOFError):
         return False
     finally:
@@ -111,7 +123,7 @@ def _matches_signature(source: BinaryIO, ext: str, head: bytes) -> bool:
         return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
     if not head.startswith(_SIGNATURES.get(ext, ())):
         return False
-    if ext in _OFFICE_ZIP or ext == "odt":
+    if ext in _OFFICE_MAIN_PART or ext == "odt":
         return _zip_has(source, ext)
     return True
 
