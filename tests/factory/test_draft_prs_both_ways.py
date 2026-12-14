@@ -1,5 +1,5 @@
 """Both ways for ``pr_create_draft`` (both_ways_draft_prs.py). The base runs come from the fixture below, which the
-same module captured in an export of 22755186b, the factory-m0 commit this branch merged last, where no agent can call
+same module captured in an export of 4bc96d13e, the factory-m0 commit this branch merged last, where no agent can call
 the tool. The head runs here.
 
 Each call shows exactly one draft PR ask, each Allow once in the window pushes once, and nothing pushes without one:
@@ -45,9 +45,9 @@ from tests.factory.both_ways_draft_prs import CASES, FREE, AskSeen, CaseRun, Dra
 
 world = draft_pr_world.world
 
-BASE_COMMIT = "22755186b63b0105864ba98771a50973eeaba97d"
+BASE_COMMIT = "4bc96d13e62633f7b3db109b6874c28ef90330e4"
 BASE = DraftPrRuns.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "draft_prs_both_ways_22755186b.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "draft_prs_both_ways_4bc96d13e.json").read_text(encoding="utf-8"),
 )
 PR = "acme/alpha#100 draft"
 WINDOW = ["inbox", "tab"]

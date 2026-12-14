@@ -49,6 +49,7 @@ from cowork.factory.event_stream import (
     stream_position,
 )
 from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
+from cowork.factory.inbox_routes import router as inbox_router
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
 from cowork.factory.launch_routes import factory_route, router as launch_router
 from cowork.factory.library_preferences import router as library_preferences_router
@@ -99,6 +100,7 @@ router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
 router.include_router(ask_router)
 router.include_router(start_router)
 router.include_router(lifecycle_router)
+router.include_router(inbox_router)
 router.include_router(kind_of_work_router)
 router.include_router(standards_router)
 router.include_router(library_router)

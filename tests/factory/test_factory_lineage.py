@@ -707,8 +707,9 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
     leaves the send checks' revision ``ef7e5a025404`` in place on its own branch, and last one step down that branch.
     The first step leaves the draft PR asks' revision ``3c9ec1715df6`` as a head of its own, since it sits on
     ``a6e9c78b1510``, and the MindsHub totals rollback's next step, a downgrade to ``3c9ec1715df6@-1``, drops it alone.
-    It ends at ``e97b69664e07`` alone, the head of the sidecar before the send checks, without their seven columns, and
-    the next upgrade adds them again."""
+    It ends at ``e97b69664e07``, the head of the sidecar before the send checks, without their seven columns, beside
+    the Inbox read state's revision ``b4e1d7c2a9f0``, whose join ``f8aac905e9d7`` the downgrade to ``e97b69664e07``
+    removes. The next upgrade adds them again."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -734,10 +735,10 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
             every_column = all_columns(connection)
             assert send_checks <= every_column
             command.downgrade(config, "c6835d42ea91@a6e9c78b1510")
-            assert lineage.factory_heads(connection=connection) == ("3c9ec1715df6", "f17cfa212d09")
+            assert lineage.factory_heads(connection=connection) == ("3c9ec1715df6", "f17cfa212d09", "f8aac905e9d7")
             assert ("asks", "draft_pr") in all_columns(connection)
             command.downgrade(config, "3c9ec1715df6@-1")
-            assert lineage.factory_heads(connection=connection) == ("f17cfa212d09",)
+            assert lineage.factory_heads(connection=connection) == ("f17cfa212d09", "f8aac905e9d7")
             assert ("asks", "draft_pr") not in all_columns(connection)
             command.downgrade(config, "07f2d2869f47")
             command.downgrade(config, "07f2d2869f47@-1")
@@ -745,7 +746,7 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
             assert "ef7e5a025404" in lineage.factory_heads(connection=connection)
             assert send_checks <= all_columns(connection)
             command.downgrade(config, "ef7e5a025404@-1")
-            assert lineage.factory_heads(connection=connection) == ("e97b69664e07",)
+            assert lineage.factory_heads(connection=connection) == ("b4e1d7c2a9f0", "e97b69664e07")
             assert not send_checks & all_columns(connection)
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -792,7 +793,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources", "factory_claude_usage_periods"} | {"factory_work_item_counters"})
+                               "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1169,6 +1170,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
         "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports", "factory_lifecycle_operations",
+        "factory_inbox_read_state",
         "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
         "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
         "factory_hosted_tabs", "factory_launch_cancellations", "factory_hosted_exits",
@@ -1677,7 +1679,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert set(inspect(connection).get_table_names()) == head_tables - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                "factory_memory_sources",
+                "factory_memory_sources", "factory_inbox_read_state",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1729,7 +1731,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources", "factory_claude_usage_periods"} - tray_tables
+                               "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1801,7 +1803,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_claude_usage_periods",
+                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:

@@ -2,8 +2,8 @@
 the world of draft_pr_world.py, recording what each case leaves: the asks, the pushes, the PRs opened and each call's
 result.
 
-The module imports only what the base commit 22755186b had, where the tool doesn't exist. It ran in an export of that
-commit to capture fixtures/draft_prs_both_ways_22755186b.json, and test_draft_prs_both_ways.py runs it at the head and
+The module imports only what the base commit 4bc96d13e had, where the tool doesn't exist. It ran in an export of that
+commit to capture fixtures/draft_prs_both_ways_4bc96d13e.json, and test_draft_prs_both_ways.py runs it at the head and
 compares. To capture the base again, export the commit with `git archive`, copy this module and draft_pr_world.py into
 its tests/factory and the recorded hook (``RECORDED``) into its fixtures, and run this module there as a test file,
 without xdist, with DRAFT_PRS_BOTH_WAYS_CAPTURE naming the fixture's path and DRAFT_PRS_BOTH_WAYS_COMMIT the full

@@ -178,6 +178,23 @@ async def test_deny_returns_ask_denied_and_reaches_no_github_write(world, harnes
     assert (closed.state, closed.decision) == ("answered", "deny")
 
 
+def new_line(world) -> tuple[str, str, dict]:
+    """The work item's one Inbox New entry: its key, line code and values."""
+    entry, = read_factory_state(db_uri=world.db_uri, owner_user_id="owner").unread
+    return entry.entry_key, entry.unread_reason, entry.unread_params.model_dump(exclude_defaults=True)
+
+
+async def test_the_calls_own_ask_marks_its_work_item_new_with_the_branch_and_the_repository(world):
+    """The window words the line from the branch and the repository, never from the card's English question."""
+    scope = launch(world, "build-1")
+    task = asyncio.create_task(call(world, token(scope, "build-1")))
+    row = await opened(world)
+    assert new_line(world) == (world.item_id, "ask.draft_pr",
+                               {"agent": "build", "target": BRANCH, "repo": "acme/alpha"})
+    await answer(world, row, DENY)
+    assert await task == Refused("ask_denied")
+
+
 async def test_the_answer_takes_only_allow_once_or_deny_with_no_note(world):
     scope = launch(world, "build-1")
     task = asyncio.create_task(call(world, token(scope, "build-1")))
@@ -1206,6 +1223,20 @@ async def test_a_hook_whose_tool_input_leaves_out_merge_after_is_the_calls_one_a
     assert result.number == 100 and world.github.tip("alpha") is not None
     closed, = asks(world)
     assert (closed.state, closed.decision) == ("answered", "allow_once")
+
+
+@pytest.mark.parametrize(("tool_input", "answerable_in", "line"), [
+    (CALL, ["inbox", "tab"], ("ask.draft_pr", {"agent": "build", "target": BRANCH, "repo": "acme/alpha"})),
+    # Input the card can't show leaves the ask in the Terminal with the tool's name as its summary, which names no
+    # action, so the line reads as a Reaches other people ask's with none.
+    ({**CALL, "title": ""}, ["tab"], ("ask.reaches_people", {"agent": "build"})),
+])
+async def test_a_claude_code_tabs_hook_ask_marks_its_work_item_new(world, tool_input, answerable_in, line):
+    scope = launch(world, "build-1", harness="claude_code")
+    permission_request(world, scope, "build-1", 3, tool_input=tool_input)
+    row, = asks(world)
+    assert (row.kind, row.source, row.answerable_in) == ("reaches_people", "hook", answerable_in)
+    assert new_line(world) == (world.item_id, *line)
 
 
 async def test_a_claude_code_tabs_window_deny_reaches_the_agent_as_ask_denied(world):

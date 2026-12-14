@@ -1077,6 +1077,30 @@ class PendingMeasurement(FactoryModel, table=True):
     payload: dict[str, Any] = Field(sa_type=sa.JSON)
 
 
+class FactoryInboxReadState(FactoryModel, table=True):
+    """One user's read state for one Inbox entry, a work item: whether it is New, and its one line.
+
+    ``cowork.factory.inbox_new`` marks an entry when an event on its list
+    changes what the user must do or know, and the window's open moves
+    ``last_read_seq`` past the mark. The entry is New while ``marked_seq`` is
+    above ``last_read_seq``.
+    """
+
+    __tablename__ = "factory_inbox_read_state"
+
+    user_id: str = Field(primary_key=True)
+    #: The work item's ID; the coordinator's own cards keep no read state.
+    entry_key: str = Field(primary_key=True, foreign_key="factory_work_items.id", ondelete="CASCADE")
+    #: The stream seq through which the user last opened the entry.
+    last_read_seq: int = 0
+    #: The seq of the newest event that marked the entry New; it also orders In progress.
+    marked_seq: int = 0
+    #: The New line's code, such as ``ask.permission.command``, which the window renders with its values.
+    unread_reason: str | None = None
+    #: The New line's values, such as the agent and the command (``inbox_new.NewLineParams``).
+    unread_params: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+
+
 class FactoryMindshubRead(FactoryModel, table=True):
     """When an agent's MindsHub total is next read, and what its last read covered.
 
