@@ -8,6 +8,7 @@ New, and a new ask of the six kinds brings it back at once.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -23,7 +24,7 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, stream_position
 from cowork.factory.inbox_new import NewLine, NewLineParams, mark, mark_read, release_due_reminders
 from cowork.factory.inbox_view import in_view, report_in_view
-from cowork.factory.inbox_watch import emit_idle_waits, release_due_work_items
+from cowork.factory.inbox_watch import emit_idle_waits, release_due_work_items, watch_inbox
 from cowork.factory.library_contracts import summary_line
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryWorkItemRow, MailMessage
@@ -227,6 +228,8 @@ def test_the_newest_event_replaces_the_line(store):
     lambda s: ev.WaitingUser(**s.scope(), source="hook", data=ev.WaitingUserData(marked_new=False)),
     lambda s: ev.MailWakeBlocked(**s.scope(), source="sidecar", source_event_id="m",
                                  data=ev.MailWakeBlockedData(mail_id="m", to_session_id="s-build", reason="no_wait")),
+    lambda s: ev.ReportWritten(**s.scope(), work_item_id=s.item_id, source="sidecar",
+                               data=ev.ReportWrittenData(page_id="p-source", report_kind="source")),
 ])
 def test_quiet_events_mark_nothing_and_move_nothing(store, event):
     before = store.changed_seq()
@@ -321,6 +324,20 @@ def test_a_reminder_comes_due_marked_new_with_its_line(store):
         assert release_due_reminders(session=session, now=ten + timedelta(hours=7, minutes=59)) == []
 
     assert release_due_work_items(db_uri=store.db_uri, now=ten + timedelta(hours=8)) == [store.item_id]
+    assert _snoozed_until(store) is None
+    assert store.unread() == {store.item_id: ("reminder_due", {})}
+
+
+async def test_a_reminder_that_came_due_while_cowork_was_quit_returns_at_the_next_start(store):
+    # The reminder is stored; the time passes with no sidecar running.
+    set_snooze(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.item_id,
+               until=datetime.now(UTC) - timedelta(minutes=1))
+    assert store.unread() == {}
+
+    # The next start's watcher releases it on its first pass, before any wait.
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(watch_inbox(db_uri=store.db_uri), timeout=2)
+
     assert _snoozed_until(store) is None
     assert store.unread() == {store.item_id: ("reminder_due", {})}
 
