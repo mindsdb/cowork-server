@@ -1966,7 +1966,6 @@ def _write_project_file(
 ):
     _require_workspace_path(path, scoped)
     _require_canonical_workspace(path, scoped)
-    _require_artifact_owner_for_mutation(path, scoped, project_name)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
@@ -1975,6 +1974,7 @@ def _write_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     body = req.content or ""
     encoded = body.encode("utf-8")
@@ -2397,7 +2397,6 @@ def _delete_project_file(
     principal: Principal | None,
 ):
     _require_workspace_path(path, scoped)
-    _require_artifact_owner_for_mutation(path, scoped, project_name)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
@@ -2406,6 +2405,7 @@ def _delete_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     instructions_context: _InstructionsDeleteContext | None = None
     if is_instructions_path:

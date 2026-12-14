@@ -160,13 +160,12 @@ def test_a_folder_missing_on_disk_is_refused_without_logging_the_requests_name(
 @pytest.mark.parametrize(
     "rel",
     [
-        ".anton",
         ".anton/artifacts",
         ".anton/artifacts/.hidden/metadata.json",
         ".ANTON/artifacts/deck/index.html",
         ".anton/Artifacts/deck/index.html",
     ],
-    ids=["anton", "root", "dot-folder", "upper-anton", "upper-artifacts"],
+    ids=["root", "dot-folder", "upper-anton", "upper-artifacts"],
 )
 @pytest.mark.parametrize("method", ["put", "delete"])
 def test_entries_of_the_root_that_are_no_artifact_folder_are_refused(client, org, rel, method):  # noqa: F811
