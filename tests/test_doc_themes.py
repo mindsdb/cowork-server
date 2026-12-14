@@ -151,3 +151,69 @@ def test_an_invalid_theme_is_refused_and_saves_nothing(service):
 @pytest.mark.parametrize("theme_id", ["not-a-uuid", str(UUID(int=7))])
 def test_an_unknown_id_is_not_found(service, theme_id):
     _refused(lambda: service(LOCAL_SCOPE).delete(theme_id), "not_found", 404)
+
+
+# ---------------------------------------------------------------- over HTTP
+
+
+@pytest.fixture
+def client(monkeypatch, service):
+    from fastapi.testclient import TestClient
+
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.server import create_app
+
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    get_app_settings.cache_clear()
+    yield TestClient(create_app())
+    get_app_settings.cache_clear()
+
+
+def test_save_list_and_delete_over_http(client):
+    res = client.post("/api/v1/doc-themes/", json=_theme("Ocean", text="#E6E6E6", tabs="right", extra="x"))
+    assert res.status_code == 201, res.text
+    saved = res.json()
+    assert {k: v for k, v in saved.items() if k not in ("id", "createdAt")} == {
+        "name": "Ocean", "font": "inter", "text": "#e6e6e6", "background": "#1e1f22", "pageWidth": 760, "tabs": "right",
+    }
+    client.post("/api/v1/doc-themes/", json=_theme("Paper"))
+    assert [t["name"] for t in client.get("/api/v1/doc-themes/").json()] == ["Ocean", "Paper"]
+
+    assert client.delete(f"/api/v1/doc-themes/{saved['id']}").status_code == 204
+    assert [t["name"] for t in client.get("/api/v1/doc-themes/").json()] == ["Paper"]
+    gone = client.delete(f"/api/v1/doc-themes/{saved['id']}")
+    assert gone.status_code == 404 and gone.json()["detail"]["code"] == "not_found"
+
+
+def _detail(res, status: int) -> dict:
+    assert res.status_code == status, res.text
+    return res.json()["detail"]
+
+
+def test_http_refusals_carry_a_code_and_a_message(client):
+    invalid = _detail(client.post("/api/v1/doc-themes/", json=_theme("Ocean", pageWidth=True)), 422)
+    assert invalid["code"] == "invalid_theme" and "pageWidth" in invalid["message"]
+    assert _detail(client.post("/api/v1/doc-themes/", json=_theme("dark")), 409)["code"] == "name_reserved"
+    assert client.post("/api/v1/doc-themes/", json=_theme("Ocean")).status_code == 201
+    taken = _detail(client.post("/api/v1/doc-themes/", json=_theme("OCEAN")), 409)
+    assert taken["code"] == "name_taken" and "OCEAN" in taken["message"]
+    assert _detail(client.delete("/api/v1/doc-themes/not-a-uuid"), 404)["code"] == "not_found"
+
+
+def test_a_body_that_is_not_an_object_gets_fastapis_own_422(client):
+    res = client.post("/api/v1/doc-themes/", json=["not", "a", "theme"])
+    assert res.status_code == 422 and isinstance(res.json()["detail"], list)
+
+
+def test_the_routes_answer_403_and_an_empty_list_to_a_scope_with_no_person(service):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import doc_themes
+
+    scoped = service(_org(None)).session
+    assert doc_themes.list_doc_themes(scoped) == []
+    for call in (lambda: doc_themes.save_doc_theme(scoped, _theme("Ocean")),
+                 lambda: doc_themes.delete_doc_theme(str(UUID(int=5)), scoped)):
+        with pytest.raises(HTTPException) as err:
+            call()
+        assert err.value.status_code == 403 and err.value.detail["code"] == "no_person"

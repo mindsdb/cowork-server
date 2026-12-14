@@ -114,6 +114,8 @@ Everything is under `/api/v1/docs` and addressed like the artifact workspace rou
 | GET | `/{project}/{artifact}/export?format=md\|html\|docx\|pdf` | Download. Word and PDF are made as an artifact's export makes them (the fetch-free inliner, the Word writer, and for PDF the render service a deployment configures); the read's `capabilities.exportFormats` says which this deployment offers. They carry images beside the doc; a web image is left out, never fetched. |
 | GET | `/events?conversation_id=` | SSE `doc.created` / `doc.updated` for docs the agent touches in that conversation |
 
+A person's saved themes are under `/api/v1/doc-themes`, each person's own in every mode (`cowork/services/doc_themes.py`): `GET /` lists them oldest first; `POST /` saves `{name, font, text, background, pageWidth, tabs}` → 201; `DELETE /{id}` → 204. A refusal answers `detail: {code, message}`, and the editor translates `code`: `invalid_theme` (422, the validator's message), `name_reserved` (409, Default, Light or Dark), `name_taken` (409, a name the person already uses in any case), `limit_reached` (409, 50 themes), `not_found` (404, also for another person's theme) and `no_person` (403, a scope with no person, which also lists none). A body that is not a JSON object gets FastAPI's own 422. The writes need the window proof. A saved theme is never edited.
+
 `POST /api/v1/responses` takes three optional fields:
 
 - `docs: true`: the client shows docs, so the agent may write them. Without it (or one of the two below, which imply it) the turn has no doc tools.
@@ -168,6 +170,7 @@ Tests, in `tests/`:
 - `test_docs_sharing.py`: which docs are shared, catching them up at startup, and the debouncer.
 - `test_docs_history.py`: what changed between versions, the history listed, restoring and undoing.
 - `test_docs_theme.py`, `test_docs_theme_ops.py`, `test_docs_page_theme.py`: a doc's theme, `set_theme`, and the page drawn in it.
+- `test_doc_themes.py`: a person's saved themes.
 
 By hand: run the app against a server with a throwaway `COWORK_HOME` (never your own `~/.cowork`). The editor's tests sit beside it in the cowork repo, under `src/renderer/cowork/components/doc/`.
 
