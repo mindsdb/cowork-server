@@ -290,9 +290,11 @@ def test_event_failure_rolls_back_the_item_membership_and_prompt(store, monkeypa
     assert get_work_item(**args) == item
     started = start_work_item(**args, session_id="first", flow_step="start_work", launch_id="first", start_line="Go!")
     assert len(started.prompts) == 1
-    # With no user pick at the first start, classification remains editable.
-    assert patch_work_item(**args, patch=WorkItemPatch(work_kind="docs")).work_kind == "docs"
-    assert patch_work_item(**args, patch=WorkItemPatch(work_kind="tests")).work_kind == "tests"
+    # A started work item with no kind takes the user's pick, which is fixed at once.
+    picked = patch_work_item(**args, patch=WorkItemPatch(work_kind="docs"))
+    assert (picked.work_kind, picked.work_kind_fixed) == ("docs", True)
+    with pytest.raises(WorkKindFixed):
+        patch_work_item(**args, patch=WorkItemPatch(work_kind="tests"))
 
 
 @pytest.mark.parametrize("data", [

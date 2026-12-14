@@ -20,6 +20,7 @@ from cowork.factory.contract import (
     FACTORY_QUEUED_SENDS_PATH,
     FACTORY_SEND_RECORD_PATH,
     FACTORY_SEND_RECORD_TAKEN_PATH,
+    FACTORY_SEND_RECORDS_PATH,
     FACTORY_SIGNED_IN_HEADER,
 )
 from cowork.factory.event_stream import append_event
@@ -29,6 +30,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.records import read_interventions
 from cowork.factory.records_delete import delete_agent_records, delete_all_records
 from cowork.factory.send_records import record_key
+from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_message import submitted_positions
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.tray_setup import (
@@ -180,6 +182,23 @@ def test_written_mail_delivery_clears_only_earlier_holds_and_refreshes_the_windo
     assert _put(client=library_api, body={**body, "mail_batch_id": new_batch}, record_id=OTHER_RECORD).status_code == 200
 
 
+def test_a_written_mail_delivery_gets_no_after_send_states_and_no_list_row(store, library_api, writer):
+    # A mail delivery is a fixed nudge, not a message that wants an answer.
+    batch = _held_message(db_uri=store.db_uri, mail_id="nudge")
+    body = _queued(text="Read your new messages with mail_read.", box="mail_delivery", mail_batch_id=batch)
+    assert _put(client=library_api, body=body).status_code == 200
+    assert _record(store=store).check_due_at is None
+    assert _put(client=library_api, body=_written(box="mail_delivery")).status_code == 200
+    written = _record(store=store)
+    assert (written.state, written.text, written.check_due_at) == ("written", None, None)
+    assert settle_due_sends(db_uri=store.db_uri, now=datetime.now(UTC) + timedelta(hours=1)) == 0
+    assert _record(store=store).state == "written"
+    listed = library_api.get(FACTORY_SEND_RECORDS_PATH, params={"session_id": WRITER})
+    assert (listed.status_code, listed.json()) == (200, {"records": []})
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "send_record.changed")).all() == []
+
+
 def test_recovered_mail_delivery_and_repeated_completion_acknowledge_only_the_original_batch(store, library_api, writer):
     batch = _held_message(db_uri=store.db_uri, mail_id="first")
     body = _queued(text="Read your new messages with mail_read.", box="mail_delivery", mail_batch_id=batch)
@@ -308,20 +327,21 @@ def test_a_queued_write_after_an_exit_before_any_hook_closes_the_record(*, store
     assert (answer["delivered"], answer["record"]["state"], answer["record"]["text"]) == (None, "tab_gone", TEXT)
 
 
-def test_a_written_write_keeps_only_the_texts_digest_and_answers_a_repeat_as_it_stands(
+def test_a_written_write_keeps_the_text_beside_its_digest_and_answers_a_repeat_as_it_stands(
     *, store, library_api, writer,
 ):
+    """The text stays for the user's Retry or Ask again until the record is answered or resolved."""
     _put(client=library_api, body=_queued())
     entered = datetime.now(UTC) - timedelta(seconds=1)
     response = _put(client=library_api, body=_written(entered_at=entered))
     assert response.status_code == 200, response.text
     record = response.json()["record"]
-    assert (record["state"], record["text"], record["reason"]) == ("written", None, None)
+    assert (record["state"], record["text"], record["reason"]) == ("written", TEXT, None)
     assert datetime.fromisoformat(record["written_at"]) == entered
     assert response.json()["delivered"] is None
     stored = _record(store=store)
     assert (stored.text, stored.text_sha256, stored.text_length, stored.writer_state) == (
-        None, _sha256(text=TEXT), len(TEXT), "idle",
+        TEXT, _sha256(text=TEXT), len(TEXT), "idle",
     )
     repeat = _put(client=library_api, body=_written(entered_at=entered + timedelta(seconds=3)))
     assert (repeat.status_code, repeat.json()["record"]) == (200, record)
@@ -524,7 +544,26 @@ def test_a_prompt_whose_hook_lands_before_the_written_write_still_marks_the_reco
     assert _spans(store=store, prompt_id="p-1") == [("typed", 0, len(TEXT))]
     _put(client=library_api, body=_written(entered_at=hooked - timedelta(milliseconds=50)))
     stored = _record(store=store)
-    assert (stored.state, stored.typed_at, stored.text_sha256) == ("written", hooked, _sha256(text=TEXT))
+    # The written write keeps the mark, and the marked prompt reads the record.
+    assert (stored.state, stored.typed_at, stored.read_at, stored.text_sha256) == (
+        "read", hooked, hooked, _sha256(text=TEXT),
+    )
+
+
+def test_a_mail_delivery_whose_prompt_lands_before_its_written_write_never_reads(*, store, library_api):
+    capability = _typed_writer(store=store)
+    nudge = "Read your new messages with mail_read."
+    batch = _held_message(db_uri=store.db_uri, mail_id="early")
+    body = _queued(text=nudge, box="mail_delivery", mail_batch_id=batch)
+    assert _put(client=library_api, body=body).json()["delivered"] == "to_type"
+    hooked = datetime.now(UTC)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=nudge, prompt_id="p-1", received_at=hooked)
+    _put(client=library_api, body=_written(box="mail_delivery", entered_at=hooked - timedelta(milliseconds=50)))
+    hook(capability=capability, kind="Stop", last_assistant_message="", prompt_id="p-1")
+    stored = _record(store=store)
+    assert (stored.state, stored.read_at) == ("written", None)
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "send_record.changed")).all() == []
 
 
 def test_a_held_queued_record_marks_no_prompt(*, store, library_api):
@@ -842,7 +881,7 @@ def test_the_start_read_takes_the_guards_of_a_write_and_a_refused_read_closes_no
 def test_the_start_read_closes_a_queued_record_a_prompt_took_as_typed_as_written(*, store, library_api):
     """The prompt's hook marked the record before desktop main's written
     write, which never landed: the words went to the writer, so they never
-    come back."""
+    come back to a box, and the prompt read the record."""
     capability = _typed_writer(store=store)
     assert _put(client=library_api, body=_queued()).json()["delivered"] == "to_type"
     hooked = datetime.now(UTC)
@@ -856,13 +895,13 @@ def test_the_start_read_closes_a_queued_record_a_prompt_took_as_typed_as_written
     assert [row["record_id"] for row in body["records"]] == [OTHER_RECORD]
     assert body["returned"] == []
     stored = _record(store=store)
-    assert (stored.state, stored.text, stored.written_at, stored.typed_at, stored.writer_state) == (
-        "written", None, hooked, hooked, "idle",
+    assert (stored.state, stored.text, stored.written_at, stored.typed_at, stored.read_at, stored.writer_state) == (
+        "read", TEXT, hooked, hooked, hooked, "idle",
     )
     assert (stored.text_sha256, stored.text_length) == (_sha256(text=TEXT), len(TEXT))
-    # Desktop main's late written write repeats the record's state, so it answers as it stands.
+    # Desktop main's late written write repeats Cowork's Enter, so it answers as it stands.
     late = _put(client=library_api, body=_written(entered_at=hooked))
-    assert (late.status_code, late.json()["record"]["state"]) == (200, "written")
+    assert (late.status_code, late.json()["record"]["state"]) == (200, "read")
 
 
 def _delete(*, store, operation: str, session_id: str = WRITER) -> None:

@@ -85,7 +85,7 @@ Keep the keys from version to version:
 
 ## Replies to your notes
 
-The user can highlight passages on your page, write a note on each, and send them to you. The message opens with the send's ID, such as `snd_1`, and gives each note as "Passage <n>" with the quoted passage, the user's note and a `library:<page_id>#L<line>` link. A long send asks you to read the notes with the `tray_read` tool instead.
+The user can highlight passages on your page, write a note on each, and send them to you. The message opens with the send's ID, such as `snd_1`, and gives each note as "Passage <n>" with the quoted passage, the user's note and a `library:<page_id>#L<line>` link. It ends with the send's thread address, `Thread: library:<page_id>#<send_id>`. A long send asks you to read the notes with the `tray_read` tool instead, and still ends with that address.
 
 After you answer the notes, append your answer to your own findings page, under `## Replies to your notes`. If the page has no such section yet, add it right before `## How I checked`. Add your newest replies at the end of the section, and leave every other section as it was. Write one block for each passage:
 
@@ -101,8 +101,8 @@ You: Is this only on staging?
 Build: Yes. Staging's session store restarts nightly, so the header comes back empty for a minute.
 ```
 
-- Number each passage as the message numbers it. With `tray_read`, number the notes in the order it returns them, from 1, across every part.
-- Link the send's thread with the address the message gives. When the message gives none, build it from the page's ID and the send's ID, as `library:<page_id>#<send_id>`.
+- Number each passage as the message numbers it. With `tray_read`, use each note's `number`.
+- Link the send's thread with the address on the message's `Thread:` line.
 - Quote the passage's text with `>` at the start of each line.
 - Put the user's note after `You:`, and your answer after your agent's name, the one your start line opens with, such as `Start work:`, `Build:` or `Review:`. Use that name even when your work item's kind is Debug or General.
 - Write the replies only on your own findings page. When you have none, create it with `library_write`, kind `findings`. Never write them on a page another agent wrote.
