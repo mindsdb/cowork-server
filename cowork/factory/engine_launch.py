@@ -16,7 +16,8 @@ from cowork.factory.branch_worktrees import WorktreeHeld
 from cowork.factory.contract import GoCheckAnswer, GoCheckRequest
 from cowork.factory.go_records import GoPick, engine_go_holds, engine_task_mode
 from cowork.factory.launches import (
-    GoRefused, PermissionChanged, approved_launch, fail_launch, reinstall_mcp_shim_if_missing, use_go_in_transaction,
+    GoRefused, PermissionChanged, TeamSourcesUnreadable, approved_launch, factory_skill_layers, fail_launch,
+    reinstall_mcp_shim_if_missing, use_go_in_transaction,
 )
 from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorktree
 from cowork.factory.notifier import notifier_for
@@ -95,6 +96,11 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             assert item is not None
             skill_names = starter_skill_names(item.work_kind, pick.flow_agent)
             try:
+                skill_layers = factory_skill_layers(session=session, project_id=item.project_id)
+            except TeamSourcesUnreadable as error:
+                # The task's preparation reads the same catalog, so it would fail the start after the yes.
+                raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
+            try:
                 folders = engine_workspaces(
                     session=session, owner=row.user_id, session_id=request.session_id, item=item,
                     flow_agent=pick.flow_agent, allow_failed_setup=request.allow_failed_setup,
@@ -110,8 +116,8 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         try:
             create_task(
                 body=body, factory_workspace=FactoryTaskWorkspace(
-                    session_id=request.session_id, folders=folders, skill_names=skill_names, db_uri=db_uri,
-                    before_start=bind, start_failed=start_failed,
+                    session_id=request.session_id, folders=folders, skill_names=skill_names, skill_layers=skill_layers,
+                    db_uri=db_uri, before_start=bind, start_failed=start_failed,
                     permission_mode=body.permission_mode, writes_code=pick.flow_agent not in NO_CODE_AGENTS,
                 ),
             )

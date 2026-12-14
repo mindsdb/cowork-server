@@ -163,16 +163,41 @@ def test_an_unreadable_managed_skill_stays_reserved_but_not_readable(managed_dir
 
 def test_a_skill_root_that_is_a_file_reads_as_empty_without_an_error(tmp_path, caplog, owned_logger):
     """A read-only skill root that is missing or a file holds no skills, and
-    logs nothing: only a root the server's user can't list is an error."""
-    from cowork.managed import ManagedSkills, readonly_skill_dirs
+    logs nothing: only a root the server's user can't list is an error. The
+    answer still says why it couldn't be listed, for a reader that refuses on
+    a lost root (cowork.coding.skill_layers)."""
+    from cowork.managed import readonly_skill_dirs
 
     root = tmp_path / "not-a-folder"
     root.write_text("")
     owned_logger("cowork.managed", level=logging.ERROR)
 
-    assert readonly_skill_dirs(root) == ManagedSkills({}, frozenset())
-    assert readonly_skill_dirs(tmp_path / "missing") == ManagedSkills({}, frozenset())
+    for read, error in ((readonly_skill_dirs(root), NotADirectoryError),
+                        (readonly_skill_dirs(tmp_path / "missing"), FileNotFoundError)):
+        assert (read.readable, read.reserved, type(read.listing_error)) == ({}, frozenset(), error)
     assert not [record for record in caplog.records if record.name == "cowork.managed"]
+
+
+def test_a_skill_root_that_cant_be_listed_reads_as_empty_with_its_error(tmp_path, caplog, owned_logger, monkeypatch):
+    from cowork.managed import readonly_skill_dirs
+
+    root = tmp_path / "skills"
+    root.mkdir()
+    real_iterdir = Path.iterdir
+
+    def refused(self):
+        if self == root:
+            raise PermissionError(13, "Permission denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", refused)
+    owned_logger("cowork.managed", level=logging.ERROR)
+
+    read = readonly_skill_dirs(root)
+    assert (read.readable, read.reserved, type(read.listing_error)) == ({}, frozenset(), PermissionError)
+    assert any("chmod" in record.getMessage() for record in caplog.records if record.name == "cowork.managed")
+    with_folder = readonly_skill_dirs(tmp_path)
+    assert with_folder.listing_error is None
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX modes, enforced for non-root")

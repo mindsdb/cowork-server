@@ -193,7 +193,9 @@ class _FakeCodexStart(NamedTuple):
     thread_params: list[dict]
 
 
-def _start_fake_codex_session(*, monkeypatch, tmp_path: Path, factory_mcp: EngineMcpServer | None = None) -> _FakeCodexStart:
+def _start_fake_codex_session(
+    *, monkeypatch, tmp_path: Path, factory_mcp: EngineMcpServer | None = None, factory_skill_names: tuple[str, ...] = (),
+) -> _FakeCodexStart:
     """Start a local workspace session on the fake Codex SDK, and record what
     it asks the app-server for."""
     started: list[dict] = []
@@ -224,7 +226,8 @@ def _start_fake_codex_session(*, monkeypatch, tmp_path: Path, factory_mcp: Engin
         cowork_root=tmp_path, workspace=tmp_path,
         config=EngineSessionConfig(
             model="fable", permission_mode=PermissionMode.workspace, inference_api_key="session-inference-token",
-            factory_mcp=factory_mcp,
+            factory_mcp=factory_mcp, factory_skill_names=factory_skill_names,
+            skill_roots=(str(tmp_path / "snapshot"),) if factory_skill_names else None,
         ),
         credentials=EngineCredentials(minds_url="https://upstream", minds_api_key="real-secret"),
         existing_session_id=None, approval_handler=lambda *args: {},
@@ -310,6 +313,16 @@ def test_session_loads_catalog_before_start_and_cleans_up(
     token = "scoped-token" if remote else "session-inference-token"
     assert requests[0].headers["Authorization"] == f"Bearer {token}"
     assert requests[0].url.host == ("gateway" if remote else "127.0.0.1")
+
+
+@pytest.mark.parametrize("factory_skill_names", [(), ("review-own-pr", "Findings-Format")])
+def test_a_factory_tasks_bundled_names_reach_its_skill_policy(monkeypatch, tmp_path, catalog, factory_skill_names):
+    mock_catalog(monkeypatch, catalog)
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path, factory_skill_names=factory_skill_names)
+    try:
+        assert start.session._skill_policy.bundled_names == {name.casefold() for name in factory_skill_names}
+    finally:
+        start.session.close()
 
 
 def test_session_starts_on_fallback_metadata_for_unlisted_model(monkeypatch, tmp_path, catalog):
