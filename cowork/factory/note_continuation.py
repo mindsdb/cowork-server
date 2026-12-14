@@ -12,6 +12,7 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.factory.ask_broker import reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal
 from cowork.factory.branch_worktrees import authority, branch_leases
+from cowork.factory.coordinator_successors import AbandonedReplacement, replacement_reservation
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_RESUME_CONTINUATION_PATH, SessionIdText
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.go_records import GoNotRecorded, GoPick, claude_command_line, record_go_in_transaction
@@ -30,7 +31,7 @@ from cowork.factory.start_routes import start_owner
 from cowork.factory.token_routes import RegistrationStore
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkKind
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import write_transaction, writer_lock
 
 
 class ContinuationRequest(BaseModel):
@@ -38,6 +39,7 @@ class ContinuationRequest(BaseModel):
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
     target_session_id: SessionIdText
     missing_transcript: bool = False
+    replacement_ask_id: str | None = Field(default=None, min_length=1, max_length=255)
     start_line: str | None = None
 
 
@@ -50,6 +52,7 @@ class ContinuationOpening(BaseModel):
     harness: Literal["claude_code", "codex_tab"]
     expected_holder: str | None
     part_label: str | None
+    trust_session_id: SessionIdText | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def _changed() -> HTTPException:
@@ -63,6 +66,16 @@ def _reviewed_target(*, session: Session, owner: str, subject: str, body: Contin
     target = preview.agent if subject == body.target_session_id else preview.coordinator
     if preview.revision != body.revision or target is None or target.session_id != body.target_session_id:
         raise ResumeError("resume_changed")
+    if body.replacement_ask_id is not None:
+        from cowork.factory.coordinator_lifecycle import reviewing_replacement
+
+        if (body.missing_transcript or subject != target.session_id or target.flow_agent != "coordinator"
+                or target.harness not in HOSTED_HARNESSES or target.state != "stopped" or target.note is None
+                or body.start_line is None or not body.start_line.strip()
+                or not reviewing_replacement(session=session, owner=owner, project_id=target.project_id,
+                                             session_id=subject, ask_id=body.replacement_ask_id)):
+            raise ResumeError("resume_changed")
+        return target, body.start_line
     missing = body.missing_transcript and target.session_id == subject and target.harness == "claude_code"
     if (target.harness not in HOSTED_HARNESSES
             or (missing and (target.conversation_empty or not target.harness_session_id))
@@ -86,6 +99,19 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
     target, line = _reviewed_target(session=session, owner=owner, subject=session_id, body=body)
     if target.harness == "claude_code" and claude_command_line(start_line=line):
         raise HTTPException(status_code=422, detail="invalid_start_line")
+    binding = {**body.model_dump(exclude_none=True), "subject": session_id}
+    if body.replacement_ask_id:
+        reservation = replacement_reservation(session=session, owner=owner, project_id=target.project_id)
+        if reservation is not None:
+            claim = reservation.ask
+            if reservation.trust_session_id is not None and claim.note_continuation == binding:
+                # The user returned to the review while this exact click's trust dialog was open.
+                return ContinuationOpening(
+                    ask_id=claim.ask_id, opened_seq=claim.opened_seq, work_item_id=None, work_kind=None,
+                    flow_agent="coordinator", harness="codex_tab", expected_holder=None, part_label=None,
+                    trust_session_id=reservation.trust_session_id,
+                )
+            raise _changed()
     previous = session.exec(select(AskRow).where(
         AskRow.launch_session_id == target.session_id, AskRow.user_id == owner, AskRow.project_id == target.project_id,
     )).first()
@@ -117,9 +143,12 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
         effort=pick.effort, ultracode=pick.ultracode, work_item_id=target.work_item_id,
         work_kind=item.work_kind if item else None, repositories=item.repositories if item else [],
         branch=item.branch if item else None, working_folder=folder.cwd, part_label=part, start_line=line,
+        replaces=target.session_id if body.replacement_ask_id else None,
     )
     # Both entry points and a lost response recover the same opening for this predecessor.
     opening_key = f"factory/resume-note/{owner}/{target.session_id}/{body.revision}"
+    if body.replacement_ask_id:
+        opening_key += "/replacement/" + body.replacement_ask_id
     if body.start_line is not None:
         opening_key += "/" + hashlib.sha256(body.start_line.encode()).hexdigest()
     ask_id = str(uuid5(NAMESPACE_URL, opening_key))
@@ -133,7 +162,6 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
     for prior in obsolete:
         withdraw_in_transaction(session=session, row=prior, reason="resume_changed")
         prior.launch_failure_reason = "resume_changed"
-    binding = {**body.model_dump(exclude_none=True), "subject": session_id}
     row = session.get(AskRow, ask_id)
     if row is not None:
         if row.note_continuation != binding or row.launch_session_id is not None or row.go_used_at is not None:
@@ -189,10 +217,23 @@ router = APIRouter(route_class=LaunchRoute, dependencies=[Depends(require(Window
 @router.post(factory_route(SESSION_RESUME_CONTINUATION_PATH))
 def start_from_note(*, session_id: SessionIdText, db_uri: RegistrationStore, owner: Annotated[str, Depends(start_owner)],
                     body: ContinuationRequest) -> ContinuationOpening:
-    try:
+    def open_reviewed() -> ContinuationOpening:
         with write_transaction(db_uri=db_uri) as session:
-            result = _open(session=session, db_uri=db_uri, owner=owner, session_id=session_id, body=body)
-    except WorkItemNotFound:
+            return _open(session=session, db_uri=db_uri, owner=owner, session_id=session_id, body=body)
+
+    try:
+        with writer_lock(db_uri=db_uri):
+            try:
+                result = open_reviewed()
+            except AbandonedReplacement as abandoned:
+                # Keep a concurrent registration or trust relaunch from changing the
+                # reservation between the rolled-back check and its cancellation.
+                from cowork.factory.launches import fail_launch
+
+                fail_launch(db_uri=db_uri, session_id=abandoned.session_id, ask_id=abandoned.ask_id,
+                            reason="spawn_failed", abandoned_replacement=True)
+                result = open_reviewed()
+    except (AbandonedReplacement, WorkItemNotFound):
         raise _changed() from None
     except ResumeError as exc:
         raise HTTPException(status_code=404 if str(exc) == "session_not_found" else 409, detail=str(exc)) from None

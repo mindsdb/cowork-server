@@ -263,6 +263,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
     ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
+    ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item and change which repositories and base branches its agents use"
     ),
@@ -324,6 +325,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/branch-prefix", ("PUT",)): (
         "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
+    ),
+    ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
+        "decide whether the person's next Start also starts or resumes the project's coordinator"
     ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"
@@ -624,6 +628,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/publish/update", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/publish/activate", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PATCH",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/access", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/republish", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/restore", ("POST",)): (

@@ -14,11 +14,12 @@ secret, get 403.
 import hmac
 import time
 from collections.abc import Callable, Coroutine
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from pydantic import ValidationError
 
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
@@ -32,7 +33,9 @@ from cowork.factory.contract import (
     HOSTED_TAB_RELAUNCH_PATH,
     HOSTED_TAB_VISIBILITY_PATH,
     HOSTED_TABS_RESTORABLE_PATH,
+    KNOWN_EXIT_HEADER,
     NEWEST_LAUNCH_SEQ_HEADER,
+    REPLACED_SESSION_HEADER,
     REPAIR_MCP_SHIM_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
@@ -139,21 +142,21 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
-        "go_used, go_auto_own_login, go_auto_skips_asks, go_unsupported, mindshub_cost_records_pending, "
+        "go_used, go_auto_own_login, go_auto_skips_asks, go_unsupported, "
         "extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, skill_unavailable with the skill in "
         "X-MindsHub-Error-Skill, its layer in X-MindsHub-Error-Skill-Layer and a team skill's source in "
         "X-MindsHub-Error-Skill-Source, or team_sources_unreadable"
     )},
     503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
 })
-def check_go(body: GoCheckRequest, db_uri: RegistrationStore) -> GoCheckAnswer:
+def check_go(body: GoCheckRequest, db_uri: RegistrationStore, background: BackgroundTasks) -> GoCheckAnswer:
     """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
     try:
         if body.harness == "codex_engine":
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
             refuse_code_mode_in_sandbox()
             return launch_engine(db_uri=db_uri, request=body, create_task=engine_task_creator(db_uri=db_uri), deadline=deadline)
-        return use_go(db_uri=db_uri, request=body)
+        return use_go(db_uri=db_uri, request=body, after_response=background.add_task)
     except CheckoutChanged as refusal:
         refresh_changed_checkout(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
@@ -187,16 +190,21 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
 
 @router.put(factory_route(HOSTED_TAB_PATH), status_code=204, responses={
     404: {"description": (
-        "launch_ended: the user ended this launch with End agent; "
+        "launch_ended: the session ended or its replacement can no longer take ownership; "
         "launch_not_found: the session has no hosted launch to record the tab against"
     )},
     422: {"description": "harness_session_id_required: a Claude Code spawn named no v4 session id"},
 })
 def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: RegistrationStore,
-                   launch_seq: LaunchSequence = None) -> Response:
-    """Record the spawned tab against the session's open launch."""
+                   launch_seq: LaunchSequence = None,
+                   known_exit: Annotated[str | None, Header(alias=KNOWN_EXIT_HEADER, max_length=256)] = None) -> Response:
+    """Record the spawned tab and any exit the desktop already observed for that same process."""
     try:
-        record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq)
+        exited = HostedTabExit.model_validate_json(known_exit, strict=True) if known_exit is not None else None
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="invalid launch request") from None
+    try:
+        replaced = record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq, known_exit=exited)
     except LaunchEnded:
         # A subclass of HostedTabNotFound, so it is caught first.
         raise HTTPException(status_code=404, detail="launch_ended") from None
@@ -204,7 +212,7 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
         raise HTTPException(status_code=404, detail="launch_not_found") from None
     except SessionIdMissing:
         raise HTTPException(status_code=422, detail="harness_session_id_required") from None
-    return Response(status_code=204)
+    return Response(status_code=204, headers={REPLACED_SESSION_HEADER: replaced} if replaced else None)
 
 
 @router.post(factory_route(HOSTED_TAB_EXIT_PATH), status_code=204)
@@ -294,7 +302,7 @@ def list_restorable_tabs(db_uri: RegistrationStore, include_stopped: bool = Fals
     409: {"description": (
         "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, not_startable_again, "
         "branch_not_held, conversation_unknown, extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, "
-        "mindshub_cost_records_pending, skill_unavailable with the go check's skill headers, or "
+        "skill_unavailable with the go check's skill headers, or "
         "team_sources_unreadable; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
@@ -304,13 +312,14 @@ def list_restorable_tabs(db_uri: RegistrationStore, include_stopped: bool = Fals
     )},
 })
 def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, request: Request, db_uri: RegistrationStore,
-                        launch_seq: LaunchSequence = None) -> RelaunchAnswer:
+                        background: BackgroundTasks, launch_seq: LaunchSequence = None) -> RelaunchAnswer:
     """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
     tab's trust step, and answer how to start its process."""
     if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
         raise WindowProof.refusal(request=request)
     try:
-        return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
+        return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
+                        after_response=background.add_task)
     except RelaunchRefused as refusal:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except StaleRelaunch as stale:

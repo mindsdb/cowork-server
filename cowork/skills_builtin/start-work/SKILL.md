@@ -11,7 +11,7 @@ metadata:
 
 Before you run a repository's checks, read its facts with `memory_read` (scope `repository`).
 
-Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
+Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. Outside Claude Code's plan mode, a progress report opens no ask and keeps the current agent on the work item. In plan mode, report your steps after the user approves your plan in ExitPlanMode. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 
 1. **Picks.** `picks`. Read the start line, kind and selected sources. A work item can start with no kind of work; then you pick it at your sign-off. Follow the scope of this work item.
 2. **Draft.** `draft`. Read the project's relevant context pages and source material. Save a findings page with what you read and checked. Include the request, sources and open questions in the draft.

@@ -13,7 +13,7 @@ from cowork import app_secret
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library, start_box
-from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
@@ -139,7 +139,8 @@ async def test_ask_in_the_inbox_starts_claude_code_in_its_default_permission_mod
         assert launch.json()["permission_mode"] == permission_mode
 
 
-async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(api, body, factory_home):
+@pytest.mark.parametrize("payer", ["mindshub", "own_login"])
+async def test_retry_after_an_older_sidecars_metering_hold_reuses_the_original_work_item(api, body, factory_home, payer):
     async with api as client:
         request = {**body, "pick": {**PICK, "launch_mode": "mindshub"}}
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
@@ -149,8 +150,9 @@ async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(a
         personal = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
         assert (personal.status_code, personal.json()["reason"]) == (409, "start_request_conflict")
         ask = posted.json()["proposal_ask_id"]
-        held = await check(client, session_id=str(uuid4()), ask_id=ask)
-        assert (held.status_code, held.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        # A sidecar upgraded while this ask was open keeps the original proposal and opening.
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            reopen_launch_ask(session=db, row=db.get(AskRow, ask), reason="mindshub_cost_records_pending")
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         assert (card.ask_id, card.proposal.launch_mode, card.proposal.model) == (ask, "mindshub", PICK["model"])
         assert card.launch_failure_reason == "mindshub_cost_records_pending"
@@ -160,6 +162,13 @@ async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(a
             "mindshub_cost_records_pending", "mindshub",
         )
         assert not any(event.kind == "session.launching" for event in _events(home=factory_home))
+        answer = {"decision": "start", "pick": {**PICK, "launch_mode": payer},
+                  "opened_seq": card.opened_seq, "memory_level": "warning"}
+        result = await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)
+        assert result.status_code == 200, result.text
+        launch = await check(client, session_id=str(uuid4()), ask_id=ask, expected_opened_seq=card.opened_seq)
+        assert launch.status_code == 200, launch.text
+        assert (launch.json()["work_item_id"], launch.json()["launch_mode"]) == (posted.json()["id"], payer)
 
 
 async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(api, body, factory_home, monkeypatch):

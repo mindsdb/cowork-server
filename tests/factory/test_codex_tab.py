@@ -984,11 +984,13 @@ async def test_a_quit_during_a_trust_step_in_place_stores_no_end_and_leaves_it_t
 
 
 @pytest.mark.parametrize("quitting", [False, True])
-async def test_a_trust_step_in_place_of_a_stopped_agents_resume_leaves_resume_on_its_row(store, releases, quitting):
-    """Stop now leaves the row Stopped, and its Resume keeps it Stopped until the new process's first start. While
-    Codex doesn't trust Cowork's hooks, that Resume's process runs the trust step in place. Its exit alone, or a
-    quit that leaves no tab of it, keeps the row Stopped with Resume, and the relaunch accepts intent ``resume``
-    on the row's ``launch_seq``."""
+async def test_a_trust_step_in_place_of_a_stopped_agents_resume_leaves_resume_on_its_row_or_a_quit_restores_it(
+    store, releases, quitting,
+):
+    """Stop now leaves the row Stopped, and its Resume, the user's go, takes it out of Stopped. While Codex doesn't
+    trust Cowork's hooks, that Resume's process runs the trust step in place. Its exit alone leaves the row Stopped
+    with Resume, and the relaunch accepts intent ``resume`` on the row's ``launch_seq``. A quit leaves the row as
+    it was, so the next start's restore resumes the conversation, as it does for any trust step a quit cut."""
     async with _client() as client:
         session_id, first = await restored_idle_codex_tab(client, store, trust_step=False)
         store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=first),
@@ -1007,8 +1009,18 @@ async def test_a_trust_step_in_place_of_a_stopped_agents_resume_leaves_resume_on
         assert "failed" not in kinds_after(store, seq)
         replayed, stored = replayed_row(store, session_id)
         assert replayed == stored
-        assert await restorable(client=client) == []
-        await resume_in_place_exit(client, store, session_id=session_id, seq=seq, restarted=quitting)
+        listed = await restorable(client=client)
+        if quitting:
+            assert [(tab["session_id"], tab["launch_seq"], tab["state"]) for tab in listed] == [(session_id, seq, "starting")]
+            restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+            assert restored.status_code == 200, restored.text
+            answer = restored.json()
+            assert (answer["trust_step"], answer["start_line"], answer["harness_session_id"]) == (
+                False, None, CODEX_CONVERSATION,
+            )
+        else:
+            assert listed == []
+            await resume_in_place_exit(client, store, session_id=session_id, seq=seq, restarted=quitting)
     assert releases == []
 
 

@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Collection
 from itertools import batched
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, tuple_
@@ -12,6 +12,8 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
+from cowork.factory.contract import LaunchMode
+from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
 from cowork.factory.library_listing import listed
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow, PageVersionRow
@@ -69,6 +71,15 @@ def opened_the_trust_step(*, launch: FactoryEventRow) -> bool:
     return launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).trust_step
 
 
+def hosted_launch_mode(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> LaunchMode | None:
+    """The payer a resume will use. A switch takes effect when the new process registers its tab."""
+    if launch.harness != "claude_code":
+        return None
+    if tab is not None and tab.launch_mode:
+        return cast(LaunchMode, tab.launch_mode)
+    return launch.data.get("launch_mode") or "own_login"
+
+
 def registered_on(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
     """Whether a process registered on ``launch``: ``tab``, the session's one hosted-tab row, is on it
     (``hosted_tabs.record_spawned``). Until a process registers, the row stays on an earlier launch, or there is
@@ -108,9 +119,13 @@ def owes_start_line(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) ->
     (``ended_by_user_in_transaction``)."""
     if opened_the_trust_step(launch=launch):
         return True
-    if launch.harness != "codex_tab" or SessionLaunchingData.model_validate(launch.data).relaunch != "start_again":
+    if launch.harness != "codex_tab":
         return False
-    return not registered_on(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
+    data = SessionLaunchingData.model_validate(launch.data)
+    if data.relaunch == "start_again":
+        return not registered_on(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
+    # A coordinator's reviewed line is still owed if trust changed between its go and its first spawn.
+    return data.replaces is not None and trust_step_in_place(launch=launch, tab=tab)
 
 
 def start_lines_owed_in_transaction(*, session: Session, rows: Collection[SessionRow]) -> set[str]:
@@ -265,12 +280,20 @@ def _open_launches() -> SelectOfScalar[FactoryEventRow]:
     )).where(
         FactoryEventRow.source == "launcher",
         FactoryEventRow.kind == "session.launching",
-        _launch_is_active(),
+        _launch_is_active(), visible_coordinator(col(FactoryEventRow.session_id)),
     )
 
 
 def _active_launches(*, user_id: str, project_id: str) -> SelectOfScalar[FactoryEventRow]:
     return _open_launches().where(FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id)
+
+
+def active_project_launch(*, db_uri: str, user_id: str, project_id: str, session_id: str) -> FactoryEventRow | None:
+    """The published launch that can use tools in this user's project."""
+    with read_transaction(db_uri=db_uri) as session:
+        return session.exec(_active_launches(user_id=user_id, project_id=project_id).where(
+            FactoryEventRow.session_id == session_id,
+        )).one_or_none()
 
 
 def _named(name: str) -> ColumnElement[bool]:
@@ -296,14 +319,17 @@ def launch_name_held_in_transaction(
 def active_launch_named(*, db_uri: str, user_id: str, project_id: str, name: str) -> FactoryEventRow | None:
     """Match one open launch in the caller's project. A name may have been reused."""
     with read_transaction(db_uri=db_uri) as db:
-        rows = db.exec(_active_launches(user_id=user_id, project_id=project_id).where(_named(name)).limit(2)).all()
+        return active_launch_named_in_transaction(session=db, user_id=user_id, project_id=project_id, name=name)
+
+
+def active_launch_named_in_transaction(*, session: Session, user_id: str, project_id: str, name: str) -> FactoryEventRow | None:
+    rows = session.exec(_active_launches(user_id=user_id, project_id=project_id).where(_named(name)).limit(2)).all()
     return rows[0] if len(rows) == 1 else None
 
 
-def another_users_launch_named(*, db_uri: str, user_id: str, name: str) -> bool:
+def another_users_launch_named(*, session: Session, user_id: str, name: str) -> bool:
     """Whether an open launch of a user other than ``user_id`` goes by ``name``."""
-    with read_transaction(db_uri=db_uri) as db:
-        return db.exec(_open_launches().where(FactoryEventRow.user_id != user_id, _named(name)).limit(1)).first() is not None
+    return session.exec(_open_launches().where(FactoryEventRow.user_id != user_id, _named(name)).limit(1)).first() is not None
 
 
 def agent_names(*, session: Session, user_id: str, project_id: str, session_ids: Collection[str]) -> dict[str, str]:
@@ -334,11 +360,7 @@ def open_session_ids_in_transaction(*, session: Session, user_id: str, project_i
 def open_agents(*, db_uri: str, user_id: str, project_id: str) -> list[OpenAgent]:
     """The agents with an open launch in one user's Cowork project, in launch order."""
     with read_transaction(db_uri=db_uri) as db:
-        launches = db.exec(select(FactoryEventRow).where(
-            FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
-            FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
-            _launch_is_active(),
-        ).order_by(col(FactoryEventRow.seq))).all()
+        launches = db.exec(_active_launches(user_id=user_id, project_id=project_id).order_by(col(FactoryEventRow.seq))).all()
         session_ids = [launch.session_id for launch in launches if launch.session_id is not None]
         names = agent_names(session=db, user_id=user_id, project_id=project_id, session_ids=session_ids)
         states = {
@@ -365,6 +387,56 @@ def active_agent_launch_in_transaction(
     return session.exec(_active_launches(user_id=user_id, project_id=project_id).where(
         col(FactoryEventRow.data)["flow_agent"].as_string() == flow_agent,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def _newest_coordinator_launch(*, session: Session, user_id: str, project_id: str) -> FactoryEventRow | None:
+    """The user's newest coordinator launch in the project, open or ended, that wasn't cancelled and isn't a
+    replacement still waiting for its spawn (``visible_coordinator``)."""
+    return session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
+        FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
+        col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator", uncancelled_launch(),
+        visible_coordinator(col(FactoryEventRow.session_id)),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def coordinator_notice_session_id_in_transaction(*, session: Session, user_id: str, project_id: str) -> str | None:
+    """The session that gets the project's coordinator notices, read in the caller's transaction. It is the current
+    coordinator, the session of the newest open coordinator launch, since only that session keeps the project's
+    Context, State and Log. With no coordinator open, it is the session of the newest coordinator launch
+    (``_newest_coordinator_launch``), so a reopened coordinator reads what happened while it was gone. None when no
+    coordinator launch in the project stands."""
+    current = active_agent_launch_in_transaction(
+        session=session, user_id=user_id, project_id=project_id, flow_agent="coordinator",
+    )
+    if current is not None:
+        return current.session_id
+    newest = _newest_coordinator_launch(session=session, user_id=user_id, project_id=project_id)
+    return None if newest is None else newest.session_id
+
+
+def coordinator_launch_in_transaction(*, session: Session, user_id: str, project_id: str) -> FactoryEventRow | None:
+    """The user's coordinator launch in the project, read in the caller's transaction: the newest open one, or else
+    the newest coordinator launch whose process exited while Cowork ran and whose Agents row still offers Resume.
+    Its launch is closed, but it is still the project's one coordinator, so Start resumes it rather than starting a
+    second. A clean exit and End agent offer no Resume, so after them the project has no coordinator. A cancelled
+    launch and an unconfirmed successor are never it, as in ``coordinator_lifecycle.current_launch``."""
+    launch = active_agent_launch_in_transaction(
+        session=session, user_id=user_id, project_id=project_id, flow_agent="coordinator",
+    )
+    if launch is not None:
+        return launch
+    newest = _newest_coordinator_launch(session=session, user_id=user_id, project_id=project_id)
+    if newest is None or newest.session_id is None or ended_by_user_in_transaction(session=session, launch=newest):
+        return None
+    stored = session.exec(select(FactorySessionRow).where(
+        FactorySessionRow.session_id == newest.session_id, FactorySessionRow.user_id == user_id,
+        FactorySessionRow.project_id == project_id,
+    )).one_or_none()
+    if stored is None:
+        return None
+    row = SessionRow.model_validate(stored.projection)
+    return newest if row.launch_seq == newest.seq and row.action_code == "resume" else None
 
 
 def latest_findings_page_ids_in_transaction(

@@ -247,7 +247,7 @@ def test_refusal_preserves_file_version_and_blob(factory_home, store, change, co
     with pytest.raises(LibraryError, match=code) as error:
         write_page(**{**store, "page_id": created.page_id, "markdown": "changed", **change})
     if code == "base_version_required":
-        assert error.value.details == {"head_version": 1}
+        assert error.value.details == {"head_version": 1, "page_id": created.page_id}
     if change.get("kind") == "unrecognized":
         assert "findings" in error.value.details["kinds"]
     page = _detail(home=factory_home, page_id=created.page_id)

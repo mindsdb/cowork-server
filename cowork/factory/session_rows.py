@@ -9,7 +9,8 @@ from sqlalchemy import ColumnElement, ScalarSelect
 from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
-from cowork.factory.events import Stopped
+from cowork.factory.coordinator_successors import visible_coordinator
+from cowork.factory.events import STREAM_SOURCES, Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.session_launches import (
@@ -164,6 +165,12 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         finish_managed_hook_gap(session=session, session_id=row.session_id, until=row.at)
         current = current.model_copy(update={"managed_hook_gap_since": None})
     updated = reduce_session(current, row)
+    if (stored is not None and stored.coordinator_first_started_at is None and current.flow_agent == "coordinator"
+            and row.kind == "session.started" and (
+                row.source == STREAM_SOURCES.get(row.harness, "hook")
+                or row.harness == "codex_tab" and row.source == "otel" and updated != current
+            )):
+        stored.coordinator_first_started_at = row.at
     effects = SessionEffects()
     if current is not None and updated is not None and (current.stop_attempt or current.past_stops):
         updated, effects = _stop_effects(session, current, updated, row)
@@ -224,7 +231,9 @@ def read_session_rows(*, session: Session) -> list[SessionRow]:
     from cowork.factory.library import page_summary_lines
     from cowork.factory.session_launches import latest_findings_page_ids_in_transaction
 
-    stored = list(session.exec(select(FactorySessionRow).order_by(FactorySessionRow.session_id)))
+    stored = list(session.exec(select(FactorySessionRow).where(
+        visible_coordinator(col(FactorySessionRow.session_id)),
+    ).order_by(FactorySessionRow.session_id)))
     by_project: dict[tuple[str, str], list[str]] = {}
     for row in stored:
         by_project.setdefault((row.user_id, row.project_id), []).append(row.session_id)
@@ -245,6 +254,7 @@ def read_project_sessions_in_transaction(*, session: Session, user_id: str, proj
     """Every agent the user launched in the project, ended agents included, oldest launch first."""
     rows = session.exec(select(FactorySessionRow).where(
         FactorySessionRow.user_id == user_id, FactorySessionRow.project_id == project_id,
+        visible_coordinator(col(FactorySessionRow.session_id)),
     ))
     projections = [SessionProjection.model_validate(row.projection) for row in rows]
     return sorted(projections, key=lambda row: (row.launched_at, row.session_id))

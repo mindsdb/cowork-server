@@ -207,6 +207,14 @@ def _append(*, session: Session, event: FactoryEvent, records: RecordWrites | No
         # the desktop's Esc closes the running turn and records its time.
         return AppendResult(row=row, stored=True)
     _project_records(session, event, row)
+    # Only project coordinators have lifecycle cards. Their events never name a work item.
+    if (row.session_id is not None and row.work_item_id is None and not row.kind.startswith("ask.")
+            and (effects.entered is not None or row.kind in {
+                "compacted", "conversation.started", "stop.requested", "stop.updated", "stopped", "resumed", "resume_card.written",
+            })):
+        from cowork.factory.coordinator_lifecycle import observe_event
+
+        observe_event(session=session, event=row)
     return AppendResult(row=row, stored=True)
 
 
