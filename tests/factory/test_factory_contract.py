@@ -420,6 +420,30 @@ def test_the_anton_ask_wire_values():
     assert (contract.ASK_MORE_TIME_PATH, "POST") in served
 
 
+def test_the_answer_history_route_and_body():
+    """cowork's History reads the answers route at the mirrored path, and these fields of its body."""
+    from fastapi.routing import APIRoute
+
+    from cowork.factory.ask_records import Handoff
+    from cowork.factory.schemas import AnsweredAsk, AnswerHistory, AnswerHistoryQuery
+    from cowork.server import create_app
+
+    assert contract.FACTORY_ANSWERS_PATH == "/api/v1/factory/answers"
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (contract.FACTORY_ANSWERS_PATH, "GET") in served
+    assert list(AnswerHistoryQuery.model_fields) == ["work_item_id", "session_id", "before", "limit"]
+    assert list(AnswerHistory.model_fields) == ["asks", "next_before"]
+    # The cursor is opaque to cowork: a string it passes back unchanged.
+    assert AnswerHistory.model_fields["next_before"].annotation == str | None
+    assert AnswerHistoryQuery.model_fields["before"].annotation == str | None
+    assert list(AnsweredAsk.model_fields)[-1] == "go_pick"
+    assert list(Handoff.model_fields)[-1] == "note"
+
+
 def test_the_redirect_bodies():
     """The body desktop main posts holds ``at`` alone, as Date.toISOString()
     writes it, and the answer holds ``recorded``."""
