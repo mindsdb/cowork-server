@@ -99,6 +99,28 @@ def test_isolated_build_does_not_inherit_legacy_anton_env(monkeypatch, tmp_path)
     assert legacy not in _env_file_chain()
 
 
+def test_implicit_dev_home_ignores_legacy_database_uri(tmp_path):
+    # Settings freezes its dotenv search path at import. Start with a fresh
+    # home and simulate a checkout even when CI has stripped .git.
+    legacy = tmp_path / ".anton" / ".env"
+    legacy.parent.mkdir()
+    legacy.write_text(f"DATABASE_URI=sqlite:///{tmp_path / '.cowork' / 'cowork.db'}\n", encoding="utf-8")
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), COWORK_TENANCY_MODE="local")
+    for key in ("COWORK_HOME", "DATABASE_URI", "DATABASE"):
+        env.pop(key, None)
+    probe = """
+from cowork.common import paths
+paths._running_from_source = lambda: True
+from cowork.common.settings.app_settings import AppSettings
+print(AppSettings().database.uri)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe], cwd=tmp_path, env=env,
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    assert result.stdout.strip() == f"sqlite:///{tmp_path / '.cowork-dev' / 'cowork.db'}"
+
+
 def test_prod_build_still_reads_legacy_anton_env(monkeypatch):
     # The default (prod) home keeps the legacy fallback for un-migrated
     # installs, ordered BEFORE <COWORK_HOME>/.env so the migrated file wins.

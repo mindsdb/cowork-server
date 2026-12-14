@@ -116,6 +116,11 @@ def _dev_home_fallback() -> Path:
     return _DEV_HOME
 
 
+def uses_default_production_home() -> bool:
+    """Only the implicit production fallback may inherit legacy Anton settings."""
+    return not launch_value("COWORK_HOME") and not _running_from_source()
+
+
 def cowork_home() -> Path:
     """Root directory for all cowork state (default ``~/.cowork``).
 
