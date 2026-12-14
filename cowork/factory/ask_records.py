@@ -56,7 +56,9 @@ AskKind = Literal[
 #: or cancels in the Inbox (``cowork.factory.session_end``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
 MemorySlot = Literal["profile", "rules", "lessons"]
-MemoryScope = Literal["global", "project"]
+#: A repository item is a fact an agent learned about one of its work item's
+#: repositories; it lives in that repository's ``lessons`` slot.
+MemoryScope = Literal["global", "project", "repository"]
 
 
 class Grant(BaseModel):
@@ -152,6 +154,10 @@ class Handoff(BaseModel):
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set on a sign-off the person signed off when the sign-off opened no next agent, so the agent's own work goes on
+    #: after it, on a harness Cowork has a sender for: Cowork sends the agent ``SIGN_OFF_LINE`` as the person's input
+    #: (``cowork.factory.sign_off_line``).
+    continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The note the user typed with Send back, which Send back stores when it answers a sign-off, so the answered
     #: sign-off shows what the agent was asked to redo. It is never part of an opening.
     note: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -169,17 +175,35 @@ class RuleItem(BaseModel):
     replaces: str | None = None
     replaces_kind: Literal["always", "never", "when"] | None = Field(default=None, exclude_if=lambda value: value is None)
     learned_by_anton: bool = False
+    #: A repository fact's tier: the host and repository path, such as ``github.com/mindsdb/cowork-server``.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The repository path's last segment, such as ``cowork-server``.
+    repo_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The command the fact's evidence ran, as Cowork displays it.
+    command: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sequence of the ``tool.used`` event the fact cites; a Save copies that event beside the fact.
+    evidence_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _repository(self) -> Self:
+        if (self.scope == "repository") != (self.repo is not None) or (self.repo is None) != (self.repo_name is None):
+            raise ValueError("Only a repository fact names its repository")
+        if self.scope == "repository" and self.slot != "lessons":
+            raise ValueError("A repository fact is a lesson")
+        return self
 
 
-#: Where the changed file sits: a memory tier, or the user's standards in Cowork's home. Mirrored in cowork's
-#: parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
-MemoryChangeScope = Literal["global", "project", "managed", "standards"]
+#: Where the changed file sits: a memory tier, a repository's facts, or the user's standards in Cowork's home.
+#: Mirrored in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+MemoryChangeScope = Literal["global", "project", "managed", "repository", "standards"]
 
 
 class MemoryChange(BaseModel):
     #: A ``StandardSlot`` exactly when ``scope`` is ``standards``.
     slot: MemorySlot | StandardSlot
     scope: MemoryChangeScope
+    #: The repository tier's host and path, for the repository scope only.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
     external_version_id: str
     diff: str
     initial_snapshot: bool = False
@@ -302,6 +326,23 @@ class HookMatch(BaseModel):
     #: The user's Esc or Ctrl+C rejected the dialog or stopped its turn (an
     #: Interrupt hook), so no key in the tab answered it.
     interrupted: bool = False
+    #: The digest of the Codex thread whose call waits on the card's
+    #: ``permission_request`` call, when the call named its thread
+    #: (``cowork.factory.codex_permission_asks``). That thread's next sampling
+    #: request closes a card the tab answers.
+    thread: str | None = None
+    #: A Codex tab's hook showed that the agent moved past the card while its
+    #: sent answer waited on the bridge's receipt: the call's PostToolUse, its
+    #: turn's Stop or Interrupt, or the writer's prompt of a new turn. A lost
+    #: receipt then closes the card rather than returning it to the tab
+    #: (``ask_broker._lose_hold``).
+    moved_past: bool = False
+    #: Its thread's next sampling request closed this Codex shell card before
+    #: the PostToolUse of the command's run came. A command that outlasts its
+    #: call reports its run in the PostToolUse of a later ``write_stdin``
+    #: poll, which pairs with this card rather than with a newer card for the
+    #: same command (``cowork.factory.codex_hook_adapter``).
+    run_unreported: bool = False
 
 
 class Ask(AskOpening):

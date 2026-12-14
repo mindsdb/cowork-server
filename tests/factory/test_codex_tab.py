@@ -9,6 +9,7 @@ import os
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import get_args
 from uuid import uuid4
 
 import httpx
@@ -20,7 +21,7 @@ from cowork import capability_tokens
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import codex_trust, hook_listener, hosted_tabs, mcp_bridge
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, Proposal
+from cowork.factory.ask_records import Ask, Harness, Proposal
 from cowork.factory.claude_agent_view import record_sidecar_restart
 from cowork.factory.codex_hook_adapter import store_conversation_start
 from cowork.factory.codex_trust import report_quiet_codex_tabs
@@ -1473,11 +1474,13 @@ async def test_with_a_session_folder_the_installed_shim_relays_a_permission_requ
         }
 
 
-async def test_a_claude_code_token_gets_wrong_agent_from_the_hooks_route_and_one_security_denied(store):
+@pytest.mark.parametrize("harness", [harness for harness in get_args(Harness) if harness != "codex_tab"])
+async def test_any_other_agents_token_gets_wrong_agent_from_the_hooks_route_and_one_security_denied(store, harness):
+    """The route refuses the ``mcp`` token of every harness but a Codex tab's, a Codex engine's included."""
     scope = SessionScope(db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id,
-                         work_item_id=store.work_item_id, harness="claude_code", flow_agent="build",
-                         launch_mode="own_login")
-    token = capability_tokens.mint(purpose="mcp", session_id="claude-tab", scope=scope)
+                         work_item_id=store.work_item_id, harness=harness, flow_agent="build",
+                         launch_mode="own_login" if harness == "claude_code" else None)
+    token = capability_tokens.mint(purpose="mcp", session_id="other-agent", scope=scope)
     call = (PERMISSION_FIXTURES / "codex_0_173_permission_shell.jsonl").read_bytes().splitlines()[4]
     transport = httpx.ASGITransport(app=create_hook_app(db_uri=store.db_uri))
     async with httpx.AsyncClient(transport=transport, base_url="http://cowork") as hooks:
@@ -1491,7 +1494,7 @@ async def test_a_claude_code_token_gets_wrong_agent_from_the_hooks_route_and_one
         denied = db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "security.denied")).all()
         assert not db.exec(select(AskRow)).all()
     assert [(row.session_id, row.harness, row.data) for row in denied] == [
-        ("claude-tab", "claude_code", {"route": MCP_HOOKS_PATH, "reason": "wrong_agent"}),
+        ("other-agent", harness, {"route": MCP_HOOKS_PATH, "reason": "wrong_agent"}),
     ]
 
 

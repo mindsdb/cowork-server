@@ -28,7 +28,8 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_broker import (
-    COWORK_RESTARTED, TerminalState, deadline_action, event_session_id, get_ask_broker, queues_inbox_answers,
+    COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
+    queues_inbox_answers,
 )
 from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, proposal_of, terminal_reason,
@@ -390,8 +391,9 @@ def _open_asks(
     queued: set[tuple[str, str, str | None]] = set()
     result: list[OpenAsk] = []
     for row, name, proposal, handoff in rows:
-        # A Library page's question waits on the user alone, so no ask of its writer holds it back.
-        blocking = row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None
+        # A Library page's question waits on the user alone, and the Inbox answers a Codex tab's hook card in any
+        # order, so no ask of its writer holds either back.
+        blocking = row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None and not answers_in_any_order(row=row)
         agent = (row.user_id, row.project_id, row.session_id)
         permission, agent_folder = None, None
         if proposal is not None and _shows_permission_line(

@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import contextlib
 import errno
 import hashlib
 import http.client
@@ -288,7 +289,9 @@ async def test_cancellation_reaches_a_question_with_every_tool_slot_occupied(tmp
                 stream.write(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}\n')
             stream.close()
             await asyncio.wait_for(bridge, 4)
-            assert json.loads(output.getvalue())["result"] == {}
+            # MCP sends no response to a request its client canceled, or to one whose stdin closed, as for a
+            # question whose answer came with a receipt.
+            assert output.getvalue() == b""
             assert len(clients) == 2 and clients[0] == clients[1]
     finally:
         await listener.stop()
@@ -782,7 +785,8 @@ def test_a_hooks_call_connects_once_with_a_short_deadline(tmp_path, monkeypatch)
     assert answered_after == [1]
     factory, retry, budget = attempts[0]
     assert factory == tmp_path / "factory" and retry is False
-    assert 0 < budget <= mcp_bridge.HOOKS_CONNECT_SECONDS
+    # A stalled worker can spend the whole budget before it connects, so only its upper bound is pinned.
+    assert budget <= mcp_bridge.HOOKS_CONNECT_SECONDS
 
 
 def test_a_connection_without_retry_fails_at_once_on_a_missing_socket(tmp_path):
@@ -791,7 +795,8 @@ def test_a_connection_without_retry_fails_at_once_on_a_missing_socket(tmp_path):
     started = time.monotonic()
     with pytest.raises(FileNotFoundError):
         mcp_bridge._connect(factory=factory, deadline=started + 5, retry=False)
-    assert time.monotonic() - started < 1
+    # A retry would run to the deadline.
+    assert time.monotonic() - started < 5
 
 
 def _http(body: bytes, *, status: str = "200 OK") -> bytes:
@@ -802,7 +807,9 @@ def _http(body: bytes, *, status: str = "200 OK") -> bytes:
     "refused", "timeout", "http 500", "http 401", "bad json", "another id", "rpc error", "lost response",
 ])
 def test_every_hooks_relay_failure_decides_nothing(tmp_path, monkeypatch, failure):
-    """Codex shows a failed hook for an error reply, so every failure answers no decision and Codex asks in its tab."""
+    """Codex shows a failed hook for an error reply, so every failure answers no decision and Codex asks in its tab.
+    When the call reached the sidecar and its answer was lost, or didn't match the call, the bridge also tells the
+    sidecar the call is gone, so the card turns to the tab at once rather than at its receipt's timeout."""
     folder = session_folder(home=tmp_path)
     responses = {
         "http 500": _http(b"", status="500 Internal Server Error"),
@@ -813,7 +820,8 @@ def test_every_hooks_relay_failure_decides_nothing(tmp_path, monkeypatch, failur
         "lost response": b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{\"jsonrpc\"",
     }
     client, server = socket.socketpair()
-    unused = [client]
+    notice_client, notice_server = socket.socketpair()
+    unused = [notice_client, client]
 
     def connect(**kwargs):
         if failure == "timeout":
@@ -822,12 +830,27 @@ def test_every_hooks_relay_failure_decides_nothing(tmp_path, monkeypatch, failur
             raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
         return unused.pop()
 
-    with client, server:
+    with client, server, notice_client, notice_server:
         if failure in responses:
             server.sendall(responses[failure])
             server.shutdown(socket.SHUT_WR)
+        notice_server.sendall(_http(b"", status="202 Accepted"))
+        notice_server.shutdown(socket.SHUT_WR)
         monkeypatch.setattr(mcp_bridge, "_connect", connect)
         assert run_hooks(named=str(folder), lines=recorded_hooks("shell")[4:5]) == [no_decision(3)]
+        # What the bridge sent on its second connection, which it closed once the sidecar accepted the notice.
+        notice_server.setblocking(False)
+        notice = b""
+        with contextlib.suppress(BlockingIOError):
+            while chunk := notice_server.recv(65536):
+                notice += chunk
+    reached = failure in {"bad json", "another id", "rpc error", "lost response"}
+    if not reached:
+        assert notice == b""
+        return
+    request, body = notice.split(b"\r\n\r\n", 1)
+    assert request.startswith(f"POST {mcp_bridge.MCP_HOOKS_PATH} ".encode())
+    assert json.loads(body) == {"jsonrpc": "2.0", "method": mcp_bridge.QUESTION_DISCONNECTED, "params": {"requestId": 3}}
 
 
 def test_a_full_pool_decides_nothing_at_once(tmp_path, monkeypatch):
@@ -856,7 +879,7 @@ def test_a_full_pool_decides_nothing_at_once(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit_cancel", [True, False])
-async def test_a_cancelled_or_abandoned_hooks_call_reaches_the_sidecar(tmp_path, explicit_cancel):
+async def test_a_canceled_or_abandoned_hooks_call_reaches_the_sidecar(tmp_path, explicit_cancel):
     """Codex's own timeout cancels the call (``codex_0_173_permission_cancelled.jsonl``), and a closed stdin
     abandons it. Either reaches the hooks route under the call's own client id."""
     folder = session_folder(home=tmp_path)
@@ -881,10 +904,11 @@ async def test_a_cancelled_or_abandoned_hooks_call_reaches_the_sidecar(tmp_path,
     lines = recorded_hooks("cancelled")
     listener = await hook_listener.serve_hook_app(app, home=tmp_path)
     reader, writer = os.pipe()
+    output = io.BytesIO()
     try:
         with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as stream:
             bridge = asyncio.create_task(asyncio.to_thread(
-                mcp_bridge.run, argv=["cowork-mcp", "hooks"], named=str(folder), source=source, output=io.BytesIO(),
+                mcp_bridge.run, argv=["cowork-mcp", "hooks"], named=str(folder), source=source, output=output,
             ))
             stream.write(b"".join(line + b"\n" for line in lines[:-1]))
             await asyncio.wait_for(opened.wait(), 2)
@@ -898,6 +922,9 @@ async def test_a_cancelled_or_abandoned_hooks_call_reaches_the_sidecar(tmp_path,
     (call_client, *call), (notice_client, *notice) = seen
     assert (call, notice) == (["tools/call", 3], [method, {"requestId": 3}])
     assert notice_client == call_client
+    # MCP sends no response to a request its client canceled, or to one whose stdin closed. Only Codex's handshake
+    # and tool list get their replies.
+    assert [json.loads(line)["id"] for line in output.getvalue().splitlines()] == [0, 1, 2]
 
 
 async def test_a_written_decision_confirms_its_receipt_on_the_hooks_route(tmp_path):

@@ -18,7 +18,8 @@ open, which it closes for good without its text
 The prompt that carried a written text gets a ``typed`` span over the text,
 in the join that labels a tray send's prompt spans (``typed_record_labels``),
 so the rule card's quote check counts the user's words from Chat and the
-panel as typed.
+panel as typed. A fixed line that desktop main supplies, a Deliver now's or a
+Sign off's, gets no span, since no person typed its words.
 """
 
 import hashlib
@@ -43,6 +44,7 @@ from cowork.factory.send_record_contracts import (
 )
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.session_state import held_mail_ids
+from cowork.factory.sign_off_line import claim_typed_line
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     count_send_now,
@@ -57,6 +59,8 @@ from cowork.factory.write_path import write_transaction
 
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
+#: The boxes whose text is a fixed line that desktop main supplies, which no box takes back once it closed unsent.
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery")
 
 
 class SendRecordError(Exception):
@@ -200,6 +204,11 @@ def write_send_record(
                 raise SendRecordError(code="not_found")
             mail_ids = (_claim_mail_batch(session=session, owner=owner_user_id, project=launch.project_id, write=write)
                         if write.box == "mail_delivery" else None)
+            if write.box == "sign_off_delivery":
+                assert write.ask_id is not None
+                if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
+                                        ask_id=write.ask_id, session_id=write.session_id):
+                    raise SendRecordError(code="send_record_closed")
             names = agent_names(
                 session=session, user_id=owner_user_id, project_id=launch.project_id, session_ids=[write.session_id],
             )
@@ -314,7 +323,8 @@ def _close(
         record.text = None
     else:
         record.writer_state = None
-        if record.box == "mail_delivery":
+        if record.box in _FIXED_LINE_BOXES:
+            # A fixed line has no box to go back to.
             record.text = None
             record.mail_ids = None
 
@@ -380,7 +390,8 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
 def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime) -> list[PromptSpan]:
     """The ``typed`` span of the text send the prompt ``started``, stamped
     ``at``, carries at its end, as typed alone or after the user's draft by
-    Send anyway, and the record it marks; empty when it carries none.
+    Send anyway, and the record it marks; empty when it carries none. A
+    fixed line's record (``_FIXED_LINE_BOXES``) is marked with no span.
 
     The prompt carries a record's text when the end of the prompt's
     comparison form (``_comparison_form``) has the SHA-256 and length of the
@@ -446,4 +457,8 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     ))
     found.typed_at = at
     session.add(found)
+    if found.box in _FIXED_LINE_BOXES:
+        # Cowork's fixed line is no person's words, so the rule card's quote check never counts it as typed. The mark
+        # stays, so the start read still closes the record as written (queued_sends).
+        return []
     return [PromptSpan(start=form[len(form) - length][1], end=form[-1][1] + 1, origin="typed")]

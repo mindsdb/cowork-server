@@ -6,11 +6,14 @@ from typing import get_args
 
 import pytest
 
+from cowork.factory import launch_frame
 from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
+    AFTER_DRAFT_PR_SIGN_OFF_TEXT,
     AGENT_FRAMES,
     FRAME_MAX_CHARS,
     FRAME_TITLE_MAX_CHARS,
+    SIGN_OFF_STOP_TEXT,
     FrameHarness,
     Stop,
     _stop_text,
@@ -20,6 +23,7 @@ from cowork.factory.launch_frame import (
 )
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind
+from tests.factory.draft_pr_tool import offer_draft_pr
 
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -93,6 +97,42 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
     assert frame.count(ITEM_ID) == 1
     assert frame.splitlines()[1].startswith(
         f"Read the work item, its description and its gates with `work_item_get` for {ITEM_ID} first.")
+
+
+#: The line that has Review and PR review list their findings before the repository's facts can steer them.
+FINDINGS_BEFORE_FACTS = (
+    "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
+    "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
+)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_review_agents_list_their_findings_before_they_read_repository_facts(flow_agent, kind, harness):
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness).splitlines()
+
+    if flow_agent in ("review", "pr_review"):
+        assert lines[1].startswith("Read the work item, its description and its gates")
+        assert lines[2] == FINDINGS_BEFORE_FACTS
+    else:
+        assert FINDINGS_BEFORE_FACTS not in lines
+        assert "provisional findings" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_build_part_gets_no_findings_order(harness):
+    frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
+
+    assert "provisional findings" not in frame
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("review", "feature"), ("pr_review", "pr_review")])
+def test_the_findings_order_needs_memory_read_served(flow_agent, kind, harness, monkeypatch):
+    without_memory_read = frozenset({"work_item_get", "step_done", "mail_send"})
+    monkeypatch.setattr(launch_frame, "served_tools", lambda **_: without_memory_read)
+
+    assert "provisional findings" not in agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
 
 SIGN_OFF = ("Your sign-off", "sign_off")
@@ -192,8 +232,24 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
     if flow_agent in ("build", "debug"):
         assert "On Send back, Cowork offers another attempt" in line
     else:
-        assert "On your next turn, read sign_off with `work_item_get`." in line
+        assert line.endswith(
+            "then end your turn. On Sign off, Cowork sends you a line that starts your next turn. Whatever starts "
+            "your next turn, read sign_off with `work_item_get` first, and go on only after Sign off. On Send back, "
+            "Cowork sends nothing; stop."
+        )
+        assert line.endswith(SIGN_OFF_STOP_TEXT)
     assert "ask_user" not in line
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_start_work_with_no_kind_picks_one_with_its_sign_off(harness):
+    frame = agent_frame(item=work_item(kind=None), flow_agent="start_work", harness=harness)
+
+    line = line_starting(frame, "To hand off:")
+    assert "read the work item again with `work_item_get`" in line
+    assert "send it as work_kind with the sign-off summary" in line
+    assert "On Sign off, Cowork offers the kind's next agent." in line
+    assert "Start Build" not in line and "next set to" not in line
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -202,7 +258,6 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
     ("start_work", "small_fix", "build"),
     ("start_work", "debug", "debug"),
     ("start_work", "general", "answer"),
-    ("start_work", None, "build"),
     ("build", "feature", "review"),
     ("debug", "debug", "review"),
     ("review", "feature", None),
@@ -320,3 +375,18 @@ def test_with_frame_puts_the_frame_first_and_drops_empty_parts():
     assert with_frame("F", "") == "F"
     assert with_frame("", "M") == "M"
     assert with_frame("F", "M", None, "P") == "F\n\nM\n\nP"
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("build", "feature"), ("debug", "debug")])
+def test_a_writer_offered_a_draft_pr_reads_its_sign_off_first_whatever_starts_its_next_turn(
+    monkeypatch, flow_agent, kind, harness,
+):
+    offer_draft_pr(monkeypatch, offered=True)
+    line = line_starting(agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness), "To hand off:")
+    assert line.startswith(
+        "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
+        "turn, read sign_off with `work_item_get` first, and complete the separately approved draft PR requests "
+        "only after Sign off. "
+    )
+    assert line.startswith(f"To hand off: {AFTER_DRAFT_PR_SIGN_OFF_TEXT}")

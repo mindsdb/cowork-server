@@ -10,7 +10,7 @@ from pydantic import JsonValue
 
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.contract import HostedHarness
 from cowork.factory.measurement_contracts import TurnOpener
 from cowork.factory.resume_effort import stop_effort_level
@@ -108,15 +108,19 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
         response, success = payload.error, False
     return tool_used_data(
         tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
-        response=response, success=success, from_agent=payload.agent_id is not None,
+        response=response, success=success, from_agent=payload.agent_id is not None, cwd=payload.cwd,
     )
 
 
 def tool_used_data(
     *, tool_name: str, tool_use_id: str, tool_input: dict[str, JsonValue], response: JsonValue, success: bool,
-    from_agent: bool,
+    from_agent: bool, cwd: str | None = None,
 ) -> events.ToolUsedData:
-    """Project a hosted tab's tool observation before either side of the call enters the journal."""
+    """Project a hosted tab's tool observation before either side of the call enters the journal. ``cwd`` is the
+    folder the hook input names, which the evidence check compares runs by."""
+    # The background mark reads the arguments as the agent sent them, before any redaction below.
+    background = tool_input.get("run_in_background") is True or (
+        isinstance(response, dict) and bool(response.get("backgroundTaskId")))
     if tool_name in {"AskUserQuestion", "mcp__cowork__ask_user", "request_user_input"}:
         # Selected labels can occur in the options, annotations, and free-form error echoes.
         # Build both views from counts alone. No unrecognized result text enters the event.
@@ -124,7 +128,7 @@ def tool_used_data(
         output_lengths = _response_lengths(response=response) if success else []
         tool_input = {"answer_chars": input_lengths}
         output = json.dumps({"answer_chars": output_lengths or input_lengths})
-    elif isinstance(command := tool_input.get("command"), str) and displayable_command(command) is None:
+    elif isinstance(command := tool_input.get("command"), str) and displayable_tool_command(command) is None:
         # A tool result or error can echo the same credential as its arguments.
         tool_input = {"command": REDACTED}
         output = REDACTED if response is not None else None
@@ -134,9 +138,14 @@ def tool_used_data(
             output = response
         else:
             output = json.dumps(sanitize(response), ensure_ascii=False)
+    # The stored output keeps only its first 8 KiB, so the background, interrupted and exit marks are read from
+    # the whole response.
+    interrupted = isinstance(response, dict) and response.get("interrupted") is True
+    # Claude Code reads exit 1 of test, [, grep, diff and git diff as no error, and says so only in the response.
+    nonzero_exit = isinstance(response, dict) and bool(response.get("returnCodeInterpretation"))
     return events.ToolUsedData(
         tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=from_agent,
+        from_agent=from_agent, background=background, interrupted=interrupted, nonzero_exit=nonzero_exit, cwd=cwd,
     )
 
 

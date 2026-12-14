@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from cowork.factory.ask_records import HookMatch
-from cowork.factory.claude_permission_asks import _digest, _Transcript, _tool_key, _verdict
+from cowork.factory.claude_permission_asks import _Transcript, _verdict, id_digest
+from cowork.factory.hook_inputs import tool_key
 
 SENT = datetime(2026, 12, 8, 10, 0, 0, 123456, tzinfo=UTC)
 # Claude Code writes the model's call, then its dialog opens the ask, then the window answers.
@@ -55,9 +56,9 @@ def transcript(tmp_path):
 
 
 def _row(decision="allow_once", *, reported="tool-a", agent=False, sent=SENT):
-    mark = HookMatch(launch=1, conversation=_digest("conversation"), prompt=_digest("prompt"),
-                     input=_tool_key("Bash", COMMAND), origin="PermissionRequest", tool="Bash",
-                     reported_tool_id=_digest(reported) if reported else None, agent=agent)
+    mark = HookMatch(launch=1, conversation=id_digest("conversation"), prompt=id_digest("prompt"),
+                     input=tool_key("Bash", COMMAND), origin="PermissionRequest", tool="Bash",
+                     reported_tool_id=id_digest(reported) if reported else None, agent=agent)
     return SimpleNamespace(hook_match=mark.model_dump(mode="json"), decision=decision, sent_at=sent, opened_at=OPENED), mark
 
 

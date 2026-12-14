@@ -304,7 +304,8 @@ def _stdio_messages[Parsed](
 ) -> Iterator[Parsed]:
     """Each stdio message from ``_stdio_bodies``, as ``parse`` reads it, until stdin closes. A message over
     ``MAX_MESSAGE_BYTES`` is answered ``MCP message is too large``, and one ``parse`` refuses is answered
-    ``Invalid JSON``; neither is yielded. With ``skip_blank``, a blank line gets no answer, as in ``hooks_main``."""
+    ``Invalid JSON``; neither is yielded. With ``skip_blank``, a blank line gets no answer, as ``cowork-mcp hooks``
+    serves it."""
     for body in _stdio_bodies(source):
         if body is None:
             write(_TOO_LARGE_REPLY)
@@ -370,7 +371,6 @@ class Message:
     def __init__(self, *, body: bytes) -> None:
         data = json.loads(body)
         fields = data if isinstance(data, dict) else {}
-        self.data = data
         self.receipt: str | None = None
         self.body = body
         self.method = fields.get("method")
@@ -492,8 +492,20 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
                             return
                         pending.pop(message.request_id, None)
                     notify(QUESTION_DELIVERED, message.request_id, receipt=message.receipt)
+                elif cancelled is not None and cancelled.is_set():
+                    # MCP sends no response to a request its client canceled, or to one whose stdin closed.
+                    return
                 else:
                     write(result)
+                    if isinstance(message, HookMessage) and message.lost:
+                        # The sidecar may still hold the call, or wait on the receipt of an answer Codex never
+                        # got, while Codex shows its own prompt.
+                        assert cancelled is not None and message.request_id is not None
+                        with pending_lock:
+                            if cancelled.is_set():
+                                return
+                            cancelled.set()
+                        control.submit(notify, QUESTION_DISCONNECTED, message.request_id)
         finally:
             if done is not None:
                 done.set()
@@ -506,7 +518,7 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
     # Cancellations must reach the sidecar even when every ordinary slot holds a question.
     with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT) as workers, ThreadPoolExecutor(max_workers=1) as control:
         for message in _stdio_messages(source=source, write=write, parse=lambda body: kind(body=body), skip_blank=hooks):
-            if hooks and not message.question and message.cancel_id is None:
+            if isinstance(message, HookMessage) and not message.question and message.cancel_id is None:
                 # Codex's handshake and tool list never wait on the sidecar.
                 write(_hooks_reply(request=message.data))
                 continue
@@ -546,7 +558,9 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
                     control.submit(notify, QUESTION_DISCONNECTED, request_id)
 
 
-#: The one tool of ``cowork-mcp hooks``, which Codex's PermissionRequest hook calls in a Codex tab.
+#: The one tool of ``cowork-mcp hooks``, which Codex's PermissionRequest hook calls in a Codex tab. Its name is
+#: mirrored in cowork's src/shared/factory-contract.ts (``CODEX_PERMISSION_TOOL``), and in
+#: ``codex_permission_asks.PermissionCall.name``.
 HOOKS_PERMISSION_TOOL = {
     "name": "permission_request",
     "description": "Cowork's ask broker for a Codex tab's permission requests.",
@@ -591,10 +605,21 @@ class HookMessage(Message):
     """A message to ``cowork-mcp hooks`` with a session folder. Only a ``permission_request`` call, and a
     cancellation of one, reach the sidecar; ``main`` answers every other message with ``_hooks_reply``.
 
-    The call connects once (``_hooks_transport``) and never retries. Any failure, a full pool included, answers
-    ``NO_DECISION``, never an error, so Codex asks in its tab and shows no failed hook."""
+    The call connects once (``_hooks_transport``) and never retries. Any transport failure, a full pool included,
+    answers ``NO_DECISION``, never an error, so Codex asks in its tab and shows no failed hook. The route's
+    ``wrong_agent`` refusal is the call's result, with ``isError``, so it reaches Codex as the tool's error. When the
+    sidecar's answer was lost, or Codex can't take it, ``main`` also tells the sidecar the call is gone
+    (``QUESTION_DISCONNECTED``)."""
 
     HELD_TOOL = HOOKS_PERMISSION_TOOL["name"]
+
+    def __init__(self, *, body: bytes) -> None:
+        super().__init__(body=body)
+        #: The parsed message that ``main`` answers itself (``_hooks_reply``): Codex's handshake and tool list, a
+        #: few hundred bytes each. A call or a cancellation, which reaches the sidecar, keeps only its body.
+        self.data: object = None if self.question or self.cancel_id is not None else json.loads(body)
+        #: The call reached the sidecar, and its answer was lost or did not match the call.
+        self.lost = False
 
     def transport_error(self, message: str) -> bytes:
         if self.notification:
@@ -606,13 +631,20 @@ class HookMessage(Message):
         try:
             result, receipt = _relay(folder=folder, transport=transport, body=self.body, expected_digest=expected_digest,
                                      client_id=client_id, deadline=deadline, path=MCP_HOOKS_PATH)
+        except LostResponse:
+            self.lost = True
+            return self.transport_error("Cowork MCP response was lost")
+        except (OSError, ValueError, http.client.HTTPException, RelayError, RecursionError):
+            return self.transport_error("Cowork MCP transport unavailable")
+        try:
             parsed = json.loads(result)
             if not isinstance(parsed, dict) or parsed.get("id") != self.request_id or not isinstance(parsed.get("result"), dict):
                 raise RelayError("Cowork MCP permission response did not match its request")
-            self.receipt = receipt
-            return json.dumps(parsed, separators=(",", ":")).encode()
-        except (OSError, ValueError, http.client.HTTPException, RelayError, RecursionError):
-            return self.transport_error("Cowork MCP transport unavailable")
+        except (ValueError, RelayError, RecursionError):
+            self.lost = True
+            return self.transport_error("Cowork MCP permission response did not match its request")
+        self.receipt = receipt
+        return json.dumps(parsed, separators=(",", ":")).encode()
 
 
 def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
@@ -620,19 +652,15 @@ def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
 
     It reads no session folder or token and reaches no sidecar, so Codex can
     load and trust the hooks before Cowork starts its agent."""
-    for body in _stdio_bodies(source):
-        if body is None:
-            reply = _TOO_LARGE_REPLY
-        elif not body.strip():
-            continue
-        else:
-            try:
-                reply = _hooks_reply(request=json.loads(body))
-            except (ValueError, RecursionError):
-                reply = _error(request_id=None, code=-32700, message="Invalid JSON")
+
+    def write(reply: bytes) -> None:
+        # A notification gets no reply.
         if reply:
             output.write(reply + b"\n")
             output.flush()
+
+    for data in _stdio_messages(source=source, write=write, parse=json.loads, skip_blank=True):
+        write(_hooks_reply(request=data))
 
 
 def _absolute_normalized(path: str) -> bool:

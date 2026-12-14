@@ -9,11 +9,9 @@ nothing, so Codex shows its own prompt in the tab.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import time
+import re
 import uuid
-from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -28,17 +26,28 @@ from cowork.coding.redaction import sanitize
 from cowork.factory.ask_answers import PermissionAnswer, WindowAnswer, invalid_answer
 from cowork.factory.ask_broker import AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, HookMatch
-from cowork.factory.claude_permission_asks import _digest, _release
-from cowork.factory.claude_permission_grants import permission_grant
+from cowork.factory.claude_permission_asks import id_digest, parse_release
+from cowork.factory.claude_permission_grants import (
+    PermissionRequestDecision, PermissionRequestHookOutput, PermissionRequestOutput, permission_grant,
+)
+from cowork.factory.codex_hook_adapter import tab_launch
 from cowork.factory.codex_hook_inputs import permission_match_key
 from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText
+from cowork.factory.events import SessionLaunchingData
 from cowork.factory.hook_inputs import PermissionRequest
-from cowork.factory.mcp_questions import RECEIPT_TIMEOUT_SECONDS
+from cowork.factory.mcp_questions import RECEIPT_TIMEOUT_SECONDS, RecentCancellations, call_ask_id
 from cowork.factory.models import AskRow
 from cowork.factory.write_path import read_transaction, writer_lock
 
 #: What Codex shows in the tab under a tool call the Inbox denied.
 DENIED_MESSAGE = "Denied in Cowork"
+
+#: A Codex release as the desktop records it: the release Codex printed, with any prerelease suffix.
+_CODEX_RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?")
+
+#: The ``description`` Codex 0.173.0 gives a network-access ask, which its managed network proxy raises when a
+#: sandboxed command reaches a host the proxy doesn't allow.
+_NETWORK_ACCESS = re.compile(r"network-access (https?|socks5-tcp|socks5-udp)://\S+:\d+")
 
 
 class PermissionArguments(BaseModel):
@@ -71,7 +80,7 @@ class CallMeta(BaseModel):
 
 
 class PermissionCall(BaseModel):
-    """The params of a ``tools/call`` of ``permission_request``."""
+    """The params of a ``tools/call`` of ``permission_request`` (``mcp_bridge.HOOKS_PERMISSION_TOOL``)."""
 
     model_config = ConfigDict(extra="ignore", strict=True)
 
@@ -83,23 +92,39 @@ class PermissionCall(BaseModel):
 def inbox_answers(harness_version: str | None) -> bool:
     """Whether the Inbox answers this Codex release's permission asks.
 
-    The desktop records the bare release, such as "0.173.0". A missing or other
-    reading keeps the ask in the tab."""
-    release, floor = _release(harness_version), _release(CODEX_TAB_INBOX_ANSWERS_VERSION)
-    return release is not None and floor is not None and release >= floor
+    The desktop records the release Codex printed, with any prerelease suffix, such as "0.173.0" or
+    "0.174.0-alpha.1". A prerelease comes before its own release, as the desktop's ``isOlderVersion`` reads it, so
+    "0.173.0-alpha.1" is below ``CODEX_TAB_INBOX_ANSWERS_VERSION``. A missing or other reading keeps the ask in the
+    tab."""
+    parts, floor = _CODEX_RELEASE.fullmatch(harness_version or ""), parse_release(CODEX_TAB_INBOX_ANSWERS_VERSION)
+    if parts is None or floor is None:
+        return False
+    core = (int(parts[1]), int(parts[2]), int(parts[3]))
+    return core > floor or (core == floor and parts[4] is None)
+
+
+def _network_access(*, tool_name: str, tool_input: dict[str, JsonValue]) -> bool:
+    """Whether the ask is Codex's network-access ask: a Bash ask whose ``description`` is ``network-access
+    <protocol>://<host>:<port>``. Its Allow lets the still sandboxed process reach that host, which only Codex's own
+    prompt names, and a process running in the background can raise it while its thread samples."""
+    description = tool_input.get("description")
+    return tool_name == "Bash" and isinstance(description, str) and _NETWORK_ACCESS.fullmatch(description) is not None
 
 
 def permission_ask_id(*, scope: SessionScope, session_id: str, client: str, request_id: int | str) -> str:
     """The ask of one call. The bridge's client id changes on each start, where Codex can reuse a request id."""
-    key = [scope.user_id, scope.project_id, session_id, scope.launch_seq, client, request_id]
-    digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("ascii")).hexdigest()
-    return f"codex-permission-{digest}"
+    return call_ask_id(prefix="codex-permission", scope=scope, session_id=session_id, client=client,
+                       request_id=request_id)
 
 
 def codex_decision(*, answer: PermissionAnswer) -> str:
     """The ``permission_request`` result text for the Inbox's answer: the hook output Codex 0.173.0 reads."""
-    decision = {"behavior": "deny", "message": DENIED_MESSAGE} if answer.decision == "deny" else {"behavior": "allow"}
-    return json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
+    if answer.decision == "deny":
+        decision = PermissionRequestDecision(behavior="deny", message=DENIED_MESSAGE)
+    else:
+        decision = PermissionRequestDecision(behavior="allow")
+    output = PermissionRequestOutput(hookSpecificOutput=PermissionRequestHookOutput(decision=decision))
+    return output.model_dump_json(exclude_none=True)
 
 
 @dataclass(frozen=True)
@@ -159,42 +184,47 @@ class CodexPermissions:
         self.db_uri = db_uri
         self.broker = get_ask_broker(db_uri=db_uri)
         self._live: dict[str, CodexPermissionHold] = {}
-        # A cancellation uses its own socket and can reach the listener before the call it cancels.
-        self._cancelled: OrderedDict[str, float] = OrderedDict()
+        self._cancelled = RecentCancellations()
 
     def open(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> PermissionWait | None:
         """Open the call's ask, and return the wait for the Inbox's answer. None when the call decides nothing at
         once: the launch is stale, runs the trust step or has exited, the call was canceled or repeated, or the
         ask opened for the tab alone, below ``CODEX_TAB_INBOX_ANSWERS_VERSION`` or with a grant the card can't
         state."""
-        from cowork.factory.codex_hook_adapter import _launch
-
         scope = capability.scope
         assert scope is not None and scope.launch_seq is not None
         arguments = call.arguments
         name = arguments.tool_name
         tool = name if name.isprintable() and name == sanitize(name) else None
-        grant = permission_grant(PermissionRequest(
-            session_id=arguments.session_id, hook_event_name="PermissionRequest", tool_name=name,
-            tool_input=arguments.tool_input,
-        ))
+        network = _network_access(tool_name=name, tool_input=arguments.tool_input)
+        grant = None
+        # A card can't show an ``apply_patch``'s diff, which Codex's own prompt does, nor the host a network-access
+        # Allow lets through, which Codex's own prompt names.
+        if name != "apply_patch" and not network:
+            grant = permission_grant(PermissionRequest(
+                session_id=arguments.session_id, hook_event_name="PermissionRequest", tool_name=name,
+                tool_input=arguments.tool_input,
+            ))
         thread = call.meta.thread_id if call.meta is not None else None
         # A thread other than the conversation's own is a subagent's.
         agent = thread is not None and thread != arguments.session_id
         mark = HookMatch(
-            launch=scope.launch_seq, conversation=_digest(arguments.session_id),
+            launch=scope.launch_seq, conversation=id_digest(arguments.session_id),
             input=permission_match_key(tool_name=name, tool_input=arguments.tool_input),
-            origin="PermissionRequest", tool=tool, agent=agent, agent_id=_digest(thread) if agent else None,
+            origin="PermissionRequest", tool=tool, agent=agent, agent_id=id_digest(thread) if agent else None,
+            # No call of the thread waits on a network-access ask from a process in the background.
+            thread=None if network else id_digest(thread),
         )
         with writer_lock(db_uri=self.db_uri):
-            if self._cancelled.get(ask_id, 0) > time.monotonic():
+            if ask_id in self._cancelled:
                 return None
             with read_transaction(db_uri=self.db_uri) as db:
-                launch = _launch(db=db, capability=capability)
+                launch = tab_launch(db=db, capability=capability)
                 if launch is None or db.get(AskRow, ask_id) is not None:
                     return None
             now = datetime.now(UTC)
-            held = tool is not None and grant is not None and inbox_answers(launch.data.get("harness_version"))
+            version = SessionLaunchingData.model_validate(launch.data).harness_version
+            held = tool is not None and grant is not None and inbox_answers(version)
             expires_at = now + timedelta(seconds=CODEX_PERMISSION_HOLD_SECONDS)
             ask = Ask(
                 ask_id=ask_id, kind="permission", session_id=capability.session_id, harness="codex_tab",
@@ -250,11 +280,7 @@ class CodexPermissions:
             if ask_id in self._live:
                 self.broker.release(ask_id=ask_id)
                 return
-            now = time.monotonic()
-            while self._cancelled and (len(self._cancelled) >= 1024 or next(iter(self._cancelled.values())) <= now):
-                self._cancelled.popitem(last=False)
-            self._cancelled[ask_id] = now + 30
-            self._cancelled.move_to_end(ask_id)
+            self._cancelled.add(ask_id)
 
     def _unconfirmed(self, ask_id: str) -> None:
         # The bridge never wrote the answer, so Codex's call failed and Codex shows its own prompt.

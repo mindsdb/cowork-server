@@ -28,6 +28,8 @@ from cowork.factory.events import (
     HarnessPick,
     MailWakeReason,
     SessionLaunchingData,
+    ToolUsedData,
+    ran_late,
 )
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.pr_attribution import KeptBranchOwner
@@ -798,6 +800,20 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     return _transition(row, "idle", "idle", event.at)
 
 
+def _ran_late(event: FactoryEventRow) -> bool:
+    """``events.ran_late`` on a stored ``tool.used`` row.
+
+    Every append stores a validated ``ToolUsedData`` whose late flags precede its bounded input
+    (``event_stream._event_preview``), so every appended row validates again here. A row that fails to validate
+    came from somewhere other than an append, and the reducer reads it as a step that ran in time.
+    """
+    try:
+        data = ToolUsedData.model_validate(event.data)
+    except ValidationError:
+        return False
+    return ran_late(data)
+
+
 def reduce_session(current: SessionProjection | None, event: FactoryEventRow) -> SessionProjection | None:
     """Apply a bounded stored row. Irrelevant events return the original projection."""
     if event.kind == "session.launching" and event.source == "launcher":
@@ -809,10 +825,7 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         or (event.kind == "adapter.degraded" and event.source == "otel")
     ):
         return current
-    if event.kind == "tool.used" and event.source == "hook" and (
-        event.data.get("after_process_exit") is True or event.data.get("after_conversation_end") is True
-        or event.data.get("after_turn_end") is True
-    ):
+    if event.kind == "tool.used" and event.source == "hook" and _ran_late(event):
         return current
     row = current
     kind, source, data = event.kind, event.source, event.data

@@ -37,7 +37,8 @@ caller = mcp_fixture.caller
 
 def own_approval(conversation):
     """What a telemetry-only Codex tab exports when the user approves a command in its Terminal: the decision, then
-    the command's result."""
+    the command's result. The records are hand-built from Codex's event names, not recorded. Cowork's receiver
+    drops both events today, so the check that they open no ask guards against a later reader that would."""
     common = [_attribute(key="conversation.id", value=conversation), _attribute(key="tool_name", value="shell"),
               _attribute(key="call_id", value="call-1")]
     return {"resourceLogs": [{"scopeLogs": [{"logRecords": [

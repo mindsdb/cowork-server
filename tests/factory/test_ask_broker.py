@@ -179,18 +179,17 @@ def test_restart_turns_a_codex_tabs_hook_asks_tab_only_sent_ones_included(broker
     assert tab_only.value.status_code == 409
 
 
-def test_a_codex_tabs_sent_answer_frees_its_later_asks_before_the_bridge_confirms_it(broker):
+def test_the_inbox_answers_a_codex_tabs_hook_asks_in_any_order(broker):
+    """Each held ``permission_request`` call is its own MCP call, so neither card waits behind the other."""
     first, second = Hold(), Hold()
     _open(broker=broker, ask=_ask(ask_id="z", harness="codex_tab", answerable_in=["inbox"]), hold=first)
     _open(broker=broker, ask=_ask(ask_id="b", harness="codex_tab", answerable_in=["inbox"]), hold=second)
-    with pytest.raises(AskError) as blocked:
-        broker.answer(ask_id="b", body={"decision": "allow_once"})
-    assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
-    broker.answer(ask_id="z", body={"decision": "deny"})
-    # The bridge's receipt, which closes it, hasn't come yet.
-    assert _stored(broker=broker, ask_id="z").state == "open"
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("z", False), ("b", False)]
     assert broker.answer(ask_id="b", body={"decision": "allow_once"}).sent_at is not None
-    assert len(second.deliveries) == 1
+    assert (len(first.deliveries), len(second.deliveries)) == (0, 1)
+    assert broker.answer(ask_id="z", body={"decision": "deny"}).sent_at is not None
+    assert [answer.decision for answer in first.deliveries] == ["deny"]
 
 
 def test_end_withdraws_held_ask_and_survives_replayed_late_open_but_page_question_has_own_lifetime(broker):

@@ -275,8 +275,12 @@ def _lose_hold(*, session: Session, row: AskRow) -> None:
     # agent's Chat, which the engine's next record closes.
     tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not (row.source == "mcp" and row.kind == "question")
     if row.harness == "codex_tab" and row.source == "hook" and row.sent_at is not None:
-        # The bridge never wrote the sent answer to Codex, which shows its own prompt, so the agent waits again.
-        return_to_tab_in_transaction(session=session, row=row, at=datetime.now(UTC), source="sidecar")
+        if row.hook_match is not None and HookMatch.model_validate(row.hook_match).moved_past:
+            # The agent's hooks showed it moved past the card, so no prompt waits in the tab, whichever answer ran.
+            finish_in_transaction(session=session, row=row, state="answered_in_tab", source="sidecar")
+        else:
+            # The bridge never wrote the sent answer to Codex, which shows its own prompt, so the agent waits again.
+            return_to_tab_in_transaction(session=session, row=row, at=datetime.now(UTC), source="sidecar")
     elif tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
         tab_only_in_transaction(session=session, row=row)
     else:
@@ -287,6 +291,13 @@ def _from_page(*, row: AskRow | Ask) -> bool:
     return row.kind == "question" and row.page_id is not None
 
 
+def answers_in_any_order(*, row: AskRow) -> bool:
+    """Whether the Inbox answers the ask apart from its agent's other asks: a Codex tab's hook ask. Each held
+    ``permission_request`` call is its own MCP call (``cowork.factory.codex_permission_asks``), and Codex shows no
+    prompt while it waits, so its card neither waits behind the agent's older asks nor holds its later ones."""
+    return row.harness == "codex_tab" and row.source == "hook"
+
+
 def queues_inbox_answers(*, row: AskRow) -> bool:
     """Whether an open ask holds its agent's later asks in the Inbox until it closes.
 
@@ -295,18 +306,18 @@ def queues_inbox_answers(*, row: AskRow) -> bool:
     may ask again. One that only the agent's own tab or Chat can answer leaves
     the agent's later asks free, so they never wait on a card the Inbox offers
     no answer for. A question on the agent's Library page waits on the user,
-    never the agent, so it holds nothing either. ``AskBroker._reserve`` refuses an
-    answer behind such an ask, and the snapshot marks the asks behind it
-    ``queue_blocked``.
+    never the agent, so it holds nothing either, and neither does an ask the
+    Inbox answers in any order (``answers_in_any_order``). ``AskBroker._reserve``
+    refuses an answer behind such an ask, and the snapshot marks the asks behind
+    it ``queue_blocked``.
     """
-    if row.sent_at is not None and (row.harness, row.source) in (
-        ("codex_engine", "engine"), ("claude_code", "hook"), ("codex_tab", "hook"),
-    ):
+    if answers_in_any_order(row=row):
+        return False
+    if row.sent_at is not None and (row.harness, row.source) in (("codex_engine", "engine"), ("claude_code", "hook")):
         # ``AskBroker.answer`` keeps ``sent_at`` past the writer lock only once
         # the harness took the answer, so the agent's later asks no longer wait
-        # on it. The engine's own record, Claude Code's transcript
-        # (cowork.factory.claude_permission_asks._settle), or the receipt of the
-        # Codex tab's bridge (cowork.factory.codex_permission_asks) then closes it.
+        # on it. The engine's own record or Claude Code's transcript
+        # (cowork.factory.claude_permission_asks._settle) then closes it.
         return False
     return row.kind in WAITING_ASK_KINDS and "inbox" in row.answerable_in and not row.secret and not _from_page(row=row)
 
@@ -965,7 +976,8 @@ class AskBroker:
         here as "Cowork restarted", as after a crash. An Anton agent's
         question waited in the previous process's memory, so it closes here
         the same way. A Codex tab's hook ask, a sent one included, turns
-        tab-only, since its call ended with the previous process.
+        tab-only, since its call ended with the previous process, unless the
+        agent's hooks showed it moved past a sent one (``_lose_hold``).
         """
         from cowork.factory.engine_events import drain_engine_events
 

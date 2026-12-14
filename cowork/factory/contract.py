@@ -746,7 +746,7 @@ GoRefusal = Literal[
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 StartRefusal = Literal[
     # A missing page, another owner's or Project's page, a page outside the
-    # nine analysis kinds, or a page in the Trash.
+    # nine analysis kinds, or an archived page.
     "update_page_not_found",
     # The Start's text no longer holds the page's ``library:`` address.
     "update_page_not_in_text",
@@ -958,6 +958,9 @@ CLAUDE_CODE_INBOX_ANSWERS_VERSION = "2.1.337"
 #: ``permission_request`` reply's allow or deny decides the ask, an empty reply
 #: leaves Codex's own prompt, and a reply after the tab's answer changes
 #: nothing. Below it, a Codex tab's permission ask is answered in the tab only.
+#: A prerelease of it, such as 0.173.0-alpha.1, is below it. Desktop main warns
+#: at launch below it. Mirrored in cowork's src/shared/factory-cli.ts
+#: (``MIN_RECORDED_CODEX_VERSION``).
 CODEX_TAB_INBOX_ANSWERS_VERSION = "0.173.0"
 
 #: How long a Codex tab's ``permission_request`` call waits for the Inbox's

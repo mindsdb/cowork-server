@@ -1,9 +1,10 @@
 """The private route ``cowork-mcp hooks`` relays a hosted Codex tab's ``permission_request`` calls to."""
 
 import asyncio
+from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import ValidationError
+from fastapi import APIRouter, Request, Response
+from pydantic import BaseModel, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
@@ -12,10 +13,9 @@ from cowork.factory.codex_permission_asks import PermissionCall, codex_permissio
 from cowork.factory.credentials import MCP_HOOKS_PATH
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SecurityDenied, SecurityDeniedData
-from cowork.factory.mcp import RpcMessage, _error, _question_request
+from cowork.factory.mcp import parse_question_request, read_rpc_message, rpc_error
 from cowork.factory.mcp_bridge import (
-    HOOKS_PERMISSION_TOOL, MAX_MESSAGE_BYTES, NO_DECISION, QUESTION_DELIVERED, QUESTION_DISCONNECTED,
-    QUESTION_RECEIPT_HEADER,
+    HOOKS_PERMISSION_TOOL, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER,
 )
 from cowork.streaming.disconnect import DisconnectWatch
 
@@ -25,8 +25,24 @@ router = APIRouter()
 WRONG_AGENT = "wrong_agent"
 
 
-def _result(request_id: int | str, result: dict, headers: dict[str, str] | None = None) -> JSONResponse:
-    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result}, headers=headers)
+class TextContent(BaseModel):
+    type: Literal["text"] = "text"
+    text: str
+
+
+class CallToolResult(BaseModel):
+    """A ``permission_request`` call's result: the hook output Codex reads, as one text, or the refusal."""
+
+    content: list[TextContent]
+    isError: bool = False
+
+
+#: The result that decides nothing, so Codex asks in its own tab: the bridge's ``NO_DECISION``.
+NO_DECISION_RESULT = CallToolResult(content=[TextContent(text="")])
+
+
+def _result(request_id: int | str, result: CallToolResult, headers: dict[str, str] | None = None) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result.model_dump()}, headers=headers)
 
 
 async def _refuse_wrong_agent(request: Request, capability: CapabilityRecord) -> None:
@@ -49,24 +65,14 @@ async def receive_permission_call(request: Request) -> Response:
     capability: CapabilityRecord = request.state.capability
     scope = capability.scope
     assert scope is not None
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_MESSAGE_BYTES:
-            raise HTTPException(status_code=413, detail="MCP message is too large")
-        body.extend(chunk)
-    try:
-        message = RpcMessage.model_validate_json(body)
-    except ValidationError as exc:
-        if exc.errors(include_input=False)[0]["type"] == "json_invalid":
-            return _error(None, -32700, "Parse error")
-        return _error(None, -32600, "Invalid request")
+    message = await read_rpc_message(request)
+    if isinstance(message, JSONResponse):
+        return message
 
     permissions = codex_permissions(db_uri=scope.db_uri)
     if message.id is None:
-        if "id" in message.model_fields_set:
-            return _error(None, -32600, "Invalid request")
         if message.method in {"notifications/cancelled", QUESTION_DISCONNECTED, QUESTION_DELIVERED} and scope.harness == "codex_tab":
-            original = _question_request(request, message.params.get("requestId"))
+            original = parse_question_request(request, message.params.get("requestId"))
             if original is not None:
                 ask_id = permission_ask_id(scope=scope, session_id=capability.session_id, client=original.client,
                                            request_id=original.request_id)
@@ -79,20 +85,20 @@ async def receive_permission_call(request: Request) -> Response:
         return Response(status_code=202)
 
     if message.method != "tools/call":
-        return _error(message.id, -32601, "Method not found")
+        return rpc_error(message.id, -32601, "Method not found")
     if message.params.get("name") != HOOKS_PERMISSION_TOOL["name"]:
-        return _error(message.id, -32602, "Unknown tool")
+        return rpc_error(message.id, -32602, "Unknown tool")
     if scope.harness != "codex_tab":
         await _refuse_wrong_agent(request, capability)
-        return _result(message.id, {"content": [{"type": "text", "text": WRONG_AGENT}], "isError": True})
-    original = _question_request(request, message.id)
+        return _result(message.id, CallToolResult(content=[TextContent(text=WRONG_AGENT)], isError=True))
+    original = parse_question_request(request, message.id)
     try:
         call = PermissionCall.model_validate(message.params)
     except ValidationError:
         call = None
     if original is None or call is None:
         # Codex asks in its tab, and no card opens.
-        return _result(message.id, NO_DECISION)
+        return _result(message.id, NO_DECISION_RESULT)
 
     ask_id = permission_ask_id(scope=scope, session_id=capability.session_id, client=original.client,
                                request_id=original.request_id)
@@ -102,7 +108,7 @@ async def receive_permission_call(request: Request) -> Response:
     except ClientDisconnect:
         # The bridge went away mid-call, so Codex shows its own prompt.
         await asyncio.to_thread(permissions.release, ask_id=ask_id)
-        return _result(message.id, NO_DECISION)
+        return _result(message.id, NO_DECISION_RESULT)
     except asyncio.CancelledError:
         # The private listener cancels ongoing requests during graceful shutdown.
         await asyncio.to_thread(permissions.release, ask_id=ask_id)
@@ -110,4 +116,4 @@ async def receive_permission_call(request: Request) -> Response:
     finally:
         await watch.close()
     headers = {QUESTION_RECEIPT_HEADER: outcome.receipt} if outcome.receipt is not None else None
-    return _result(message.id, {"content": [{"type": "text", "text": outcome.text}], "isError": False}, headers)
+    return _result(message.id, CallToolResult(content=[TextContent(text=outcome.text)]), headers)

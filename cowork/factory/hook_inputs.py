@@ -4,6 +4,8 @@ Only the fields used by Factory cross into the adapter. A harness upgrade can
 add fields to any event without changing its interpretation here.
 """
 
+import hashlib
+import json
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -215,3 +217,14 @@ def source_event_id(payload: ClaudeHook) -> str | None:
     if isinstance(payload, Elicitation):
         return payload.elicitation_id
     return None
+
+
+def tool_key(name: str, fields: dict[str, JsonValue]) -> str:
+    """The digest that binds a tool's permission ask to the hook that reports the same call: Claude Code's
+    (``cowork.factory.claude_permission_asks``) and a Codex tab's (``codex_hook_inputs.permission_match_key``)."""
+    # The native question dialog adds answers after the opening. Its original
+    # questions survive both observations, and the user's answer stays private.
+    if name == "AskUserQuestion":
+        fields = {key: value for key, value in fields.items() if key != "answers"}
+    canonical = json.dumps([name, fields], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()

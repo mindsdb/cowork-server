@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from pydantic import Field, JsonValue, TypeAdapter, field_validator
 
 from cowork.factory.contract import CodexConversationIdText
-from cowork.factory.hook_inputs import HookInput
+from cowork.factory.hook_inputs import HookInput, tool_key
 
 
 class CodexHookInput(HookInput):
@@ -33,7 +33,20 @@ class Prompt(CodexHookInput):
 class Tool(CodexHookInput):
     tool_name: str
     tool_use_id: str = Field(min_length=1, max_length=512)
+
+
+class BeforeTool(Tool):
+    hook_event_name: Literal["PreToolUse"]
+    # Only this observational matcher belongs here. Permission decisions use MCP. Mirrored in cowork's
+    # src/shared/factory-contract.ts (``CODEX_QUESTION_TOOL``), the tab's one PreToolUse matcher. The sidecar opens
+    # the Plan question with this name as its summary (``codex_hook_adapter._open_question``), which the desktop reads.
+    tool_name: Literal["request_user_input"]
+
+
+class AfterTool(Tool):
+    hook_event_name: Literal["PostToolUse"]
     tool_input: dict[str, JsonValue]
+    tool_response: JsonValue = None
 
     @field_validator("tool_input", mode="before")
     @classmethod
@@ -42,17 +55,6 @@ class Tool(CodexHookInput):
         0.173.0 tool sent an object; any other value is kept under ``input``,
         so an unexpected shape never costs the hook its event."""
         return value if isinstance(value, dict) else {"input": value}
-
-
-class BeforeTool(Tool):
-    hook_event_name: Literal["PreToolUse"]
-    # Only this observational matcher belongs here. Permission decisions use MCP.
-    tool_name: Literal["request_user_input"]
-
-
-class AfterTool(Tool):
-    hook_event_name: Literal["PostToolUse"]
-    tool_response: JsonValue = None
 
 
 class ModelRequest(CodexHookInput):
@@ -113,20 +115,20 @@ def _key(identity: Sequence[str | bool | None]) -> str:
     return "codex:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def permission_match_key(tool_name: str, tool_input: Mapping[str, object]) -> str:
+def permission_match_key(tool_name: str, tool_input: Mapping[str, JsonValue]) -> str:
     """The digest that binds a Codex tab's permission ask to the PostToolUse of the call it asked about, kept as the
     ask's ``HookMatch.input``. Codex 0.173.0's PermissionRequest for a shell call adds the model's ``description``,
     which the call's PostToolUse lacks, so ``Bash`` keys on its command alone. Every other tool, an MCP tool
     included, sends both hooks the same input, so it keys on the whole input."""
-    fields = tool_input.get("command") if tool_name == "Bash" else dict(tool_input)
-    canonical = json.dumps([tool_name, fields], sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+    return tool_key(tool_name, {"command": tool_input.get("command")} if tool_name == "Bash" else dict(tool_input))
 
 
 def question_ask_id(*, payload: Tool, launch_seq: int) -> str:
     """The id of the ask a ``request_user_input`` call opens. The call's PreToolUse and its PostToolUse carry the same
-    ``tool_use_id``, so either hook, and a retry of either, names the same ask."""
-    return _key([str(launch_seq), payload.session_id, "request_user_input", payload.tool_use_id])
+    ``tool_use_id``, so either hook, and a retry of either, names the same ask. It is a plain id, as the permission
+    asks' ``codex-permission-<sha256>`` is, so the desktop sends it in a URL as it is."""
+    identity = [str(launch_seq), payload.session_id, payload.tool_use_id]
+    return "codex-question-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 def hook_key(*, payload: CodexHook, launch_seq: int) -> str:

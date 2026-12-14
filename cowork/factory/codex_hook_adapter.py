@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime
+from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
@@ -20,6 +21,7 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import Ask, HookMatch
 from cowork.factory.claude_hook_mapping import HookEnvelope, tool_used_data
+from cowork.factory.claude_permission_asks import id_digest
 from cowork.factory.codex_rollout import reset_time
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.handoffs import withdraw_hosted_plan_on_conversation_change
@@ -62,7 +64,11 @@ class _RolloutReset(NamedTuple):
     missing_seq: int | None = None
 
 
-def _launch(*, db: Session, capability: CapabilityRecord) -> FactoryEventRow | None:
+def tab_launch(*, db: Session, capability: CapabilityRecord) -> FactoryEventRow | None:
+    """The Codex tab launch that ``capability`` acts for, or None when it is no longer the session's open launch,
+    runs Codex's trust step, or its tab exited. A hosted token that End agent or the tab's exit revoked still
+    resolves for a few seconds (``capability_tokens.HOSTED_REVOKE_GRACE_SECONDS``), so a hook or a
+    ``permission_request`` call in that window finds no launch here."""
     scope = capability.scope
     if scope is None or scope.harness != "codex_tab" or scope.launch_seq is None:
         return None
@@ -88,7 +94,7 @@ def session_start_memory(*, hook: ReceivedHook, account_home: Path, limit: int) 
     # the previous token is still inside the revocation grace period.
     with writer_lock(db_uri=db_uri):
         with read_transaction(db_uri=db_uri) as db:
-            if _launch(db=db, capability=capability) is None:
+            if tab_launch(db=db, capability=capability) is None:
                 return ""
             state = db.get(FactoryClaudeHookState, capability.session_id)
             if state is None or state.harness_session_id != hook.payload.session_id:
@@ -150,7 +156,7 @@ def store_conversation_start(*, capability: CapabilityRecord, conversation: str)
         return
     db_uri = capability.scope.db_uri
     with write_transaction(db_uri=db_uri) as db:
-        launch = _launch(db=db, capability=capability)
+        launch = tab_launch(db=db, capability=capability)
         if launch is None or events.SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
             return
         now = datetime.now(UTC)
@@ -235,7 +241,7 @@ def _rollout_reset(*, capability: CapabilityRecord, payload: inputs.CodexHook) -
         waiting = _waiting_on_reset(projection=projection, conversation=payload.session_id)
         if not limit and not waiting:
             return _RolloutReset()
-        launch = _launch(db=db, capability=capability)
+        launch = tab_launch(db=db, capability=capability)
         state = db.get(FactoryClaudeHookState, capability.session_id)
         if (launch is None or state is None or state.launch_seq != launch.seq
                 or state.harness_session_id not in (None, payload.session_id)):
@@ -424,16 +430,73 @@ def _waits_from_before(*, row: AskRow, began: datetime) -> bool:
     return row.sent_at is None and row.opened_at < began
 
 
-def _close_tab_asks(*, db: Session, launch: FactoryEventRow, hook: ReceivedHook,
+def _tab_waits_from_before(*, row: AskRow, began: datetime) -> bool:
+    """``_waits_from_before`` for a card only the tab answers. While Codex holds a card's ``permission_request`` call
+    for the Inbox, it shows no prompt and can't run the call, so the call's own PostToolUse, its thread's next
+    sampling request and the writer's next turn all come after the hold ended."""
+    return "inbox" not in row.answerable_in and _waits_from_before(row=row, began=began)
+
+
+def _sent_from_before(*, row: AskRow, began: datetime) -> bool:
+    """Whether ``row``'s sent answer waits on the bridge's receipt, and it opened before the hook began."""
+    return row.sent_at is not None and row.opened_at < began
+
+
+def _unreported_runs(*, db: Session, launch: FactoryEventRow, began: datetime) -> list[AskRow]:
+    """The launch's shell cards that opened before the hook began and that their thread's next sampling request
+    closed before the PostToolUse of the command's run came (``HookMatch.run_unreported``)."""
+    mark = col(AskRow.hook_match)
+    return list(db.exec(select(AskRow).where(
+        AskRow.user_id == launch.user_id, AskRow.project_id == launch.project_id,
+        AskRow.session_id == launch.session_id, AskRow.harness == "codex_tab", AskRow.state == "answered_in_tab",
+        mark["launch"].as_integer() == launch.seq, mark["run_unreported"].as_boolean().is_(True),
+        AskRow.opened_at < began,
+    )).all())
+
+
+def _mark(row: AskRow, **update: bool) -> None:
+    """Keep ``update`` on ``row``'s hook mark."""
+    row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(update=update).model_dump(mode="json")
+
+
+def _starts_new_turn(*, db: Session, launch: FactoryEventRow, payload: inputs.Prompt, key: str) -> bool:
+    """Whether the writer's prompt starts a turn other than the newest one the launch stored before this hook, whose
+    own ``turn.started`` has ``key``. A subagent's prompt starts no turn of the writer's."""
+    if payload.agent_id is not None:
+        return False
+    newest = db.exec(select(FactoryEventRow.prompt_id).where(
+        FactoryEventRow.session_id == launch.session_id, FactoryEventRow.seq > launch.seq,
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.source_event_id != key,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    return newest != payload.turn_id
+
+
+def _close_tab_asks(*, db: Session, launch: FactoryEventRow, hook: ReceivedHook, key: str,
                     observations: list[events.FactoryEvent]) -> list[str]:
     """Close as answered in the tab the asks of the launch's hooks and ``permission_request`` calls that this hook
     shows the agent moved past, and name them.
 
-    A PostToolUse closes its own Plan question with the answer's length, or else the oldest permission ask for the
-    same call (``inputs.permission_match_key``). A turn's end, a Stop or the Interrupt of an Esc, closes all the
-    rest."""
+    A PostToolUse closes its own Plan question with the answer's length, or else the oldest permission ask of the
+    same agent for the same call (``inputs.permission_match_key``). A turn's end, a Stop or the Interrupt of an Esc,
+    closes all the rest. Codex runs one turn at a time, so the writer's prompt of a new turn closes the cards only
+    the tab answers, as a lost Stop would have. Codex also returns every call of a sampling request before its thread
+    starts the next one, so that request closes the thread's permission cards that only the tab answers, as after a
+    Cancel at Codex's own MCP tool prompt, which fires no PostToolUse. A shell command can outlast its call, and the
+    PostToolUse of a later ``write_stdin`` poll reports its run, so such a request marks the shell cards it closes.
+    The command's next PostToolUse of the same agent pairs with the oldest marked card and closes no newer one.
+
+    A sent answer waits on the bridge's receipt instead. When the call's PostToolUse, a turn's end or the writer's
+    prompt of a new turn shows that the agent moved past its card, the card's mark keeps that, so a lost receipt
+    closes it (``ask_broker._lose_hold``)."""
     payload = hook.payload
-    if not isinstance(payload, (inputs.AfterTool, inputs.Stop, inputs.Interrupt)):
+    if isinstance(payload, inputs.BeforeRequest):
+        if payload.kind != "sampling" or hook.relay_started_at() is None:
+            # Without the relay's start, the request a card's own call came from can land after the card opened.
+            return []
+    elif isinstance(payload, inputs.Prompt):
+        if not _starts_new_turn(db=db, launch=launch, payload=payload, key=key):
+            return []
+    elif not isinstance(payload, (inputs.AfterTool, inputs.Stop, inputs.Interrupt)):
         return []
     # A relaunch withdraws the open asks of the launch before it (``ask_broker.withdraw_for_session_event``).
     rows = [row for row in open_session_asks(
@@ -443,6 +506,8 @@ def _close_tab_asks(*, db: Session, launch: FactoryEventRow, hook: ReceivedHook,
     # When the hook's shim started, which reads the sidecar's own clock.
     began = hook.relay_started_at() or hook.received_at
     answer_chars = None
+    passed: list[AskRow] = []
+    reported: list[AskRow] = []
     if isinstance(payload, inputs.AfterTool) and payload.tool_name == "request_user_input":
         ask_id = inputs.question_ask_id(payload=payload, launch_seq=launch.seq)
         closing = [row for row in rows if row.ask_id == ask_id]
@@ -452,17 +517,41 @@ def _close_tab_asks(*, db: Session, launch: FactoryEventRow, hook: ReceivedHook,
         lengths = json.loads(used.output)["answer_chars"]
         answer_chars = sum(lengths) if lengths else None
     elif isinstance(payload, inputs.AfterTool):
-        key = inputs.permission_match_key(payload.tool_name, payload.tool_input)
-        closing = [row for row in rows if _waits_from_before(row=row, began=began)
-                   and HookMatch.model_validate(row.hook_match).input == key][:1]
+        call = inputs.permission_match_key(payload.tool_name, payload.tool_input)
+        # None for the writer's own call. A subagent's run of the same command belongs to none of the writer's cards.
+        agent = id_digest(payload.agent_id)
+        candidates = sorted([*_unreported_runs(db=db, launch=launch, began=began), *rows],
+                            key=attrgetter("opened_at", "opened_seq", "ask_id"))
+        # A denied call never runs, and a card already moved past has had its run.
+        matched = [row for row in candidates if (mark := HookMatch.model_validate(row.hook_match)).input == call
+                   and mark.agent_id == agent and (
+                       mark.run_unreported or _tab_waits_from_before(row=row, began=began)
+                       or (_sent_from_before(row=row, began=began) and row.decision != "deny" and not mark.moved_past)
+                   )][:1]
+        reported = [row for row in matched if row.state != "open"]
+        closing = [row for row in matched if row.state == "open" and row.sent_at is None]
+        passed = [row for row in matched if row.state == "open" and row.sent_at is not None]
+    elif isinstance(payload, inputs.BeforeRequest):
+        thread = id_digest(payload.thread_id)
+        closing = [row for row in rows if _tab_waits_from_before(row=row, began=began)
+                   and (mark := HookMatch.model_validate(row.hook_match)).origin == "PermissionRequest"
+                   and mark.thread == thread]
+    elif isinstance(payload, inputs.Prompt):
+        closing = [row for row in rows if _tab_waits_from_before(row=row, began=began)]
+        passed = [row for row in rows if _sent_from_before(row=row, began=began)]
     else:
         closing = [row for row in rows if _waits_from_before(row=row, began=began)]
+        passed = [row for row in rows if _sent_from_before(row=row, began=began)]
+    for row in passed:
+        _mark(row, moved_past=True)
+    for row in reported:
+        _mark(row, run_unreported=False)
     for row in closing:
         if isinstance(payload, inputs.Interrupt):
             # The user's Esc stopped the turn, so no key in the tab answered it (``tray_turns.asked_since_prompt``).
-            row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(
-                update={"interrupted": True},
-            ).model_dump(mode="json")
+            _mark(row, interrupted=True)
+        elif isinstance(payload, inputs.BeforeRequest) and HookMatch.model_validate(row.hook_match).tool == "Bash":
+            _mark(row, run_unreported=True)
         finish_in_transaction(session=db, row=row, state="answered_in_tab", source="hook", at=hook.received_at,
                               answer_chars_in_tab=answer_chars)
     return [row.ask_id for row in closing]
@@ -477,7 +566,7 @@ def store_hook(*, hook: ReceivedHook) -> bool:
     db_uri = capability.scope.db_uri
     rollout = _rollout_reset(capability=capability, payload=payload)
     with write_transaction(db_uri=db_uri) as db:
-        launch = _launch(db=db, capability=capability)
+        launch = tab_launch(db=db, capability=capability)
         if launch is None:
             return False
         key = inputs.hook_key(payload=payload, launch_seq=launch.seq)
@@ -538,7 +627,7 @@ def store_hook(*, hook: ReceivedHook) -> bool:
             # or a turn's end before the close it brings.
             if isinstance(payload, inputs.BeforeTool):
                 _open_question(db=db, launch=launch, payload=payload, at=hook.received_at)
-            closed = _close_tab_asks(db=db, launch=launch, hook=hook, observations=observations)
+            closed = _close_tab_asks(db=db, launch=launch, hook=hook, key=key, observations=observations)
     if closed:
         # A held permission_request call of a closed ask returns with no decision, so no Allow outlives its wait.
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=closed)

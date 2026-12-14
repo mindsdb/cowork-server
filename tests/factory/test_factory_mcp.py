@@ -63,7 +63,7 @@ TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
     "work_item_get": {"work_item_id"},
-    "step_done": {"agent_step", "summary", "next", "findings", "parts"},
+    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind"},
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
@@ -80,8 +80,8 @@ TOOL_FIELDS = {
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
     "ask_user": {"question", "options", "files"},
-    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces"},
-    "memory_read": {"scope", "slot"},
+    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
+    "memory_read": {"scope", "slot", "repo"},
 }
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.

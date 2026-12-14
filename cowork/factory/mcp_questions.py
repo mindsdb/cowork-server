@@ -31,6 +31,35 @@ from cowork.factory.write_path import read_transaction, writer_lock
 RECEIPT_TIMEOUT_SECONDS = 2 * CONNECT_SECONDS + 5
 
 
+def call_ask_id(*, prefix: str, scope: SessionScope, session_id: str, client: str, request_id: int | str) -> str:
+    """The ask of one held MCP call: ``ask_user``'s question, or a Codex tab's ``permission_request``
+    (``cowork.factory.codex_permission_asks``)."""
+    # JSON preserves integer versus string request IDs. The bridge's client ID changes on
+    # each stdio launch, where a new MCP client can legitimately reuse the same request ID.
+    key = [scope.user_id, scope.project_id, session_id, scope.launch_seq, client, request_id]
+    digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("ascii")).hexdigest()
+    return f"{prefix}-{digest}"
+
+
+class RecentCancellations:
+    """The held calls whose cancellation came first. A notification uses its own socket and can
+    reach the listener before the call it cancels, which then opens no card. Each stays 30
+    seconds, and the oldest goes first past 1024. The broker's writer lock guards it."""
+
+    def __init__(self) -> None:
+        self._until: OrderedDict[str, float] = OrderedDict()
+
+    def add(self, call_id: str) -> None:
+        now = time.monotonic()
+        while self._until and (len(self._until) >= 1024 or next(iter(self._until.values())) <= now):
+            self._until.popitem(last=False)
+        self._until[call_id] = now + 30
+        self._until.move_to_end(call_id)
+
+    def __contains__(self, call_id: str) -> bool:
+        return self._until.get(call_id, 0) > time.monotonic()
+
+
 class QuestionError(Exception):
     """A public MCP tool refusal."""
 
@@ -67,11 +96,8 @@ class QuestionRequest:
     receipt: str | None = None
 
     def ask_id(self, *, scope: SessionScope, session_id: str) -> str:
-        # JSON preserves integer versus string request IDs. The bridge's client ID changes on
-        # each stdio launch, where a new MCP client can legitimately reuse the same request ID.
-        key = [scope.user_id, scope.project_id, session_id, scope.launch_seq, self.client, self.request_id]
-        digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("ascii")).hexdigest()
-        return f"mcp-question-{digest}"
+        return call_ask_id(prefix="mcp-question", scope=scope, session_id=session_id, client=self.client,
+                           request_id=self.request_id)
 
     def deadline(self, *, now: datetime, scope: SessionScope) -> datetime:
         budget = float(ASK_USER_TIMEOUT_SECONDS)
@@ -154,8 +180,7 @@ class QuestionCalls:
         self.db_uri = db_uri
         self.broker = get_ask_broker(db_uri=db_uri)
         self._live: dict[str, QuestionHold] = {}
-        # Notifications use a different socket and can reach the listener before tools/call.
-        self._cancelled: OrderedDict[str, float] = OrderedDict()
+        self._cancelled = RecentCancellations()
 
     def confirm(self, *, call_id: str, receipt: str) -> None:
         with writer_lock(db_uri=self.db_uri):
@@ -177,16 +202,12 @@ class QuestionCalls:
                 else:
                     self.broker.answered_in_tab(ask_id=hold.wait.ask_id, source="mcp")
             else:
-                now = time.monotonic()
-                while self._cancelled and (len(self._cancelled) >= 1024 or next(iter(self._cancelled.values())) <= now):
-                    self._cancelled.popitem(last=False)
-                self._cancelled[call_id] = now + 30
-                self._cancelled.move_to_end(call_id)
+                self._cancelled.add(call_id)
 
     def open(self, *, session_id: str, scope: SessionScope, request: QuestionRequest, args: QuestionInput) -> QuestionWait:
         call_id = request.ask_id(scope=scope, session_id=session_id)
         with writer_lock(db_uri=self.db_uri):
-            if self._cancelled.get(call_id, 0) > time.monotonic():
+            if call_id in self._cancelled:
                 raise QuestionError("no_answer")
             now = datetime.now(UTC)
             expires_at = request.deadline(now=now, scope=scope)

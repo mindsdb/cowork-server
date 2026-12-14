@@ -13,33 +13,45 @@ calls to Cowork's MCP server, so each of their lines holds one record, in the
 order of the run's own clock: ``{"hook": ...}`` for a hook input,
 ``{"permission_request": ...}`` for the call's arguments, and ``{"reply": ...}``
 for what the stand-in server answered it: ``null`` for no decision, which left
-Codex's own prompt to the tab, or ``"allow"`` or ``"deny"``.
+Codex's own prompt to the tab, or ``"allow"`` or ``"deny"``. The tab_asks run
+is the run of the ``codex_0_173_permission_shell.jsonl`` calls, and its prompts
+and its calls' ``description`` carry the same replaced wording ("probe test").
+The sandbox_retries run keeps the model's own descriptions.
 """
 
 import asyncio
+import hashlib
 import json
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from pydantic import ValidationError
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.factory import codex_hook_adapter, codex_rollout, events, hosted_tabs
-from cowork.factory.ask_broker import AskHold, get_ask_broker
-from cowork.factory.ask_records import Ask, AskQuestion, Grant, HookMatch
+from cowork.factory import codex_hook_adapter, codex_permission_asks, codex_rollout, events, hosted_tabs
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Ask, AskQuestion
 from cowork.factory.codex_hook_adapter import request_failure
 from cowork.factory.codex_hook_adapter import store_hook as store_codex_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, permission_match_key
+from cowork.factory.codex_permission_asks import codex_permissions, permission_ask_id
 from cowork.factory.codex_rollout import reset_time
-from cowork.factory.contract import HostedTabExit, HostedTabSpawned
-from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH
+from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, HostedTabExit, HostedTabSpawned
+from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH, MCP_HOOKS_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
 from cowork.factory.hooks import ReceivedHook
+from cowork.factory.mcp_bridge import QUESTION_DELIVERED, QUESTION_RECEIPT_HEADER
 from cowork.factory.records import launch_pick
 from tests.factory.test_claude_hook_integration import rows
+from tests.factory.test_codex_permission_asks import ALLOW, DENY, recorded_calls
 from tests.factory.test_codex_tab import CODEX_CONVERSATION, PID, codex_spawn
+from tests.factory.test_factory_hooks_transport import BEARER
 from tests.factory.test_factory_hooks_transport import sidecar as desktop_sidecar
 from tests.factory.test_otlp_receiver import _attribute, _export, _register, _token
 
@@ -51,6 +63,8 @@ NEXT = "019a1111-1111-7111-a111-111111111111"
 TURN = "019a2222-2222-7222-a222-222222222222"
 FIXTURES = Path(__file__).with_name("fixtures")
 USAGE_LIMIT = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro)"
+MCP_CLIENT = "c" * 32
+SUBAGENT = "019a3333-3333-7333-a333-333333333333"
 
 
 def launch(home, *, trust_step=False, model=None, telemetry="cowork"):
@@ -79,59 +93,109 @@ def recorded_requests(name):
     return [record["permission_request"] for record in capture(name) if "permission_request" in record]
 
 
-class Hold(AskHold):
-    """Stands in for the MCP bridge's hold on a ``permission_request`` call while its card waits."""
+class Call(NamedTuple):
+    """A ``permission_request`` call Codex made through the hooks bridge, and the ask it opened."""
 
-    def __init__(self):
-        self.deliveries = []
-        self.releases = 0
-
-    def deliver(self, *, answer):
-        self.deliveries.append(answer)
-
-    def release(self):
-        self.releases += 1
+    request_id: int
+    ask_id: str
+    reply: asyncio.Task[httpx.Response]
 
 
-async def open_permission(home, seq, request, *, ask_id):
-    """Open the card a ``permission_request`` call opens, with the hook mark that names its call, as the MCP bridge
-    does, and return the call's hold."""
-    tool_name, tool_input = request["tool_name"], request["tool_input"]
-    hold = Hold()
-    mark = HookMatch(launch=seq, input=permission_match_key(tool_name, tool_input), origin="PermissionRequest",
-                     tool=tool_name)
-    opened = await asyncio.to_thread(
-        get_ask_broker(db_uri=home.db_uri).open,
-        ask=Ask(ask_id=ask_id, kind="permission", summary=tool_name, session_id=SESSION, work_item_id="item",
-                harness="codex_tab", grant=Grant(type="command", command=tool_input["command"]),
-                answerable_in=["inbox"]),
-        user_id="owner", project_id="project", source="hook", hold=hold, tool_name=tool_name, launch_seq=seq,
-        hook_match=mark.model_dump(mode="json"),
-    )
-    assert opened is not None
-    return hold
+async def register_bridge(server):
+    """Register the session's hooks and telemetry tokens, and the ``mcp`` token its hooks bridge sends."""
+    await _register(server=server, session=SESSION)
+    digest = hashlib.sha256(_token(session=SESSION, purpose="mcp").encode()).hexdigest()
+    response = await server.api.put(f"/api/v1/factory/sessions/{SESSION}/tokens", headers=BEARER, json={"mcp": digest})
+    assert response.status_code == 204, response.text
+
+
+async def bridge_post(server, message):
+    """Relay one message to the hooks bridge's private route, as ``cowork-mcp hooks`` does."""
+    return await server.hooks.post(MCP_HOOKS_PATH, json=message, headers={
+        MCP_TOKEN_HEADER: _token(session=SESSION, purpose="mcp"), "X-Cowork-MCP-Client": MCP_CLIENT,
+    })
+
+
+async def call_permission(server, home, seq, request, *, request_id, thread=None):
+    """Make Codex's ``permission_request`` call through the hooks bridge's route, as ``Tab.call`` does in
+    test_codex_permission_asks, and return it once its card opened. Codex names the calling thread in
+    ``_meta.threadId``: the conversation itself for the writer's own call (``codex_0_173_permission_*``)."""
+    reply = asyncio.create_task(bridge_post(server, {
+        "jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {
+            "_meta": {"threadId": thread or request["session_id"]}, "name": "permission_request", "arguments": request,
+        },
+    }))
+    scope = SessionScope(db_uri=home.db_uri, user_id="owner", project_id="project", work_item_id="item",
+                         harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+    ask_id = permission_ask_id(scope=scope, session_id=SESSION, client=MCP_CLIENT, request_id=request_id)
+    for _ in range(500):
+        if home.rows(sql="SELECT 1 FROM asks WHERE ask_id=?", parameters=(ask_id,)):
+            return Call(request_id, ask_id, reply)
+        await asyncio.sleep(0.01)
+    raise AssertionError("the call opened no ask")
+
+
+def hook_output(response):
+    """The call's text result, which is the hook output Codex reads: empty for no decision."""
+    assert response.status_code == 200, response.text
+    return response.json()["result"]["content"][0]["text"]
+
+
+async def run_out(home, call):
+    """The call's hold runs out, as ``CodexPermissions.ask`` settles it at its deadline: the card turns to the tab, and
+    the call returns no decision, so Codex shows its own prompt. Return the call's hook output."""
+    later = datetime.now(UTC) + timedelta(seconds=CODEX_PERMISSION_HOLD_SECONDS + 1)
+    await asyncio.to_thread(get_ask_broker(db_uri=home.db_uri).settle_deadlines, ask_ids=[call.ask_id], now=later)
+    return hook_output(await asyncio.wait_for(call.reply, 5))
+
+
+async def confirm_receipt(server, call):
+    """The bridge's receipt that it wrote the call's hook output to Codex."""
+    response = call.reply.result()
+    accepted = await bridge_post(server, {"jsonrpc": "2.0", "method": QUESTION_DELIVERED, "params": {
+        "requestId": call.request_id, "receipt": response.headers[QUESTION_RECEIPT_HEADER],
+    }})
+    assert accepted.status_code == 202
+
+
+async def answer(server, home, call, decision, *, receipt=True):
+    """Answer the call's card in the Inbox, and return the hook output the call returns. The bridge sends its receipt
+    once it wrote the output to Codex, unless the receipt is lost."""
+    await asyncio.to_thread(get_ask_broker(db_uri=home.db_uri).answer, ask_id=call.ask_id, body={"decision": decision})
+    output = hook_output(await asyncio.wait_for(call.reply, 5))
+    if receipt:
+        await confirm_receipt(server, call)
+    return output
+
+
+def relayed(hook):
+    """The hook as Cowork's relay posts it, which adds its shim's start to every hook body."""
+    return {**hook, "started_at": datetime.now(UTC).isoformat()}
 
 
 async def replay_asks(server, home, seq, name):
-    """Replay a recorded run of asks: each hook through the socket, and each ``permission_request`` call and the
-    stand-in server's reply through the broker, as the MCP bridge takes them. Return the calls' holds."""
-    broker = get_ask_broker(db_uri=home.db_uri)
-    holds = []
+    """Replay a recorded run of asks: each hook through the socket as Cowork's relay posts it, and each
+    ``permission_request`` call through the hooks bridge's route. A ``null`` reply is the call's hold running out,
+    and an allow or a deny is the Inbox's answer. Return the calls and their hook outputs."""
+    calls, outputs = [], []
     for record in capture(name):
         if "hook" in record:
-            await post(server, record["hook"])
+            await post(server, relayed(record["hook"]))
         elif "permission_request" in record:
-            ask_id = f"ask-{len(holds) + 1}"
-            holds.append(await open_permission(home, seq, record["permission_request"], ask_id=ask_id))
+            calls.append(await call_permission(server, home, seq, record["permission_request"],
+                                               request_id=len(calls) + 1))
         elif record["reply"] is None:
-            # No decision: Codex shows its own prompt, and only the tab can answer the latest call's card.
-            await asyncio.to_thread(broker.release, ask_id=f"ask-{len(holds)}")
+            outputs.append(await run_out(home, calls[-1]))
         else:
             decision = "allow_once" if record["reply"] == "allow" else "deny"
-            await asyncio.to_thread(broker.answer, ask_id=f"ask-{len(holds)}", body={"decision": decision})
-            # The bridge's receipt that the call returned the decision.
-            await asyncio.to_thread(broker.confirm, ask_id=f"ask-{len(holds)}")
-    return holds
+            outputs.append(await answer(server, home, calls[-1], decision))
+    return calls, outputs
+
+
+def named(home, calls, names):
+    """``stored_asks``, each named by the call that opened it."""
+    by_id = dict(zip([call.ask_id for call in calls], names, strict=True))
+    return [(by_id[ask[0]], *ask[1:]) for ask in stored_asks(home)]
 
 
 def stored_asks(home):
@@ -335,6 +399,8 @@ async def test_recorded_plan_session_maps_every_hook_and_keeps_question_answers_
         "question", "request_user_input", "codex_tab", ["tab"], [],
     )
     assert (opened["tool_name"], opened["tool_use_id"]) == ("request_user_input", session[11]["tool_use_id"])
+    # A plain id, which the desktop sends in the ask's URL as it is.
+    assert re.fullmatch(r"codex-question-[0-9a-f]{64}", opened["ask_id"])
     answered, = [data for kind, _, data in journal if kind == "ask.answered"]
     assert (answered["ask_id"], answered["answered_in"], answered["answer_chars"]) == (
         opened["ask_id"], "tab", len("Adds two numbers."),
@@ -443,6 +509,27 @@ async def test_unexpected_tool_input_and_request_status_cost_only_their_own_fiel
     assert journal[-1][2]["input"] == {"input": "*** Begin Patch"}
 
 
+async def test_a_plan_questions_pre_tool_use_without_its_input_still_opens_the_card(sidecar, factory_home):
+    """No reader takes a PreToolUse's input, so a body without it keeps its event and its question card."""
+    launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="Plan the change")
+        await hook(server, "PreToolUse", turn_id=TURN, tool_name="request_user_input", tool_use_id="question")
+    assert kinds(factory_home)[-2:] == ["tool.requested", "ask.opened"]
+    assert [ask[1:3] for ask in stored_asks(factory_home)] == [("question", "open")]
+
+
+def test_a_post_tool_use_without_its_input_is_refused():
+    """The close rule keys a permission card on the input of the call's PostToolUse, so a PostToolUse needs it."""
+    with pytest.raises(ValidationError):
+        CODEX_HOOK_INPUT.validate_python({
+            "session_id": CODEX_CONVERSATION, "hook_event_name": "PostToolUse", "turn_id": TURN, "tool_name": "Bash",
+            "tool_use_id": "run",
+        })
+
+
 def test_a_shell_calls_permission_key_leaves_out_the_models_description():
     """Codex's PermissionRequest for a shell call adds the model's description, which the call's PostToolUse lacks.
     Any other tool sends both hooks the same input, so all of it counts."""
@@ -463,13 +550,15 @@ def test_a_shell_calls_permission_key_leaves_out_the_models_description():
 
 
 async def test_recorded_tab_asks_close_where_and_when_the_agent_moved_past_them(sidecar, factory_home):
-    """The recorded run's four escalations, which a stand-in server answered: no decision for p1, whose prompt the
-    user's Esc rejected, nor for p2, which the Terminal's yes ran, then an allow for o-allow and a deny for o-deny."""
+    """The recorded run's four escalations: no decision for p1, whose prompt the user's Esc rejected, nor for p2,
+    which the Terminal's yes ran, then an allow for o-allow and a deny for o-deny. p2's run reported its PostToolUse
+    only after the thread's next sampling request, which closed the card, so that PostToolUse closes nothing."""
     seq = launch(factory_home, model="gpt-6-luna")
     async with sidecar() as server:
-        await _register(server=server, session=SESSION)
-        holds = await replay_asks(server, factory_home, seq, "tab_asks")
-    asks = stored_asks(factory_home)
+        await register_bridge(server)
+        calls, outputs = await replay_asks(server, factory_home, seq, "tab_asks")
+    names = ["ask-1", "ask-2", "ask-3", "ask-4"]
+    asks = named(factory_home, calls, names)
     assert [ask[:7] for ask in asks] == [
         ("ask-1", "permission", "answered_in_tab", "tab", None, None, False),
         ("ask-2", "permission", "answered_in_tab", "tab", None, None, False),
@@ -478,42 +567,89 @@ async def test_recorded_tab_asks_close_where_and_when_the_agent_moved_past_them(
     ]
     # Only the Esc's close says that no key in the tab answered.
     assert [ask[7]["interrupted"] for ask in asks] == [True, False, False, False]
-    assert [len(hold.deliveries) for hold in holds] == [0, 0, 1, 1]
-    flow = [(kind, data.get("ask_id")) for kind, _, data in recorded(factory_home)
-            if kind.startswith("ask.") or kind in {"tool.used", "turn.ended"}]
+    # A call whose hold ran out decides nothing, so Codex shows its own prompt.
+    assert outputs == ["", "", ALLOW, DENY]
+    # The late PostToolUse paired with the card the request closed.
+    assert [ask[7]["run_unreported"] for ask in asks] == [False, False, False, False]
+    by_id = dict(zip([call.ask_id for call in calls], names, strict=True))
+    flow = [(kind, by_id.get(data.get("ask_id"))) for kind, _, data in recorded(factory_home)
+            if kind.startswith("ask.") or kind in {"tool.used", "turn.ended"}
+            or (kind == "model_request.observed" and data["phase"] == "started")]
     assert flow == [
-        ("ask.opened", "ask-1"), ("turn.ended", None), ("ask.answered", "ask-1"),
-        # The PermissionRequest adds the model's description, which the call's PostToolUse lacks.
-        ("ask.opened", "ask-2"), ("tool.used", None), ("ask.answered", "ask-2"), ("turn.ended", None),
-        ("ask.opened", "ask-3"), ("ask.sent", "ask-3"), ("ask.answered", "ask-3"), ("tool.used", None),
-        ("turn.ended", None),
-        ("ask.opened", "ask-4"), ("ask.sent", "ask-4"), ("ask.answered", "ask-4"), ("turn.ended", None),
+        ("model_request.observed", None), ("ask.opened", "ask-1"), ("turn.ended", None), ("ask.answered", "ask-1"),
+        ("model_request.observed", None), ("ask.opened", "ask-2"),
+        ("model_request.observed", None), ("ask.answered", "ask-2"), ("tool.used", None),
+        ("model_request.observed", None), ("turn.ended", None),
+        ("model_request.observed", None), ("ask.opened", "ask-3"), ("ask.sent", "ask-3"), ("ask.answered", "ask-3"),
+        ("tool.used", None), ("model_request.observed", None), ("turn.ended", None),
+        ("model_request.observed", None), ("ask.opened", "ask-4"), ("ask.sent", "ask-4"), ("ask.answered", "ask-4"),
+        ("model_request.observed", None), ("turn.ended", None),
     ]
     assert projection(factory_home)["state"] == "idle"
 
 
-async def test_recorded_sandbox_retries_close_each_ask_at_the_escalated_runs_post_tool_use(sidecar, factory_home):
+async def test_recorded_sandbox_retries_close_each_ask_once_its_escalated_run_returned(sidecar, factory_home):
     """In the recorded run each git command first failed in the sandbox, whose PostToolUse came before Codex asked to
-    run the command outside it. The Terminal's yes then ran it, and that run's PostToolUse closes the card."""
+    run the command outside it. The Terminal's yes then ran it. That run's PostToolUse closes the card, but for the
+    first command, whose run reported only after the thread's next sampling request: that request closes the card,
+    and the late PostToolUse pairs with it and closes nothing."""
     seq = launch(factory_home, model="gpt-6-luna")
     async with sidecar() as server:
-        await _register(server=server, session=SESSION)
-        await replay_asks(server, factory_home, seq, "sandbox_retries")
+        await register_bridge(server)
+        calls, outputs = await replay_asks(server, factory_home, seq, "sandbox_retries")
+    assert outputs == ["", "", "", ""]
     journal = recorded(factory_home)
     closes = [(journal[i - 1][0], journal[i - 1][2].get("input"), data["ask_id"])
               for i, (kind, _, data) in enumerate(journal) if kind == "ask.answered"]
+    commands = [{"command": request["tool_input"]["command"]} for request in recorded_requests("sandbox_retries")]
     assert closes == [
-        ("tool.used", {"command": request["tool_input"]["command"]}, f"ask-{n}")
-        for n, request in enumerate(recorded_requests("sandbox_retries"), start=1)
+        ("model_request.observed", None, calls[0].ask_id),
+        *[("tool.used", command, call.ask_id) for call, command in zip(calls[1:], commands[1:], strict=True)],
     ]
-    assert {ask[2:4] for ask in stored_asks(factory_home)} == {("answered_in_tab", "tab")}
+    first_close = next(i for i, (kind, _, _) in enumerate(journal) if kind == "ask.answered")
+    assert (journal[first_close + 1][0], journal[first_close + 1][2]["input"]) == ("tool.used", commands[0])
+    asks = stored_asks(factory_home)
+    assert {ask[2:4] for ask in asks} == {("answered_in_tab", "tab")}
+    assert [ask[7]["run_unreported"] for ask in asks] == [False, False, False, False]
     assert projection(factory_home)["state"] == "idle"
+
+
+async def test_a_runs_late_post_tool_use_leaves_a_newer_card_for_the_same_command_open(sidecar, factory_home):
+    """The recorded p2 turn, whose run reported its PostToolUse only after the thread's next sampling request, which
+    closed the card. A command that outlasts its call reports its run in the PostToolUse of a later ``write_stdin``
+    poll, so a newer card for the same command can open before that PostToolUse lands. The late PostToolUse pairs
+    with the card the request closed, and the newer card, which Codex still prompts for, waits for its own run."""
+    hooks = recorded_hooks("tab_asks")
+    prompt, own_request, next_request, used = hooks[5], hooks[6], hooks[8], hooks[9]
+    assert [hook["hook_event_name"] for hook in (prompt, own_request, next_request, used)] == [
+        "UserPromptSubmit", "PreModelRequest", "PreModelRequest", "PostToolUse",
+    ]
+    request = recorded_requests("tab_asks")[1]
+    seq = launch(factory_home, model="gpt-6-luna")
+    async with sidecar() as server:
+        await register_bridge(server)
+        await replay(server, [relayed(hook) for hook in (hooks[0], prompt, own_request)])
+        first = await call_permission(server, factory_home, seq, request, request_id=1)
+        assert await run_out(factory_home, first) == ""
+        await post(server, relayed(next_request))
+        second = await call_permission(server, factory_home, seq, request, request_id=2)
+        assert await run_out(factory_home, second) == ""
+        await post(server, relayed(used))
+        asks = named(factory_home, [first, second], ["first", "second"])
+        assert [ask[:3] for ask in asks] == [("first", "permission", "answered_in_tab"),
+                                            ("second", "permission", "open")]
+        assert asks[0][7]["run_unreported"] is False
+        assert projection(factory_home)["state"] == "needs_you"
+        await post(server, relayed({**used, "tool_use_id": "second-run"}))
+    assert [ask[:3] for ask in named(factory_home, [first, second], ["first", "second"])] == [
+        ("first", "permission", "answered_in_tab"), ("second", "permission", "answered_in_tab"),
+    ]
 
 
 async def test_only_the_escalated_runs_post_tool_use_closes_the_card(sidecar, factory_home):
     """The sandboxed try's PostToolUse fires about 4 seconds before Codex asks to run the same command outside the
-    sandbox. When it reaches Cowork only after the card opened, its relay's start shows that it came first. The
-    PostToolUse of another command, ``git checkout part-1`` from later in the run, leaves the card too."""
+    sandbox. When it reaches Cowork only after the card turned to the tab, its relay's start shows that it came first.
+    The PostToolUse of another command, ``git checkout part-1`` from later in the run, leaves the card too."""
     hooks = recorded_hooks("sandbox_retries")
     request = recorded_requests("sandbox_retries")[0]
     command = {"command": request["tool_input"]["command"]}
@@ -521,14 +657,15 @@ async def test_only_the_escalated_runs_post_tool_use_closes_the_card(sidecar, fa
     other = next(hook for hook in hooks if hook.get("tool_input") == {"command": "git checkout part-1"})
     seq = launch(factory_home, model="gpt-6-luna")
     async with sidecar() as server:
-        await _register(server=server, session=SESSION)
+        await register_bridge(server)
         await replay(server, hooks[:2])
         started = datetime.now(UTC) - timedelta(seconds=4)
-        await open_permission(factory_home, seq, request, ask_id="ask")
+        call = await call_permission(server, factory_home, seq, request, request_id=1)
+        assert await run_out(factory_home, call) == ""
         await replay(server, [{**sandboxed, "started_at": started.isoformat()}, other])
-        assert [ask[:3] for ask in stored_asks(factory_home)] == [("ask", "permission", "open")]
+        assert [ask[1:4] for ask in stored_asks(factory_home)] == [("permission", "open", None)]
         await post(server, escalated)
-    assert [ask[:4] for ask in stored_asks(factory_home)] == [("ask", "permission", "answered_in_tab", "tab")]
+    assert [ask[1:4] for ask in stored_asks(factory_home)] == [("permission", "answered_in_tab", "tab")]
 
 
 async def test_a_turn_end_closes_only_the_cards_that_opened_before_its_hook_started(sidecar, factory_home):
@@ -539,14 +676,36 @@ async def test_a_turn_end_closes_only_the_cards_that_opened_before_its_hook_star
     assert [hook["hook_event_name"] for hook in (prompt, used, stop)] == ["UserPromptSubmit", "PostToolUse", "Stop"]
     seq = launch(factory_home, model="gpt-6-luna")
     async with sidecar() as server:
-        await _register(server=server, session=SESSION)
+        await register_bridge(server)
         await replay(server, [hooks[0], prompt])
         started = datetime.now(UTC) - timedelta(seconds=1)
-        await open_permission(factory_home, seq, recorded_requests("tab_asks")[1], ask_id="ask")
+        call = await call_permission(server, factory_home, seq, recorded_requests("tab_asks")[1], request_id=1)
         await post(server, {**stop, "started_at": started.isoformat()})
-        assert [ask[:3] for ask in stored_asks(factory_home)] == [("ask", "permission", "open")]
+        assert [ask[1:3] for ask in stored_asks(factory_home)] == [("permission", "open")]
+        # The hold ran out, and the Terminal's yes ran the command.
+        assert await run_out(factory_home, call) == ""
         await post(server, used)
-    assert [ask[:4] for ask in stored_asks(factory_home)] == [("ask", "permission", "answered_in_tab", "tab")]
+    assert [ask[1:4] for ask in stored_asks(factory_home)] == [("permission", "answered_in_tab", "tab")]
+
+
+async def test_after_a_restart_the_calls_post_tool_use_closes_its_card(sidecar, factory_home):
+    """The recorded p2 turn, with a sidecar restart while Codex holds the call for the Inbox. The call ended with the
+    previous process, so Codex shows its own prompt, and only the tab answers the card. The Terminal's yes then runs
+    the command, and the call's PostToolUse closes the card."""
+    hooks = recorded_hooks("tab_asks")
+    prompt, used = hooks[5], hooks[9]
+    assert [hook["hook_event_name"] for hook in (prompt, used)] == ["UserPromptSubmit", "PostToolUse"]
+    seq = launch(factory_home, model="gpt-6-luna")
+    async with sidecar() as server:
+        await register_bridge(server)
+        await replay(server, [hooks[0], prompt])
+        call = await call_permission(server, factory_home, seq, recorded_requests("tab_asks")[1], request_id=1)
+        await asyncio.to_thread(get_ask_broker(db_uri=factory_home.db_uri).recover)
+        assert hook_output(await asyncio.wait_for(call.reply, 5)) == ""
+        assert factory_home.rows(sql="SELECT state, answerable_in FROM asks WHERE ask_id=?",
+                                 parameters=(call.ask_id,)) == [("open", '["tab"]')]
+        await post(server, used)
+    assert [ask[1:4] for ask in stored_asks(factory_home)] == [("permission", "answered_in_tab", "tab")]
 
 
 async def test_an_esc_while_the_inbox_holds_the_call_closes_the_card_and_returns_the_call(sidecar, factory_home):
@@ -556,42 +715,50 @@ async def test_an_esc_while_the_inbox_holds_the_call_closes_the_card_and_returns
     interrupt = next(hook for hook in hooks if hook["hook_event_name"] == "Interrupt")
     seq = launch(factory_home, model="gpt-6-luna")
     async with sidecar() as server:
-        await _register(server=server, session=SESSION)
+        await register_bridge(server)
         await replay(server, hooks[:2])
-        hold = await open_permission(factory_home, seq, recorded_requests("tab_asks")[0], ask_id="ask")
+        call = await call_permission(server, factory_home, seq, recorded_requests("tab_asks")[0], request_id=1)
         assert projection(factory_home)["state"] == "needs_you"
         await post(server, interrupt)
+        assert hook_output(await asyncio.wait_for(call.reply, 5)) == ""
     asks = stored_asks(factory_home)
-    assert [ask[:7] for ask in asks] == [("ask", "permission", "answered_in_tab", "tab", None, None, False)]
+    assert [ask[1:7] for ask in asks] == [("permission", "answered_in_tab", "tab", None, None, False)]
     assert asks[0][7]["interrupted"] is True
-    assert (hold.deliveries, hold.releases) == ([], 1)
     assert [kind for kind, _, _ in recorded(factory_home)][-2:] == ["turn.ended", "ask.answered"]
     assert projection(factory_home)["state"] == "idle"
 
 
+@pytest.mark.parametrize("receipt", ["late", "lost"])
 async def test_a_sent_answer_waits_for_its_receipt_through_the_calls_post_tool_use_and_the_turns_end(
-    sidecar, factory_home,
+    sidecar, factory_home, monkeypatch, receipt,
 ):
-    """The recorded o-allow turn, with the bridge's receipt late: the Inbox's allow reached the call, so neither the
-    call's PostToolUse nor the Stop is an answer in the tab, and the receipt closes the card."""
+    """The recorded o-allow turn, with the bridge's receipt late or lost: the Inbox's allow reached the call, so
+    neither the call's PostToolUse nor the Stop is an answer in the tab. A late receipt closes the card as answered.
+    Those hooks showed that the agent moved past the card, so a lost receipt closes it in the tab, where Codex shows
+    no prompt, rather than returning it there."""
+    # The test decides when the receipt is lost.
+    monkeypatch.setattr(codex_permission_asks, "RECEIPT_TIMEOUT_SECONDS", 600)
     hooks = recorded_hooks("tab_asks")
     prompt, used, stop = hooks[14], hooks[17], hooks[20]
     assert [hook["hook_event_name"] for hook in (prompt, used, stop)] == ["UserPromptSubmit", "PostToolUse", "Stop"]
     seq = launch(factory_home, model="gpt-6-luna")
-    broker = get_ask_broker(db_uri=factory_home.db_uri)
     async with sidecar() as server:
-        await _register(server=server, session=SESSION)
+        await register_bridge(server)
         await replay(server, [hooks[0], prompt])
-        await open_permission(factory_home, seq, recorded_requests("tab_asks")[2], ask_id="ask")
-        await asyncio.to_thread(broker.answer, ask_id="ask", body={"decision": "allow_once"})
+        call = await call_permission(server, factory_home, seq, recorded_requests("tab_asks")[2], request_id=1)
+        assert await answer(server, factory_home, call, "allow_once", receipt=False) == ALLOW
         await replay(server, [used, stop])
-        assert [ask[:7] for ask in stored_asks(factory_home)] == [
-            ("ask", "permission", "open", None, "allow_once", None, True),
-        ]
-        await asyncio.to_thread(broker.confirm, ask_id="ask")
-    assert [ask[:7] for ask in stored_asks(factory_home)] == [
-        ("ask", "permission", "answered", "inbox", "allow_once", None, True),
-    ]
+        asks = stored_asks(factory_home)
+        assert [ask[1:7] for ask in asks] == [("permission", "open", None, "allow_once", None, True)]
+        assert asks[0][7]["moved_past"] is True
+        if receipt == "late":
+            await confirm_receipt(server, call)
+        else:
+            # What the receipt timer runs once RECEIPT_TIMEOUT_SECONDS pass with no receipt.
+            await asyncio.to_thread(codex_permissions(db_uri=factory_home.db_uri)._unconfirmed, call.ask_id)
+    closed = {"late": ("answered", "inbox", "allow_once"), "lost": ("answered_in_tab", "tab", None)}[receipt]
+    assert [ask[2:5] for ask in stored_asks(factory_home)] == [closed]
+    assert "ask.returned" not in kinds(factory_home)
     assert projection(factory_home)["state"] == "idle"
 
 
@@ -601,20 +768,131 @@ async def test_two_cards_for_the_same_command_close_oldest_first(sidecar, factor
     prompt, used = hooks[5], hooks[9]
     seq = launch(factory_home, model="gpt-6-luna")
     async with sidecar() as server:
-        await _register(server=server, session=SESSION)
+        await register_bridge(server)
         await replay(server, [hooks[0], prompt])
-        for ask_id in ("first", "second"):
-            await open_permission(factory_home, seq, recorded_requests("tab_asks")[1], ask_id=ask_id)
+        calls = [await call_permission(server, factory_home, seq, recorded_requests("tab_asks")[1], request_id=n)
+                 for n in (1, 2)]
+        for call in calls:
+            assert await run_out(factory_home, call) == ""
         # The relay's retry of the same PostToolUse stores nothing twice.
         await replay(server, [used, used])
-        assert [ask[:3] for ask in stored_asks(factory_home)] == [
+        assert [ask[:3] for ask in named(factory_home, calls, ["first", "second"])] == [
             ("first", "permission", "answered_in_tab"), ("second", "permission", "open"),
         ]
         # The same command's next run.
         await post(server, {**used, "tool_use_id": f"{used['tool_use_id']}-again"})
-    assert [ask[:3] for ask in stored_asks(factory_home)] == [
+    assert [ask[:3] for ask in named(factory_home, calls, ["first", "second"])] == [
         ("first", "permission", "answered_in_tab"), ("second", "permission", "answered_in_tab"),
     ]
+
+
+async def test_a_card_closes_only_at_its_own_agents_run_of_the_command(sidecar, factory_home):
+    """In the recorded subagent run, a subagent of the tab ran ``head -n 1 README.md``, and its PostToolUse names its
+    agent. While Codex holds a call for the same command, no PostToolUse closes its card, since Codex can't run that
+    call yet, and its hold stays. Once only the tab answers the cards, each run of the command closes the card of the
+    agent that ran it, though the other agent's card opened first."""
+    hooks = capture("subagent_and_compact")
+    spawned = next(n for n, hook in enumerate(hooks) if hook["hook_event_name"] == "SubagentStart")
+    writer_prompt = [hook for hook in hooks[:spawned] if hook["hook_event_name"] == "UserPromptSubmit"][-1]
+    subagent_run = next(hook for hook in hooks if hook["hook_event_name"] == "PostToolUse" and "agent_id" in hook)
+    writer_run = {**{field: value for field, value in subagent_run.items() if field != "agent_id"},
+                  "turn_id": writer_prompt["turn_id"], "tool_use_id": "writer-run"}
+    request = {"session_id": writer_prompt["session_id"], "tool_name": "Bash",
+               "tool_input": {**subagent_run["tool_input"], "description": "May I read the README?"}}
+    seq = launch(factory_home, model="gpt-6-luna")
+    async with sidecar() as server:
+        await register_bridge(server)
+        await replay(server, hooks[:spawned + 1])
+        calls = [await call_permission(server, factory_home, seq, request, request_id=1,
+                                       thread=subagent_run["agent_id"]),
+                 await call_permission(server, factory_home, seq, request, request_id=2)]
+        await post(server, subagent_run)
+        await asyncio.sleep(0.05)
+        assert [ask[:3] for ask in named(factory_home, calls, ["subagent", "writer"])] == [
+            ("subagent", "permission", "open"), ("writer", "permission", "open"),
+        ]
+        assert not any(call.reply.done() for call in calls)
+        for call in calls:
+            assert await run_out(factory_home, call) == ""
+        await post(server, writer_run)
+        assert [ask[:3] for ask in named(factory_home, calls, ["subagent", "writer"])] == [
+            ("subagent", "permission", "open"), ("writer", "permission", "answered_in_tab"),
+        ]
+        await post(server, {**subagent_run, "tool_use_id": "subagent-run-again"})
+    assert [ask[:3] for ask in named(factory_home, calls, ["subagent", "writer"])] == [
+        ("subagent", "permission", "answered_in_tab"), ("writer", "permission", "answered_in_tab"),
+    ]
+
+
+async def test_the_writers_next_turn_closes_a_card_whose_post_tool_use_and_stop_were_lost(
+    sidecar, factory_home, monkeypatch,
+):
+    """The recorded p2 turn, whose hold ran out before the Terminal's yes ran the command, with the call's PostToolUse
+    and the turn's Stop lost in a sidecar gap. Codex runs one turn at a time, so the writer's next prompt closes the
+    card. A subagent's prompt starts no turn of the writer's and leaves it open. The same turn's o-allow call, whose
+    Inbox allow waits on the bridge's receipt, lost its hooks too. The next prompt shows that the agent moved past
+    that card, so a receipt lost after the prompt closes it in the tab rather than returning it there."""
+    # The test decides when the receipt is lost.
+    monkeypatch.setattr(codex_permission_asks, "RECEIPT_TIMEOUT_SECONDS", 600)
+    hooks = recorded_hooks("tab_asks")
+    prompt, next_prompt = hooks[5], hooks[14]
+    assert [hook["hook_event_name"] for hook in (prompt, next_prompt)] == ["UserPromptSubmit", "UserPromptSubmit"]
+    seq = launch(factory_home, model="gpt-6-luna")
+    async with sidecar() as server:
+        await register_bridge(server)
+        await replay(server, [hooks[0], prompt])
+        tab, sent = [await call_permission(server, factory_home, seq, recorded_requests("tab_asks")[n], request_id=n)
+                     for n in (1, 2)]
+        assert await run_out(factory_home, tab) == ""
+        assert await answer(server, factory_home, sent, "allow_once", receipt=False) == ALLOW
+        await post(server, {**next_prompt, "agent_id": SUBAGENT, "turn_id": SUBAGENT})
+        assert [ask[:3] for ask in named(factory_home, [tab, sent], ["tab", "sent"])] == [
+            ("tab", "permission", "open"), ("sent", "permission", "open"),
+        ]
+        assert projection(factory_home)["state"] == "needs_you"
+        await post(server, next_prompt)
+        # What the receipt timer runs once RECEIPT_TIMEOUT_SECONDS pass with no receipt.
+        await asyncio.to_thread(codex_permissions(db_uri=factory_home.db_uri)._unconfirmed, sent.ask_id)
+    assert [ask[:4] for ask in named(factory_home, [tab, sent], ["tab", "sent"])] == [
+        ("tab", "permission", "answered_in_tab", "tab"), ("sent", "permission", "answered_in_tab", "tab"),
+    ]
+    assert "ask.returned" not in kinds(factory_home)
+    assert projection(factory_home)["state"] == "working"
+
+
+async def test_a_tab_card_closes_when_its_own_thread_starts_its_next_request(sidecar, factory_home):
+    """A Cancel at Codex's own prompt for an MCP tool returns the call an error, which fires no PostToolUse, and the
+    turn goes on. Codex returns every call of a sampling request before its thread starts the next one, so that
+    request closes the card. The request the card's own call came from, whose relay started before the card opened,
+    and a subagent's request leave it open. A network-access ask can come from a process in the background while its
+    thread samples, so no sampling request closes its card."""
+    arguments = recorded_calls("mcp_tools")[0]["params"]["arguments"]
+    mcp_tool = {**arguments, "session_id": CODEX_CONVERSATION}
+    network = {"session_id": CODEX_CONVERSATION, "tool_name": "Bash", "tool_input": {
+        "command": "npm run dev", "description": "network-access https://registry.npmjs.org:443",
+    }}
+    sampling = {"turn_id": TURN, "attempt_number": 1, "kind": "sampling", "thread_id": CODEX_CONVERSATION}
+    seq = launch(factory_home, model="gpt-6-luna")
+    async with sidecar() as server:
+        await register_bridge(server)
+        await hook(server, "SessionStart", source="startup", model="gpt-6-luna")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="Read the issue", model="gpt-6-luna")
+        own_request = datetime.now(UTC) - timedelta(seconds=1)
+        calls = [await call_permission(server, factory_home, seq, request, request_id=n)
+                 for n, request in enumerate((mcp_tool, network), start=1)]
+        # The card can state neither ask, so Codex asks in its tab at once.
+        assert [hook_output(await call.reply) for call in calls] == ["", ""]
+        await hook(server, "PreModelRequest", **sampling, request_id="own", started_at=own_request.isoformat())
+        await hook(server, "PreModelRequest", **{**sampling, "thread_id": SUBAGENT}, agent_id=SUBAGENT,
+                   request_id="subagent", started_at=datetime.now(UTC).isoformat())
+        assert [ask[:3] for ask in named(factory_home, calls, ["mcp", "network"])] == [
+            ("mcp", "permission", "open"), ("network", "permission", "open"),
+        ]
+        await hook(server, "PreModelRequest", **sampling, request_id="next", started_at=datetime.now(UTC).isoformat())
+    asks = named(factory_home, calls, ["mcp", "network"])
+    assert [ask[:3] for ask in asks] == [("mcp", "permission", "answered_in_tab"), ("network", "permission", "open")]
+    # An MCP tool's PostToolUse fires within its call, so no later one pairs with the card.
+    assert asks[0][7]["run_unreported"] is False
 
 
 async def test_a_turn_end_leaves_the_cards_the_tabs_hooks_did_not_open(sidecar, factory_home):
