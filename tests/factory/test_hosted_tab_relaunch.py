@@ -182,6 +182,21 @@ def open_permission(*, store: Store, agent: Agent) -> str:
     return ask_id
 
 
+@pytest.mark.parametrize("clean_quit", [True, False])
+async def test_suspended_limit_is_not_an_interrupted_step(store, clean_quit):
+    async with _client() as client:
+        agent = await launched(client=client, store=store, turns=0)
+        turn_on(store=store, agent=agent, turn_index=1)
+        append_event(db_uri=store.db_uri, event=ev.LimitReached(
+            **hook_scope(store=store, agent=agent, work_item_id=store.work_item_id), data=ev.LimitReachedData(),
+        ))
+        assert state_of(store=store, session_id=agent.session_id) == "limit_reached"
+        if clean_quit:
+            await exited(client=client, agent=agent, quitting=True)
+        listed, = await restorable(client=client)
+        assert (listed["state"], listed["interrupted_step"]) == ("limit_reached", False)
+
+
 async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation(store):
     plant_memory(store)
     async with _client() as client:
@@ -189,6 +204,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         await exited(client=client, agent=agent, quitting=True)
         (listed,) = await restorable(client=client)
         assert listed["launch_seq"] == agent.launch_seq
+        assert not listed["interrupted_step"] and not listed["conversation_empty"]
+        assert (listed["launch_mode"], listed["project_id"]) == ("own_login", store.project_id)
 
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
         assert response.status_code == 200, response.text
@@ -373,7 +390,7 @@ async def test_a_restore_after_a_crash_relaunches_the_agent_whose_process_left_n
     assert len(launches_of(store)) == 2
 
 
-async def test_a_crash_mid_turn_comes_back_idle(store):
+async def test_a_crash_mid_turn_offers_resume_until_the_user_starts_a_turn(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)
         append_event(db_uri=store.db_uri, event=ev.TurnStarted(
@@ -381,10 +398,17 @@ async def test_a_crash_mid_turn_comes_back_idle(store):
             data=ev.TurnStartedData(turn_index=2, opened_by="user"),
         ))
         assert state_of(store=store, session_id=agent.session_id) == "working"
+        (listed,) = await restorable(client=client)
+        assert listed["interrupted_step"]
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
         await spawned(client=client, agent=agent, seq=response.json()["launch_seq"])
         started(store=store, agent=agent, work_item_id=store.work_item_id)
-    assert state_of(store=store, session_id=agent.session_id) == "idle"
+    assert state_of(store=store, session_id=agent.session_id) == "interrupted"
+    append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+        **hook_scope(store=store, agent=agent, work_item_id=store.work_item_id),
+        data=ev.TurnStartedData(turn_index=3, opened_by="user"),
+    ))
+    assert state_of(store=store, session_id=agent.session_id) == "working"
 
 
 async def test_after_end_agent_only_a_reopen_relaunches_the_agent(store):
@@ -438,18 +462,21 @@ async def test_spawn_records_each_new_process_bypass_availability_and_preserves_
         agent = await launched(client=client, store=store)
         assert hosted_tab(store=store, session_id=agent.session_id).bypass_available is None
         assert hosted_tab(store=store, session_id=agent.session_id).claude_config_dir is None
+        previous_profile = None
         for available in (True, False):
             reopened = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
             assert reopened.status_code == 200, reopened.text
+            assert (reopened.json()["launch_mode"], reopened.json().get("claude_config_dir")) == ("own_login", previous_profile)
             agent = Agent(agent.session_id, reopened.json()["launch_seq"], agent.conversation)
+            previous_profile = str(store.home / f"profile-{agent.launch_seq}")
             response = await client.put(HOSTED_TAB_PATH.format(session_id=agent.session_id),
                                         headers=seq_headers(seq=agent.launch_seq),
                                         json={**spawn_body(agent=agent), "bypass_available": available,
-                                              "claude_config_dir": str(store.home / f"profile-{agent.launch_seq}")})
+                                              "claude_config_dir": previous_profile})
             assert response.status_code == 204, response.text
             tab = hosted_tab(store=store, session_id=agent.session_id)
             assert tab.bypass_available is available
-            assert tab.claude_config_dir == str(store.home / f"profile-{agent.launch_seq}")
+            assert tab.claude_config_dir == previous_profile
             started(store=store, agent=agent, work_item_id=store.work_item_id)
 
 

@@ -135,6 +135,8 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("6b35af0c1ed8", set()),
     ("ca86e8fbff19", {"9ab608e54f31"}),
     ("7e41c2a9d5f3", set()),
+    ("9f6704ea8d32", {"b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90", "c9df607abc41"}),
+    ("59b0e7267f2f", set()),
 ]
 
 
@@ -1597,5 +1599,46 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
             # revision stays applied.
             assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("previous_base", ["3c7a9e1d5b20", "ca86e8fbff19"])
+@pytest.mark.parametrize("preview_head", ["b96fb76fa81a", "2c6ada978541"])
+def test_resume_preview_store_keeps_notes_and_gains_integrated_schema(factory_home, previous_base, preview_head):
+    from alembic import command
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            command.upgrade(config, previous_base)
+            with Operations.context(MigrationContext.configure(db)):
+                lineage.factory_script().get_revision("b96fb76fa81a").module.upgrade()
+            command.stamp(config, "b96fb76fa81a")
+            db.exec_driver_sql("INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('resume-owner')")
+            command.upgrade(config, preview_head)
+            command.upgrade(config, "head")
+            assert lineage.factory_heads(connection=db) == (FACTORY_HEAD,)
+            inspector = inspect(db)
+            assert "ix_asks_work_item_history" in {index["name"] for index in inspector.get_indexes("asks")}
+            assert inspector.has_table("factory_lifecycle_operations")
+            for table, expected in (
+                ("asks", {"note_continuation", "closed_at"}),
+                ("factory_hosted_tabs", {"bypass_available", "claude_config_dir"}),
+                ("factory_send_records", {"mail_ids"}),
+                ("factory_mail", {"manually_delivered_at"}),
+            ):
+                assert expected <= {column["name"] for column in inspector.get_columns(table)}
+            assert "feature" in db.exec_driver_sql(
+                "SELECT kinds FROM factory_kind_of_work_seeds WHERE owner_user_id='resume-owner'"
+            ).scalar_one()
+            assert not db.exec_driver_sql("PRAGMA foreign_key_check").all()
     finally:
         engine.dispose()

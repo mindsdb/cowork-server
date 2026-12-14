@@ -754,6 +754,18 @@ class Stopped(_Envelope):
     data: StoppedData
 
 
+class ResumedData(EventData):
+    launch_seq: int = Field(gt=0)
+    turn_seq: int = Field(gt=0)
+    turn_index: int = Field(ge=0)
+
+
+class Resumed(_Envelope):
+    kind: Literal["resumed"] = "resumed"
+    source: Literal["window"] = "window"
+    data: ResumedData
+
+
 class TurnStarted(_Envelope):
     kind: Literal["turn.started"] = "turn.started"
     data: TurnStartedData
@@ -1023,6 +1035,7 @@ FactoryEvent = Annotated[
     | StopRequested
     | StopUpdated
     | Stopped
+    | Resumed
     | TurnStarted
     | TurnEnded
     | ModelRequestObserved

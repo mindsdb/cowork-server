@@ -1,5 +1,6 @@
 """Persist the Factory agent state in the event writer's transaction."""
 
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Literal, NamedTuple
 
@@ -11,7 +12,9 @@ from cowork.factory.contract import HOSTED_HARNESSES
 from cowork.factory.events import Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
-from cowork.factory.session_launches import latest_findings_page_ids_in_transaction, open_session_ids_in_transaction
+from cowork.factory.session_launches import (
+    continued_predecessors, latest_findings_page_ids_in_transaction, open_session_ids_in_transaction,
+)
 from cowork.factory.session_state import SessionProjection, SessionRow, SessionState, reduce_session
 from cowork.factory.session_stops import confirmation, forget_stop, signal_attempt
 from cowork.factory.session_wrap_up import confirmation as wrap_up_confirmation
@@ -204,6 +207,18 @@ def _public_row(*, session: Session, stored: FactorySessionRow) -> SessionRow:
     return row
 
 
+def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> list[SessionRow]:
+    # The reducer retains why the original conversation ended. The public row offers a replacement
+    # until an uncancelled launch actually continues it, including after reopening an older store.
+    rows = {
+        (entry.user_id, entry.project_id, entry.session_id): _public_row(session=session, stored=entry) for entry in stored
+    }
+    missing = [key for key, row in rows.items() if row.state == "done" and row.line_code == "transcript_missing"]
+    for key in continued_predecessors(session=session, candidates=missing):
+        rows[key] = rows[key].model_copy(update={"line_code": "done", "action_code": None})
+    return list(rows.values())
+
+
 def read_session_rows(*, session: Session) -> list[SessionRow]:
     """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding."""
     from cowork.factory.library import page_summary_line
@@ -218,11 +233,10 @@ def read_session_rows(*, session: Session) -> list[SessionRow]:
         pages.update(latest_findings_page_ids_in_transaction(
             session=session, user_id=user_id, project_id=project_id, session_ids=session_ids,
         ))
-    rows = [_public_row(session=session, stored=row) for row in stored]
     return [
         row.model_copy(update={"last_finding": page_summary_line(session=session, page_id=pages[row.session_id])})
         if row.session_id in pages else row
-        for row in rows
+        for row in _public_rows(session=session, stored=stored)
     ]
 
 
@@ -266,7 +280,7 @@ def read_session_row_in_transaction(
         FactorySessionRow.user_id == user_id,
         FactorySessionRow.project_id == project_id,
     )).one_or_none()
-    return _public_row(session=session, stored=row) if row is not None else None
+    return _public_rows(session=session, stored=[row])[0] if row is not None else None
 
 
 def read_session_state(*, db_uri: str, user_id: str, project_id: str, session_id: str) -> str | None:

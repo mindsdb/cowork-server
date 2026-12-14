@@ -40,6 +40,7 @@ from cowork.factory.library_preferences import router as library_preferences_rou
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.mail_history import MailHistory, read_history
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
+from cowork.factory.note_continuation import router as note_continuation_router
 from cowork.factory.otlp import router as otlp_router
 from cowork.factory.project_connections import (
     ProjectConnections,
@@ -60,6 +61,7 @@ from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
 from cowork.factory.schemas import FactoryState, FactoryVersion, StreamRefusal
 from cowork.factory.session_end_routes import router as session_end_router
+from cowork.factory.session_resume_routes import router as session_resume_router
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.standards_routes import router as standards_router
 from cowork.factory.start_routes import router as start_router, start_owner
@@ -85,6 +87,7 @@ router.include_router(library_router)
 router.include_router(library_preferences_router)
 router.include_router(agents_preferences_router)
 router.include_router(notifier_cursor_router)
+router.include_router(note_continuation_router)
 router.include_router(tray_router)
 router.include_router(token_router)
 router.include_router(otlp_router)
@@ -95,6 +98,7 @@ router.include_router(worktree_router)
 router.include_router(launch_router)
 router.include_router(branch_router)
 router.include_router(session_end_router)
+router.include_router(session_resume_router)
 router.include_router(agent_view_router)
 router.include_router(records_delete_router)
 
