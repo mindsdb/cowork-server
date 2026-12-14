@@ -16,6 +16,7 @@ import pytest
 from sqlmodel import col, select
 
 from cowork.factory import anton_wrap_up, events, session_wrap_up
+from cowork.factory.anton_bridge import agent_scope, agent_tools
 from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.event_stream import append_event
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
@@ -269,6 +270,30 @@ async def test_stop_waits_for_the_reply_then_sends_the_text_once_as_the_wrap_up_
     )
     assert stopped(store, agent) == [("wrap_up", wrote)]
     assert len(chat.requests) == 1
+
+
+async def test_the_wrap_up_turn_writes_its_card_with_the_bridged_tool_and_the_agent_stops_with_its_note(
+    store, adapter, chat, factory_work_item_project,
+):
+    agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
+    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await ended(adapter, reply)
+    await ready(store)
+    wrap_up, = chat.wrap_ups()
+    await opened(adapter, wrap_up)
+    assert row(store, agent).stop_attempt.phase == "wrap_up_running"
+
+    # The wrap-up turn's tools, as the harness builds them for the agent's chat (anton_bridge).
+    scope = agent_scope(db_uri=store.db_uri, session_id=agent)
+    write, = [tool for tool in agent_tools(scope=scope, session_id=agent) if tool.name == "resume_card_write"]
+    outcome = await write.handler(None, {"markdown": "# Where I stand\n\nThe sync job retries three times."})
+    assert outcome.ok, outcome.content
+    assert row(store, agent).stop_attempt.wrote_note
+
+    await ended(adapter, wrap_up)
+    done = row(store, agent)
+    assert (done.state, done.line_code, done.action_code) == ("stopped", "stopped_wrote_note", "resume")
+    assert stopped(store, agent) == [("wrap_up", True)]
 
 
 async def test_a_message_the_person_sends_as_the_text_goes_opens_their_turn_and_the_text_goes_after_it(
