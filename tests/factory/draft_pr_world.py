@@ -1,23 +1,28 @@
 """The world the ``pr_create_draft`` tests and its both-ways run share: a work item with two repositories on a fake
 GitHub, a real Git checkout and bare remote for each, agents that hold its branch, and the MCP and hook routes.
 
-The module imports only what the base commit 09303061e had, where the tool doesn't exist, so both_ways_draft_prs.py
-runs it there too. ``tool_module`` finds the tool's module only where it exists.
+The module imports only what the base commit c0ede578c had, where the tool doesn't exist, so both_ways_draft_prs.py
+runs it there too. ``tool_module`` finds the tool's module only where it exists, and the tool's types are imported
+for annotations alone.
 """
 
 import asyncio
 import importlib
 import importlib.util
+import itertools
 import json
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 import httpx
 import pytest
+from pydantic import BaseModel, JsonValue
 from sqlmodel import Session, select
 
 from cowork import capability_tokens
@@ -26,7 +31,7 @@ from cowork.coding.integrations import DeveloperIntegrationService, GitPushCrede
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
-from cowork.factory import claude_agent_view, events
+from cowork.factory import claude_agent_view, events, mcp_questions
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.claude_agent_view import observe_agent_view, record_sidecar_restart
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
@@ -50,6 +55,9 @@ from cowork.factory.work_items import create_work_item, get_work_item, join_work
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 
+if TYPE_CHECKING:
+    from cowork.factory.draft_prs import DraftPrResult
+
 
 def tool_module() -> ModuleType | None:
     """``cowork.factory.draft_prs``, or None at a commit that doesn't have it."""
@@ -59,20 +67,86 @@ def tool_module() -> ModuleType | None:
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
-#: Claude Code 2.1.337's PermissionRequest for this tool, recorded from a real run with its paths replaced.
+#: Claude Code 2.1.337's PermissionRequest for this tool. Its fields are the ones that version sends. Its paths
+#: (transcript_path and cwd) and every tool_input value (repo, head, base, title, body and merge_after) replace the
+#: recorded run's, so the hook names this world's repository and branch.
 RECORDED = json.loads((FIXTURES / "claude_2_1_337_mcp_permission_request.json").read_text())
 BRANCH = RECORDED["tool_input"]["head"]
 REPOS = ("alpha", "beta")
 #: The recorded call's arguments, which every test's call starts from.
 CALL = RECORDED["tool_input"]
-ALLOW = {"decision": "allow_once", "note": None}
-DENY = {"decision": "deny", "note": None}
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
+#: The MCP bridge's identity, which it sends with every request.
 BRIDGE = "1" * 32
+#: A request id for each call that names none, as the bridge's client numbers its requests.
+_REQUEST_IDS = itertools.count(1000)
 
 
 def git(*args: str, cwd: Path) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@dataclass(frozen=True)
+class FakePr:
+    """A PR on the fake GitHub, from ``BRANCH`` in its own repository into ``base``."""
+
+    repo: str
+    number: int
+    draft: bool
+    closed: bool
+    at: datetime
+    base: str = "main"
+
+
+@dataclass(frozen=True)
+class GitHubRequest:
+    """One call to the fake GitHub's API: its method, the repository and the path inside it."""
+
+    method: str
+    repo: str
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Posted:
+    """One draft PR the tool asked GitHub to open: the repository and the POST's fields as GitHub got them. A field
+    the POST adds or leaves out fails the fake GitHub's call."""
+
+    repo: str
+    title: str
+    body: str
+    head: str
+    base: str
+    draft: bool
+
+
+@dataclass(frozen=True)
+class Push:
+    """One push the tool asked credentials for: the repository's URL and the connection it named."""
+
+    url: str
+    connection: str | None
+
+
+@dataclass(frozen=True, order=True)
+class LinkedPr:
+    """One of the work item's PRs as the work item lists it: how it joined, the session it joined under, and the
+    PRs that merge before it."""
+
+    repo: str
+    number: int
+    state: str
+    linked_by: str
+    session_id: str
+    merge_after: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Refused:
+    """A call's answer when it returns no PR: the tool's refusal, or ``error: <message>`` for the JSON-RPC error that
+    a commit without the tool answers."""
+
+    text: str
 
 
 class GitHub:
@@ -81,24 +155,35 @@ class GitHub:
     def __init__(self, root: Path) -> None:
         self.private = {name: False for name in REPOS}
         self.unreadable: set[str] = set()
-        self.refused: set[str] = set()
-        self.pulls: list[dict] = []
-        self.posted: list[tuple[str, dict]] = []
-        self.requests: list[tuple[str, str, tuple[str, ...]]] = []
-        self.pushes: list[tuple[str, str | None]] = []
+        #: GitHub's reason for refusing a new PR, by repository.
+        self.refused: dict[str, str] = {}
+        #: The time GitHub gives the PRs it opens, when its clock runs behind the sidecar's; None for now.
+        self.opens_at: datetime | None = None
+        #: Runs once when the next PR create call arrives, as another caller's work that lands first.
+        self.before_post: Callable[[], object] | None = None
+        self.pulls: list[FakePr] = []
+        self.posted: list[Posted] = []
+        self.requests: list[GitHubRequest] = []
+        self.pushes: list[Push] = []
         self.remotes = {name: root / f"{name}.git" for name in REPOS}
         for remote in self.remotes.values():
             remote.mkdir(parents=True)
             git("init", "--quiet", "--bare", cwd=remote)
+        #: Where each repository's push goes: its bare remote, unless a test points it at a remote of its own.
+        self.push_urls = {name: str(remote) for name, remote in self.remotes.items()}
 
     def integrations(self, scope):
         service = DeveloperIntegrationService(scope, transport=httpx.MockTransport(self.respond))
         service.connections.runtime_fields = lambda provider, name: {"access_token": f"{name}-fixture"}
         service.connections.list = lambda: pytest.fail("pr_create_draft must use the repository's own connection")
+        connection_credentials = service.git_push_credentials
 
         def credentials(project, repository_url, connection_name=None):
-            self.pushes.append((repository_url, connection_name))
-            return GitPushCredentials(remote_url=str(self.remotes[repository_url.rsplit("/", 1)[-1]]), environment={})
+            self.pushes.append(Push(url=repository_url, connection=connection_name))
+            # The connection's own Git environment, which holds its fixture token, on a push to the test's remote.
+            environment = connection_credentials(project, repository_url, connection_name).environment
+            return GitPushCredentials(remote_url=self.push_urls[repository_url.rsplit("/", 1)[-1]],
+                                      environment=environment)
 
         service.git_push_credentials = credentials
         return service
@@ -108,7 +193,7 @@ class GitHub:
         assert request.headers["Authorization"] == "Bearer work-fixture"
         prefix, owner, repo, *path = request.url.path.strip("/").split("/")
         assert (prefix, owner) == ("repos", "acme")
-        self.requests.append((request.method, repo, tuple(path)))
+        self.requests.append(GitHubRequest(method=request.method, repo=repo, path=tuple(path)))
         if not path:
             if repo in self.unreadable:
                 return httpx.Response(503)
@@ -120,28 +205,48 @@ class GitHub:
             assert request.url.params["head"] == f"acme:{BRANCH}"
             state = request.url.params["state"]
             return httpx.Response(200, json=[
-                self.payload(pr) for pr in self.pulls if pr["repo"] == repo and (state == "all" or not pr["closed"])
+                self.payload(pr) for pr in self.pulls if pr.repo == repo and (state == "all" or not pr.closed)
             ])
-        body = json.loads(request.content)
-        self.posted.append((repo, body))
-        if repo in self.refused:
-            return httpx.Response(422, json={"message": "Validation Failed"})
-        return httpx.Response(201, json=self.payload(self.open(repo=repo, draft=body["draft"])))
+        posted = Posted(repo=repo, **json.loads(request.content))
+        self.posted.append(posted)
+        if self.before_post is not None:
+            landed, self.before_post = self.before_post, None
+            landed()
+        reason = self.refused.get(repo)
+        if any(pr.repo == repo and pr.base == posted.base and not pr.closed for pr in self.pulls):
+            # GitHub allows one open PR per head and base.
+            reason = f"A pull request already exists for acme:{posted.head}."
+        if reason is not None:
+            return httpx.Response(422, json={
+                "message": "Validation Failed",
+                "errors": [{"resource": "PullRequest", "code": "custom", "message": reason}],
+                "documentation_url": "https://docs.github.com/rest/pulls/pulls#create-a-pull-request", "status": "422",
+            })
+        return httpx.Response(201, json=self.payload(self.open(repo=repo, draft=posted.draft, at=self.opens_at)))
 
-    def open(self, *, repo: str, draft: bool = True, closed: bool = False, at: datetime | None = None) -> dict:
-        pr = {"repo": repo, "number": 100 + len(self.pulls), "draft": draft, "closed": closed,
-              "at": at or datetime.now(UTC)}
+    def open(self, *, repo: str, draft: bool = True, closed: bool = False, at: datetime | None = None) -> FakePr:
+        pr = FakePr(repo=repo, number=100 + len(self.pulls), draft=draft, closed=closed, at=at or datetime.now(UTC))
         self.pulls.append(pr)
         return pr
 
+    def close(self, repo: str, number: int) -> None:
+        """Close the PR, as its author does on GitHub."""
+        index, = (index for index, pr in enumerate(self.pulls) if (pr.repo, pr.number) == (repo, number))
+        self.pulls[index] = replace(self.pulls[index], closed=True)
+
+    def refs(self, repo: str) -> list[str]:
+        """Every ref on the repository's remote."""
+        return git("for-each-ref", "--format=%(refname)", cwd=self.remotes[repo]).splitlines()
+
     @staticmethod
-    def payload(pr: dict) -> dict:
-        at = pr["at"].isoformat()
+    def payload(pr: FakePr) -> dict[str, JsonValue]:
+        """The PR as GitHub's REST API answers it."""
+        at = pr.at.isoformat()
         return {
-            "number": pr["number"], "html_url": f"https://github.com/acme/{pr['repo']}/pull/{pr['number']}",
-            "head": {"repo": {"full_name": f"acme/{pr['repo']}"}, "ref": BRANCH, "sha": "a" * 40},
-            "state": "closed" if pr["closed"] else "open", "draft": pr["draft"], "created_at": at, "updated_at": at,
-            "closed_at": at if pr["closed"] else None, "merged_at": None,
+            "number": pr.number, "html_url": f"https://github.com/acme/{pr.repo}/pull/{pr.number}",
+            "head": {"repo": {"full_name": f"acme/{pr.repo}"}, "ref": BRANCH, "sha": "a" * 40},
+            "state": "closed" if pr.closed else "open", "draft": pr.draft, "created_at": at, "updated_at": at,
+            "closed_at": at if pr.closed else None, "merged_at": None,
         }
 
     def tip(self, repo: str) -> str | None:
@@ -158,6 +263,10 @@ class World:
     github: GitHub
     checkouts: dict[str, Path]
     client: httpx.AsyncClient
+    #: How many sessions ``launch`` started, so each starts a moment after the one before, as agents do.
+    launched: int = 0
+    #: How many ``pr_create_draft`` calls ``call`` sent.
+    calls: int = 0
 
     def scope(self, *, flow_agent="build", harness="codex_engine", launch_seq=None) -> SessionScope:
         return SessionScope(db_uri=self.db_uri, user_id="owner", project_id=self.project_id,
@@ -215,13 +324,16 @@ async def world(factory_home, factory_work_item_project, add_work_item_project_r
 
 
 def launch(world: World, session_id: str, *, flow_agent="build", harness="codex_engine", hold=True) -> SessionScope:
-    """Start ``session_id`` on the work item, holding its branch in both repositories unless ``hold`` is false."""
+    """Start ``session_id`` on the work item, holding its branch in both repositories unless ``hold`` is false. Each
+    launch starts a millisecond after the one before, all within a second of ``START``."""
     join_work_item(db_uri=world.db_uri, owner_user_id="owner", work_item_id=world.item_id, session_id=session_id)
     pick = events.HarnessPick(harness=harness, mode="manual",
                               launch_mode="own_login" if harness == "claude_code" else None)
+    started = START + timedelta(milliseconds=world.launched)
+    world.launched += 1
     seq = append_event(db_uri=world.db_uri, event=events.SessionLaunching(
         user_id="owner", project_id=world.project_id, session_id=session_id, work_item_id=world.item_id,
-        harness=harness, source="launcher", at=START, data=events.SessionLaunchingData(
+        harness=harness, source="launcher", at=started, data=events.SessionLaunchingData(
             name=session_id, mode="manual", flow_agent=flow_agent, started_by="user",
             launch_mode="own_login" if harness == "claude_code" else None,
             harness_version="2.1.337" if harness == "claude_code" else None, launch=launch_pick(launched=pick),
@@ -271,22 +383,42 @@ def token(scope: SessionScope, session_id: str) -> str:
     return capability_tokens.mint(purpose="mcp", session_id=session_id, scope=scope)
 
 
-async def call(world: World, mcp_token: str, *, request_id: int | None = None, **arguments):
-    headers = {MCP_TOKEN_HEADER: mcp_token, QUESTION_RECEIPTS_SUPPORTED: "1"}
-    if request_id is not None:
-        headers["X-Cowork-MCP-Client"] = BRIDGE
+async def tool_call(
+    world: World, mcp_token: str, name: str, arguments: dict[str, JsonValue], *, request_id: int | None = None,
+    started_at: float | None = None,
+) -> dict[str, JsonValue]:
+    """One tool call through the MCP route, as the bridge sends it: with its identity, and with ``started_at`` as the
+    time the bridge took the call when it's given. Returns the JSON-RPC reply."""
+    headers = {MCP_TOKEN_HEADER: mcp_token, QUESTION_RECEIPTS_SUPPORTED: "1", "X-Cowork-MCP-Client": BRIDGE}
+    if started_at is not None:
+        headers["X-Cowork-MCP-Started-At"] = f"{started_at:.6f}"
     response = await world.client.post(MCP_PATH, headers=headers, json={
-        "jsonrpc": "2.0", "id": request_id or 1, "method": "tools/call",
-        "params": {"name": "pr_create_draft", "arguments": {**CALL, **arguments}},
+        "jsonrpc": "2.0", "id": request_id if request_id is not None else next(_REQUEST_IDS), "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
     })
     response.raise_for_status()
-    reply = response.json()
+    return response.json()
+
+
+async def call(
+    world: World, mcp_token: str, *, request_id: int | None = None, started_at: float | None = None,
+    leave_out: tuple[str, ...] = (), **arguments,
+) -> "DraftPrResult | Refused":
+    """One ``pr_create_draft`` call through the MCP route (``tool_call``). ``leave_out`` names the arguments the model
+    left out of its call."""
+    world.calls += 1
+    sent = {name: value for name, value in {**CALL, **arguments}.items() if name not in leave_out}
+    reply = await tool_call(world, mcp_token, "pr_create_draft", sent, request_id=request_id, started_at=started_at)
     if "error" in reply:
         # A commit without the tool answers a JSON-RPC error.
-        return f"error: {reply['error']['message']}"
+        return Refused(f"error: {reply['error']['message']}")
     result = reply["result"]
     text = result["content"][0]["text"]
-    return text if result["isError"] else json.loads(text)
+    if result["isError"]:
+        return Refused(text)
+    module = tool_module()
+    assert module is not None, f"a commit without the tool answered {text!r}"
+    return module.DraftPrResult.model_validate_json(text)
 
 
 def asks(world: World) -> list[AskRow]:
@@ -306,25 +438,29 @@ async def opened(world: World, *, count: int = 1, call: asyncio.Task | None = No
             await asyncio.sleep(0.01)
 
 
-async def answer(world: World, row: AskRow, body: dict):
+async def answer(world: World, row: AskRow, body: BaseModel | dict[str, JsonValue]):
+    """The window's answer to ``row``: a model the card sends, or raw JSON for a body the route must refuse."""
+    sent = body.model_dump(mode="json") if isinstance(body, BaseModel) else body
     broker = get_ask_broker(db_uri=world.db_uri)
-    return await asyncio.to_thread(broker.answer, ask_id=row.ask_id, body=body, owner_for_mcp=lambda: "owner")
+    return await asyncio.to_thread(broker.answer, ask_id=row.ask_id, body=sent, owner_for_mcp=lambda: "owner")
 
 
-def prs(world: World) -> list[tuple[str, int, str]]:
+def prs(world: World) -> list[LinkedPr]:
     item = get_work_item(db_uri=world.db_uri, owner_user_id="owner", work_item_id=world.item_id)
-    return [(pr.repo, pr.number, pr.state) for pr in item.prs]
+    return [LinkedPr(repo=pr.repo, number=pr.number, state=pr.state, linked_by=pr.linked_by, session_id=pr.session_id,
+                     merge_after=tuple(pr.merge_after)) for pr in item.prs]
 
 
 def posts(world: World) -> list[str]:
-    return [repo for repo, _ in world.github.posted]
+    return [post.repo for post in world.github.posted]
 
 
 def short_deadline(monkeypatch) -> None:
-    """The call's ask closes unanswered about half a second after it opens."""
+    """The harness's tool timeout is the push allowance and a second and a half, so the call's ask closes unanswered
+    about a second after it opens: half a second on Codex, which keeps one more second back, and a second and a half
+    on Claude Code."""
     if (module := tool_module()) is not None:
-        monkeypatch.setattr(module, "ASK_USER_TIMEOUT_SECONDS", 1.5)
-
+        monkeypatch.setattr(mcp_questions, "ASK_USER_TIMEOUT_SECONDS", module.PUSH_ALLOWANCE_SECONDS + 1.5)
 
 
 def hook(world: World, scope: SessionScope, session_id: str, seconds: float, payload: dict):

@@ -7,10 +7,10 @@ from threading import Event
 from typing import Any, Literal
 
 import httpx
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from cowork.coding.github_pull_requests import GitHubPullRequests
-from cowork.coding.integrations import DeveloperIntegrationService, ProjectSourceOutOfScope
+from cowork.coding.integrations import DeveloperIntegrationService, DeveloperRequestRefused, ProjectSourceOutOfScope
 from cowork.coding.project_models import CodeProject
 from cowork.coding.workspace import WorkspaceError
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectGitHubScope, ProjectRepository
@@ -73,6 +73,48 @@ class _Pull(BaseModel):
             head_sha=self.head.sha, state=state, opened_at=self.created_at, updated_at=self.updated_at,
             merged_at=self.merged_at, closed_at=self.closed_at,
         )
+
+
+class DraftPullCreate(BaseModel):
+    """The body of GitHub's create-a-pull-request call for a draft PR from ``head`` into ``base``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    title: str
+    body: str
+    head: str
+    base: str
+    draft: Literal[True] = True
+
+
+class _GitHubErrorDetail(BaseModel):
+    """One check that failed: a custom check's own message, or the field and code of a standard one."""
+
+    message: str | None = None
+    field: str | None = None
+    code: str | None = None
+
+    def text(self) -> str:
+        return self.message or " ".join(part for part in (self.field, self.code) if part)
+
+
+class _GitHubRefusal(BaseModel):
+    """GitHub's 422 body: a summary such as "Validation Failed", and a message per check that failed, such as "No
+    commits between main and feature"."""
+
+    message: str | None = None
+    errors: list[_GitHubErrorDetail | str] = Field(default_factory=list)
+
+    def reason(self) -> str:
+        details = [error if isinstance(error, str) else error.text() for error in self.errors]
+        said = "; ".join(detail for detail in details if detail)
+        if self.message and said:
+            return f"{self.message}: {said}"
+        return self.message or said or "GitHub gave no reason"
+
+
+class PullRequestRefused(Exception):
+    """GitHub read the create-a-pull-request call and refused it; the text is GitHub's own reason."""
 
 
 _Get = Callable[..., httpx.Response]
@@ -196,8 +238,9 @@ class FactoryPRProvider:
     def open_draft(
         self, *, repo: ProjectRepository, head: str, base: str, title: str, body: str,
     ) -> PRSnapshot:
-        """Open a draft PR from ``head`` into ``base`` in the repository itself. GitHub's own refusal, such as a 422
-        for a base that doesn't exist, raises its ``WorkspaceError`` for the caller to name."""
+        """Open a draft PR from ``head`` into ``base`` in the repository itself. GitHub's 422, such as for a branch
+        with no commit past ``base`` or a PR already open on the same head and base, raises ``PullRequestRefused``
+        with GitHub's reason; any other refusal raises its ``WorkspaceError`` for the caller to name."""
         target, _ = self._repository(repo=repo)
         if self.stop is not None and self.stop.is_set():
             raise FactoryConnectorRefusal("poll_stopped")
@@ -205,7 +248,7 @@ class FactoryPRProvider:
             response = self.integrations.project_repository_post(
                 project=self.project, origin=target.origin, repo=target.repo,
                 connection_name=self.scope.connection(target=target),
-                path=("pulls",), body={"title": title, "body": body, "head": head, "base": base, "draft": True},
+                path=("pulls",), body=DraftPullCreate(title=title, body=body, head=head, base=base),
             )
             pull = _Pull.model_validate(response.json())
             if pull.head.ref != head:
@@ -213,6 +256,12 @@ class FactoryPRProvider:
             return pull.snapshot(target=target)
         except ProjectSourceOutOfScope:
             raise FactoryConnectorRefusal("out_of_scope") from None
+        except DeveloperRequestRefused as refused:
+            try:
+                reason = _GitHubRefusal.model_validate_json(refused.response.content).reason()
+            except ValidationError:
+                reason = str(refused)
+            raise PullRequestRefused(reason) from None
         except WorkspaceError:
             raise
         except (*_UNAVAILABLE, DeveloperProviderUnavailable):

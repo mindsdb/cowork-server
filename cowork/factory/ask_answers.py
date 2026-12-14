@@ -155,7 +155,8 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
             not actionable_grant(safe.grant) or original["grant"] != display.get("grant")
         )
     ) or (safe.kind == "question" and original["questions"] != display.get("questions")) or (
-        # A draft PR ask's Allow once pushes and opens exactly what its card shows.
+        # A draft PR ask's card shows in full what its Allow once may publish: the push, and the title and the body
+        # with its tail for a PR the allow opens. A PR already open on the branch keeps its own title and body.
         safe.kind == "reaches_people" and (safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr"))
     ):
         safe.answerable_in = ["tab"]

@@ -11,7 +11,10 @@ from sqlalchemy.exc import OperationalError
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_broker import AskHold, get_ask_broker
-from cowork.factory.ask_records import Ask, AskQuestion, Grant
+from cowork.factory.ask_records import Ask, AskQuestion, DraftPr, Grant
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
 from cowork.factory.lineage import run_factory_migrations
 from cowork.server import create_app
@@ -183,3 +186,30 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert question["required"] == ["answers"]
     item = question["properties"]["answers"]["items"]
     assert item["required"] == ["index"] and set(item["properties"]) == {"index", "values", "text"}
+
+
+async def test_a_draft_pr_ask_refuses_send_back_and_a_note_at_the_route_and_stays_open(sidecar, factory_home, monkeypatch):
+    # The answer body names every decision its kind has, and the route refuses the ones a draft PR ask can't take.
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    hold = CountingHold()
+    draft = DraftPr(repo="acme/alpha", head="build/retry-sync", base="main", title="Retry the sync job",
+                    body="Retries the sync job.", agent="build")
+    get_ask_broker(db_uri=factory_home.db_uri).open(
+        ask=Ask(ask_id="draft-pr", kind="reaches_people", summary=ask_summary(draft=draft), session_id="agent",
+                harness="claude_code", grant=Grant(type="mcp_tool", tool_name=DRAFT_PR_HOOK_TOOL), draft_pr=draft,
+                answerable_in=["inbox", "tab"]),
+        hold=hold, user_id="owner", project_id="project", source="mcp", tool_name=DRAFT_PR_HOOK_TOOL,
+    )
+    signed_in = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}
+    path = PATH.replace("permission", "draft-pr")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        # Send back goes to the gate's path, and a note to the broker's; both answer 422.
+        for body in ({"decision": "send_back", "note": None}, {"decision": "deny", "note": "Not yet"}):
+            response = await client.post(path, headers=signed_in, json=body)
+            assert response.status_code == 422
+            ask, = (await client.get("/api/v1/factory/state", headers=BEARER)).json()["open_asks"]
+            assert (ask["ask_id"], ask["state"], ask["sent_at"], ask["decision"]) == ("draft-pr", "open", None, None)
+        assert hold.answers == []
+        allowed = await client.post(path, headers=signed_in, json={"decision": "allow_once"})
+        assert allowed.status_code == 200 and allowed.json()["sent_at"]
+    assert [answer.decision for answer in hold.answers] == ["allow_once"]

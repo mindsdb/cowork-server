@@ -12,6 +12,7 @@ from cowork.factory.events import SessionLaunchingData
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.models import FactoryEventRow
+from cowork.factory.repository_memory import RepositoryTier, repository_facts_line, work_item_repository_tiers
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.standards import launch_standards, with_standards
 from cowork.factory.work_item_contracts import FlowAgent
@@ -30,12 +31,15 @@ class FactoryLaunchMemory(BaseMemoryAdapter):
 
     PROMPT_INJECT_SLOTS = [MemorySlot.PROFILE, MemorySlot.RULES]
 
-    def compose(self, *, project_path: Path | None) -> str:
+    def compose(self, *, project_path: Path | None, repositories: list[RepositoryTier] | None = None) -> str:
+        """The tiers' text, then a line naming the work item's repositories and their fact counts."""
         if not get_user_settings(LOCAL_SCOPE).memory_enabled:
             return ""
         if project_path is None:
-            return self._format_global_prompt_context().strip()
-        return self.build_prompt_context(project_path).strip()
+            memory = self._format_global_prompt_context().strip()
+        else:
+            memory = self.build_prompt_context(project_path).strip()
+        return "\n\n".join(part for part in (memory, repository_facts_line(tiers=repositories or [])) if part)
 
 
 def memory_project_path(*, session: Session, project_id: str) -> Path | None:
@@ -66,13 +70,15 @@ def engine_memory_instructions(
     *, db_uri: str, session_id: str, project_id: str | None, instructions: str | None,
     extra_folders: Sequence[str] = (),
 ) -> str:
-    """Read the frame, the tiers and the standards once when opening an authenticated Factory engine runtime. The
-    frame comes first, then the session's own instructions, the memory with the standards the session's flow agent
-    takes, the Project's extra folders and the proposal instruction. A session no Factory launch started takes no
-    frame and no standards. The session's newest launch is read and validated once, for both."""
+    """Read the frame, the tiers, the work item's repositories and the standards once when opening an authenticated
+    Factory engine runtime. The frame comes first, then the session's own instructions, the memory with its
+    repository facts line and the standards the session's flow agent takes, the Project's extra folders and the
+    proposal instruction. A session no Factory launch started takes no frame, no repositories and no standards. The
+    session's newest launch is read and validated once, for all three."""
     frame = ""
     flow_agent: FlowAgent | None = None
     standards: dict[StandardSlot, str] = {}
+    tiers: list[RepositoryTier] = []
     with read_transaction(db_uri=db_uri) as session:
         state = last_launch_state_in_transaction(session=session, session_id=session_id)
         if state is not None:
@@ -80,8 +86,12 @@ def engine_memory_instructions(
             flow_agent = SessionLaunchingData.model_validate(launch.data).flow_agent
             frame = _engine_frame(session=session, launch=launch, flow_agent=flow_agent)
             standards = launch_standards(session=session)
+            tiers = work_item_repository_tiers(
+                session=session, owner_user_id=launch.user_id, project_id=launch.project_id,
+                work_item_id=launch.work_item_id,
+            )
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
-    memory = FactoryLaunchMemory().compose(project_path=path)
+    memory = FactoryLaunchMemory().compose(project_path=path, repositories=tiers)
     if flow_agent is not None:
         memory = with_standards(memory_md=memory, standards=standards, flow_agent=flow_agent)
     folders = extra_folders_instruction(folders=extra_folders)

@@ -10,8 +10,10 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 from anton.core.mcp.servers import mcp_server_url
+from pydantic import BaseModel
 
 from cowork.coding.contracts import SourceAttachment, SourceComment
+from cowork.coding.git_transport import GitConfigEntry, with_git_config
 from cowork.coding.github_pull_requests import GitHubPullRequests
 from cowork.coding.project_models import (
     CodeProject,
@@ -47,6 +49,15 @@ def code_provider_mcp_url(provider: str) -> str | None:
     return mcp_server_url(provider) if provider in {"github", "linear"} else None
 
 
+class DeveloperRequestRefused(WorkspaceError):
+    """The connected developer tool read the request and refused it with HTTP 422. ``response`` holds the body that
+    says why, for a caller that knows the provider's error shape."""
+
+    def __init__(self, message: str, *, response: httpx.Response) -> None:
+        super().__init__(message)
+        self.response = response
+
+
 @dataclass(frozen=True)
 class SlackTarget:
     channel: str
@@ -56,20 +67,11 @@ class SlackTarget:
 @dataclass(frozen=True)
 class GitPushCredentials:
     remote_url: str
+    #: The Git environment for every clone, fetch and push with this auth. The auth stays in this process's
+    #: environment and scoped to ``remote_url``. Git follows no redirect, so the token never reaches another host or
+    #: the repository's saved config. Git asks no credential helper, so when GitHub refuses the token, Git neither
+    #: falls back to a login the user's helper stores nor tells that helper to erase it.
     environment: dict[str, str]
-
-    def fetch_environment(self) -> dict[str, str]:
-        """The Git environment for a clone or fetch with this auth. The auth
-        stays in this process's environment and scoped to ``remote_url``, and
-        Git follows no redirect, so the token never reaches another host or
-        the repository's saved config."""
-        count = int(self.environment.get("GIT_CONFIG_COUNT", "0"))
-        return {
-            **self.environment,
-            "GIT_CONFIG_COUNT": str(count + 1),
-            f"GIT_CONFIG_KEY_{count}": "http.followRedirects",
-            f"GIT_CONFIG_VALUE_{count}": "false",
-        }
 
 
 def local_repository_credentials(project: CodeProject, resource: RepositoryResource) -> GitPushCredentials:
@@ -338,14 +340,12 @@ class DeveloperIntegrationService:
         parsed = urlparse(base)
         remote_url = f"{parsed.scheme}://{parsed.netloc}/{owner}/{repository}.git"
         encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-        return GitPushCredentials(
-            remote_url=remote_url,
-            environment={
-                "GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": f"http.{remote_url}.extraHeader",
-                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {encoded}",
-            },
-        )
+        return GitPushCredentials(remote_url=remote_url, environment=with_git_config(environment={}, entries=(
+            GitConfigEntry(key=f"http.{remote_url}.extraHeader", value=f"Authorization: Basic {encoded}"),
+            # An empty value clears every helper the user's config files name.
+            GitConfigEntry(key="credential.helper", value=""),
+            GitConfigEntry(key="http.followRedirects", value="false"),
+        )))
 
     def project_repository_get(
         self, *, project: CodeProject, origin: str, repo: str, connection_name: str,
@@ -359,11 +359,12 @@ class DeveloperIntegrationService:
 
     def project_repository_post(
         self, *, project: CodeProject, origin: str, repo: str, connection_name: str,
-        path: tuple[str, ...], body: dict[str, Any],
+        path: tuple[str, ...], body: BaseModel,
     ) -> httpx.Response:
-        """POST to a resource inside one repository with its exact Project account."""
+        """POST ``body`` as JSON to a resource inside one repository with its exact Project account."""
         return self._project_repository_request(
-            "POST", project=project, origin=origin, repo=repo, connection_name=connection_name, path=path, json=body,
+            "POST", project=project, origin=origin, repo=repo, connection_name=connection_name, path=path,
+            json=body.model_dump(mode="json"),
         )
 
     def _project_repository_request(
@@ -782,6 +783,10 @@ class DeveloperIntegrationService:
             raise WorkspaceError("This connection has expired or lacks permission for that resource")
         if response.status_code in {404, 410}:
             raise DeveloperItemNotFound("The linked developer resource is unavailable or no longer accessible")
+        if response.status_code == 422:
+            raise DeveloperRequestRefused(
+                f"The connected developer tool returned HTTP {response.status_code}", response=response,
+            )
         if response.is_error:
             raise WorkspaceError(f"The connected developer tool returned HTTP {response.status_code}")
         return response

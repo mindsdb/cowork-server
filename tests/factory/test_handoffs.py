@@ -354,8 +354,16 @@ async def test_an_unreported_window_card_does_not_hide_the_agents_exit(caller, f
         assert (old.decision, recovery.handoff["kind"], recovery.state) == ("not_now", "ended", "open")
 
 
-async def test_sign_off_retries_return_the_human_decision_without_reopening(caller, factory_work_item_project, api):
-    item, scope, _, token, client = running(caller, factory_work_item_project, role="build")
+@pytest.mark.parametrize(("role", "signed_off", "revised"), [
+    # Start work's Sign off offers Build, and a revised report withdraws that card before it can start Build.
+    ("start_work", ["sign_off", "next"], [("sign_off", "answered"), ("next", "withdrawn"), ("sign_off", "open")]),
+    # Build opens its draft PRs after Sign off, so its Sign off offers no next agent yet.
+    ("build", ["sign_off"], [("sign_off", "answered"), ("sign_off", "open")]),
+])
+async def test_sign_off_retries_return_the_human_decision_without_reopening(
+    caller, factory_work_item_project, api, role, signed_off, revised,
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project, role=role)
     async with api as web:
         report = {"agent_step": "sign_off", "summary": "All checks passed"}
         receipt = await mcp.library_call(client, token, "step_done", **report)
@@ -365,12 +373,11 @@ async def test_sign_off_retries_return_the_human_decision_without_reopening(call
         assert answer.status_code == 200
         assert await mcp.library_call(client, token, "step_done", **report) == receipt
         assert (await mcp.library_call(client, token, "work_item_get", work_item_id=item.id))["sign_off"]["decision"] == "sign_off"
-        # Build opens its draft PRs after Sign off, so the sign-off offers no next agent yet.
-        assert [r.handoff["kind"] for r in asks(scope)] == ["sign_off"]
+        assert [r.handoff["kind"] for r in asks(scope)] == signed_off
         new = await mcp.library_call(client, token, "step_done", **{**report, "summary": "Changed the fix and reran the checks"})
         assert new != receipt and asks(scope)[-1].state == "open"
         assert await mcp.library_call(client, token, "step_done", **report) == receipt
-        assert [(r.handoff["kind"], r.state) for r in asks(scope)] == [("sign_off", "answered"), ("sign_off", "open")]
+        assert [(r.handoff["kind"], r.state) for r in asks(scope)] == revised
 
 
 @pytest.mark.parametrize(("project_model", "expected_model", "source"), [
@@ -499,7 +506,7 @@ async def test_sign_off_waits_for_a_draft_pr_only_when_offered_to_this_agent(
     monkeypatch.setitem(TOOLS, draft_pr.name, draft_pr)
     item, scope, _, token, client = running(caller, factory_work_item_project, kind=kind, role=role, harness=harness)
     frame = agent_frame(item=item, flow_agent=role, harness=harness)
-    assert ("separately approved draft PR requests" in frame) == pr_due
+    assert ("call `pr_create_draft` once per changed repository" in frame) == pr_due
     assert ("On Sign off, Cowork offers Start Review." in frame) == (not pr_due)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Tests passed")
     sign_off, = asks(scope)

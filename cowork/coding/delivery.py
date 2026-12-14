@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from urllib.parse import urlparse
 
 from cowork.coding.contracts import CodingSession, TaskWorkspace, WorkspaceKind
+from cowork.coding.git_transport import GitConfigEntry, with_git_config
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import (
     CodeProject,
@@ -23,6 +26,21 @@ _LFS_POINTER = re.compile(
     r"(?:ext-[^\n]+\n)*oid sha256:[0-9a-f]{64}\nsize [0-9]+(?:\n|$)",
     re.MULTILINE,
 )
+#: The ``http`` settings a push keeps from the user's own Git config. They choose only how Git reaches the host, never
+#: which host or which credential the push sends: the proxy; the TLS library, certificate checks and client
+#: certificate, which Git for Windows' installer and company setups write there; and the HTTP transport's tuning,
+#: such as ``http.version`` set to HTTP/1.1 for a proxy that breaks HTTP/2 streams.
+_REACH_SETTINGS = frozenset({
+    "http.proxy", "http.proxyauthmethod", "http.proxysslcainfo",
+    "http.sslbackend", "http.sslcainfo", "http.sslcapath", "http.schannelcheckrevoke", "http.schannelusesslcainfo",
+    "http.sslverify", "http.sslversion", "http.sslcipherlist",
+    "http.sslcert", "http.sslkey", "http.sslcertpasswordprotected", "http.sslcerttype", "http.sslkeytype",
+    "http.version", "http.postbuffer", "http.lowspeedlimit", "http.lowspeedtime",
+})
+
+
+class LfsRefused(WorkspaceError):
+    """The commit to publish uses Git LFS, whose file contents a push without the Git LFS hook leaves behind."""
 
 
 class ProjectDeliveryService:
@@ -191,6 +209,8 @@ class ProjectDeliveryService:
         branch: str,
         remote_url: str,
         environment: dict[str, str],
+        *,
+        auth_in_git_config: bool = False,
     ) -> None:
         """Push one exact commit to one branch from a repository Cowork owns.
 
@@ -198,7 +218,11 @@ class ProjectDeliveryService:
         repository: hook managers keep their scripts in the task's files, and
         repository settings (URL rewrites, proxies, credential helpers) could
         send the credential elsewhere. A fresh bare repository borrows the
-        task's objects through ``alternates``, so nothing is copied.
+        task's objects through ``alternates``, so nothing is copied. The user's
+        global and system Git config stay out too, except the settings that
+        choose how Git reaches the host (``_isolated``), unless
+        ``auth_in_git_config`` says the push authenticates with that config
+        rather than with ``environment``.
         """
         if not _REVISION.fullmatch(revision):
             raise WorkspaceError("The commit to publish could not be determined")
@@ -218,6 +242,9 @@ class ProjectDeliveryService:
             (clean / "objects" / "info" / "alternates").write_text(f"{objects}\n", encoding="utf-8")
             if self.git.run(clean, "cat-file", "-e", f"{revision}^{{commit}}", check=False).returncode != 0:
                 raise WorkspaceError("The commit to publish is no longer in the task's repository")
+            isolated = environment if auth_in_git_config else self._isolated(
+                clean=clean, remote_url=remote_url, environment=environment,
+            )
             # Without the pre-push hook Git LFS never uploads file contents,
             # and the branch would land with pointer files in their place.
             attributes = self.git.run(
@@ -226,8 +253,8 @@ class ProjectDeliveryService:
             )
             if attributes.returncode not in (0, 1):
                 raise WorkspaceError("Could not check Git LFS tracking before publishing")
-            if attributes.returncode == 0 or self._outgoing_lfs_pointer(clean, revision, remote_url, environment):
-                raise WorkspaceError(
+            if attributes.returncode == 0 or self._outgoing_lfs_pointer(clean, revision, remote_url, isolated):
+                raise LfsRefused(
                     "This repository uses Git LFS, which Code mode can't publish yet. "
                     "Push the task branch yourself, then create the pull request."
                 )
@@ -239,8 +266,30 @@ class ProjectDeliveryService:
                 "--no-verify",
                 remote_url,
                 f"{revision}:refs/heads/{branch}",
-                environment=environment,
+                environment=isolated,
             )
+
+    def _isolated(self, *, clean: Path, remote_url: str, environment: dict[str, str]) -> dict[str, str]:
+        """``environment`` without the user's global and system Git config. Those files can rewrite the push's URL
+        (``url.<base>.insteadOf``), which moves the push off the credential's remote, and add headers, cookies or
+        credential helpers. Of the ``http`` settings that apply to ``remote_url``, read as Git reads them, the push
+        keeps those that choose only how Git reaches the host (``_REACH_SETTINGS``)."""
+        reach: list[GitConfigEntry] = []
+        if urlparse(remote_url).scheme == "https":
+            found = self.git.run(clean, "config", "--null", "--get-urlmatch", "http", remote_url, check=False)
+            # 1 means no http setting applies to the URL.
+            if found.returncode not in (0, 1):
+                raise WorkspaceError("Could not read Git's proxy and certificate settings before publishing")
+            settings = (entry.partition("\n") for entry in found.stdout.split("\0") if entry)
+            # A key with no ``=`` in the file, which Git reads as true, comes back with no newline and no value. An
+            # empty value in the environment reads as false, so it goes back as true.
+            reach = [GitConfigEntry(key=key, value=value if separator else "true")
+                     for key, separator, value in settings if key in _REACH_SETTINGS]
+        return {
+            **with_git_config(environment=environment, entries=reach),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
 
     def _outgoing_lfs_pointer(self, clean: Path, revision: str, remote_url: str, environment: dict[str, str]) -> bool:
         # Only subtract tips the destination advertises and we can traverse locally.

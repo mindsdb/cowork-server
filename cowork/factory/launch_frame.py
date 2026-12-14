@@ -13,6 +13,7 @@ from sqlmodel import Session, select
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import proposal_of
+from cowork.factory.contract import DRAFT_PR_TOOL
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
@@ -25,6 +26,17 @@ FrameHarness = Literal["claude_code", "codex_engine"]
 FRAME_MAX_CHARS = 4000
 #: A longer title is cut here, so the frame keeps its bound.
 FRAME_TITLE_MAX_CHARS = 200
+#: The agents that list provisional findings before they read the repository's facts, so the facts check the
+#: findings instead of steering them. The frame says it because its lines outrank any skill and memory.md.
+FINDINGS_FIRST_AGENTS: frozenset[FlowAgent] = frozenset({"review", "pr_review"})
+FINDINGS_BEFORE_FACTS = (
+    "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
+    "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
+)
+#: How an agent that the sidecar serves ``pr_create_draft`` pushes, whatever its skill says. A team skill may say
+#: ``gh pr create``, and an agent with full access would then push with no ask.
+DRAFT_PR_CALL = (f"call `{DRAFT_PR_TOOL}` once per changed repository and wait for each answer; never push with git "
+                 "or gh.")
 
 
 @dataclass(frozen=True)
@@ -153,8 +165,8 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
         return (f"To hand off: {card}submit the sign-off summary and end your turn. On Sign off, Cowork offers "
                 f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
-    after_pr = ("After Sign off, read the decision with `work_item_get` and complete the separately approved "
-                "draft PR requests. " if flow_agent in ("build", "debug") else "")
+    after_pr = (f"After Sign off, read the decision with `work_item_get`, then {DRAFT_PR_CALL} Then "
+                if flow_agent in ("build", "debug") and DRAFT_PR_TOOL in served else "")
     return (f"To hand off: {after_pr}{card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
@@ -197,6 +209,8 @@ def agent_frame(
             "reach with `step_done` and only its agent_step id, unless a stop below says more; a progress report "
             "opens no ask.",
         ]
+        if flow_agent in FINDINGS_FIRST_AGENTS and "memory_read" in served:
+            lines.append(FINDINGS_BEFORE_FACTS)
         stops = frame_stops(item=item, flow_agent=flow_agent)
         if stops:
             lines.append("These are your stops, whatever any skill says. Wait for each recorded decision before the "
@@ -204,6 +218,8 @@ def agent_frame(
             lines += [f"- {_stop_text(flow_agent=flow_agent, harness=harness, stop=stop)}" for stop in stops]
         else:
             lines.append("You have no stops.")
+        if flow_agent == "review" and DRAFT_PR_TOOL in served:
+            lines.append(f"At Push fixes, after the fix plan go and before Your sign-off, {DRAFT_PR_CALL}")
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     status = "`work_item_note_append`" if "work_item_note_append" in served else "a `step_done` progress report"
     lines += [

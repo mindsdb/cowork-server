@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cowork.factory.ask_records import DraftPr
 from cowork.factory.work_item_contracts import WorkItem
 
 
@@ -47,6 +48,9 @@ class OpenAsk(BaseModel):
     work_item_id: str
     ask_id: str
     summary: str
+    #: A draft PR ask's push and PR, for the close dialog to word its question in the window's language; left off
+    #: every other ask.
+    draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RunningAgent(BaseModel):

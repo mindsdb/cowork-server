@@ -80,8 +80,8 @@ TOOL_FIELDS = {
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
     "ask_user": {"question", "options", "files"},
-    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces"},
-    "memory_read": {"scope", "slot"},
+    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
+    "memory_read": {"scope", "slot", "repo"},
 }
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}

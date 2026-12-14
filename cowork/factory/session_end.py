@@ -17,7 +17,7 @@ from concurrent.futures import Future
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from pydantic import BaseModel, NonNegativeInt
+from pydantic import BaseModel, Field, NonNegativeInt
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -26,7 +26,7 @@ from cowork.common.logger import log_context
 from cowork.factory.ask_broker import (
     get_ask_broker, open_session_asks, reopen_launch_ask, settle_in_transaction, withdraw_for_session_event, withdrawable,
 )
-from cowork.factory.ask_records import Ask, AskKind
+from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
@@ -66,6 +66,9 @@ class CloseCheckAsk(BaseModel):
     ask_id: str
     kind: AskKind
     summary: str
+    #: A draft PR ask's push and PR, for the confirm to word its question in the window's language; left off every
+    #: other ask.
+    draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CloseCheck(BaseModel):
@@ -124,7 +127,7 @@ def read_close_check(*, session: Session, session_id: str) -> CloseCheck:
     return CloseCheck(
         session_id=row.session_id, name=row.name,
         open_asks=[
-            CloseCheckAsk(ask_id=ask.ask_id, kind=ask.kind, summary=ask.summary)
+            CloseCheckAsk(ask_id=ask.ask_id, kind=ask.kind, summary=ask.summary, draft_pr=draft_pr_of(row=ask))
             for ask in _withdrawn_by_end(_open_asks(db=session, stored=stored, row=row))
         ],
         # A records delete leaves idle a row whose agent may still run its turn.

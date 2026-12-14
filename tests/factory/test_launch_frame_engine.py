@@ -60,7 +60,7 @@ def test_a_codex_builds_instructions_open_with_its_frame(store, stored_memory_en
     )
     frame = build_frame(store)
     assert "Your job skill is kickoff-ticket." in frame
-    assert "complete the separately approved draft PR requests" in frame and 'next set to "review"' in frame
+    assert "call `pr_create_draft` once per changed repository" in frame and 'next set to "review"' in frame
     assert instructions.startswith(frame + "\n\nUse the project engineering standard.\n\n")
     assert instructions.endswith(MEMORY_PROPOSAL_INSTRUCTION)
     assert ("Never touch the vendored folder." in instructions) == (memory == "on")

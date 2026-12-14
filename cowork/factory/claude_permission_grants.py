@@ -5,13 +5,57 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+from typing import Literal
 from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory.ask_answers import _INTERPRETER, PermissionAnswer, actionable_grant
 from cowork.factory.ask_records import Grant
 from cowork.factory.hook_inputs import PermissionRequest
+
+
+class PermissionRule(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    toolName: str
+    ruleContent: str
+
+
+class PermissionUpdate(BaseModel):
+    """A rule the hook's allow adds for the rest of the Claude Code session."""
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["addRules"] = "addRules"
+    behavior: Literal["allow"] = "allow"
+    destination: Literal["session"] = "session"
+    rules: list[PermissionRule]
+
+
+class PermissionDecision(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    behavior: Literal["allow", "deny"]
+    #: What Claude Code tells the agent on a deny.
+    message: str | None = None
+    updatedPermissions: list[PermissionUpdate] | None = None
+
+
+class PermissionRequestOutput(BaseModel):
+    """The PermissionRequest hook's ``hookSpecificOutput`` for Claude Code: allow or deny, with any rule the allow
+    adds."""
+
+    model_config = ConfigDict(frozen=True)
+
+    hookEventName: Literal["PermissionRequest"] = "PermissionRequest"
+    decision: PermissionDecision
+
+    def response(self) -> dict[str, JsonValue]:
+        """The hook's JSON response, without the fields this decision leaves unset."""
+        return {"hookSpecificOutput": self.model_dump(mode="json", exclude_none=True)}
 
 
 def _text(value: object) -> str | None:
@@ -68,9 +112,32 @@ def displayable_command(value: object) -> str | None:
     # The text redactor handles labelled assignments. A separate shell argument
     # has no label of its own, so omit the entire grant before making a rule.
     try:
-        arguments = shlex.split(command)
+        shlex.split(command)
     except ValueError:
         return None
+    return displayable_tool_command(command)
+
+
+def displayable_tool_command(value: object) -> str | None:
+    """A command a tool ran, as tool history may keep it, or None when it may carry a credential.
+
+    Unlike a grant, it needs no separate arguments. Text ``shlex`` can't
+    split, such as a heredoc with an apostrophe in a comment, gets the same
+    checks with its whole text as one argument. That text, and each argument
+    that holds white space, such as the script of ``bash -c``, is a script a
+    shell reads again, so each is checked again without its quotes and
+    backslashes. A quoted ``"curl"``, an escaped ``c\\url`` or a split
+    ``my"sql"`` then still reaches its check.
+    """
+    command = _text(value)
+    if command is None:
+        return None
+    try:
+        arguments = shlex.split(command)
+        scripts = [argument for argument in arguments if any(character.isspace() for character in argument)]
+    except ValueError:
+        arguments = scripts = [command]
+    arguments = [*arguments, *(re.sub(r"[\"'\\]", "", script) for script in scripts)]
     # An argument may itself be a shell command, for example the body of sh -c.
     if any(_CREDENTIAL_OPTION.search(arg) for arg in arguments):
         return None
@@ -163,21 +230,21 @@ def permission_grant(payload: PermissionRequest) -> Grant | None:
     )
 
 
-def hook_decision(grant: Grant, answer: PermissionAnswer) -> dict:
-    """Serialize only a decision supported by the displayed grant."""
+def hook_decision(grant: Grant, answer: PermissionAnswer) -> PermissionRequestOutput | None:
+    """Only a decision the displayed grant supports, or None, which leaves the dialog to the terminal."""
     if not actionable_grant(grant):
-        return {}
-    decision: dict[str, object] = {"behavior": "deny" if answer.decision == "deny" else "allow"}
+        return None
+    behavior: Literal["allow", "deny"] = "deny" if answer.decision == "deny" else "allow"
     if answer.decision == "allow_rule":
         if (
             grant.type != "command" or not grant.command or not grant.remember
             or grant.remember != answer.rule or grant.remember != _exact_rule(grant.command)
         ):
-            return {}
-        decision["updatedPermissions"] = [{
-            "type": "addRules", "behavior": "allow", "destination": "session",
-            "rules": [{"toolName": "Bash", "ruleContent": grant.remember[5:-1]}],
-        }]
-    elif answer.rule is not None:
-        return {}
-    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+            return None
+        rule = PermissionRule(toolName="Bash", ruleContent=grant.remember[5:-1])
+        return PermissionRequestOutput(decision=PermissionDecision(
+            behavior=behavior, updatedPermissions=[PermissionUpdate(rules=[rule])],
+        ))
+    if answer.rule is not None:
+        return None
+    return PermissionRequestOutput(decision=PermissionDecision(behavior=behavior))

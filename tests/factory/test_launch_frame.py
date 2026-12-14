@@ -6,6 +6,8 @@ from typing import get_args
 
 import pytest
 
+from cowork.factory import launch_frame
+from cowork.factory.contract import DRAFT_PR_TOOL
 from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
     AGENT_FRAMES,
@@ -18,6 +20,7 @@ from cowork.factory.launch_frame import (
     served_tools,
     with_frame,
 )
+from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind
 
@@ -56,6 +59,9 @@ EVERY_RUN: list[tuple[FlowAgent, WorkKind | None]] = [
     (agent, kind) for kind in (*get_args(WorkKind), None) for agent in flow_agents(kind)
 ]
 STOP_LINE = re.compile(r"^- (?P<name>.+?) \((?P<step>[a-z_]+)\): ")
+#: How Build and Debug after Sign off, and Review at Push fixes, push when the sidecar serves them pr_create_draft.
+DRAFT_PR_CALL = ("call `pr_create_draft` once per changed repository and wait for each answer; never push with git or "
+                 "gh.")
 
 
 def work_item(*, kind: WorkKind | None, title: str = TITLE) -> WorkItem:
@@ -93,6 +99,42 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
     assert frame.count(ITEM_ID) == 1
     assert frame.splitlines()[1].startswith(
         f"Read the work item, its description and its gates with `work_item_get` for {ITEM_ID} first.")
+
+
+#: The line that has Review and PR review list their findings before the repository's facts can steer them.
+FINDINGS_BEFORE_FACTS = (
+    "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
+    "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
+)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_review_agents_list_their_findings_before_they_read_repository_facts(flow_agent, kind, harness):
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness).splitlines()
+
+    if flow_agent in ("review", "pr_review"):
+        assert lines[1].startswith("Read the work item, its description and its gates")
+        assert lines[2] == FINDINGS_BEFORE_FACTS
+    else:
+        assert FINDINGS_BEFORE_FACTS not in lines
+        assert "provisional findings" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_build_part_gets_no_findings_order(harness):
+    frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
+
+    assert "provisional findings" not in frame
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("review", "feature"), ("pr_review", "pr_review")])
+def test_the_findings_order_needs_memory_read_served(flow_agent, kind, harness, monkeypatch):
+    without_memory_read = frozenset({"work_item_get", "step_done", "mail_send"})
+    monkeypatch.setattr(launch_frame, "served_tools", lambda **_: without_memory_read)
+
+    assert "provisional findings" not in agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
 
 SIGN_OFF = ("Your sign-off", "sign_off")
@@ -217,7 +259,8 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
     # A hand-off carries no agent_step, since the sidecar refuses a step and a hand-off in one call.
     if flow_agent in ("build", "debug"):
         # Build and Debug open their draft PRs after Sign off through pr_create_draft, then name the next agent.
-        assert "After Sign off, read the decision with `work_item_get` and complete the separately approved" in line
+        assert line.startswith(
+            f"To hand off: After Sign off, read the decision with `work_item_get`, then {DRAFT_PR_CALL} Then ")
         assert f'call `step_done` with a summary and next set to "{following}", and no agent_step.' in line
         assert "Cowork offers Start" not in line
     elif following is not None:
@@ -226,6 +269,37 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
     else:
         assert "call `step_done` with a summary and next set to null, and no agent_step." in line
     assert line.endswith("Never start the next agent yourself.")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_the_agents_that_push_name_pr_create_draft_and_never_git_or_gh(flow_agent, kind, harness):
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
+    lines = frame.splitlines()
+    hand_off = line_starting(frame, "To hand off:")
+
+    pushes = [line for line in lines if "pr_create_draft" in line or "git or gh" in line]
+    if flow_agent in ("build", "debug"):
+        # test_hand_off_names_the_following_agent pins where the hand-off line names it.
+        assert pushes == [hand_off]
+    elif flow_agent == "review":
+        # Review pushes its fixes to the open PR, or opens one, before its own sign-off. The line follows the stops.
+        assert pushes == [f"At Push fixes, after the fix plan go and before Your sign-off, {DRAFT_PR_CALL}"]
+        assert lines.index(pushes[0]) == lines.index(hand_off) - 1
+    else:
+        assert pushes == []
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
+def test_a_frame_names_no_push_when_the_sidecar_serves_no_pr_create_draft(flow_agent, kind, harness, monkeypatch):
+    monkeypatch.delitem(TOOLS, DRAFT_PR_TOOL)
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
+
+    assert "pr_create_draft" not in frame and "Push fixes" not in frame and "git or gh" not in frame
+    if flow_agent != "review":
+        # With no draft PR to open, Sign off offers Review itself.
+        assert "On Sign off, Cowork offers Start Review." in line_starting(frame, "To hand off:")
 
 
 @pytest.mark.parametrize("harness", HARNESSES)

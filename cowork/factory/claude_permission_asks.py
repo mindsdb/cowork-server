@@ -27,7 +27,7 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import Ask, AskKind, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
-from cowork.factory.claude_permission_grants import hook_decision, permission_grant
+from cowork.factory.claude_permission_grants import PermissionRequestOutput, hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
@@ -155,7 +155,8 @@ class PermissionWait(AskHold):
         self.ask_id = ask_id
         self.grant = grant
         self.released = Event()
-        self.response: Future[dict[str, JsonValue]] = Future()
+        #: The hook's decision, or None when it answers nothing and the dialog stays in the terminal.
+        self.response: Future[PermissionRequestOutput | None] = Future()
 
     def deliver(self, *, answer: WindowAnswer) -> None:
         if self.response.done() or not isinstance(answer, PermissionAnswer):
@@ -167,14 +168,14 @@ class PermissionWait(AskHold):
         self.observer.clear_sent(self.key, self.ask_id)
         self.released.set()
         if not self.response.done():
-            self.response.set_result({})
+            self.response.set_result(None)
 
     async def wait(self) -> dict[str, JsonValue]:
         decision = await asyncio.shield(asyncio.wrap_future(self.response))
-        return {} if self.released.is_set() else decision
+        return {} if self.released.is_set() or decision is None else decision.response()
 
     async def disconnect(self) -> None:
-        await asyncio.to_thread(self.broker.release, ask_id=self.ask_id)
+        await asyncio.to_thread(self.broker.release, ask_id=self.ask_id, hold=self)
 
 
 class DraftPrWait(PermissionWait):
@@ -646,10 +647,8 @@ def _observe_hook(
             draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent)
             if draft_pr is not None:
                 summary = ask_summary(draft=draft_pr)
-            if _still_asks(db=db, session_id=session_id, tool=tool):
-                terminal_reason = "still_asks"
             # Input the card can't show leaves draft_pr None, and prepare_opening keeps that ask in the tab.
-            actionable = bool(payload.prompt_id) and terminal_reason is None and inbox_answers(launch.data.get("harness_version"))
+            actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
         else:
             grant = permission_grant(payload)
             if tool is not None and _still_asks(db=db, session_id=session_id, tool=tool):

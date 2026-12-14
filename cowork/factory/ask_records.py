@@ -56,7 +56,9 @@ AskKind = Literal[
 #: or cancels in the Inbox (``cowork.factory.session_end``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
 MemorySlot = Literal["profile", "rules", "lessons"]
-MemoryScope = Literal["global", "project"]
+#: A repository item is a fact an agent learned about one of its work item's
+#: repositories; it lives in that repository's ``lessons`` slot.
+MemoryScope = Literal["global", "project", "repository"]
 
 
 class Grant(BaseModel):
@@ -169,17 +171,35 @@ class RuleItem(BaseModel):
     replaces: str | None = None
     replaces_kind: Literal["always", "never", "when"] | None = Field(default=None, exclude_if=lambda value: value is None)
     learned_by_anton: bool = False
+    #: A repository fact's tier: the host and repository path, such as ``github.com/mindsdb/cowork-server``.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The repository path's last segment, such as ``cowork-server``.
+    repo_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The command the fact's evidence ran, as Cowork displays it.
+    command: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sequence of the ``tool.used`` event the fact cites; a Save copies that event beside the fact.
+    evidence_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _repository(self) -> Self:
+        if (self.scope == "repository") != (self.repo is not None) or (self.repo is None) != (self.repo_name is None):
+            raise ValueError("Only a repository fact names its repository")
+        if self.scope == "repository" and self.slot != "lessons":
+            raise ValueError("A repository fact is a lesson")
+        return self
 
 
-#: Where the changed file sits: a memory tier, or the user's standards in Cowork's home. Mirrored in cowork's
-#: parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
-MemoryChangeScope = Literal["global", "project", "managed", "standards"]
+#: Where the changed file sits: a memory tier, a repository's facts, or the user's standards in Cowork's home.
+#: Mirrored in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+MemoryChangeScope = Literal["global", "project", "managed", "repository", "standards"]
 
 
 class MemoryChange(BaseModel):
     #: A ``StandardSlot`` exactly when ``scope`` is ``standards``.
     slot: MemorySlot | StandardSlot
     scope: MemoryChangeScope
+    #: The repository tier's host and path, for the repository scope only.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
     external_version_id: str
     diff: str
     initial_snapshot: bool = False
@@ -212,11 +232,18 @@ class WorkItemChange(BaseModel):
     selected: bool
 
 
+#: The agents that call ``pr_create_draft``, as a draft PR ask names its asker. ``cowork.factory.draft_prs``'s
+#: ``DRAFT_PR_AGENTS`` holds the same set, and a test checks that the two agree. Mirrored in cowork's
+#: src/shared/factory-contract.ts (``DRAFT_PR_AGENTS`` and ``DraftPrAgent``).
+DraftPrAgent = Literal["build", "debug", "review"]
+
+
 class DraftPr(BaseModel):
     """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
-    with this title and body. ``merge_after`` names the work item's PRs that merge first, as ``owner/name#number``.
-    ``agent`` is the work item's agent that asks: Build, Debug or Review. Mirrored in cowork's
-    src/renderer/cowork/factory/asks/types.ts (``parseDraftPr``)."""
+    whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
+    has an open or draft PR, the allow pushes ``head`` and returns that PR, whose title and body stay as they were.
+    ``merge_after`` names the work item's PRs that merge first, as ``owner/name#number``. ``agent`` is the work item's
+    agent that asks. Mirrored in cowork's src/shared/factory-contract.ts (``DraftPr``, read by ``readDraftPr``)."""
 
     repo: str
     head: str
@@ -224,7 +251,11 @@ class DraftPr(BaseModel):
     title: str
     body: str
     merge_after: list[str] = Field(default_factory=list)
-    agent: FlowAgent
+    agent: DraftPrAgent
+    #: The ``Depends-On:`` lines Cowork writes after the caller's body, with a blank line before them when the body
+    #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
+    #: hook, which opens its ask before the call, never holds any. Left off when empty.
+    published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
 
 
 class AskOpening(BaseModel):
@@ -403,3 +434,8 @@ def ask_from_row(*, row: AskRow) -> Ask:
 def proposal_of(*, row: AskRow) -> Proposal | None:
     """The stored proposal of a next-agent ask, read as its model; None for an ask that carries none."""
     return None if row.proposal is None else Proposal.model_validate(row.proposal)
+
+
+def draft_pr_of(*, row: AskRow) -> DraftPr | None:
+    """The stored push and PR of a draft PR ask, read as its model; None for an ask that carries none."""
+    return None if row.draft_pr is None else DraftPr.model_validate(row.draft_pr)

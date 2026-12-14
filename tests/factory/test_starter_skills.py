@@ -5,7 +5,9 @@ import re
 import pytest
 from anton.core.tools.skill_format import parse_skill_dir
 
-from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS, starter_skill_names
+from cowork.factory.starter_skills import (
+    AGENT_SKILLS, FACTORY_SKILL_SLUGS, review_facts_instruction, starter_skill_names,
+)
 from cowork.services.skills import BUILTIN_SKILL_SLUGS, BUILTIN_SKILLS_DIR
 
 
@@ -33,6 +35,14 @@ STEP_IDS = {
     "Create the ticket": "create_ticket", "Your sign-off": "sign_off", "Find the cause": "find_cause",
     "Plan the fix": "plan_fix", "Read the ask": "read_ask",
 }
+#: The agent skills that run a repository's checks and read its facts first, the Review skills that read them only
+#: after their provisional findings, and the agent skills that run no checks.
+CHECK_RUNNERS = ("start-work", "kickoff-ticket", "find-and-fix")
+REVIEWERS = ("review-own-pr", "pr-review")
+NO_CHECKS = ("answer-question", "coordinator")
+READ_FACTS_FIRST = "before you run a repository's checks, read its facts with memory_read (scope repository)."
+READ_FACTS_AFTER_FINDINGS = ("after you list your provisional findings, and only then, read the repository's facts "
+                             "with memory_read (scope repository)")
 
 
 def packaged(name):
@@ -82,6 +92,41 @@ def test_kind_declares_its_roles_and_each_agent_gets_its_own_bundle(kind, roles)
         bundle = starter_skill_names(kind.replace("-", "_"), role.replace("-", "_"))
         assert set(bundle) == {kind, slug, *requires}
         assert len(bundle) == len(set(bundle))
+
+
+def test_each_agent_skill_has_its_time_to_read_the_repositorys_facts():
+    # The instruction every agent shares reads the facts before the checks unless a skill or the start line says
+    # when. The skills that run checks repeat that time, the Review skills move it after their provisional
+    # findings, and the skills that run no checks name no time.
+    assert set(AGENT_SKILLS.values()) == {*CHECK_RUNNERS, *REVIEWERS, *NO_CHECKS}
+    for name in NO_CHECKS:
+        assert "memory_read" not in prose(name), name
+
+
+@pytest.mark.parametrize("name", CHECK_RUNNERS)
+def test_agents_that_run_checks_read_the_repositorys_facts_first(name):
+    # Before the first step, so it holds for each step that runs a check, and for each of Build's parts too.
+    in_order(prose(name), READ_FACTS_FIRST, "1. picks")
+
+
+@pytest.mark.parametrize("name", REVIEWERS)
+def test_review_agents_read_the_repositorys_facts_only_after_their_provisional_findings(name):
+    body = prose(name)
+    assert body.count("memory_read") == 1, name
+    assert READ_FACTS_AFTER_FINDINGS in body
+    assert READ_FACTS_FIRST not in body
+
+
+@pytest.mark.parametrize("agent", tuple(AGENT_SKILLS))
+def test_a_review_in_a_codex_tab_gets_its_skills_time_to_read_the_facts_on_its_start_line(agent):
+    # No Factory skill reaches a Codex tab, so the Review skills' own sentence rides on its start line there.
+    sentence = review_facts_instruction(agent, harness="codex_tab")
+    if agent in ("review", "pr_review"):
+        assert READ_FACTS_AFTER_FINDINGS in sentence.lower().replace('"', "")
+    else:
+        assert sentence == ""
+    for harness in ("claude_code", "codex_engine"):
+        assert review_facts_instruction(agent, harness=harness) == ""
 
 
 def test_older_items_and_the_project_coordinator_have_no_kind_requirement():

@@ -945,16 +945,20 @@ class AskBroker:
         notifier_for(db_uri=self.db_uri).publish()
         return result
 
-    def release(self, *, ask_id: str) -> Ask:
+    def release(self, *, ask_id: str, hold: AskHold | None = None) -> Ask:
         """Settle an ask whose hold the adapter lost.
 
         A tab's prompt and a Codex engine's card in the agent's Chat both survive it,
         so the ask stays open for that view alone. Any other ask is withdrawn.
+        ``hold`` names the hold that was lost, and the ask stays as it is when another
+        hold holds it now, as when a draft PR call took a tab hook's ask over
+        (``cowork.factory.draft_prs``) before that hook's request ended.
         """
         with writer_lock(db_uri=self.db_uri):
             with write_transaction(db_uri=self.db_uri) as db:
                 row = _require_row(session=db, ask_id=ask_id)
-                if row.state != "open" or _from_page(row=row):
+                replaced = hold is not None and self._holds.get(ask_id) is not hold
+                if row.state != "open" or _from_page(row=row) or replaced:
                     return ask_from_row(row=row)
                 _lose_hold(session=db, row=row)
                 result = ask_from_row(row=row)

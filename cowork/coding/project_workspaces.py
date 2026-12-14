@@ -441,7 +441,7 @@ class ProjectWorkspaceManager:
         environment = None
         if credentials:
             source_url = validate_git_source(credentials.remote_url)
-            environment = credentials.fetch_environment()
+            environment = credentials.environment
         root = self.workspaces.root / "repositories" / key
         if root.is_dir():
             self._refresh_repository_cache(root, resource, environment)

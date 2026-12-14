@@ -496,6 +496,7 @@ def test_the_bridge_names_the_server_and_the_variable_the_contract_names():
     """The bridge keeps literals so it starts on the standard library alone; they must match the contract."""
     assert mcp_bridge.SERVER_NAME == contract.COWORK_MCP_SERVER
     assert mcp_bridge.SESSION_FOLDER_ENV == contract.SESSION_FOLDER_ENV
+    assert mcp_bridge.DRAFT_PR_TOOL == contract.DRAFT_PR_TOOL
     assert mcp_bridge.USAGE == "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 
 

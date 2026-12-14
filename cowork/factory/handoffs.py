@@ -12,7 +12,7 @@ from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_broker import finish_in_transaction, pending_start_draft, record_opening_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row
-from cowork.factory.contract import LaunchFailedReason, StartHarness
+from cowork.factory.contract import DRAFT_PR_TOOL, LaunchFailedReason, StartHarness
 from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
 from cowork.factory.first_start import first_start_row, update_page_instruction
 from cowork.factory.kind_of_work import resolve_start_prefill
@@ -29,7 +29,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
     trust_step_in_place,
 )
-from cowork.factory.starter_skills import approval_instruction, skills_instruction
+from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
 )
@@ -247,7 +247,8 @@ def _start_line_head(*, item: WorkItem, next_agent: FlowAgent, harness: Harness,
     )
     if update_page_id:
         head += f" Then {update_page_instruction(update_page_id)}"
-    return head + approval_instruction(next_agent, harness=harness)
+    return (head + review_facts_instruction(next_agent, harness=harness)
+            + approval_instruction(next_agent, harness=harness))
 
 
 def start_line_for_harness(
@@ -359,7 +360,7 @@ def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harnes
     """The successor Cowork proposes on approval, once this writer has no separate draft PR action due."""
     from cowork.factory.mcp_tools import TOOLS
 
-    draft_pr = TOOLS.get("pr_create_draft")
+    draft_pr = TOOLS.get(DRAFT_PR_TOOL)
     if flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
         flow_agent=flow_agent, harness=harness, work_item_id=item.id,
     ):

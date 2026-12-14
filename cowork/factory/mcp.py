@@ -144,6 +144,8 @@ async def receive_mcp(request: Request) -> Response:
             if tool is PR_CREATE_DRAFT:
                 # The request's identity lets a cancel withdraw the call's ask, and its start stamp bounds the wait.
                 question_request = _question_request(request, message.id)
+                if question_request is None:
+                    return _error(message.id, -32602, "Invalid draft PR request")
             elif tool is ASK_USER:
                 if not supports_receipts:
                     return _error(message.id, -32602, "Restart the Cowork MCP bridge to ask a question")
