@@ -72,6 +72,52 @@ jobs:
           npm test -- src/shared/factory-contract.test.ts --reporter=default --reporter=junit --outputFile.junit=factory-contract.xml
           python3 scripts/check-native-results.py factory-contract.xml --all 1
 
+  # Reads the branch as pushed, not GitHub's merge commit, and compares its
+  # factory revisions with the commit it branched from and the base's tip, so
+  # two pull requests that each add a sibling revision pass in either merge
+  # order. Both scripts use the standard library only.
+  factory-lineage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the factory lineage against the base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 scripts/check_factory_lineage.py --base "origin/${BASE_REF}"
+
+  # Fails a change that adds more window-proof routes than one change should,
+  # measured from the commit it branched from: a tripwire for a bulk change,
+  # with no count that every pull request edits. A promotion (from staging or
+  # factory-m0, or into main) carries many changes at once, so it passes here;
+  # each of its changes passed on its own pull request.
+  window-proof-growth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the window-proof routes this change adds
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD_REF" == staging || "$HEAD_REF" == factory-m0 || "$BASE_REF" == main ]]; then
+            echo "A promotion from $HEAD_REF into $BASE_REF carries many changes; each passed this check on its own pull request."
+            exit 0
+          fi
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 scripts/check_window_proof_growth.py --base "origin/${BASE_REF}"
+
   ordinary-evidence:
     # A release PR's label event uses promotion-evidence only. No needs, so on a
     # revision event this job skips at run start and every check enters its
@@ -267,7 +313,7 @@ jobs:
     name: PR tests
     runs-on: ubuntu-latest
     permissions: {}
-    needs: [ordinary-evidence, promotion-evidence, run-unit-tests, run-service-tests, wheels-available, codeql, workflow-lint, final-release-lock, factory-contract]
+    needs: [ordinary-evidence, promotion-evidence, run-unit-tests, run-service-tests, wheels-available, codeql, workflow-lint, final-release-lock, factory-contract, factory-lineage, window-proof-growth]
     if: always()
     steps:
       - name: Require a verified source or the complete fresh tests
@@ -282,6 +328,8 @@ jobs:
           AGGREGATE_URL: ${{ needs.promotion-evidence.outputs.aggregate-url }}
           UNITS: ${{ needs.run-unit-tests.result }}
           FACTORY_CONTRACT: ${{ needs.factory-contract.result }}
+          FACTORY_LINEAGE: ${{ needs.factory-lineage.result }}
+          WINDOW_PROOF_GROWTH: ${{ needs.window-proof-growth.result }}
           SERVICES: ${{ needs.run-service-tests.result }}
           WHEELS: ${{ needs.wheels-available.result }}
           CODEQL: ${{ needs.codeql.result }}
@@ -294,7 +342,7 @@ jobs:
           # revision. A passing run prints neither, so an evidence lookup that timed
           # out before the fresh tests passed leaves no stale error.
           fail() {
-            for result in "$ORDINARY_RESULT" "$PROMOTION_RESULT" "$UNITS" "$SERVICES" "$WHEELS" "$CODEQL" "$LINT" "$FINAL_LOCK" "$FACTORY_CONTRACT"; do
+            for result in "$ORDINARY_RESULT" "$PROMOTION_RESULT" "$UNITS" "$SERVICES" "$WHEELS" "$CODEQL" "$LINT" "$FINAL_LOCK" "$FACTORY_CONTRACT" "$FACTORY_LINEAGE" "$WINDOW_PROOF_GROWTH"; do
               if [[ "$result" == cancelled ]]; then
                 echo '::error title=PR tests canceled::Another PR event or a manual cancel stopped these tests. The newest run for this PR reports PR tests.'
                 break
@@ -306,6 +354,7 @@ jobs:
             exit 1
           }
           [[ "$BASE" != factory-m0 || "$FACTORY_CONTRACT" == success ]] || fail
+          [[ "$FACTORY_LINEAGE" == success && "$WINDOW_PROOF_GROWTH" == success ]] || fail
           if [[ "$ORDINARY" == true ]]; then
             [[ "$ORDINARY_RESULT" == success && -n "$ORDINARY_URL" && "$UNITS" == skipped && "$SERVICES" == skipped ]] || fail
             [[ "$WHEELS" == success && "$CODEQL" == skipped && "$LINT" == skipped && "$FINAL_LOCK" == skipped ]] || fail

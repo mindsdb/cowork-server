@@ -1,5 +1,5 @@
 """Both ways for Cowork's Factory tools on Anton agents (both_ways_anton_tools.py). The base comes from the fixture
-below, which the same module captured in an export of 1f9423255, where no Anton chat lists a Cowork tool.
+below, which the same module captured in an export of 4ce9ed78f, where no Anton chat lists a Cowork tool.
 
 At the head:
 - Each Claude Code agent's tool list and every result its MCP connection gets match the base byte for byte.
@@ -34,7 +34,7 @@ from tests.factory.both_ways_anton_tools import (
 )
 
 BASE = MatrixRun.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "anton_tools_both_ways_1f9423255.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "anton_tools_both_ways_4ce9ed78f.json").read_text(encoding="utf-8"),
 )
 CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_updater", "claude_code_ended")
 #: The Anton chats with a launch that stays open, each with its Claude Code twin.
