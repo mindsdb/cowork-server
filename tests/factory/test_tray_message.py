@@ -22,6 +22,7 @@ from cowork.factory.tray_message import (
     TrayMessageNote,
     TrayMessagePart,
     TraySpanLabel,
+    _thread_lines,
     build_message,
     fence_for,
     holds_whole_message,
@@ -35,6 +36,13 @@ from cowork.factory.tray_message import (
 
 SEND_ID = "snd_0123456789abcdef0123456789abcdef"
 PAGE_ID = "pg_0123"
+THREAD_ADDRESS = f"library:{PAGE_ID}#{SEND_ID}"
+#: The sentence that closes every message, after the thread address.
+REPLY_SENTENCE = (
+    'Reply under "Replies to your notes" on your own findings page, never on another writer\'s page, citing each'
+    " passage by its number and this thread address; if you have no findings page, create it with library_write,"
+    " kind findings."
+)
 FILE_NAME = "2026-12-05-clock-test-pg_0123.md"
 #: The vectors cowork's src/shared/claude-submit-text.ts tests too.
 VECTORS_FILE = Path(__file__).with_name("claude_submit_vectors.json")
@@ -153,7 +161,7 @@ def _message(*, notes: list[tuple[str, str | None]], harness="claude_code", end_
     return build_message(
         send_id=SEND_ID, page_id=PAGE_ID, file_name=FILE_NAME, harness=harness,
         notes=[
-            TrayMessageNote(anchor=_anchor(quote=quote, end_quote=end_quote), note=note, line=10 + index)
+            TrayMessageNote(anchor=_anchor(quote=quote, end_quote=end_quote), note=note, line=10 + index, number=index + 1)
             for index, (quote, note) in enumerate(notes)
         ],
     )
@@ -173,7 +181,7 @@ def test_the_message_opens_with_the_send_id_and_quotes_each_note_with_its_link()
     assert f"Passage 1 at {FILE_NAME}:10." in text
     assert f"\nMy note: Why only on Mondays?\n[{FILE_NAME}:10](library:{PAGE_ID}#L10)" in text
     # A highlight has no note line.
-    assert text.endswith(f"```\n[{FILE_NAME}:11](library:{PAGE_ID}#L11)")
+    assert text.endswith(f"```\n[{FILE_NAME}:11](library:{PAGE_ID}#L11)\n\nThread: {THREAD_ADDRESS}\n{REPLY_SENTENCE}")
     assert text.count("My note:") == 1
     for part in message.parts:
         assert text[part.offset:part.offset + len(part.text)] == part.text
@@ -244,7 +252,7 @@ def test_the_message_types_each_line_break_claude_code_changes_as_a_line_feed_an
     )
     message = build_message(
         send_id=SEND_ID, page_id=PAGE_ID, file_name="clock\u3164\u200b-test.md", harness="claude_code",
-        notes=[TrayMessageNote(anchor=_anchor(quote=f"{changed} col\tumn"), note=f"{changed} tab\there", line=10)],
+        notes=[TrayMessageNote(anchor=_anchor(quote=f"{changed} col\tumn"), note=f"{changed} tab\there", line=10, number=1)],
     )
     plain = (
         "one\ntwo \u1820\u1821 oddone \U0001f468\u200d\U0001f469 ok\nend\nvt\nff\nnel\ncrlf\ncr"
@@ -372,7 +380,10 @@ def test_the_file_name_is_typed_without_its_hidden_characters(*, notes):
     hidden = "\x1b[31m‮⁦‏؜\U000e0041\U000e007f\x07"
     message = build_message(
         send_id=SEND_ID, page_id=PAGE_ID, file_name=f"clock{hidden}-test.md", harness="claude_code",
-        notes=[TrayMessageNote(anchor=_anchor(quote=quote), note=note, line=10) for quote, note in notes],
+        notes=[
+            TrayMessageNote(anchor=_anchor(quote=quote), note=note, line=10, number=number)
+            for number, (quote, note) in enumerate(notes, start=1)
+        ],
     )
     typed = "".join(part.text for part in message.parts if part.kind == "typed")
     assert not any(character in typed for character in hidden.replace("[31m", ""))
@@ -537,7 +548,7 @@ def test_no_character_claude_code_removes_at_submit_leaves_a_mention_behind():
 def test_a_file_name_that_opens_with_an_at_sign_mentions_no_file():
     message = build_message(
         send_id=SEND_ID, page_id=PAGE_ID, file_name="@draft.md", harness="claude_code",
-        notes=[TrayMessageNote(anchor=_anchor(quote="The clock drifts."), note=None, line=4)],
+        notes=[TrayMessageNote(anchor=_anchor(quote="The clock drifts."), note=None, line=4, number=1)],
     )
     text = _text(message=message)
     assert _mentions(text=text) == []
@@ -627,7 +638,7 @@ def _carrying(*, passage: str = CARRIED_PASSAGE, note: str = CARRIED_NOTE) -> tu
     carrying characters the comparison drops."""
     head = f"{SEND_ID}: notes from the Library tray on {FILE_NAME}.\n\nPassage 1 at {FILE_NAME}:10.\n"
     pasted = f"```{PAGE_TEXT_INFO}\n{passage}\n```"
-    tail = f"\nMy note: {note}\n[{FILE_NAME}:10](library:{PAGE_ID}#L10)"
+    tail = f"\nMy note: {note}\n[{FILE_NAME}:10](library:{PAGE_ID}#L10){_thread_lines(send_id=SEND_ID, page_id=PAGE_ID)}"
     note_at = len(head) + len(pasted) + len("\nMy note: ")
     parts = [
         TrayMessagePart(kind="typed", text=head, offset=0),
@@ -750,12 +761,17 @@ def test_a_prompt_that_holds_every_typed_part_in_order_holds_the_whole_message(*
 
 @pytest.mark.parametrize("prompt", list(PARTIAL.values()), ids=list(PARTIAL))
 def test_a_prompt_that_misses_a_typed_part_or_the_send_id_does_not(*, prompt):
-    # Two highlights on one line: the last part is the second link, which the part after the first passage repeats.
+    # Two highlights on one line: the last part opens with the second link, which the part after the first
+    # passage opens with too.
     message = build_message(
         send_id=SEND_ID, page_id=PAGE_ID, file_name=FILE_NAME, harness="claude_code",
-        notes=[TrayMessageNote(anchor=_anchor(quote=quote), note=None, line=10) for quote in ("First", "Second")],
+        notes=[
+            TrayMessageNote(anchor=_anchor(quote=quote), note=None, line=10, number=number)
+            for number, quote in enumerate(("First", "Second"), start=1)
+        ],
     )
-    assert message.parts[2].text.startswith(message.parts[-1].text)
+    link = f"\n[{FILE_NAME}:10](library:{PAGE_ID}#L10)\n\n"
+    assert message.parts[2].text.startswith(link) and message.parts[-1].text.startswith(link)
     assert _whole(text=prompt(message), parts=message.parts) is False
 
 
@@ -765,3 +781,38 @@ def test_a_pointer_message_is_whole_only_when_its_one_line_is():
     assert message.inline is False
     assert _whole(text=_text(message=message), parts=message.parts) is True
     assert _whole(text=_text(message=message)[:-10], parts=message.parts) is False
+
+
+def test_each_passage_is_named_by_its_number_in_the_tray():
+    message = build_message(
+        send_id=SEND_ID, page_id=PAGE_ID, file_name=FILE_NAME, harness="claude_code",
+        notes=[
+            TrayMessageNote(anchor=_anchor(quote="The clock drifts."), note="Why?", line=12, number=3),
+            TrayMessageNote(anchor=_anchor(quote="The NTP poll."), note=None, line=30, number=5),
+        ],
+    )
+    text = _text(message=message)
+    assert re.findall(r"Passage (\d+) at", text) == ["3", "5"]
+    assert f"Passage 3 at {FILE_NAME}:12." in text and f"Passage 5 at {FILE_NAME}:30." in text
+    assert f"[{FILE_NAME}:12](library:{PAGE_ID}#L12)" in text and f"[{FILE_NAME}:30](library:{PAGE_ID}#L30)" in text
+
+
+@pytest.mark.parametrize("notes", [[("A passage.", "A note.")], [("q" * 500, "n" * 4000)] * 4], ids=["inline", "pointer"])
+def test_the_message_carries_the_thread_address_once_and_says_where_the_writer_replies(*, notes):
+    message = _message(notes=notes)
+    assert message.inline is (len(notes) == 1)
+    text = _text(message=message)
+    assert text.count(THREAD_ADDRESS) == 1
+    assert text.count(REPLY_SENTENCE) == 1
+    assert text.endswith(f"\n\nThread: {THREAD_ADDRESS}\n{REPLY_SENTENCE}")
+    assert message.parts[-1].kind == "typed"
+    # The thread lines are fixed text, outside every span label.
+    assert all(span.end <= len(text) - len(REPLY_SENTENCE) for span in message.spans)
+
+
+@pytest.mark.parametrize("prompt", list(WHOLE.values()), ids=list(WHOLE))
+def test_a_prompt_that_holds_a_built_message_holds_it_whole_and_labeled(*, prompt):
+    message = _message(notes=[("The clock drifts.", "Why only on Mondays?"), ("The NTP poll.", None)])
+    held = prompt(message.parts)
+    assert _whole(text=held, parts=message.parts) is True
+    assert _whole(text=held.replace(REPLY_SENTENCE, REPLY_SENTENCE[:-1]), parts=message.parts) is False

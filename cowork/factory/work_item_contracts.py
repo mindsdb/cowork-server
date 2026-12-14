@@ -158,6 +158,10 @@ class WorkItem(WorkItemFields):
     origin: Origin | None = None
     repositories: list[WorkItemRepository] = Field(default_factory=list)
     work_kind: WorkKind | None = None
+    #: Whether the kind is fixed: a kind the user picked, in the Start box once Start work started or with Change
+    #: on a started work item, or an agent's pick once the agent after Start work started. An agent's pick that
+    #: isn't fixed yet takes the user's Change.
+    work_kind_fixed: bool = False
     owner_user_id: NonemptyText
     session_ids: list[str] = Field(default_factory=list)
     parts_requested: int | None = None

@@ -179,6 +179,8 @@ FACTORY_TRAY_RESOLVE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/resolve"
 FACTORY_TRAY_TAKE_BACK_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/take_back"
 FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
 FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
+#: The user's Retry or Ask again (``tray_contracts.TrayRetry``).
+FACTORY_TRAY_RETRY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/retry"
 
 #: Desktop main's record of a text send, the user's text from Chat or the
 #: coordinator's panel that waits in a hosted tab's queue, its mark that a
@@ -189,6 +191,9 @@ FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
 FACTORY_SEND_RECORDS_PATH = "/api/v1/factory/send-records"
 FACTORY_SEND_RECORD_PATH = FACTORY_SEND_RECORDS_PATH + "/{record_id}"
 FACTORY_SEND_RECORD_TAKEN_PATH = FACTORY_SEND_RECORD_PATH + "/taken"
+#: The user's Resolve of a ``needs_attention`` or ``finished_unanswered``
+#: record. Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_SEND_RECORD_RESOLVE_PATH = FACTORY_SEND_RECORD_PATH + "/resolve"
 FACTORY_QUEUED_SENDS_PATH = "/api/v1/factory/queued-sends"
 
 #: The longest message desktop main types into a Claude Code tab. A longer set
@@ -237,6 +242,20 @@ TRAY_DRAIN_MARGIN_SECONDS = 2
 #: message, and the window reloads the tray once it passes. Mirrored in
 #: cowork's src/shared/factory-contract.ts.
 TRAY_SENDING_TIMEOUT_SECONDS = 120
+
+#: How long a typed tray send or text send may wait for the prompt that holds
+#: its message before it reads Needs attention, "typed, not sent": counted
+#: from Cowork's Enter, from the latest ``written`` report while a dialog
+#: holds the message, or, for a send typed while the writer's turn ran, from
+#: that turn's end. Mirrored in cowork's src/shared/factory-contract.ts.
+TRAY_SUBMIT_CHECK_SECONDS = 30
+
+#: How long a send may wait in desktop main's queue, past the later of its
+#: queuing and the writer's last turn end, before it reads Needs attention.
+#: A send held because the writer waits on the user (``needs_you``) keeps
+#: waiting, since that ask waits in the Inbox. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+TRAY_QUEUED_CHECK_SECONDS = 600
 
 #: Where desktop main posts an Enter on a typed line in an agent's Terminal.
 #: Mirrored in cowork's src/shared/factory-contract.ts.

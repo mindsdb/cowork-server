@@ -972,7 +972,9 @@ def write_page(
                 concurrent_actor=concurrent_actor, actor_name=actor_name,
             ),
         ))
-        answer_sends_with_version(session=session, page=page, session_id=session_id, version=version)
+        answer_sends_with_version(
+            session=session, page=page, session_id=session_id, version=version, markdown=markdown,
+        )
         result = PageWriteResult(page_id=page.page_id, version=version, concurrent_with=concurrent_with)
     notifier_for(db_uri=db_uri).publish()
     if saved.moved:
