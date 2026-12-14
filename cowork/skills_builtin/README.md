@@ -21,8 +21,13 @@ Seeding is versioned by `BUILTIN_SKILLS_VERSION`:
 - A builtin the store lacks is copied only if it is new since the store's
   version, so a builtin someone deleted stays deleted.
 - A builtin the store has is replaced only when its files are exactly a version
-  we shipped (`shipped.json`; anton's `stats.json` sidecar is ignored and kept).
-  A copy someone edited, or one holding a link, is left as it is. The update
+  we shipped (`shipped.json`). Anton's `stats.json` sidecar and dot-files such as
+  Finder's `.DS_Store` or an interrupted save's temp are ignored and kept. For a
+  Factory built-in, `shipped.json` also lists each version's skill without the
+  store's bookkeeping (`enabled`, `projects`, `display_name`, `created_at` and
+  `updated_at`), so a copy that a switch or a Projects pick rewrote is updated
+  too, and keeps that bookkeeping. A copy someone edited, or one holding a link,
+  is left as it is. The update
   writes the new text beside `SKILL.md` and renames it over the old one, so a
   copy is never missing or half written. A file that can't be replaced (a
   Windows lock, say) is logged and skipped, and retried at the next version
@@ -60,4 +65,4 @@ The agent skills carry neither the shared opening paragraphs nor a closing hand-
 
 `findings-format` sets the shape of every Factory findings page and states the parse rule for its "Needs your word" section: the section's heading, its item and answer-line syntax, and that nothing inside a code fence counts. The rule's sample pages live outside this folder, in `tests/factory/fixtures/findings_pages/`, beside `tests/factory/test_findings_format_skill.py`. The first line of each page lists the keys it holds open and closed, and the section's parser runs its tests over them. The skill's own examples of the section must match `open_items.md` and `answered_item.md` word for word.
 
-In a partitioned store, a custom skill can predate a built-in with the same name. Seeding preserves the user's files and existing grants. Members can still use an ordinary skill shared with them, and an authorized owner or administrator can change or revoke those grants. The content under the reserved name stays read-only. Its owner can copy it to a new name for further edits. The organization catalog exposes the shipped starter separately as `cowork-factory:<slug>`. Factory launches always read the shipped starter.
+In a partitioned store, a custom skill can predate a built-in with the same name. Seeding preserves the user's files and existing grants. Members can still use an ordinary skill shared with them, and an authorized owner or administrator can change or revoke those grants. The content under the reserved name stays read-only. Its owner can copy it to a new name for further edits. The organization catalog exposes the shipped starter separately as `cowork-factory:<slug>`. Where the server serves no single user, Factory launches read the operator's managed skills, where a managed folder is allowed (org tenancy refuses one), and the shipped starter, never a user's store. On the desktop, a skill in the folder of a Factory name that claims the name in `cowork.builtin` replaces the starter, whether it is the operator's managed skill, the user's own, or a team's Git skill source switched on for the work item's Project, and they win in that order ([Go check](../../FACTORY.md#launching-claude-code-from-a-go)).

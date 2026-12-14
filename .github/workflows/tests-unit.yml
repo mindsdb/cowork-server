@@ -272,11 +272,16 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run export, migration backup, skill upload boundary, and Claude transcript tests
+      - name: Run export, migration backup, skill upload boundary, Claude transcript, and Factory skill bundle tests
         # -rs names every skipped test and its reason in the log. The export
         # service tests and the migration backup tests place files through
         # Windows' rename, which runs only here. The transcript reader opens
         # and reads Claude Code's session file through Windows' own calls.
+        # The Factory skill bundle copies a user's, the operator's or a team's
+        # skill folder, where Windows has junctions and a Read-only attribute
+        # and Python 3.12 walks into a junction; their link and POSIX mode
+        # cases skip here. Codex on Windows can report a skill's path in its
+        # verbatim form, which a Factory task's skill hide must still match.
         run: >-
           uv run python -m pytest -rs
           tests/test_artifact_files.py
@@ -294,6 +299,10 @@ jobs:
           tests/test_skill_upload_limits.py::test_a_zip_whose_skill_md_is_at_the_bound_imports
           tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
           tests/factory/test_claude_transcript.py
+          tests/test_factory_skill_layers.py
+          tests/factory/test_team_skill_layer.py
+          tests/test_coding_codex_adapter.py::test_a_skill_nested_in_a_bundled_skills_folder_is_hidden
+          tests/test_coding_codex_adapter.py::test_a_verbatim_path_codex_reports_for_the_bundled_skill_stays_visible
           ${NATIVE_CASE:+"$NATIVE_CASE"}
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
