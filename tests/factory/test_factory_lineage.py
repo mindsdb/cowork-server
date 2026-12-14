@@ -1484,6 +1484,42 @@ def test_code_project_import_uses_the_factory_backup_and_downgrades_alone(factor
     assert code_file.read_bytes() == original
 
 
+def test_claude_proxy_receipt_round_trip_preserves_pending_reads(factory_home):
+    """Upgrade an existing due mark, and roll back only the fields that identify Claude's proxy visit."""
+    receipt_revision = "c6835d42ea91"
+    parent = lineage.factory_script().get_revision(receipt_revision).down_revision
+    _upgrade_store(store=factory_home, revisions=(parent,))
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            # The read mark names an existing session even in a store that predates Claude metering.
+            db.exec_driver_sql("""
+                INSERT INTO factory_session_records
+                    (session_id, schema_version, record_version, started_by, user_id, project_id,
+                     flow_agent, prs, attempt, launch, agent, models, working_seconds, elapsed_seconds,
+                     usd_unpriced_requests, interventions, outcome, outcome_source, started_at, last_activity_at)
+                VALUES ('hosted', 1, 1, 'user', 'user', 'project', 'build', '[]', 1, '{}',
+                        'claude_code', '[]', 0, 0, 0, '{}', 'open', 'none', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """)
+            mark = "SELECT mark_seq, attempts FROM factory_mindshub_reads WHERE session_id = 'hosted'"
+            db.exec_driver_sql("INSERT INTO factory_mindshub_reads (session_id, mark_seq, attempts) VALUES ('hosted', 5, 2)")
+            command.upgrade(config, receipt_revision)
+            receipt = ("SELECT claude_proxy_launch_seq, claude_proxy_account, claude_proxy_org, claude_proxy_origin, "
+                       "claude_proxy_key_digest FROM factory_mindshub_reads WHERE session_id = 'hosted'")
+            assert tuple(db.exec_driver_sql(receipt).one()) == (None,) * 5
+            db.exec_driver_sql("UPDATE factory_mindshub_reads SET claude_proxy_account = 'owner' WHERE session_id = 'hosted'")
+            command.downgrade(config, parent)
+            assert tuple(db.exec_driver_sql(mark).one()) == (5, 2)
+            assert all(not col[1].startswith("claude_proxy_") for col in db.exec_driver_sql("PRAGMA table_info(factory_mindshub_reads)"))
+            command.upgrade(config, receipt_revision)
+            assert tuple(db.exec_driver_sql(receipt).one()) == (None,) * 5
+            assert tuple(db.exec_driver_sql(mark).one()) == (5, 2)
+    finally:
+        engine.dispose()
+
+
 def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_creates_it_empty(factory_home):
     """FACTORY.md's rollback: downgrading the lineage to ``3f6c2a9d8e14`` and then to
     ``3f6c2a9d8e14@-1`` leaves ``825d18dd80a9`` as the one head, drops

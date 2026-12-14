@@ -42,9 +42,12 @@ from typing import NamedTuple
 from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
+from cowork.coding.anthropic_access import desktop_access
+from cowork.common.settings.app_settings import caller_inference_origin
+from cowork.factory.claude_proxy_usage import saved_key_digest
 from cowork.factory.events import LaunchPick, LaunchMode
 from cowork.factory.mindshub_usage import (
-    EngineInferenceCredential,
+    InferenceCredential,
     MindshubTotal,
     MindshubUsageUnavailable,
     StoreOutcome,
@@ -81,12 +84,19 @@ IDLE_WAIT_S = 60.0
 ERROR_WAIT_S = 5.0
 
 
+class UsageTarget(NamedTuple):
+    """A snapshot of where this harness sent requests and which session ids it used."""
+
+    ids: list[str]
+    credential: InferenceCredential | None
+
+
 @dataclass(frozen=True)
 class MindshubSource:
     """How to tell that MindsHub served an agent, and the Langfuse ids its requests carried."""
 
     served: Callable[[FactorySessionRecordRow], bool]
-    ids: Callable[[Session, FactorySessionRecordRow], list[str]]
+    target: Callable[[Session, FactoryMindshubRead], UsageTarget | None]
 
 
 def _launch_mode(*, record: FactorySessionRecordRow) -> LaunchMode | None:
@@ -100,14 +110,25 @@ def _launch_mode(*, record: FactorySessionRecordRow) -> LaunchMode | None:
         return None
 
 
-def _engine_ids(session: Session, record: FactorySessionRecordRow) -> list[str]:
-    return engine_langfuse_ids(session=session, session_id=record.session_id)
+def _engine_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
+    credential = engine_inference_credential()
+    if credential is None:
+        return None
+    return UsageTarget(engine_langfuse_ids(session=session, session_id=mark.session_id), credential)
 
 
-def _no_recorded_ids(session: Session, record: FactorySessionRecordRow) -> list[str]:
-    # A MindsHub tab's requests don't record the id they send MindsHub yet,
-    # so its read finds no id and sends nothing.
-    return []
+def _claude_target(_session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
+    if mark.claude_proxy_account is None:
+        return UsageTarget([], None)
+    generation = desktop_access.generation
+    origin = caller_inference_origin().rstrip("/")
+    if (mark.claude_proxy_origin != origin
+            or desktop_access.identity != (mark.claude_proxy_account, mark.claude_proxy_org)):
+        return None
+    key = desktop_access.credential()
+    if not key or desktop_access.generation != generation or saved_key_digest(key) != mark.claude_proxy_key_digest:
+        return None
+    return UsageTarget([mark.session_id], InferenceCredential(minds_url=origin, api_key=key))
 
 
 #: Each MindsHub-served harness, by ``FactorySessionRecordRow.agent``. Codex
@@ -117,8 +138,8 @@ def _no_recorded_ids(session: Session, record: FactorySessionRecordRow) -> list[
 #: agent is never read. A Codex tab always runs on the user's own sign-in, so
 #: it is absent too.
 MINDSHUB_SOURCES: dict[str, MindshubSource] = {
-    "codex_engine": MindshubSource(served=lambda record: True, ids=_engine_ids),
-    "claude_code": MindshubSource(served=lambda record: _launch_mode(record=record) == "mindshub", ids=_no_recorded_ids),
+    "codex_engine": MindshubSource(served=lambda record: True, target=_engine_target),
+    "claude_code": MindshubSource(served=lambda record: _launch_mode(record=record) == "mindshub", target=_claude_target),
 }
 
 
@@ -248,7 +269,7 @@ def _retry_at(*, attempts: int, limit: int, now: datetime) -> datetime | None:
     return now + RETRY_DELAY * 2 ** (attempts - 1) if attempts < limit else None
 
 
-def _read(*, due: _DueRead, credential: EngineInferenceCredential | None) -> _ReadResult:
+def _read(*, due: _DueRead, credential: InferenceCredential | None) -> _ReadResult:
     """The read's total, and whether it failed."""
     if not due.ids:
         return _ReadResult(total=None, failed=False)
@@ -292,9 +313,8 @@ def _settle(*, mark: FactoryMindshubRead, due: _DueRead, total: MindshubTotal | 
 def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
     """Read the earliest due session's MindsHub total and store it.
 
-    Returns how long the worker may sleep: 0 after a read, since another may
-    be due, else the time to the next due mark, at most ``IDLE_WAIT_S``.
-    While no MindsHub key is set, reads wait and the answer's
+    Returns 0 after a read. A session waiting on its payer yields to another
+    due session. When every due session needs a credential, the answer's
     ``wake_on_commit`` is False. A failing read gets up to ``MAX_ATTEMPTS``
     tries per mark. A read that leaves requests unpriced, or whose figures
     ``store_mindshub_total`` kept, gets up to ``UNPRICED_ATTEMPTS`` tries per
@@ -306,35 +326,37 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
     """
     at = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as session:
-        mark = session.exec(
-            select(FactoryMindshubRead).where(col(FactoryMindshubRead.due_at).is_not(None))
-            .order_by(col(FactoryMindshubRead.due_at)).limit(1)
-        ).first()
-        if mark is None or mark.due_at is None:
-            return NextRead(IDLE_WAIT_S)
-        if mark.due_at > at:
-            return NextRead(min((mark.due_at - at).total_seconds(), IDLE_WAIT_S))
-        record = session.get(FactorySessionRecordRow, mark.session_id)
-        source = _source(record=record)
-        # Read once, and only for a due read: settings load fresh on each call.
-        # The wait below and the read then use the same key.
-        credential = engine_inference_credential() if source is not None else None
-        if source is not None and credential is None:
-            # A read with ids can't run without the key, so the whole queue
-            # waits for it rather than spending tries; a mark with no ids waits too.
-            return NextRead(IDLE_WAIT_S, wake_on_commit=False)
-        ids: list[str] | None = None
-        lookup_failed = False
-        if source is not None and record is not None:
+        queue = session.exec(
+            select(FactoryMindshubRead, FactorySessionRecordRow)
+            .outerjoin(FactorySessionRecordRow, FactorySessionRecordRow.session_id == FactoryMindshubRead.session_id)
+            .where(col(FactoryMindshubRead.due_at).is_not(None))
+            .order_by(col(FactoryMindshubRead.due_at))
+            .execution_options(yield_per=16)
+        )
+        waiting_for_key = False
+        for mark, record in queue:
+            if mark.due_at > at:
+                return NextRead(min((mark.due_at - at).total_seconds(), IDLE_WAIT_S))
+            source = _source(record=record)
+            lookup_failed = False
             try:
-                ids = source.ids(session, record)
+                target = source.target(session, mark) if source else UsageTarget([], None)
             except Exception:
                 logger.exception("factory_mindshub_ids_failed", extra={"session_id": mark.session_id})
                 lookup_failed = True
-        due = _DueRead(
-            session_id=mark.session_id, mark_seq=mark.mark_seq,
-            activity_at=record.last_activity_at if record is not None else at, ids=ids,
-        )
+                target = UsageTarget([], None)
+            if target is None:
+                # Waiting for this payer must not hold up the other sessions in the queue.
+                waiting_for_key = True
+                continue
+            credential = target.credential
+            due = _DueRead(
+                session_id=mark.session_id, mark_seq=mark.mark_seq,
+                activity_at=record.last_activity_at if record is not None else at, ids=target.ids,
+            )
+            break
+        else:
+            return NextRead(IDLE_WAIT_S, wake_on_commit=not waiting_for_key)
     total, failed = _read(due=due, credential=credential)
     failed = failed or lookup_failed
     retry_from = now or datetime.now(UTC)

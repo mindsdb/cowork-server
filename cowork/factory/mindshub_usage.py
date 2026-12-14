@@ -6,9 +6,8 @@ in that session and their list-price estimate. This module reads every id an
 agent used, sums the answers and stores the sum on the agent's run rollup
 (``usd_mindshub_total``, ``mindshub_unpriced_requests``, ``mindshub_truncated``).
 
-The read goes where the engine's calls went: the settings' ``minds_url``, with
-the same MindsHub key the engine's inference proxy sends. A redirect is never
-followed, so the key never reaches a host the engine doesn't already call.
+The worker uses the inference origin and credential for the paying harness. A redirect is never
+followed, so the key never reaches a host the harness does not already call.
 
 A 404 means MindsHub holds no request of the caller's in that session. Any other
 failure means the figure could not be read, and nothing is written, so an
@@ -248,14 +247,14 @@ def read_mindshub_total(*, minds_url: str, langfuse_ids: Sequence[str], api_key:
 
 
 @dataclass(frozen=True)
-class EngineInferenceCredential:
-    """The host and key the engine's inference proxy sends its MindsHub calls with."""
+class InferenceCredential:
+    """The host and billing credential used for a harness’s MindsHub calls."""
 
     minds_url: str
     api_key: str = field(repr=False)
 
 
-def engine_inference_credential() -> EngineInferenceCredential | None:
+def engine_inference_credential() -> InferenceCredential | None:
     """The read's host and key, or None while ``inference_api_key_str`` gives no MindsHub key.
 
     On a desktop that holds a MindsHub credential, the key is the mounted
@@ -269,4 +268,4 @@ def engine_inference_credential() -> EngineInferenceCredential | None:
 
     settings = get_user_settings()
     api_key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
-    return EngineInferenceCredential(minds_url=settings.minds_url, api_key=api_key) if api_key else None
+    return InferenceCredential(minds_url=settings.minds_url, api_key=api_key) if api_key else None

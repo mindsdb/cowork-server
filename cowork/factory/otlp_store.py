@@ -12,6 +12,7 @@ from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.factory.claude_proxy_usage import observed_models
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.measurement_queue import next_due
 from cowork.factory.measurement_timing import SETTLE_DELAY
@@ -100,6 +101,20 @@ def _pending_values(session_id: str, launch_seq: int, observation: Observation) 
     }
 
 
+def _snapshot_proxy_models(*, session: Session, db_uri: str, session_id: str, staged: list[dict]) -> None:
+    requests = [item["observation"] for item in staged if item["observation"]["kind"] == "api_request"]
+    if not requests:
+        return
+    # Only the upstream request_id matches the proxy. The client id still identifies a replay.
+    response_ids = [report["attributes"].get("request_id") for report in requests]
+    evidence = observed_models(session=session, db_uri=db_uri, session_id=session_id, request_ids=set(response_ids))
+    for report, response_id in zip(requests, response_ids, strict=True):
+        served, requested, miss = evidence[response_id]
+        # The digest was computed from the export alone. A duplicate cannot replace
+        # evidence admitted before cache eviction or restart.
+        report.update(served_model=served, proxy_requested_model=requested, proxy_miss=miss)
+
+
 def last_received_managed_settings(
     *, session: Session, user_id: str, whole_only: bool = False,
 ) -> ClaudeManagedSettings | None:
@@ -163,7 +178,9 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
     # the write lock. Project and hash outside it; defer the costly turn lookups and
     # journal/rollup writes to bounded transactions that other tabs can interleave.
     staged = []
-    if len(reports) > BATCH_SIZE:
+    # Hosted reports stage even when small: the first receipt keeps its proxy evidence
+    # if Claude re-exports a batch while it is still waiting for a turn.
+    if len(reports) > BATCH_SIZE or scope.launch_mode == "mindshub":
         staged = [_pending_values(capability.session_id, scope.launch_seq, obs) for obs in reports]
     if not reports and not settings:
         return
@@ -202,6 +219,8 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
             reconcile_managed_hook_settings(session=session, launch=launch, changed=changed, received_at=now)
         table = PendingClaudeObservation.__table__
         if staged:
+            if scope.launch_mode == "mindshub":
+                _snapshot_proxy_models(session=session, db_uri=scope.db_uri, session_id=capability.session_id, staged=staged)
             statement = insert(table).values(replay_at=now, expires_at=expires_at)
             session.execute(statement.on_conflict_do_update(
                 index_elements=[table.c.session_id, table.c.launch_seq, table.c.digest],

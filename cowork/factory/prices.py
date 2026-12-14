@@ -8,12 +8,12 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 from sqlmodel import Session
 
-from cowork.factory.measurement_contracts import Effort, Tokens
+from cowork.factory.measurement_contracts import ClaudeProxyOutcome, Effort, ProxyMiss, Tokens
 from cowork.factory.price_catalog import PriceEntry
 from cowork.factory.price_store import current_prices
 
 CONCEALED_TIERS = frozenset({"mindshub_air", "mindshub_blaze", "jev"})
-UnpricedReason = Literal["no_row", "price_ambiguous", "fast_tier"]
+UnpricedReason = Literal["no_row", "price_ambiguous", "fast_tier"] | ProxyMiss
 
 
 class PricingRequest(BaseModel):
@@ -29,6 +29,7 @@ class PricingRequest(BaseModel):
     speed: Literal["normal", "fast"] | None = None
     effort: Effort | None = None
     search_calls: NonNegativeInt = 0
+    claude_proxy: ClaudeProxyOutcome | None = None
 
 
 class RequestPrice(BaseModel):
@@ -155,28 +156,42 @@ def _eligible_entry(
 
 def price_request(*, session: Session, request: PricingRequest) -> RequestPrice:
     """Call on first insert, with the request writer's session and its current prices."""
+    price, _ = price_and_provider(session=session, request=request)
+    return price
+
+
+def price_and_provider(*, session: Session, request: PricingRequest) -> tuple[RequestPrice, str | None]:
+    """Resolve the served provider and price against the same catalog row at settlement."""
+    if request.claude_proxy == "error":
+        # No upstream reply or billable tokens. Even a missing catalog must leave the rollup priced.
+        return RequestPrice(usd_list=0, price_source="mindshub_catalog"), None
+    if request.claude_proxy in ("not_proxied", "served_unknown"):
+        return _unpriced(reason=request.claude_proxy), None
     if request.route == "claude_own_sign_in" and request.cost_usd is not None:
         micros = request.cost_usd * 1_000_000
         return RequestPrice(
             usd_list=int(micros.to_integral_value(rounding=ROUND_HALF_UP)),
             price_source="vendor_estimate",
-        )
-    if request.speed == "fast":
-        return _unpriced(reason="fast_tier")
+        ), None
+    if request.speed == "fast" and request.claude_proxy != "served":
+        return _unpriced(reason="fast_tier"), None
 
     entries = current_prices(session=session)
     entry = _eligible_entry(entries=entries, request=request)
+    provider = entry.provider if entry is not None else None
+    if request.speed == "fast":
+        return _unpriced(reason="fast_tier"), provider
     if entry is None:
-        return _unpriced(reason="no_row")
+        return _unpriced(reason="no_row"), None
     # A concealed tier's reported alias identifies the exact price row, even
     # when its hidden backing model shares a name with a differently priced row.
     if entry.alias in CONCEALED_TIERS and entry.alias == request.model:
-        return _catalog_cost(tokens=request.tokens, entry=entry)
+        return _catalog_cost(tokens=request.tokens, entry=entry), provider
     # A reply identifies a model by name. Even a matching alias cannot
     # disambiguate two different price schedules published under that name.
     metadata = {"alias", "model", "provider", "accepted_aliases", "fallbacks", "source", "source_url"}
     schedule = entry.model_dump(exclude=metadata)
     for row in entries.values():
         if row.model == entry.model and row.model_dump(exclude=metadata) != schedule:
-            return _unpriced(reason="price_ambiguous")
-    return _catalog_cost(tokens=request.tokens, entry=entry)
+            return _unpriced(reason="price_ambiguous"), provider
+    return _catalog_cost(tokens=request.tokens, entry=entry), provider

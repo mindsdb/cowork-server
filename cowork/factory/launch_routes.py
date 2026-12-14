@@ -139,7 +139,7 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
-        "go_used, go_auto_own_login, go_auto_skips_asks, go_unsupported, mindshub_cost_records_pending, "
+        "go_used, go_auto_own_login, go_auto_skips_asks, go_unsupported, "
         "extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, skill_unavailable with the skill in "
         "X-MindsHub-Error-Skill, its layer in X-MindsHub-Error-Skill-Layer and a team skill's source in "
         "X-MindsHub-Error-Skill-Source, or team_sources_unreadable"
@@ -294,7 +294,7 @@ def list_restorable_tabs(db_uri: RegistrationStore, include_stopped: bool = Fals
     409: {"description": (
         "relaunch_unsupported, launch_cancelled, not_restorable, not_resumable, not_reopenable, not_startable_again, "
         "branch_not_held, conversation_unknown, extra_folder_unavailable with the folder in X-MindsHub-Error-Folder, "
-        "mindshub_cost_records_pending, skill_unavailable with the go check's skill headers, or "
+        "skill_unavailable with the go check's skill headers, or "
         "team_sources_unreadable; nothing was written"
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},

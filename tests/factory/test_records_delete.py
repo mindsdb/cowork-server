@@ -35,6 +35,7 @@ from cowork.db.migrations import INITIAL_REVISION, _alembic_config, run_schema_m
 from cowork.db.session import get_engine
 from cowork.dev_setup import run_dev_setup
 from cowork.factory import events as ev
+from cowork.factory.claude_proxy_usage import record_proxy_reach
 from cowork.factory import measurement_rollup_tables as rollup_tables
 from cowork.factory import records_delete, session_end, snapshot, write_path
 from cowork.factory import start as factory_start
@@ -530,6 +531,19 @@ def test_only_a_claude_code_agents_seeded_record_opens_on_the_conversation_it_ke
     assert [conversation.opened_by for conversation in read_conversations(
         db_uri=store.db_uri, session_id="build",
     )] == openers
+
+
+def test_delete_all_again_removes_a_proxy_visit_since_the_open_launch_was_reseeded(store, factory_work_item_project):
+    item = _item(store=store, project=factory_work_item_project)
+    _launch(store=store, item=item, session_id="hosted", agent="build", harness="claude_code",
+            first=True, launch_mode="mindshub")
+    [(seq,)] = store.rows(sql="SELECT seq FROM factory_events WHERE session_id='hosted' AND kind='session.launching'")
+    for _ in range(2):
+        assert record_proxy_reach(db_uri=store.db_uri, session_id="hosted", identity=("owner", "team"),
+                                  origin="https://gateway.test", key_digest="fixture-digest", launch_seq=seq)
+        delete_all_records(db_uri=store.db_uri, user_id=OWNER)
+        assert store.rows(sql="SELECT claude_proxy_account, claude_proxy_org, claude_proxy_origin, claude_proxy_key_digest "
+                              "FROM factory_mindshub_reads WHERE session_id='hosted'") == [(None, None, None, None)]
 
 
 def _counted_reseeds(*, monkeypatch) -> list[str]:

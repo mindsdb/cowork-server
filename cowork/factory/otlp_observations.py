@@ -12,7 +12,7 @@ from typing import Literal, get_args
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from cowork.factory.measurement_contracts import SQLITE_MAX
+from cowork.factory.measurement_contracts import SQLITE_MAX, ProxyMiss
 from cowork.factory.claude_tool_buckets import CLAUDE_BUILTIN_TOOLS
 from cowork.factory.contract import CODEX_CONVERSATION_ID_PATTERN
 from cowork.factory.measurement_rollups import tool_counter_name
@@ -33,6 +33,11 @@ class Observation(BaseModel):
     settings_sequence: int | None = Field(default=None, exclude_if=lambda value: value is None)
     settings_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
     fallback_request_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    # These are sidecar observations, outside the native telemetry and its replay identity.
+    served_model: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    proxy_requested_model: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    proxy_miss: ProxyMiss | None = Field(default=None, exclude_if=lambda value: value is None)
 
     def replay_id(self, launch_seq: int) -> str:
         if self.fallback_request_id is not None:

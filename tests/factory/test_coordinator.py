@@ -161,7 +161,8 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
     assert factory_home.rows(sql="SELECT count(*) FROM factory_work_items") == [(0,)]
 
 
-async def test_repeated_metering_holds_leave_no_open_coordinator_ask(api, factory_home, factory_work_item_project):
+@pytest.mark.parametrize("payer", ["mindshub", "own_login"])
+async def test_start_replaces_a_legacy_metering_held_coordinator_ask(api, factory_home, factory_work_item_project, payer):
     async with api as client:
         request = _start(factory_work_item_project, pick={**PICK, "launch_mode": "mindshub"})
         legacy = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=request)
@@ -169,18 +170,15 @@ async def test_repeated_metering_holds_leave_no_open_coordinator_ask(api, factor
         # Seed the open ask an older sidecar retained on its first metering refusal.
         with write_transaction(db_uri=factory_home.db_uri) as db:
             reopen_launch_ask(session=db, row=db.get(AskRow, old_id), reason="mindshub_cost_records_pending")
-        for payer in ("mindshub", "mindshub", "own_login"):
-            request = _start(factory_work_item_project, pick={**PICK, "launch_mode": payer})
-            start = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=request)
-            assert start.status_code == 201, start.text
-            ask_id = start.json()["proposal_ask_id"]
-            go = await check(client, session_id=str(uuid4()), ask_id=ask_id)
-            if payer == "mindshub":
-                assert (go.status_code, go.json(), _row(ask_id).state) == (
-                    409, {"detail": "mindshub_cost_records_pending"}, "withdrawn",
-                )
-            else:
-                assert (go.status_code, go.json()["launch_mode"]) == (200, "own_login")
+        start = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(
+            factory_work_item_project, pick={**PICK, "launch_mode": payer},
+        ))
+        assert start.status_code == 201, start.text
+        ask_id = start.json()["proposal_ask_id"]
+        assert ask_id != old_id
+        go = await check(client, session_id=str(uuid4()), ask_id=ask_id)
+        assert go.status_code == 200, go.text
+        assert (go.json()["launch_mode"], go.json()["flow_agent"]) == (payer, "coordinator")
     assert _row(old_id).state == "withdrawn"
     assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
 

@@ -23,7 +23,7 @@ from cowork.factory.measurement_rollups import get_run_rollup
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.mindshub_reads import IDLE_WAIT_S, READ_DELAY, RETRY_DELAY, NextRead, mark_read_due, read_next_due
 from cowork.factory.mindshub_usage import (
-    EngineInferenceCredential,
+    InferenceCredential,
     MindshubSessionUsage,
     MindshubTotal,
     MindshubUsageUnavailable,
@@ -389,7 +389,7 @@ def minds_key(monkeypatch):
 
 
 def test_the_credential_is_the_engines_host_and_key_or_none_without_a_key(minds_key):
-    assert engine_inference_credential() == EngineInferenceCredential(minds_url=MINDS_URL, api_key=KEY)
+    assert engine_inference_credential() == InferenceCredential(minds_url=MINDS_URL, api_key=KEY)
     minds_key["value"] = ""
     assert engine_inference_credential() is None
 

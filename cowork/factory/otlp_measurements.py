@@ -81,12 +81,29 @@ def write_observation(*, session: Session, capability: CapabilityRecord, observa
     cost = attrs.get("cost_usd")
     if cost is None and "cost_usd_micros" in attrs:
         cost = Decimal(attrs["cost_usd_micros"]).scaleb(-6)
+    reported_model = attrs["model"]
+    model = reported_model
+    requested_model = None
+    proxy_outcome = None
+    if scope.launch_mode == "mindshub":
+        if observation.kind == "api_error":
+            proxy_outcome = "error"
+        elif observation.served_model is not None:
+            proxy_outcome = "served"
+            model = observation.served_model
+            # The CLI can report the reply's model on failover. The proxy saw the actual request body.
+            asked = observation.proxy_requested_model or reported_model
+            requested_model = asked if asked != model else None
+        else:
+            # An observation buffered by an older sidecar has no proxy snapshot.
+            proxy_outcome = observation.proxy_miss or "served_unknown"
     try:
         request = RequestInput(
             session_id=capability.session_id, harness_session_id=harness_session_id,
             turn_index=turn_index, prompt_id=observation.prompt_id,
             request_id=request_id or observation.replay_id(scope.launch_seq),
-            source_event_id=request_id, source="otel", model=attrs["model"],
+            source_event_id=request_id, source="otel", model=model, requested_model=requested_model,
+            claude_proxy=proxy_outcome,
             began_at=observation.at - timedelta(milliseconds=attrs.get("duration_ms", 0)),
             latency_ms=attrs.get("duration_ms"), effort=attrs.get("effort"), speed=attrs.get("speed"),
             status="error" if observation.kind == "api_error" else "ok",

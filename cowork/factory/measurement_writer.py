@@ -26,7 +26,7 @@ from cowork.factory.models import (
     MeasurementClock,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.prices import failover_model, price_request
+from cowork.factory.prices import failover_model, price_and_provider
 from cowork.factory.tray_turns import LaunchTurns, Place, launch_of
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -45,7 +45,10 @@ def _settle(session: Session, request: RequestInput, working_seconds: float) -> 
     clock = session.get(MeasurementClock, (request.session_id, request.turn_index))
     request = queue.resolve_conversation(session, request, clock, owner, legacy=True)
     pricing = request.pricing_request()
-    record = request.settled(working_seconds=working_seconds, price=price_request(session=session, request=pricing))
+    price, provider = price_and_provider(session=session, request=pricing)
+    if request.claude_proxy == "served":
+        request = request.model_copy(update={"provider": provider})
+    record = request.settled(working_seconds=working_seconds, price=price)
     # Decided once, against the catalog in force as the request settles; a
     # later catalog never decides it again.
     served_model = failover_model(session=session, request=pricing)

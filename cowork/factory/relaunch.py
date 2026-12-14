@@ -80,7 +80,6 @@ from cowork.factory.contract import (
     RestorableTab,
     RestorableTabs,
     SessionIdText,
-    waiting_for_served_model_records,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -470,8 +469,6 @@ def _relaunch_in_transaction(
         if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
-    if waiting_for_served_model_records(mode=launch_mode):
-        raise RelaunchRefused(status_code=409, detail="mindshub_cost_records_pending")
     # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
     # keeps a Codex tab's flags.
     go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first() if codex else None

@@ -1070,6 +1070,13 @@ class FactoryMindshubRead(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_mindshub_reads_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),)
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    #: The first authenticated Claude Messages request through the local proxy pins its billing identity.
+    claude_proxy_launch_seq: int | None = None
+    claude_proxy_account: str | None = None
+    claude_proxy_org: str | None = None
+    claude_proxy_origin: str | None = None
+    #: Saved keys may bill a different organization than the sign-in. Turn keys rotate, so keep no digest for them.
+    claude_proxy_key_digest: str | None = None
     #: When the next read may run; NULL while no read waits.
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     #: Grows with each mark, so a read that a later mark overtook stores nothing

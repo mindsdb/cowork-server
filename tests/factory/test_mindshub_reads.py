@@ -23,6 +23,8 @@ from sqlmodel import Session, delete
 
 from cowork import server
 from cowork.capability_tokens import SessionScope
+from cowork.coding.anthropic_access import ClaudeAccess
+from cowork.common.settings import runtime_credential
 from cowork.coding.store import CodingStore
 from cowork.factory import engine_events, environment, lineage
 from cowork.factory import events as ev
@@ -46,10 +48,11 @@ from cowork.factory.mindshub_reads import (
     UNPRICED_ATTEMPTS,
     MindshubSource,
     NextRead,
+    UsageTarget,
     mark_unread_activity_due,
     read_next_due,
 )
-from cowork.factory.mindshub_usage import EngineInferenceCredential, MindshubTotal, store_mindshub_total
+from cowork.factory.mindshub_usage import InferenceCredential, MindshubTotal, store_mindshub_total
 from cowork.factory.models import FactoryMindshubRead, FactorySessionRecordRow, FactoryWorkItemRow
 from cowork.factory.pr_records import apply_pr_observations
 from cowork.factory.records import launch_pick, read_session_record
@@ -143,8 +146,69 @@ def _serve_with_session_id(monkeypatch, harness: str, *,
                            served: Callable[[FactorySessionRecordRow], bool] = lambda record: True) -> None:
     """Register a MindsHub source for ``harness`` whose one Langfuse id is the session's own id."""
     monkeypatch.setitem(MINDSHUB_SOURCES, harness, MindshubSource(
-        served=served, ids=lambda session, record: [record.session_id],
+        served=served, target=lambda session, mark: UsageTarget([mark.session_id], mindshub_reads.engine_inference_credential()),
     ))
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["organization", "saved-key"])
+def test_hosted_usage_waits_for_the_proxy_payer_and_reads_again_after_resume(
+    priced_store, factory_work_item_project, mindshub, minds_key, monkeypatch, saved,
+):
+    item = _item(store=priced_store, project=factory_work_item_project)
+    turn = _launch(store=priced_store, item=item, session_id="hosted", agent="start_work",
+                   harness="claude_code", launch_mode="mindshub", first=True)
+    _end(store=priced_store, turn=turn)
+    key = "mdb_test_saved" if saved else "test-org-turn-key"
+    origin = "https://hosted.example"
+    with write_transaction(db_uri=priced_store.db_uri) as session:
+        receipt = session.get(FactoryMindshubRead, "hosted")
+        receipt.claude_proxy_account = OWNER
+        receipt.claude_proxy_org = "org"
+        receipt.claude_proxy_origin = origin
+        receipt.claude_proxy_key_digest = mindshub_reads.saved_key_digest(key)
+        session.add(receipt)
+
+    access = ClaudeAccess()
+    monkeypatch.setattr(mindshub_reads, "desktop_access", access)
+    monkeypatch.setattr(mindshub_reads, "caller_inference_origin", lambda: origin)
+    held = {"value": key if saved else "test-session-token"}
+    monkeypatch.setattr(runtime_credential, "get_minds_credential", lambda: held["value"])
+    monkeypatch.setattr(runtime_credential, "get_pinned_inference_credential",
+                        lambda org: key if org == "org" else None)
+    access.handoff(account_id=OWNER, active_org="different", key_changed=False)
+    now = datetime.now(UTC) + timedelta(minutes=5)
+    assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(IDLE_WAIT_S, wake_on_commit=False)
+    assert not mindshub.seen
+
+    # The waiting hosted session must not starve a ready engine read.
+    _engine_session(store=priced_store, project=factory_work_item_project)
+    assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(0.0)
+    assert mindshub.paths() == [b"/v1/usage/sessions/h-engine", b"/v1/usage/sessions/thread-sub"]
+    mindshub.seen.clear()
+    access.handoff(account_id=OWNER, active_org="org", key_changed=False)
+    monkeypatch.setattr(mindshub_reads, "caller_inference_origin", lambda: "https://other.example")
+    assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(IDLE_WAIT_S, wake_on_commit=False)
+    monkeypatch.setattr(mindshub_reads, "caller_inference_origin", lambda: origin)
+    if saved:
+        held["value"] = "mdb_changed"
+        assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(IDLE_WAIT_S, wake_on_commit=False)
+        held["value"] = key
+    assert not mindshub.seen
+
+    mindshub.answer("hosted", body=_answer(session_id="hosted", estimated_cost_usd=0.25))
+    assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(0.0)
+    assert _mindshub_columns(store=priced_store, session_id="hosted") == (250_000, 0, False)
+
+    _resume(store=priced_store, turn=turn, turn_index=1, seconds=30)
+    _engine_stop(store=priced_store, turn=turn, turn_index=1, seconds=45)
+    mindshub.answer("hosted", body=_answer(session_id="hosted", estimated_cost_usd=0.75,
+                                         unpriced_requests=1, truncated=True))
+    assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(0.0)
+    assert _mindshub_columns(store=priced_store, session_id="hosted") == (750_000, 1, True)
+    assert len(mindshub.seen) == 2
+    for request in mindshub.seen:
+        assert str(request.url) == f"{origin}/v1/usage/sessions/hosted"
+        assert request.headers["authorization"] == f"Bearer {key}"
 
 
 def _mark_seqs(*, store) -> dict[str, int]:
@@ -1651,7 +1715,7 @@ async def test_the_lifespan_starts_the_worker_after_recovery_and_cancels_it_at_s
     monkeypatch.setattr(environment, "factory_owner_user_id", lambda: None)
     monkeypatch.setattr(mindshub_reads, "READ_DELAY", timedelta(0))
     monkeypatch.setattr(mindshub_reads, "engine_inference_credential",
-                        lambda: EngineInferenceCredential(minds_url=MINDS_URL, api_key=KEY))
+                        lambda: InferenceCredential(minds_url=MINDS_URL, api_key=KEY))
     order: list[str] = []
     real_sweep = mindshub_reads.mark_unread_activity_due
     real_worker = mindshub_reads.read_due_totals
