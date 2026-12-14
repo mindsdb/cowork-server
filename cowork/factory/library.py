@@ -272,18 +272,21 @@ class _PageFile(NamedTuple):
 
 
 def _page_file(*, page: LibraryPageRow) -> _PageFile:
-    path = page.path
     if page.kind == "resume":
-        # A resume card's physical name is fixed at creation, including the page's own ID.
-        # Reconstruct it from that identity before opening a file or notifying its watcher.
+        # The registered filename preserves the original title's slug even after a display rename.
+        # Rebuild the canonical file for this page's own kind, creation day and ID.
         try:
             page_id = f"pg_{UUID(hex=page.page_id.removeprefix('pg_')).hex}"
         except (ValueError, AttributeError) as error:
             raise LibraryError("page_file_unreadable") from error
-        path = initial_path(kind="resume", title=RESUME_CARD_TITLE, day=page.created_at.date(), page_id=page_id)
+        day = page.created_at.date()
+        slug = page.path.removeprefix(f"resume/{day}-").removesuffix(f"-{page_id}.md")
+        path = initial_path(kind="resume", title=slug, day=day, page_id=page_id)
         if page_id != page.page_id or path != page.path:
             raise LibraryError("page_file_unreadable")
-    parts = PurePosixPath(path).parts
+        parts = path.split("/")
+    else:
+        parts = PurePosixPath(page.path).parts
     if (len(parts) != 2 or parts[0] != page.kind or page.kind not in PAGE_KINDS
             or not all(is_child_name(name) for name in (page.project_id, *parts))):
         raise ValueError("invalid stored Library file path")
