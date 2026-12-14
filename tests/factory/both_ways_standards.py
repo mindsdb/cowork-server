@@ -19,10 +19,10 @@ short form stand as placeholders, so a capture holds each text as the agent got 
 
 test_standards_both_ways.py runs it at the head, after it saves all three standards through the route desktop calls,
 or saves none. The same module ran in an export of the tree that adds the fixture
-fixtures/standards_launches_360e24782.json, with no standard saved, to capture it: run there as a test file, with
+fixtures/standards_launches_8630ff7e6.json, with no standard saved, to capture it: run there as a test file, with
 STANDARDS_BOTH_WAYS_CAPTURE naming the fixture's path and STANDARDS_BOTH_WAYS_COMMIT the factory-m0 commit the tree
 merged in last, ``test_capture_launches`` runs every case and writes the fixture once all of them ran. That commit
-names the fixture but doesn't produce it: an export of 360e24782 gives the Claude Code texts without this tree's plan
+names the fixture but doesn't produce it: an export of 8630ff7e6 gives the Claude Code texts without this tree's plan
 mode lines.
 """
 

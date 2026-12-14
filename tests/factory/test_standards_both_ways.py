@@ -1,10 +1,10 @@
 """Both ways for the user's standards: every flow agent on Claude Code, a Codex tab and a Codex · MindsHub engine
 session, at its go and at its relaunch, with Memory on and off, through the routes desktop calls
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured with no
-standard saved, in an export of the tree that adds it: factory-m0 at 360e24782 with the Claude Code frame's plan mode
+standard saved, in an export of the tree that adds it: factory-m0 at 8630ff7e6 with the Claude Code frame's plan mode
 lines. Against the earlier capture at bde243d45, which has no standards, only the Claude Code launches change, and
-only by those lines. 360e24782 names the factory-m0 commit this tree merged in last, not a commit that produces the
-file: an export of 360e24782 gives the Claude Code texts without the plan mode lines, so a recapture runs in the tree
+only by those lines. 8630ff7e6 names the factory-m0 commit this tree merged in last, not a commit that produces the
+file: an export of 8630ff7e6 gives the Claude Code texts without the plan mode lines, so a recapture runs in the tree
 that adds the fixture.
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte. With all three
@@ -39,9 +39,9 @@ from tests.factory.both_ways_standards import (
 from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F401 - store is a fixture
 from tests.factory.test_start_box import START
 
-BASE_COMMIT = "360e247821f4afbcc041cae4c15c72b34ef551c7"
+BASE_COMMIT = "8630ff7e66d8de9ea71a4d2a809d911922e4c825"
 BASE = StandardsLaunches.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "standards_launches_360e24782.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "standards_launches_8630ff7e6.json").read_text(encoding="utf-8"),
 )
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW
 #: Each standard as the user saves it.
