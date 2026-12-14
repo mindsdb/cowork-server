@@ -765,7 +765,7 @@ GoRefusal = Literal[
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 StartRefusal = Literal[
     # A missing page, another owner's or Project's page, a page outside the
-    # nine analysis kinds, or a page in the Trash.
+    # nine analysis kinds, or an archived page.
     "update_page_not_found",
     # The Start's text no longer holds the page's ``library:`` address.
     "update_page_not_in_text",

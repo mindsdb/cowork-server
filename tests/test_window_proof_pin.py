@@ -140,8 +140,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
-    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "move another session's Library page to the Trash, where the purge removes it",
-    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person moved to the Trash",
+    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",
+    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person archived",
+    ("/api/v1/factory/library/pages/{page_id}/delete", ("POST",)): "delete an archived Library page and its versions for good",
     ("/api/v1/factory/library/pages/{page_id}/file", ("POST",)): (
         "write a page's stored head over a file the person can't open in Cowork"
     ),

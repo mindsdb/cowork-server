@@ -535,7 +535,7 @@ def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
 def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: datetime) -> OutsideCheck | None:
     """Publish the latest head under SQLite's writer lock, even from concurrent
     sidecars. Returns what the file held, or None when nothing was pending or
-    the page is in the Trash.
+    the page is archived.
 
     The row and blob are already durable. Never publish a snapshot captured before acquiring
     this lock: an older rename could overwrite a newer file after its marker was cleared.
@@ -546,7 +546,7 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     keeps it. A file over the size limit, one that isn't valid UTF-8, or one
     that can't be read (which raises ``OSError``), holds what Cowork can't
     keep, so it stays with the marker, and the page's next save refuses.
-    Restore file replaces it on the user's word. A page in the Trash keeps its
+    Restore file replaces it on the user's word. An archived page keeps its
     marker and its file untouched until ``restore_trashed_page`` publishes it.
     """
     page = session.get(LibraryPageRow, page_id)
@@ -797,7 +797,7 @@ def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle
     Then ``settle`` closes the ask Answered, and the answer goes under the
     item on the head as a new version whose actor is the user. The writer
     gets a notice that names the page and the item, never the answer's
-    words, and its ``answer`` intervention. A page in the Trash, or a head
+    words, and its ``answer`` intervention. An archived page, or a head
     whose item is no longer open, refuses with ``ask_closed``, and a page the
     answer would push past the size limit with ``page_file_too_large``; a
     refusal writes nothing.
@@ -875,7 +875,7 @@ def write_page(
         )
         query = own_pages.where(listed())
         if page_id is None:
-            # While the user keeps the agent's page in the Trash, a write by
+            # While the user keeps the agent's page archived, a write by
             # title starts a new page. A Restore can then list two pages with
             # one title, and the newer one takes the write.
             query = query.where(LibraryPageRow.work_item_id == work_item_id, LibraryPageRow.title == title)
@@ -890,8 +890,8 @@ def write_page(
                 session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id, page_id=page_id,
             )
             if page is not None and page.trashed_at is not None:
-                # The user keeps the page in the Trash. It reads as gone, as the
-                # writer's own page in the Trash does, and the save is no
+                # The user keeps the page archived. It reads as gone, as the
+                # writer's own archived page does, and the save is no
                 # attempt on another writer's page.
                 raise LibraryError("not_found")
             asked = None
@@ -900,7 +900,7 @@ def write_page(
         concurrent_actor = None
         if page is None:
             if page_id is not None and session.exec(own_pages.where(LibraryPageRow.page_id == page_id)).first() is not None:
-                # The writer's own page, which the user moved to the Trash. It
+                # The writer's own page, which the user archived. It
                 # reads as gone, as library_read answers, and the save is no
                 # attempt on another writer's page.
                 raise LibraryError("not_found")
@@ -1092,7 +1092,7 @@ def list_pages(
     writer_session_id: str | None = None, q: str = "", kinds: Sequence[str] = (), unread_only: bool = False,
     include_trashed: bool = False, include_reminded: bool = False,
 ) -> list[PageListItem]:
-    """The owner's pages, newest first. Pages in the Trash come back only with
+    """The owner's pages, newest first. Archived pages come back only with
     ``include_trashed``. Each listed page with no pending write says whether
     its file is missing, so the Library can name it above the list."""
     directory = _library_directory(db_uri=db_uri)
@@ -1123,7 +1123,7 @@ def list_pages(
                 func.instr(func.casefold(cast(PageBlobRow.body, String)), needle) > 0,
             ))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
-        # A page in the Trash keeps its pending write until a Restore.
+        # An archived page keeps its pending write until a Restore.
         pending = [page.page_id for page, _, _ in rows if page.pending_version is not None and page.trashed_at is None]
         # A pending write puts a missing file back right after this list.
         file_states = _file_states(directory=directory, pages=[page for page, _, _ in rows if page.trashed_at is None])
@@ -1195,7 +1195,7 @@ def get_agent_page(
             raise
     # Only a page the agent can't read otherwise asks its record for the
     # grant, as write_page does, so an ordinary read opens no second read
-    # transaction. The query keeps a page in the Trash out of the grant too.
+    # transaction. The query keeps an archived page out of the grant too.
     granted = granted_read(
         db_uri=db_uri, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id, page_id=page_id,
     )
@@ -1326,7 +1326,7 @@ def page_key(page_id: str) -> str:
 
 
 def owned_page(*, session: Session, owner_user_id: str, page_id: str, in_trash: bool = False) -> LibraryPageRow:
-    """The owner's page, listed or, with ``in_trash``, in the Trash."""
+    """The owner's page, listed or, with ``in_trash``, archived."""
     page = session.get(LibraryPageRow, page_id) if page_id.isascii() else None
     if page is None or page.owner_user_id != owner_user_id or (page.trashed_at is not None) != in_trash:
         raise LibraryError("not_found")
@@ -1621,7 +1621,7 @@ def restore_page_version(
 
 
 def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bool:
-    """Move the page to the Trash and withdraw its open asks, in the caller's write."""
+    """Archive the page and withdraw its open asks, in the caller's write."""
     if page.kind not in DELETABLE_KINDS:
         return False
     page.trashed_at = at
@@ -1639,10 +1639,10 @@ def take_out_of_trash(*, session: Session, page: LibraryPageRow) -> None:
 
 
 def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Move a listed page to the Trash. Its versions and its file stay where
-    they are until Restore, or until the purge after ``TRASH_RETENTION``. A
-    work item's note and the project's own pages refuse with
-    ``kind_not_deletable``."""
+    """Archive a listed page. Its versions and its file stay where they are
+    until Restore, or until the user deletes the page with
+    ``delete_archived``. A work item's note and the project's own pages
+    refuse with ``kind_not_deletable``."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         if not move_to_trash(session=session, page=page, at=datetime.now(UTC)):
@@ -1656,8 +1656,8 @@ def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
 
 
 def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Put a page in the Trash back in its list, with every version, then
-    publish the pending write it held while in the Trash, if any."""
+    """Put an archived page back in its list, with every version, then
+    publish the pending write it held while archived, if any."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
         take_out_of_trash(session=session, page=page)
@@ -1669,6 +1669,30 @@ def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> No
     notifier_for(db_uri=db_uri).publish_state_change()
     if pending:
         publish_pending_page(db_uri=db_uri, page_id=page_id)
+
+
+def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
+    """Delete an archived page for good: its file, its versions, its row and
+    each of its blobs that no other version names. A listed page refuses with
+    ``not_archived``, and a page the owner doesn't have with ``not_found``. A
+    file the delete can't remove, such as one behind a link, refuses with
+    ``page_file_unwritable`` and leaves the page archived with its rows."""
+    from cowork.factory.library_purge import delete_archived_page
+    from cowork.factory.library_watcher import refresh_watch_targets
+
+    with write_transaction(db_uri=db_uri) as session:
+        try:
+            owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
+        except LibraryError:
+            # Not archived: a listed page refuses, and owned_page raises not_found for any other id.
+            owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+            raise LibraryError("not_archived") from None
+        try:
+            delete_archived_page(session=session, directory=_library_directory(db_uri=db_uri), page_id=page_id)
+        except OSError as error:
+            raise LibraryError("page_file_unwritable") from error
+    refresh_watch_targets(db_uri=db_uri)
+    notifier_for(db_uri=db_uri).publish_state_change()
 
 
 def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirmed: bool) -> None:
