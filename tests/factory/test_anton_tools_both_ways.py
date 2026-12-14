@@ -39,7 +39,7 @@ from tests.factory.both_ways_anton_tools import (
 )
 
 #: The factory-m0 commit this branch merged last, where the fixture was captured.
-BASE_COMMIT = "dbfa77cee7a39973e3911c3be8f3a4bb95c6e30b"
+BASE_COMMIT = "2721856a3a2f9d3712241910f6a8b15d55b31143"
 BASE = MatrixRun.model_validate_json(
     (Path(__file__).parent / "fixtures" / f"anton_tools_both_ways_{BASE_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )

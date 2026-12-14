@@ -1,9 +1,11 @@
 """The desktop API and private socket resolve tokens in the same store."""
 
 import asyncio
+import gzip
 import hashlib
 import json
 import threading
+import zlib
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -18,15 +20,17 @@ from fastapi.responses import JSONResponse
 from cowork import app_secret
 from cowork import capability_tokens as caps
 from cowork.api.v1.endpoints import coding, coding_anthropic, runtime_credential as runtime_endpoint
-from cowork.coding import anthropic_access
+from cowork.coding import anthropic_access, anthropic_proxy
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory import events, token_routes
+from cowork.factory import claude_proxy_usage, events, token_routes
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.models import FactoryMindshubRead
+from cowork.factory.records import launch_pick
 from cowork.factory.token_routes import router
-from cowork.factory.write_path import writer_lock
+from cowork.factory.write_path import read_transaction, writer_lock
 from cowork.server import create_app
 
 SESSION = "hosted-build"
@@ -49,7 +53,10 @@ def _launch(db_uri, *, session=SESSION, source="launcher", launch_mode="mindshub
     event = events.SessionLaunching(
         user_id="owner", project_id="project", session_id=session, work_item_id="work",
         harness=harness, source=source,
-        data=events.SessionLaunchingData(name="Build", mode="manual", flow_agent="build", launch_mode=launch_mode),
+        data=events.SessionLaunchingData(
+            name="Build", mode="manual", flow_agent="build", launch_mode=launch_mode, started_by="user",
+            launch=launch_pick(launched=events.HarnessPick(harness=harness, launch_mode=launch_mode, mode="manual")),
+        ),
     )
     return append_event(db_uri=db_uri, event=event).row.seq
 
@@ -309,6 +316,131 @@ async def test_only_an_open_launch_can_restore_its_hashes(db_uri, end_source, en
         current = {**BEARER, "X-Cowork-Launch-Seq": str(new_launch)}
         assert (await restarted.put(REGISTRATION, json=_hashes("new-launch"), headers=current)).status_code == 204
         assert caps.lookup(token="new-launch-hooks", db_uri=db_uri).session_id == SESSION
+
+
+def test_request_model_projects_only_the_top_level_wire_alias(monkeypatch):
+    body = b'{"messages":[{"content":"fixture","model":"nested"}],"model":"asked"}'
+    assert anthropic_proxy.request_model(body) == "asked"
+    assert anthropic_proxy.request_model(gzip.compress(body), "gzip") == "asked"
+    assert anthropic_proxy.request_model(zlib.compress(body), "deflate") == "asked"
+    for unsupported in [b"{}", b'{"messages":[{"model":"nested"}]}', b'{"model":15}', body[:-1],
+                        b'{"model":"' + b"x" * 513 + b'"}']:
+        assert anthropic_proxy.request_model(unsupported) is None
+    assert anthropic_proxy.request_model(body, "br") is None
+    assert anthropic_proxy.request_model(body, "gzip") is None
+    monkeypatch.setattr(anthropic_proxy, "MAX_MESSAGES_BODY_BYTES", 128)
+    assert anthropic_proxy.request_model(gzip.compress(b" " * 129 + body), "gzip") is None
+
+
+async def test_only_a_hosted_messages_call_leaves_a_durable_served_model_receipt(db_uri, monkeypatch):
+    route = "/api/v1/coding/anthropic"
+    session_id = str(uuid4())
+    launch_seq = _launch(db_uri, session=session_id)
+    registration = f"/api/v1/factory/sessions/{session_id}/tokens"
+    async def reply(request, **kwargs):
+        if request.headers.get("content-encoding") == "gzip":
+            assert json.loads(gzip.decompress(request.content))["model"] == "requested-alias"
+        return httpx.Response(200, content=b'data: {"type":"message_start","message":{"model":"served-model"}}\n\n',
+                              headers={"content-type": "text/event-stream", "x-request-id": "same-gateway-id"})
+
+    client = AsyncMock(send=AsyncMock(side_effect=reply))
+    monkeypatch.setattr(anthropic_proxy, "_inference_client", lambda: client)
+
+    def observed():
+        with read_transaction(db_uri=db_uri) as session:
+            return claude_proxy_usage.observed_models(
+                session=session, db_uri=db_uri, session_id=session_id, request_ids={"same-gateway-id"},
+            )["same-gateway-id"]
+
+    async with _client(create_app()) as main:
+        minted = await main.post(f"{route}/tokens", headers=MAIN, json={"sessionId": session_id, "taskId": session_id})
+        token = minted.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        assert (await main.post(f"{route}/v1/messages", headers=headers)).status_code == 200
+        # The standalone task can have the very same task and request IDs.
+        assert anthropic_proxy.served_model(task_id=session_id, request_id="same-gateway-id") == "served-model"
+        hashes = {**_hashes(session_id), "inference": _hash(token)}
+        assert (await main.put(registration, headers=MAIN, json=hashes)).status_code == 204
+        assert (await main.post(f"{route}/v1/messages/count_tokens", headers=headers)).status_code == 200
+        assert observed() == (None, None, "not_proxied")
+
+        body = json.dumps({"model": "requested-alias", "messages": [{"content": "fixture content"}]}).encode()
+        for encoding, wire_body in (("identity", body), ("gzip", gzip.compress(body))):
+            response = await main.post(f"{route}/v1/messages", headers={**headers, "Content-Encoding": encoding},
+                                    content=wire_body)
+            assert response.status_code == 200
+            assert response.headers["request-id"] == response.headers["x-request-id"] == "same-gateway-id"
+            assert observed() == ("served-model", "requested-alias", None)
+        with read_transaction(db_uri=db_uri) as session:
+            mark = session.get(FactoryMindshubRead, session_id)
+            assert (mark.claude_proxy_account, mark.claude_proxy_org) == ("owner", "team")
+            assert mark.claude_proxy_origin == coding_anthropic.caller_inference_origin().rstrip("/")
+            assert mark.claude_proxy_key_digest == hashlib.sha256(b"mdb_fixture").hexdigest()
+
+        # A restarted proxy has lost its reply map; an unrelated store's identical IDs cannot fill it.
+        monkeypatch.setattr(anthropic_proxy, "_models", anthropic_proxy.OrderedDict())
+        anthropic_proxy._remember(session_id, "same-gateway-id", "elsewhere", store="unrelated-store")
+        assert observed() == (None, None, "served_unknown")
+        for identity, origin, key in [
+            (("another", "team"), mark.claude_proxy_origin, "mdb_fixture"),
+            (("owner", "elsewhere"), mark.claude_proxy_origin, "mdb_fixture"),
+            (("owner", "team"), "https://another.example", "mdb_fixture"),
+            (("owner", "team"), mark.claude_proxy_origin, "mdb_changed"),
+        ]:
+            assert not claude_proxy_usage.record_proxy_reach(
+                db_uri=db_uri, session_id=session_id, identity=identity, origin=origin,
+                key_digest=hashlib.sha256(key.encode()).hexdigest(), launch_seq=launch_seq,
+            )
+
+        # Only a new registered launch can move this session to its replacement saved key.
+        new_seq = _launch(db_uri, session=session_id)
+        access = anthropic_access.desktop_access
+        monkeypatch.setattr(runtime_credential, "_minds_credential", "mdb_replacement")
+        access.handoff(account_id="owner", active_org="team", key_changed=True)
+        assert (await main.post(f"{route}/v1/messages", headers=headers)).status_code == 401
+        minted = await main.post(f"{route}/tokens", headers=MAIN, json={"sessionId": session_id, "taskId": session_id})
+        new_token = minted.json()["token"]
+        new_hashes = {**_hashes("relaunched"), "inference": _hash(new_token)}
+        assert (await main.put(registration, headers={**MAIN, "X-Cowork-Launch-Seq": str(new_seq)},
+                               json=new_hashes)).status_code == 204
+        assert (await main.post(f"{route}/v1/messages", headers={"Authorization": f"Bearer {new_token}"})).status_code == 200
+        with read_transaction(db_uri=db_uri) as session:
+            current = session.get(FactoryMindshubRead, session_id)
+            assert current.claude_usage_id != session_id
+            assert client.send.await_args.args[0].headers["langfuse-session-id"] == current.claude_usage_id
+            assert current.claude_proxy_launch_seq == new_seq
+            assert current.claude_proxy_key_digest == hashlib.sha256(b"mdb_replacement").hexdigest()
+            assert current.mark_seq > mark.mark_seq
+        assert not claude_proxy_usage.record_proxy_reach(
+            db_uri=db_uri, session_id=session_id, identity=("owner", "team"), origin=mark.claude_proxy_origin,
+            key_digest=mark.claude_proxy_key_digest, launch_seq=launch_seq,
+        )
+
+
+@pytest.mark.parametrize("change", ["saved-key", "identity"])
+async def test_payer_changing_during_model_lookup_never_forwards_with_the_preceding_gateway_id(db_uri, monkeypatch, change):
+    route = "/api/v1/coding/anthropic"
+    session_id = str(uuid4())
+    _launch(db_uri, session=session_id)
+    upstream = AsyncMock(return_value=JSONResponse({"ok": True}))
+    monkeypatch.setattr(coding_anthropic, "forward_anthropic", upstream)
+    access = anthropic_access.desktop_access
+    def change_payer(body, encoding):
+        if change == "saved-key":
+            monkeypatch.setattr(runtime_credential, "_minds_credential", "mdb_different")
+        else:
+            monkeypatch.setattr(access, "identity", ("other", "team"))
+        return "requested"
+    monkeypatch.setattr(coding_anthropic, "request_model", change_payer)
+    async with _client(create_app()) as main:
+        minted = await main.post(f"{route}/tokens", headers=MAIN, json={"sessionId": session_id, "taskId": session_id})
+        token = minted.json()["token"]
+        registration = f"/api/v1/factory/sessions/{session_id}/tokens"
+        assert (await main.put(registration, headers=MAIN,
+                               json={**_hashes(session_id), "inference": _hash(token)})).status_code == 204
+        response = await main.post(f"{route}/v1/messages", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 401
+        upstream.assert_not_awaited()
 
 
 async def test_inference_registration_needs_proof_and_a_billing_key(db_uri, monkeypatch):

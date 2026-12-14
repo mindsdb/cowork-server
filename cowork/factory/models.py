@@ -487,6 +487,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     claude_config_dir: str | None = None
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
+    #: The first permission mode a hook event reported, the mode the agent started in when the go passed no flag.
+    start_permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
     permission_pick: str | None = None
     #: Opening of the hosted Codex writer plan approved in the Inbox.
@@ -1085,6 +1087,15 @@ class FactoryMindshubRead(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_mindshub_reads_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),)
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    #: The first authenticated Claude Messages request through the local proxy pins its billing identity.
+    claude_proxy_launch_seq: int | None = None
+    claude_proxy_account: str | None = None
+    claude_proxy_org: str | None = None
+    claude_proxy_origin: str | None = None
+    #: Saved keys may bill a different organization than the sign-in. Turn keys rotate, so keep no digest for them.
+    claude_proxy_key_digest: str | None = None
+    #: Gateway session for the active payer. A records deletion reserves a fresh ID for the next call.
+    claude_usage_id: str | None = None
     #: When the next read may run; NULL while no read waits.
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     #: Grows with each mark, so a read that a later mark overtook stores nothing
@@ -1098,6 +1109,26 @@ class FactoryMindshubRead(FactoryModel, table=True):
     #: The session record's ``last_activity_at`` as the last completed read saw
     #: it; NULL before the first, and after a failed read runs out of tries.
     read_activity_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class FactoryClaudeUsagePeriod(FactoryModel, table=True):
+    """Usage for one payer within the lifetime of the retained records."""
+
+    __tablename__ = "factory_claude_usage_periods"
+    gateway_id: str = Field(primary_key=True)
+    session_id: str = Field(index=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    account: str
+    org: str
+    origin: str
+    key_digest: str | None = None
+    legacy_digest: bool = False
+    #: Both flags false marks an unmeasurable pre-upgrade lifetime that crosses a records delete.
+    needs_read: bool = True
+    covered: bool = False
+    exhausted_seq: int | None = None
+    usd_micros: int | None = None
+    unpriced_requests: int | None = None
+    truncated: bool | None = None
 
 
 class UnclaimedWork(FactoryModel, table=True):

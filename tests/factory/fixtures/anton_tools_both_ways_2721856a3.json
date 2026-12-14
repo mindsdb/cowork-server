@@ -1,5 +1,5 @@
 {
-  "commit": "dbfa77cee7a39973e3911c3be8f3a4bb95c6e30b",
+  "commit": "2721856a3a2f9d3712241910f6a8b15d55b31143",
   "chats": [
     {
       "chat": "claude_code",
@@ -5309,7 +5309,8 @@
       "lookup_connector",
       "manage_scheduled_task",
       "publish_or_preview",
-      "request_credentials"
+      "request_credentials",
+      "share_artifact"
     ],
     "prefix": "",
     "runtime_context": "- Provider: minds-cloud\n- Planning model: mindshub_air\n- Coding model: mindshub_air",

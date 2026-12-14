@@ -13,6 +13,7 @@ from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
 from cowork.capability_tokens import SessionScope
+from cowork.factory.contract import LaunchMode
 from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import END_AGENT_REASON, Harness, SessionLaunchingData
 from cowork.factory.library_listing import listed
@@ -71,6 +72,15 @@ def opened_the_trust_step(*, launch: FactoryEventRow) -> bool:
     # The harness first: an old Claude Code launch can hold a cut-short launch snapshot that fails a whole read,
     # and every Codex tab launch was stored whole.
     return launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).trust_step
+
+
+def hosted_launch_mode(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> LaunchMode | None:
+    """The payer a resume will use. A switch takes effect when the new process registers its tab."""
+    if launch.harness != "claude_code":
+        return None
+    if tab is not None and tab.launch_mode:
+        return cast(LaunchMode, tab.launch_mode)
+    return launch.data.get("launch_mode") or "own_login"
 
 
 def registered_on(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
