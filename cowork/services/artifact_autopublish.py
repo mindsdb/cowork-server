@@ -504,7 +504,7 @@ async def _publish_one(
                 publish_url=publish_url,
                 access=access or AUTOPUBLISH_ACCESS,
                 # Required, not optional, on this path: the publisher reads
-                # datasource secrets from the org-keyed connector vault, and
+                # datasource secrets from the scope's connector vault, and
                 # `vault_for_scope(None)` raises on an org deployment rather
                 # than falling back to the shared namespace root. We only ever
                 # get here with an org scope in hand (see the caller's guard).
