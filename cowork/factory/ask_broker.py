@@ -599,7 +599,9 @@ def record_opening_in_transaction(
         return ask_from_row(row=existing), False
     sidecar_owned = (
         source in ("window", "sidecar") and ask.handoff is not None
-        or source == "sidecar" and (_from_page(row=ask) or ask.kind in {"next_agent", "rule_proposal", "coordinator_replace", "coordinator_restart"})
+        or source == "sidecar" and (_from_page(row=ask) or ask.kind in {
+            "next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart",
+        })
     )
     if ask.session_id is not None and not sidecar_owned and not _current_opening(
         db=db, ask=ask, user_id=user_id, project_id=project_id, launch_seq=launch_seq, turn_seq=turn_seq,
@@ -691,7 +693,7 @@ class AskBroker:
         if answers_in_chat(row=row):
             raise _in_chat()
         mcp_question = row.source == "mcp" and row.kind == "question"
-        if mcp_question or row.kind in {"rule_proposal", "memory_change"}:
+        if mcp_question or row.kind in {"rule_proposal", "memory_change", "work_item_change"}:
             if owner_for_mcp is None:
                 raise AskError(status_code=401, body={"detail": "signed_in_account_required"})
             if row.user_id != owner_for_mcp():
@@ -721,6 +723,13 @@ class AskBroker:
                 raise _lost()
             refusal = decide(session=session, db_uri=self.db_uri, row=row, body=body, at=now)
             return _Reservation(ask_from_row(row=row), refusal=refusal)
+        if row.kind == "work_item_change":
+            from cowork.factory.change_decisions import apply_changes
+
+            if row.source != "sidecar" or row.secret or "inbox" not in row.answerable_in:
+                raise _lost()
+            apply_changes(session=session, row=row, body=body)
+            return _Reservation(ask_from_row(row=row))
         deadline = _apply_deadline(session=session, row=row, now=now, stopped_waiting=self.stopped_waiting(ask_id=ask_id))
         if deadline is not None:
             return _Reservation(ask_from_row(row=row), refusal=deadline)

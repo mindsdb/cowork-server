@@ -156,7 +156,9 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     route = sidecar.openapi()["paths"]["/api/v1/factory/asks/{ask_id}/answer"]["post"]
     body = route["requestBody"]
     content = body["content"]["application/json"]
-    permission, question, handoff, plan, first, not_now, proposal, rules, retry, memory = content["schema"]["anyOf"]
+    permission, question, handoff, plan, first, not_now, proposal, rules, retry, memory, changes = (
+        content["schema"]["anyOf"]
+    )
     assert memory["required"] == ["decision", "external_version_id"]
     assert memory["properties"]["decision"]["enum"] == ["keep", "revert"]
     assert first["required"] == ["decision", "opened_seq", "pick", "memory_level"]
@@ -175,6 +177,8 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert not_now["required"] == ["decision", "opened_seq"]
     assert not_now["properties"]["decision"]["const"] == "not_now"
     assert rules["properties"]["items"]["items"]["required"] == ["index", "decision"]
+    assert changes["required"] == ["items"] and changes["additionalProperties"] is False
+    assert changes["properties"]["items"]["items"]["required"] == ["index", "apply"]
     assert retry["required"] == ["retry"] and retry["properties"]["retry"]["const"] is True
     assert question["required"] == ["answers"]
     item = question["properties"]["answers"]["items"]

@@ -324,7 +324,8 @@ def _changed(
         from cowork.factory.measurement_rollups import update_work_item_rollup
 
         update_work_item_rollup(session=session, work_item_id=after.id, values={"work_kind": after.work_kind})
-        if after.state == "draft" and after.work_kind is not None:
+        if after.state == "draft":
+            # A Draft's first start opens again on the new kind, or on Start work when the kind was cleared.
             reopen_for_kind(session=session, item=after)
     if before.state != after.state and after.state in CLOSED_WORK_ITEM_STATES:
         # The work is finished, so mark each MindsHub-served member's total due.
@@ -380,9 +381,26 @@ def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: 
 
 
 def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch: WorkItemPatch) -> WorkItem:
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_patch(patch=patch))
+
+
+def patch_work_item_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, patch: WorkItemPatch,
+) -> WorkItem:
+    """``patch_work_item`` in the caller's write, which notifies after its commit. It raises the same refusals."""
+    return _change_in_transaction(
+        session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_patch(patch=patch),
+    )
+
+
+def _patch(*, patch: WorkItemPatch) -> Apply:
     def apply(session: Session, row: FactoryWorkItemRow) -> None:
         kind_changed = "work_kind" in patch.model_fields_set and row.work_kind != patch.work_kind
         draft = row.state == "draft" or _reopens_as_draft(row)
+        if kind_changed and patch.work_kind is None and (row.work_kind_fixed or not draft):
+            # Only a work item no agent has started goes back to having no kind, as an Undo of a coordinator's kind
+            # row sends it. Once an agent starts, the kind decides the agents that follow.
+            raise WorkKindFixed
         if kind_changed and (row.work_kind_fixed or (row.state in CLOSED_WORK_ITEM_STATES and not draft)
                              or (not draft and patch.work_kind == "pr_review")):
             # Close withdrew a started work item's waiting cards, so none could take a new kind, and PR review's
@@ -404,7 +422,7 @@ def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch
                 if _branch_created(session=session, row=row) or row.work_kind == PR_FIX:
                     raise RepositoriesFixed
                 openings = session.exec(select(AskRow).where(
-                    AskRow.work_item_id == work_item_id, AskRow.user_id == owner_user_id,
+                    AskRow.work_item_id == row.id, AskRow.user_id == row.owner_user_id,
                     AskRow.kind == "next_agent", col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
                     (AskRow.state == "open") | (AskRow.decision == "start"),
                 )).all()
@@ -431,7 +449,7 @@ def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch
             reopen_for_kind(session=session, item=item)
             reopen_handoffs_for_kind(session=session, item=item)
 
-    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+    return apply
 
 
 def _reopens_as_draft(row: FactoryWorkItemRow) -> bool:

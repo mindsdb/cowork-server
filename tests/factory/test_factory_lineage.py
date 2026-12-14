@@ -677,13 +677,14 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert {"taken_at", "typed_at", "text"} <= {
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
-            # The UUID, standards' and repository facts' revisions sit above the send records', so the same downgrade
-            # drops the standards' and the facts' tables and brings back the work item counters.
+            # The UUID, standards', repository facts' and change turns' revisions sit above the send records', so the
+            # same downgrade drops the standards', the facts' and the change turns' tables and brings back the work
+            # item counters.
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources"} | {"factory_work_item_counters"})
+                               "factory_memory_sources", "factory_change_turns"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1048,7 +1049,7 @@ def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(fact
 
 def test_factory_tables_stay_out_of_the_apps_metadata():
     assert set(FACTORY_METADATA.tables) == {
-        "factory_prompt_submissions", "factory_rule_turns", "factory_dropped_rules",
+        "factory_prompt_submissions", "factory_rule_turns", "factory_change_turns", "factory_dropped_rules",
         "factory_memory_slot_versions", "factory_memory_rule_quotes", "factory_memory_folders", "factory_memory_sources",
         "factory_kind_of_work_picks", "factory_kind_of_work_seeds", "factory_user_default_picks",
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
@@ -1530,7 +1531,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                "factory_memory_sources",
+                "factory_memory_sources", "factory_change_turns",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1582,7 +1583,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources"} - tray_tables
+                               "factory_memory_sources", "factory_change_turns"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1649,12 +1650,12 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
                 "library_tray_sends",
             )}
-            # The worktree folders', Project extra folders', send records', work item UUID, standards' and repository
-            # facts' revisions sit above the tray's, so the same downgrade drops the tables of all but the UUID
-            # revision and brings back the work item counters.
+            # The worktree folders', Project extra folders', send records', work item UUID, standards', repository
+            # facts' and change turns' revisions sit above the tray's, so the same downgrade drops the tables of all
+            # but the UUID revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources",
+                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_change_turns",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:

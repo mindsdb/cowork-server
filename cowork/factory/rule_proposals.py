@@ -16,7 +16,7 @@ from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import AskError, prepare_opening
 from cowork.factory.ask_records import Ask, MemorySlot, RuleItem
-from cowork.factory.events import NATIVE_SOURCES, MemoryProposed, MemoryProposedData
+from cowork.factory.events import NATIVE_SOURCES, EventSource, MemoryProposed, MemoryProposedData
 from cowork.factory.models import (
     AskRow, FactoryDroppedRule, FactoryEventRow, FactoryRuleTurn, FactorySessionRow, MemoryRuleQuote, MemorySlotVersion,
 )
@@ -218,6 +218,12 @@ def _session_events(*, scope: SessionScope, session_id: str):
 def _open_turn(*, db: Session, scope: SessionScope, session_id: str) -> FactoryEventRow | None:
     """The caller's newest native turn in this launch, unless it has already ended."""
     source = "hook" if scope.harness == "claude_code" else "engine"
+    return open_native_turn(db=db, scope=scope, session_id=session_id, source=source)
+
+
+def open_native_turn(*, db: Session, scope: SessionScope, session_id: str, source: EventSource) -> FactoryEventRow | None:
+    """The caller's newest turn in this launch that ``source`` reported, unless it has already ended or the user's
+    Stop ended it."""
     session_events = _session_events(scope=scope, session_id=session_id)
     turn = db.exec(session_events.where(FactoryEventRow.source == source, FactoryEventRow.kind == "turn.started")
                    .order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
@@ -623,31 +629,33 @@ def propose(*, scope: SessionScope, session_id: str, args: RuleProposalInput) ->
     return result.model_dump(exclude_none=True)
 
 
-def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None:
-    native_source = NATIVE_SOURCES.get(end.harness)
+class CompletedTurns(NamedTuple):
+    """The turns an end event completes, for the cards their drafts promised."""
+
+    launch: FactoryEventRow
+    #: The ended turn's start, or None when the agent's session ended, which completes every turn of the launch.
+    turn: FactoryEventRow | None
+
+
+def completed_turns(*, session: Session, end: FactoryEventRow, native_source: EventSource | None) -> CompletedTurns | None:
+    """What ``end`` completes for an agent whose turns ``native_source`` reports: its native turn end, a confirmed
+    Stop of that turn, or the end of its session, or None for any other event."""
     launcher_end = end.kind == "session.ended" and end.source == "launcher"
     confirmed_stop = end.kind == "stopped" and end.source in {"window", "sidecar"}
     if end.session_id is None or native_source is None or (end.source != native_source and not launcher_end and not confirmed_stop):
-        return
+        return None
     launch = session.exec(select(FactoryEventRow).where(
         FactoryEventRow.session_id == end.session_id, FactoryEventRow.source == "launcher",
         FactoryEventRow.kind == "session.launching", FactoryEventRow.seq < end.seq,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if launch is None or (launch.user_id, launch.project_id, launch.harness) != (end.user_id, end.project_id, end.harness):
-        return
-    # A confirmed process exit or End agent can precede the final native turn-end.
-    # Deliver every card already promised by this launch in the same transaction.
+        return None
+    # A confirmed process exit or End agent can precede the final native turn-end, so it completes every turn.
     if end.kind == "session.ended":
-        drafts = session.exec(select(FactoryRuleTurn).where(
-            FactoryRuleTurn.launch_seq == launch.seq, func.json_array_length(FactoryRuleTurn.items) > 0,
-        ).order_by(FactoryRuleTurn.turn_seq)).all()
-        for draft in drafts:
-            _open_draft(session=session, draft=draft, launch=launch, at=end.at)
-        return
+        return CompletedTurns(launch=launch, turn=None)
     if end.data.get("turn_index") is None:
-        return
-    # Turn-end delivery may lag the next start. Select the start by native turn
-    # number within this launch, then consume that start's draft once.
+        return None
+    # Turn-end delivery may lag the next start. Select the start by native turn number within this launch.
     starts = select(FactoryEventRow).where(
         FactoryEventRow.session_id == end.session_id, FactoryEventRow.user_id == end.user_id,
         FactoryEventRow.project_id == end.project_id, FactoryEventRow.harness == end.harness,
@@ -659,8 +667,25 @@ def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None
         starts = starts.where(FactoryEventRow.harness_session_id == end.harness_session_id)
     turn = session.exec(starts.order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if turn is None or (turn.prompt_id and end.prompt_id and turn.prompt_id != end.prompt_id):
+        return None
+    return CompletedTurns(launch=launch, turn=turn)
+
+
+def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None:
+    completed = completed_turns(session=session, end=end, native_source=NATIVE_SOURCES.get(end.harness))
+    if completed is None:
         return
-    draft = session.get(FactoryRuleTurn, turn.seq)
+    launch = completed.launch
+    # Deliver every card already promised by this launch in the same transaction.
+    if completed.turn is None:
+        drafts = session.exec(select(FactoryRuleTurn).where(
+            FactoryRuleTurn.launch_seq == launch.seq, func.json_array_length(FactoryRuleTurn.items) > 0,
+        ).order_by(FactoryRuleTurn.turn_seq)).all()
+        for draft in drafts:
+            _open_draft(session=session, draft=draft, launch=launch, at=end.at)
+        return
+    # Consume the ended turn's draft once.
+    draft = session.get(FactoryRuleTurn, completed.turn.seq)
     if draft is not None and draft.launch_seq == launch.seq and draft.items:
         _open_draft(session=session, draft=draft, launch=launch, at=end.at)
 

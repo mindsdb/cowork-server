@@ -415,6 +415,21 @@ class FactoryRuleTurn(FactoryModel, table=True):
     undone_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
+class FactoryChangeTurn(FactoryModel, table=True):
+    """The work item changes a coordinator proposed in one native turn, held until its end opens them as one
+    change card (``cowork.factory.change_proposals``). The opening empties ``changes`` and keeps the row."""
+
+    __tablename__ = "factory_change_turns"
+
+    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq")
+    ask_id: str = Field(unique=True)
+    user_id: str
+    session_id: str
+    launch_seq: int
+    #: ``WorkItemChange`` rows as JSON.
+    changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+
+
 class FactoryDroppedRule(FactoryModel, table=True):
     __tablename__ = "factory_dropped_rules"
 

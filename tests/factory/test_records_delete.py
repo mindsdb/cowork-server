@@ -65,6 +65,7 @@ from cowork.factory.models import (
     ClaudeHookWindow,
     EngineAdapterCursor,
     EngineAdapterWindow,
+    FactoryChangeTurn,
     FactoryClaudeHookState,
     FactoryHostedExit,
     FactoryHostedTab,
@@ -927,10 +928,14 @@ def test_rule_turns_go_before_their_events_and_the_card_still_undoes(store, fact
         ))
         session.add(FactoryRuleTurn(turn_seq=turn_seq, ask_id="rule-1", user_id=OWNER, session_id="build",
                                     launch_seq=0, items=[]))
+        # A coordinator's turn that hasn't ended holds its proposed changes the same way.
+        session.add(FactoryChangeTurn(turn_seq=turn_seq, ask_id="change-turn-1", user_id=OWNER, session_id="build",
+                                      launch_seq=0, changes=[{"action": "set_priority"}]))
 
     delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="build")
 
     assert store.rows(sql="SELECT count(*) FROM factory_rule_turns")[0][0] == 0
+    assert store.rows(sql="SELECT count(*) FROM factory_change_turns")[0][0] == 0
     assert ("rule-1",) in store.rows(sql="SELECT ask_id FROM asks")
     with write_transaction(db_uri=store.db_uri) as session:
         finish_publication(session=session, row=session.get(AskRow, "rule-1"), restoring=True)

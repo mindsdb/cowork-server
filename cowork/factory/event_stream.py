@@ -219,9 +219,11 @@ def _project_records(session: Session, event: FactoryEvent, row: FactoryEventRow
     from cowork.factory.measurement_writer import observe_measurement_event
 
     if event.kind in {"turn.ended", "session.ended", "stopped"}:
+        from cowork.factory.change_proposals import open_completed_change_cards
         from cowork.factory.rule_proposals import open_completed_rule_cards
 
         open_completed_rule_cards(session=session, end=row)
+        open_completed_change_cards(session=session, end=row)
     update_session_records(session=session, event=event, row=row)
     observe_measurement_event(session=session, event=event, row=row)
     if isinstance(event, (TurnEnded, Stopped)) or (event.kind in {"failed", "limit.reached"} and event.source == "hook"):

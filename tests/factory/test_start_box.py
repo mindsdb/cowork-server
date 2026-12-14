@@ -421,6 +421,21 @@ async def test_failed_go_rolls_back_draft_ask_and_note(api, body, factory_home, 
         assert factory_home.rows(sql="SELECT id FROM factory_work_items") == [(posted.json()["id"],)]
 
 
+async def test_clearing_a_draft_kind_reopens_its_first_start_on_start_work(api, body):
+    async with api as client:
+        created = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": "pr_review"})).json()
+        item_path = f"{FACTORY_WORK_ITEMS_PATH}/{created['id']}"
+        status_path = item_path + "/first-start"
+        assert (await client.get(status_path, headers=START)).json()["flow_agent"] == "pr_review"
+        cleared = await client.patch(item_path, headers=START, json={"work_kind": None})
+        assert (cleared.status_code, cleared.json()["work_kind"]) == (200, None)
+        opening = (await client.get(status_path, headers=START)).json()
+    assert (opening["ask_id"], opening["state"], opening["flow_agent"], opening["work_kind"]) == (
+        created["proposal_ask_id"], "open", "start_work", None,
+    )
+    assert opening["launch_failure_reason"] == "work_kind_changed"
+
+
 async def test_editing_a_draft_kind_requires_a_new_click_and_dispatches_its_agent(api, body, factory_home, monkeypatch):
     async with api as client:
         created = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()

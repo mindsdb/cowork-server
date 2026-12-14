@@ -20,7 +20,9 @@ from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.common.reference_data import UNTRUSTED_REFERENCE
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
+from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
+from cowork.factory.contract import WORK_ITEM_CHANGES_PER_CARD
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
@@ -102,6 +104,13 @@ class SessionProposeResult(ToolResult):
     proposal_ask_id: str
     #: The proposal is open: the user hasn't answered it yet.
     state: Literal["open"] = "open"
+
+
+class WorkItemProposeResult(ToolResult):
+    #: The change card's ask id, the same for every call that joins one card.
+    change_ask_id: str
+    #: The user hasn't answered the card yet.
+    state: Literal["pending"] = "pending"
 
 
 class LibraryReadInput(ToolInput):
@@ -327,6 +336,14 @@ def _session_propose(caller: Caller, args: SessionProposeInput) -> SessionPropos
     except ProposalRefused:
         raise ToolRefusal("invalid_argument") from None
     return SessionProposeResult(proposal_ask_id=ask_id)
+
+
+def _work_item_propose(caller: Caller, args: ChangeProposalInput) -> WorkItemProposeResult:
+    try:
+        ask_id = propose_change(scope=caller.scope, session_id=caller.session_id, args=args)
+    except ChangeRefusal as refusal:
+        raise ToolRefusal(str(refusal)) from None
+    return WorkItemProposeResult(change_ask_id=ask_id)
 
 
 def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
@@ -611,6 +628,22 @@ SESSION_PROPOSE = Tool(
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=_session_propose,
 )
+WORK_ITEM_PROPOSE = Tool(
+    name="work_item_propose",
+    description=(
+        "Propose a change to a work item in the project you coordinate: set_kind or set_priority, split it into"
+        " parts, or combine target_id into it. Proposing changes nothing: the user ticks the changes to apply on"
+        " one card, and you keep working meanwhile. The card shows when your turn ends, with every change you"
+        " proposed this turn, or at once when Cowork can't see your turns, and then each later call adds its change"
+        f" to that card until the user answers it. One card holds at most {WORK_ITEM_CHANGES_PER_CARD} changes."
+        " Every call that joins one card returns its change_ask_id."
+    ),
+    input_model=ChangeProposalInput,
+    allowed_agents=frozenset({"coordinator"}),
+    annotations={"destructiveHint": False, "openWorldHint": False},
+    handler=_work_item_propose,
+    explains_invalid_arguments=True,
+)
 WORK_ITEM_GET = Tool(
     name="work_item_get",
     description="Read your work item, or a work item in the project you coordinate.",
@@ -814,8 +847,8 @@ MEMORY_READ = Tool(
 TOOLS = {
     tool.name: tool
     for tool in (
-        SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, STEP_DONE, LIBRARY_READ,
-        LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS, SESSION_CLOSE,
-        *MAIL_TOOLS, ASK_USER,
+        SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
+        LIBRARY_READ, LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS,
+        SESSION_CLOSE, *MAIL_TOOLS, ASK_USER,
     )
 }

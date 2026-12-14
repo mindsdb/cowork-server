@@ -90,6 +90,7 @@ NOT_THE_COORDINATORS = {"step_done"}
 
 COORDINATOR_TOOL_FIELDS = {
     "work_item_list": {"state", "limit"},
+    "work_item_propose": {"action", "work_item_id", "target_id", "value", "reason"},
     "session_propose": {
         "flow_agent", "work_item_id", "start_line", "recommended_harness", "recommended_model", "recommended_effort",
         "recommended_ultracode", "recommended_mode", "work_kind", "parts_requested", "part_label", "replaces",
@@ -1306,6 +1307,7 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
     calls = {
         "session_list": {}, "work_item_list": {},
         "session_propose": {"flow_agent": "build", "work_item_id": item.id, "start_line": "Build the fix."},
+        "work_item_propose": {"action": "set_priority", "work_item_id": item.id, "value": 3, "reason": "Blocks others."},
     }
     outcomes = {}
     for agent in get_args(FlowAgent):
@@ -1329,9 +1331,9 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         assert (await call(client, token, "work_item_get", work_item_id=item.id))["id"] == item.id
     allowed = {key for key, outcome in outcomes.items() if outcome == "allowed"}
     assert allowed == {(agent, "session_list") for agent in get_args(FlowAgent)} | {
-        ("coordinator", "work_item_list"), ("coordinator", "session_propose"),
+        ("coordinator", "work_item_list"), ("coordinator", "session_propose"), ("coordinator", "work_item_propose"),
     }
-    assert (len(allowed), len(outcomes) - len(allowed)) == (9, 12)
+    assert (len(allowed), len(outcomes) - len(allowed)) == (10, 18)
 
 
 async def test_the_coordinators_tool_schemas(caller):
@@ -1343,6 +1345,8 @@ async def test_the_coordinators_tool_schemas(caller):
         assert tools[name]["inputSchema"]["additionalProperties"] is False
     assert tools["work_item_list"]["annotations"] == {"readOnlyHint": True}
     assert tools["session_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
+    assert tools["work_item_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
+    assert set(tools["work_item_propose"]["inputSchema"]["required"]) == {"action", "work_item_id", "reason"}
     propose = tools["session_propose"]["inputSchema"]
     assert set(propose["required"]) == {"flow_agent"}
     assert "Required for work-item proposals" in propose["properties"]["start_line"]["description"]
