@@ -437,6 +437,26 @@ async def test_an_exit_alone_is_resumed_and_its_recovery_ask_withdrawn(store):
     assert [event.data["reason"] for event in closed] == [RELAUNCH_WITHDRAW_REASON]
 
 
+async def test_spawn_records_each_new_process_bypass_availability_and_preserves_unknown_legacy_rows(store):
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        assert hosted_tab(store=store, session_id=agent.session_id).bypass_available is None
+        assert hosted_tab(store=store, session_id=agent.session_id).claude_config_dir is None
+        for available in (True, False):
+            reopened = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+            assert reopened.status_code == 200, reopened.text
+            agent = Agent(agent.session_id, reopened.json()["launch_seq"], agent.conversation)
+            response = await client.put(HOSTED_TAB_PATH.format(session_id=agent.session_id),
+                                        headers=seq_headers(seq=agent.launch_seq),
+                                        json={**spawn_body(agent=agent), "bypass_available": available,
+                                              "claude_config_dir": str(store.home / f"profile-{agent.launch_seq}")})
+            assert response.status_code == 204, response.text
+            tab = hosted_tab(store=store, session_id=agent.session_id)
+            assert tab.bypass_available is available
+            assert tab.claude_config_dir == str(store.home / f"profile-{agent.launch_seq}")
+            started(store=store, agent=agent, work_item_id=store.work_item_id)
+
+
 async def test_a_restore_withdraws_the_asks_the_crashed_process_left_open(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)
@@ -635,7 +655,7 @@ async def test_a_launch_still_open_is_not_reopened(store):
 
 async def test_a_shim_that_cannot_be_repaired_refuses_the_relaunch_as_the_sidecars_own_failure(store, monkeypatch):
     """A failed repair, as on a full disk, answers 503 as the repair route does, not a client's 409."""
-    def broken() -> None:
+    def broken(*, helper) -> None:
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(relaunch_module, "reinstall_mcp_shim_if_missing", broken)

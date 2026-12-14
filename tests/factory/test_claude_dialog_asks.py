@@ -14,7 +14,7 @@ from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryHostedTab
 from cowork.factory.work_item_contracts import FlowAgent
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.claude_hook_driver import hook_asks, launch, stored_ask_text
 
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
@@ -286,6 +286,20 @@ def test_go_mode_reads_the_mode_the_agent_started_in(home):
         assert (tab.start_permission_mode, tab.permission_mode) == ("acceptEdits", "plan")
         assert go_mode(db=session, session_id=SESSION, flow_agent="build") == "acceptEdits"
         assert go_mode(db=session, session_id=SESSION, flow_agent="start_work") == "default"
+
+
+def test_a_tab_that_already_holds_its_first_reported_mode_still_records_it_as_the_start(home):
+    agent = Agent(home)
+    agent.spawn()
+    with write_transaction(db_uri=home.db_uri) as session:
+        # A tab from before the start mode revision: its mode is stored, and its start mode is not.
+        session.get(FactoryHostedTab, SESSION).permission_mode = "acceptEdits"
+    agent.start(permission_mode="acceptEdits")
+    agent.hook(2.5, "UserPromptSubmit", prompt="Plan it", prompt_id="p2", permission_mode="plan")
+    with read_transaction(db_uri=home.db_uri) as session:
+        tab = session.get(FactoryHostedTab, SESSION)
+        assert (tab.start_permission_mode, tab.permission_mode) == ("acceptEdits", "plan")
+        assert go_mode(db=session, session_id=SESSION, flow_agent="build") == "acceptEdits"
 
 
 @pytest.mark.parametrize(("pick", "reported", "mode"), [
