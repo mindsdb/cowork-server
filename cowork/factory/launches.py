@@ -595,7 +595,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
-    auto_memory_directory: str | None = None, db_uri: str | None = None, released_asks: list[str] | None = None,
+    auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
@@ -655,10 +655,10 @@ def use_go_in_transaction(
         from cowork.factory.note_continuation import consume_continuation
         from cowork.factory.session_resume import ResumeError
 
-        if db_uri is None or released_asks is None or request.trust_step:
+        if released_asks is None or request.trust_step:
             raise GoRefused(status_code=409, detail="go_changed")
         try:
-            continues, attempt, released = consume_continuation(session=session, db_uri=db_uri, row=row, pick=pick)
+            continues, attempt, released = consume_continuation(session=session, row=row, pick=pick)
             released_asks.extend(released)
         except (ResumeError, WorkItemNotFound, LibraryError):
             raise GoRefused(status_code=409, detail="go_changed") from None
@@ -797,7 +797,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
             with write_transaction(db_uri=db_uri) as db:
                 answer = use_go_in_transaction(
                     session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
-                    auto_memory_directory=auto_memory_directory, db_uri=db_uri, released_asks=released_asks,
+                    auto_memory_directory=auto_memory_directory, released_asks=released_asks,
                 )
                 # Raised inside the write, so it rolls back.
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:

@@ -51,9 +51,9 @@ def _changed() -> HTTPException:
     return HTTPException(status_code=409, detail="resume_changed")
 
 
-def _reviewed_target(*, session: Session, db_uri: str, owner: str, subject: str, body: ContinuationRequest) -> ResumeTarget:
+def _reviewed_target(*, session: Session, owner: str, subject: str, body: ContinuationRequest) -> ResumeTarget:
     preview = resume_preview_in_transaction(
-        session=session, db_uri=db_uri, owner=owner, session_id=subject, missing_transcript=body.missing_transcript,
+        session=session, owner=owner, session_id=subject, missing_transcript=body.missing_transcript,
     )
     target = preview.agent if subject == body.target_session_id else preview.coordinator
     if preview.revision != body.revision or target is None or target.session_id != body.target_session_id:
@@ -71,7 +71,7 @@ def _reviewed_target(*, session: Session, db_uri: str, owner: str, subject: str,
 
 
 def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: ContinuationRequest) -> ContinuationOpening:
-    target = _reviewed_target(session=session, db_uri=db_uri, owner=owner, subject=session_id, body=body)
+    target = _reviewed_target(session=session, owner=owner, subject=session_id, body=body)
     line = target.note.markdown
     if target.harness == "claude_code" and claude_command_line(start_line=line):
         raise HTTPException(status_code=422, detail="invalid_start_line")
@@ -133,12 +133,12 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
                                flow_agent=pick.flow_agent, harness=pick.harness, expected_holder=expected_holder, part_label=part)
 
 
-def consume_continuation(*, session: Session, db_uri: str, row: AskRow, pick: GoPick) -> tuple[str, int, list[str]]:
+def consume_continuation(*, session: Session, row: AskRow, pick: GoPick) -> tuple[str, int, list[str]]:
     """Recheck the exact reviewed version at go consumption, after desktop preflight."""
     binding = dict(row.note_continuation)
     subject = binding.pop("subject")
     body = ContinuationRequest.model_validate(binding)
-    target = _reviewed_target(session=session, db_uri=db_uri, owner=row.user_id, subject=subject, body=body)
+    target = _reviewed_target(session=session, owner=row.user_id, subject=subject, body=body)
     if ((target.project_id, target.work_item_id, target.flow_agent, target.harness)
             != (row.project_id, row.work_item_id, pick.flow_agent, pick.harness)
             or row.go_start_line != target.note.markdown or row.handoff is not None or row.go_by != "click"):

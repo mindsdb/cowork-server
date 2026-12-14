@@ -657,7 +657,7 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
             saved_page = item.notes_page_id
             if saved_page is None:
                 raise HandoffError("draft_page_missing")
-            save_start_draft(session=db, db_uri=scope.db_uri, page_id=saved_page, owner=item.owner_user_id,
+            save_start_draft(session=db, page_id=saved_page, owner=item.owner_user_id,
                              project_id=item.project_id, work_item_id=item.id, session_id=session_id, draft=ask.summary)
     if saved_page:
         publish_pending_page(db_uri=scope.db_uri, page_id=saved_page)

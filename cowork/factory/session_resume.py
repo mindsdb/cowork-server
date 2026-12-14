@@ -1,12 +1,14 @@
 """The state and note the window shows before resuming an agent, and the turn that acknowledges that click."""
 
 import hashlib
+import os
 from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlmodel import Session, col, select
 
+from cowork.common.paths import is_child_name
 from cowork.factory import branch_worktrees, library
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, LaunchMode, SessionIdText
@@ -109,7 +111,9 @@ class MissingTranscript(BaseModel):
 
 
 def _owned(*, session: Session, owner: str, session_id: str) -> FactorySessionRow:
-    stored = session.get(FactorySessionRow, session_id)
+    if not is_child_name(session_id):
+        raise ResumeError("session_not_found")
+    stored = session.get(FactorySessionRow, os.path.basename(session_id))
     if stored is None or stored.user_id != owner:
         raise ResumeError("session_not_found")
     return stored
@@ -183,7 +187,7 @@ def resume_signal(*, db_uri: str, owner: str, session_id: str, typing: bool = Fa
                                   recent_prompts=reads.recent_prompts)
 
 
-def _note(*, session: Session, db_uri: str, owner: str, row: SessionProjection) -> tuple[ResumeNote | None, bool]:
+def _note(*, session: Session, owner: str, row: SessionProjection) -> tuple[ResumeNote | None, bool]:
     if row.line_code == "stopped_no_note":
         return None, False
     page = session.exec(select(LibraryPageRow).where(
@@ -193,7 +197,7 @@ def _note(*, session: Session, db_uri: str, owner: str, row: SessionProjection) 
     if page is None:
         return None, False
     # Check on every preview and confirmation. The watcher can lag behind a file edit.
-    library._keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=datetime.now(UTC))
+    library._keep_outside_edit_before_save(session=session, page=page, at=datetime.now(UTC))
     version = session.get(PageVersionRow, (page.page_id, page.head_version))
     assert version is not None
     actor = PageActor.model_validate(version.actor)
@@ -229,7 +233,7 @@ def _note(*, session: Session, db_uri: str, owner: str, row: SessionProjection) 
         writer_name=row.name if actor.kind == "session" else None, changed_since_stop=changed), fresh
 
 
-def _target(*, session: Session, db_uri: str, owner: str, row: SessionProjection, allow_ended: bool) -> ResumeTarget:
+def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended: bool) -> ResumeTarget:
     if row.state == "starting" and row.interrupted_step_at is not None:
         # The user can review the interrupted work before the first hook makes the new process ready for input.
         row = row.model_copy(update={"state": "interrupted"})
@@ -254,7 +258,7 @@ def _target(*, session: Session, db_uri: str, owner: str, row: SessionProjection
     ) and not branch_worktrees.has_branch_authority(session=session, session_id=row.session_id):
         raise ResumeError("branch_not_held")
     signal = _signal(session=session, owner=owner, row=row)
-    note, fresh = _note(session=session, db_uri=db_uri, owner=owner, row=row)
+    note, fresh = _note(session=session, owner=owner, row=row)
     tab = session.get(FactoryHostedTab, row.session_id)
     exit_row = session.get(FactoryHostedExit, row.session_id)
     same_tab = tab is not None and (tab.user_id, tab.project_id, tab.launch_seq) == (owner, row.project_id, row.launch_seq)
@@ -297,13 +301,13 @@ def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> Ses
     return coordinator if coordinator.state in {"stopped", "done"} else None
 
 
-def resume_preview_in_transaction(*, session: Session, db_uri: str, owner: str, session_id: str,
+def resume_preview_in_transaction(*, session: Session, owner: str, session_id: str,
                                   missing_transcript: bool = False) -> ResumePreview:
     row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
-    agent = _target(session=session, db_uri=db_uri, owner=owner, row=row,
+    agent = _target(session=session, owner=owner, row=row,
                     allow_ended=missing_transcript and row.harness == "claude_code" and row.line_code == "transcript_missing")
     companion = _coordinator(session=session, owner=owner, row=row)
-    coordinator = (_target(session=session, db_uri=db_uri, owner=owner, row=companion, allow_ended=True)
+    coordinator = (_target(session=session, owner=owner, row=companion, allow_ended=True)
                    if companion is not None else None)
     preview = ResumePreview(agent=agent, coordinator=coordinator, revision="")
     revision = hashlib.sha256(preview.model_dump_json().encode()).hexdigest()
@@ -312,7 +316,7 @@ def resume_preview_in_transaction(*, session: Session, db_uri: str, owner: str, 
 
 def preview_resume(*, db_uri: str, owner: str, session_id: str, missing_transcript: bool = False) -> ResumePreview:
     with write_transaction(db_uri=db_uri) as session:
-        return resume_preview_in_transaction(session=session, db_uri=db_uri, owner=owner, session_id=session_id,
+        return resume_preview_in_transaction(session=session, owner=owner, session_id=session_id,
                                              missing_transcript=missing_transcript)
 
 
@@ -370,7 +374,7 @@ def mark_resume_confirmed_in_transaction(*, session: Session, owner: str, sessio
 def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeConfirm) -> ResumePreview:
     edited = []
     with write_transaction(db_uri=db_uri) as session:
-        scope = dict(session=session, db_uri=db_uri, owner=owner, session_id=session_id,
+        scope = dict(session=session, owner=owner, session_id=session_id,
                      missing_transcript=request.missing_transcript)
         before = resume_preview_in_transaction(**scope)
         if before.revision != request.revision:
@@ -382,8 +386,8 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
                 raise ResumeError("resume_changed")
             page = library.owned_page(session=session, owner_user_id=owner, page_id=target.note.page_id)
             body = library._body_bytes(markdown=edit.markdown)
-            library._refuse_a_file_the_save_cannot_write(db_uri=db_uri, page=page, size=len(body))
-            saved = library._save_as_user(session=session, db_uri=db_uri, owner_user_id=owner, page=page,
+            library._refuse_a_file_the_save_cannot_write(session=session, page=page, size=len(body))
+            saved = library._save_as_user(session=session, owner_user_id=owner, page=page,
                                           body=body, base_version=target.note.version)
             if saved.concurrent_with is not None:
                 raise ResumeError("resume_changed")

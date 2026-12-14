@@ -283,7 +283,7 @@ def _answer_in_transaction(factory_home, ask_id: str, text: str, **changes) -> N
         row.answer_text = text
         for field, value in changes.items():
             setattr(row, field, value)
-        library.answer_page_question_in_transaction(session=session, db_uri=factory_home.db_uri, ask=row, settle=lambda: None)
+        library.answer_page_question_in_transaction(session=session, ask=row, settle=lambda: None)
 
 
 def test_the_answers_write_refuses_a_page_in_the_trash_an_item_gone_and_another_project(factory_home, write_report):

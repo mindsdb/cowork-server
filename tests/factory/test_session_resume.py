@@ -299,3 +299,36 @@ async def test_terminal_typing_reads_use_only_the_owners_current_launch(store, m
         assert (await client.get(route, params={"typing": True}, headers=main)).status_code == 409
         monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")
         assert (await client.get(route, params={"typing": True}, headers=main)).status_code == 404
+
+
+async def test_same_page_in_two_stores_reads_and_publishes_only_the_bound_store(store, factory_home, tmp_path):
+    import sqlite3
+
+    from cowork.factory.session_resume import ResumeConfirm, ResumeEdit, confirm_resume, preview_resume
+
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        card = write_note(store=store, agent=agent, text="Original workspace note")
+        await stop_now(client=client, agent=agent)
+    original = _page_file(factory_home, card.page_id)
+    second_home = tmp_path / "second-workspace"
+    second_home.mkdir()
+    second_database = second_home / "cowork.db"
+    with sqlite3.connect(factory_home.database) as source, sqlite3.connect(second_database) as destination:
+        source.backup(destination)
+    second_file = second_home / original.relative_to(factory_home.home)
+    second_file.parent.mkdir(parents=True)
+    second_file.write_text("Second workspace edit", encoding="utf-8")
+    scope = {"db_uri": f"sqlite:///{second_database}", "owner": OWNER, "session_id": agent.session_id}
+    preview = preview_resume(**scope)
+    assert (preview.agent.note.version, preview.agent.note.writer_kind, preview.agent.note.markdown) == (
+        2, "external", "Second workspace edit",
+    )
+    reviewed = confirm_resume(**scope, request=ResumeConfirm(revision=preview.revision, edits=[
+        ResumeEdit(session_id=agent.session_id, markdown="Reviewed second workspace"),
+    ]))
+    assert reviewed.agent.note.version == 3
+    assert second_file.read_text(encoding="utf-8") == "Reviewed second workspace"
+    first = preview_resume(db_uri=store.db_uri, owner=OWNER, session_id=agent.session_id)
+    assert (first.agent.note.version, first.agent.note.markdown) == (1, "Original workspace note")
+    assert original.read_text(encoding="utf-8") == "Original workspace note"
