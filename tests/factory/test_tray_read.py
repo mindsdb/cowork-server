@@ -47,9 +47,12 @@ def _page(*, scope) -> str:
     return page.page_id
 
 
-def _send_on(*, scope, page_id: str, notes: Sequence[str], quote: str = "q" * 230) -> str:
-    """Send one note for each text in ``notes``, the i-th on line 3 + i. Each
-    passage has an ``end_quote``, so its ``quote`` with its label stays within
+def _send_on(
+    *, scope, page_id: str, notes: Sequence[str], quote: str = "q" * 230, numbers: Sequence[int] | None = None,
+) -> str:
+    """Send one note for each text in ``notes``, the i-th on line 3 + i, with
+    the i-th of ``numbers`` as its tray number, or i + 1. Each passage has an
+    ``end_quote``, so its ``quote`` with its label stays within
     ``ANCHOR_QUOTE_PART``."""
     made = [
         tray.create_note(db_uri=scope.db_uri, owner_user_id=scope.user_id, create=TrayNoteCreate(
@@ -61,7 +64,13 @@ def _send_on(*, scope, page_id: str, notes: Sequence[str], quote: str = "q" * 23
     ]
     answer = tray.send_notes(db_uri=scope.db_uri, owner_user_id=scope.user_id, request=TraySendRequest(
         page_id=page_id,
-        notes=[TraySendNote(note_id=note.note_id, resolved_version=1, line=3 + index) for index, note in enumerate(made)],
+        notes=[
+            TraySendNote(
+                note_id=note.note_id, resolved_version=1, line=3 + index,
+                number=index + 1 if numbers is None else numbers[index],
+            )
+            for index, note in enumerate(made)
+        ],
     ))
     assert answer.delivered == "to_type"
     return answer.send_id
@@ -76,7 +85,7 @@ def _sent_note(*, page_id: str, index: int, note: str, quote: str) -> str:
     """The i-th note as the tool sends it, its quote without the hidden character."""
     return json.dumps({
         "page_id": page_id, "version": 1, "line": 3 + index, "quote": f"Quote {index} " + quote,
-        "end_quote": "the end", "prefix": "before ", "suffix": " after", "note": note,
+        "end_quote": "the end", "prefix": "before ", "suffix": " after", "note": note, "number": index + 1,
     }, ensure_ascii=False)
 
 
@@ -141,6 +150,18 @@ async def test_the_recipient_reads_every_note_in_parts_until_next_is_null(*, mcp
     }
     # The page's text reaches the agent without its hidden characters.
     assert all("\u202e" not in note["quote"] and note["quote"].startswith("Quote ") for note in notes)
+
+
+async def test_each_note_carries_its_number_in_the_tray_at_send(*, mcp_caller):
+    """The writer cites a passage by the number the user saw in the tray,
+    which the typed message names it by, not by its place in the send."""
+    scope, _, client = mcp_caller
+    token = _recipient_token(scope=scope)
+    send_id = _send_on(scope=scope, page_id=_page(scope=scope), notes=["The third.", "The fifth."], quote="q",
+                       numbers=[3, 5])
+    texts = await _every_part(client=client, token=token, send_id=send_id)
+    notes = [note for text in texts for note in json.loads(text)["notes"]]
+    assert [(note["note"], note["number"]) for note in notes] == [("The third.", 3), ("The fifth.", 5)]
 
 
 async def test_notes_outside_ascii_are_sent_as_themselves_and_counted_as_tokens(*, mcp_caller):
@@ -245,7 +266,7 @@ async def _read_one(*, scope, client, token, quote: str, end_quote: str, prefix:
                       suffix=suffix),
     ))
     answer = tray.send_notes(db_uri=scope.db_uri, owner_user_id=scope.user_id, request=TraySendRequest(
-        page_id=page_id, notes=[TraySendNote(note_id=made.note_id, resolved_version=1, line=3)],
+        page_id=page_id, notes=[TraySendNote(note_id=made.note_id, resolved_version=1, line=3, number=1)],
     ))
     (text,) = await _every_part(client=client, token=token, send_id=answer.send_id)
     (sent,) = json.loads(text)["notes"]
@@ -389,6 +410,6 @@ async def test_a_codex_engine_agent_reads_only_the_sends_addressed_to_it(*, mcp_
     ))
     with pytest.raises(tray.TrayError) as refused:
         tray.send_notes(db_uri=scope.db_uri, owner_user_id=scope.user_id, request=TraySendRequest(
-            page_id=own, notes=[TraySendNote(note_id=note.note_id, resolved_version=1, line=3)],
+            page_id=own, notes=[TraySendNote(note_id=note.note_id, resolved_version=1, line=3, number=1)],
         ))
     assert refused.value.code == "harness_not_supported"

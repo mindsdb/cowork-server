@@ -1,5 +1,6 @@
 """The window's Inbox writes: opening an entry, the agent pages in view, and Remind me later."""
 
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Annotated
 
@@ -14,11 +15,16 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.setup_threads import off_the_shared_threads
 from cowork.factory.start_routes import start_owner
 from cowork.factory.work_item_contracts import WorkItem
-from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, set_snooze
+from cowork.factory.work_items import WorkItemClosed, WorkItemNotFound, get_work_item_in_transaction, set_snooze
 from cowork.factory.write_path import write_transaction
 
 router = APIRouter(dependencies=[Depends(require(WindowProof))])
 Owner = Annotated[str, Depends(start_owner)]
+
+#: How far before now a reminder may be set, for a window clock a little behind the sidecar's; it comes back at once.
+SNOOZE_PAST_SKEW = timedelta(seconds=60)
+#: How far ahead a reminder may be set.
+SNOOZE_MAX_AHEAD = timedelta(days=365)
 
 
 class ReadRequest(BaseModel):
@@ -44,7 +50,8 @@ class SnoozeRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: When the work item comes back; None clears the reminder.
+    #: When the work item comes back, from ``SNOOZE_PAST_SKEW`` before now to ``SNOOZE_MAX_AHEAD`` after it; None
+    #: clears the reminder.
     until: AwareDatetime | None
 
 
@@ -74,6 +81,11 @@ async def report_pages_in_view(body: InViewReport, owner: Owner) -> Response:
 
 @router.put("/work-items/{work_item_id}/snooze", response_model=WorkItem)
 async def snooze_work_item(work_item_id: str, body: SnoozeRequest, owner: Owner) -> WorkItem:
+    """Set or clear the work item's reminder. A time outside the range answers 422 ``until_out_of_range``, and a
+    reminder on a done, dropped or combined work item answers 409 ``work_item_closed``; None always clears."""
+    now = datetime.now(UTC)
+    if body.until is not None and not now - SNOOZE_PAST_SKEW <= body.until <= now + SNOOZE_MAX_AHEAD:
+        raise HTTPException(status_code=422, detail="until_out_of_range")
     try:
         return await off_the_shared_threads(partial(
             set_snooze, db_uri=get_app_settings().database.uri, owner_user_id=owner, work_item_id=work_item_id,
@@ -81,3 +93,5 @@ async def snooze_work_item(work_item_id: str, body: SnoozeRequest, owner: Owner)
         ))
     except WorkItemNotFound:
         raise HTTPException(status_code=404, detail="work_item_not_found") from None
+    except WorkItemClosed:
+        raise HTTPException(status_code=409, detail="work_item_closed") from None

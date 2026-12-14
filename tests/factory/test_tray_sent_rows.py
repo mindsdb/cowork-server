@@ -13,12 +13,13 @@ from cowork.factory.contract import (
     FACTORY_TRAY_TAKE_BACK_PATH,
 )
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import LibraryTraySendRow
-from cowork.factory.write_path import dispose_engines_for, write_transaction
+from cowork.factory.session_end import end_session
+from cowork.factory.write_path import dispose_engines_for
 from tests.factory.tray_setup import (
     FIRST,
     MAIN,
     WINDOW,
+    WRITER,
     add_note,
     ready_writer,
     send,
@@ -92,8 +93,8 @@ def test_the_page_lists_original_anchors_in_send_order_with_their_send_time_loca
     send_id = answer["send_id"]
     _report(library_api=library_api, send_id=send_id, body=written())
     expected = [
-        {"note_id": note["note_id"], "anchor": note["anchor"], "resolved_version": 2, "line": 5}
-        for note in (second, first)
+        {"note_id": note["note_id"], "anchor": note["anchor"], "resolved_version": 2, "line": 5, "number": number}
+        for number, note in enumerate((second, first), start=1)
     ]
     listed, = sends(client=library_api, page_id=page, open=False)
     assert (listed["send_id"], listed["passages"]) == (send_id, expected)
@@ -235,14 +236,12 @@ def test_a_send_lost_after_cowork_typed_it_keeps_its_row_and_one_never_typed_lis
     written, so the writer may hold it. A send desktop main typed nothing of comes back without a row."""
     lost_note = add_note(client=library_api, page_id=page)
     lost = _typed(library_api=library_api, page_id=page, notes=[lost_note])
-    with write_transaction(db_uri=factory_home.db_uri) as session:
-        row = session.get(LibraryTraySendRow, lost)
-        row.updated_at = datetime.now(UTC) - timedelta(seconds=600)
-        session.add(row)
     untyped_note = add_note(client=library_api, page_id=page, note="Never typed.")
     untyped = send(client=library_api, page_id=page, notes=[untyped_note]).json()["send_id"]
     held = _report(library_api=library_api, send_id=untyped, body={"result": "queued", "reason": "not_delivered"})
     assert (held["state"], held["reason"]) == ("returned", "not_delivered")
+    # The writer's launch ends before any prompt read the typed send.
+    end_session(db_uri=factory_home.db_uri, session_id=WRITER)
 
     assert _sent_tab(library_api=library_api, page_id=page) == [(lost, "returned", "not_delivered", 1)]
     assert sorted(tray_notes(client=library_api, page_id=page)) == sorted(

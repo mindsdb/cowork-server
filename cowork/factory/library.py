@@ -7,7 +7,7 @@ import os
 import shutil
 import sqlite3
 import stat
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -209,13 +209,27 @@ def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: st
 _MAX_STORED_VERSION = 2**63 - 1
 
 
+def page_summary_lines(*, session: Session, page_ids: Collection[str]) -> dict[str, str]:
+    """Each page's summary line from its head version (``summary_line``), by page ID, in one read; a page that is
+    gone has no entry."""
+    rows = session.exec(
+        select(LibraryPageRow.page_id, LibraryPageRow.title, PageBlobRow.body)
+        .outerjoin(PageVersionRow, and_(
+            col(PageVersionRow.page_id) == col(LibraryPageRow.page_id),
+            col(PageVersionRow.version) == col(LibraryPageRow.head_version),
+        ))
+        .outerjoin(PageBlobRow, col(PageBlobRow.sha256) == col(PageVersionRow.sha256))
+        .where(col(LibraryPageRow.page_id).in_(page_ids))
+    ).all()
+    return {
+        page_id: summary_line(markdown=_markdown(body=body) if body is not None else "", title=title)
+        for page_id, title, body in rows
+    }
+
+
 def page_summary_line(*, session: Session, page_id: str) -> str | None:
     """The page's summary line from its head version (``summary_line``), or None when the page is gone."""
-    page = session.get(LibraryPageRow, page_id)
-    if page is None:
-        return None
-    body = _version_body(session=session, page_id=page.page_id, version=page.head_version)
-    return summary_line(markdown=_markdown(body=body) if body is not None else "", title=page.title)
+    return page_summary_lines(session=session, page_ids=[page_id]).get(page_id)
 
 
 def _is_version_number(*, version: int) -> bool:
@@ -957,7 +971,9 @@ def write_page(
                 concurrent_actor=concurrent_actor, actor_name=actor_name,
             ),
         ))
-        answer_sends_with_version(session=session, page=page, session_id=session_id, version=version)
+        answer_sends_with_version(
+            session=session, page=page, session_id=session_id, version=version, markdown=markdown,
+        )
         result = PageWriteResult(page_id=page.page_id, version=version, concurrent_with=concurrent_with)
     notifier_for(db_uri=db_uri).publish()
     if saved.moved:

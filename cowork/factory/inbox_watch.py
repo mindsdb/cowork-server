@@ -17,7 +17,7 @@ from cowork.factory import events
 from cowork.factory.event_stream import append_event
 from cowork.factory.inbox_new import release_due_reminders
 from cowork.factory.inbox_view import in_view
-from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -31,7 +31,8 @@ _PASS_SECONDS = 5
 
 
 def release_due_work_items(*, db_uri: str, now: datetime | None = None) -> list[str]:
-    """Bring back each work item whose reminder came due, marked New; an idle store takes one indexed read."""
+    """Bring back each work item whose reminder came due, marked New. A pass with nothing due takes one read and
+    no write; ``snoozed_until`` has no index, so the read scans the work items."""
     at = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as session:
         due = session.exec(select(FactoryWorkItemRow.id).where(
@@ -52,27 +53,33 @@ def idle_wait_source_id(*, session_id: str, state_since: str) -> str:
 
 
 def emit_idle_waits(*, db_uri: str, now: datetime | None = None) -> int:
-    """Emit ``waiting.user`` once for each agent without a wait hook that sat Idle for ``IDLE_WAIT``."""
+    """Emit ``waiting.user`` once for each agent without a wait hook that sat Idle for ``IDLE_WAIT``. A wait already
+    stored for the agent's Idle stretch is skipped in the read, so an agent that stays Idle costs no write."""
     at = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as session:
         rows = session.exec(select(FactorySessionRow).where(
             col(FactorySessionRow.projection)["harness"].as_string().in_(SIDECAR_WAIT_HARNESSES),
             col(FactorySessionRow.projection)["state"].as_string() == "idle",
         )).all()
-        waits = [
-            (row.user_id, row.project_id, row.session_id, row.projection) for row in rows
+        waits = {
+            idle_wait_source_id(session_id=row.session_id, state_since=since): row for row in rows
             if (since := row.projection.get("state_since")) is not None and datetime.fromisoformat(since) <= at - IDLE_WAIT
+        }
+        # The event stream's dedupe key: (source, session_id, source_event_id).
+        waited = set(session.exec(select(FactoryEventRow.source_event_id).where(
+            FactoryEventRow.source == "sidecar",
+            col(FactoryEventRow.session_id).in_([row.session_id for row in waits.values()]),
+            col(FactoryEventRow.source_event_id).in_(list(waits)),
+        )).all()) if waits else set()
+        new_waits = [
+            events.WaitingUser(
+                user_id=row.user_id, project_id=row.project_id, session_id=row.session_id,
+                harness=row.projection["harness"], work_item_id=row.projection.get("work_item_id"), source="sidecar",
+                source_event_id=source_id, data=events.WaitingUserData(marked_new=not in_view(session_id=row.session_id)),
+            )
+            for source_id, row in waits.items() if source_id not in waited
         ]
-    stored = 0
-    for user_id, project_id, session_id, projection in waits:
-        result = append_event(db_uri=db_uri, event=events.WaitingUser(
-            user_id=user_id, project_id=project_id, session_id=session_id, harness=projection["harness"],
-            work_item_id=projection.get("work_item_id"), source="sidecar",
-            source_event_id=idle_wait_source_id(session_id=session_id, state_since=projection["state_since"]),
-            data=events.WaitingUserData(marked_new=not in_view(session_id=session_id)),
-        ))
-        stored += result.stored
-    return stored
+    return sum(append_event(db_uri=db_uri, event=event).stored for event in new_waits)
 
 
 async def watch_inbox(*, db_uri: str) -> None:

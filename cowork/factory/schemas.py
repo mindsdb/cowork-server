@@ -12,7 +12,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt
 
 from cowork.factory.ask_records import Harness, OpenAsk
 from cowork.factory.go_records import GoPick
-from cowork.factory.inbox_new import INBOX_NEW_KINDS, UnreadEntry
+from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.measurement_contracts import Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
@@ -108,12 +108,11 @@ class FactoryVersion(BaseModel):
 
 #: The event kinds that order an Inbox entry without marking it New: the
 #: user's answer to an ask, the user's last action on the item, and the end of
-#: an agent's wait. The kinds that mark New are ``inbox_new.INBOX_NEW_KINDS``,
-#: and the rule decides which of their transitions mark; cowork's
+#: an agent's wait. The New rule (``inbox_new``) decides which events mark New,
+#: and its marks order the entry too; cowork's
 #: src/renderer/cowork/factory/inbox/inboxModel.ts orders the In progress and
 #: Idle groups by the ``changed_seq`` both give.
 INBOX_ORDER_ONLY_KINDS = frozenset({"ask.answered", "waiting.cleared"})
-INBOX_CHANGE_KINDS = INBOX_NEW_KINDS | INBOX_ORDER_ONLY_KINDS
 
 #: Fields whose changes update an Inbox entry. The pending reason also advances the
 #: generation used to distinguish a new Close prompt from one another window resolved.

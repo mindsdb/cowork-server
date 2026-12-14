@@ -41,6 +41,7 @@ from cowork.factory.contract import LaunchMode as LaunchMode
 from cowork.factory.contract import RelaunchIntent, StopHow
 from cowork.factory.library_contracts import PageActorKind, PageId, PageKind
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
+from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkKind
 
@@ -542,6 +543,17 @@ class TraySendChangedData(EventData):
     note_count: int = Field(ge=0)
 
 
+class SendRecordChangedData(EventData):
+    # A text send's record, its box, its state and its reason, written at
+    # each move of a record that exists: desktop main's writes (source
+    # ``window``), the sidecar's checks and joins, and the user's Resolve.
+    # The event's envelope names the session the text went to.
+    record_id: str
+    box: SendBox
+    state: SendRecordState
+    reason: SendRecordReason | None = None
+
+
 class MailSentData(EventData):
     mail_id: str
     #: The receiving session, or ``user`` for a message to the user.
@@ -938,6 +950,14 @@ class TraySendChanged(_Envelope):
     data: TraySendChangedData
 
 
+class SendRecordChanged(_Envelope):
+    """A text send's record moved. ``session_id`` names the session the text
+    went to."""
+
+    kind: Literal["send_record.changed"] = "send_record.changed"
+    data: SendRecordChangedData
+
+
 class MailSent(_Envelope):
     kind: Literal["mail.sent"] = "mail.sent"
     data: MailSentData
@@ -1095,6 +1115,7 @@ FactoryEvent = Annotated[
     | PermissionModeChanged
     | ReportWritten
     | TraySendChanged
+    | SendRecordChanged
     | MailSent
     | MailRead
     | MailWakeBlocked

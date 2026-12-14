@@ -179,7 +179,10 @@ def send(
     """Desktop main's send, with its screen read of ``screen_session``'s tab when ``screen_turn`` is given."""
     body = {
         "page_id": page_id, "to": "writer",
-        "notes": [{"note_id": note["note_id"], "resolved_version": version, "line": line} for note in notes],
+        "notes": [
+            {"note_id": note["note_id"], "resolved_version": version, "line": line, "number": number}
+            for number, note in enumerate(notes, start=1)
+        ],
     }
     if screen_turn is not None:
         body["screen"] = {"session_id": screen_session, "turn": screen_turn}

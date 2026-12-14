@@ -39,8 +39,8 @@ from cowork.coding.redaction import (
 )
 from cowork.factory.environment import factory_desktop_owner
 from cowork.factory.events import (
-    ENVELOPE_FIELDS, FactoryEvent, Stopped, ToolUsed, TurnEnded, TurnStarted, UsageRequest, WorkItemChanged,
-    WorkItemCreated,
+    ENVELOPE_FIELDS, FactoryEvent, MailSent, Stopped, ToolUsed, TurnEnded, TurnStarted, UsageRequest,
+    WorkItemChanged, WorkItemCreated,
 )
 from cowork.factory.inbox_new import mark_new
 from cowork.factory.input_contracts import MAX_INPUT_SPANS
@@ -227,6 +227,10 @@ def _project_records(session: Session, event: FactoryEvent, row: FactoryEventRow
         from cowork.factory.tray_joins import answer_sends_at_edit_step
 
         answer_sends_at_edit_step(session=session, step=event, row=row)
+    if isinstance(event, MailSent):
+        from cowork.factory.tray_joins import answer_sends_with_mail
+
+        answer_sends_with_mail(session=session, mail=event, row=row)
     if event.kind in {"session.ended", "interrupted"} or (event.kind == "session.launching" and event.source == "launcher"):
         from cowork.factory.tray_joins import return_undrainable_sends
 

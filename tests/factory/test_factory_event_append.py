@@ -358,6 +358,9 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.TraySendChanged(**SESSION, source="sidecar", data=ev.TraySendChangedData(
         send_id="snd_1", page_id="page-1", state="read", note_count=1,
     )),
+    ev.SendRecordChanged(**SESSION, source="sidecar", data=ev.SendRecordChangedData(
+        record_id="rec_1", box="chat_view", state="needs_attention", reason="typed_not_sent",
+    )),
     ev.LibraryWatcherStopped(user_id="user-1", project_id="proj-1", data=ev.LibraryWatcherStoppedData(
         project_id="proj-1", entries=10_001, largest_folder="findings")),
     ev.MailSent(**SESSION, source="mcp", data=ev.MailSentData(mail_id="mail_1", to_session_id="s-2")),

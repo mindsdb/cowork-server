@@ -36,6 +36,7 @@ from cowork.factory.work_item_contracts import (
     WorkItemRepository,
     WorkItemState,
     WorkItemSummary,
+    WorkKind,
     canonical_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
@@ -74,6 +75,10 @@ class SessionAlreadyJoined(ValueError):
 
 class WorkItemAlreadyStarted(ValueError):
     """A different session already started this work item."""
+
+
+class WorkItemClosed(ValueError):
+    """The work item is done, dropped or combined, so it takes no reminder."""
 
 
 def _owned_row(*, session: Session, owner_user_id: str, work_item_id: str) -> FactoryWorkItemRow:
@@ -144,7 +149,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         prompts[work_item_id].append(SavedPrompt(text=prompt.text, session_id=session_id, saved_at=prompt.saved_at))
     return [
         WorkItem.model_validate({
-            **row.model_dump(exclude={"first_session_id", "first_launch_id", "work_kind_fixed", "line_key",
+            **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
             "outcome": outcomes.get(row.id, ("open", None))[0],
             "finished_at": outcomes.get(row.id, ("open", None))[1],
@@ -354,13 +359,16 @@ def _change_in_transaction(*, session: Session, owner_user_id: str, work_item_id
 
 def _snooze(until: datetime | None) -> Apply:
     def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if until is not None and row.state in CLOSED_WORK_ITEM_STATES:
+            raise WorkItemClosed
         row.snoozed_until = until
 
     return apply
 
 
 def set_snooze(*, db_uri: str, owner_user_id: str, work_item_id: str, until: datetime | None) -> WorkItem:
-    """Remind the user about the work item at ``until``, or clear the reminder with None."""
+    """Remind the user about the work item at ``until``, or clear the reminder with None. A closed work item takes
+    no reminder (``WorkItemClosed``), and None always clears."""
     return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_snooze(until))
 
 
@@ -381,6 +389,16 @@ def report_agent_step(*, session: Session, item: WorkItem, agent_step: str) -> W
     return _change_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=apply)
 
 
+def set_agent_kind_pick(*, session: Session, item: WorkItem, work_kind: WorkKind) -> WorkItem:
+    """Set an agent's pick of the kind on a work item that has none, in the caller's write. The pick stays open to
+    the user's Change until the agent after Start work starts, and a kind already there stays."""
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if row.work_kind is None:
+            row.work_kind = work_kind
+
+    return _change_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=apply)
+
+
 def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: str) -> WorkItem:
     """Record the part's branch after every selected repository has its checkout."""
     def apply(db: Session, row: FactoryWorkItemRow) -> None:
@@ -391,10 +409,20 @@ def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: 
 
 def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch: WorkItemPatch) -> WorkItem:
     def apply(session: Session, row: FactoryWorkItemRow) -> None:
-        if "work_kind" in patch.model_fields_set and row.work_kind_fixed and row.work_kind != patch.work_kind:
+        kind_changed = "work_kind" in patch.model_fields_set and row.work_kind != patch.work_kind
+        draft = row.state == "draft" or _reopens_as_draft(row)
+        if kind_changed and (row.work_kind_fixed or (row.state in CLOSED_WORK_ITEM_STATES and not draft)
+                             or (not draft and patch.work_kind == "pr_review")):
+            # Close withdrew a started work item's waiting cards, so none could take a new kind, and PR review's
+            # flow has no Start work, so a started work item can't become one.
             raise WorkKindFixed
         if "work_kind" in patch.model_fields_set and patch.work_kind == PR_FIX and row.work_kind != PR_FIX:
             raise PrFixNeedsStart
+        if kind_changed and not draft:
+            # The user's Change is their own pick, so it is fixed at once, as one from the Start box is at the
+            # first start. A Draft's kind is fixed by that start, and a pick of the kind already there changes
+            # nothing.
+            row.work_kind_fixed = True
         if "repositories" in patch.model_fields_set:
             repositories = resolve_work_item_repositories(
                 session=session, project_id=row.project_id, selection=patch.repositories,
@@ -422,8 +450,22 @@ def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch
                         reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
         for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories"}).items():
             setattr(row, field, value)
+        if kind_changed and not draft:
+            from cowork.factory.handoffs import reopen_handoffs_for_kind
+
+            # A Draft's first start reopens on the kind in ``_changed``. A started work item's waiting asks reopen
+            # here for the new kind: a first start whose go hasn't launched, and each hand-off to a next agent.
+            item = _read(session=session, row=row)
+            reopen_for_kind(session=session, item=item)
+            reopen_handoffs_for_kind(session=session, item=item)
 
     return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+
+
+def _reopens_as_draft(row: FactoryWorkItemRow) -> bool:
+    """Whether ``row`` is a dropped Draft, which Reopen returns to a Draft (``work_item_lifecycle._commit``). It takes
+    a kind as a Draft does: Reopen restores its first start, whose go moves it to the kind the work item has then."""
+    return row.state == "dropped" and (row.dropped_from or ("in_progress" if row.first_launch_id else "draft")) == "draft"
 
 
 def _selected(repository: WorkItemRepository) -> tuple[str, str, str]:
@@ -607,6 +649,9 @@ def launch_work_item_in_transaction(
             if advance:
                 row.flow_step = flow_step
                 row.agent_step = None
+                if row.work_kind is not None and flow_step != "start_work":
+                    # The agent after Start work starts on the kind, so an agent's pick is fixed from here.
+                    row.work_kind_fixed = True
 
     return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
 
@@ -621,7 +666,7 @@ def restore_failed_handoff(*, session: Session, owner: str, item_id: str, launch
         return
 
     def restore(db: Session, row: FactoryWorkItemRow) -> None:
-        for field in ("flow_step", "agent_step", "mode"):
+        for field in ("flow_step", "agent_step", "mode", "work_kind_fixed"):
             if field in change.data:
                 setattr(row, field, change.data[field]["old"])
 
