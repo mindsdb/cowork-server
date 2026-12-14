@@ -1324,3 +1324,75 @@ def test_a_failed_remote_turn_reports_its_classified_failure_to_the_control_plan
     assert payload["message"] == "This model needs credits. Add credits or choose another model."
     assert payload["detail"] == engine.events_error_message
     assert payload["model"] == "fake-model"
+
+
+def _turn(run: TaskRun, name: str, *, drop_web_search: bool = False, command: str = "") -> RuntimeCommand:
+    return RuntimeCommand(
+        id=f"command-{name}",
+        run_id=run.id,
+        epoch=run.epoch,
+        kind="start",
+        payload={"prompt": name, "command": command},
+        drop_web_search=drop_web_search,
+    )
+
+
+def _run_turns(tmp_path: Path, web_search: bool, turns: list[tuple[str, bool, str]]) -> tuple[FakeEngine, FakeRuntimeClient]:
+    lease, _ = _remote_lease(tmp_path, "zdr")
+    lease.execution.web_search = web_search
+    first, *rest = [_turn(lease.run, name, drop_web_search=drop, command=command) for name, drop, command in turns]
+    client = FakeRuntimeClient(lease, first)
+    # Claimed together; the worker runs them in order and queues the release after them.
+    client._commands.extend(rest)
+    engine = FakeEngine()
+    registry = CodingEngineRegistry()
+    registry.register(engine)
+    assert CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+    return engine, client
+
+
+def test_a_turn_after_zdr_came_on_reopens_the_agent_without_web_search_on_its_thread(tmp_path: Path) -> None:
+    engine, client = _run_turns(tmp_path, True, [("first", False, ""), ("second", True, ""), ("third", True, "")])
+
+    assert engine.prompts == ["first", "second", "third"]
+    # One reopen, resuming the same thread; the later turn doesn't restart again.
+    assert [config.web_search for config in engine.configs] == [True, False]
+    assert engine.existing_ids == [None, "engine-session-1"]
+    assert client.acknowledged == ["command-first", "command-second", "command-third", "command-release"]
+
+
+def test_a_run_without_web_search_keeps_its_agent_when_zdr_comes_on(tmp_path: Path) -> None:
+    engine, _ = _run_turns(tmp_path, False, [("first", False, ""), ("second", True, "")])
+
+    assert [config.web_search for config in engine.configs] == [False]
+
+
+def test_the_turn_after_a_compaction_keeps_the_agent_and_the_next_one_drops_web_search(tmp_path: Path) -> None:
+    engine, _ = _run_turns(tmp_path, True, [("compact", False, "compact"), ("second", True, ""), ("third", True, "")])
+
+    assert engine.compactions == 1
+    assert [config.web_search for config in engine.configs] == [True, False]
+
+
+def test_a_reopen_whose_thread_cannot_resume_starts_a_fresh_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    open_session = FakeEngine.open_session
+
+    def failing_resume(self, *, existing_session_id, **kwargs):
+        if existing_session_id:
+            self.existing_ids.append(existing_session_id)
+            raise RuntimeError("no rollout found for thread")
+        return open_session(self, existing_session_id=existing_session_id, **kwargs)
+
+    monkeypatch.setattr(FakeEngine, "open_session", failing_resume)
+    engine, _ = _run_turns(tmp_path, True, [("first", False, ""), ("second", True, "")])
+
+    assert engine.existing_ids == [None, "engine-session-1", None]
+    assert [config.web_search for config in engine.configs] == [True, False]
+    assert engine.prompts == ["first", "second"]
+
+
+def test_runtime_commands_parse_across_worker_and_control_plane_versions() -> None:
+    # An older control plane sends no flag; an older worker ignores fields it doesn't know.
+    base = {"id": "command-start", "run_id": "run", "epoch": 1, "kind": "start"}
+    assert RuntimeCommand.model_validate(base).drop_web_search is False
+    assert RuntimeCommand.model_validate({**base, "a_later_field": True}).id == "command-start"

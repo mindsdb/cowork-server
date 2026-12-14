@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,8 @@ class CodeOnlyRuntime:
         self._pending_lock = threading.Lock()
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._approval_timeout_seconds = max(0, approval_timeout_seconds)
+        # A /compact runs in the background, so the next turn keeps the agent open.
+        self._compacting = False
 
     def run_once(self, wait_seconds: float = 0) -> bool:
         self.client.heartbeat()
@@ -176,47 +179,52 @@ class CodeOnlyRuntime:
                 capabilities=lease.connector_capabilities,
             ),
         )
-        session = engine.open_session(
-            cowork_root=str(self.root / "coding"),
-            workspace=prepared.primary.workspace_path,
-            config=EngineSessionConfig(
-                model=lease.execution.model,
-                permission_mode=lease.execution.permission_mode,
-                reasoning_effort=lease.execution.reasoning_effort,
-                service_tier=lease.execution.service_tier,
-                personality=lease.execution.personality,
-                network_access=lease.execution.network_access,
-                web_search=lease.execution.web_search,
-                additional_dirs=tuple(item.workspace_path for item in prepared.workspaces[1:]),
-                worker_storage_root=str(self.root),
-                managed_workspaces=tuple(item.workspace_path for item in prepared.workspaces),
-                backing_repositories=tuple(item.repository_root for item in prepared.workspaces if item.repository_root),
-                developer_instructions="\n\n".join(
-                    item for item in (lease.execution.developer_instructions, setup_note) if item
-                ),
-                session_id=lease.task.id,
+        def open_engine(web_search: bool, existing_session_id: str | None) -> EngineSession:
+            return engine.open_session(
                 cowork_root=str(self.root / "coding"),
-                environment=tuple({
-                    **lease.execution.environment,
-                    **{name: str(value) for name, value in prepared.ports.items()},
-                }.items()),
-                workspace_label=lease.project.name,
-                inference_base_url=self.client.inference_endpoint(lease),
-                inference_api_key=lease.agent_token,
-                mcp_servers=(EngineMcpServer(
-                    name="mindshub_code",
-                    command=sys.executable,
-                    args=("-m", "cowork.coding.remote_integration_mcp", str(connector_config_path)),
-                ),),
-            ),
-            credentials=EngineCredentials(
-                minds_url=self.client.inference_endpoint(lease),
-                minds_api_key=lease.agent_token,
-            ),
-            existing_session_id=None,
-            approval_handler=lambda method, params: self._approval(lease, method, params),
-        )
+                workspace=prepared.primary.workspace_path,
+                config=EngineSessionConfig(
+                    model=lease.execution.model,
+                    permission_mode=lease.execution.permission_mode,
+                    reasoning_effort=lease.execution.reasoning_effort,
+                    service_tier=lease.execution.service_tier,
+                    personality=lease.execution.personality,
+                    network_access=lease.execution.network_access,
+                    web_search=web_search,
+                    additional_dirs=tuple(item.workspace_path for item in prepared.workspaces[1:]),
+                    worker_storage_root=str(self.root),
+                    managed_workspaces=tuple(item.workspace_path for item in prepared.workspaces),
+                    backing_repositories=tuple(item.repository_root for item in prepared.workspaces if item.repository_root),
+                    developer_instructions="\n\n".join(
+                        item for item in (lease.execution.developer_instructions, setup_note) if item
+                    ),
+                    session_id=lease.task.id,
+                    cowork_root=str(self.root / "coding"),
+                    environment=tuple({
+                        **lease.execution.environment,
+                        **{name: str(value) for name, value in prepared.ports.items()},
+                    }.items()),
+                    workspace_label=lease.project.name,
+                    inference_base_url=self.client.inference_endpoint(lease),
+                    inference_api_key=lease.agent_token,
+                    mcp_servers=(EngineMcpServer(
+                        name="mindshub_code",
+                        command=sys.executable,
+                        args=("-m", "cowork.coding.remote_integration_mcp", str(connector_config_path)),
+                    ),),
+                ),
+                credentials=EngineCredentials(
+                    minds_url=self.client.inference_endpoint(lease),
+                    minds_api_key=lease.agent_token,
+                ),
+                existing_session_id=existing_session_id,
+                approval_handler=lambda method, params: self._approval(lease, method, params),
+            )
+
+        web_search = lease.execution.web_search
+        session = open_engine(web_search, None)
         operations = RuntimeWorkspaceOperations(lease, self.workspaces, prepared, session)
+        self._compacting = False
         try:
             while True:
                 start = self._wait_for_start(lease, operations)
@@ -229,10 +237,32 @@ class CodeOnlyRuntime:
                     # worker reject its own acknowledgement and exit.
                     self.client.event(lease, "status", {"status": "completed", "detail": "Workspace released"})
                     return
+                # The turn right after a compaction keeps the agent, so a restart can't cut the compaction short.
+                after_compaction, self._compacting = self._compacting, False
+                if start.drop_web_search and web_search and not after_compaction and not operations.has_running_terminal():
+                    session = self._reopen_without_web_search(session, open_engine)
+                    operations.engine = session
+                    web_search = False
                 self._run_turn(lease, session, operations, start)
         finally:
             session.close()
             connector_config_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _reopen_without_web_search(
+        session: EngineSession,
+        open_engine: Callable[[bool, str | None], EngineSession],
+    ) -> EngineSession:
+        """ZDR came on mid-run: reopen the agent without web search on the same thread."""
+        thread_id = session.session_id
+        session.close()
+        try:
+            return open_engine(False, thread_id)
+        except Exception:
+            if not thread_id:
+                raise
+            # A thread with no turn yet has no history to resume; start a fresh one.
+            return open_engine(False, None)
 
     def _run_setup(self, lease: RuntimeLease, prepared: PreparedProjectWorkspace) -> str:
         assert lease.project is not None
@@ -372,6 +402,7 @@ class CodeOnlyRuntime:
     ) -> bool:
         if command == "compact":
             session.compact()
+            self._compacting = True
             self._emit_session_event(
                 lease,
                 "Compaction started",
