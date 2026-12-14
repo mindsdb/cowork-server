@@ -278,13 +278,19 @@ class ChannelBindingService:
         return conversation is None or self._conversation_readable(conversation)
 
     def _require_writable(self, binding: ChannelBinding, *, org_admin: bool) -> None:
-        # Every org member can see an unpinned binding, but only its creator or
-        # an org admin may change it. Rows with no recorded creator (made by
-        # the channel runtime, or before creators were stamped) are admin-only.
-        # Pinned bindings are already gated by their conversation's visibility.
+        # Every org member can see a binding that is unpinned or pinned to an
+        # ownerless conversation (the runtime pins one on the first message),
+        # but only its creator or an org admin may change it. Rows with no
+        # recorded creator (made by the runtime, or before creators were
+        # stamped) are admin-only. A binding pinned to an owned conversation is
+        # already limited to that conversation's owner by _binding_readable.
         scope = self.session.scope
-        if not scope.org_mode or binding.anton_conversation_id is not None or org_admin:
+        if not scope.org_mode or org_admin:
             return
+        if binding.anton_conversation_id is not None:
+            conversation = self.session.get(Conversation, binding.anton_conversation_id)
+            if conversation is not None and conversation.created_by is not None:
+                return
         if binding.created_by is None or binding.created_by != scope.user_id:
             raise BindingForbiddenError("only the binding's creator or an org admin can change it")
 

@@ -1,9 +1,11 @@
 """Who may change or remove a channel binding, through the real routes.
 
-In org mode every member can see an unpinned binding, but only the member who
-created it or an org admin may PATCH or DELETE it. A binding with no recorded
-creator is admin-only. Pinned bindings keep their conversation-visibility rule,
-and local mode is unaffected.
+In org mode every member can see a binding that is unpinned or pinned to an
+ownerless conversation (the runtime pins one on the first message), but only
+the member who created it or an org admin may PATCH or DELETE it. A binding
+with no recorded creator is admin-only. A binding pinned to an owned
+conversation keeps that conversation's visibility rule, and local mode is
+unaffected.
 """
 from __future__ import annotations
 
@@ -13,9 +15,12 @@ from uuid import UUID, uuid4
 import pytest
 from sqlmodel import select
 
+from cowork.channels.plugins.discord import DiscordBridge
+from cowork.channels.runtime import AntonChannelRuntime, LiveAdapterRegistry
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import ScopedSession, scope_for_org
 from cowork.db.session import get_open_session
-from cowork.models.channel import ChannelBinding
+from cowork.models.channel import ChannelBinding, ChannelSession
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 
@@ -105,6 +110,9 @@ def _conversation(tmp_path, created_by: str | None) -> UUID:
 def _drop(binding_id: UUID) -> None:
     session = get_open_session()
     try:
+        for sess in session.exec(select(ChannelSession).where(ChannelSession.binding_id == binding_id)).all():
+            session.delete(sess)
+        session.flush()
         row = session.get(ChannelBinding, binding_id)
         if row is not None:
             session.delete(row)
@@ -200,7 +208,116 @@ def test_binding_with_no_creator_is_admin_only(client):
         _drop(binding_id)
 
 
-# --- pinned bindings keep the conversation-visibility rule ------------------
+# --- pinned by the runtime's first message to an ownerless conversation -----
+
+def _project(tmp_path) -> UUID:
+    session = get_open_session()
+    try:
+        project = Project(name=f"p-{uuid4().hex[:8]}", path=str(tmp_path), org_id=ORG)
+        session.add(project)
+        session.commit()
+        return project.id
+    finally:
+        session.close()
+
+
+def _serve_first_message(project_id: UUID, group_id: str, binding_id: UUID | None = None) -> UUID:
+    """The runtime's first-message bookkeeping under its org scope (no user):
+    creates the binding when none is given, and pins an ownerless conversation."""
+    runtime = AntonChannelRuntime(LiveAdapterRegistry(), default_project_id=project_id)
+    message = DiscordBridge({})._normalize_message(
+        {"id": f"m-{group_id}", "channel_id": group_id, "content": "hello", "author": {"id": "42"}}
+    )
+    session = get_open_session()
+    try:
+        scoped = ScopedSession(session, scope_for_org(ORG))
+        if binding_id is None:
+            binding = runtime._resolve_or_create_binding(scoped, "discord", message)
+        else:
+            binding = scoped.get(ChannelBinding, binding_id)
+        conversation = runtime._ensure_conversation(scoped, binding, shared=bool(message.message.is_group))
+        runtime._touch_channel_session(scoped, binding, conversation, message)
+        assert binding.anton_conversation_id == conversation.id and conversation.created_by is None
+        return binding.id
+    finally:
+        session.close()
+
+
+def _create_in_project(client, headers, project_id: UUID, group_id: str) -> UUID:
+    res = client.post(
+        BINDINGS, headers=headers,
+        json={"channel_type": "discord", "external_group_id": group_id,
+              "anton_project_id": str(project_id), "display_name": "before"},
+    )
+    assert res.status_code == 201, res.text
+    return UUID(res.json()["id"])
+
+
+def test_after_first_message_another_member_cannot_patch_or_delete(client, tmp_path):
+    project_id = _project(tmp_path)
+    group_id = f"g-{uuid4().hex[:8]}"
+    binding_id = _create_in_project(client, AS_CREATOR, project_id, group_id)
+    _serve_first_message(project_id, group_id, binding_id)
+    try:
+        res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_MEMBER, json={"display_name": "hijacked"})
+        assert res.status_code == 403, res.text
+        assert client.delete(f"{BINDINGS}/{binding_id}", headers=AS_MEMBER).status_code == 403
+        row = _row(binding_id)
+        assert row is not None and row.display_name == "before" and row.anton_conversation_id is not None
+    finally:
+        _drop(binding_id)
+
+
+def test_after_first_message_creator_can_patch_and_delete(client, tmp_path):
+    project_id = _project(tmp_path)
+    group_id = f"g-{uuid4().hex[:8]}"
+    binding_id = _create_in_project(client, AS_CREATOR, project_id, group_id)
+    _serve_first_message(project_id, group_id, binding_id)
+    try:
+        res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_CREATOR, json={"display_name": "after"})
+        assert res.status_code == 200, res.text
+        assert _row(binding_id).display_name == "after"
+        assert client.delete(f"{BINDINGS}/{binding_id}", headers=AS_CREATOR).status_code == 204
+        assert _row(binding_id) is None
+    finally:
+        _drop(binding_id)
+
+
+def test_after_first_message_org_admin_can_patch_and_delete(client, tmp_path):
+    project_id = _project(tmp_path)
+    group_id = f"g-{uuid4().hex[:8]}"
+    binding_id = _create_in_project(client, AS_CREATOR, project_id, group_id)
+    _serve_first_message(project_id, group_id, binding_id)
+    try:
+        res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_ADMIN, json={"display_name": "after"})
+        assert res.status_code == 200, res.text
+        assert client.delete(f"{BINDINGS}/{binding_id}", headers=AS_ADMIN).status_code == 204
+        assert _row(binding_id) is None
+    finally:
+        _drop(binding_id)
+
+
+def test_runtime_created_binding_is_admin_only_after_its_first_message(client, tmp_path):
+    project_id = _project(tmp_path)
+    binding_id = _serve_first_message(project_id, f"g-{uuid4().hex[:8]}")
+    try:
+        assert _row(binding_id).created_by is None
+        for headers in (AS_CREATOR, AS_MEMBER):
+            assert client.patch(
+                f"{BINDINGS}/{binding_id}", headers=headers, json={"display_name": "after"}
+            ).status_code == 403
+            assert client.delete(f"{BINDINGS}/{binding_id}", headers=headers).status_code == 403
+        assert _row(binding_id).display_name is None
+
+        res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_ADMIN, json={"display_name": "after"})
+        assert res.status_code == 200, res.text
+        assert client.delete(f"{BINDINGS}/{binding_id}", headers=AS_ADMIN).status_code == 204
+        assert _row(binding_id) is None
+    finally:
+        _drop(binding_id)
+
+
+# --- pinned to an owned conversation keeps the conversation-visibility rule -
 
 def test_pinned_to_a_private_conversation_stays_hidden_from_other_members(client, tmp_path):
     conversation_id = _conversation(tmp_path, created_by=CREATOR)
