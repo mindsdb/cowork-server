@@ -34,6 +34,27 @@ def extra_skill_roots(configured: Sequence[str] | None) -> list[Path]:
     return roots
 
 
+#: The prefix of a Windows verbatim path, which Rust's ``std::fs::canonicalize`` returns and ``ntpath.realpath``
+#: keeps when its input has one, and the form it takes for a network share.
+_VERBATIM = "\\\\?\\"
+_VERBATIM_UNC = "\\\\?\\UNC\\"
+
+
+def without_verbatim_prefix(*, path: str) -> str:
+    r"""``path`` without a Windows verbatim prefix, so a path Codex reports compares equal to the same path as Python
+    resolves it: ``\\?\C:\x`` is ``C:\x``, and ``\\?\UNC\server\share\x`` is ``\\server\share\x``. Any other path is
+    returned as it is."""
+    if path.startswith(_VERBATIM_UNC):
+        return "\\\\" + path[len(_VERBATIM_UNC):]
+    if path.startswith(_VERBATIM):
+        return path[len(_VERBATIM):]
+    return path
+
+
+def _plain(*, path: Path) -> Path:
+    return Path(without_verbatim_prefix(path=str(path)))
+
+
 def _skill_controls(config: dict) -> list[dict]:
     skills = config.get("skills", {})
     entries = skills.get("config", []) if isinstance(skills, dict) else None
@@ -50,9 +71,18 @@ def _skill_controls(config: dict) -> list[dict]:
 class NativeSkillPolicy:
     """Apply live exclusions to the task's config and keep its native rollout path stable."""
 
-    def __init__(self, home: Path, profile: Path, workspace: Path, allowed: frozenset[Path]) -> None:
+    def __init__(
+        self, home: Path, profile: Path, workspace: Path, allowed: frozenset[Path], *,
+        bundled_names: frozenset[str] = frozenset(),
+    ) -> None:
         self.workspace = workspace
-        self.allowed = allowed
+        self.allowed = frozenset(_plain(path=path) for path in allowed)
+        #: A Factory task's bundled skill folders. Codex discovers a ``SKILL.md`` nested inside one, which travels
+        #: with the winner's folder but is no skill of the bundle's, so it is hidden.
+        self.bundled_folders = frozenset(path.parent for path in self.allowed)
+        #: A Factory task's bundled skill names. Codex keeps two skills of one name side by side, so any other
+        #: skill it finds under one of these names, as in the user's own Codex skills folder, is hidden.
+        self.bundled_names = frozenset(name.casefold() for name in bundled_names)
         self.source_config = home / "config.toml"
         self.hidden: frozenset[Path] = frozenset()
         self._lock = threading.Lock()
@@ -111,10 +141,14 @@ class NativeSkillPolicy:
         except FileNotFoundError:
             return b""
 
-    def _hidden(self, path: Path) -> bool:
+    def _hidden(self, *, path: Path, name: str) -> bool:
         try:
-            document = path.resolve(strict=True)
-            return document not in self.allowed and factory_document(document)
+            document = _plain(path=_plain(path=path).resolve(strict=True))
+            if document in self.allowed:
+                return False
+            if any(document.is_relative_to(folder) for folder in self.bundled_folders):
+                return True
+            return name.casefold() in self.bundled_names or factory_document(document)
         except (OSError, RuntimeError, UnicodeError):
             # Native discovery just observed this file. Keep it out of a
             # turn until it can be classified, including a concurrent save.
@@ -135,8 +169,8 @@ class NativeSkillPolicy:
                 original = self._controls
             params = {"cwds": [str(self.workspace)], "forceReload": True}
             result = client.request("skills/list", params, response_model=SkillsListResponse)
-            paths = {Path(skill.path.root) for group in result.data for skill in group.skills}
-            hidden = frozenset(path for path in paths if self._hidden(path))
+            found = {(Path(skill.path.root), skill.name) for group in result.data for skill in group.skills}
+            hidden = frozenset(path for path, name in found if self._hidden(path=path, name=name))
             if hidden == self.hidden and original == self._controls and not self._retry:
                 return result
             # Restoring an unmarked skill must keep the operator's own disabled entry.

@@ -7,6 +7,12 @@ from pydantic import BaseModel, Field, model_validator
 
 from cowork.coding.contracts import ResolvedSkill, utc_now
 
+#: The skill library's folder under a Code store's root (``SkillLibraryService.root``), which holds the sources'
+#: catalog (``SkillSourceStore``), their clones and the session snapshots.
+SKILL_LIBRARY_FOLDER = "skill-library"
+#: A Code store's session snapshots, under its skill library's folder (``SkillRuntimeResolver.snapshots``).
+SNAPSHOTS_FOLDER = "snapshots"
+
 
 class ProjectSkillSource(BaseModel):
     source_id: str = Field(min_length=1, max_length=120)

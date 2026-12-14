@@ -263,7 +263,7 @@ async def prepare(body: PrepareRequest, db_uri: RegistrationStore) -> PreparedFo
         ))
     except AntonTooOld as refusal:
         await _reopen_refused_anton_go(body=body, owner=owner, db_uri=db_uri, reason="anton_too_old")
-        return JSONResponse(status_code=refusal.status_code, content={"detail": refusal.detail}, headers=refusal.headers())
+        return JSONResponse(status_code=refusal.status_code, content={"detail": refusal.detail}, headers=refusal.headers)
     except WorkItemNotFound:
         return _missing("work_item_not_found")
     except SessionNotFound:

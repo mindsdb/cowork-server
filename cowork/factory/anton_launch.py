@@ -94,15 +94,12 @@ class AntonPortRefused(GoRefused):
 
 class AntonTooOld(GoRefused):
     def __init__(self, *, problem: AntonProblem, installed: str | None):
-        super().__init__(status_code=409, detail="anton_too_old")
+        headers = {ANTON_REQUIRED_HEADER: ANTON_REQUIRED_VERSION, ANTON_PROBLEM_HEADER: problem}
+        if installed is not None:
+            headers[ANTON_INSTALLED_HEADER] = installed
+        super().__init__(status_code=409, detail="anton_too_old", headers=headers)
         self.problem = problem
         self.installed = installed
-
-    def headers(self) -> dict[str, str]:
-        headers = {ANTON_REQUIRED_HEADER: ANTON_REQUIRED_VERSION, ANTON_PROBLEM_HEADER: self.problem}
-        if self.installed is not None:
-            headers[ANTON_INSTALLED_HEADER] = self.installed
-        return headers
 
 
 def anton_package_version() -> str:

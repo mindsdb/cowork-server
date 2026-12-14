@@ -563,7 +563,7 @@ def test_the_version_refusal_names_what_keeps_anton_from_factory(monkeypatch, in
     with pytest.raises(AntonTooOld) as refused:
         anton_launch.installed_anton_version()
     assert (refused.value.problem, refused.value.installed) == (problem, installed)
-    headers = refused.value.headers()
+    headers = refused.value.headers
     assert headers[anton_launch.ANTON_REQUIRED_HEADER] == anton_launch.ANTON_REQUIRED_VERSION
     assert headers[anton_launch.ANTON_PROBLEM_HEADER] == problem
     assert headers.get(anton_launch.ANTON_INSTALLED_HEADER) == installed
