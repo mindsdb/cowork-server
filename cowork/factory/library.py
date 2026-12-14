@@ -2097,6 +2097,8 @@ def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str, keep_file:
     )
     from cowork.factory.library_watcher import refresh_watch_targets
 
+    # The key, a path leaf, selects the rows each write reads (``page_key``).
+    page_id = page_key(page_id)
     marked = None
     try:
         with write_transaction(db_uri=db_uri) as session:
