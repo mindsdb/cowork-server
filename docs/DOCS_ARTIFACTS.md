@@ -8,6 +8,7 @@ The modules depend in one direction, each on those above it:
 
 | Module | What it holds |
 | --- | --- |
+| `theme` | A doc's appearance theme: its values, the one validator and its colour scheme |
 | `model` | The doc shape, validation and limits |
 | `markdown` | The Markdown dialect the agent writes, both ways |
 | `ops` | The atomic edit operations |
