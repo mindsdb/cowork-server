@@ -74,7 +74,9 @@ class ToolHook(HookInput):
 class PermissionRequest(ToolHook):
     tool_use_id: str | None = None
     hook_event_name: Literal["PermissionRequest"]
-    permission_suggestions: list[dict[str, JsonValue]] = Field(default_factory=list)
+    #: Absent for AskUserQuestion, ExitPlanMode and an ask plan mode forced, and empty for an MCP tool whose
+    #: server marks it ``requiresUserInteraction`` (Claude Code 2.1.337).
+    permission_suggestions: list[dict[str, JsonValue]] | None = None
 
 
 class PostToolUse(ToolHook):

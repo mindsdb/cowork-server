@@ -11,7 +11,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionChanges, PermissionWait
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, PermissionChanges
 from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
@@ -340,7 +340,7 @@ def store_hook(hook: ReceivedHook) -> bool:
 
 def store_hook_with_permissions(
     hook: ReceivedHook, *, permissions: ClaudePermissions | None = None,
-) -> tuple[bool, PermissionWait | None]:
+) -> tuple[bool, HookWait | None]:
     """Commit the observation, its receipt and its asks together, then wake live waiters."""
     scope = hook.capability.scope
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
@@ -468,12 +468,15 @@ def _store_in_transaction(
         if matched is not None:
             turn_index = matched
         current = not stale_turn
-    if (current and tab is not None and payload.agent_id is None and payload.permission_mode is not None
-            and tab.permission_mode != payload.permission_mode):
-        from cowork.factory.mail_wake import notify_mail_permission_change
+    if current and tab is not None and payload.agent_id is None and payload.permission_mode is not None:
+        # Claude Code 2.1.337's SessionStart carries no mode, so the first hook that reports one says how it started,
+        # also when the tab already holds that mode.
+        tab.start_permission_mode = tab.start_permission_mode or payload.permission_mode
+        if tab.permission_mode != payload.permission_mode:
+            from cowork.factory.mail_wake import notify_mail_permission_change
 
-        tab.permission_mode = payload.permission_mode
-        notify_mail_permission_change(db, session_id=session_id)
+            tab.permission_mode = payload.permission_mode
+            notify_mail_permission_change(db, session_id=session_id)
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
     if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):

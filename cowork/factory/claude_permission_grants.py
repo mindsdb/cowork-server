@@ -11,6 +11,7 @@ from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory.ask_answers import _INTERPRETER, PermissionAnswer, actionable_grant
 from cowork.factory.ask_records import Grant
+from cowork.factory.claude_hook_decisions import AddRules, AllowedRule, HookAnswer, PermissionDecision
 from cowork.factory.hook_inputs import PermissionRequest
 
 
@@ -186,21 +187,20 @@ def permission_grant(payload: PermissionRequest) -> Grant | None:
     )
 
 
-def hook_decision(grant: Grant, answer: PermissionAnswer) -> dict:
-    """Serialize only a decision supported by the displayed grant."""
+def hook_decision(grant: Grant, answer: PermissionAnswer) -> HookAnswer | None:
+    """Only a decision the displayed grant supports, or None, which leaves the dialog to the terminal."""
     if not actionable_grant(grant):
-        return {}
-    decision: dict[str, object] = {"behavior": "deny" if answer.decision == "deny" else "allow"}
+        return None
+    rules = None
     if answer.decision == "allow_rule":
         if (
             grant.type != "command" or not grant.command or not grant.remember
             or grant.remember != answer.rule or grant.remember != _exact_rule(grant.command)
         ):
-            return {}
-        decision["updatedPermissions"] = [{
-            "type": "addRules", "behavior": "allow", "destination": "session",
-            "rules": [{"toolName": "Bash", "ruleContent": grant.remember[5:-1]}],
-        }]
+            return None
+        rules = [AddRules(rules=[AllowedRule(tool_name="Bash", rule_content=grant.remember[5:-1])])]
     elif answer.rule is not None:
-        return {}
-    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+        return None
+    if answer.decision == "deny":
+        return HookAnswer.of(PermissionDecision(behavior="deny"))
+    return HookAnswer.of(PermissionDecision(behavior="allow", updated_permissions=rules))

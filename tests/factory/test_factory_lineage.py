@@ -85,6 +85,15 @@ def _with_ancestors(*, script: ScriptDirectory, revision: str) -> set[str]:
     return found
 
 
+def _heads_without(*, revision: str) -> tuple[str, ...]:
+    """The lineage's heads once ``revision`` and every revision that descends from it are gone, sorted, as a
+    downgrade along ``revision``'s branch below it leaves them."""
+    script = lineage.factory_script()
+    kept = {name for name in _factory_revisions() if revision not in _with_ancestors(script=script, revision=name)}
+    parents = {parent for name in kept for parent in _parents(script=script, revision=name)}
+    return tuple(sorted(kept - parents))
+
+
 def _upgrade_store(*, store: FactoryHome, revisions: tuple[str, ...]) -> None:
     """Apply the factory lineage up to each of ``revisions`` in turn, on the start's migration engine."""
     engine = migration_engine(db_uri=store.db_uri)
@@ -643,6 +652,97 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
                 "SELECT session_id, launch_seq, settings FROM factory_claude_managed_settings"
             ).all() == [("telemetry", 1, "{}")]
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    finally:
+        engine.dispose()
+
+
+def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades_again(factory_home):
+    """Rolling back the hosted tab's start mode revision drops ``factory_hosted_tabs.start_permission_mode`` and
+    nothing else, and the next upgrade adds it again, empty, so a writer that passed no flag and is in plan mode
+    then goes on in ``default`` after Approve plan."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+
+    def tab_columns(connection) -> set[str]:
+        return {column["name"] for column in inspect(connection).get_columns("factory_hosted_tabs")}
+
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            head_columns = tab_columns(connection)
+            every_column = all_columns(connection)
+            assert "start_permission_mode" in head_columns
+            # The start mode revision is a sibling under the joins: a downgrade to it drops only the joins above it,
+            # and then one step down its own branch drops it alone. One step from the head is an "Ambiguous walk".
+            command.downgrade(config, "07f2d2869f47")
+            assert "07f2d2869f47" in lineage.factory_heads(connection=connection)
+            command.downgrade(config, "07f2d2869f47@-1")
+            assert lineage.factory_heads(connection=connection) == _heads_without(revision="07f2d2869f47")
+            assert all_columns(connection) == every_column - {("factory_hosted_tabs", "start_permission_mode")}
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
+            assert tab_columns(connection) == head_columns
+    finally:
+        engine.dispose()
+
+
+def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repository_facts_join_and_upgrades_again(
+    factory_home,
+):
+    """Rolling back to the sidecar before the send checks, as FACTORY.md says, goes newest first: the hosted tabs'
+    start mode, then the coordinator hand-offs with a downgrade to the repository facts' join ``e97b69664e07``, which
+    leaves the send checks' revision ``ef7e5a025404`` in place on its own branch, and last one step down that branch.
+    It ends at ``e97b69664e07`` alone, the head of the sidecar before the send checks, without their seven columns,
+    and the next upgrade adds them again."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    send_checks = {
+        ("library_tray_sends", "check_due_at"), ("library_tray_send_notes", "number"),
+        ("factory_send_records", "check_due_at"), ("factory_send_records", "reading_turn_index"),
+        ("factory_send_records", "read_at"), ("factory_send_records", "answered_at"),
+        ("factory_send_records", "resolved_at"),
+    }
+
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            every_column = all_columns(connection)
+            assert send_checks <= every_column
+            command.downgrade(config, "07f2d2869f47")
+            command.downgrade(config, "07f2d2869f47@-1")
+            command.downgrade(config, "e97b69664e07")
+            assert "ef7e5a025404" in lineage.factory_heads(connection=connection)
+            assert send_checks <= all_columns(connection)
+            command.downgrade(config, "ef7e5a025404@-1")
+            assert lineage.factory_heads(connection=connection) == ("e97b69664e07",)
+            assert not send_checks & all_columns(connection)
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
+            assert all_columns(connection) == every_column
     finally:
         engine.dispose()
 
@@ -1765,9 +1865,9 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
             config.attributes["connection"] = connection
             # The facts' revision is a sibling on the standards' revision, and the join e97b69664e07 names it and the
             # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both,
-            # with the join a75b245539e9 above them, and leaves the send checks' revision ef7e5a025404 as the head.
+            # with any join above them, such as a75b245539e9, and leaves the other heads.
             command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
-            assert lineage.factory_heads(connection=connection) == ("ef7e5a025404",)
+            assert lineage.factory_heads(connection=connection) == _heads_without(revision="9137e8a10e7d")
             assert "factory_memory_sources" not in inspect(connection).get_table_names()
             assert connection.exec_driver_sql(
                 "SELECT project_key, slot FROM factory_memory_slot_versions",

@@ -13,8 +13,8 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.logger import log_context
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.anton_asks import MORE_TIME_SECONDS, more_time_target, record_more_time, seconds_left
-from cowork.factory.ask_answers import AnswerItem, AskError, PermissionAnswer, QuestionAnswer
-from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, refuse_chat_answers
+from cowork.factory.ask_answers import AnswerItem, AskError, PermissionAnswer, PlanAnswer, QuestionAnswer
+from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, hook_plan_ask, refuse_chat_answers
 from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
 from cowork.factory.change_decisions import ChangeAnswer, ChangeChoice
@@ -122,7 +122,7 @@ def _answer_schema() -> dict:
     retry = {"type": "object", "properties": {"retry": {"const": True, "type": "boolean"}},
              "required": ["retry"], "additionalProperties": False}
     return {"anyOf": [
-        PermissionAnswer.model_json_schema(), question, HandoffAnswer.model_json_schema(),
+        PermissionAnswer.model_json_schema(), question, PlanAnswer.model_json_schema(), HandoffAnswer.model_json_schema(),
         FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
         rules, retry, MemoryChangeAnswer.model_json_schema(), changes,
     ]}
@@ -152,6 +152,14 @@ def _answer_schema() -> dict:
             "factory_plan": {"value": {"decision": "approve_review_edits", "opened_seq": 3}},
             "permission": {"value": {"decision": "allow_once"}},
             "question": {"value": {"answers": [{"index": 0, "values": ["Continue"]}]}},
+            "plan_accepted": {
+                "summary": "Approve a Claude Code agent's own plan",
+                "value": {"decision": "plan_accepted"},
+            },
+            "plan_send_back": {
+                "summary": "Keep a Claude Code agent planning, with the person's input",
+                "value": {"decision": "send_back", "note": "Split the parser change out."},
+            },
             "not_now": {"value": {"decision": "not_now", "opened_seq": 12}},
             "work_item_change": {"summary": "Apply the first row of a change card and leave the second",
                                  "value": {"items": [{"index": 0, "apply": True}, {"index": 1, "apply": False}]}},
@@ -173,7 +181,12 @@ async def answer_ask(
     try:
         # An Anton question takes its answer in the chat's own route, so neither branch below may write for it.
         await asyncio.to_thread(refuse_chat_answers, db_uri=db_uri, ask_id=target)
-        if isinstance(body, dict) and body.get("decision") in HANDOFF_DECISIONS:
+        # ``send_back`` also names a Claude Code agent's Keep planning, which the ask of its own plan takes through
+        # the broker. Every other hand-off decision, and ``send_back`` on any other ask, reaches the hand-off gate,
+        # which refuses it on a Claude Code agent's own dialog.
+        if (isinstance(body, dict) and body.get("decision") in HANDOFF_DECISIONS
+                and not (body.get("decision") == "send_back"
+                         and await asyncio.to_thread(hook_plan_ask, db_uri=db_uri, ask_id=target))):
             owner = start_owner(request=request)
             ask = await asyncio.to_thread(answer_gate, db_uri=db_uri, owner=owner, ask_id=target, body=body)
             if ask.kind == "plan_review" and ask.harness == "codex_engine" and ask.session_id:
