@@ -239,7 +239,8 @@ class ProjectDeliveryService:
             # An empty template keeps hooks from init.templateDir out too.
             self.git.run(clean, "init", "--quiet", "--bare", "--template=", ".")
             (clean / "objects" / "info").mkdir(parents=True, exist_ok=True)
-            (clean / "objects" / "info" / "alternates").write_text(f"{objects}\n", encoding="utf-8")
+            # Git keeps a carriage return as part of the path, so Windows' text mode would hide every object.
+            (clean / "objects" / "info" / "alternates").write_text(f"{objects}\n", encoding="utf-8", newline="\n")
             if self.git.run(clean, "cat-file", "-e", f"{revision}^{{commit}}", check=False).returncode != 0:
                 raise WorkspaceError("The commit to publish is no longer in the task's repository")
             isolated = environment if auth_in_git_config else self._isolated(
