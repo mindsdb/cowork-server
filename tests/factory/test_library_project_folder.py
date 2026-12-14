@@ -783,6 +783,33 @@ def test_a_pasted_image_lands_in_the_projects_own_folder_where_a_page_at_any_dep
     assert not (store / "images").exists()
 
 
+@POSIX_ONLY
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("folder", ["own", "store"])
+def test_a_pasted_image_takes_the_bits_of_the_page_files_beside_it(
+    factory_home, factory_work_item_project, tmp_path, library_api, folder,
+):
+    """In a project's own Library folder, a page file Cowork writes takes the bits a new file there gets, not the
+    store's private ones, so another account or a docs server that reads the folder reads its pages. A pasted image
+    takes the same bits, so it reads the page's images too. In the store's Library folder, which is private, the
+    page file and the image are both private."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    root = factory_home.home / "library" / project
+    if folder == "own":
+        root = tmp_path / "Team notes"
+        root.mkdir()
+        _set_folder(db_uri=db_uri, project_id=project, folder=root)
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    page_file = root / _row(db_uri=db_uri, page_id=page_id).path
+
+    response = _paste(library_api=library_api, page_id=page_id, data=PNG)
+
+    assert response.status_code == 201, response.text
+    image = root / response.json()["path"]
+    modes = (stat.S_IMODE(page_file.stat().st_mode), stat.S_IMODE(image.stat().st_mode))
+    assert modes == ((0o666 & ~_umask(),) * 2 if folder == "own" else (0o600, 0o600))
+
+
 @pytest.mark.usefixtures("handoff_held")
 def test_a_paste_while_the_projects_own_folder_is_away_is_refused_and_writes_nothing(
     factory_home, own_folder, library_api,

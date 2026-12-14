@@ -28,6 +28,7 @@ from pydantic import BaseModel
 from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_fsync, dir_open, dir_unlink
 from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from cowork.factory.library import (
+    _NEW_FOLDER_FILE_MODE,
     LibraryError,
     _page_folder,
     _refuse_without_room,
@@ -265,16 +266,16 @@ class PastedImage(BaseModel):
     media_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
 
 
-def _write_new_image(*, folder: PinnedDir, name: str, data: bytes) -> None:
+def _write_new_image(*, folder: PinnedDir, name: str, data: bytes, mode: int) -> None:
     """Write *data* to a new file at *name* in *folder*, refusing one that exists.
 
     The name is a fresh uuid4 that no page links until the paste answers, so
     the file may show at its name while it is written, and the write needs no
     hard link or exclusive rename, which exFAT and FAT32 lack. ``O_EXCL |
     O_NOFOLLOW`` refuses any existing entry, a link included, and a failed
-    write removes the file.
+    write removes the file. The new file takes the permission bits *mode*.
     """
-    fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -310,7 +311,11 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
     folder that isn't there, as on a drive that is away, raises
     ``LibraryError("images_folder_missing")``, since Cowork never makes that
     folder; ``images/`` inside it is made when it is missing. Each refusal
-    writes nothing.
+    writes nothing. In the store's Library folder the image is private, as
+    the store's page files are; in a project's own Library folder it takes
+    the bits a new file there gets, as the page files Cowork writes there do
+    (``_NEW_FOLDER_FILE_MODE``), so whoever reads a page there reads its
+    images too.
     The image is not a page version: the page's next save keeps the link the
     window inserts.
     """
@@ -345,7 +350,9 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
     try:
         _refuse_without_room(folder=nearest, needed=len(data))
         with _page_folder(folder=images, create=True) as folder:
-            _write_new_image(folder=folder, name=name, data=data)
+            _write_new_image(
+                folder=folder, name=name, data=data, mode=_NEW_FOLDER_FILE_MODE if images.picked else 0o600,
+            )
     except OSError as error:
         if error.errno == errno.ENOSPC:
             raise LibraryError("disk_full") from error
