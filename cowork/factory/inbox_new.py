@@ -126,6 +126,9 @@ def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
         tool = grant.get("tool_name") or data.get("tool_name")
         return NewLine(code="ask.permission.tool", params=NewLineParams(agent=agent, target=tool))
     if kind == "next_agent":
+        if not (data.get("session_id") or row.session_id):
+            # The Start box's own proposal: no agent is done, and the user's Start click answers it.
+            return None
         proposal = data.get("proposal") or {}
         return NewLine(code="ask.next_agent", params=NewLineParams(agent=agent, other_agent=proposal.get("flow_agent")))
     if kind == "reaches_people":

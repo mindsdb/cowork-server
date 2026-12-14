@@ -18,7 +18,7 @@ import pytest
 from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import events as ev
-from cowork.factory.ask_records import Ask, AskQuestion, Grant
+from cowork.factory.ask_records import Ask, AskQuestion, Grant, Proposal
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, stream_position
@@ -133,6 +133,29 @@ def test_each_other_ask_kind_sets_its_own_line(store, kind, fields, line):
     store.ask(kind=kind, **fields)
 
     assert store.unread() == {store.item_id: line}
+
+
+def _proposal(store: Store, flow_agent: str) -> Proposal:
+    return Proposal(flow_agent=flow_agent, work_item_id=store.item_id, start_line="Go on.", harness="claude_code",
+                    working_folder="/tmp/repo")
+
+
+def test_a_hand_off_names_the_agent_done_and_the_next(store):
+    store.ask(kind="next_agent", summary="Review", proposal=_proposal(store, "review"))
+
+    assert store.unread() == {store.item_id: ("ask.next_agent", {"agent": "build", "other_agent": "review"})}
+
+
+def test_the_start_boxs_own_proposal_marks_nothing(store):
+    before = store.changed_seq()
+    store.append(ev.AskOpened(
+        **store.scope(session_id=None, harness=None), work_item_id=store.item_id, source="sidecar",
+        data=ev.AskOpenedData(**Ask(ask_id="start-1", kind="next_agent", work_item_id=store.item_id, summary="Start work",
+                                     proposal=_proposal(store, "start_work"), answerable_in=["inbox"]).model_dump()),
+    ))
+
+    assert store.unread() == {}
+    assert store.changed_seq() == before
 
 
 @pytest.mark.parametrize(("event", "line"), [
