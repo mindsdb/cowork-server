@@ -16,6 +16,7 @@ KINDS = {
     "debug": {"start-work": "start-work", "debug": "find-and-fix", "review": "review-own-pr"},
     "general": {"start-work": "start-work", "answer": "answer-question"},
     "pr-review": {"pr-review": "pr-review"},
+    "pr-fix": {"review": "review-own-pr"},
 }
 STEPS = {
     "start-work": ("Picks", "Draft", "Ticket draft", "Your sign-off", "Create the ticket"),
@@ -55,7 +56,7 @@ def in_order(text, *actions):
 
 def test_starter_catalog_is_complete_and_versioned():
     expected = set(KINDS) | set(AGENTS) | SHARED
-    assert len(expected) == 21
+    assert len(expected) == 22
     assert FACTORY_SKILL_SLUGS == expected
     assert expected <= BUILTIN_SKILL_SLUGS
     for slug in sorted(expected):
@@ -153,7 +154,8 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
 
     work_kind = kind.replace("-", "_")
     agent = first_agent(work_kind)
-    names = tuple(dict.fromkeys((kind, KINDS[kind]["pr-review" if agent == "pr_review" else "start-work"])))
+    # The first agent's own skill: Start work's, PR review's, or Review's on Fix my PR.
+    names = tuple(dict.fromkeys((kind, KINDS[kind][agent.replace("_", "-")])))
     # The Codex engine lists the skills by slug, and Claude Code under the inline plugin's prefix.
     for harness in ("claude_code", "codex_engine"):
         assert skills_instruction(work_kind, agent, harness=harness) == (
