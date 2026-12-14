@@ -437,6 +437,9 @@ def test_the_answer_history_route_and_body():
     assert (contract.FACTORY_ANSWERS_PATH, "GET") in served
     assert list(AnswerHistoryQuery.model_fields) == ["work_item_id", "session_id", "before", "limit"]
     assert list(AnswerHistory.model_fields) == ["asks", "next_before"]
+    # The cursor is opaque to cowork: a string it passes back unchanged.
+    assert AnswerHistory.model_fields["next_before"].annotation == str | None
+    assert AnswerHistoryQuery.model_fields["before"].annotation == str | None
     assert list(AnsweredAsk.model_fields)[-1] == "go_pick"
     assert list(Handoff.model_fields)[-1] == "note"
 

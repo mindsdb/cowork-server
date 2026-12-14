@@ -16,7 +16,7 @@ from abc import ABC, abstractmethod
 from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_answers import AskError, WindowAnswer, invalid_answer, prepare_opening, validate_answer
@@ -135,6 +135,15 @@ def _scope(*, row: AskRow) -> dict:
                 work_item_id=row.work_item_id, harness=row.harness)
 
 
+def event_session_id():
+    """The session an ask's events carry, as ``_scope`` writes it, in SQL over ``AskRow``: none for a Library
+    question that no harness holds, else the ask's own."""
+    return case(
+        (and_(AskRow.kind == "question", col(AskRow.page_id).is_not(None), col(AskRow.harness).is_(None)), None),
+        else_=AskRow.session_id,
+    )
+
+
 def _window_conflict(*, row: AskRow) -> AskError:
     body = {"state": row.state}
     if row.state == "open" and row.sent_at is not None:
@@ -205,6 +214,7 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
     card's outcome (``AskAnsweredData.approved``)."""
     at = at or datetime.now(UTC)
     row.state = state
+    row.closed_at = at
     if row.kind == "next_agent" and (state != "answered" or row.decision != "start"):
         close_port_previews(session=session, ask_id=row.ask_id, opened_seq=row.opened_seq)
     scope = _scope(row=row)
@@ -379,7 +389,7 @@ def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: P
         finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason)
     row.state = "open"
     row.opened_at = datetime.now(UTC)
-    row.sent_at = row.answered_at = row.answered_in = row.waited_seconds = row.decision = None
+    row.sent_at = row.answered_at = row.closed_at = row.answered_in = row.waited_seconds = row.decision = None
     if proposal is not None:
         row.proposal = proposal.model_dump(mode="json")
     elif row.proposal is not None and row.go_proposal_ask_id is not None and picked:

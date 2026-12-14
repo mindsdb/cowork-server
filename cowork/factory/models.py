@@ -335,6 +335,9 @@ class AskRow(FactoryModel, table=True):
     expiry_effect: str | None = None
     sent_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: When the ask closed, answered, in its tab, withdrawn or expired (``ask_broker.finish_in_transaction``); None
+    #: while it is open. The answer history orders and pages by it.
+    closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     answered_in: str | None = None
     decision: str | None = None
     memory_level: str | None = None
