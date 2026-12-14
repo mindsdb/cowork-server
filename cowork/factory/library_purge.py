@@ -38,6 +38,7 @@ from cowork.common.paths import (
 from cowork.db.migration_backup import failure_reason
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library import (
+    LibraryFolder,
     PageLocation,
     PageLocationError,
     _location,
@@ -645,6 +646,24 @@ def return_set_aside_files_at_start(*, db_uri: str) -> None:
                     return_set_aside_files_in_transaction(session=writer, db_uri=db_uri, page=page)
 
 
+def _own_folder_away(*, folder: LibraryFolder) -> bool:
+    """Whether ``folder`` is in a project's own Library folder that isn't
+    there, as on a drive the person unplugged or after the person moved the
+    folder. Cowork never makes that folder, so a page's file in it is out of
+    reach, not gone. The folder is opened as the delete opens it, following
+    no link below its base, and only ENOENT reads as away: any other error
+    is the delete's own to answer."""
+    if not folder.picked:
+        return False
+    try:
+        with _page_folder(folder=folder._replace(names=folder.names[:folder.fixed]), create=False):
+            return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def _remove_page_file(
     *, location: PageLocation, page_id: str, keep_file: bool, stored: frozenset[str] | None = None,
     aside: str | None = None,
@@ -660,6 +679,9 @@ def _remove_page_file(
     Only ENOENT reads as already gone, for a name or for a folder on the
     way: a folder on the way that isn't there holds nothing of the page, so
     a kind folder the person deleted never keeps its pages archived. The
+    project's own Library folder itself is the one folder that never reads
+    so: while it isn't there, as on a drive the person unplugged, the file
+    is out of reach and counts as kept (``_own_folder_away``). The
     delete settles a file an earlier delete left aside before this runs
     (``_settle_marked_file``). Any other error raises, so the delete answers
     ``page_file_unwritable`` and the page stays archived: a link on the way
@@ -686,8 +708,9 @@ def _remove_page_file(
             # A file already gone may be an earlier delete's unlink that wasn't durable yet.
             _sync_folder(folder=folder, page_id=page_id)
     except FileNotFoundError:
-        # A folder on the way isn't there, so nothing of the page is left in it.
-        pass
+        # A folder on the way isn't there, so nothing of the page is left in it, unless that folder is the
+        # project's own Library folder, which holds the file out of reach while it is away.
+        kept = kept or _own_folder_away(folder=location.folder)
     except OSError as error:
         if not keep_file:
             raise
@@ -733,8 +756,11 @@ def delete_keeps_file(*, session: Session, page: LibraryPageRow) -> bool:
     a project's own Library folder whose file holds none of the page's
     stored versions, as after the person edited it while the page was
     archived, or isn't a regular file, read as the delete reads it
-    (``_holds_a_stored_version``). False for a page in the store's Library
-    folder, a file that isn't there or can't be read, and a listed page."""
+    (``_holds_a_stored_version``), or whose project's own Library folder
+    isn't there, as on a drive the person unplugged, since the delete can't
+    reach the file (``_own_folder_away``). False for a page in the store's
+    Library folder, a file that isn't there or can't be read, and a listed
+    page."""
     if page.trashed_at is None:
         return False
     if page.file_origin == "folder":
@@ -749,8 +775,11 @@ def delete_keeps_file(*, session: Session, page: LibraryPageRow) -> bool:
     try:
         with _page_folder(folder=location.folder, create=False) as folder:
             return not _holds_a_stored_version(folder=folder, name=location.name, stored=stored)
+    except FileNotFoundError:
+        # Not there, so nothing stays, unless the project's own Library folder itself is away.
+        return _own_folder_away(folder=location.folder)
     except OSError:
-        # Not there, or not readable: nothing stays, or the delete refuses with ``page_file_unwritable``.
+        # Not readable: the delete refuses with ``page_file_unwritable``.
         return False
 
 
@@ -844,7 +873,10 @@ def delete_archived_page(
     so no listing lists the file again. A page whose stored path no Library
     folder holds, such as a page listed from the own folder of a project
     since deleted, goes with its file left where it is: Cowork can't reach
-    that file, and it never deletes a file it can't place."""
+    that file, and it never deletes a file it can't place. Nor does it reach
+    a file in a project's own Library folder that isn't there, as on a drive
+    the person unplugged: that file stays, as a kept file does
+    (``_remove_page_file``)."""
     page = session.get(LibraryPageRow, page_id)
     if not _archived(page=page):
         return False

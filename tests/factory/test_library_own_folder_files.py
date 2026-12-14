@@ -342,6 +342,53 @@ def test_a_delete_whose_dialog_said_the_file_stays_keeps_it_though_it_holds_cowo
 
 
 @pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("held", ["coworks-bytes", "persons-edit"])
+@pytest.mark.parametrize("away", ["folder-moved", "drive-away"])
+def test_a_delete_while_the_projects_own_folder_is_away_says_the_file_stays_and_keeps_it(
+    factory_home, factory_work_item_project, tmp_path, library_api, held, away,
+):
+    """Cowork never makes a project's own Library folder, so while it is away, after the person moved it or with the
+    drive that holds it, the delete can't reach the file of a page Cowork made there, whatever the file holds. The
+    list says the file stays. A delete that says it goes refuses with ``page_file_kept`` and leaves the page archived
+    with every version and no marker. A delete that says it stays deletes the page and records the file's path, and
+    once the folder is back the file is there byte for byte and no listing lists it."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    drive = tmp_path / "Drive"
+    own = drive / "Team notes"
+    own.mkdir(parents=True)
+    _set_folder(db_uri=db_uri, project_id=project, folder=own)
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="source")
+    file = own / _row(db_uri=db_uri, page_id=page_id).path
+    assert library_api.delete(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}", headers=_window()).status_code == 204
+    if held == "persons-edit":
+        _edit(file=file, body=b"# source\n\nThe person's own notes, in no version.\n")
+    body = file.read_bytes()
+    gone = drive if away == "drive-away" else own
+    moved = gone.with_name(f"{gone.name} (away)")
+    gone.rename(moved)
+
+    says = _archived_list(library_api=library_api, project_id=project)[page_id]["delete_keeps_file"]
+    refused = _route_delete(library_api=library_api, page_id=page_id, keep_file=False)
+
+    assert says is True
+    assert (refused.status_code, refused.json()["detail"]) == (409, {"error": "page_file_kept"})
+    assert _row(db_uri=db_uri, page_id=page_id).trashed_at is not None
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "user")]
+    assert _marker(db_uri=db_uri, page_id=page_id) is None
+
+    deleted = _route_delete(library_api=library_api, page_id=page_id, keep_file=True)
+
+    assert deleted.status_code == 204, deleted.text
+    assert _row(db_uri=db_uri, page_id=page_id) is None
+    assert _versions(home=factory_home, page_id=page_id) == []
+    assert factory_home.rows(sql="SELECT path FROM library_unlisted_files") == [(file.relative_to(own).as_posix(),)]
+    moved.rename(gone)
+    assert _left_in(file.parent) == {file.name: body}
+    assert list_library_folder(db_uri=db_uri, project_id=UUID(project), owner_user_id=OWNER) == 0
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]
+
+
+@pytest.mark.usefixtures("handoff_held")
 def test_a_delete_that_says_a_listed_file_goes_refuses_and_changes_nothing(
     factory_home, factory_work_item_project, tmp_path, library_api,
 ):
