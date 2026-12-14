@@ -21,8 +21,8 @@ from cowork.services.connectors.vault_lock import discard_lock, lock_for
 class ConnectionsService:
     """Reads/writes the persisted connector vault (saved credentials).
 
-    Org mode keys the vault per org (``<vault_dir>/<org_id>``), the same as
-    ``SkillService``; local mode uses the shared root unchanged. ``scope``
+    Org mode keys the vault per member (own_vault_root); local mode uses the
+    shared root unchanged. ``scope``
     must be supplied by the caller (a request's ``TenantScope``, not
     recovered from anywhere else). The module-level ``service`` singleton
     below is LOCAL-MODE ONLY and must never be used to serve an org request.
