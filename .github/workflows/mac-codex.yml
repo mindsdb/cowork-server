@@ -1,0 +1,67 @@
+name: Mac Codex process isolation
+
+on:
+  pull_request:
+    branches: [staging]
+    paths:
+      - scripts/mac_codex/**
+      - .github/workflows/mac-codex.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-codex-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      # Upstream's V8 setup resolves its scripts relative to GITHUB_WORKSPACE.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: openai/codex
+          ref: be6e8eac029b183056b7e4402879f15d2c85f61b # rust-v0.147.0
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: server
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.11.30"
+          python-version: "3.12"
+      - name: Install the server and check the SDK pin
+        working-directory: server
+        run: |
+          uv sync --locked --group dev
+          .venv/bin/python scripts/mac_codex/prepare.py "$GITHUB_WORKSPACE"
+      - uses: openai/codex/.github/actions/setup-rusty-v8@be6e8eac029b183056b7e4402879f15d2c85f61b
+        with:
+          target: aarch64-apple-darwin
+      - name: Build the Mac CLI with the upstream Rust toolchain
+        working-directory: codex-rs
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          test "$(uname -m)" = arm64
+          cargo build --locked --release --bin codex --target aarch64-apple-darwin
+      - name: Install the candidate only in this job
+        working-directory: server
+        run: |
+          binary="$GITHUB_WORKSPACE/codex-rs/target/aarch64-apple-darwin/release/codex"
+          .venv/bin/python scripts/mac_codex/package_runtime.py "$GITHUB_WORKSPACE" "$binary" "$RUNNER_TEMP/runtime"
+          uv build --wheel "$RUNNER_TEMP/runtime" -o "$RUNNER_TEMP/wheels"
+          uv pip install --python .venv/bin/python --no-deps --reinstall "$RUNNER_TEMP"/wheels/*.whl
+          installed=$(.venv/bin/python -c 'from codex_cli_bin import bundled_codex_path; print(bundled_codex_path())')
+          cmp "$binary" "$installed"
+          "$installed" --version
+      - name: Check process isolation and workspace access on the installed runtime
+        working-directory: server
+        run: |
+          .venv/bin/python -m pytest -v --timeout=180 scripts/mac_codex/process_isolation.py \
+            tests/test_coding_private_state.py tests/test_coding_check_sandbox.py
