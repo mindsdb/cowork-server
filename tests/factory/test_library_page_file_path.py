@@ -1,5 +1,7 @@
 """A Library page's stored path names one bare file under its kind's folder."""
 
+from datetime import UTC, datetime
+
 import pytest
 
 from cowork.factory import library
@@ -34,3 +36,16 @@ def test_a_stored_path_gives_its_project_kind_and_name():
 def test_a_stored_path_outside_its_folder_is_refused(path, kind, project_id):
     with pytest.raises(ValueError, match="invalid stored Library file path"):
         library._page_file(page=_row(path=path, kind=kind, project_id=project_id))
+
+
+@pytest.mark.parametrize("slug", ["resume-card", "a-resume-page"])
+def test_resume_file_uses_the_page_identity_and_original_title(slug):
+    page_id = "pg_" + "1" * 32
+    day = datetime(2026, 12, 12, tzinfo=UTC)
+    filename = f"2026-12-12-{slug}-{page_id}.md"
+    page = LibraryPageRow(project_id=PROJECT, kind="resume", page_id=page_id, title="New display title",
+                          created_at=day, path="resume/" + filename)
+    assert library._page_file(page=page) == (PROJECT, "resume", filename)
+    page.page_id = "pg_" + "3" * 32
+    with pytest.raises(library.LibraryError, match="page_file_unreadable"):
+        library._page_file(page=page)

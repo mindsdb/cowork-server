@@ -580,7 +580,7 @@ def test_a_downgrade_drops_trashed_at_and_its_index_and_keeps_every_page(factory
             command.downgrade(config, parent)
             assert schema() == (False, False)
             assert connection.exec_driver_sql("SELECT page_id FROM library_pages").all() == [(clock_test,)]
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
             assert schema() == (True, True)
     finally:
         engine.dispose()
