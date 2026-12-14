@@ -16,6 +16,11 @@ from cowork.factory.session_launches import agent_names, last_launch_state_in_tr
 from cowork.factory.write_path import read_transaction
 
 
+class WakeRecipient(BaseModel):
+    session_id: str
+    name: str
+
+
 class HistoryMessage(BaseModel):
     id: str
     from_session: str | None
@@ -28,6 +33,7 @@ class HistoryMessage(BaseModel):
     created_at: datetime
     read_at: datetime | None
     announced_at: datetime | None
+    wake_recipient: WakeRecipient | None = None
     kind: Literal["mail", "peer_message"]
     chain_id: str | None
     wake_blocked_reason: MailWakeReason | None
@@ -65,7 +71,8 @@ def read_history(
             project = latest[0].project_id
 
         scope = (MailMessage.user_id == owner, MailMessage.project_id == project, text(PEER_HISTORY_FILTER))
-        visible = (*scope, or_(MailMessage.from_session == session_id, MailMessage.to_session == session_id))
+        directions = (MailMessage.to_session, MailMessage.from_session, MailMessage.original_to_session)
+        visible = (*scope, or_(*(direction == session_id for direction in directions)))
         query = select(MailMessage).options(defer(MailMessage.body)).where(*scope)
         if before is not None:
             boundary = db.exec(select(MailMessage.created_at).where(*visible, MailMessage.id == before)).first()
@@ -75,12 +82,12 @@ def read_history(
         # Each directional index supplies the order. A self-addressed message
         # can appear in both bounded reads, including at the page boundary.
         query = query.order_by(col(MailMessage.created_at).desc(), col(MailMessage.id).desc()).limit(PAGE_SIZE + 1)
-        candidates = {row.id: row for direction in (MailMessage.to_session, MailMessage.from_session)
+        candidates = {row.id: row for direction in directions
                       for row in db.exec(query.where(direction == session_id))}
         page = sorted(candidates.values(), key=lambda row: (row.created_at, row.id), reverse=True)
         rows = list(reversed(page[:PAGE_SIZE]))
         cursor = rows[0].id if len(page) > PAGE_SIZE else None
-        peers = {peer for row in rows for peer in (row.from_session, row.to_session) if peer is not None}
+        peers = {peer for row in rows for peer in (row.from_session, row.to_session, row.original_to_session, row.prior_wake_session) if peer is not None}
         ids = [row.id for row in rows]
         # Resolve only this page's possible dedupe keys. Keeping the scope
         # check outside the index probe avoids a scan of the session's events.
@@ -106,19 +113,27 @@ def read_history(
         names = agent_names(session=db, user_id=owner, project_id=project, session_ids=peers)
         loop_sender = LoopSender(name=names.get(loop_mail.from_session, loop_mail.from_session)) if loop_mail else None
 
+        # The address a peer typed stays in history. A wake can belong to a later recipient.
+        wakes = {}
+        for row in rows:
+            if row.announced_at and row.original_to_session:
+                woke = row.prior_wake_session or row.to_session
+                wakes[row.id] = WakeRecipient(session_id=woke, name=names.get(woke, woke))
+
         # Message content is immutable. Only receipts, display names and hold decisions can change.
-        metadata = [(row.id, str(row.read_at), str(row.announced_at), reasons.get(row.id)) for row in rows]
+        metadata = [(row.id, str(row.read_at), str(row.announced_at), row.prior_wake_session, row.to_session, reasons.get(row.id)) for row in rows]
         version = hashlib.sha256(json.dumps([cursor, metadata, names, loop_mail_id], sort_keys=True).encode()).hexdigest()
         if revision == version:
             return MailHistory(loop_sender=loop_sender, messages=[], next_cursor=cursor, revision=version, unchanged=True)
-        # These IDs came from the two scoped reads in this same snapshot.
+        # These IDs came from the scoped reads in this same snapshot.
         bodies = dict(db.execute(select(MailMessage.id, MailMessage.body).where(col(MailMessage.id).in_(ids))).all())
         return MailHistory(loop_sender=loop_sender, revision=version, next_cursor=cursor, messages=[HistoryMessage(
             id=row.id, from_session=row.from_session,
             from_name=names.get(row.from_session, row.from_session) if row.from_session else "another Claude Code session",
             from_fallback=None if row.from_session else "claude_session",
-            to_session=row.to_session, to_name=names.get(row.to_session, row.to_session),
+            to_session=row.original_to_session or row.to_session,
+            to_name=names.get(row.original_to_session or row.to_session, row.original_to_session or row.to_session),
             subject=row.subject, body=bodies[row.id], created_at=row.created_at, read_at=row.read_at,
-            announced_at=row.announced_at, kind=row.kind, chain_id=row.chain_id,
+            announced_at=row.announced_at, wake_recipient=wakes.get(row.id), kind=row.kind, chain_id=row.chain_id,
             wake_blocked_reason=reasons.get(row.id),
         ) for row in rows])

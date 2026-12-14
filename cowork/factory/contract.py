@@ -134,6 +134,8 @@ FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
 
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
 LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
+#: Desktop sends the JSON exit receipt with a registration when it already observed that process exit.
+KNOWN_EXIT_HEADER = "X-Cowork-Known-Exit"
 
 #: Desktop main's durable position in the active store's notification stream.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
@@ -366,6 +368,8 @@ FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
 #: the start card, and GET reads whether one runs. Mirrored in cowork
 #: src/shared/factory-contract.ts.
 FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
+REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
+FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex

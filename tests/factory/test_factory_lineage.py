@@ -538,6 +538,9 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             # the upgrade and rollback with the rows that the published head could actually store.
             seed_columns = (("asks", "update_page_id", "VARCHAR"),
                             ("factory_mail", "manually_delivered_at", "DATETIME"),
+                            ("factory_mail", "original_to_session", "VARCHAR"),
+                            ("factory_mail", "prior_wake_session", "VARCHAR"),
+                            ("factory_session_rows", "coordinator_first_started_at", "DATETIME"),
                             ("factory_session_records", "update_page_id", "VARCHAR"),
                             ("factory_session_records", "finished_at", "DATETIME"),
                             ("factory_session_records", "verified_launch_item", "BOOLEAN NOT NULL DEFAULT 0"))
@@ -903,6 +906,7 @@ def test_start_and_mail_join_preserves_published_data(factory_home, tip):
                 "ix_factory_mail_inbox": ["to_session", "read_at", "created_at"],
                 "ix_factory_mail_sent": ["from_session", "to_session", "created_at"],
                 "ix_factory_mail_chain": ["chain_id", "to_session"],
+                "ix_factory_mail_history_original": ["user_id", "project_id", "original_to_session", "created_at", "id"],
                 "ix_factory_mail_history_incoming": ["user_id", "project_id", "to_session", "created_at", "id"],
                 "ix_factory_mail_history_outgoing": ["user_id", "project_id", "from_session", "created_at", "id"],
             }

@@ -381,7 +381,12 @@ def _store_in_transaction(
     scope = hook.capability.scope
     session_id = hook.capability.session_id
     latest = last_launch_state_in_transaction(session=db, session_id=session_id)
-    if latest is None or latest[0].seq != scope.launch_seq:
+    if latest is None:
+        return False, False
+    launch = latest[0]
+    if (launch.seq, launch.user_id, launch.project_id, launch.work_item_id, launch.harness) != (
+        scope.launch_seq, scope.user_id, scope.project_id, scope.work_item_id, scope.harness,
+    ):
         return False, False
     state = _receipt(db, hook, scope.launch_seq)
     tab = db.get(FactoryHostedTab, session_id)

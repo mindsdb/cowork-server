@@ -214,6 +214,9 @@ HOOK_INPUT = TypeAdapter(ClaudeHook)
 def source_event_id(payload: ClaudeHook) -> str | None:
     if isinstance(payload, (PostToolUse, PostToolUseFailure)):
         return payload.tool_use_id
+    if isinstance(payload, PreCompact) and payload.started_at is not None:
+        # The relay stamps each invocation before transport retries. A retry after Cancel still belongs to the old card.
+        return f"compact:{payload.started_at.isoformat()}"
     if isinstance(payload, Elicitation):
         return payload.elicitation_id
     return None
