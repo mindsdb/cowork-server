@@ -1,11 +1,11 @@
 """Both ways for the user's standards: every flow agent on Claude Code, a Codex tab and a Codex · MindsHub engine
 session, at its go and at its relaunch, with Memory on and off, through the routes desktop calls
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured with no
-standard saved, in an export of the tree that adds it: factory-m0 at c0ede578c with the Claude Code frame's plan mode
+standard saved, in an export of the tree that adds it: factory-m0 at 4ce9ed78f with the Claude Code frame's plan mode
 lines. Against the earlier capture at bde243d45, which has no standards, only the Claude Code launches change, and
-only by those lines. c0ede578c names the factory-m0 commit this tree merged in last, not a commit that produces the
-file: an export of c0ede578c gives the Claude Code texts without the plan mode lines, so a recapture runs in the tree
-that adds the fixture.
+only by those lines. 4ce9ed78f names the factory-m0 commit this tree had merged in when it captured the fixture, not a
+commit that produces the file: an export of 4ce9ed78f gives the Claude Code texts without the plan mode lines, so a
+recapture runs in the tree that adds the fixture.
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte, but for the memory
 proposal instruction that ends an engine session's instructions, whose lines on repository facts came after the base
@@ -43,9 +43,9 @@ from tests.factory.both_ways_standards import (
 from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F401 - store is a fixture
 from tests.factory.test_start_box import START
 
-BASE_COMMIT = "c0ede578c5206d74c42a1b81f830ab377b1b8091"
+BASE_COMMIT = "4ce9ed78f41e923061241559b04bb97873ed938b"
 BASE = StandardsLaunches.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "standards_launches_c0ede578c.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "standards_launches_4ce9ed78f.json").read_text(encoding="utf-8"),
 )
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW
 #: Each standard as the user saves it.
