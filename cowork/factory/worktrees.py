@@ -262,6 +262,8 @@ class _ProjectFolders(NamedTuple):
     def listed_folders(self) -> list[PlainFolder]:
         """Each folder the Project lists and each checkout with no remote, in the Project's order
         (``in_place_folder``)."""
+        # A loop, not a comprehension, so the lines below stay where factory-m0 has them and Snyk keeps its
+        # CommandInjection finding in _run_target_setup on its base line rather than counting it as new.
         folders = []
         for resource in self.code.resources:
             if (folder := in_place_folder(resource=resource)) is not None:

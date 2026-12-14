@@ -26,7 +26,6 @@ STANDARDS_BOTH_WAYS_CAPTURE naming the fixture's path and STANDARDS_BOTH_WAYS_CO
 
 import os
 from collections.abc import Callable
-from pathlib import Path
 from typing import Literal, get_args
 from uuid import uuid4
 

@@ -820,7 +820,7 @@ def _capture_outside_edit(*, session: Session, location: PageLocation, page: Lib
 def page_file_path(*, session: Session, page: LibraryPageRow) -> Path:
     """Where the Library publishes ``page``'s file, for the store ``session``
     writes: its project's own Library folder at the page's path when it has
-    one (``LibraryRoots.location``). A stored path no Library folder holds
+    one (``page_location``). A stored path no Library folder holds
     raises ``PageLocationError``."""
     return _location(session=session, page=page).path()
 
@@ -1761,7 +1761,7 @@ def _unreplaceable(*, info: os.stat_result) -> bool:
 def _refuse_a_file_the_save_cannot_write(*, session: Session, page: LibraryPageRow, size: int) -> None:
     """Refuse a save or a restore from the window before it adds a version
     when its publish couldn't write the page's file, which it places as the
-    publish does (``LibraryRoots.location``), in the project's own Library
+    publish does (``page_location``), in the project's own Library
     folder at any depth when it has one. The caller holds the writer lock.
 
     The page's folders are opened as a read opens them, following no link,
