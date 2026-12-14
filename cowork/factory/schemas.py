@@ -1,6 +1,11 @@
 """Bodies the factory's routes answer with."""
 
+import functools
+import hashlib
+import re
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
@@ -11,11 +16,59 @@ from cowork.factory.measurement_contracts import Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
 
-#: The version of the factory API this server speaks. A caller reads it before
-#: it relies on any other factory route. cowork's
-#: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
-#: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 110
+#: The folder of contract markers, one ``<marker>.md`` file for each change to
+#: the factory API. It ships in the wheel with the rest of the ``cowork`` package.
+FACTORY_API_MARKERS_DIR = Path(__file__).parent / "api_markers"
+
+#: A contract marker's name: lowercase letters and digits in words joined by
+#: single hyphens. cowork's src/renderer/cowork/factory/factoryVersion.js
+#: mirrors this pattern and ``FACTORY_API_MARKER_MAX_CHARS``, and cowork's
+#: src/shared/factory-contract.test.ts checks the mirror against the files in
+#: ``FACTORY_API_MARKERS_DIR``. Change both sides together.
+FACTORY_API_MARKER_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+#: The longest contract marker name, in characters.
+FACTORY_API_MARKER_MAX_CHARS = 64
+
+
+def read_api_markers(*, folder: Path) -> tuple[str, ...]:
+    """The sorted contract markers that ``folder`` holds.
+
+    Each change to the factory API adds its own ``<marker>.md`` file, whose one
+    or two sentences say what the change adds, so two changes never edit the
+    same line. A caller reads the set from ``GET /api/v1/factory/version``
+    before it relies on any other factory route, and checks for the markers it
+    needs. Files without the ``.md`` suffix are not markers.
+
+    Raises ``ValueError`` for a name that fails ``FACTORY_API_MARKER_PATTERN``
+    or is longer than ``FACTORY_API_MARKER_MAX_CHARS``, and for a folder with
+    no marker, which is how a build that dropped the files would show.
+    """
+    markers = sorted(path.stem for path in folder.glob("*.md"))
+    if not markers:
+        raise ValueError(f"no factory API marker in {folder}")
+    for marker in markers:
+        if len(marker) > FACTORY_API_MARKER_MAX_CHARS or not re.fullmatch(FACTORY_API_MARKER_PATTERN, marker):
+            raise ValueError(f"factory API marker {marker!r} in {folder} is not a valid marker name")
+    return tuple(markers)
+
+
+@functools.cache
+def factory_api_markers() -> tuple[str, ...]:
+    """The contract markers this server speaks, read once from ``FACTORY_API_MARKERS_DIR``."""
+    return read_api_markers(folder=FACTORY_API_MARKERS_DIR)
+
+
+def factory_api_digest(*, markers: Iterable[str]) -> str:
+    """The first 12 hex characters of the SHA-256 of the sorted markers joined
+    by newlines, in UTF-8. The order the markers come in doesn't change it.
+
+    cowork's src/renderer/cowork/factory/factoryVersion.js mirrors this digest,
+    and cowork's src/shared/factory-contract.test.ts checks the mirror against
+    the files in ``FACTORY_API_MARKERS_DIR``.
+    """
+    return hashlib.sha256("\n".join(sorted(markers)).encode("utf-8")).hexdigest()[:12]
+
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -28,14 +81,18 @@ FACTORY_COMMIT_PATTERN = r"^[0-9a-f]{40}$"
 
 
 class FactoryVersion(BaseModel):
-    """Which factory API version this server speaks, and the source it runs.
+    """Which factory API contract markers this server speaks, and the source it runs.
 
-    cowork's src/renderer/cowork/factory/factoryVersion.js mirrors
-    ``branch`` and ``commit``, and reads a body without them as an older
+    cowork's src/renderer/cowork/factory/factoryVersion.js mirrors every
+    field, and reads a body without ``branch`` and ``commit`` as an older
     sidecar's.
     """
 
-    factory_api_version: int = FACTORY_API_VERSION
+    #: ``factory_api_digest`` of ``factory_api_markers``, which tells a caller
+    #: in one comparison whether the set changed.
+    factory_api_version: str = Field(default_factory=lambda: factory_api_digest(markers=factory_api_markers()))
+    #: The sorted contract markers, ``factory_api_markers()``.
+    factory_api_markers: list[str] = Field(default_factory=lambda: list(factory_api_markers()))
     # The desktop checks this before enabling the memory modes on older factory sidecars.
     rule_cards: Literal[True] = True
     #: The sidecar checkout's branch, such as ``factory-m0``; ``None`` when HEAD

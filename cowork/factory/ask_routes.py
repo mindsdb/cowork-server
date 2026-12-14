@@ -173,14 +173,16 @@ async def answer_ask(
             if ask.kind == "plan_review" and ask.harness == "codex_engine" and ask.session_id:
                 # After the response: the go is recorded, and starting the turn closes and reopens the engine.
                 background.add_task(reconcile_writer_now, db_uri=db_uri, session_id=ask.session_id)
-            if continues(ask) and ask.harness == "codex_engine":
+            continue_line = await asyncio.to_thread(continues, db_uri=db_uri, ask_id=ask.ask_id)
+            if continue_line and ask.harness == "codex_engine":
                 background.add_task(send_engine_sign_off_line_now, db_uri=db_uri, ask_id=ask.ask_id)
         else:
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))
+            continue_line = False
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
-    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continues(ask))
+    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continue_line)
 
 
 @router.post(factory_route(ASK_MORE_TIME_PATH), dependencies=[Depends(require(WindowProof))],

@@ -753,7 +753,7 @@ class AskBroker:
 
             try:
                 answer_page_question_in_transaction(
-                    session=session, db_uri=self.db_uri, ask=row,
+                    session=session, ask=row,
                     settle=lambda: finish_in_transaction(session=session, row=row, state="answered", source="window", at=now),
                 )
             except LibraryError as error:

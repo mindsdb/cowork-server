@@ -2,8 +2,7 @@
 session, at its go and at its relaunch, with Memory on and off, through the routes desktop calls
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured in an export
 of bde243d45. That commit has no standards, and its Review launches include the approval for GitHub thread actions.
-Review's and PR review's sign-off stop in the fixture carries the words that say Cowork's Sign off line starts their
-next turn, refreshed in place when that stop's text changed.
+The test reads Review's and PR review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop).
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte. With all three
 saved, each agent gets exactly the standards it takes, with Memory on and off alike: after the rest of a hosted tab's
@@ -26,6 +25,7 @@ from cowork.factory.standards import STANDARDS_HEADING, STANDARDS_PRECEDENCE
 from cowork.factory.standards_contract import FACTORY_STANDARD_PATH
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
+from tests.factory.both_ways_frame import with_head_sign_off_stop
 from tests.factory.both_ways_standards import (
     CASES,
     StandardsCase,
@@ -38,9 +38,9 @@ from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F
 from tests.factory.test_start_box import START
 
 BASE_COMMIT = "bde243d450430bd507d4fd5e83f77040a3e7930f"
-BASE = StandardsLaunches.model_validate_json(
+BASE = StandardsLaunches.model_validate_json(with_head_sign_off_stop(
     (Path(__file__).parent / "fixtures" / "standards_launches_bde243d45.json").read_text(encoding="utf-8"),
-)
+))
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW
 #: Each standard as the user saves it.
 TEXTS = {

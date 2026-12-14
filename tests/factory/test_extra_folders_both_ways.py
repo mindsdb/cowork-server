@@ -2,8 +2,7 @@
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
 Its hand-off lines also name `resume_card_write`, and its Review launches include the approval for GitHub thread actions.
-Review's sign-off stop carries the words that say Cowork's Sign off line starts its next turn, refreshed in place
-when that stop's text changed.
+The test reads Review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop).
 
 A Project that lists no extra folders launches every agent as the base did, and its configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
@@ -24,15 +23,16 @@ from tests.factory import test_engine_launch
 from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
+from tests.factory.both_ways_frame import with_head_sign_off_stop
 from tests.factory.test_start_box import START
 
 api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-BASE = ExtraFolderRuns.model_validate_json(
+BASE = ExtraFolderRuns.model_validate_json(with_head_sign_off_stop(
     (Path(__file__).parent / "fixtures" / "extra_folders_engine_c65d15d95.json").read_text(encoding="utf-8"),
-)
+))
 
 
 def _base(mode: PermissionMode) -> EngineLaunches:

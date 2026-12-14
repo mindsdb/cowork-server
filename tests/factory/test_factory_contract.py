@@ -748,7 +748,8 @@ def test_the_relaunch_routes_and_values():
 def test_the_relaunch_bodies():
     assert list(contract.RestorableTab.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
-        "state", "tab_open", "pid", "harness_session_id", "harness",
+        "state", "interrupted_step", "inspect_only", "claude_config_dir", "project_id", "launch_mode", "conversation_empty",
+        "tab_open", "pid", "harness_session_id", "harness",
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
@@ -763,7 +764,7 @@ def test_the_relaunch_bodies():
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
-        extra = ["launch_mode", "project_id"] if model is contract.ClaudeRelaunchAnswer else []
+        extra = ["launch_mode", "project_id", "claude_config_dir"] if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
@@ -844,7 +845,7 @@ def test_the_coordinator_values():
     from typing import get_args
 
     from cowork.factory.events import StartedBy
-    from cowork.factory.schemas import FACTORY_API_VERSION
+    from cowork.factory.schemas import factory_api_markers
     from cowork.factory.coordinator import (
         FactoryCoordinator,
         FactoryCoordinatorReply,
@@ -856,8 +857,10 @@ def test_the_coordinator_values():
     from cowork.factory.work_item_contracts import NO_CODE_AGENTS
     from cowork.factory.worktree_routes import PrepareRequest
 
-    # The coordinator's contract arrived in version 7; test_factory_version.py pins the current one.
-    assert FACTORY_API_VERSION >= 7
+    # The coordinator's contract arrived in Factory API 7, so the factory-api-110
+    # marker, which stands for every change up to 110, covers it;
+    # test_factory_version.py pins the current markers.
+    assert "factory-api-110" in factory_api_markers()
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}

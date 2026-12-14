@@ -18,7 +18,8 @@ open, which it closes for good without its text
 The prompt that carried a written text gets a ``typed`` span over the text,
 in the join that labels a tray send's prompt spans (``typed_record_labels``),
 so the rule card's quote check counts the user's words from Chat and the
-panel as typed.
+panel as typed. A fixed line that desktop main supplies, a Deliver now's or a
+Sign off's, gets no span, since no person typed its words.
 """
 
 import hashlib
@@ -389,7 +390,8 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
 def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime) -> list[PromptSpan]:
     """The ``typed`` span of the text send the prompt ``started``, stamped
     ``at``, carries at its end, as typed alone or after the user's draft by
-    Send anyway, and the record it marks; empty when it carries none.
+    Send anyway, and the record it marks; empty when it carries none. A
+    fixed line's record (``_FIXED_LINE_BOXES``) is marked with no span.
 
     The prompt carries a record's text when the end of the prompt's
     comparison form (``_comparison_form``) has the SHA-256 and length of the
@@ -455,4 +457,8 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     ))
     found.typed_at = at
     session.add(found)
+    if found.box in _FIXED_LINE_BOXES:
+        # Cowork's fixed line is no person's words, so the rule card's quote check never counts it as typed. The mark
+        # stays, so the start read still closes the record as written (queued_sends).
+        return []
     return [PromptSpan(start=form[len(form) - length][1], end=form[-1][1] + 1, origin="typed")]
