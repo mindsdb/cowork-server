@@ -174,9 +174,9 @@ async def test_refused_origins_and_capacity(socket_caller, enabled, monkeypatch)
     assert await call(private, token) == "quote_not_typed"
     boundary(scope, start=False, index=7)
     assert not state(scope).open_asks
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: False)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: None)
     assert await call(private, token) == "memory_off"
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: True)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     for index in range(8, 11):
         boundary(scope, start=True, index=index)
         assert (await call(private, token, text=f"Rule {index}"))["state"] == "pending"
@@ -193,7 +193,8 @@ def test_a_proposal_result_has_either_a_state_or_an_error():
 
     pending = rule_proposals.ProposalResult(state="pending", ask_id="rule-1")
     assert pending.model_dump(exclude_none=True) == {"state": "pending", "ask_id": "rule-1"}
-    for neither_both_or_unknown in ({}, {"state": "pending", "error": "memory_off"}, {"state": "saved"}):
+    assert rule_proposals.ProposalResult(state="saved").model_dump(exclude_none=True) == {"state": "saved"}
+    for neither_both_or_unknown in ({}, {"state": "pending", "error": "memory_off"}, {"state": "kept"}):
         with pytest.raises(ValidationError):
             rule_proposals.ProposalResult(**neither_both_or_unknown)
 

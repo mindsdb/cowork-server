@@ -31,7 +31,8 @@ from cowork.factory.launch_memory import FactoryLaunchMemory
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_watch import check_memory_slot, memory_watch_targets
-from cowork.factory.models import EngineAdapterCursor, FactoryEventRow, MemorySource, MemorySlotVersion
+from cowork.factory.models import EngineAdapterCursor, FactoryEventRow, FactorySessionRow, MemorySource, MemorySlotVersion
+from cowork.factory.records_delete import delete_agent_records
 from cowork.factory import repository_facts as hints
 from cowork.factory.repository_facts import fact_id
 from cowork.factory.repository_memory import (
@@ -79,6 +80,14 @@ def memory_on(monkeypatch, factory_home):
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(factory_home.home / "memory"))
     monkeypatch.setattr(rule_proposals, "get_user_settings", lambda scope: UserSettings(memory_mode="copilot"))
     return factory_home.home / "memory"
+
+
+@pytest.fixture(params=["copilot", "autopilot"])
+def either_mode(request, monkeypatch, memory_on):
+    """Each enabled Memory mode, for checks that refuse a proposal before it could be saved. Under Autopilot a
+    refusal is the only check before the save."""
+    monkeypatch.setattr(rule_proposals, "get_user_settings", lambda scope: UserSettings(memory_mode=request.param))
+    return request.param
 
 
 @pytest.fixture
@@ -485,7 +494,7 @@ async def test_a_new_fact_past_what_memory_read_returns_is_refused(agent, memory
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_refusals_are_logged_and_save_nothing(agent, memory_on, monkeypatch):
+async def test_refusals_are_logged_and_save_nothing(agent, memory_on, either_mode, monkeypatch):
     scope, token, client = agent
     boundary(scope, start=True)
     bash(scope, "toolu_1")
@@ -508,7 +517,7 @@ async def test_refusals_are_logged_and_save_nothing(agent, memory_on, monkeypatc
                                   text="Use purple.", quote="purple") == "invalid_argument: Only a rule takes a kind"
     # A type mismatch is the bare code: only the model's own checks write a hint.
     assert await propose(client, token, evidence=7) == "invalid_argument"
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: False)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: None)
     assert await propose(client, token, evidence="toolu_1") == "memory_off"
     assert _outcomes(scope) == ["missing_evidence", "missing_evidence", "invalid_argument", "invalid_argument",
                                 "memory_off"]
@@ -591,7 +600,7 @@ CLAUDE_REFUSALS = {
 
 @pytest.mark.parametrize("case", CLAUDE_REFUSALS)
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_claude_evidence_refusals(agent, case, memory_on):
+async def test_claude_evidence_refusals(agent, case, memory_on, either_mode):
     scope, token, client = agent
     boundary(scope, start=True)
     evidence = "toolu_x"
@@ -771,7 +780,7 @@ CLAUDE_COMMAND_REFUSALS = {
 
 @pytest.mark.parametrize("case", CLAUDE_COMMAND_REFUSALS)
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_claude_command_refusals(agent, case, memory_on):
+async def test_claude_command_refusals(agent, case, memory_on, either_mode):
     scope, token, client = agent
     boundary(scope, start=True)
     evidence = "uv sync --locked"
@@ -898,7 +907,7 @@ CHAIN, FORM = hints.ON_ITS_OWN_HINT, hints.PLAIN_COMMAND_HINT
 ])
 @pytest.mark.parametrize("cite", ["command", "tool_use_id"])
 @pytest.mark.parametrize("agent", ["claude_code", "codex_engine"], indirect=True)
-async def test_evidence_must_keep_its_own_exit_code(agent, cite, command, hint, memory_on):
+async def test_evidence_must_keep_its_own_exit_code(agent, cite, command, hint, memory_on, either_mode):
     scope, token, client = agent
     if scope.harness == "codex_engine" and cite == "tool_use_id":
         pytest.skip("Codex cites only the command")
@@ -912,7 +921,7 @@ async def test_evidence_must_keep_its_own_exit_code(agent, cite, command, hint, 
         evidence = command
     result = await propose(client, token, evidence=evidence)
     if hint is None:
-        assert result["state"] == "pending"
+        assert result["state"] == ("saved" if either_mode == "autopilot" else "pending")
     else:
         # A command that only failed to split carries no credential, so its hint names none.
         assert result == f"evidence_not_found: {hint}"
@@ -1057,7 +1066,7 @@ async def test_a_codex_citation_whose_shell_escapes_its_script_finds_its_own_run
 
 @pytest.mark.parametrize("case", ENGINE_REFUSALS)
 @pytest.mark.parametrize("agent", ["codex_engine"], indirect=True)
-async def test_engine_evidence_refusals(agent, case, memory_on):
+async def test_engine_evidence_refusals(agent, case, memory_on, either_mode):
     scope, token, client = agent
     boundary(scope, start=True)
     evidence = "uv sync --locked"
@@ -1245,6 +1254,31 @@ async def test_the_running_watcher_sees_a_tier_its_first_saved_fact_created(agen
         path.write_text(f"- {FACT}\n- Added by hand.\n")
         await _until(lambda: any(ask.kind == "memory_change" for ask in read_factory_state(
             db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks))
+
+
+@pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
+async def test_a_records_delete_before_the_save_keeps_the_source_memories_shows(agent, memory_on, handoff_held):
+    """Every field of a fact's source that Memories shows comes from the card or the agent's row, which a records
+    delete keeps, so a Save after the agent's events are gone still names the agent, work item and command."""
+    scope, token, client = agent
+    boundary(scope, start=True)
+    bash(scope, "toolu_1")
+    pending = await propose(client, token, evidence="toolu_1")
+    boundary(scope, start=False)
+    # Delete records acts on a stopped agent.
+    with write_transaction(db_uri=scope.db_uri) as db:
+        stored = db.get_one(FactorySessionRow, "caller")
+        stored.projection = {**stored.projection, "state": "stopped", "line_code": "stopped"}
+        db.add(stored)
+    delete_agent_records(db_uri=scope.db_uri, user_id=scope.user_id, session_id="caller")
+    assert (await _answer(pending["ask_id"], "save")).status_code == 200
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8769") as api:
+        listed = await api.get("/api/v1/factory/memory/repositories", headers=WINDOW)
+    saved, = listed.json()["repositories"][0]["facts"]
+    assert {key: value for key, value in saved["source"].items() if key != "at"} == {
+        "agent": "build-caller", "work_item_id": scope.work_item_id, "work_item_title": "Teach the facts",
+        "session_id": "caller", "command": "uv sync --locked", "saved_by": "card",
+    }
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
@@ -1909,18 +1943,22 @@ async def test_a_dropped_fact_stays_dropped_and_facts_have_their_own_three_cards
     assert len(read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks) == 4
 
 
+@pytest.mark.parametrize("then", ["copilot", "autopilot"])
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_a_dropped_fact_blocks_its_text_in_its_own_repository_only(agent, handoff_held):
+async def test_a_dropped_fact_blocks_its_text_in_its_own_repository_only(agent, handoff_held, monkeypatch, then):
     scope, token, client = agent
     boundary(scope, start=True)
     bash(scope, "toolu_1")
     pending = await propose(client, token, evidence="toolu_1")
     boundary(scope, start=False)
     assert (await _answer(pending["ask_id"], "drop")).status_code == 200
+    # The drop holds in either mode, and Autopilot saves the same text for another repository at once.
+    monkeypatch.setattr(rule_proposals, "get_user_settings", lambda scope: UserSettings(memory_mode=then))
     boundary(scope, start=True, index=2)
     bash(scope, "toolu_2")
     assert await propose(client, token, evidence="toolu_2", text=FACT.replace(" ", "  ")) == "dropped_before"
-    assert (await propose(client, token, evidence="toolu_2", repo=AUTH))["state"] == "pending"
+    assert (await propose(client, token, evidence="toolu_2", repo=AUTH))["state"] == (
+        "saved" if then == "autopilot" else "pending")
     # A rule keeps its own drop, so the dropped fact's text is still a new rule.
     assert (await mcp.library_call(client, token, "memory_propose", **(RULE | {"text": FACT})))["state"] == "pending"
 
@@ -1957,7 +1995,7 @@ async def test_a_rule_joining_a_card_a_fact_opened_still_counts_the_rule_cards(a
 
 
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
-async def test_a_fact_outside_an_open_turn_has_no_card_to_join(agent):
+async def test_a_fact_outside_an_open_turn_has_no_card_to_join(agent, memory_on, either_mode):
     scope, token, client = agent
     bash(scope, "toolu_1")
     refusal = f"evidence_not_found: {hints.OPEN_TURN_HINT}"

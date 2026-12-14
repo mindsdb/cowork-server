@@ -216,8 +216,8 @@ def decide(*, session: Session, db_uri: str, row: AskRow, body: object, at: date
 
 
 def _dropped_hash(*, row: AskRow, item: RuleItem) -> str:
-    """A dropped item's ``FactoryDroppedRule`` key: a repository fact's blocks its text in its own repository only,
-    and any other item's blocks its exact text everywhere."""
+    """A dropped item's ``FactoryDroppedRule`` key: a repository fact's blocks its text, however spaced, in its own
+    repository only, as a Remove's does, and a rule's, profile line's or lesson's blocks its exact text everywhere."""
     from cowork.factory.repository_facts import fact_id
 
     if item.scope != "repository":

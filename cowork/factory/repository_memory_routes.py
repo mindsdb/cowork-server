@@ -1,4 +1,4 @@
-"""The repository facts Cowork's Memories page lists and removes."""
+"""The repository facts and saved project lessons Cowork's Memories page lists and removes."""
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse

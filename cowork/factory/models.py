@@ -1476,14 +1476,15 @@ class MemoryRuleQuote(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=UTCDateTime)
 
 
-#: ``card``: the user saved the fact from a rule card.
-FactSavedBy = Literal["card"]
+#: ``card``: the user saved it from a rule card. ``automatically``: Autopilot saved it with no card.
+FactSavedBy = Literal["card", "automatically"]
 
 
 class MemorySource(FactoryModel, table=True):
-    """Where a saved repository fact came from, keyed by its tier and the hash of its normalized text.
+    """Where each repository fact and each project lesson Cowork saved came from, on a card or by Autopilot, keyed
+    by its tier (the repository's key or the project's id) and the hash of its normalized text.
 
-    It copies the command and its ``tool.used`` event's data without the
+    It copies a fact's command and its ``tool.used`` event's data without the
     output, so a delete of the agent's events leaves the source intact. A card
     keeps the command and the agent's row keeps its name, so a delete before the
     Save loses none of what Memories shows, only ``tool_use_id`` and
