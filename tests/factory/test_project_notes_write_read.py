@@ -11,14 +11,17 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
+from uuid import UUID
 
 import httpx
 import pytest
 
 from cowork import capability_tokens as caps
 from cowork.capability_tokens import SessionScope
-from cowork.coding.project_models import RepositoryResource
-from cowork.factory import launches
+from cowork.coding.project_models import LocalFolderResource, RepositoryResource
+from cowork.db.session import get_engine
+from cowork.factory import launches, library
 from cowork.factory.ask_answers import AskError
 from cowork.factory.contract import SESSION_END_PATH
 from cowork.factory.hooks import create_hook_app
@@ -95,11 +98,14 @@ def hooks(factory_home) -> httpx.AsyncClient:
 
 
 def page_ids(factory_home, *, project_id: str) -> dict[str, str]:
+    """Each project page's id by its kind. The project holds at most one page of each kind."""
     rows = factory_home.rows(
         sql="SELECT kind, page_id FROM library_pages WHERE project_id = ? AND kind IN ('readme', 'context', 'state', 'log')",
         parameters=(project_id,),
     )
-    return dict(rows)
+    pages = dict(rows)
+    assert len(pages) == len(rows), rows
+    return pages
 
 
 def saves(factory_home, page_id: str) -> list[tuple]:
@@ -294,6 +300,23 @@ async def test_each_log_write_puts_one_entry_on_top_with_the_sidecars_day(zone, 
         (1, "user"), (2, "session"), (3, "session"), (4, "external"), (5, "session"), (6, "external"), (7, "session"),
         (8, "external"), (9, "session"),
     ]
+
+
+async def test_a_log_entry_is_one_line_and_a_full_log_names_its_limit(
+    api, factory_home, factory_work_item_project, monkeypatch,
+):
+    project_id = factory_work_item_project
+    async with api as client, hooks(factory_home) as mcp:
+        coord = await coordinator(client, factory_home, project_id=project_id)
+        log = partial(library_call, mcp, coord.token, "library_write", kind="log", title="Log")
+        assert await log(markdown="x" * 1001) == {"error": "invalid_argument", "max_chars": 1000}
+        assert (await log(markdown="x" * 1000))["version"] == 2
+        # The Log only grows. A full one refuses the next entry with the limit, and changes nothing.
+        monkeypatch.setattr(library, "LIBRARY_MAX_BODY_BYTES", 1200)
+        pages = page_ids(factory_home, project_id=project_id)
+        before = as_they_stand(factory_home, pages)
+        assert await log(markdown="y" * 300) == {"error": "page_file_too_large", "max_bytes": 1200}
+        assert as_they_stand(factory_home, pages) == before
 
 
 async def test_only_the_project_coordinator_saves_its_context_state_and_log(
@@ -524,6 +547,8 @@ async def test_work_item_list_names_the_project_and_its_repositories(
         assert listed == {"work_items": [], "project": {"label": "alpha", "repositories": []}}
         add_work_item_project_resources(
             RepositoryResource(id="api", name="API", source_url="https://github.com/example/api", default_branch="main"),
+            # A local folder is no repository, so the list leaves it out.
+            LocalFolderResource(id="notes", name="Notes", path="/work/notes", computer_id="this-mac"),
             RepositoryResource(id="web", name="Web", source_url="https://github.com/example/web", default_branch="staging"),
             # A checkout with no remote and no default branch names neither.
             RepositoryResource(id="scratch", name="Scratch", source_url="/work/scratch", computer_id="this-mac",
@@ -535,3 +560,11 @@ async def test_work_item_list_names_the_project_and_its_repositories(
         {"resource_id": "web", "repo": "example/web", "base_branch": "staging"},
         {"resource_id": "scratch", "repo": None, "base_branch": None},
     ]}
+
+
+async def test_work_item_list_refuses_once_the_project_is_gone(api, factory_home, factory_work_item_project):
+    async with api as client, hooks(factory_home) as mcp:
+        coord = await coordinator(client, factory_home, project_id=factory_work_item_project)
+        with get_engine(factory_home.db_uri).begin() as connection:
+            connection.exec_driver_sql("DELETE FROM projects WHERE id = ?", (UUID(factory_work_item_project).hex,))
+        assert await library_call(mcp, coord.token, "work_item_list") == "project_not_found"

@@ -35,6 +35,7 @@ from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, Res
 from cowork.factory.library_contracts import (
     ANALYSIS_KINDS,
     DELETABLE_KINDS,
+    LOG_ENTRY_MAX_CHARS,
     LOG_HEADING,
     PAGE_KINDS,
     PROJECT_NOTE_KINDS,
@@ -999,6 +1000,8 @@ def _write_project_page(
         if entry is not None:
             if not entry:
                 raise LibraryError("invalid_argument")
+            if len(entry) > LOG_ENTRY_MAX_CHARS:
+                raise LibraryError("invalid_argument", max_chars=LOG_ENTRY_MAX_CHARS)
             _encoded(markdown=entry)
         at = datetime.now(UTC)
         created: list[str] = []
@@ -1019,9 +1022,12 @@ def _write_project_page(
         if entry is not None:
             _keep_outside_edit_before_save(session=session, page=page, at=at)
             base = page.head_version
-            body = _body_bytes(markdown=_with_log_entry(
+            body = _encoded(markdown=_with_log_entry(
                 body=_markdown(body=_head_body(session=session, page=page)), entry=entry, day=at.astimezone().date(),
             ))
+            if len(body) > LIBRARY_MAX_BODY_BYTES:
+                # The Log only grows, so a full one names the limit, and the user moves older entries out of it.
+                raise LibraryError("page_file_too_large", max_bytes=LIBRARY_MAX_BODY_BYTES)
         else:
             body = _body_bytes(markdown=markdown)
             if base_version is None and not created:

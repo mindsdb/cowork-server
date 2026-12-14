@@ -48,6 +48,9 @@ PROJECT_NOTE_KINDS: tuple[ProjectNoteKind, ...] = get_args(ProjectNoteKind)
 PROJECT_PAGE_ADDRESS_PREFIX = "project:"
 #: The Log page's heading line. Each Log entry goes right under it, newest first.
 LOG_HEADING = "# Log"
+#: The longest Log entry, in characters: an entry is one line on a close, a drop, a reopen, a hand-off or a
+#: decision, and each later version of the Log keeps a copy of it.
+LOG_ENTRY_MAX_CHARS = 1000
 #: Where a project page's first body names the project's label.
 PROJECT_LABEL_MARK = "{label}"
 

@@ -169,8 +169,9 @@ class LibraryWriteInput(ToolInput):
     )
     title: str = Field(min_length=1, description="The page title. The project's context, state and log keep their own.")
     markdown: str = Field(description=(
-        "The complete Markdown body, up to 2 MiB of UTF-8. For kind log, one new Log entry: Cowork dates it and"
-        " puts it on top."
+        "The complete Markdown body, up to 2 MiB of UTF-8. For kind log, one new Log entry of up to 1,000"
+        " characters: Cowork dates it and puts it on top. A Log that would pass 2 MiB is refused with"
+        " page_file_too_large, and the user moves older entries out of it."
     ))
     page_id: str | None = Field(default=None, min_length=1)
     base_version: int | None = Field(default=None, ge=1, description=(
