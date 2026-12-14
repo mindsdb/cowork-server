@@ -206,6 +206,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/skills/{skill_id}/reset", ("POST",)): (
         "discard the person's version of a Factory skill and put the built-in back"
     ),
+    ("/api/v1/factory/sessions/{session_id}/resume", ("GET",)): "read the private resume notes of an agent and its coordinator",
+    ("/api/v1/factory/sessions/{session_id}/resume/confirm", ("POST",)): "edit those notes and authorize resuming work on the person's behalf",
+    ("/api/v1/factory/sessions/{session_id}/resume/signal", ("GET",)): "read the launch, conversation and turn the window is waiting for",
+    ("/api/v1/factory/sessions/{session_id}/resume/receipt", ("POST",)): "record a turn as a resume intervention by the person",
+    ("/api/v1/factory/sessions/{session_id}/resume/missing-transcript", ("POST",)): "end a Claude agent by reporting its transcript missing",
+    ("/api/v1/factory/sessions/{session_id}/resume/continuation", ("POST",)): "approve a new agent to continue work from the reviewed note",
     ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
         "refuse, on the person's behalf, an agent's request that the person end it"
     ),
@@ -1050,7 +1056,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Close, Drop and Reopen affect one item. A bulk transition and its grouped Undo affect the selection.
     # A tray send's Retry or Ask again types its notes again as the person's own input.
     # A text send's Resolve closes it and drops the words its Retry would type again.
-    assert len(proof_routes) <= 235, (
+    # Resume adds six routes for reviewing a note, confirming and acknowledging the turn, and continuing after a missing transcript.
+    assert len(proof_routes) <= 241, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

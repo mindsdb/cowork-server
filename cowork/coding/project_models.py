@@ -730,6 +730,9 @@ class PullRequestStatus(BaseModel):
     base_branch: str = Field(default="", exclude=True)
     reviews: list[dict[str, str]] = Field(default_factory=list, exclude=True)
     author: str | None = Field(default=None, exclude=True)
+    #: The ``owner/name`` of the repository the head branch lives in: another one for a fork's PR, and None when
+    #: GitHub no longer knows it, as after the fork was deleted.
+    head_repository: str | None = Field(default=None, exclude=True)
     unresolved_threads: list[UnresolvedReviewThread] = Field(default_factory=list, exclude=True)
 
 

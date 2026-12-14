@@ -361,8 +361,8 @@ ClaudeStartEffort = Literal["low", "medium", "high", "xhigh", "max"]
 CodexEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 
 #: The agent a work item's first Start launches, by its kind of work: PR
-#: review for ``pr_review``, and Start work for every other kind.
-FirstAgent = Literal["start_work", "pr_review"]
+#: review for ``pr_review``, Review for ``pr_fix``, and Start work for every other kind.
+FirstAgent = Literal["start_work", "pr_review", "review"]
 
 #: The agents a work item's first Start launches. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
@@ -378,6 +378,14 @@ COORDINATOR_RUNNING = "coordinator_running"
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_CHECK_PATH = "/api/v1/factory/sessions/{session_id}/close-check"
 
+#: The desktop window's preview, confirmation, launch signal and delivery receipt.
+SESSION_RESUME_PATH = "/api/v1/factory/sessions/{session_id}/resume"
+SESSION_RESUME_CONTINUATION_PATH = SESSION_RESUME_PATH + "/continuation"
+SESSION_RESUME_CONFIRM_PATH = SESSION_RESUME_PATH + "/confirm"
+SESSION_RESUME_MISSING_TRANSCRIPT_PATH = SESSION_RESUME_PATH + "/missing-transcript"
+SESSION_RESUME_SIGNAL_PATH = SESSION_RESUME_PATH + "/signal"
+SESSION_RESUME_RECEIPT_PATH = SESSION_RESUME_PATH + "/receipt"
+
 #: The user's Cancel on an agent's own request to end: the agent keeps running.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
@@ -389,6 +397,12 @@ SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/k
 #: other ask.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 ASK_MORE_TIME_PATH = "/api/v1/factory/asks/{ask_id}/more-time"
+
+#: The History of an agent's page and a work item's page: the signed-in
+#: account's closed asks of one work item or one agent, newest first
+#: (``cowork.factory.schemas.AnswerHistory``). Mirrored in cowork's
+#: src/shared/factory-contract.ts as ``FACTORY_ANSWERS_PATH``.
+FACTORY_ANSWERS_PATH = "/api/v1/factory/answers"
 
 #: Delete one agent's records, from its row in Agents. Answers 204, or 409
 #: ``agent_running`` while the agent runs, or 404 ``unknown_agent`` for a
@@ -928,9 +942,12 @@ def _absolute_path(value: str) -> str:
     return value
 
 
-CodexHomeText = Annotated[
+HostedConfigPath = Annotated[
     str, StringConstraints(min_length=1, max_length=CODEX_HOME_MAX_CHARS), AfterValidator(_absolute_path),
 ]
+
+CodexHomeText = HostedConfigPath
+
 
 #: The longest ask id the go check takes. Desktop main refuses a longer one
 #: before it asks. Mirrored in cowork's src/shared/factory-contract.ts.
@@ -1221,6 +1238,10 @@ class HostedTabSpawned(BaseModel):
     extra_dirs: list[str]
     resume_effort: str | None
     permission_pick: PermissionModeFlag | None
+    #: The actual Claude launch can offer bypass even when its current mode is plan.
+    bypass_available: bool | None = Field(default=None, strict=True)
+    #: Absolute profile used by this Claude process. Omitted by older desktops.
+    claude_config_dir: HostedConfigPath | None = None
     #: The tab row keeps none of it. ``none`` names the agent's missing tools
     #: on its Agents row (``hosted_tabs.record_spawned``).
     cowork_tools: CoworkTools
@@ -1228,7 +1249,7 @@ class HostedTabSpawned(BaseModel):
     #: tab's login shell sets it to an absolute path, else ``~/.codex``. None
     #: on Claude Code. The rollout reader finds a usage limit's reset time
     #: under it, since the sidecar's own environment may name another home.
-    codex_home: CodexHomeText | None = None
+    codex_home: HostedConfigPath | None = None
     #: True when the process runs Codex's trust step, as a launch that opened
     #: the trust step does, and as desktop main does in place of a restore's,
     #: Resume's or Reopen's ``codex resume``, or of a Start again's start line,
@@ -1356,6 +1377,14 @@ class RestorableTab(BaseModel):
     project_label: str | None
     #: The agent's state when its process ended with Cowork, from its row.
     state: SessionState
+    #: A turn was still open at quit or crash and the window can offer to continue it.
+    interrupted_step: bool
+    #: The stopped agent is listed only for a missing transcript check. It stays closed.
+    inspect_only: bool = False
+    claude_config_dir: HostedConfigPath | None = None
+    project_id: str
+    launch_mode: LaunchMode | None
+    conversation_empty: bool
     tab_open: bool
     #: The process the row last recorded; a crash leaves it set.
     pid: int | None
@@ -1435,6 +1464,7 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The session ``claude --resume <id>`` reopens.
     harness_session_id: SessionIdText
+    claude_config_dir: HostedConfigPath | None = Field(default=None, exclude_if=lambda value: value is None)
     effort: ClaudeStartEffort | None
     ultracode: bool
     #: The effort a resume passes; None once the agent reported another level,

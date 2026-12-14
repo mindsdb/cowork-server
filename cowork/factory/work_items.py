@@ -26,6 +26,7 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES,
+    PR_FIX,
     FlowAgent,
     SavedPrompt,
     WorkItem,
@@ -50,6 +51,10 @@ class WorkKindFixed(ValueError):
 
 class RepositoriesFixed(ValueError):
     """A repository already has the work item's branch, so the selection stays."""
+
+
+class PrFixNeedsStart(ValueError):
+    """Only the Start box makes a Fix my PR work item, after it checks that the PR is the user's own."""
 
 
 class BranchConflict(ValueError):
@@ -171,7 +176,12 @@ def _add_repositories(
 
 def create_work_item_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, require_checkout: bool = False,
+    branch: str | None = None,
 ) -> WorkItem:
+    """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
+    A Fix my PR item needs it, and its kind is fixed from the start."""
+    if (item.work_kind == PR_FIX) != (branch is not None):
+        raise PrFixNeedsStart
     repositories = resolve_work_item_repositories(
         session=session, project_id=project_id, selection=item.repositories, require_checkout=require_checkout,
     )
@@ -181,7 +191,8 @@ def create_work_item_in_transaction(
     now = datetime.now(UTC)
     row = FactoryWorkItemRow(
         owner_user_id=owner_user_id, project_id=canonical_project_id,
-        title=item.title, work_kind=item.work_kind, priority=item.priority, due=item.due,
+        title=item.title, work_kind=item.work_kind, work_kind_fixed=item.work_kind == PR_FIX, priority=item.priority,
+        due=item.due, branch=branch,
         sources=[source.model_dump(mode="json") for source in item.sources],
         item_type="work_item", state="draft", flow_step="start_work", mode="manual",
         parts=[], prs=[], combined_from=[], created_at=now, updated_at=now,
@@ -341,12 +352,15 @@ def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch
     def apply(session: Session, row: FactoryWorkItemRow) -> None:
         if "work_kind" in patch.model_fields_set and row.work_kind_fixed and row.work_kind != patch.work_kind:
             raise WorkKindFixed
+        if "work_kind" in patch.model_fields_set and patch.work_kind == PR_FIX and row.work_kind != PR_FIX:
+            raise PrFixNeedsStart
         if "repositories" in patch.model_fields_set:
             repositories = resolve_work_item_repositories(
                 session=session, project_id=row.project_id, selection=patch.repositories,
             )
             if [_selected(repo) for repo in _read(session=session, row=row).repositories] != [_selected(repo) for repo in repositories]:
-                if _branch_created(session=session, row=row):
+                # Fix my PR works in its PR's repository alone.
+                if _branch_created(session=session, row=row) or row.work_kind == PR_FIX:
                     raise RepositoriesFixed
                 openings = session.exec(select(AskRow).where(
                     AskRow.work_item_id == work_item_id, AskRow.user_id == owner_user_id,

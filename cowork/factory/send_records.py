@@ -64,8 +64,9 @@ from cowork.factory.events import (
     TurnEnded,
     TurnStarted,
 )
+from cowork.factory.mail_wake import acknowledge_delivery, refresh_mail
 from cowork.factory.measurement_contracts import EventSource
-from cowork.factory.models import FactoryEventRow, FactorySendRecordRow
+from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
 from cowork.factory.notifier import notifier_for
 from cowork.factory.send_record_contracts import (
     SEND_RECORD_AFTER_STATES,
@@ -79,6 +80,7 @@ from cowork.factory.send_record_contracts import (
     SendRecordWrite,
 )
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
+from cowork.factory.session_state import held_mail_ids
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     count_send_now,
@@ -183,6 +185,40 @@ def record_changed(*, record: FactorySendRecordRow, source: EventSource) -> Send
     )
 
 
+def _claim_mail_batch(*, session: Session, owner: str, project: str, write: SendRecordWrite) -> list[str]:
+    # The write transaction serializes the claim across all desktop controls.
+    # A removed record releases its claim. A written record advances the mailbox.
+    refresh_mail(session=session, session_id=write.session_id, user_id=owner, project_id=project)
+    row = session.get(FactorySessionRow, write.session_id)
+    if row is None or (row.user_id, row.project_id) != (owner, project):
+        raise SendRecordError(code="not_found")
+    batch = row.projection.get("mail_batch_id")
+    if batch is None or (write.mail_batch_id is not None and write.mail_batch_id != batch):
+        raise SendRecordError(code="send_record_closed")
+    record = FactorySendRecordRow
+    if session.exec(select(record.record_id).where(
+        record.owner_user_id == owner, record.session_id == write.session_id,
+        record.box == "mail_delivery", record.state == "queued",
+    ).limit(1)).first():
+        raise SendRecordError(code="send_record_queued")
+    return held_mail_ids(row.projection["mail_holds"])
+
+
+def _acknowledge_written_mail(*, session: Session, record: FactorySendRecordRow) -> None:
+    if record.box != "mail_delivery" or record.state != "written":
+        return
+    if record.mail_ids is None:
+        acknowledge_delivery(session=session, session_id=record.session_id, user_id=record.owner_user_id,
+                             through=record.created_at, project_id=record.project_id)
+        return
+    session.execute(sa.update(MailMessage).where(
+        MailMessage.user_id == record.owner_user_id, MailMessage.project_id == record.project_id,
+        MailMessage.to_session == record.session_id, col(MailMessage.id).in_(record.mail_ids),
+        col(MailMessage.manually_delivered_at).is_(None),
+    ).values(manually_delivered_at=record.written_at))
+    refresh_mail(session=session, session_id=record.session_id, user_id=record.owner_user_id, project_id=record.project_id)
+
+
 def write_send_record(
     *, db_uri: str, owner_user_id: str, record_id: str, write: SendRecordWrite,
 ) -> SendRecordAnswer:
@@ -242,14 +278,17 @@ def write_send_record(
             raise SendRecordError(code="harness_not_supported")
         now = datetime.now(UTC)
         before: str | None = None
+        repeat = False
         if record is None:
             if write.state != "queued":
                 raise SendRecordError(code="not_found")
+            mail_ids = (_claim_mail_batch(session=session, owner=owner_user_id, project=launch.project_id, write=write)
+                        if write.box == "mail_delivery" else None)
             names = agent_names(
                 session=session, user_id=owner_user_id, project_id=launch.project_id, session_ids=[write.session_id],
             )
             record = FactorySendRecordRow(
-                record_id=record_id, owner_user_id=owner_user_id, project_id=launch.project_id,
+                record_id=record_id, owner_user_id=owner_user_id, project_id=launch.project_id, mail_ids=mail_ids,
                 session_id=write.session_id, agent_name=names.get(write.session_id, write.session_id),
                 harness=harness, box=write.box, state="queued", launch_seq=launch.seq,
                 created_at=now, updated_at=now,
@@ -263,15 +302,20 @@ def write_send_record(
             elif write.state == "queued" and record.state in SEND_RECORD_RETRY_STATES:
                 return _answer(record=record)
             elif record.state == write.state or (write.state == "written" and record.written_at is not None):
-                return _answer(record=record)
+                repeat = True
             else:
                 raise SendRecordError(code="send_record_closed")
         else:
             before = record.state
         delivered: Literal["to_type", "queued"] | None = None
         reads = NO_TYPING_READS
-        record.updated_at = now
-        if write.state == "queued":
+        if not repeat:
+            record.updated_at = now
+        if repeat:
+            # A repeat answers the record as it stands. Older clients may have
+            # recovered a typed mail delivery without advancing the mailbox.
+            _acknowledge_written_mail(session=session, record=record)
+        elif write.state == "queued":
             assert write.text is not None
             record.text = write.text
             record.launch_seq = launch.seq
@@ -289,18 +333,26 @@ def write_send_record(
                 delivered = "queued"
             else:
                 _close(record=record, state="tab_gone", reason=None)
-            queue_check(send=record, now=now)
+            if record.box != "mail_delivery":
+                queue_check(send=record, now=now)
         elif write.state == "written":
             assert write.entered_at is not None
             record.launch_seq = launch.seq
-            _type(record=record, at=min(write.entered_at.astimezone(UTC), now))
+            if record.box == "mail_delivery":
+                _keep_digest(record=record)
+                record.written_at = min(write.entered_at.astimezone(UTC), now)
+                _close(record=record, state="written", reason=None)
+                _acknowledge_written_mail(session=session, record=record)
+            else:
+                _type(record=record, at=min(write.entered_at.astimezone(UTC), now))
             if write.send_now:
                 redirect_at = record.written_at
         else:
             _close(record=record, state=write.state, reason=write.reason)
-        if before is not None and record.state != before:
+        # A mail delivery is shown nowhere after its typing, so its moves write no event.
+        if before is not None and record.state != before and record.box != "mail_delivery":
             changes.append(record_changed(record=record, source="window"))
-        if record.state == "written" and record.typed_at is not None:
+        if not repeat and record.state == "written" and record.typed_at is not None:
             _read(record=record, at=record.typed_at)
             changes.append(record_changed(record=record, source="window"))
         session.add(record)
@@ -310,6 +362,8 @@ def write_send_record(
         answered = _answer(record=record, delivered=delivered, reads=reads)
     if changes:
         notifier_for(db_uri=db_uri).publish()
+    if write.state == "written" and write.box == "mail_delivery":
+        notifier_for(db_uri=db_uri).publish_state_change()
     if redirect_at is not None:
         count_send_now(db_uri=db_uri, session_id=write.session_id, at=redirect_at)
     return answered
@@ -371,7 +425,7 @@ def list_send_records(*, db_uri: str, owner_user_id: str, session_id: str) -> Se
     record = FactorySendRecordRow
     with read_transaction(db_uri=db_uri) as session:
         rows = session.exec(select(record).where(
-            record.owner_user_id == owner_user_id, record.session_id == session_id,
+            record.owner_user_id == owner_user_id, record.session_id == session_id, record.box != "mail_delivery",
             col(record.state).in_(sorted(SEND_RECORD_AFTER_STATES)),
         ).order_by(col(record.created_at), col(record.record_id))).all()
         return SendRecordList(records=[_row(record=found) for found in rows])
@@ -394,7 +448,8 @@ def close_send_records_at_records_delete(*, session: Session, session_id: str) -
         col(record.session_id) == session_id, col(record.state) == "queued",
     ).values(
         state="removed", reason=None, text=None, text_sha256=None, text_length=None, writer_state=None,
-        typed_at=None, reading_turn_index=None, check_due_at=None, updated_at=now, records_deleted_at=now,
+        typed_at=None, reading_turn_index=None, check_due_at=None, mail_ids=None, updated_at=now,
+        records_deleted_at=now,
     )).rowcount
 
 
@@ -404,14 +459,23 @@ _UNSENT_STATES = ("tab_gone", "removed")
 
 
 def _close(
-    *, record: FactorySendRecordRow, state: Literal["tab_gone", "removed"], reason: SendRecordReason | None,
+    *, record: FactorySendRecordRow, state: Literal["written", "tab_gone", "removed"], reason: SendRecordReason | None,
 ) -> None:
-    """Close the record unsent, as ``state`` with ``reason``. It keeps its
-    text until a box takes the words back (``take_send_record``)."""
+    """Close the record as ``state`` with ``reason``: a mail delivery at its
+    typing (``written``), which drops its fixed text, or any record unsent
+    (``tab_gone``, ``removed``), which keeps its text until a box takes the
+    words back (``take_send_record``). A mail delivery closed unsent drops
+    its text and releases its mail batch instead."""
     record.state = state
     record.reason = reason
-    record.writer_state = None
     record.check_due_at = None
+    if state == "written":
+        record.text = None
+    else:
+        record.writer_state = None
+        if record.box == "mail_delivery":
+            record.text = None
+            record.mail_ids = None
 
 
 def _type(*, record: FactorySendRecordRow, at: datetime) -> None:
@@ -483,17 +547,26 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
     record = FactorySendRecordRow
     owned = record.owner_user_id == owner_user_id
     changes: list[SendRecordChanged] = []
+    recovered_mail = False
     with write_transaction(db_uri=db_uri) as session:
         now = datetime.now(UTC)
         for typed in session.exec(select(record).where(
             owned, record.state == "queued", col(record.typed_at).is_not(None),
         )).all():
             assert typed.typed_at is not None
-            _type(record=typed, at=typed.typed_at)
-            _read(record=typed, at=typed.typed_at)
             typed.updated_at = now
+            if typed.box == "mail_delivery":
+                # A mail delivery's fixed text closes at its typing and advances the mailbox.
+                _keep_digest(record=typed)
+                typed.written_at = typed.typed_at
+                _close(record=typed, state="written", reason=None)
+                _acknowledge_written_mail(session=session, record=typed)
+                recovered_mail = True
+            else:
+                _type(record=typed, at=typed.typed_at)
+                _read(record=typed, at=typed.typed_at)
+                changes.append(record_changed(record=typed, source="window"))
             session.add(typed)
-            changes.append(record_changed(record=typed, source="window"))
         session.flush()
         for change in changes:
             append_in_transaction(session=session, event=change)
@@ -512,6 +585,8 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
         )
     if changes:
         notifier_for(db_uri=db_uri).publish()
+    if recovered_mail:
+        notifier_for(db_uri=db_uri).publish_state_change()
     return read
 
 
@@ -600,7 +675,9 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     found.typed_at = at
     found.reading_turn_index = started.data.turn_index
     changed = None
-    if found.state != "queued":
+    # A mail delivery is a fixed nudge, not a message that wants an answer:
+    # its prompt marks it, and it never reads.
+    if found.state != "queued" and found.box != "mail_delivery":
         _read(record=found, at=at)
         found.updated_at = at
         changed = record_changed(record=found, source="sidecar")
@@ -735,7 +812,7 @@ def attend_records_at_launch_end(
     record = FactorySendRecordRow
     for found in _writer_records(
         session=session, session_id=session_id, user_id=user_id, project_id=project_id,
-        matching=and_(col(record.launch_seq) < before, or_(
+        matching=and_(col(record.launch_seq) < before, record.box != "mail_delivery", or_(
             record.state == "read",
             and_(record.state == "queued", col(record.reading_turn_index).is_not(None)),
         )),

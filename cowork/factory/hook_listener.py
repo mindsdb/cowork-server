@@ -136,7 +136,11 @@ def _bind(home: Path, resources: ExitStack) -> tuple[Path, socket.socket]:
         published = _publish_pointer(pointer, path)
         resources.callback(_remove_if_same, pointer, published)
     # Only the sidecar that owns this socket may publish its checkout's helper.
-    install_mcp_shim(home=home)
+    install_mcp_shim(home=home, helper="cowork-mcp")
+    try:
+        install_mcp_shim(home=home, helper="cowork-mail")
+    except OSError:
+        logger.warning("Could not install cowork-mail for Claude Code; its launch preflight will retry")
     return path, sock
 
 
@@ -195,40 +199,54 @@ async def serve_hook_app(app: ASGIApp, *, home: Path) -> HookListener:
         raise
 
 
-def install_mcp_shim(*, home: Path) -> None:
+def install_mcp_shim(*, home: Path, helper: str | None = None) -> None:
     # Keep the stable shim in process listings, even when the checkout or its
     # Python path contains spaces. Python reads the shell preamble as a string.
     command = shlex.join(mcp_bridge.shim_interpreter())
     script = os.path.abspath(mcp_bridge.__file__)
-    shim = (
-        f'#!/bin/sh\n""":"\nexec {command} "$0" "$@"\n":"""\n'
-        f'import runpy\nrunpy.run_path({script!r}, run_name="__main__")\n'
-    ).encode()
+    prefix = f'#!/bin/sh\n""":"\nexec {command} "$0" "$@"\n":"""\n'
+    entries = {
+        "cowork-mcp": f'import runpy\nrunpy.run_path({script!r}, run_name="__main__")\n',
+        "cowork-mail": (
+            f'import runpy, sys\ntry:\n    wait = runpy.run_path({script!r})["mail_wait"]\n'
+            'except OSError:\n    sys.exit(0)\nsys.exit(wait(sys.argv[1:]))\n'
+        ),
+    }
     with opened_subdir_nofollow(home, "bin", create=True) as directory:
-        try:
-            info = dir_lstat(directory, "cowork-mcp")
-            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
-                fd = dir_open(directory, "cowork-mcp", os.O_RDONLY | os.O_NONBLOCK | O_NOFOLLOW)
-                with os.fdopen(fd, "rb") as stream:
-                    if os.path.samestat(info, os.fstat(fd)) and stream.read(len(shim) + 1) == shim:
-                        return
-        except FileNotFoundError:
-            pass
-        dir_atomic_write(directory, "cowork-mcp", content=shim, mode=0o700)
+        for name, entry in entries.items():
+            if helper is not None and helper != name:
+                continue
+            shim = (prefix + entry).encode()
+            try:
+                info = dir_lstat(directory, name)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
+                    fd = dir_open(directory, name, os.O_RDONLY | os.O_NONBLOCK | O_NOFOLLOW)
+                    with os.fdopen(fd, "rb") as stream:
+                        if os.path.samestat(info, os.fstat(fd)) and stream.read(len(shim) + 1) == shim:
+                            continue
+            except FileNotFoundError:
+                pass
+            dir_atomic_write(directory, name, content=shim, mode=0o700)
 
 
-async def start_hook_listener(api: FastAPI) -> HookListener | WindowsMcpListener | None:
+async def start_hook_listener(api: FastAPI, *, factory_store: str | None = None) -> HookListener | WindowsMcpListener | None:
     if tenant_scope_required() or sys.platform not in {"darwin", "linux", "win32"}:
         return None
     from cowork.factory.hooks import create_hook_app
 
     home = cowork_home()
-    app = create_hook_app(db_uri=get_app_settings().database.uri, account_home=home)
+    db_uri = factory_store or get_app_settings().database.uri
+    app = create_hook_app(db_uri=db_uri, account_home=home)
+    if factory_store is not None:
+        from cowork.factory.claude_mail_feedback import pending_feedback
+
+        for submit in await asyncio.to_thread(pending_feedback, db_uri):
+            app.state.hook_receiver.defer_feedback(submit, recovered=True)
+    api.state.hook_receiver = app.state.hook_receiver
     if sys.platform == "win32":
         listener = WindowsMcpListener(app)
     else:
         listener = await serve_hook_app(app, home=home)
-    api.state.hook_receiver = app.state.hook_receiver
     return listener
 
 

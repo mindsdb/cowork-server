@@ -621,6 +621,7 @@ def test_a_writer_on_another_harness_refuses_the_send(*, factory_home, library_a
     ("needs_you", "full", False, "needs_you"),
     ("waiting_on_approval", "full", False, "needs_you"),
     ("working", "full", True, "needs_you"),
+    ("stopped", "full", False, "stopped"),
     ("interrupted", "full", False, "stopped"),
     ("failed", "full", False, "stopped"),
     ("starting", "full", False, "no_input_state"),
@@ -658,16 +659,6 @@ def test_a_writer_that_takes_no_input_yet_queues_the_send_with_its_message(
     resolve = library_api.post(_resolve(send_id=send_id), headers=WINDOW)
     assert (resolve.status_code, resolve.json()["detail"]) == (409, "send_queued")
     assert tray_events(db_uri=factory_home.db_uri) == [(send_id, "queued", reason, "window")]
-
-
-def test_a_writer_the_users_stop_left_at_its_prompt_takes_the_send_as_an_idle_one(
-    *, factory_home, library_api, page, writer,
-):
-    set_state(db_uri=factory_home.db_uri, state="stopped")
-    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
-    assert (answer["delivered"], answer["writer_state"], answer["reason"]) == ("to_type", "idle", None)
-    report = library_api.post(_delivery(send_id=answer["send_id"]), json=written(), headers=MAIN)
-    assert report.json()["state"] == "typed"
 
 
 def test_a_writer_whose_terminal_exited_holds_the_send_as_tab_gone(*, factory_home, library_api, page, writer):
@@ -813,7 +804,7 @@ def _projection(*, state: SessionState, watch_level: str = "full", blocking: boo
 EXPECTED_ANSWERS: dict[str, str] = {
     "starting": "no_input_state", "waiting_on_trust": "needs_you", "waiting_on_approval": "needs_you",
     "working": "working", "needs_you": "needs_you", "waiting_outside": "no_input_state",
-    "limit_reached": "no_input_state", "idle": "idle", "stopping": "no_input_state", "stopped": "idle",
+    "limit_reached": "no_input_state", "idle": "idle", "stopping": "no_input_state", "stopped": "stopped",
     "interrupted": "stopped", "failed": "stopped", "done": "tab_gone",
 }
 
@@ -826,9 +817,8 @@ def test_every_agents_state_has_its_own_answer(*, state):
     assert answer == EXPECTED_ANSWERS[state]
     if projection.group == "needs_you":
         assert answer == "needs_you"
-    # The user's Stop leaves the writer at its prompt; an exit waits for Resume.
     if projection.group == "stopped":
-        assert answer == ("idle" if state == "stopped" else "stopped")
+        assert answer == "stopped"
     # A writer whose hooks don't all reach the sidecar never takes typed
     # input, while a dialog and a wait for Resume answer as they do at full watch.
     degraded = answer if answer in ("needs_you", "stopped") else "no_input_state"

@@ -20,14 +20,17 @@ from cowork.factory.contract import (
     FACTORY_QUEUED_SENDS_PATH,
     FACTORY_SEND_RECORD_PATH,
     FACTORY_SEND_RECORD_TAKEN_PATH,
+    FACTORY_SEND_RECORDS_PATH,
     FACTORY_SIGNED_IN_HEADER,
 )
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryEventRow, FactorySendRecordRow
+from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
+from cowork.factory.notifier import notifier_for
 from cowork.factory.records import read_interventions
 from cowork.factory.records_delete import delete_agent_records, delete_all_records
 from cowork.factory.send_records import record_key
+from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_message import submitted_positions
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.tray_setup import (
@@ -124,6 +127,123 @@ def test_a_queued_write_to_an_idle_writer_answers_to_type_and_keeps_the_text(*, 
     assert (stored.owner_user_id, stored.harness, stored.writer_state, stored.launch_seq) == (
         OWNER, "claude_code", "idle", writer,
     )
+
+
+def _held_message(*, db_uri, mail_id, created_at=None):
+    from cowork.factory.mail_wake import refresh_mail
+
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(FactorySessionRow, WRITER)
+        row.projection = {**row.projection, "mail_holds": {**row.projection.get("mail_holds", {}), mail_id: "permission_class"}}
+        db.add(MailMessage(id=mail_id, user_id=OWNER, project_id=PROJECT, from_session="review",
+                           to_session=WRITER, kind="mail", subject="review", body="ready", created_at=created_at or datetime.now(UTC)))
+        db.flush()
+        refresh_mail(session=db, session_id=WRITER, user_id=OWNER, project_id=PROJECT)
+        return row.projection["mail_batch_id"]
+
+
+def test_mail_delivery_accepts_only_the_fixed_text_and_returns_no_draft_when_removed(*, store, library_api, writer):
+    fixed = "Read your new messages with mail_read."
+    assert _put(client=library_api, body=_queued(text="sender's subject", box="mail_delivery")).status_code == 422
+    set_state(db_uri=store.db_uri, state="needs_you")
+    batch = _held_message(db_uri=store.db_uri, mail_id="held")
+    body = _queued(text=fixed, box="mail_delivery", mail_batch_id=batch)
+    held = _put(client=library_api, body=body)
+    assert _put(client=library_api, body=body, record_id=OTHER_RECORD).status_code == 409
+    assert held.json()["delivered"] == "queued", held.text
+    removed = _put(client=library_api, body=_closed(state="removed", reason="removed_by_user", box="mail_delivery"))
+    assert removed.json()["record"]["text"] is None, removed.text
+    assert _put(client=library_api, body=body, record_id=OTHER_RECORD).json()["delivered"] == "queued"
+
+
+def test_written_mail_delivery_clears_only_earlier_holds_and_refreshes_the_window(store, library_api, writer, monkeypatch):
+    batch = _held_message(db_uri=store.db_uri, mail_id="before-click")
+    body = _queued(text="Read your new messages with mail_read.", box="mail_delivery", mail_batch_id=batch)
+    assert _put(client=library_api, body=body).json()["delivered"] == "to_type"
+    claimed = _record(store=store)
+    assert claimed.mail_ids == ["before-click"]
+    _held_message(db_uri=store.db_uri, mail_id="after-click", created_at=claimed.created_at - timedelta(days=1))
+    observed = []
+
+    def on_refresh():
+        with read_transaction(db_uri=store.db_uri) as db:
+            observed.append(db.get(FactorySessionRow, WRITER).projection["mail_holds"])
+            first = db.get(MailMessage, "before-click")
+            assert first.manually_delivered_at is not None and first.read_at is None and first.announced_at is None
+            assert db.get(MailMessage, "after-click").manually_delivered_at is None
+
+    monkeypatch.setattr(notifier_for(db_uri=store.db_uri), "publish_state_change", on_refresh)
+    answer = _put(client=library_api, body=_written(box="mail_delivery"))
+    assert answer.status_code == 200, answer.text
+    assert observed == [{"after-click": "permission_class"}]
+    assert _put(client=library_api, body=body, record_id=OTHER_RECORD).status_code == 409
+    with read_transaction(db_uri=store.db_uri) as db:
+        new_batch = db.get(FactorySessionRow, WRITER).projection["mail_batch_id"]
+    assert _put(client=library_api, body={**body, "mail_batch_id": new_batch}, record_id=OTHER_RECORD).status_code == 200
+
+
+def test_a_written_mail_delivery_gets_no_after_send_states_and_no_list_row(store, library_api, writer):
+    # A mail delivery is a fixed nudge, not a message that wants an answer.
+    batch = _held_message(db_uri=store.db_uri, mail_id="nudge")
+    body = _queued(text="Read your new messages with mail_read.", box="mail_delivery", mail_batch_id=batch)
+    assert _put(client=library_api, body=body).status_code == 200
+    assert _record(store=store).check_due_at is None
+    assert _put(client=library_api, body=_written(box="mail_delivery")).status_code == 200
+    written = _record(store=store)
+    assert (written.state, written.text, written.check_due_at) == ("written", None, None)
+    assert settle_due_sends(db_uri=store.db_uri, now=datetime.now(UTC) + timedelta(hours=1)) == 0
+    assert _record(store=store).state == "written"
+    listed = library_api.get(FACTORY_SEND_RECORDS_PATH, params={"session_id": WRITER})
+    assert (listed.status_code, listed.json()) == (200, {"records": []})
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "send_record.changed")).all() == []
+
+
+def test_recovered_mail_delivery_and_repeated_completion_acknowledge_only_the_original_batch(store, library_api, writer):
+    batch = _held_message(db_uri=store.db_uri, mail_id="first")
+    body = _queued(text="Read your new messages with mail_read.", box="mail_delivery", mail_batch_id=batch)
+    assert _put(client=library_api, body=body).status_code == 200
+    _held_message(db_uri=store.db_uri, mail_id="second", created_at=_record(store=store).created_at - timedelta(days=1))
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactorySendRecordRow, RECORD).typed_at = datetime.now(UTC)
+    result = send_records.queued_sends(db_uri=store.db_uri, owner_user_id=OWNER)
+    assert result.records == [] and _record(store=store).state == "written"
+    with write_transaction(db_uri=store.db_uri) as db:
+        row = db.get(FactorySessionRow, WRITER)
+        assert row.projection["mail_holds"] == {"second": "permission_class"}
+        assert row.projection.get("mail_delivered_through") is None
+        first = db.get(MailMessage, "first")
+        assert first.manually_delivered_at == db.get(FactorySendRecordRow, RECORD).written_at
+        assert first.read_at is None and first.announced_at is None
+        assert db.get(MailMessage, "second").manually_delivered_at is None
+    assert _put(client=library_api, body=_written(box="mail_delivery")).status_code == 200
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.get(FactorySessionRow, WRITER).projection["mail_holds"] == {"second": "permission_class"}
+        assert db.get(MailMessage, "second").manually_delivered_at is None
+
+
+def test_recovery_of_a_pre_upgrade_mail_send_without_claimed_ids_uses_its_original_timestamp(store, library_api, writer):
+    batch = _held_message(db_uri=store.db_uri, mail_id="first")
+    body = _queued(text="Read your new messages with mail_read.", box="mail_delivery", mail_batch_id=batch)
+    assert _put(client=library_api, body=body).status_code == 200
+    record = _record(store=store)
+    _held_message(db_uri=store.db_uri, mail_id="second", created_at=record.created_at + timedelta(seconds=1))
+    with write_transaction(db_uri=store.db_uri) as db:
+        legacy = db.get(FactorySendRecordRow, RECORD)
+        legacy.mail_ids = None
+        legacy.typed_at = datetime.now(UTC)
+    assert send_records.queued_sends(db_uri=store.db_uri, owner_user_id=OWNER).records == []
+    with write_transaction(db_uri=store.db_uri) as db:
+        row = db.get(FactorySessionRow, WRITER)
+        assert row.projection["mail_holds"] == {"second": "permission_class"}
+        # A record already recovered by an older version may lack the acknowledgement too.
+        row.projection = {**row.projection, "mail_delivered_through": None}
+    assert _put(client=library_api, body=_written(box="mail_delivery")).status_code == 200
+    with read_transaction(db_uri=store.db_uri) as db:
+        row = db.get(FactorySessionRow, WRITER)
+        assert datetime.fromisoformat(row.projection["mail_delivered_through"]) == record.created_at
+        assert row.projection["mail_holds"] == {"second": "permission_class"}
+        assert db.get(MailMessage, "first").manually_delivered_at is None
 
 
 @pytest.mark.parametrize(("state", "reason"), [
