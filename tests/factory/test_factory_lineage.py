@@ -698,10 +698,14 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
         engine.dispose()
 
 
-def test_the_send_checks_rollback_drops_its_seven_columns_alone_and_upgrades_again(factory_home):
-    """Rolling back the send checks' revision ``ef7e5a025404`` drops the seven columns it adds and nothing else, and
-    the next upgrade adds them again. It is a sibling under the joins, so the rollback goes down to it first and then
-    one step down its own branch: a downgrade to the repository facts' join ``e97b69664e07`` leaves it in place."""
+def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repository_facts_join_and_upgrades_again(
+    factory_home,
+):
+    """Rolling back to the sidecar before the send checks, as FACTORY.md says, goes newest first: the hosted tabs'
+    start mode, then the coordinator hand-offs with a downgrade to the repository facts' join ``e97b69664e07``, which
+    leaves the send checks' revision ``ef7e5a025404`` in place on its own branch, and last one step down that branch.
+    It ends at ``e97b69664e07`` alone, the head of the sidecar before the send checks, without their seven columns,
+    and the next upgrade adds them again."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -726,19 +730,14 @@ def test_the_send_checks_rollback_drops_its_seven_columns_alone_and_upgrades_aga
             config.attributes["connection"] = connection
             every_column = all_columns(connection)
             assert send_checks <= every_column
+            command.downgrade(config, "07f2d2869f47")
+            command.downgrade(config, "07f2d2869f47@-1")
             command.downgrade(config, "e97b69664e07")
             assert "ef7e5a025404" in lineage.factory_heads(connection=connection)
             assert send_checks <= all_columns(connection)
-
-        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
-        with engine.begin() as connection:
-            config = lineage.factory_alembic_config()
-            config.attributes["connection"] = connection
-            command.downgrade(config, "ef7e5a025404")
-            assert "ef7e5a025404" in lineage.factory_heads(connection=connection)
             command.downgrade(config, "ef7e5a025404@-1")
-            assert lineage.factory_heads(connection=connection) == _heads_without(revision="ef7e5a025404")
-            assert all_columns(connection) == every_column - send_checks
+            assert lineage.factory_heads(connection=connection) == ("e97b69664e07",)
+            assert not send_checks & all_columns(connection)
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
