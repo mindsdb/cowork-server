@@ -32,6 +32,9 @@ from cowork.factory.write_path import read_transaction, write_transaction
 SessionId = Annotated[str, Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)]
 AttemptId = Annotated[str, Field(min_length=1, max_length=128)]
 StopHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+#: Who asked for a Stop, as its ``stop.requested`` event's source says: the window for the user's Stop, the sidecar
+#: for a Stop it asks for itself, such as stopping an idle agent whose branch folders another agent takes.
+StopRequester = Literal["window", "sidecar"]
 
 
 class StopRequest(BaseModel):
@@ -196,26 +199,29 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
 
 
 def _append(session: Session, record: FactorySessionRow, data: StopRequestedData | StopUpdatedData | StoppedData,
-            *, deferred: bool = False, at: datetime | None = None) -> SessionProjection:
+            *, deferred: bool = False, requested_by: StopRequester = "window",
+            at: datetime | None = None) -> SessionProjection:
+    """Append a Stop's event. A ``stop.requested`` names ``requested_by``; a later event names the sidecar when it
+    carries out a Stop it held (``deferred``), else the window."""
     row = SessionProjection.model_validate(record.projection)
     scope = dict(
         session_id=record.session_id, user_id=record.user_id, project_id=record.project_id,
-        work_item_id=row.work_item_id, harness=row.harness, harness_session_id=row.harness_session_id,
-        source="sidecar" if deferred else "window", at=at,
+        work_item_id=row.work_item_id, harness=row.harness, harness_session_id=row.harness_session_id, at=at,
     )
+    carried_out_by: Literal["window", "sidecar"] = "sidecar" if deferred else "window"
     if isinstance(data, StopRequestedData):
-        event = StopRequested(data=data, **scope)
+        event = StopRequested(data=data, source=requested_by, **scope)
     elif isinstance(data, StoppedData):
-        event = Stopped(data=data, **scope)
+        event = Stopped(data=data, source=carried_out_by, **scope)
     else:
-        event = StopUpdated(data=data, **scope)
+        event = StopUpdated(data=data, source=carried_out_by, **scope)
     append_in_transaction(session=session, event=event)
     return SessionProjection.model_validate(record.projection)
 
 
 def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequest | None, ready_only: bool,
                at: datetime, how: StopHow = "now", closed_item: FactoryWorkItemRow | None = None,
-               defer_command: bool = False) -> tuple[StopCommand | None, bool]:
+               defer_command: bool = False, requested_by: StopRequester = "window") -> tuple[StopCommand | None, bool]:
     row = SessionProjection.model_validate(record.projection)
     attempt = row.stop_attempt
     force = request is not None and request.force
@@ -252,7 +258,7 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         row = _append(session, record, StopRequestedData(
             attempt_id=attempt_id, how=how,
             interrupt_pending=bool(request and request.interrupt_pending),
-        ), at=at)
+        ), requested_by=requested_by, at=at)
         attempt = row.stop_attempt
         if closed_item and attempt and attempt.id == attempt_id:
             work_item_cleanup_stops.bind_attempt(closed_item, record, attempt_id)
