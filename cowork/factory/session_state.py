@@ -317,8 +317,11 @@ class SessionProjection(SessionRow):
     @property
     def interrupted_on_restore(self) -> bool:
         """A restore must keep an offer for work cut by quit or crash until the user's next turn."""
-        return (
-            self.interrupted_step_at is not None or self.state == "interrupted" or self.deleted_turn_index is not None
+        if self.interrupted_step_at is not None or self.state == "interrupted":
+            return True
+        # A usage limit already suspended the turn before the process closed.
+        return self.state != "limit_reached" and (
+            self.deleted_turn_index is not None
             or (self.state in _TURN_STATES and self.turn_index is not None and not self.idle_under_ask)
         )
 
