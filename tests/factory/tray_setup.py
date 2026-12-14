@@ -6,7 +6,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from cowork import app_secret
-from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.capability_tokens import CapabilityRecord
 from cowork.factory import events, library
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_permission_asks import ClaudePermissions
@@ -26,6 +26,7 @@ from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
 from cowork.factory.records import launch_pick
 from cowork.factory.session_state import BlockingAsk, SessionProjection
+from cowork.factory.token_routes import _session_scope
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests._launch_handoff import PROOF, SECRET
 
@@ -112,10 +113,8 @@ def recorded_writer(*, db_uri: str) -> int:
 
 
 def hook_capability(*, db_uri: str, seq: int, session_id: str = WRITER) -> CapabilityRecord:
-    return CapabilityRecord(purpose="hooks", session_id=session_id, scope=SessionScope(
-        db_uri=db_uri, user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", harness="claude_code",
-        flow_agent="build", launch_mode="own_login", launch_seq=seq,
-    ))
+    scope = _session_scope(db_uri=db_uri, session_id=session_id, expected_seq=seq)
+    return CapabilityRecord(purpose="hooks", session_id=session_id, scope=scope)
 
 
 @cache

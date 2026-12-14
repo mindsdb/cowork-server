@@ -148,6 +148,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/library/pages/{page_id}/read", ("POST",)): "mark a Library page read on the person's behalf",
     ("/api/v1/factory/library/pages/{page_id}/unread", ("POST",)): "mark a Library page unread on the person's behalf",
+    ("/api/v1/factory/library/pages/{page_id}/images", ("POST",)): (
+        "store an image in the project's Library folder as the person's paste, which the page's next version links"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/versions", ("POST",)): (
         "save the agent's own words as a Library page version by the person, on any of the person's pages, a source"
         " page that every agent in the Cowork project reads included, so the page's history says the person wrote them"
@@ -257,6 +260,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/work-items/bulk/undo", ("POST",)): "restore the group of work items the person dropped",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
+    ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item and change which repositories and base branches its agents use"
     ),
@@ -318,6 +322,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/branch-prefix", ("PUT",)): (
         "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
+    ),
+    ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
+        "decide whether the person's next Start also starts or resumes the project's coordinator"
     ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"
