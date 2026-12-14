@@ -25,6 +25,7 @@ from cowork.common.paths import (
     dir_lstat,
     dir_rmdir,
     dir_unlink,
+    dir_utime,
     is_child_name,
 )
 from cowork.common.settings.app_settings import get_app_settings
@@ -575,17 +576,29 @@ def _published_mode(*, folder: PinnedDir, location: PageLocation) -> int | None:
 
 def _publish_file(
     *, location: PageLocation, body: bytes, create_only: bool = False,
-    before_replace: Callable[[], None] | None = None,
+    before_replace: Callable[[], None] | None = None, modified_ns: int | None = None,
 ) -> None:
     """Write ``body`` to the page's file through a temporary copy's rename.
     With ``create_only``, a name that is there by the rename raises
     ``FileExistsError`` and stays as it is. ``before_replace`` runs right
-    before the rename (``dir_atomic_write``)."""
+    before the rename (``dir_atomic_write``). With ``modified_ns``, the file
+    then takes that access and modification time through the same pinned
+    folder, following no link. A volume that refuses the time keeps the
+    file with the time of its write, and logs a warning."""
     with _page_folder(folder=location.folder, create=True) as folder:
         dir_atomic_write(
             folder, location.name, content=body, mode=_published_mode(folder=folder, location=location),
             create_only=create_only, before_replace=before_replace,
         )
+        if modified_ns is None:
+            return
+        try:
+            dir_utime(folder, location.name, ns=(modified_ns, modified_ns))
+        except OSError as error:
+            logger.warning(
+                "Could not give a Library page's file its modification time",
+                extra={"event": "factory_library_file_time_unkept", "error_class": type(error).__name__},
+            )
 
 
 _ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
@@ -2281,25 +2294,46 @@ class FolderCopy(NamedTuple):
             _remove_made_folder(folder=folder)
 
 
-def _keep_store_file_edit(*, session: Session, store: Path, page: LibraryPageRow, at: datetime) -> None:
+def _keep_store_file_edit(
+    *, session: Session, store: Path, page: LibraryPageRow, at: datetime,
+) -> NamedFileSnapshot | None:
     """Before a copy moves a page out of the store's Library folder, keep
     what an editor wrote to its file there as an ``external`` version
     (``_capture_outside_edit``), since nothing reads that file after the
     move. A file that holds what Cowork can't keep (a link, a file over the
     size limit or not valid UTF-8, or one that can't be read) refuses with
     ``LibraryError("library_folder_page_file_unkept", path=...)``, naming
-    the page's path. A page whose stored path the store's folder can't hold
-    has no file there to keep."""
+    the page's path. Returns what the file held and its modification time,
+    or None for a page whose stored path the store's folder can't hold,
+    which has no file there to keep."""
     try:
         location = _store_page_location(store=store, page=page)
     except PageLocationError:
-        return
+        return None
     try:
-        outside = _capture_outside_edit(session=session, location=location, page=page, at=at)
+        snapshot = _page_snapshot(location=location)
+        outside = _capture_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
     except OSError as error:
         raise LibraryError("library_folder_page_file_unkept", path=page.path) from error
     if outside in ("link", "too_large", "not_text"):
         raise LibraryError("library_folder_page_file_unkept", path=page.path)
+    return snapshot
+
+
+def _copy_modified_ns(
+    *, session: Session, page: LibraryPageRow, head: bytes, store_file: NamedFileSnapshot | None,
+) -> int:
+    """The modification time a copy gives a page's file in a new Library
+    folder, so that the copy reads as no newer than what it holds: the time
+    of the page's file in the store when that file held the head, else the
+    time the head was saved. A resume preview orders an ``external`` head
+    by its file's time, which it trusts only up to the head's own
+    (``session_resume._note``)."""
+    if store_file is not None and store_file.body == head and store_file.modified_ns is not None:
+        return store_file.modified_ns
+    version = session.get(PageVersionRow, (page.page_id, page.head_version))
+    assert version is not None
+    return int(version.created_at.timestamp() * 1_000_000_000)
 
 
 def copy_pages_into_folder_in_transaction(
@@ -2321,7 +2355,10 @@ def copy_pages_into_folder_in_transaction(
     earlier stored version of the same page is an earlier copy of the page,
     cut short by a crash, a quit or a failed commit, or left from before a
     rollback, and the head replaces it. Its bytes are in the page's
-    versions, so the replace loses nothing. Anything else there refuses with
+    versions, so the replace loses nothing. Each file the copy writes keeps
+    its page's modification time (``_copy_modified_ns``), so a resume
+    preview still orders an outside edit of a card after the Save as it did
+    before. Anything else there refuses with
     ``LibraryError("library_folder_file_exists", path=...)``, naming the
     page's path, and nothing is written. A part-written file, as a crash
     inside the write on a volume with no exclusive publish leaves it
@@ -2346,8 +2383,9 @@ def copy_pages_into_folder_in_transaction(
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
     ).all()
+    store_files: dict[str, NamedFileSnapshot | None] = {}
     for page in pages:
-        _keep_store_file_edit(session=session, store=store, page=page, at=at)
+        store_files[page.page_id] = _keep_store_file_edit(session=session, store=store, page=page, at=at)
     copies = []
     for page in pages:
         copy = _page_copy(
@@ -2372,6 +2410,9 @@ def copy_pages_into_folder_in_transaction(
                 location=copy.location, body=head, create_only=absent,
                 before_replace=None if absent else _still_written_by_cowork(
                     session=session, location=copy.location, page=copy.page, any_version=True,
+                ),
+                modified_ns=_copy_modified_ns(
+                    session=session, page=copy.page, head=head, store_file=store_files[copy.page.page_id],
                 ),
             )
             writes.append(_CopyWrite(location=copy.location, head=head, replaced=copy.earlier))

@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import col, delete
+from sqlmodel import col, delete, select
 
 from cowork.factory import library
 from cowork.factory.library import LibraryError, LibraryRoots, PageLocationError
@@ -423,6 +423,32 @@ def test_the_copy_puts_each_earlier_pages_head_in_the_new_folder(
     assert _tree(folder=store) == store_before
     if os.name == "posix":
         assert {stat.S_IMODE((folder / path).stat().st_mode) for path in earlier_pages} == {0o666 & ~_umask()}
+
+
+def test_each_file_the_copy_writes_keeps_its_pages_modification_time(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path,
+):
+    """A file the copy writes keeps the modification time of its page's file in the store when that file holds the
+    page's head, as the finding, the note and the source in the Trash do. The plan's file in the store still holds
+    its first version, since its last write never reached it, so the plan's copy takes the time its head was saved.
+    Either way the copy reads as no newer than the version it holds, which a resume preview needs to order an
+    outside edit of a card (``session_resume._note``)."""
+    store = factory_home.home / "library" / factory_work_item_project
+    kept = 1_767_225_600_123_456_789  # 2026-01-01, with nanoseconds
+    for path in earlier_pages:
+        os.utime(store / path, ns=(kept, kept))
+    plan_path = _path_of(earlier_pages=earlier_pages, kind="plan")
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        plan = session.exec(select(LibraryPageRow).where(LibraryPageRow.path == plan_path)).one()
+        saved = session.get(PageVersionRow, (plan.page_id, plan.head_version)).created_at
+    folder = tmp_path / "notes"
+    folder.mkdir()
+
+    _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+
+    assert {path: (folder / path).stat().st_mtime_ns for path in earlier_pages} == {
+        path: int(saved.timestamp() * 1_000_000_000) if path == plan_path else kept for path in earlier_pages
+    }
 
 
 def test_the_copy_accepts_a_file_that_already_holds_the_pages_head(

@@ -411,3 +411,37 @@ def test_a_source_save_syncs_the_sources_folder_through_dir_fsync(artifact, monk
     save_source(folder, metadata, artifact_id, content="# Second\n", expected_revision_id=head["id"])
 
     assert synced == [folder]
+
+
+#: 2026-01-01 with nanoseconds, in whole 100 ns, which NTFS keeps.
+KEPT_NS = 1_767_225_600_123_456_700
+
+
+def test_dir_utime_gives_a_file_its_times_to_the_nanosecond(tmp_path):
+    (tmp_path / "page.md").write_bytes(b"# Page\n")
+
+    with pinned_dir(tmp_path) as folder:
+        paths.dir_utime(folder, "page.md", ns=(KEPT_NS, KEPT_NS))
+
+    info = (tmp_path / "page.md").stat()
+    assert (info.st_atime_ns, info.st_mtime_ns) == (KEPT_NS, KEPT_NS)
+
+
+@POSIX
+def test_dir_utime_gives_a_link_at_the_name_its_own_times_and_leaves_its_target_alone(tmp_path):
+    target = tmp_path / "elsewhere.md"
+    target.write_text("someone else's", encoding="utf-8")
+    before = target.stat().st_mtime_ns
+    (tmp_path / "page.md").symlink_to(target)
+
+    with pinned_dir(tmp_path) as folder:
+        paths.dir_utime(folder, "page.md", ns=(KEPT_NS, KEPT_NS))
+
+    assert target.stat().st_mtime_ns == before
+    assert os.lstat(tmp_path / "page.md").st_mtime_ns == KEPT_NS
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../escaped.md", "a/b.md", "a\\b.md", "a\0b"])
+def test_dir_utime_refuses_a_name_with_more_than_one_part(tmp_path, name):
+    with pinned_dir(tmp_path) as folder, pytest.raises(ValueError):
+        paths.dir_utime(folder, name, ns=(KEPT_NS, KEPT_NS))

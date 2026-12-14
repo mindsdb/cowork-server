@@ -1,6 +1,7 @@
 """The window's Resume reads, confirms and records one delivered turn on the intended session."""
 
-from uuid import uuid4
+import asyncio
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -12,6 +13,7 @@ from cowork.factory.contract import (
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.library import write_resume_card
+from cowork.factory.library_folder import save_library_folder
 from cowork.factory.models import FactorySessionRow
 from cowork.factory.records import launch_pick, read_interventions
 from cowork.factory.tray_message import prompt_digest
@@ -109,6 +111,40 @@ async def test_delayed_outside_edit_before_a_turn_keeps_the_generic_prompt(store
         await stop_now(client=client, agent=agent)
         shown = (await preview(client=client, session_id=agent.session_id)).json()["agent"]
         assert (shown["note"]["changed_since_stop"], shown["input"]) == (False, "continue")
+
+
+@pytest.mark.parametrize("kept_by", ["a-preview", "the-save"])
+async def test_an_outside_edit_of_the_card_after_the_stop_still_reads_as_changed_after_a_library_folder_save(
+    store, factory_home, tmp_path, kept_by,
+):
+    """The person edits the card's file after the stop, and a preview or the Save itself keeps the edit as an
+    ``external`` head. The Save copies the head into the project's new Library folder with the store file's
+    modification time, so the preview still orders the edit after the stop: it shows the change, and Resume
+    tells the agent to read its card."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        card = write_note(store=store, agent=agent, text="Review the new tests")
+        await stop_now(client=client, agent=agent)
+        store_file = _page_file(factory_home, card.page_id)
+        store_file.write_text("Read the failing test first")
+        edited = (2, "external", True, "Continue from your resume card.")
+        if kept_by == "a-preview":
+            shown = (await preview(client=client, session_id=agent.session_id)).json()["agent"]
+            assert (*_card(shown), shown["input"]) == edited
+        notes = tmp_path / "Team notes"
+        notes.mkdir()
+        await asyncio.to_thread(
+            save_library_folder, db_uri=store.db_uri, owner_user_id=OWNER, project_id=UUID(store.project_id),
+            picked=str(notes),
+        )
+        copy = notes / "resume" / store_file.name
+        assert (copy.read_text(), copy.stat().st_mtime_ns) == ("Read the failing test first", store_file.stat().st_mtime_ns)
+        shown = (await preview(client=client, session_id=agent.session_id)).json()["agent"]
+        assert (*_card(shown), shown["input"]) == edited
+
+
+def _card(shown: dict) -> tuple:
+    return shown["note"]["version"], shown["note"]["writer_kind"], shown["note"]["changed_since_stop"]
 
 
 async def test_an_old_card_uses_continue_and_a_failed_wrap_up_hides_it(store):

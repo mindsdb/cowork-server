@@ -361,6 +361,24 @@ def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.replace(d.path / source_name, d.path / destination_name)
 
 
+def dir_utime(d: PinnedDir, name: str, *, ns: tuple[int, int]) -> None:
+    """Set the access and modification times of the child *name* of *d*, in
+    nanoseconds, never through a link at *name*. Windows, the only place a
+    pinned folder has no descriptor, can't set times without following a
+    link (``follow_symlinks=False`` raises NotImplementedError there), so it
+    sets them only on a regular file that a no-follow stat finds at *name*,
+    and raises OSError for anything else."""
+    if not is_child_name(name):
+        raise ValueError("Time change path must be a direct-child name")
+    if d.fd is not None:
+        os.utime(name, ns=ns, dir_fd=d.fd, follow_symlinks=False)
+        return
+    path = d.path / name
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise OSError(errno.EINVAL, "Not a regular file", str(path))
+    os.utime(path, ns=ns)
+
+
 def retry_while_file_is_held(*, operation: Callable[[], None]) -> None:
     """Run *operation*, an unlink or rename of a just-written file, and run it
     again after an OSError, up to five tries 0.2 s apart, so a scanner's brief
