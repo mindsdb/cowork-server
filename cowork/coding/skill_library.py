@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import uuid
 from pathlib import Path
@@ -35,6 +36,11 @@ CLONE_ENVIRONMENT = {"GIT_DEFAULT_REF_FORMAT": "files"}
 #: The most characters of a source's diff the library answers, in its status's ``diff`` and an update's patch.
 DIFF_MAX_CHARS = 32_000
 
+
+#: A full Git object id, SHA-1 or SHA-256, as ``rev-parse`` records a source's revisions. ``update_patch`` refuses any
+#: other recorded value before Git sees it: Git, or the runner's own reading of ``diff --output=``, could take one that
+#: starts with ``-`` as an option, even after ``--end-of-options``.
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 class SourceUpdatePatch(NamedTuple):
     """A team skill source and the diff of its files from its applied revision to its available one."""
@@ -317,6 +323,9 @@ class SkillLibraryService:
         source = self.store.get(source_id)
         if source.applied_revision == source.available_revision:
             return SourceUpdatePatch(source=source, patch="", truncated=False)
+        for revision in (source.applied_revision, source.available_revision):
+            if not _OBJECT_ID.fullmatch(revision):
+                raise WorkspaceError(f"Skill source {source.id} records a revision that isn't a Git object id")
         # The revisions come from the catalogue file, so ``--end-of-options`` keeps one that starts with ``-`` from
         # reading as an option such as ``--output``.
         patch = self.git.run(

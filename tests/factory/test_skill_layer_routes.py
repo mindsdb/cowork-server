@@ -14,6 +14,7 @@ from cowork.coding.skill_layers import shipped_candidate
 from cowork.coding.skill_library import DIFF_MAX_CHARS, SkillLibraryService
 from cowork.coding.skill_models import TeamSkillSource
 from cowork.coding.skill_runtime import _remove_folder
+from cowork.coding.workspace import GitRunner
 from cowork.common.paths import desktop_coding_root
 from cowork.db import scoped
 from cowork.db import session as db_session
@@ -315,12 +316,28 @@ async def test_the_update_read_of_an_unknown_or_unavailable_source(team):
     assert await read_update(team.source_id) == (409, {"detail": "team_sources_unreadable"})
 
 
-async def test_a_recorded_revision_that_reads_as_an_option_is_refused_and_writes_nothing(team, tmp_path):
+async def test_a_recorded_revision_that_reads_as_an_option_is_refused_and_writes_nothing(team, tmp_path, monkeypatch):
     """The revisions come from the catalogue file, so one that starts with ``-`` must never reach git as an option,
-    such as ``--output``, which writes a file."""
+    such as ``--output``, which writes a file. The runner's sandboxed ``diff`` also reads ``--output=`` as its own
+    output file, wherever the argument sits, so the read refuses the revision before git runs at all."""
     written = tmp_path / "written.diff"
     team.library.store.update(
         team.source_id, lambda source: setattr(source, "available_revision", f"--output={written}"),
     )
+    diffs: list[tuple[str, ...]] = []
+    run = GitRunner.run
+
+    def recorded(self, cwd, *args, **kwargs):
+        if args[:1] == ("diff",):
+            diffs.append(args)
+        return run(self, cwd, *args, **kwargs)
+
+    monkeypatch.setattr(GitRunner, "run", recorded)
     assert await read_update(team.source_id) == (409, {"detail": "skill_source_unavailable"})
+    assert diffs == []
     assert not written.exists()
+
+    for revision in ("a" * 39, "A" * 40, "a" * 40 + "\n", "a" * 41):
+        team.library.store.update(team.source_id, lambda source, revision=revision: setattr(source, "available_revision", revision))
+        assert await read_update(team.source_id) == (409, {"detail": "skill_source_unavailable"}), revision
+    assert diffs == []
