@@ -192,7 +192,9 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
     if flow_agent in ("build", "debug"):
         assert "On Send back, Cowork offers another attempt" in line
     else:
-        assert "On your next turn, read sign_off with `work_item_get`." in line
+        assert ("On Sign off, Cowork sends you a line that starts your next turn: read sign_off with "
+                "`work_item_get`, and go on only after Sign off. On Send back, Cowork sends nothing; stop.") in line
+        assert "On your next turn" not in line
     assert "ask_user" not in line
 
 
@@ -320,3 +322,26 @@ def test_with_frame_puts_the_frame_first_and_drops_empty_parts():
     assert with_frame("F", "") == "F"
     assert with_frame("", "M") == "M"
     assert with_frame("F", "M", None, "P") == "F\n\nM\n\nP"
+
+
+class _DraftPrTool:
+    """``pr_create_draft`` as the sidecar offers it to Build and Debug."""
+
+    def offered_to(self, *, flow_agent, harness, work_item_id) -> bool:
+        return flow_agent in ("build", "debug")
+
+    def allows(self, scope) -> bool:
+        return self.offered_to(flow_agent=scope.flow_agent, harness=scope.harness, work_item_id=scope.work_item_id)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("build", "feature"), ("debug", "debug")])
+def test_a_writer_offered_a_draft_pr_hears_that_sign_off_starts_its_next_turn(monkeypatch, flow_agent, kind, harness):
+    from cowork.factory import mcp_tools
+
+    monkeypatch.setitem(mcp_tools.TOOLS, "pr_create_draft", _DraftPrTool())
+    line = line_starting(agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness), "To hand off:")
+    assert line.startswith(
+        "To hand off: On Sign off, Cowork sends you a line that starts your next turn: read the decision with "
+        "`work_item_get` and complete the separately approved draft PR requests. "
+    )

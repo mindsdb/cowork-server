@@ -27,6 +27,7 @@ from cowork.factory.launch_routes import factory_route
 from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDiff, read_diff
 from cowork.factory.notifier import notifier_for
 from cowork.factory.rule_decisions import RuleAnswer, RuleChoice, RuleSource, source, undo
+from cowork.factory.sign_off_line import continues, send_engine_sign_off_line_now
 from cowork.factory.start_box import FactoryProposalNotNow, FactoryProposalStart
 from cowork.factory.start_routes import start_owner
 from cowork.streaming.answers import broker as anton_answers
@@ -41,6 +42,9 @@ class AnswerReceipt(BaseModel):
     ask_id: str
     state: Literal["open", "answered"]
     sent_at: AwareDatetime | None = None
+    #: True when the answer signed off an agent whose own work goes on after its sign-off (``Handoff.continue_line``):
+    #: the window then types ``SIGN_OFF_LINE`` into a hosted tab, and the sidecar starts a Codex engine agent's turn.
+    continue_line: bool = False
 
 
 class MoreTimeReceipt(BaseModel):
@@ -156,12 +160,14 @@ async def answer_ask(
             if ask.kind == "plan_review" and ask.harness == "codex_engine" and ask.session_id:
                 # After the response: the go is recorded, and starting the turn closes and reopens the engine.
                 background.add_task(reconcile_writer_now, db_uri=db_uri, session_id=ask.session_id)
+            if continues(ask) and ask.harness == "codex_engine":
+                background.add_task(send_engine_sign_off_line_now, db_uri=db_uri, ask_id=ask.ask_id)
         else:
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
-    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at)
+    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continues(ask))
 
 
 @router.post(factory_route(ASK_MORE_TIME_PATH), dependencies=[Depends(require(WindowProof))],

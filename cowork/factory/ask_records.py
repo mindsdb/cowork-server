@@ -152,6 +152,9 @@ class Handoff(BaseModel):
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set on a sign-off the person signed off when the sign-off opened no next agent, so the agent's own work goes on
+    #: after it: Cowork sends the agent ``SIGN_OFF_LINE`` as the person's input (``cowork.factory.sign_off_line``).
+    continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class RuleItem(BaseModel):

@@ -315,6 +315,11 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             raise _invalid_answer()
 
     settle_in_transaction(session=session, row=row, decision=choice.decision, source="window", answered_in="inbox")
+    if handoff.kind == "sign_off" and choice.decision == "sign_off" and next_agent is None:
+        # The agent's own work goes on after this sign-off, such as Review's Ask for reviews or PR review's Post.
+        handoff.continue_line = True
+        row.handoff = handoff.model_dump(mode="json")
+        session.add(row)
     if handoff.kind == "ended" and choice.decision == "start":
         handoffs.open_manual_gate_in_transaction(
             session=session, item=item, subject_session_id=row.session_id, request=handoffs.GateRequest(),

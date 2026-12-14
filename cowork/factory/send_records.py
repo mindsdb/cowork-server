@@ -43,6 +43,7 @@ from cowork.factory.send_record_contracts import (
 )
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.session_state import held_mail_ids
+from cowork.factory.sign_off_line import claim_typed_line
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     count_send_now,
@@ -57,6 +58,8 @@ from cowork.factory.write_path import write_transaction
 
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
+#: The boxes whose text is a fixed line that desktop main supplies, which no box takes back once it closed unsent.
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery")
 
 
 class SendRecordError(Exception):
@@ -200,6 +203,11 @@ def write_send_record(
                 raise SendRecordError(code="not_found")
             mail_ids = (_claim_mail_batch(session=session, owner=owner_user_id, project=launch.project_id, write=write)
                         if write.box == "mail_delivery" else None)
+            if write.box == "sign_off_delivery":
+                assert write.ask_id is not None
+                if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
+                                        ask_id=write.ask_id, session_id=write.session_id):
+                    raise SendRecordError(code="send_record_closed")
             names = agent_names(
                 session=session, user_id=owner_user_id, project_id=launch.project_id, session_ids=[write.session_id],
             )
@@ -314,7 +322,8 @@ def _close(
         record.text = None
     else:
         record.writer_state = None
-        if record.box == "mail_delivery":
+        if record.box in _FIXED_LINE_BOXES:
+            # A fixed line has no box to go back to.
             record.text = None
             record.mail_ids = None
 

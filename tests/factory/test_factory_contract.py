@@ -310,7 +310,8 @@ def test_the_queue_s_tray_bodies():
 def test_the_send_record_literals_and_bodies():
     """The send record's literals and bodies desktop main writes and reads under these names."""
     records = send_record_contracts
-    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery")
+    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery", "sign_off_delivery")
+    assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
     assert get_args(records.SendRecordState) == ("queued", "written", "tab_gone", "removed")
     assert get_args(records.SendRecordReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
@@ -322,7 +323,7 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "box", "entered_at", "mail_batch_id", "reason", "screen", "send_now", "session_id", "state", "text",
+        "ask_id", "box", "entered_at", "mail_batch_id", "reason", "screen", "send_now", "session_id", "state", "text",
     ]
     assert sorted(records.SendRecordRow.model_fields) == [
         "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "taken_at", "text",
