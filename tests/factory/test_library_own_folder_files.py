@@ -363,6 +363,35 @@ def test_a_delete_that_says_a_listed_file_goes_refuses_and_changes_nothing(
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_unlisted_files") == [(0,)]
 
 
+@pytest.mark.usefixtures("handoff_held")
+def test_archive_and_restore_of_a_listed_page_leave_its_file_and_a_listing_between_them_lists_nothing(
+    factory_home, factory_work_item_project, tmp_path, library_api,
+):
+    """Archive and Restore never touch a file the listing found. While its page is archived, the page keeps the
+    file's key, so Look for new files lists the file no second time. An edit the person makes meanwhile is theirs:
+    after Restore, the page's next read keeps it as an outside version, and the file stays as the person left it."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Mine\n")
+    before = _fingerprint(file=file)
+
+    assert library_api.delete(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}", headers=_window()).status_code == 204
+    assert _fingerprint(file=file) == before
+    assert list_library_folder(db_uri=db_uri, project_id=UUID(project), owner_user_id=OWNER) == 0
+    edit = b"# Mine\n\nAn edit while the page was archived.\n"
+    _edit(file=file, body=edit)
+    edited = _fingerprint(file=file)
+    restored = library_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/restore", headers=_window())
+    assert restored.status_code == 204, restored.text
+    opened = library_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}", headers=_window())
+
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["body_markdown"] == edit.decode()
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external"), (2, "external")]
+    assert _fingerprint(file=file) == edited
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(1,)]
+
+
 def test_the_delete_keeps_a_listed_file_byte_for_byte_and_no_later_listing_lists_it_again(
     factory_home, factory_work_item_project, tmp_path,
 ):
