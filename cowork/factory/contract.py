@@ -382,6 +382,12 @@ WORKTREE_FILE_NOT_FOUND = "worktree_file_not_found"
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 ASK_MORE_TIME_PATH = "/api/v1/factory/asks/{ask_id}/more-time"
 
+#: The History of an agent's page and a work item's page: the signed-in
+#: account's closed asks of one work item or one agent, newest first
+#: (``cowork.factory.schemas.AnswerHistory``). Mirrored in cowork's
+#: src/shared/factory-contract.ts as ``FACTORY_ANSWERS_PATH``.
+FACTORY_ANSWERS_PATH = "/api/v1/factory/answers"
+
 #: Delete one agent's records, from its row in Agents. Answers 204, or 409
 #: ``agent_running`` while the agent runs, or 404 ``unknown_agent`` for a
 #: session that isn't one of the signed-in account's agents. Like
