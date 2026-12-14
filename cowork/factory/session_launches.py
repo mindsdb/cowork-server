@@ -394,6 +394,35 @@ def active_agent_launch_in_transaction(
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
 
 
+def coordinator_launch_in_transaction(*, session: Session, user_id: str, project_id: str) -> FactoryEventRow | None:
+    """The user's coordinator launch in the project, read in the caller's transaction: the newest open one, or else
+    the newest coordinator launch whose process exited while Cowork ran and whose Agents row still offers Resume.
+    Its launch is closed, but it is still the project's one coordinator, so Start resumes it rather than starting a
+    second. A clean exit and End agent offer no Resume, so after them the project has no coordinator. A cancelled
+    launch and an unconfirmed successor are never it, as in ``coordinator_lifecycle.current_launch``."""
+    launch = active_agent_launch_in_transaction(
+        session=session, user_id=user_id, project_id=project_id, flow_agent="coordinator",
+    )
+    if launch is not None:
+        return launch
+    newest = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
+        FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
+        col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator", uncancelled_launch(),
+        visible_coordinator(col(FactoryEventRow.session_id)),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if newest is None or newest.session_id is None or ended_by_user_in_transaction(session=session, launch=newest):
+        return None
+    stored = session.exec(select(FactorySessionRow).where(
+        FactorySessionRow.session_id == newest.session_id, FactorySessionRow.user_id == user_id,
+        FactorySessionRow.project_id == project_id,
+    )).one_or_none()
+    if stored is None:
+        return None
+    row = SessionRow.model_validate(stored.projection)
+    return newest if row.launch_seq == newest.seq and row.action_code == "resume" else None
+
+
 def latest_page_ids_in_transaction(
     *, session: Session, user_id: str, project_id: str, session_ids: Collection[str], kinds: Collection[str],
 ) -> dict[str, str]:
