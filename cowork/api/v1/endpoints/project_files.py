@@ -774,6 +774,41 @@ def _require_canonical_workspace(path: _ValidatedProjectPath, scoped: ScopedSess
         raise HTTPException(status_code=404, detail="File not found")
 
 
+_ARTIFACTS_ROOT_REFUSED = "Only an artifact's owner can change files in the artifacts folder"
+
+
+def _require_artifact_owner_for_mutation(
+    path: _ValidatedProjectPath, scoped: ScopedSession, project_name: str
+) -> None:
+    """403 before a PUT or DELETE inside a project's shared artifacts root
+    unless the caller owns the artifact, with the artifact routes' rule and
+    answers (artifact_permissions.require_artifact_owner): an artifact with
+    no recorded owner, a new folder included, is refused to everyone.
+
+    `.anton/artifacts/<slug>` itself counts as the artifact's path. Every
+    other entry of the root is refused: `.anton` and `.anton/artifacts`
+    themselves, a dot folder in the root, and every other spelling of them.
+    A file planted there could stand in for the root, and nobody owns it.
+
+    A conversation's legacy root needs no check: only the conversation's
+    creator reaches it (_require_workspace_path), and that creator owns its
+    artifacts. Outside org mode one person owns everything.
+    """
+    parts = path.parts
+    if not scoped.scope.org_mode or parts[0] == CONVERSATIONS_DIRNAME:
+        return
+    folded = tuple(part.casefold() for part in parts)
+    if folded[:2] != _ARTIFACTS_SUBPATH and folded != _ARTIFACTS_SUBPATH[:1]:
+        return
+    if parts[:2] != _ARTIFACTS_SUBPATH or len(parts) < 3 or parts[2].startswith("."):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ARTIFACTS_ROOT_REFUSED)
+    from cowork.services.artifact_ownership import project_root_source
+    from cowork.services.artifact_permissions import require_artifact_owner
+
+    project = _project_for_name(project_name, scoped)
+    require_artifact_owner(scoped, project_root_source(project), parts[2])
+
+
 @contextmanager
 def _pinned_fd(target: Path, base: Path, flags: int) -> Iterator[int]:
     """Yield a descriptor for `target`, opening every component below `base`
@@ -1932,6 +1967,7 @@ def _write_project_file(
 ):
     _require_workspace_path(path, scoped)
     _require_canonical_workspace(path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
@@ -2362,6 +2398,7 @@ def _delete_project_file(
     principal: Principal | None,
 ):
     _require_workspace_path(path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
