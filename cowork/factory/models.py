@@ -229,7 +229,9 @@ class FactoryEventRow(FactoryModel, table=True):
     source_event_id: str | None = Field(default=None, max_length=512)
     prompt_id: str | None = Field(default=None, max_length=255)
     data: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
-    #: Work item fields the stream could only preview. NULL predates the marker or belongs to another kind.
+    #: Work item fields the stream could only preview, or the fields of a ``turn.started``, ``turn.ended`` or
+    #: ``tool.used`` that a bound cut (``event_stream._CUT_FIELDS``). NULL predates the marker or belongs to
+    #: another kind.
     partial_fields: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
 
 

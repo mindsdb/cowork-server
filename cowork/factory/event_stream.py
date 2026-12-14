@@ -5,7 +5,8 @@ Every producer uses the same event writer. ``append_event`` skips a
 duplicate producer event before running its record writes. When a work item
 changes, ``commit_work_item_change`` builds the event from that transaction's
 rows. Both paths give out the next ``seq``, bound and redact the event's data,
-and commit the records with their event before waking any open stream.
+mark the chat fields a bound cut, and commit the records with their event
+before waking any open stream.
 
 Because every append holds the write lock from its first statement, each
 ``seq`` commits in order: a reader that sees ``seq`` N has seen every ``seq``
@@ -21,11 +22,13 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any, NamedTuple
 from uuid import uuid4
 
+from pydantic import BaseModel, Field, JsonValue
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import (
@@ -34,9 +37,10 @@ from cowork.coding.redaction import (
     MAX_SANITIZED_STRING_CHARS,
     REDACTED,
     redact_text,
-    sanitize,
+    sanitize_reporting_cuts,
     sanitize_with_remaining_budget,
 )
+from cowork.factory.contract import SESSION_EVENT_KINDS
 from cowork.factory.environment import factory_desktop_owner
 from cowork.factory.events import (
     ENVELOPE_FIELDS, FactoryEvent, MailSent, Stopped, ToolUsed, TurnEnded, TurnStarted, UsageRequest,
@@ -44,7 +48,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.inbox_new import mark_new
 from cowork.factory.input_contracts import MAX_INPUT_SPANS
-from cowork.factory.models import STREAM_ROW_ID, FactoryEventRow, FactoryStreamState
+from cowork.factory.models import STREAM_ROW_ID, FactoryEventRow, FactorySessionRow, FactoryStreamState
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import update_session_records
 from cowork.factory.session_rows import project_session_event
@@ -54,8 +58,23 @@ from cowork.factory.write_path import read_transaction, write_transaction
 #: A tool's output keeps its first 8 KiB of UTF-8.
 TOOL_OUTPUT_BYTES = 8 * 1024
 
+#: The fields of each chat kind's data that ``partial_fields`` names when a
+#: bound cut them, in the order it lists them. Redaction alone marks none.
+_CUT_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "turn.started": ("prompt",), "turn.ended": ("reply",), "tool.used": ("input", "output"),
+})
+
+#: The work item kinds, whose ``partial_fields`` names every field a
+#: preview shortened or redacted.
+_WORK_ITEM_KINDS = ("work_item.created", "work_item.changed")
+
 #: How many events one read of the stream takes.
 READ_BATCH = 500
+
+#: About how many bytes of item JSON one page of an agent's events holds.
+#: The page stops before the item that would pass it, keeping at least one
+#: item, and says that more follow.
+SESSION_EVENTS_PAGE_BYTES = 4 * 1024 * 1024
 
 #: How long an idle stream waits before it sends a keep-alive comment.
 KEEPALIVE_SECONDS = 15.0
@@ -91,6 +110,8 @@ class AppendResult(NamedTuple):
 
 class _EventPreview(NamedTuple):
     data: dict[str, Any]
+    #: A work item's fields the preview changed, or a chat kind's fields a
+    #: bound cut (``_CUT_FIELDS``); None for every other kind.
     partial_fields: list[str] | None = None
 
 
@@ -105,6 +126,10 @@ class StreamPosition(NamedTuple):
         from an ``?after=<seq>`` that names none, and never past the newest
         event."""
         return (cursor.epoch is None or cursor.epoch == self.epoch) and cursor.seq <= self.last_seq
+
+
+class UnknownSession(LookupError):
+    """The signed-in owner has no Agents row with the session's id."""
 
 
 class EventCursor(NamedTuple):
@@ -144,9 +169,22 @@ def append_event(*, db_uri: str, event: FactoryEvent, records: RecordWrites | No
     return result
 
 
-def append_in_transaction(*, session: Session, event: FactoryEvent, records: RecordWrites | None = None) -> AppendResult:
-    """Append to the caller's factory write transaction. Its owner notifies after commit."""
-    return _append(session=session, event=event, records=records, received_at=datetime.now(UTC), preview=_event_preview(event=event))
+def append_in_transaction(
+    *, session: Session, event: FactoryEvent, records: RecordWrites | None = None,
+    cut_fields: frozenset[str] = frozenset(),
+) -> AppendResult:
+    """Append to the caller's factory write transaction. Its owner notifies after commit.
+
+    ``cut_fields`` names the fields of ``event``'s data that its producer
+    already cut before this call, as ``claude_hook_mapping.tool_used_data``
+    cuts a structured tool response, which the append's own bounds can't see.
+    The stored ``partial_fields`` marks them beside the append's own cuts,
+    among the fields ``event``'s kind marks (``_CUT_FIELDS``).
+    """
+    return _append(
+        session=session, event=event, records=records, received_at=datetime.now(UTC),
+        preview=_event_preview(event=event, cut_fields=cut_fields),
+    )
 
 
 def _settles_nothing(*, row: FactoryEventRow) -> bool:
@@ -332,7 +370,13 @@ def bounded_data(*, event: FactoryEvent) -> dict[str, Any]:
     return _event_preview(event=event).data
 
 
-def _event_preview(*, event: FactoryEvent) -> _EventPreview:
+def _event_preview(*, event: FactoryEvent, cut_fields: frozenset[str] = frozenset()) -> _EventPreview:
+    """``event``'s data as the stream stores it, and its ``partial_fields``.
+
+    A chat kind's ``partial_fields`` lists each of its ``_CUT_FIELDS`` that a
+    bound cut: ``sanitize``'s, the tool output's byte cut, or a cut its
+    producer made first (``cut_fields``). It is empty when nothing was cut.
+    """
     plain = event.data.model_dump(mode="json")
     if isinstance(event, (WorkItemCreated, WorkItemChanged)):
         stored = _bounded_work_item_data(plain=plain)
@@ -346,19 +390,25 @@ def _event_preview(*, event: FactoryEvent) -> _EventPreview:
     if isinstance(event, ToolUsed):
         # Keep the output and tool metadata within the shared budget before spending the rest on input.
         plain["input"] = plain.pop("input")
-    stored = _settle(plain=plain, sanitized=sanitize(plain))
+    sanitized = sanitize_reporting_cuts(value=plain)
+    stored = _settle(plain=plain, sanitized=sanitized.value)
+    cut = sanitized.cut_keys | cut_fields
     if isinstance(event, UsageRequest):
         # Only the closed, numeric counter schema can bypass secret-key redaction.
         stored["tokens"] = event.data.tokens.model_dump()
     if isinstance(event, ToolUsed) and isinstance(stored.get("output"), str):
-        stored["output"] = first_bytes(text=stored["output"], limit=TOOL_OUTPUT_BYTES)
+        output = first_bytes(text=stored["output"], limit=TOOL_OUTPUT_BYTES)
+        if output != stored["output"]:
+            cut |= {"output"}
+        stored["output"] = output
     if isinstance(event, TurnStarted) and isinstance(plain["prompt"], str):
         # These validated records contain only offsets and a closed origin enum.
         # Their contract accepts more ranges than the generic list preview.
         stored["spans"] = spans_on_unchanged_text(
             original=plain["prompt"], stored=stored["prompt"], spans=plain["spans"][:MAX_INPUT_SPANS],
         )
-    return _EventPreview(stored)
+    marked = _CUT_FIELDS.get(event.kind)
+    return _EventPreview(stored, None if marked is None else [field for field in marked if field in cut])
 
 
 def _bounded_work_item_data(*, plain: dict[str, Any]) -> dict[str, Any]:
@@ -482,6 +532,116 @@ def events_after(*, db_uri: str, after: int, limit: int = READ_BATCH) -> list[Fa
         )
 
 
+class FactoryEventFrame(BaseModel):
+    """The JSON a stream frame carries for the owner's own event, which
+    ``GET SESSION_EVENTS_PATH`` answers as an item too: the row's columns, in
+    their order, and the fields a cut changed (``frame_body``)."""
+
+    seq: int
+    event_id: str
+    schema_version: int
+    kind: str
+    at: datetime
+    received_at: datetime
+    user_id: str
+    project_id: str
+    session_id: str | None
+    harness_session_id: str | None
+    work_item_id: str | None
+    harness: str | None
+    source: str
+    source_event_id: str | None
+    prompt_id: str | None
+    data: dict[str, JsonValue]
+    #: A work item's fields the stream could only preview, or the fields of a
+    #: chat kind's data a bound cut (``_CUT_FIELDS``). Omitted for a chat
+    #: kind's row stored before its cut marks, and for every other kind.
+    partial_fields: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class SessionEventsPage(BaseModel):
+    """One page of an agent's stored events, which
+    ``GET /api/v1/factory/sessions/{session_id}/events``
+    (``cowork.factory.contract.SESSION_EVENTS_PATH``) answers. cowork's
+    src/shared/factory-contract.ts mirrors its fields; change both sides
+    together.
+
+    A consumer reads pages with ``?after=`` set to the last item's ``seq``
+    while ``more`` is true, then follows the stream from
+    ``<epoch>:<as_of_seq>`` of the last page. A page whose ``epoch`` differs
+    from the first page's means the stream restarted, as after a restore, so
+    the consumer starts again from ``after=0``.
+
+    A chat item's ``partial_fields`` names each field a bound cut: the 8 KiB
+    cut on a tool's output, ``sanitize``'s 8,192-character string cut, its
+    256-character key cut, the redactor's input limit of 262,144 characters
+    (``MAX_REDACTION_INPUT_CHARS``), its list and dict item caps, its depth
+    and budget cuts, or the hook mapping's bound on a structured tool
+    response.
+    """
+
+    #: The session's events of ``SESSION_EVENT_KINDS`` with ``seq`` above
+    #: ``?after=`` and at or below ``as_of_seq``, in ``seq`` order. Each is the
+    #: body the stream's frame carries for the owner's own event
+    #: (``frame_body``). A page holds up to ``?limit=`` of them, and stops
+    #: sooner past about ``SESSION_EVENTS_PAGE_BYTES`` of JSON.
+    items: list[FactoryEventFrame]
+    #: The stream's last ``seq`` when the page was read, which may name
+    #: another session's event; not the last item's ``seq``.
+    as_of_seq: int
+    #: The stream's epoch from the same read.
+    epoch: int
+    #: Whether more of the session's events with ``seq`` at or below
+    #: ``as_of_seq`` follow this page.
+    more: bool
+
+
+def read_session_events(
+    *, db_uri: str, session_id: str, owner: str | None, after: int, limit: int,
+) -> SessionEventsPage:
+    """Up to ``limit`` of the session's events of ``SESSION_EVENT_KINDS``
+    with ``seq`` above ``after``, in ``seq`` order, read with the stream's
+    position in one snapshot. The page stops sooner, with at least one item,
+    once its items' JSON passes ``SESSION_EVENTS_PAGE_BYTES``.
+
+    Every row the snapshot holds has a ``seq`` at or below its ``last_seq``,
+    since ``_store_event`` raises ``last_seq`` in the row's own transaction.
+    The read bounds ``seq`` by ``last_seq`` too, so a page never holds an
+    event past the ``as_of_seq`` it answers, even if the two reads ever stop
+    sharing one snapshot.
+
+    With an ``owner``, the session must be one of the owner's Agents rows, or
+    it raises ``UnknownSession``, and only the owner's events count, so a
+    stray event of another account on the same session never shows. With no
+    owner, outside the Factory desktop, every event of the session counts, as
+    the stream sends every event in full there.
+    """
+    with read_transaction(db_uri=db_uri) as session:
+        position = read_stream_position(session=session)
+        query = select(FactoryEventRow).where(
+            FactoryEventRow.session_id == session_id, col(FactoryEventRow.kind).in_(SESSION_EVENT_KINDS),
+            FactoryEventRow.seq > after, FactoryEventRow.seq <= position.last_seq,
+        )
+        if owner is not None:
+            agent = session.get(FactorySessionRow, session_id)
+            if agent is None or agent.user_id != owner:
+                raise UnknownSession(session_id)
+            query = query.where(FactoryEventRow.user_id == owner)
+        # One row past the page says whether another page follows.
+        rows = session.exec(query.order_by(col(FactoryEventRow.seq)).limit(limit + 1)).all()
+    items: list[FactoryEventFrame] = []
+    size = 0
+    for row in rows[:limit]:
+        item = frame_body(row=row)
+        size += len(item.model_dump_json().encode())
+        if items and size > SESSION_EVENTS_PAGE_BYTES:
+            break
+        items.append(item)
+    return SessionEventsPage(
+        items=items, as_of_seq=position.last_seq, epoch=position.epoch, more=len(rows) > len(items),
+    )
+
+
 def parse_event_id(*, value: str) -> EventCursor | None:
     """The cursor a ``Last-Event-ID`` of ``<epoch>:<seq>`` names, or None
     when the value has another shape."""
@@ -500,6 +660,22 @@ def parse_after(*, value: str) -> EventCursor | None:
     return parse_event_id(value=value)
 
 
+def frame_body(*, row: FactoryEventRow) -> FactoryEventFrame:
+    """The body a stream frame carries for the owner's own ``row``, which
+    ``GET SESSION_EVENTS_PATH`` answers as an item too.
+
+    ``partial_fields`` comes with every work item event, and with any other
+    event whose row stores it, as a chat kind's row stored since its cut
+    marks does. A chat kind's older row stores NULL and its body has no
+    ``partial_fields`` key.
+    """
+    partial_fields = row.partial_fields
+    if row.kind in _WORK_ITEM_KINDS and partial_fields is None:
+        # Earlier rows carry no record of what the preview omitted.
+        partial_fields = list(row.data)
+    return FactoryEventFrame(**row.model_dump(exclude={"partial_fields"}), partial_fields=partial_fields)
+
+
 def sse_frame(*, row: FactoryEventRow, epoch: int, desktop_owner: str | None = None) -> str:
     """One Server-Sent Events frame for ``row``. The JSON is ASCII, so the
     frame encodes whatever text the event holds."""
@@ -510,10 +686,7 @@ def sse_frame(*, row: FactoryEventRow, epoch: int, desktop_owner: str | None = N
         # factory-event. Advance them without disclosing another owner's record.
         message = {"seq": row.seq, "kind": "stream.cursor", "project_id": "", "data": {}}
     else:
-        message = row.model_dump(mode="json", exclude={"partial_fields"})
-        if row.kind in ("work_item.created", "work_item.changed"):
-            # Earlier rows carry no record of what the preview omitted.
-            message["partial_fields"] = row.partial_fields if row.partial_fields is not None else list(row.data)
+        message = frame_body(row=row).model_dump(mode="json")
     payload = json.dumps(message)
     return f"id: {epoch}:{row.seq}\nevent: factory-event\ndata: {payload}\n\n"
 

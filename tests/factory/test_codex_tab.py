@@ -8,6 +8,8 @@ import json
 import os
 import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import get_args
 from uuid import uuid4
 
 import httpx
@@ -15,10 +17,11 @@ import pytest
 from pydantic import ValidationError
 from sqlmodel import select
 
+from cowork import capability_tokens
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import codex_trust, hook_listener, hosted_tabs, mcp_bridge
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, Proposal
+from cowork.factory.ask_records import Ask, Harness, Proposal
 from cowork.factory.claude_agent_view import record_sidecar_restart
 from cowork.factory.codex_hook_adapter import store_conversation_start
 from cowork.factory.codex_trust import report_quiet_codex_tabs
@@ -32,11 +35,13 @@ from cowork.factory.contract import (
     SESSION_END_PATH,
     STOP_NOW_PATH,
 )
+from cowork.factory.credentials import MCP_HOOKS_PATH, MCP_TOKEN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ModelChanged, ModelChangedData, SessionStarted, TurnEnded, TurnStarted
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick
+from cowork.factory.hooks import create_hook_app
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryTurnRecordRow
 from cowork.factory.records import read_session_record
 from cowork.factory.session_state import SessionProjection, reduce_session
@@ -1365,18 +1370,21 @@ async def test_a_coordinators_proposed_agent_stays_on_claude_code(api, factory_h
     assert (refused.status_code, refused.json()) == (422, {"detail": "unsupported_start_proposal"})
 
 
-# ``cowork-mcp hooks``: the MCP server a Codex tab's hook definitions name.
+# ``cowork-mcp hooks``: the MCP server a Codex tab's hook definitions name. Without a session folder it decides
+# nothing and reaches no sidecar; with one it relays each permission_request call (test_codex_permission_asks.py).
+
+PERMISSION_FIXTURES = Path(__file__).with_name("fixtures")
 
 
 def hooks_exchange(*messages: object) -> list[dict]:
     lines = b"".join((message if isinstance(message, bytes) else json.dumps(message).encode()) + b"\n"
                      for message in messages)
     output = io.BytesIO()
-    mcp_bridge.hooks_main(source=io.BytesIO(lines), output=output)
+    mcp_bridge.run(argv=["cowork-mcp", "hooks"], named=None, source=io.BytesIO(lines), output=output)
     return [json.loads(line) for line in output.getvalue().splitlines()]
 
 
-def test_the_hooks_server_offers_one_permission_tool_that_decides_nothing():
+def test_with_no_session_folder_the_hooks_server_offers_one_permission_tool_that_decides_nothing():
     replies = hooks_exchange(
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -1422,6 +1430,84 @@ def test_the_installed_shim_serves_hooks_with_no_session_folder_or_token(tmp_pat
                            cwd=tmp_path)
     assert usage.returncode != 0
     assert b"usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]" in usage.stderr
+
+
+def mcp_capability(store: Store, *, session_id: str, seq: int) -> str:
+    """The raw mcp token of Codex tab launch ``seq``, as desktop main writes it into the session's tokens.json."""
+    launch = next(launch for launch in launches_of(store) if launch.seq == seq)
+    return capability_tokens.mint(purpose="mcp", session_id=session_id, scope=SessionScope(
+        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
+        harness="codex_tab", flow_agent=launch.data["flow_agent"], launch_mode=None, launch_seq=seq,
+    ))
+
+
+async def test_with_a_session_folder_the_installed_shim_relays_a_permission_request(store):
+    """Codex 0.173.0's calls for an MCP tool whose input the card can't state each open a card for the tab, and
+    each returns no decision at once, so Codex asks in its tab (``codex_0_173_permission_mcp_tools.jsonl``)."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+    folder = store.home / "factory" / "sessions" / session_id
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    tokens = folder / "tokens.json"
+    tokens.write_text(json.dumps({"mcp": mcp_capability(store, session_id=session_id, seq=seq)}))
+    tokens.chmod(0o600)
+    hook_listener.install_mcp_shim(home=store.home)
+    listener = await hook_listener.serve_hook_app(create_hook_app(db_uri=store.db_uri), home=store.home)
+    environment = {"PATH": os.environ.get("PATH", ""), "COWORK_SESSION_FOLDER": str(folder)}
+    process = await asyncio.create_subprocess_exec(
+        store.home / "bin" / "cowork-mcp", "hooks", env=environment,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    replies = {}
+    try:
+        # Codex keeps stdin open while its session runs. Closing it would abandon a call still in flight.
+        process.stdin.write((PERMISSION_FIXTURES / "codex_0_173_permission_mcp_tools.jsonl").read_bytes())
+        await process.stdin.drain()
+        while not {3, 4} <= replies.keys():
+            line = await asyncio.wait_for(process.stdout.readline(), timeout=10)
+            assert line, "the bridge exited before it answered both calls"
+            reply = json.loads(line)
+            replies[reply["id"]] = reply
+        process.stdin.close()
+        assert await asyncio.wait_for(process.wait(), timeout=10) == 0
+        assert await process.stderr.read() == b""
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        await listener.stop()
+    assert [replies[request_id]["result"] for request_id in (3, 4)] == [mcp_bridge.NO_DECISION] * 2
+    assert asks_of(store, session_id) == [
+        ("permission", "open", "mcp__linear__get_issue"), ("permission", "open", "mcp__linear__save_issue"),
+    ]
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert {tuple(row.answerable_in) for row in db.exec(select(AskRow).where(AskRow.session_id == session_id))} == {
+            ("tab",),
+        }
+
+
+@pytest.mark.parametrize("harness", [harness for harness in get_args(Harness) if harness != "codex_tab"])
+async def test_any_other_agents_token_gets_wrong_agent_from_the_hooks_route_and_one_security_denied(store, harness):
+    """The route refuses the ``mcp`` token of every harness but a Codex tab's, a Codex engine's included."""
+    scope = SessionScope(db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id,
+                         work_item_id=store.work_item_id, harness=harness, flow_agent="build",
+                         launch_mode="own_login" if harness == "claude_code" else None)
+    token = capability_tokens.mint(purpose="mcp", session_id="other-agent", scope=scope)
+    call = (PERMISSION_FIXTURES / "codex_0_173_permission_shell.jsonl").read_bytes().splitlines()[4]
+    transport = httpx.ASGITransport(app=create_hook_app(db_uri=store.db_uri))
+    async with httpx.AsyncClient(transport=transport, base_url="http://cowork") as hooks:
+        response = await hooks.post(MCP_HOOKS_PATH, content=call, headers={
+            MCP_TOKEN_HEADER: token, "X-Cowork-MCP-Client": "c" * 32,
+        })
+    assert response.json() == {"jsonrpc": "2.0", "id": 3, "result": {
+        "content": [{"type": "text", "text": "wrong_agent"}], "isError": True,
+    }}
+    with read_transaction(db_uri=store.db_uri) as db:
+        denied = db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "security.denied")).all()
+        assert not db.exec(select(AskRow)).all()
+    assert [(row.session_id, row.harness, row.data) for row in denied] == [
+        ("other-agent", harness, {"route": MCP_HOOKS_PATH, "reason": "wrong_agent"}),
+    ]
 
 
 async def test_a_codex_tab_loads_its_projects_slots_at_the_go_and_refreshes_them_on_relaunch(store, tmp_path):

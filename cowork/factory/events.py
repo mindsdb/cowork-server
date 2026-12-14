@@ -438,7 +438,8 @@ class AskSentData(EventData):
 
 
 class AskReturnedData(EventData):
-    """A sent allow that Claude Code never applied: its Terminal still shows the prompt, so the agent waits again."""
+    """A sent answer the agent never applied, such as a Claude Code allow, or a Codex tab answer whose hold the sidecar
+    lost: its Terminal still shows the prompt, so the agent waits again."""
 
     ask_id: str
     opened_seq: int | None = Field(default=None, gt=0)
@@ -502,9 +503,19 @@ class ModelChangedData(EventData):
 
 
 class EffortChangedData(EventData):
+    #: The pick before the change.
     from_effort: Effort | None = None
     #: None restores the model's own default.
     to_effort: Effort | None
+    #: Claude Code only: the composer's Ultracode pick, which rides on the
+    #: effort. None, as every other producer leaves it, keeps the agent's
+    #: Ultracode as it is.
+    ultracode: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Claude Code's composer pick only (``cowork.factory.session_picks``):
+    #: the level the agent's process runs at (``resume_effort.running_level``),
+    #: which its Stops go on reporting until the agent resumes at the pick.
+    #: None when no record says that level, and on every other producer's event.
+    running_effort: Effort | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PermissionModeChangedData(EventData):

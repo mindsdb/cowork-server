@@ -314,7 +314,7 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
             return reduced
         return forget_stop(reduced, attempt)
     if event.kind == "ask.returned" and attempt.allowed_tool:
-        # Claude Code never applied the sent allow, so no allowed tool runs.
+        # The agent never applied the sent allow, so no allowed tool runs.
         attempt = attempt.model_copy(update={"allowed_tool": False, "tool_name": None, "tool_use_id": None})
         reduced = reduced.model_copy(update={"stop_attempt": attempt})
     # An Anton approval card names its option as the decision, so its answer says whether it approved.

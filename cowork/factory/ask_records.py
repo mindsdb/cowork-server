@@ -331,6 +331,23 @@ class HookMatch(BaseModel):
     #: The user's Esc or Ctrl+C rejected the dialog or stopped its turn (an
     #: Interrupt hook), so no key in the tab answered it.
     interrupted: bool = False
+    #: The digest of the Codex thread whose call waits on the card's
+    #: ``permission_request`` call, when the call named its thread
+    #: (``cowork.factory.codex_permission_asks``). That thread's next sampling
+    #: request closes a card the tab answers.
+    thread: str | None = None
+    #: A Codex tab's hook showed that the agent moved past the card while its
+    #: sent answer waited on the bridge's receipt: the call's PostToolUse, its
+    #: turn's Stop or Interrupt, or the writer's prompt of a new turn. A lost
+    #: receipt then closes the card rather than returning it to the tab
+    #: (``ask_broker._lose_hold``).
+    moved_past: bool = False
+    #: Its thread's next sampling request closed this Codex shell card before
+    #: the PostToolUse of the command's run came. A command that outlasts its
+    #: call reports its run in the PostToolUse of a later ``write_stdin``
+    #: poll, which pairs with this card rather than with a newer card for the
+    #: same command (``cowork.factory.codex_hook_adapter``).
+    run_unreported: bool = False
 
 
 class Ask(AskOpening):
