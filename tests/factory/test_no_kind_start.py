@@ -87,7 +87,9 @@ def _engine_go(db_uri, *, ask_id, session_id) -> GoCheckAnswer:
         ask_id=ask_id, session_id=session_id, telemetry="cowork", harness_version=None, harness="codex_engine",
     )
     with writer_lock(db_uri=db_uri), write_transaction(db_uri=db_uri) as db:
-        answer = use_go_in_transaction(session=db, request=request, memory_md="", extra_folders=[])
+        answer = use_go_in_transaction(
+            session=db, request=request, memory_md="", extra_folders=[], library_folders=[],
+        )
     assert isinstance(answer, GoCheckAnswer), answer
     return answer
 

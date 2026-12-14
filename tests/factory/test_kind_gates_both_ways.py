@@ -10,7 +10,8 @@ Every other cell, every flow of a work item with a kind from its Start among the
 To capture the base again, export 73dd01a8174d with `git archive`, copy both_ways_kind_gates.py into its
 tests/factory, and run that file there as a test file with KIND_GATES_BOTH_WAYS_CAPTURE naming this fixture's path
 and KIND_GATES_BOTH_WAYS_COMMIT the full commit. The capture prints and checks that it imported the export's own
-cowork package.
+cowork package. In the copy, ``Trace._engine_go`` drops ``library_folders`` from its ``use_go_in_transaction`` call:
+that export's function takes no such argument, and the cell would record the TypeError as its outcome.
 """
 
 from collections.abc import Callable, Iterable
