@@ -293,7 +293,8 @@ class AskOpenedData(AskOpening):
 #: Why an ask went back to its Terminal: ``still_asks`` when Claude Code still
 #: showed its permission prompt after the window's allow
 #: (``cowork.factory.claude_agent_view``), and for that tool's later asks in
-#: the same session. Mirrored in cowork's
+#: the same session, or would still show it, as for an MCP tool whose server
+#: marks it ``requiresUserInteraction``. Mirrored in cowork's
 #: src/renderer/cowork/factory/asks/types.ts (``ASK_TERMINAL_REASONS``).
 TerminalReason = Literal["still_asks"]
 
