@@ -283,9 +283,9 @@ def sideload(db_uri: RegistrationStore, project_id: str | None = None) -> Sidelo
 
 
 @router.get(factory_route(HOSTED_TABS_RESTORABLE_PATH), response_model=RestorableTabs)
-def list_restorable_tabs(db_uri: RegistrationStore) -> RestorableTabs:
-    """The signed-in account's hosted agents, on Claude Code or Codex, that desktop main's start relaunches."""
-    return restorable_tabs(db_uri=db_uri, owner=_owner())
+def list_restorable_tabs(db_uri: RegistrationStore, include_stopped: bool = False) -> RestorableTabs:
+    """The account's hosted agents to restore, optionally including retained Claude transcripts to check."""
+    return restorable_tabs(db_uri=db_uri, owner=_owner(), include_stopped=include_stopped)
 
 
 @router.post(factory_route(HOSTED_TAB_RELAUNCH_PATH), response_model=RelaunchAnswer, responses={

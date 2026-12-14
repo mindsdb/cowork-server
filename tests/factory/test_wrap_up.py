@@ -12,6 +12,7 @@ from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_READY
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryTurnRecordRow, LibraryPageRow
 from cowork.factory.records import launch_pick
+from cowork.factory.session_resume import preview_resume
 from tests.factory.test_stop_commands import HEADERS, agent, desktop, observe  # noqa: F401  (fixture)
 
 
@@ -589,7 +590,8 @@ def test_an_ask_inside_the_wrap_up_turn_moves_the_row_to_needs_you_and_the_answe
     assert _ready(desktop)["commands"] == []
 
 
-def test_the_earlier_note_stays_as_it_was_after_a_wrap_up_with_no_card(desktop, factory_home):
+@pytest.mark.parametrize("later_wrap_up", [False, True])
+def test_the_earlier_note_stays_as_it_was_after_a_wrap_up_with_no_card(desktop, factory_home, later_wrap_up):
     uri = factory_home.db_uri
     scope = agent(uri, "build")
     earlier = library.write_resume_card(
@@ -609,6 +611,24 @@ def test_the_earlier_note_stays_as_it_was_after_a_wrap_up_with_no_card(desktop, 
     assert library.get_page_version(
         db_uri=uri, owner_user_id="owner", page_id=earlier.page_id, version=earlier.version,
     ).body_markdown == "## Where I stand\n\nTests pass.\n"
+    _turn(uri, scope, 3)
+    if later_wrap_up:
+        _stop(desktop, "build")
+        _end(uri, scope, 3)
+        _type_once(desktop, uri, scope, 4)
+        library.write_resume_card(db_uri=uri, owner_user_id="owner", project_id="project", session_id="build",
+                                  flow_agent="coordinator", harness="claude_code", work_item_id=None, markdown="The current plan")
+        _end(uri, scope, 4)
+    else:
+        _end(uri, scope, 3)
+    append_event(db_uri=uri, event=events.SessionEnded(
+        **scope, source="launcher", data=events.ReasonData(reason="transcript_missing"),
+    ))
+    shown = preview_resume(db_uri=uri, owner="owner", session_id="build", missing_transcript=True)
+    if later_wrap_up:
+        assert shown.agent.note is not None and shown.agent.note.markdown == "The current plan"
+    else:
+        assert shown.agent.note is None
 
 
 def test_the_wrap_up_turns_record_keeps_its_own_end_and_is_not_interrupted(desktop, factory_home):

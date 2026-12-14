@@ -38,8 +38,8 @@ Each page is written by what it is, such as ``<findings:claude_code>`` or ``<see
 run reads the same at every commit.
 
 The module imports only what the base had and reads the bridge through importlib. test_anton_tools_both_ways.py
-runs it at the head. The same module ran once in an export of c72b15ff2, the factory-m0 commit this branch last
-merged, to capture fixtures/anton_tools_both_ways_c72b15ff2.json.
+runs it at the head. The same module ran once in an export of 1f9423255, the factory-m0 commit this branch last
+merged, to capture fixtures/anton_tools_both_ways_1f9423255.json.
 """
 
 import asyncio

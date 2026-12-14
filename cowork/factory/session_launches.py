@@ -2,10 +2,11 @@
 
 import logging
 from collections.abc import Collection
+from itertools import batched
 from typing import NamedTuple
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, or_, tuple_
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
@@ -13,12 +14,35 @@ from sqlmodel.sql.expression import SelectOfScalar
 
 from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
 from cowork.factory.library_listing import listed
-from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySessionRow, LibraryPageRow, PageVersionRow
+from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow, PageVersionRow
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
+
+
+def uncancelled_launch() -> ColumnElement[bool]:
+    return ~select(FactoryLaunchCancellation.session_id).where(
+        FactoryLaunchCancellation.session_id == FactoryEventRow.session_id,
+    ).exists()
+
+
+def continued_predecessors(*, session: Session, candidates: Collection[tuple[str, str, str]]) -> set[tuple[str, str, str]]:
+    """The owner, project and previous session of each requested agent that already has a continuation."""
+    if not candidates:
+        return set()
+    previous = col(FactoryEventRow.data)["continues"].as_string()
+    keys = (FactoryEventRow.user_id, FactoryEventRow.project_id, previous)
+    query = select(*keys).where(
+        FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher", uncancelled_launch(),
+    )
+    found: set[tuple[str, str, str]] = set()
+    # Each identity takes three SQL parameters. Bound the query even for older stores with many ended agents.
+    for group in batched(candidates, 250):
+        rows = session.exec(query.where(tuple_(*keys).in_(group)))
+        found.update((owner, project, predecessor) for owner, project, predecessor in rows)
+    return found
 
 
 def session_boundary(row: type[FactoryEventRow]) -> ColumnElement[bool]:
