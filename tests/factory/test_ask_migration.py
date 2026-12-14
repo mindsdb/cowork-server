@@ -175,7 +175,7 @@ def test_stored_question_options_become_labels_and_go_back(factory_home):
 
 
 #: The parent of the revision that keeps each ask's close time.
-CLOSE_PARENT = "ca86e8fbff19"
+CLOSE_PARENT = "9f6704ea8d32"
 
 
 def test_the_close_revision_backfills_each_closed_asks_close_from_its_answer_or_latest_event(factory_home):

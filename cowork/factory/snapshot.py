@@ -46,7 +46,7 @@ from cowork.factory.schemas import (
 )
 from cowork.factory.session_launches import start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_item_contracts import PR_FIX, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
@@ -330,7 +330,9 @@ def _shows_permission_line(
     except a coordinator's proposal of a later agent, which can start only through that agent's open hand-off."""
     if row.kind != "next_agent" or row.work_item_id is None:
         return False
-    if proposal.proposed_by_session_id is None or handoff is not None or proposal.flow_agent in FIRST_AGENTS:
+    # Review is a first agent on Fix my PR alone; on every other kind it starts from its hand-off.
+    first = proposal.flow_agent in FIRST_AGENTS and (proposal.flow_agent != "review" or proposal.work_kind == PR_FIX)
+    if proposal.proposed_by_session_id is None or handoff is not None or first:
         return True
     return (row.project_id, row.work_item_id, proposal.flow_agent) in open_handoffs
 
@@ -429,6 +431,7 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
             or_(col(FactoryEventRow.work_item_id).is_not(None), col(FactoryWorkItemMember.work_item_id).is_not(None)),
             or_(
                 col(FactoryEventRow.kind).in_(INBOX_CHANGE_KINDS),
+                (FactoryEventRow.kind == "mail.wake_blocked") & (col(FactoryEventRow.data)["reason"].as_string() != "no_wait"),
                 FactoryEventRow.kind == "work_item.created",
                 (FactoryEventRow.kind == "work_item.changed") & user_change,
             ),

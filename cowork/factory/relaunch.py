@@ -614,7 +614,7 @@ def relaunch(
         tab = db.get(FactoryHostedTab, session_id)
         own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
-        reinstall_mcp_shim_if_missing()
+        reinstall_mcp_shim_if_missing(helper="cowork-mcp" if launch.harness == "codex_tab" else None)
     except OSError:
         # A failed repair, as on a full disk, is the sidecar's own failure, as
         # ``launch_routes.repair_mcp_shim`` answers it.
