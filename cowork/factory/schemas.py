@@ -96,6 +96,8 @@ class FactoryVersion(BaseModel):
     factory_api_markers: list[str] = Field(default_factory=lambda: list(factory_api_markers()))
     # The desktop checks this before enabling the memory modes on older factory sidecars.
     rule_cards: Literal[True] = True
+    # The desktop checks this before it says that Autopilot saves lessons and repository facts with no card.
+    autopilot_saves: Literal[True] = True
     #: The sidecar checkout's branch, such as ``factory-m0``; ``None`` when HEAD
     #: is detached or the sidecar doesn't run from a git checkout
     #: (``cowork.factory.checkout``).

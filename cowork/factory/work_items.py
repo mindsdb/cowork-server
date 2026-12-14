@@ -7,6 +7,7 @@ from uuid import UUID
 
 from sqlmodel import Session, col, delete, func, select
 
+from cowork.coding.project_models import RepositoryResource
 from cowork.factory import measurement_rollup_tables as totals
 from cowork.factory.branch_ownership import record_lifetime
 from cowork.factory.ask_broker import reopen_launch_ask
@@ -37,7 +38,9 @@ from cowork.factory.work_item_contracts import (
     WorkItemSummary,
     canonical_work_item_id,
 )
-from cowork.factory.work_item_repositories import resolve_work_item_repositories
+from cowork.factory.work_item_repositories import (
+    WorkItemProjectNotFound, project_repository_resources, resolve_work_item_repositories, tier_key,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
@@ -106,7 +109,8 @@ def stored_work_item_id(*, session: Session, work_item_id: str) -> str | None:
 
 
 def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[WorkItem]:
-    """Build each row's record with one query per child table, whatever the number of rows."""
+    """Build each row's record with one query per child table, whatever the number of rows, and one read of each
+    Project's repositories for their tier keys."""
     ids = [row.id for row in rows]
     session_ids: dict[str, list[str]] = {row_id: [] for row_id in ids}
     for work_item_id, session_id in session.exec(
@@ -128,6 +132,8 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
             .where(totals.items.c.work_item_id.in_(ids))
         )
     }
+    resources = {project_id: _project_resources(session=session, project_id=project_id)
+                 for project_id in {row.project_id for row in rows if repositories[row.id]}}
     prompts: dict[str, list[SavedPrompt]] = {row_id: [] for row_id in ids}
     for prompt, work_item_id, session_id in session.exec(
         select(FactoryWorkItemPrompt, FactoryWorkItemMember.work_item_id, FactoryWorkItemMember.session_id)
@@ -143,11 +149,25 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
             "outcome": outcomes.get(row.id, ("open", None))[0],
             "finished_at": outcomes.get(row.id, ("open", None))[1],
             "session_ids": session_ids[row.id],
-            "repositories": [repo.model_dump(exclude={"position", "work_item_id", "branch_retired_at", "branch_checkout", "branch_generation", "retired_tip", "retired_remote", "retired_remote_tip", "branch_ownership_intervals"}) for repo in repositories[row.id]],
+            "repositories": [
+                {**repo.model_dump(exclude={"position", "work_item_id", "branch_retired_at", "branch_checkout", "branch_generation", "retired_tip", "retired_remote", "retired_remote_tip", "branch_ownership_intervals"}),
+                 # The tier selected with the repository, while the Project's repository still names it.
+                 "tier_key": repo.tier_key if repo.tier_key == tier_key(
+                     resource=resources[row.project_id].get(repo.resource_id), repo=repo.repo) else None}
+                for repo in repositories[row.id]
+            ],
             "prompts": prompts[row.id],
         })
         for row in rows
     ]
+
+
+def _project_resources(*, session: Session, project_id: str) -> dict[str, RepositoryResource]:
+    """The Project's repositories by resource id, or none for a Project this store no longer holds."""
+    try:
+        return project_repository_resources(session=session, project_id=project_id)
+    except WorkItemProjectNotFound:
+        return {}
 
 
 def _read(*, session: Session, row: FactoryWorkItemRow) -> WorkItem:

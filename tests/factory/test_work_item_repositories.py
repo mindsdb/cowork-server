@@ -1,10 +1,15 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from sqlmodel import Session, SQLModel
 
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
+from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.event_stream import stream_position
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.repository_memory import work_item_repository_tiers
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate, WorkItemPatch
 from cowork.factory.work_item_repositories import (
     RepositoryWithoutRemote, WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail,
@@ -12,6 +17,9 @@ from cowork.factory.work_item_repositories import (
 )
 from cowork.factory.work_items import create_work_item, get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction
+from cowork.models.project import Project
+from cowork.services.project_repositories import ProjectRepositoryService, ProjectResourcePatch
+from cowork.services.projects import ProjectService
 
 
 @pytest.fixture
@@ -35,6 +43,8 @@ def test_copy_project_order_and_selected_branch_overrides(project_resources):
     assert [(repo.resource_id, repo.repo, repo.base_branch, repo.branch_created_at) for repo in defaults] == [
         ("srv", "sample/server", "staging", None), ("ui", "team/web/app", "main", None),
     ]
+    # A new selection carries its repository's facts tier key, as the work item's record does.
+    assert [repo.tier_key for repo in defaults] == ["github.com/sample/server", "gitlab.com/team/web/app"]
     assert resolve([]) == []
     picked = resolve([RepositorySelection(resource_id="ui", base_branch="release")])
     assert [(repo.repo, repo.base_branch) for repo in picked] == [("team/web/app", "release")]
@@ -138,3 +148,66 @@ def test_invalid_branches_roll_back_draft_or_edit(
             patch_work_item(**scope, work_item_id=item.id, patch=patch)
     assert get_work_item(**scope, work_item_id=item.id) == item
     assert stream_position(db_uri=factory_home.db_uri).last_seq == 1
+
+
+@pytest.mark.parametrize("remote", [
+    "https://gitlab.com/other/svc.git",
+    # The same owner and path on another host is another repository too.
+    "https://gitlab.com/acme/api.git",
+], ids=["host_and_path", "host_only"])
+def test_a_remote_edited_to_another_repository_leaves_the_work_item_no_tier(
+    factory_home, factory_work_item_project, add_work_item_project_resources, remote,
+):
+    """A work item keeps the tier its repository named when it was selected. Once the Project's remote names another
+    repository, on another host or at another path, that repository is one the work item never used, so it gets no
+    tier to read or write."""
+    scope = {"db_uri": factory_home.db_uri, "owner_user_id": "owner"}
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    add_work_item_project_resources(
+        RepositoryResource(id="api", name="API", source_url="https://github.com/acme/api.git", default_branch="main"),
+    )
+    item = create_work_item(**scope, project_id=factory_work_item_project, item=WorkItemCreate(title="Draft"))
+    assert [repo.tier_key for repo in item.repositories] == ["github.com/acme/api"]
+    with Session(db_session.get_engine(factory_home.db_uri)) as db:
+        scoped = ScopedSession(db, LOCAL_SCOPE)
+        ProjectRepositoryService(scoped).update_resource(
+            ProjectService(scoped).get_project(UUID(factory_work_item_project)), resource_id="api",
+            patch=ProjectResourcePatch(source_url=remote), from_this_machine=True)
+    read = get_work_item(**scope, work_item_id=item.id)
+    assert [(repo.repo, repo.tier_key) for repo in read.repositories] == [("acme/api", None)]
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert work_item_repository_tiers(
+            session=session, owner_user_id="owner", project_id=factory_work_item_project, work_item_id=item.id,
+        ) == []
+
+
+def test_a_deleted_projects_work_items_still_read_with_no_tier_keys(
+    factory_home, factory_work_item_project, add_work_item_project_resources,
+):
+    """Each work item read reads its Project's repositories for the rows' tier keys. A Project deleted under its
+    work items leaves them readable, with no tier key on any row and no facts tier to read or write."""
+    scope = {"db_uri": factory_home.db_uri, "owner_user_id": "owner"}
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    add_work_item_project_resources(
+        RepositoryResource(id="srv", name="Server", source_url="https://github.com/sample/server.git",
+                           default_branch="main"),
+        RepositoryResource(id="ui", name="App", source_url="https://gitlab.com/team/web/app.git",
+                           default_branch="main"),
+    )
+    item = create_work_item(**scope, project_id=factory_work_item_project, item=WorkItemCreate(title="Draft"))
+    assert [repo.tier_key for repo in item.repositories] == ["github.com/sample/server", "gitlab.com/team/web/app"]
+    engine = db_session.get_engine(factory_home.db_uri)
+    # The Project's ORM delete cascades to tables this store hasn't made yet.
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.delete(db.get_one(Project, UUID(factory_work_item_project)))
+        db.commit()
+    orphaned = [("srv", None), ("ui", None)]
+    read = get_work_item(**scope, work_item_id=item.id)
+    assert [(repo.resource_id, repo.tier_key) for repo in read.repositories] == orphaned
+    listed, = read_factory_state(**scope).work_items
+    assert [(repo.resource_id, repo.tier_key) for repo in listed.repositories] == orphaned
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert work_item_repository_tiers(
+            session=session, owner_user_id="owner", project_id=factory_work_item_project, work_item_id=item.id,
+        ) == []
