@@ -97,13 +97,12 @@ def test_observation_kinds(kind, fields, event_kind, data):
     ("command", True), ("picker", True), ("auto", False), ("resume", False), ("sdk", False), ("future", False),
 ])
 def test_only_interactive_model_switches_count_as_user_interventions(source, mapped):
-    switch = observation("PostModelSwitch", source=source, from_model="a", to_model="b")
-    event = map_observation(switch, turn_index=1).event
+    observed = map_observation(observation("PostModelSwitch", source=source, from_model="a", to_model="b"), turn_index=1)
     if mapped:
-        assert event.kind == "model.changed"
-        assert event.data.model_dump() == {"by": "tab", "from_model": "a", "to_model": "b"}
+        assert observed.event.kind == "model.changed"
+        assert observed.event.data.model_dump() == {"by": "tab", "from_model": "a", "to_model": "b"}
     else:
-        assert event is None
+        assert observed is None
 
 
 @pytest.mark.parametrize(("error", "login", "kind"), [
@@ -126,7 +125,7 @@ def test_stop_failure_uses_the_launch_mode(error, login, kind):
     ("Notification", {"notification_type": "permission_prompt", "message": "question"}),
 ])
 def test_unmapped_observations_have_no_event(name, fields):
-    assert map_observation(observation(name, **fields), turn_index=1).event is None
+    assert map_observation(observation(name, **fields), turn_index=1) is None
 
 
 def test_ordinary_tool_keeps_its_input_and_uses_the_shared_utf8_bound_and_redaction():

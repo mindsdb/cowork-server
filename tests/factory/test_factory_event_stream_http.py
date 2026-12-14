@@ -130,7 +130,9 @@ async def stream_server(factory_home, monkeypatch, loopback_server) -> AsyncIter
     "/api/v1/factory/state", "/api/v1/factory/stream?after=0",
     SESSION_EVENTS_PATH.format(session_id="2f1c3a8e-4b6d-4c1e-9a7f-0d5e6b8c9a10"),
 ], ids=["state", "stream", "session-events"])
-async def test_the_read_routes_answer_401_without_the_bearer_token(stream_server, path, token):
+async def test_the_bearer_middleware_answers_401_before_routing_a_read(stream_server, path, token):
+    """The bearer middleware answers before routing: the session events path
+    names no agent, yet it gets 401, never the route's own 404."""
     async with stream_server.client(token=token) as client:
         response = await client.get(path)
 

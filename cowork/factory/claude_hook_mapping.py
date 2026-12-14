@@ -42,20 +42,20 @@ class ClaudeHookEnvelope(HookEnvelope):
 
 class MappedToolUse(NamedTuple):
     """A hosted tab's tool observation as ``tool_used_data`` maps it, with the
-    fields of its data the mapping already cut. The append can't see those
-    cuts, so the adapter passes them on (``event_stream.append_in_transaction``'s
-    ``cut_fields``)."""
+    fields of its data the mapping already cut. Each adapter builds the
+    ``tool.used`` around the data with its own envelope (``HookObservation``)."""
 
     data: events.ToolUsedData
     cut_fields: frozenset[str] = frozenset()
 
 
-class MappedObservation(NamedTuple):
-    """The event one Claude Code observation maps to, None when it maps to
-    none, with the fields of its data the mapping already cut, which the
-    adapter passes on to the append."""
+class HookObservation(NamedTuple):
+    """An event a hosted tab's hook maps to, with the fields of its data the
+    mapping already cut. The append can't see those cuts, so each adapter
+    passes them on with the event (``event_stream.append_in_transaction``'s
+    ``cut_fields``)."""
 
-    event: events.FactoryEvent | None
+    event: events.FactoryEvent
     cut_fields: frozenset[str] = frozenset()
 
 
@@ -173,19 +173,20 @@ def tool_used_data(
     ), cut_fields)
 
 
-def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpener = "user") -> MappedObservation:
-    """Map one observation. The caller resolves lifecycle boundaries and assigns the durable turn index."""
+def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpener = "user") -> HookObservation | None:
+    """Map one observation, or None when it maps to no event. The caller resolves lifecycle boundaries and assigns
+    the durable turn index."""
     payload = hook.payload
     envelope = hook_envelope(hook=hook)
     match payload:
         case hook_inputs.UserPromptSubmit():
-            return MappedObservation(events.TurnStarted(**envelope, data=events.TurnStartedData(
+            return HookObservation(events.TurnStarted(**envelope, data=events.TurnStartedData(
                 turn_index=turn_index, opened_by=opened_by, prompt=payload.prompt,
             )))
         case hook_inputs.Stop():
             types = [kind for task in payload.background_tasks if isinstance(kind := task.get("type"), str)]
             recurring = any(cron.get("recurring") is True for cron in payload.session_crons)
-            return MappedObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
+            return HookObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
                 turn_index=turn_index, reason="stop", reply=payload.last_assistant_message,
                 background_tasks=events.BackgroundTasks(count=len(payload.background_tasks), types=types),
                 session_crons=events.SessionCrons(count=len(payload.session_crons), recurring=recurring),
@@ -198,34 +199,34 @@ def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpene
             # an Esc that rejected a dialog. Any abort Claude Code pins on the
             # user is the user's intervention, a client's stop included.
             user_stop = payload.source == "user" and payload.via != "client" and payload.reason == "stop"
-            return MappedObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
+            return HookObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
                 turn_index=turn_index, reason="interrupt", user_stop=user_stop, by_user=payload.source == "user",
                 hook_started_at=hook.relay_started_at(),
             )))
         case hook_inputs.PostToolUse() | hook_inputs.PostToolUseFailure():
             tool = _tool_data(payload=payload)
-            return MappedObservation(events.ToolUsed(**envelope, data=tool.data), tool.cut_fields)
+            return HookObservation(events.ToolUsed(**envelope, data=tool.data), tool.cut_fields)
         case hook_inputs.StopFailure():
             if payload.error == "rate_limit" and hook.capability.scope.launch_mode == "own_login":
-                return MappedObservation(events.LimitReached(**envelope, data=events.LimitReachedData()))
-            return MappedObservation(events.Failed(**envelope, data=events.FailedData(reason=payload.error)))
+                return HookObservation(events.LimitReached(**envelope, data=events.LimitReachedData()))
+            return HookObservation(events.Failed(**envelope, data=events.FailedData(reason=payload.error)))
         case hook_inputs.Notification(notification_type="quota_auto_resume_fired"):
-            return MappedObservation(events.LimitResumed(**envelope))
+            return HookObservation(events.LimitResumed(**envelope))
         case hook_inputs.Notification(notification_type="quota_auto_resume_disabled" | "quota_auto_resume_stale"):
-            return MappedObservation(events.LimitResumeNeeded(
+            return HookObservation(events.LimitResumeNeeded(
                 **envelope, data=events.LimitResumeNeededData(notification_type=payload.notification_type),
             ))
         case hook_inputs.Notification(notification_type="idle_prompt"):
-            return MappedObservation(events.WaitingUser(**envelope))
+            return HookObservation(events.WaitingUser(**envelope))
         case hook_inputs.SubagentStart():
-            return MappedObservation(events.SubagentStarted(
+            return HookObservation(events.SubagentStarted(
                 **envelope, data=events.SubagentStartedData(agent_id=payload.agent_id, agent_type=payload.agent_type),
             ))
         case hook_inputs.PreCompact():
-            return MappedObservation(events.Compacted(**envelope, data=events.CompactedData(trigger=payload.trigger)))
+            return HookObservation(events.Compacted(**envelope, data=events.CompactedData(trigger=payload.trigger)))
         case hook_inputs.PostModelSwitch(source="command" | "picker"):
-            return MappedObservation(events.ModelChanged(**envelope, data=events.ModelChangedData(
+            return HookObservation(events.ModelChanged(**envelope, data=events.ModelChangedData(
                 from_model=payload.from_model, to_model=payload.to_model, by="tab",
             )))
         case _:
-            return MappedObservation(None)
+            return None

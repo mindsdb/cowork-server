@@ -12,7 +12,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, PermissionChanges
-from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
+from cowork.factory.claude_hook_mapping import HookObservation, hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
 from cowork.factory.mail_wake import (
@@ -479,18 +479,17 @@ def _store_in_transaction(
             notify_mail_permission_change(db, session_id=session_id)
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
-    # The fields of the mapped event's data that the mapping already cut: a tool step's output.
-    cut_fields: frozenset[str] = frozenset()
+    observations: list[HookObservation]
     if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):
         pending = db.get(FactoryPromptSubmission, (scope.launch_seq, "next"))
         if pending is not None:
             db.delete(pending)
-        observations = _lifecycle(hook, state, tab)
+        observations = [HookObservation(event) for event in _lifecycle(hook, state, tab)]
     elif agents_turn:
         observations = []
     elif (wake_line is not None and feedback_tab(db, hook) is not None
           and (feedback := _mail_feedback(db=db, hook=hook, line=wake_line)) is not None):
-        observations = [feedback]
+        observations = [HookObservation(feedback)]
     else:
         opened_by = "user"
         if isinstance(payload, hook_inputs.UserPromptSubmit):
@@ -510,7 +509,8 @@ def _store_in_transaction(
                 opened_by = "wrap_up"
             state.turn_index += 1
             turn_index = state.turn_index
-        event, cut_fields = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
+        mapped = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
+        event = None if mapped is None else mapped.event
         if event is not None and _answered_hook(hook=hook):
             event = event.model_copy(update={"at": answered})
         if isinstance(event, events.TurnEnded) and _ended_by_agent_list(
@@ -547,7 +547,8 @@ def _store_in_transaction(
                 "after_process_exit": not active, "after_conversation_end": stale_conversation, "after_turn_end": stale_turn,
             })
             event = event.model_copy(update={"data": data})
-        observations = [event] if event is not None else []
+        # The changes above leave the fields the mapping cut as they were.
+        observations = [] if mapped is None or event is None else [HookObservation(event, mapped.cut_fields)]
     # An Esc that rejected a dialog closes its ask before the Interrupt ends
     # the turn, so the writer reads idle after it, not working.
     settled_first = current and isinstance(payload, hook_inputs.Interrupt)
@@ -558,8 +559,7 @@ def _store_in_transaction(
     observations = observe_tray_turns(session=db, observations=observations, relayed_at=hook.answered_at())
     stored = False
     for observation in observations:
-        # The append marks only the fields each kind can mark, so only the tool step takes the cut.
-        if append_in_transaction(session=db, event=observation, cut_fields=cut_fields).stored:
+        if append_in_transaction(session=db, event=observation.event, cut_fields=observation.cut_fields).stored:
             stored = True
     accepted = current and (stored or not observations)
     if permissions is not None and not settled_first:

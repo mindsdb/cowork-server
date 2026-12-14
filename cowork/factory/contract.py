@@ -445,10 +445,10 @@ SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/k
 #: What an agent's Chat reads: the session's stored events of
 #: ``SESSION_EVENT_KINDS`` after ``?after=<seq>``, up to ``?limit=`` of them,
 #: as ``cowork.factory.event_stream.SessionEventsPage``. Each item is the body the
-#: stream's frame carries for the event. It answers 401
-#: ``signed_in_account_required`` while the Factory desktop's window is signed
-#: out, and 404 ``session_not_found`` for a session that isn't one of the
-#: signed-in account's agents. Mirrored in cowork's
+#: stream's frame carries for the event. It answers 403 on a shared deployment,
+#: 401 ``signed_in_account_required`` while the Factory desktop's window is
+#: signed out, and 404 ``session_not_found`` for a session that isn't one of
+#: the signed-in account's agents. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 SESSION_EVENTS_PATH = "/api/v1/factory/sessions/{session_id}/events"
 

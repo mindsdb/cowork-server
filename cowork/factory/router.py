@@ -13,7 +13,7 @@ import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import require_single_user
@@ -285,9 +285,11 @@ async def stream_factory_events(
 
 
 @router.get(
-    factory_route(SESSION_EVENTS_PATH), response_model=SessionEventsPage,
+    factory_route(SESSION_EVENTS_PATH), dependencies=[Depends(require_single_user)],
     responses={
+        200: {"model": SessionEventsPage},
         401: {"description": "signed_in_account_required: the Factory desktop's window is signed out"},
+        403: {"description": "not available on shared deployments yet"},
         404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
     },
 )
@@ -297,22 +299,29 @@ async def get_session_events(
     # SQLite can't bind a larger integer, and no seq passes it.
     after: int = Query(default=0, ge=0, le=SQLITE_MAX),
     limit: int = Query(default=SESSION_EVENTS_DEFAULT_LIMIT, ge=1, le=SESSION_EVENTS_MAX_LIMIT),
-) -> SessionEventsPage:
-    """One page of an agent's stored chat events, for its Chat to load
-    before it follows the stream. It writes nothing, so it needs no window
-    proof.
+) -> Response:
+    """One page of an agent's stored chat events (``SessionEventsPage``), for
+    its Chat to load before it follows the stream. It writes nothing, so it
+    needs no window proof.
 
     In the Factory desktop it serves only the signed-in account's own agent,
     and only that account's events of it. Outside the desktop, with no owner
     in the launch environment, it serves every event of the session, as the
-    stream sends every event in full there.
+    stream sends every event in full there. The page's JSON is built on a
+    worker thread, so a page of large tool steps never holds the event loop
+    that serves the stream.
     """
     owner = factory_desktop_owner()
     if owner == "":
         raise HTTPException(status_code=401, detail="signed_in_account_required")
+
+    def page_json() -> str:
+        return read_session_events(
+            db_uri=_db_uri(), session_id=session_id, owner=owner, after=after, limit=limit,
+        ).model_dump_json()
+
     try:
-        return await asyncio.to_thread(
-            read_session_events, db_uri=_db_uri(), session_id=session_id, owner=owner, after=after, limit=limit,
-        )
+        body = await asyncio.to_thread(page_json)
     except UnknownSession:
         raise HTTPException(status_code=404, detail="session_not_found") from None
+    return Response(body, media_type="application/json")

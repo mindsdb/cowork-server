@@ -24,6 +24,7 @@ import sqlalchemy as sa
 from pydantic import TypeAdapter
 
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory import event_stream
 from cowork.factory import events as ev
 from cowork.factory.contract import (
     SESSION_EVENT_KINDS,
@@ -32,7 +33,14 @@ from cowork.factory.contract import (
     SESSION_EVENTS_PATH,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
-from cowork.factory.event_stream import append_event, append_in_transaction, read_session_events, stream_position
+from cowork.factory.event_stream import (
+    TOOL_OUTPUT_BYTES,
+    StreamPosition,
+    append_event,
+    append_in_transaction,
+    read_session_events,
+    stream_position,
+)
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import launch_pick
@@ -298,7 +306,24 @@ async def test_the_read_seeks_the_session_seq_index_in_seq_order(events_server, 
     with closing(sqlite3.connect(factory_home.database)) as db:
         plan = [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + sql, parameters)]
     # No other index and no sort: the read walks the session's rows in seq order and stops one past the page.
-    assert plan == ["SEARCH factory_events USING INDEX ix_factory_events_session_seq (session_id=? AND seq>?)"]
+    assert plan == ["SEARCH factory_events USING INDEX ix_factory_events_session_seq (session_id=? AND seq>? AND seq<?)"]
+
+
+async def test_a_page_never_holds_an_event_past_the_as_of_seq_it_answers(events_server, monkeypatch):
+    def seed() -> tuple[str, list[int]]:
+        session_id = events_server.agent()
+        return session_id, events_server.append(*(
+            events_server.turn(session_id=session_id, prompt=f"prompt {index}") for index in range(3)
+        ))
+
+    session_id, seqs = await events_server.seed(seed)
+    # A position read that trails the events read, as a read outside one snapshot would.
+    trailing = StreamPosition(epoch=stream_position(db_uri=events_server.db_uri).epoch, last_seq=seqs[1])
+    monkeypatch.setattr(event_stream, "read_stream_position", lambda *, session: trailing)
+
+    page = await events_server.page(session_id=session_id)
+
+    assert (_seqs_of(page), page["as_of_seq"], page["more"]) == (seqs[:2], seqs[1], False)
 
 
 async def test_each_item_is_the_body_the_streams_frame_carries_for_the_event(events_server, factory_home):
@@ -329,6 +354,68 @@ async def test_each_item_is_the_body_the_streams_frame_carries_for_the_event(eve
     assert [item.get("partial_fields", "no key") for item in page["items"]] == [
         ["prompt"], ["output"], [], "no key",
     ]
+
+
+async def test_a_tool_output_is_marked_cut_only_past_its_byte_bound(events_server):
+    def seed() -> tuple[str, list[int]]:
+        session_id = events_server.agent()
+        envelope = events_server.envelope(session_id=session_id)
+        return session_id, events_server.append(*(
+            ev.ToolUsed(**envelope, data=ev.ToolUsedData(
+                tool_name="Bash", tool_use_id=f"bash-{size}", success=True, input={}, output="a" * size,
+            ))
+            for size in (TOOL_OUTPUT_BYTES, TOOL_OUTPUT_BYTES + 1)
+        ))
+
+    session_id, seqs = await events_server.seed(seed)
+    page = await events_server.page(session_id=session_id)
+
+    assert _seqs_of(page) == seqs
+    assert [item["partial_fields"] for item in page["items"]] == [[], ["output"]]
+    assert [len(item["data"]["output"]) for item in page["items"]] == [TOOL_OUTPUT_BYTES, TOOL_OUTPUT_BYTES]
+
+
+async def test_a_page_stops_before_the_item_that_would_pass_its_byte_cap(events_server, monkeypatch):
+    def seed() -> tuple[str, list[int]]:
+        session_id = events_server.agent()
+        return session_id, events_server.append(*(
+            events_server.turn(session_id=session_id, prompt=f"prompt {index}") for index in range(4)
+        ))
+
+    session_id, seqs = await events_server.seed(seed)
+    whole = read_session_events(db_uri=events_server.db_uri, session_id=session_id, owner=OWNER, after=0, limit=10)
+    first, second = (len(item.model_dump_json().encode()) for item in whole.items[:2])
+
+    monkeypatch.setattr(event_stream, "SESSION_EVENTS_PAGE_BYTES", first + second)
+    response = await events_server.get(session_id=session_id)
+    assert response.headers["content-type"] == "application/json"
+    assert (_seqs_of(response.json()), response.json()["more"]) == (seqs[:2], True)
+
+    monkeypatch.setattr(event_stream, "SESSION_EVENTS_PAGE_BYTES", first + second - 1)
+    page = await events_server.page(session_id=session_id)
+    assert (_seqs_of(page), page["more"]) == (seqs[:1], True)
+
+    # A cap below one item still serves one item a page, so the reader moves on.
+    monkeypatch.setattr(event_stream, "SESSION_EVENTS_PAGE_BYTES", 1)
+    pages, after = [], 0
+    while not pages or pages[-1]["more"]:
+        pages.append(await events_server.page(session_id=session_id, after=after))
+        after = pages[-1]["items"][-1]["seq"]
+    assert [_seqs_of(page) for page in pages] == [[seq] for seq in seqs]
+
+
+async def test_a_shared_deployment_answers_403_with_no_events(events_server, monkeypatch):
+    session_id = await events_server.seed(events_server.agent)
+    await events_server.seed(lambda: events_server.append(
+        events_server.turn(session_id=session_id, prompt="the private plan"),
+    ))
+    monkeypatch.setattr("cowork.db.scoped.tenant_scope_required", lambda: True)
+
+    response = await events_server.get(session_id=session_id)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "not available on shared deployments yet"}
+    assert "the private plan" not in response.text
 
 
 @pytest.mark.parametrize("params", [

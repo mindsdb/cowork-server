@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 REDACTED = "[redacted]"
@@ -9,10 +11,36 @@ MAX_SANITIZED_CHARS = 128 * 1024
 MAX_SANITIZED_ITEMS = 100
 MAX_SANITIZED_STRING_CHARS = 8_192
 MAX_REDACTION_INPUT_CHARS = 256 * 1024
-_SENSITIVE_KEY_WORDS = r"(?:authorization|api.?key|token|password|secret|credential|cookie)"
+_SENSITIVE_KEY_WORDS = r"(?:authorization|api.?key|private.?key|token|password|secret|credential|cookie)"
 _SENSITIVE_KEY = re.compile(_SENSITIVE_KEY_WORDS, re.IGNORECASE)
+#: Each closer that may end the text around a credential, such as the quote
+#: that ends a JSON string or the backtick and full stop after inline code,
+#: with the opener that must stand before the credential's label on its line
+#: for the redactor to keep the closer. A full stop needs no opener.
+_OPENER_OF: Mapping[str, str | None] = MappingProxyType({
+    '"': '"', "'": "'", "`": "`", ")": "(", "]": "[", "}": "{", ">": "<", ".": None,
+})
+_CLOSERS = "".join(_OPENER_OF)
+#: What may open a quoted or bracketed credential, which is redacted whole.
+_OPENERS = frozenset(opener for opener in _OPENER_OF.values() if opener is not None)
+#: The closers kept after a value this redactor already replaced, where a
+#: quote after an odd run of backslashes, as JSON escapes it, is one closer.
+_KEPT_TAIL = rf'(?:[{re.escape(_CLOSERS)}]|\\(?:\\\\)*")*'
+_KEPT_TAIL_ONLY = re.compile(_KEPT_TAIL)
+#: The JSON escapes of the whitespace an unquoted value ends at: a line break,
+#: a tab, a form feed, a vertical tab or a separator.
+_ESCAPED_SPACE = r"(?-i:\\(?:[nrtf]|u00(?:0b|1[c-f])))"
+#: The space between a label and its value. Past the end of the label's line
+#: it reaches the next line that holds text, unless that line starts with a
+#: key of its own, such as YAML's ``name:`` or an env file's ``NAME=value``,
+#: so a key with no value never takes the next key's line.
+_VALUE_GAP = r"[ \t]*(?:[\r\n]\s*(?![\w.-]+:(?:\s|\Z)|[\w.-]+=[^\s=]))?"
 _SENSITIVE_TEXT = re.compile(
-    r"(?i)((?:authorization|api[_-]?key|(?:access[_-]?)?token|password|secret|cookie)\s*[:=]\s*(?:bearer\s+)?)([^\s,;&]+)"
+    r"(?i)((?:authorization|api[_-]?key|(?:access[_-]?)?token|password|secret[_-]?(?:access[_-]?)?key|secret"
+    rf"|private[_-]?key|cookie)\s*[:=]{_VALUE_GAP}(?:(?:bearer|basic)\s+)?)"
+    # A marker this redactor wrote ends, with its closers, before escaped
+    # whitespace, so the scan reads the text after it on its own.
+    rf"((?-i:{re.escape(REDACTED)}){_KEPT_TAIL}(?={_ESCAPED_SPACE})|[^\s,;&]+)"
 )
 # Usage reports count tokens (inputTokens, total_tokens, token_count). A count
 # is a number, never a credential, so it is kept even though "token" matches.
@@ -28,41 +56,81 @@ def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
     for secret in secrets:
         safe = safe.replace(secret, REDACTED)
     safe = _SENSITIVE_JSON_TEXT.sub(lambda match: match.group(1) + REDACTED + match.group(2), safe)
-    return _SENSITIVE_TEXT.sub(_redact_value, safe)
+    openers = _LineOpeners(text=safe)
+    return _SENSITIVE_TEXT.sub(lambda match: _redact_value(match=match, openers=openers), safe)
 
 
-#: What may close the text around a credential, such as the quote that ends a
-#: JSON string or the backtick and full stop after inline code.
-_CLOSERS = "\"'`)]}>."
-#: What may open a quoted or bracketed credential, which is redacted whole.
-_OPENERS = "\"'`([{<"
-#: What may follow a value this redactor already replaced, once its text is
-#: JSON-encoded: the closers it kept (a quote escaped or not), then a line
-#: break, escaped, and the text of the next line.
-_AFTER_REDACTED = re.compile(rf'((?:[{re.escape(_CLOSERS)}]|\\")*)(?:(\\[nrt])(.*))?', re.DOTALL)
+class _LineOpeners:
+    """The openers that stand before each label on its line, in one text.
+
+    ``re.sub`` visits the labels from left to right, so each call reads only
+    the text since the last one, and the whole text is read once."""
+
+    def __init__(self, *, text: str) -> None:
+        self._text = text
+        self._read = 0
+        self._seen: set[str] = set()
+
+    def before(self, *, start: int) -> set[str]:
+        """The openers between the start of the line and ``start``."""
+        segment = self._text[self._read:start]
+        line_break = max(segment.rfind("\n"), segment.rfind("\r"))
+        if line_break >= 0:
+            self._seen = set()
+            segment = segment[line_break + 1:]
+        self._seen |= _OPENERS.intersection(segment)
+        self._read = start
+        return self._seen
 
 
-def _redact_value(match: re.Match[str]) -> str:
-    """``_SENSITIVE_TEXT``'s label with its value redacted. An unquoted value
-    keeps the closers it ran into after its last other character, so
-    ``"Bearer sk-1",`` keeps its closing quote. A value that starts quoted or
-    bracketed is redacted whole, closers included.
+def _closers_at_end(value: str) -> Iterator[tuple[int, str]]:
+    """The closers ``value`` ends with, from the last one back: where each
+    starts, and which closer it is. A quote after an odd run of backslashes,
+    as JSON escapes a quote, is one closer with its backslashes."""
+    end = len(value)
+    while end and value[end - 1] in _OPENER_OF:
+        closer = value[end - 1]
+        start = end - 1
+        if closer == '"':
+            run = start
+            while run and value[run - 1] == "\\":
+                run -= 1
+            if (start - run) % 2:
+                start = run
+        yield start, closer
+        end = start
+
+
+def _redact_value(*, match: re.Match[str], openers: _LineOpeners) -> str:
+    """``_SENSITIVE_TEXT``'s label with its value redacted.
+
+    An unquoted value keeps the closers it ran into after its last other
+    character when each closer's opener stands before the label on the same
+    line, so ``"Bearer sk-1",`` keeps its closing quote while
+    ``password=MyP@ss.)`` keeps nothing. A full stop needs no opener. A value
+    that starts quoted or bracketed, or holds nothing but closers, is redacted
+    whole.
 
     The stream redacts a tool's output again as the JSON text it is stored
-    as, so ``Bearer [redacted]\\n"`` keeps the closers and the escaped line
-    break after the marker, and the next line is redacted on its own. Any
-    other text after the marker is redacted whole with it."""
+    as, so a marker this redactor wrote keeps the closers after it, and the
+    scan reads the text after the escaped whitespace that follows, such as
+    an escaped line break, on its own. Any other text after the marker is
+    redacted whole with it."""
     label, value = match.group(1), match.group(2)
     if value.startswith(REDACTED):
-        after = _AFTER_REDACTED.fullmatch(value, len(REDACTED))
-        if after is None:
-            return label + REDACTED
-        closers, line_break, next_line = after.group(1), after.group(2) or "", after.group(3) or ""
-        return label + REDACTED + closers + line_break + _SENSITIVE_TEXT.sub(_redact_value, next_line)
-    kept = value.rstrip(_CLOSERS)
-    if not kept or value[0] in _OPENERS:
+        rest = value[len(REDACTED):]
+        return label + REDACTED + (rest if _KEPT_TAIL_ONLY.fullmatch(rest) else "")
+    closers = list(_closers_at_end(value))
+    if not closers or closers[-1][0] == 0 or value[0] in _OPENERS:
         return label + REDACTED
-    return label + REDACTED + value[len(kept):]
+    before = openers.before(start=match.start())
+    kept_from = len(value)
+    for start, closer in closers:
+        opener = _OPENER_OF[closer]
+        if opener is not None and opener not in before:
+            break
+        kept_from = start
+    return label + REDACTED + value[kept_from:]
 
 
 class SanitizedValue(NamedTuple):
