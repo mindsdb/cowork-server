@@ -4,8 +4,8 @@ permission flag."""
 import sqlalchemy as sa
 from alembic import op
 
-revision = "9f9570e67e85"
-down_revision = "ca86e8fbff19"
+revision = "8eaea43781f4"
+down_revision = "7e41c2a9d5f3"
 branch_labels = None
 depends_on = None
 

@@ -292,6 +292,17 @@
     ],
     "version": 3
   },
+  "pr-fix": {
+    "current": "c150ad87f4a22b24c6667e2c446ff003e6b6ae02b21d62ef8b5a860f0f036712",
+    "introduced": 24,
+    "shipped": [
+      "c150ad87f4a22b24c6667e2c446ff003e6b6ae02b21d62ef8b5a860f0f036712"
+    ],
+    "shipped_skills": [
+      "8939b142012bc7d76eae3dec6c0d1bef3e39b18140d4ca41363f0c2b5bb3a066"
+    ],
+    "version": 24
+  },
   "pr-review": {
     "current": "4edcd37953563e5927beffcee27ba7c79e423de7f7d642a84a5194010ce6be84",
     "introduced": 11,

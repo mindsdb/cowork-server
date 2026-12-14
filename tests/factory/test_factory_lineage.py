@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "9f9570e67e85"
+FACTORY_HEAD = "8eaea43781f4"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -134,7 +134,8 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("3c7a9e1d5b20", set()),
     ("6b35af0c1ed8", set()),
     ("ca86e8fbff19", {"9ab608e54f31"}),
-    ("9f9570e67e85", set()),
+    ("7e41c2a9d5f3", set()),
+    ("8eaea43781f4", set()),
 ]
 
 
@@ -264,6 +265,13 @@ def test_a_store_at_each_published_head_reaches_head_applying_only_what_it_lacks
         "INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('existing-owner')",
         "SELECT owner_user_id FROM factory_kind_of_work_seeds",
         ("existing-owner",),
+    ),
+    (
+        "3c7a9e1d5b20",
+        "INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('seeded-owner')",
+        "SELECT owner_user_id, json_array_length(kinds), "
+        "EXISTS (SELECT 1 FROM json_each(kinds) WHERE value = 'pr_fix') FROM factory_kind_of_work_seeds",
+        ("seeded-owner", 12, 0),
     ),
     (
         "56817de38c73",
@@ -511,8 +519,8 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
             head_tables = set(inspect(connection).get_table_names())
             head_columns = tab_columns(connection)
             assert "start_permission_mode" in head_columns
-            command.downgrade(config, "ca86e8fbff19")
-            assert lineage.factory_heads(connection=connection) == ("ca86e8fbff19",)
+            command.downgrade(config, "7e41c2a9d5f3")
+            assert lineage.factory_heads(connection=connection) == ("7e41c2a9d5f3",)
             assert set(inspect(connection).get_table_names()) == head_tables
             assert tab_columns(connection) == head_columns - {"start_permission_mode"}
 
