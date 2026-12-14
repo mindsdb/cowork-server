@@ -89,6 +89,7 @@ from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
@@ -165,15 +166,19 @@ class LaunchNotFound(LookupError):
 def launch_memory(*, db_uri: str, ask_id: str) -> str:
     """``memory.md``'s memory for a launch from ``ask_id``: the user's global
     ``profile.md`` and ``rules.md``, then the Cowork project's ``rules.md`` and
-    ``lessons.md``. Empty when none holds text or the ask is unknown, and
-    global only when the ask's project has no row here. The go check adds
-    the user's standards once it knows the agent (``use_go_in_transaction``)."""
+    ``lessons.md``, then a line naming the work item's repositories and their
+    fact counts. Empty when none holds text or the ask is unknown, and global
+    only when the ask's project has no row here. The go check adds the user's
+    standards once it knows the agent (``use_go_in_transaction``)."""
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if row is None:
             return ""
         project_path = memory_project_path(session=db, project_id=row.project_id)
-    return FactoryLaunchMemory().compose(project_path=project_path)
+        tiers = work_item_repository_tiers(
+            session=db, owner_user_id=row.user_id, project_id=row.project_id, work_item_id=row.work_item_id,
+        )
+    return FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
 
 
 def go_memory_folder(*, db_uri: str, ask_id: str) -> str | None:
