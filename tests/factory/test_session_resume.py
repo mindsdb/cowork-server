@@ -14,6 +14,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.library import write_resume_card
 from cowork.factory.models import FactorySessionRow
 from cowork.factory.records import launch_pick, read_interventions
+from cowork.factory.tray_message import prompt_digest
 from cowork.factory.write_path import write_transaction
 from tests.factory.test_coordinator import _start
 from tests.factory.test_factory_mcp import _page_file
@@ -256,3 +257,45 @@ async def test_engine_and_anton_correlate_the_dispatched_prompt_or_the_native_ru
             assert (await client.post(path, headers=START_HEADERS, json=receipt)).status_code == 409
             receipt["native_turn_id"] = "accepted"
         assert (await client.post(path, headers=START_HEADERS, json=receipt)).status_code == 204
+
+
+async def test_terminal_typing_reads_use_only_the_owners_current_launch(store, monkeypatch):
+    from tests.factory.tray_setup import WRITER, hook, hook_capability, ready_writer
+
+    seq = ready_writer(db_uri=store.db_uri)
+    capability = hook_capability(db_uri=store.db_uri, seq=seq)
+    hook(capability=capability, kind="SessionStart", source="startup")
+    prompt = "Review the parser before continuing."
+    hook(capability=capability, kind="UserPromptSubmit", prompt=prompt, prompt_id="p-1")
+    command = {"command": "make test"}
+    hook(capability=capability, kind="PermissionRequest", prompt_id="p-1", tool_name="Bash", tool_input=command)
+    hook(capability=capability, kind="PostToolUse", prompt_id="p-1", tool_name="Bash", tool_input=command,
+         tool_use_id="tool-1", tool_response="done")
+    hook(capability=capability, kind="Stop", prompt_id="p-1", last_assistant_message="Done.")
+    route = SESSION_RESUME_SIGNAL_PATH.format(session_id=WRITER)
+    main = {**START_HEADERS, **DESKTOP}
+    async with _client() as client:
+        ordinary = await client.get(route, headers=START_HEADERS)
+        assert ordinary.status_code == 200
+        assert "recent_prompts" not in ordinary.json() and "asked_since_prompt" not in ordinary.json()
+        assert (await client.get(route, params={"typing": True}, headers=START_HEADERS)).status_code == 403
+        guarded = await client.get(route, params={"typing": True}, headers=main)
+        assert guarded.status_code == 200, guarded.text
+        hints = guarded.json()
+        assert hints.pop("asked_since_prompt") is True
+        recent, = hints.pop("recent_prompts")
+        assert recent["digest"] == prompt_digest(text=prompt) and prompt not in guarded.text
+        assert hints == ordinary.json() and hints["launch_seq"] == seq
+        # Starting the next launch discards the previous run's prompt and its answered dialog.
+        new_seq = ready_writer(db_uri=store.db_uri)
+        newest = await client.get(route, params={"typing": True}, headers=main)
+        assert newest.status_code == 200, newest.text
+        assert (newest.json()["launch_seq"], newest.json()["asked_since_prompt"], newest.json()["recent_prompts"]) == (
+            new_seq, False, [],
+        )
+        with write_transaction(db_uri=store.db_uri) as db:
+            row = db.get(FactorySessionRow, WRITER)
+            row.projection = {**row.projection, "launch_seq": seq}
+        assert (await client.get(route, params={"typing": True}, headers=main)).status_code == 409
+        monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")
+        assert (await client.get(route, params={"typing": True}, headers=main)).status_code == 404

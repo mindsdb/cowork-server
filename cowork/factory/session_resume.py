@@ -9,7 +9,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory import branch_worktrees, library
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
-from cowork.factory.contract import HOSTED_HARNESSES, LaunchMode, SessionIdText
+from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, LaunchMode, SessionIdText
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import STREAM_SOURCES, ReasonData, Resumed, ResumedData, SessionEnded
 from cowork.factory.library_contracts import PageActor, PageActorKind
@@ -24,8 +24,9 @@ from cowork.factory.session_launches import (
     active_agent_launch_in_transaction, ended_by_user_in_transaction, last_launch_state_in_transaction,
 )
 from cowork.factory.session_state import AgentHarness, SessionProjection, SessionState
+from cowork.factory.tray_contracts import TrayPrompt
 from cowork.factory.tray_message import prompt_digest
-from cowork.factory.tray_turns import stored_prompt_digest
+from cowork.factory.tray_turns import stored_prompt_digest, typing_reads
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -50,6 +51,13 @@ class ResumeSignal(BaseModel):
     harness_session_id: str | None
     hook_ready: bool
     state: SessionState
+
+
+class ResumeTypingSignal(ResumeSignal):
+    """The guarded terminal writer's prompt history, read in the same snapshot as its launch signal."""
+
+    asked_since_prompt: bool
+    recent_prompts: list[TrayPrompt] = Field(max_length=TRAY_RECENT_PROMPTS)
 
 
 class ResumeTarget(ResumeSignal):
@@ -155,10 +163,24 @@ def _signal(*, session: Session, owner: str, row: SessionProjection, pending_rec
                         harness_session_id=row.harness_session_id, hook_ready=hook_ready)
 
 
-def resume_signal(*, db_uri: str, owner: str, session_id: str) -> ResumeSignal:
+def resume_signal(*, db_uri: str, owner: str, session_id: str, typing: bool = False) -> ResumeTypingSignal | ResumeSignal:
     with read_transaction(db_uri=db_uri) as session:
-        row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
-        return _signal(session=session, owner=owner, row=row, pending_receipt=True)
+        stored = _owned(session=session, owner=owner, session_id=session_id)
+        row = SessionProjection.model_validate(stored.projection)
+        signal = _signal(session=session, owner=owner, row=row, pending_receipt=True)
+        if not typing:
+            return signal
+        latest = last_launch_state_in_transaction(session=session, session_id=session_id)
+        if not latest or not latest[1] or row.harness not in HOSTED_HARNESSES:
+            raise ResumeError("not_resumable")
+        launch = latest[0]
+        if ((launch.user_id, launch.project_id, launch.session_id, launch.harness, launch.seq)
+                != (owner, row.project_id, row.session_id, row.harness, signal.launch_seq)
+                or row.project_id != stored.project_id):
+            raise ResumeError("not_resumable")
+        reads = typing_reads(session=session, launch=launch)
+        return ResumeTypingSignal(**signal.model_dump(), asked_since_prompt=reads.asked_since_prompt,
+                                  recent_prompts=reads.recent_prompts)
 
 
 def _note(*, session: Session, db_uri: str, owner: str, row: SessionProjection) -> tuple[ResumeNote | None, bool]:
