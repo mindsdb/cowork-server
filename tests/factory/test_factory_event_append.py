@@ -301,6 +301,10 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         created_at=datetime(2026, 12, 1, tzinfo=UTC), updated_at=datetime(2026, 12, 1, tzinfo=UTC))),
     ev.WorkItemChanged(user_id="user-1", project_id="proj-1", work_item_id="wi_1",
                        data=ev.WorkItemChanges({"priority": ev.WorkItemFieldChange(old=0, new=2)})),
+    ev.WorkItemDeleted(user_id="user-1", project_id="proj-1", work_item_id="wi_1",
+                       data=ev.WorkItemDeletedData(work_item_id="wi_1")),
+    ev.WorkItemCommentAdded(user_id="user-1", project_id="proj-1", work_item_id="wi_1",
+                            data=ev.WorkItemCommentAddedData(comment_id="c-1")),
     ev.SessionLaunching(**SESSION, source="launcher", data=ev.SessionLaunchingData(
         name="Start work", flow_agent="start_work", launch_mode="own_login", model="opus", effort="high",
         ultracode=True, mode="manual", telemetry="user_exporter")),

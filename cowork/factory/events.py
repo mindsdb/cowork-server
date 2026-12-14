@@ -47,8 +47,8 @@ from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullReq
 #: The kinds whose event may have no session: a work item's own changes, and
 #: asks no session raised, and an attempted approval with no session credential.
 SESSIONLESS_KINDS = frozenset(
-    {"work_item.created", "work_item.changed", "ask.opened", "ask.updated", "ask.answered", "ask.withdrawn", "security.denied",
-     "library.watcher_stopped"}
+    {"work_item.created", "work_item.changed", "work_item.deleted", "work_item.comment_added", "ask.opened", "ask.updated",
+     "ask.answered", "ask.withdrawn", "security.denied", "library.watcher_stopped"}
 )
 
 
@@ -702,6 +702,33 @@ class WorkItemChanged(_Envelope):
     data: WorkItemChanges
 
 
+class WorkItemDeletedData(EventData):
+    work_item_id: str = Field(min_length=1)
+
+
+class WorkItemDeleted(_Envelope):
+    """The person deleted a to-do that never started. Its row, its comments and its note are gone; its earlier events
+    stay in the stream."""
+
+    kind: Literal["work_item.deleted"] = "work_item.deleted"
+    source: Literal["sidecar"] = "sidecar"
+    work_item_id: str = Field(min_length=1)
+    data: WorkItemDeletedData
+
+
+class WorkItemCommentAddedData(EventData):
+    comment_id: str = Field(min_length=1)
+
+
+class WorkItemCommentAdded(_Envelope):
+    """The person added a comment to a to-do, so every window reads the work item's comments again."""
+
+    kind: Literal["work_item.comment_added"] = "work_item.comment_added"
+    source: Literal["sidecar"] = "sidecar"
+    work_item_id: str = Field(min_length=1)
+    data: WorkItemCommentAddedData
+
+
 class SessionLaunching(_Envelope):
     kind: Literal["session.launching"] = "session.launching"
     data: SessionLaunchingData
@@ -1044,6 +1071,8 @@ FactoryEvent = Annotated[
     WorkItemCreated
     | LibraryWatcherStopped
     | WorkItemChanged
+    | WorkItemDeleted
+    | WorkItemCommentAdded
     | SessionLaunching
     | SessionStarted
     | SessionTrustPending

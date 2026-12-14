@@ -3,6 +3,7 @@
 import uuid
 from datetime import date
 from typing import Annotated, Literal, get_args
+from urllib.parse import urlsplit
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
@@ -141,9 +142,13 @@ class SavedPrompt(WorkItemFields):
     saved_at: AwareDatetime
 
 
+#: A to-do is the person's own note of work: a Draft no agent works on until Start makes it a work item.
+ItemType = Literal["work_item", "todo"]
+
+
 class WorkItem(WorkItemFields):
     id: str
-    item_type: Literal["work_item", "todo"] = "work_item"
+    item_type: ItemType = "work_item"
     title: NonemptyText
     state: WorkItemState = "draft"
     flow_step: FlowAgent | None = "start_work"
@@ -201,6 +206,63 @@ class WorkItemCreate(WorkItemFields):
     repositories: list[RepositorySelection] | None = None
     priority: Priority = 0
     due: CalendarDate | None = None
+
+
+#: The most characters a to-do's typed note or quoted selection may hold.
+TODO_TEXT_MAX_CHARS = 20_000
+#: A Linear identifier the capture may look up, such as ``NW-128``.
+TICKET_REF_PATTERN = r"^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,8}$"
+
+
+class TodoCapture(WorkItemFields):
+    """The window's capture of a to-do: a Draft with no agent, its note and where it came from."""
+
+    title: NonemptyText
+    project_id: str
+    note: Annotated[str, Field(max_length=TODO_TEXT_MAX_CHARS)] | None = None
+    quote: Annotated[str, Field(max_length=TODO_TEXT_MAX_CHARS)] | None = None
+    #: One source at most: a Library page and its line, an agent's session, or a web address.
+    origin: Origin | None = None
+    priority: Priority = 0
+    due: CalendarDate | None = None
+    ticket_ref: Annotated[str, Field(pattern=TICKET_REF_PATTERN)] | None = None
+
+    @field_validator("origin")
+    @classmethod
+    def _one_source(cls, origin: Origin | None) -> Origin | None:
+        if origin is None:
+            return None
+        if sum(value is not None for value in (origin.page_id, origin.session_id, origin.url)) > 1:
+            raise ValueError("an origin names one source: a page, a session or a web address")
+        if origin.line is not None and (origin.page_id is None or origin.line < 1):
+            raise ValueError("a line needs its page and counts from 1")
+        if origin.url is not None:
+            parsed = urlsplit(origin.url)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                raise ValueError("an origin's web address is an http or https link")
+        return origin
+
+
+#: The most characters one comment on a to-do may hold.
+COMMENT_BODY_MAX_CHARS = 10_000
+CommentBody = Annotated[str, Field(min_length=1, max_length=COMMENT_BODY_MAX_CHARS)]
+
+
+class WorkItemCommentCreate(WorkItemFields):
+    body: CommentBody
+
+
+class WorkItemComment(WorkItemFields):
+    id: str
+    work_item_id: str
+    body: CommentBody
+    created_at: AwareDatetime
+
+
+class WorkItemComments(WorkItemFields):
+    """A work item's comments, oldest first."""
+
+    comments: list[WorkItemComment]
 
 
 class WorkItemPatch(WorkItemFields):

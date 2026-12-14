@@ -680,7 +680,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources"} | {"factory_work_item_counters"})
+                               "factory_memory_sources", "factory_work_item_comments"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1050,7 +1050,8 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members",
-        "factory_work_item_repositories", "factory_work_item_prompts", "factory_pull_requests", "asks", "factory_project_linear_teams",
+        "factory_work_item_repositories", "factory_work_item_prompts", "factory_work_item_comments", "factory_pull_requests", "asks",
+        "factory_project_linear_teams",
         "factory_project_worktree_folders", "factory_project_extra_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
@@ -1526,7 +1527,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                "factory_memory_sources",
+                "factory_memory_sources", "factory_work_item_comments",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1578,7 +1579,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources"} - tray_tables
+                               "factory_memory_sources", "factory_work_item_comments"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1650,7 +1651,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources",
+                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_work_item_comments",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:

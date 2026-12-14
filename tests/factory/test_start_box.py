@@ -4,10 +4,12 @@ import asyncio
 import base64
 import hashlib
 import json
+from datetime import datetime
 from uuid import uuid4
 
 import httpx
 import pytest
+from sqlmodel import select
 
 from cowork import app_secret
 from cowork.coding.project_models import RepositoryResource
@@ -733,3 +735,104 @@ async def test_drop_undo_restores_the_retryable_draft_start_with_a_fresh_opening
         next_start = (await client.get(root + "/first-start", headers=START)).json()
         assert (next_start["ask_id"], next_start["state"], next_start["pick"]) == (retry["ask_id"], "open", retry["pick"])
         assert next_start["opened_seq"] > retry["opened_seq"]
+
+
+# Start on a to-do
+
+
+async def _todo(client, project_id: str, **fields) -> dict:
+    response = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/todos", headers=START,
+                                 json={"title": "Fix the login test", "project_id": project_id, **fields})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _work_item_rows(home) -> list[str]:
+    with write_transaction(db_uri=home.db_uri) as session:
+        return list(session.exec(select(FactoryWorkItemRow.id)).all())
+
+
+async def test_start_on_a_todo_makes_it_the_work_item_in_place(api, body, factory_home):
+    session_id = str(uuid4())
+    async with api as client:
+        todo = await _todo(client, body["project_id"], note="Look at the retry.")
+        comment = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{todo['id']}/comments", headers=START,
+                                    json={"body": "Seen twice this week"})
+        assert comment.status_code == 201
+        request = {**body, "work_item_id": todo["id"]}
+        posted, replay = await asyncio.gather(*[
+            client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request) for _ in range(2)
+        ])
+        assert posted.status_code == replay.status_code == 201, posted.text
+        receipt = posted.json()
+        assert replay.json() == receipt and receipt["id"] == todo["id"]
+        assert _work_item_rows(factory_home) == [todo["id"]]
+        stage = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{todo['id']}/first-start", headers=START)).json()
+        assert (stage["state"], stage["flow_agent"], stage["work_kind"]) == ("approved", "start_work", "small_fix")
+        launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+        assert launch.json()["start_line"].startswith(f"Start work on work item {short_work_item_id(todo['id'])}")
+        again = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**request, "request_id": str(uuid4())})
+        assert (again.status_code, again.json()) == (409, {"reason": "not_a_draft_todo"})
+        comments = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{todo['id']}/comments", headers=START)
+        assert [c["body"] for c in comments.json()["comments"]] == ["Seen twice this week"]
+        refused = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{todo['id']}/comments", headers=START,
+                                    json={"body": "late"})
+        assert (refused.status_code, refused.json()) == (409, {"error": "not_a_todo"})
+    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=todo["id"])
+    assert (item.item_type, item.state, item.flow_step, item.work_kind, item.title, item.session_ids) == (
+        "work_item", "in_progress", "start_work", "small_fix", body["text"], [session_id])
+    assert (item.notes_page_id, item.created_at) == (todo["notes_page_id"], datetime.fromisoformat(todo["created_at"]))
+    changed = [row for row in _events(home=factory_home) if row.work_item_id == todo["id"] and row.kind == "work_item.changed"]
+    assert changed[0].data["item_type"] == {"old": "todo", "new": "work_item"}
+    assert changed[0].data["flow_step"] == {"old": None, "new": "start_work"}
+
+
+async def test_start_on_a_todo_saves_changed_text_as_a_new_note_version_by_the_user(api, body, factory_home):
+    from cowork.factory.library import list_page_versions
+
+    async with api as client:
+        changed = await _todo(client, body["project_id"], note="Look at the retry.")
+        same = await _todo(client, body["project_id"], note=body["text"])
+        for todo in (changed, same):
+            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                                       json={**body, "request_id": str(uuid4()), "work_item_id": todo["id"]})
+            assert posted.status_code == 201, posted.text
+    versions = list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=changed["notes_page_id"])
+    assert [(v.version, v.actor.kind, v.base_version) for v in versions] == [(2, "user", 1), (1, "user", None)]
+    note = get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=changed["notes_page_id"])
+    assert note.body_markdown == body["text"]
+    kept = list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=same["notes_page_id"])
+    assert [v.version for v in kept] == [1]
+
+
+async def test_start_refuses_a_work_item_a_closed_todo_and_another_owners_or_projects_todo(api, body, factory_home, monkeypatch):
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    async with api as client:
+        work_item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=body["project_id"],
+                                     item=WorkItemCreate(title="Already work"))
+        closed = await _todo(client, body["project_id"])
+        assert (await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{closed['id']}/done", headers=START)).status_code == 200
+        foreign = await _todo(client, body["project_id"])
+        moved = await _todo(client, body["project_id"])
+        with write_transaction(db_uri=factory_home.db_uri) as session:
+            session.get(FactoryWorkItemRow, foreign["id"]).owner_user_id = "other-owner"
+            session.get(FactoryWorkItemRow, moved["id"]).project_id = str(uuid4())
+        rows = sorted(_work_item_rows(factory_home))
+        before = len(_events(home=factory_home))
+        for target, expected in (
+            (work_item.id, (409, {"reason": "not_a_draft_todo"})),
+            (closed["id"], (409, {"reason": "not_a_draft_todo"})),
+            (foreign["id"], (404, {"detail": "work_item_not_found"})),
+            (moved["id"], (404, {"detail": "work_item_not_found"})),
+            (str(uuid4()), (404, {"detail": "work_item_not_found"})),
+        ):
+            response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                                         json={**body, "request_id": str(uuid4()), "work_item_id": target})
+            assert (response.status_code, response.json()) == expected, target
+        assert sorted(_work_item_rows(factory_home)) == rows
+        assert len(_events(home=factory_home)) == before
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.exec(select(AskRow)).all() == []

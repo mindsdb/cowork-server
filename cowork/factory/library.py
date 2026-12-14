@@ -204,6 +204,31 @@ def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: st
     return page.page_id
 
 
+def save_note_text_in_transaction(*, session: Session, owner_user_id: str, page_id: str, markdown: str) -> int | None:
+    """Save ``markdown`` as the owner's work item note's new head, by the user, as a save from the window's editor
+    based on the head writes it, in the caller's write. Returns the new version, or None when the head already
+    holds that text. The caller publishes the pending version after its commit."""
+    page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+    body = _body_bytes(markdown=markdown)
+    if body == _head_body(session=session, page=page):
+        return None
+    return _save_as_user(
+        session=session, owner_user_id=owner_user_id, page=page, body=body, base_version=page.head_version,
+    ).version
+
+
+def delete_work_item_note_in_transaction(*, session: Session, page: LibraryPageRow) -> None:
+    """Delete a work item's note for good with its work item, in the caller's write: its file, its versions, its row
+    and each of its blobs that no other version names. A file the delete can't remove refuses with
+    ``page_file_unwritable``, and the caller's write keeps every row."""
+    from cowork.factory.library_purge import delete_page
+
+    try:
+        delete_page(session=session, directory=_transaction_library_directory(session), page=page)
+    except OSError as error:
+        raise LibraryError("page_file_unwritable") from error
+
+
 #: The largest integer SQLite stores, so no stored version number is larger.
 _MAX_STORED_VERSION = 2**63 - 1
 

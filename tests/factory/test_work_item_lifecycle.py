@@ -554,3 +554,85 @@ def test_two_disjoint_selections_cannot_share_an_operation_during_inspection(wor
             proceed.set()
         assert original.result().dropped
     assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=second.id).state == "draft"
+
+
+# To-dos
+
+
+def _todo(client, project_id):
+    response = client.post(f"{ROOT}/todos", headers=PROVED, json={"title": "Call the plumber", "project_id": project_id})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _rollup_rows(db_uri, item_id):
+    from cowork.factory import measurement_rollup_tables as totals
+
+    with write_transaction(db_uri=db_uri) as db:
+        return db.execute(totals.items.select().where(totals.items.c.work_item_id == item_id)).all()
+
+
+def _close_check(result, *, item_id, state, dropped=False):
+    """The shape the desktop parses a Done or Drop as: one transition with no findings."""
+    (item,) = result["results"]
+    assert (result["kind"], result["closed"], result["dropped"], result["needs_confirm"]) == (
+        "transition", not dropped, dropped, False)
+    assert all(result[findings] == [] for findings in (
+        "open_asks", "running_agents", "uncommitted_files", "unpushed_branches", "unavailable"))
+    assert (item["id"], item["title"], item["state"]) == (item_id, "Call the plumber", state)
+    assert item["updated_at"]
+
+
+def test_a_todo_is_done_reopened_dropped_and_undone_with_no_checks(work_item_api, factory_home, monkeypatch):
+    client, item = work_item_api
+    todo = _todo(client, item.project_id)
+    inspected = []
+    monkeypatch.setattr(lifecycle, "inspect_item", lambda **kw: inspected.append(kw["work_item_id"]) or CleanupInventory())
+    done = client.post(f"{ROOT}/{todo['id']}/done", headers=PROVED).json()
+    _close_check(done, item_id=todo["id"], state="done")
+    assert done["undo_token"] and done["results"][0]["closed_reason"] == "done"
+    for action in ("done", "drop"):
+        again = client.post(f"{ROOT}/{todo['id']}/{action}", headers=PROVED)
+        assert (again.status_code, again.json()) == (409, {"error": "invalid_transition", "state": "done"})
+    reopened = client.post(f"{ROOT}/{todo['id']}/reopen", headers=PROVED).json()["results"][0]
+    assert (reopened["state"], reopened["closed_reason"], reopened["flow_step"]) == ("draft", None, None)
+    refused = client.post(f"{ROOT}/{todo['id']}/reopen", headers=PROVED)
+    assert (refused.status_code, refused.json()) == (409, {"error": "invalid_transition", "state": "draft"})
+    dropped = client.post(f"{ROOT}/{todo['id']}/drop", headers=PROVED).json()
+    _close_check(dropped, item_id=todo["id"], state="dropped", dropped=True)
+    assert dropped["undo_token"]
+    undone = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": dropped["undo_token"]})
+    assert [(i["id"], i["state"], i["closed_reason"]) for i in undone.json()["results"]] == [(todo["id"], "draft", None)]
+    client.post(f"{ROOT}/{todo['id']}/drop", headers=PROVED)
+    assert client.post(f"{ROOT}/{todo['id']}/reopen", headers=PROVED).json()["results"][0]["state"] == "draft"
+    # A to-do has no checkout to inspect and no agent whose outcome counts.
+    assert inspected == []
+    assert _rollup_rows(factory_home.db_uri, todo["id"]) == []
+
+
+def test_a_work_item_keeps_its_checks_beside_a_todo(work_item_api, factory_home, monkeypatch):
+    client, item = work_item_api
+    db_uri = factory_home.db_uri
+    done = client.post(f"{ROOT}/{item.id}/done", headers=PROVED)
+    assert (done.status_code, done.json()) == (409, {"error": "invalid_transition", "state": "draft"})
+    todo = _todo(client, item.project_id)
+    running(db_uri, item.id)
+    store = Store(db_uri, item.project_id, item.id)
+    agent_id, _ = launch(store)
+    join_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
+    permission = open_ask(store, agent_id, "permission")
+    inspected = []
+    monkeypatch.setattr(lifecycle, "inspect_item", lambda **kw: inspected.append(kw["work_item_id"]) or CleanupInventory())
+    body = {"action": "done", "ids": [todo["id"], item.id]}
+    first = client.post(f"{ROOT}/bulk", headers=PROVED, json=body).json()
+    assert first["needs_confirm"] and [a["ask_id"] for a in first["open_asks"]] == [permission]
+    assert [a["session_id"] for a in first["running_agents"]] == [agent_id]
+    assert get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=todo["id"]).state == "draft"
+    confirmed = client.post(f"{ROOT}/bulk", headers=PROVED, json={
+        **body, "confirm": True, "confirmation_token": first["confirmation_token"]}).json()
+    assert confirmed["closed"]
+    assert {i["id"]: (i["state"], i["outcome"]) for i in confirmed["results"]} == {
+        todo["id"]: ("done", "open"), item.id: ("done", "accepted")}
+    assert inspected == [item.id, item.id]
+    assert ask_row(store, permission).state == "withdrawn"
+    assert _rollup_rows(db_uri, todo["id"]) == [] and _rollup_rows(db_uri, item.id)

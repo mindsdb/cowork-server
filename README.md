@@ -62,6 +62,12 @@ Cleanup preserves Git-ignored files under the selected worktree root in `retaine
 
 When the last qualifying PR merges, the server records the merged outcome. The work item goes to Done once its close checks pass. If an ask needs attention, an agent is still running, or local work might be lost, the desktop shows the findings before the item moves to Done.
 
+## Factory to-dos
+
+A to-do is a Draft work item that no agent works on. The window captures one with `POST /api/v1/factory/work-items/todos` and its proof. The capture stores the title as sent and keeps where the to-do came from: a Library page and line, an agent's session, or a web address. Its note holds the typed note, then the selected text quoted as source text, then a link to the Library page and line it came from. A `ticket_ref` such as `ENG-12` links the Linear issue when the Project's Linear connection finds it within three seconds. The to-do is made either way.
+
+`DELETE /api/v1/factory/work-items/{work_item_id}` deletes a to-do that never started, together with its note. A to-do with an agent, an ask or a comment stays, and so does one whose note the person changed. Done and Drop move a Draft to-do with no checks, Reopen returns a done or dropped to-do to Draft, and Undo of a Drop does the same. A Start whose request names the to-do in `work_item_id` makes it a work item in place, saves a changed text as a new version of its note, and authorizes its first agent as it does for a new item. `GET /api/v1/factory/work-items/{work_item_id}/comments` lists a work item's comments, oldest first, and `POST` on the same path adds one to a to-do with the window's proof.
+
 ## Factory Library
 
 The local Factory sidecar stores Library reminder times in SQLite. It returns due pages unread at startup and while the app runs. The desktop can apply one action to selected pages and undo the changes together. Both operations require the window’s proof. Protected project pages stay in place when a selection is archived. An archived page stays until the user deletes it. The desktop's editor saves a page's exact text as a new version with `POST /api/v1/factory/library/pages/{page_id}/versions`, which requires the window's proof. [The save route, its refusals and a save sent again](FACTORY.md#factory-library)
