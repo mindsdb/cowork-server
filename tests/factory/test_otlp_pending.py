@@ -211,7 +211,7 @@ def test_upgrade_schedules_existing_unmatched_rows_and_expires_only_inactive_tab
             config = factory_alembic_config()
             config.attributes["connection"] = db
             command.downgrade(config, "d46ae7f16144")
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     assert store.rows(sql="""SELECT session_id, replay_at IS NOT NULL, expires_at IS NOT NULL

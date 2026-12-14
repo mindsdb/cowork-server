@@ -282,7 +282,7 @@ def test_downgrade_keeps_pages_readable_by_the_previous_sidecar(factory_home, wr
             assert connection.exec_driver_sql("SELECT model, effort FROM factory_user_default_picks").all() == [("chosen", "high")]
             assert connection.exec_driver_sql("SELECT session_id, project_id FROM factory_worktrees").all() == [("coord", "project")]
             assert "reminder_action_id" not in {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(library_pages)")}
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
             assert connection.exec_driver_sql("SELECT count(*) FROM library_action_receipts").scalar_one() == 0
     finally:
         engine.dispose()
