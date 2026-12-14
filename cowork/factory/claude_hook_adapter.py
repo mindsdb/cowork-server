@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import and_, func, or_
 from sqlmodel import Session, col, select
@@ -13,6 +13,11 @@ from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionChanges, PermissionWait
 from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
+from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
+from cowork.factory.claude_transcript import mail_prompt_origin
+from cowork.factory.mail_wake import (
+    NATIVE_FEEDBACK_PREFIX, NATIVE_FEEDBACK_SUFFIX, ambiguous_wake_line, issued_wake_id, observe_wake_delivery, pending_wake_line,
+)
 from cowork.factory.contract import SESSION_ID_PATTERN, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.measurement_boundaries import last_turn_index, recorded_boundary
@@ -27,7 +32,7 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.session_wrap_up import TYPING_PHASES
 from cowork.factory.tray_joins import answered_sends, observe_tray_turns
 from cowork.factory.tray_turns import UNSTORED_SEQ, LaunchTurns, PendingEnd, Place
-from cowork.factory.write_path import write_transaction, writer_lock
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
@@ -163,6 +168,13 @@ def _lifecycle(
     return result
 
 
+def _writer_opener():
+    """Prompts and sidecar mail wakes open the writer's turns."""
+    return or_(FactoryEventRow.source == "hook", and_(
+        FactoryEventRow.source == "sidecar", col(FactoryEventRow.data)["opened_by"].as_string() == "mail",
+    ))
+
+
 def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
     """The writer's current turn by its own hooks: the newest turn a prompt of
     its hooks opened in this launch, and ``state.turn_index`` before the first.
@@ -171,7 +183,7 @@ def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
     hooks (``tray_turns``)."""
     newest = db.exec(select(func.max(col(FactoryEventRow.data)["turn_index"].as_integer())).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
-        FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        FactoryEventRow.kind == "turn.started", _writer_opener(),
     )).one()
     return state.turn_index if newest is None else newest
 
@@ -196,7 +208,8 @@ def _prompt_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookSta
     index = col(FactoryEventRow.data)["turn_index"].as_integer()
     openers = select(index, func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.harness_session_id == hook.payload.session_id,
-        FactoryEventRow.seq > state.launch_seq, FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        FactoryEventRow.seq > state.launch_seq, col(FactoryEventRow.kind).in_(("turn.started", "mail.wake_observed")),
+        _writer_opener(),
     )
     newest = db.exec(openers.where(FactoryEventRow.prompt_id == hook.payload.prompt_id).group_by(index).order_by(
         index.desc(),
@@ -222,7 +235,7 @@ def _opener_seq(*, db: Session, state: FactoryClaudeHookState, turn_index: int) 
     """The stream order of the newest prompt of the writer's own hooks that opened ``turn_index``."""
     return db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
-        FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
+        FactoryEventRow.kind == "turn.started", _writer_opener(),
         col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
     )).one() or state.launch_seq
 
@@ -265,6 +278,61 @@ def _answered_hook(*, hook: ReceivedHook) -> bool:
     return isinstance(hook.payload, hook_inputs.Stop)
 
 
+def feedback_candidate(hook: ReceivedHook) -> str | None:
+    payload = hook.payload
+    if (not isinstance(payload, hook_inputs.UserPromptSubmit) or payload.agent_id or payload.agent_type
+            or not payload.prompt_id or not payload.prompt.startswith(NATIVE_FEEDBACK_PREFIX)
+            or not payload.prompt.endswith(NATIVE_FEEDBACK_SUFFIX)):
+        return None
+    line = payload.prompt[len(NATIVE_FEEDBACK_PREFIX):-len(NATIVE_FEEDBACK_SUFFIX)]
+    return line if len(line) <= 512 and "\n" not in line else None
+
+
+def feedback_origin(hook: ReceivedHook) -> Literal["native", "human", "unknown"]:
+    line = feedback_candidate(hook)
+    if line is None:
+        return "unknown"
+    payload = hook.payload
+    scope = hook.capability.scope
+    with read_transaction(db_uri=scope.db_uri) as db:
+        tab = feedback_tab(db, hook)
+        if tab is None or settled_feedback(db, hook) or not outstanding_feedback(db, hook, line):
+            return "unknown"
+        config_dir = tab.claude_config_dir
+    return mail_prompt_origin(path=feedback_transcript(payload), conversation=payload.session_id, prompt_id=payload.prompt_id,
+                              prompt=payload.prompt, config_dir=config_dir)
+
+
+def outstanding_feedback(db: Session, hook: ReceivedHook, line: str) -> bool:
+    return (_mail_feedback(db=db, hook=hook, line=line) is not None
+            or pending_wake_line(session=db, scope=hook.capability.scope, session_id=hook.capability.session_id, line=line)
+            or ambiguous_wake_line(session=db, scope=hook.capability.scope, session_id=hook.capability.session_id, line=line))
+
+
+def _mail_feedback(*, db: Session, hook: ReceivedHook, line: str) -> events.MailWakeObserved | None:
+    session_id = hook.capability.session_id
+    opener = db.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.seq > hook.capability.scope.launch_seq,
+        FactoryEventRow.harness_session_id == hook.payload.session_id, FactoryEventRow.kind == "turn.started",
+        FactoryEventRow.source == "sidecar", col(FactoryEventRow.data)["opened_by"].as_string() == "mail",
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if opener is None:
+        return None
+    index = opener.data["turn_index"]
+    if opener.source_event_id != issued_wake_id(turn_index=index, line=line):
+        return None
+    receipt_id = f"mail-feedback:{opener.seq}"
+    receipt = db.exec(select(FactoryEventRow.prompt_id).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.source == "hook", FactoryEventRow.source_event_id == receipt_id,
+    )).first()
+    if (receipt is not None and receipt != hook.payload.prompt_id) or (
+        receipt is None and _turn_end_recorded(db=db, session_id=session_id, turn_index=index)
+    ):
+        return None
+    return events.MailWakeObserved(**{**hook_envelope(hook=hook), "source_event_id": receipt_id},
+                                   data=events.MailWakeObservedData(turn_index=index))
+
+
 def store_hook(hook: ReceivedHook) -> bool:
     accepted, _ = store_hook_with_permissions(hook)
     return accepted
@@ -277,16 +345,38 @@ def store_hook_with_permissions(
     scope = hook.capability.scope
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
         return False, None
+    origin = hook.feedback_origin or feedback_origin(hook)
+    line = feedback_candidate(hook)
     changes = PermissionChanges()
     with writer_lock(db_uri=scope.db_uri):
         with write_transaction(db_uri=scope.db_uri) as db:
-            current, stored = _store_in_transaction(db, hook, permissions, changes)
+            if line is not None:
+                if settled_feedback(db, hook):
+                    return False, None
+                admission = admitted_feedback(db, hook) if hook.feedback_admitted else None
+                if hook.feedback_admitted and admission is None:
+                    return False, None
+                bound = feedback_tab(db, hook) is not None
+                unmatched = origin == "unknown" and (hook.feedback_admitted or (bound and outstanding_feedback(db, hook, line)))
+                if origin == "native":
+                    if not bound or ambiguous_wake_line(session=db, scope=scope, session_id=hook.capability.session_id, line=line):
+                        unmatched = True
+                    elif pending_wake_line(session=db, scope=scope, session_id=hook.capability.session_id, line=line):
+                        unmatched = not observe_wake_delivery(session=db, scope=scope, session_id=hook.capability.session_id, line=line)
+                    else:
+                        unmatched = _mail_feedback(db=db, hook=hook, line=line) is None
+                if unmatched:
+                    retain_unmatched_feedback(db, hook)
+                    return False, None
+                if admission is not None:
+                    db.delete(admission)
+            current, stored = _store_in_transaction(db, hook, permissions, changes, wake_line=line if origin == "native" else None)
         changes.after_commit(scope.db_uri, observed=stored)
     return current, changes.wait
 
 
 def _store_in_transaction(
-    db: Session, hook: ReceivedHook, permissions: ClaudePermissions | None, changes: PermissionChanges,
+    db: Session, hook: ReceivedHook, permissions: ClaudePermissions | None, changes: PermissionChanges, *, wake_line: str | None = None,
 ) -> tuple[bool, bool]:
     scope = hook.capability.scope
     session_id = hook.capability.session_id
@@ -373,8 +463,12 @@ def _store_in_transaction(
         if matched is not None:
             turn_index = matched
         current = not stale_turn
-    if current and tab is not None and payload.permission_mode is not None:
+    if (current and tab is not None and payload.agent_id is None and payload.permission_mode is not None
+            and tab.permission_mode != payload.permission_mode):
+        from cowork.factory.mail_wake import notify_mail_permission_change
+
         tab.permission_mode = payload.permission_mode
+        notify_mail_permission_change(db, session_id=session_id)
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
     if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):
@@ -384,6 +478,9 @@ def _store_in_transaction(
         observations = _lifecycle(hook, state, tab)
     elif agents_turn:
         observations = []
+    elif (wake_line is not None and feedback_tab(db, hook) is not None
+          and (feedback := _mail_feedback(db=db, hook=hook, line=wake_line)) is not None):
+        observations = [feedback]
     else:
         opened_by = "user"
         if isinstance(payload, hook_inputs.UserPromptSubmit):

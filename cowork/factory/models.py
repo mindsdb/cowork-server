@@ -35,11 +35,14 @@ FACTORY_METADATA = FactoryModel.metadata
 
 
 class KindOfWorkSeedRow(FactoryModel, table=True):
-    """Kept even if the owner deletes every pick."""
+    """Kept even if the owner deletes every pick. ``kinds`` names each kind whose shipped row the owner received."""
 
     __tablename__ = "factory_kind_of_work_seeds"
 
     owner_user_id: str = Field(primary_key=True)
+    kinds: list[str] = Field(
+        default_factory=list, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'[]'")),
+    )
 
 
 class KindOfWorkRow(FactoryModel, table=True):
@@ -292,6 +295,9 @@ class AskRow(FactoryModel, table=True):
     __table_args__ = (
         sa.Index("ix_asks_queue", "state", "session_id", "opened_at", "opened_seq"),
         sa.Index("ix_asks_opened_seq", "opened_seq", unique=True, sqlite_where=sa.text("opened_seq > 0")),
+        #: A work item's History (``cowork.factory.snapshot.read_answer_history``): its own asks, and its agents'
+        #: asks that name no work item.
+        sa.Index("ix_asks_work_item_history", "work_item_id", "session_id", "opened_seq"),
         sa.Index(
             "ux_asks_launch_session", "launch_session_id", unique=True,
             sqlite_where=sa.text("launch_session_id IS NOT NULL"),
@@ -334,6 +340,9 @@ class AskRow(FactoryModel, table=True):
     expiry_effect: str | None = None
     sent_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: When the ask closed, answered, in its tab, withdrawn or expired (``ask_broker.finish_in_transaction``); None
+    #: while it is open. The answer history orders and pages by it.
+    closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     answered_in: str | None = None
     decision: str | None = None
     memory_level: str | None = None
@@ -362,6 +371,8 @@ class AskRow(FactoryModel, table=True):
     update_page_id: str | None = None
     #: ``GoPick`` as JSON; NULL until a go is recorded.
     go_pick: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: The prior session's launch whose reviewed resume note supplies this opening.
+    note_continuation: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     go_start_line: str | None = Field(default=None, sa_type=sa.Text)
     #: ``click`` or ``auto``.
     go_by: str | None = None
@@ -460,6 +471,10 @@ class FactoryHostedTab(FactoryModel, table=True):
     ultracode: bool
     #: The effort a resume passes; NULL when the launch passed none.
     resume_effort: str | None = None
+    #: Whether this Claude launch made bypass available. NULL for older spawn receipts.
+    bypass_available: bool | None = None
+    #: Only the authenticated desktop spawn supplies the root for Claude's transcript.
+    claude_config_dir: str | None = None
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
@@ -1385,6 +1400,8 @@ class FactorySendRecordRow(FactoryModel, table=True):
 
     #: Desktop main's id, ``SEND_RECORD_ID_PATTERN``.
     record_id: str = Field(primary_key=True)
+    #: Rule-held messages this manual mail command claimed. NULL predates exact claims or belongs to another box.
+    mail_ids: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     owner_user_id: str
     project_id: str
     session_id: str
@@ -1565,6 +1582,10 @@ class MeasurementToolObservation(FactoryModel, table=True):
 #: and ``peer_message`` a Claude Code peer message the Cowork mod held.
 MailKind = Literal["mail", "notice", "peer_message"]
 
+# Use the same literal predicate in the desktop history query so SQLite can
+# use these partial indexes even with bound session and cursor values.
+PEER_HISTORY_FILTER = "kind IN ('mail', 'peer_message') AND to_session <> 'user'"
+
 
 class MailMessage(FactoryModel, table=True):
     """One message to one of a user's agents in one Cowork project. The log is
@@ -1577,6 +1598,10 @@ class MailMessage(FactoryModel, table=True):
         sa.Index("ix_factory_mail_inbox", "to_session", "read_at", "created_at"),
         sa.Index("ix_factory_mail_sent", "from_session", "to_session", "created_at"),
         sa.Index("ix_factory_mail_chain", "chain_id", "to_session"),
+        sa.Index("ix_factory_mail_history_incoming", "user_id", "project_id", "to_session", "created_at", "id",
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER)),
+        sa.Index("ix_factory_mail_history_outgoing", "user_id", "project_id", "from_session", "created_at", "id",
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER)),
     )
 
     id: str = Field(primary_key=True, max_length=64)
@@ -1596,6 +1621,8 @@ class MailMessage(FactoryModel, table=True):
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: Set when a wait announced this message to its receiver, which wakes once per message.
     announced_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: Set once when a manual delivery command covering this message reached the terminal.
+    manually_delivered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     done_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 

@@ -12,13 +12,16 @@ from cowork.factory import lineage
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.models import LibraryTraySendRow
 from cowork.factory.work_item_events import work_item_events_query
-from tests.factory.test_factory_lineage import FACTORY_HEAD
 
 # These tests run the lineage from a first start.
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 REVISION = "a80a39d2dbaf"
 PREVIOUS = "ca86e8fbff19"
+#: The downgrade target that takes back this revision and every revision that
+#: descends from it, such as a join that names it, and leaves its siblings'
+#: revisions applied.
+TAKE_BACK = f"{REVISION}@{PREVIOUS}"
 #: Each table's added index and its columns.
 ADDED = {
     "factory_events": ("ix_factory_events_work_item_seq", ["user_id", "work_item_id", "seq"]),
@@ -26,10 +29,27 @@ ADDED = {
 }
 
 
-def test_the_revision_is_the_factory_head_on_the_previous_head():
+def _with_descendants(*, revision: str) -> set[str]:
+    """``revision`` and every factory revision that descends from it."""
     script = lineage.factory_script()
-    assert FACTORY_HEAD == REVISION
-    assert script.get_revision(REVISION).down_revision == PREVIOUS
+    found: set[str] = set()
+    todo = [revision]
+    while todo:
+        current = todo.pop()
+        if current not in found:
+            found.add(current)
+            todo.extend(script.get_revision(current).nextrev)
+    return found
+
+
+def _applied(*, factory_home) -> set[str]:
+    """Every factory revision the store holds: its stamped heads and each revision they descend from."""
+    stamped = tuple(version for (version,) in factory_home.rows(sql="SELECT version_num FROM alembic_version_factory"))
+    return {revision.revision for revision in lineage.factory_script().iterate_revisions(stamped, "base")}
+
+
+def test_the_revision_follows_the_previous_head():
+    assert lineage.factory_script().get_revision(REVISION).down_revision == PREVIOUS
 
 
 def test_the_upgrade_adds_both_indexes_and_the_downgrade_drops_them_alone(factory_home):
@@ -53,14 +73,18 @@ def test_the_upgrade_adds_both_indexes_and_the_downgrade_drops_them_alone(factor
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, PREVIOUS)
+            command.downgrade(config, TAKE_BACK)
+        every_revision = {revision.revision for revision in lineage.factory_script().walk_revisions()}
+        assert _applied(factory_home=factory_home) == every_revision - _with_descendants(revision=REVISION)
         downgraded = indexes()
         assert {table: {name for name in upgraded[table] if name not in downgraded[table]} for table in ADDED} == {
             table: {name} for table, (name, _) in ADDED.items()
         }
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(REVISION,)]
+        assert sorted(factory_home.rows(sql="SELECT version_num FROM alembic_version_factory")) == [
+            (head,) for head in sorted(lineage.factory_script().get_heads())
+        ]
         assert indexes() == upgraded
     finally:
         engine.dispose()
@@ -130,7 +154,7 @@ def test_the_upgrade_keeps_each_links_words_from_its_note_and_the_downgrade_drop
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, PREVIOUS)
+            command.downgrade(config, TAKE_BACK)
         assert "note" not in columns()
         with engine.begin() as connection:
             connection.exec_driver_sql(

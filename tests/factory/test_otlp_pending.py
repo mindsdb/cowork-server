@@ -17,6 +17,31 @@ from tests.factory.test_otlp_store import boundary, launch, recorded, request, t
 tab = telemetry_tab
 
 
+@pytest.mark.parametrize("prompt_id", ["native-id-without-receipt", None])
+def test_mail_wake_requests_use_only_an_unambiguous_closed_interval(tab, prompt_id):
+    store, cap = tab
+    envelope = dict(user_id="owner", project_id=cap.scope.project_id, session_id=cap.session_id,
+                    harness="claude_code", source="sidecar")
+
+    def open_mail(second, index):
+        append_event(db_uri=store.db_uri, event=events.TurnStarted(
+            **envelope, at=when(second), data=events.TurnStartedData(turn_index=index, opened_by="mail"),
+        ))
+
+    open_mail(0, 1)
+    otlp_store.ingest_logs(capability=cap, observations=[request("unique", 2, prompt_id)])
+    assert recorded(store) == []
+    boundary(store, cap, 4, 1, open_turn=False, prompt=None)
+    open_mail(5, 2)
+    boundary(store, cap, 6, 3, open_turn=True, prompt=None)
+    otlp_store.ingest_logs(capability=cap, observations=[request("overlap", 7, prompt_id)])
+    boundary(store, cap, 8, 3, open_turn=False, prompt=None)
+    boundary(store, cap, 9, 2, open_turn=False, prompt=None)
+    flush_due_requests(db_uri=store.db_uri, now=when(60))
+    assert recorded(store) == [("unique", 1, 21)]
+    assert store.rows(sql="SELECT count(*) FROM factory_pending_claude_observations") == [(1,)]
+
+
 def test_only_a_unique_closed_idless_hook_turn_matches_by_time(tab):
     store, cap = tab
     boundary(store, cap, 0, 1, open_turn=True, prompt=None)
@@ -186,7 +211,7 @@ def test_upgrade_schedules_existing_unmatched_rows_and_expires_only_inactive_tab
             config = factory_alembic_config()
             config.attributes["connection"] = db
             command.downgrade(config, "d46ae7f16144")
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     assert store.rows(sql="""SELECT session_id, replay_at IS NOT NULL, expires_at IS NOT NULL

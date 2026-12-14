@@ -19,6 +19,13 @@ work item records it there or a call made it there and could not record it. A
 repository that is no longer in the Project, or has no checkout on this
 computer, keeps the agent from starting until the user fixes the Project.
 
+A Fix my PR work item names its PR's head branch from its Start, and its Review
+takes that branch instead of making one: ``git fetch`` brings the PR's head, and
+the local branch is created there, or fast-forwarded to it, with no checkout. A
+local branch checked out in any folder, the user's own checkout included, or one
+with commits the PR lacks, keeps Review from starting, and Cowork changes
+nothing: it never switches the user's checkout or drops a commit.
+
 A work item with no repository and no branch takes the Project's repositories
 as they are now, as creating it would have copied them, so a repository added
 to the Project after the work item still counts. The branch's record writes
@@ -55,10 +62,11 @@ from cowork.factory.git_worktree_list import checked_out_branches
 from cowork.factory.handoff_answers import HandoffStart, branch_start
 from cowork.factory.models import AskRow, FactoryWorkItemRepositoryRow
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS,
+    PR_FIX,
     FlowAgent,
     WorkItem,
     WorkItemRepository,
+    makes_branch,
 )
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_item_repositories import (
@@ -93,10 +101,13 @@ NOT_RECORDED = "Cowork made the branch but could not record it, so it removed it
 #: on before Cowork could remove it, so it stays.
 NOT_RECORDED_KEPT = "Cowork made the branch but could not record it, and the branch here stays as it has new commits"
 
-CheckState = Literal["free", "taken", "unreachable", "missing", "own"]
+#: ``behind``, ``checked_out`` and ``diverged`` are Fix my PR's, for the PR's head branch in the user's checkout:
+#: a local branch the PR has moved past, one a folder has checked out, and one with commits the PR lacks.
+#: Mirrored as BranchRepositoryState in cowork's src/shared/factory-branch.ts.
+CheckState = Literal["free", "taken", "unreachable", "missing", "own", "behind", "checked_out", "diverged"]
 CreateState = Literal["created", "own"]
-#: The states that keep the agent from starting until the user changes the name or the Project.
-BLOCKING: frozenset[CheckState] = frozenset({"taken", "missing"})
+#: The states that keep the agent from starting until the user changes the name, the Project or the checkout.
+BLOCKING: frozenset[CheckState] = frozenset({"taken", "missing", "checked_out", "diverged"})
 
 
 class RepositoryCheck(BaseModel):
@@ -156,12 +167,18 @@ def _no_repository_reason(*, db_uri: str, item: WorkItem) -> NoRepositoryReason:
         return "no_remote_repository" if project.listed_folders() and not project.remote_repositories() else "no_repository"
 
 
+#: Mirrored in cowork's src/shared/factory-branch.ts.
+BlockedError = Literal["branch_taken", "branch_checked_out", "branch_diverged", "repository_missing"]
+
+
 class BranchBlocked(Exception):
     """A repository holds the name, or can't take a branch until the user fixes the Project."""
 
     def __init__(self, repositories: list[RepositoryCheck]) -> None:
-        self.error: Literal["branch_taken", "repository_missing"] = (
-            "branch_taken" if any(check.state == "taken" for check in repositories) else "repository_missing"
+        states = {check.state for check in repositories}
+        self.error: BlockedError = (
+            "branch_taken" if "taken" in states else "branch_checked_out" if "checked_out" in states
+            else "branch_diverged" if "diverged" in states else "repository_missing"
         )
         super().__init__(self.error)
         self.repositories = repositories
@@ -372,6 +389,77 @@ def _make_one(git: _Git, *, name: str, start: str) -> _Made:
         raise GitFailed(resource_id=repository.resource_id, repo=repository.repo, git=str(error)) from error
 
 
+def _remote_head(git: _Git, *, remote: str, name: str) -> str:
+    """Fetch the PR's head branch alone into its remote-tracking ref, and answer that ref."""
+    tracking = f"refs/remotes/{remote}/{name}"
+    answer = git.run("fetch", "--no-tags", remote, f"+refs/heads/{name}:{tracking}", timeout=FETCH_TIMEOUT_SECONDS)
+    if answer.status != 0:
+        raise WorkspaceError(answer.error)
+    return tracking
+
+
+def _check_adopt(git: _Git, *, name: str) -> RepositoryCheck:
+    """Fix my PR: whether this checkout can take the PR's head branch ``name``, and how."""
+    repository = git.checkout.repository
+
+    def check(state: CheckState, words: str | None = None) -> RepositoryCheck:
+        return RepositoryCheck(resource_id=repository.resource_id, repo=repository.repo, state=state, git=words)
+
+    try:
+        remote = git.remote()
+        if remote is None:
+            return check("unreachable", "This checkout has no remote to fetch the PR's branch from")
+        tracking = _remote_head(git, remote=remote, name=name)
+        branches = [ref.removeprefix("refs/heads/") for ref in git.lines("for-each-ref", "--format=%(refname)", "refs/heads/")]
+        held = _conflict(name, [branch for branch in branches if branch != name], fold=True)
+        if held is not None:
+            return check("taken", _held_words(name=name, branch=held))
+        listing = git.run("worktree", "list", "--porcelain", "-z")
+        if listing.status != 0:
+            raise WorkspaceError(listing.error)
+        folders = checked_out_branches(listing.output).get(name)
+        if folders:
+            return check("checked_out", f"'{name}' is checked out at '{folders[-1]}'")
+        if name not in branches:
+            return check("free")
+        local, head = (git.lines("rev-parse", "--verify", "--end-of-options", ref)[0] for ref in (f"refs/heads/{name}", tracking))
+        if local == head:
+            return check("own")
+        if git.run("merge-base", "--is-ancestor", local, head).status == 0:
+            return check("behind")
+        return check("diverged", f"'{name}' has commits that {remote}/{name} doesn't")
+    except WorkspaceError as error:
+        return check("unreachable", str(error))
+
+
+def _pr_head(git: _Git, *, name: str) -> str:
+    """Fix my PR: fetch the PR's head branch ``name`` and answer its commit, where its branch starts."""
+    try:
+        remote = git.remote()
+        if remote is None:
+            raise WorkspaceError("This checkout has no remote to fetch the PR's branch from")
+        head, = git.lines("rev-parse", "--verify", "--end-of-options", _remote_head(git, remote=remote, name=name))
+        return head
+    except WorkspaceError as error:
+        repository = git.checkout.repository
+        raise GitFailed(resource_id=repository.resource_id, repo=repository.repo, git=str(error)) from error
+
+
+def _fast_forward(git: _Git, *, name: str, head: str) -> None:
+    """Fix my PR: move the user's branch ``name`` along the PR to ``head``, only while it still points where it was
+    read, so a commit made meanwhile stays."""
+    repository = git.checkout.repository
+    try:
+        local, = git.lines("rev-parse", "--verify", "--end-of-options", f"refs/heads/{name}")
+        if git.run("merge-base", "--is-ancestor", local, head).status != 0:
+            raise WorkspaceError(f"'{name}' has commits that the PR's head doesn't")
+        answer = git.run("update-ref", f"refs/heads/{name}", head, local)
+        if answer.status != 0:
+            raise WorkspaceError(answer.error)
+    except WorkspaceError as error:
+        raise GitFailed(resource_id=repository.resource_id, repo=repository.repo, git=str(error)) from error
+
+
 def _restart_point(git: _Git, branch: str, retired_tip: str | None, remote_tip: str | None) -> str:
     if retired_tip and git.run("cat-file", "-e", f"{retired_tip}^{{commit}}").status == 0:
         return retired_tip
@@ -468,6 +556,10 @@ def _check_all(
     for checked in _checkouts(db_uri=db_uri, item=item, repositories=pending):
         if checked.checkout is not None:
             git = _Git(checkout=checked.checkout, environment=environment)
+            if item.work_kind == PR_FIX:
+                # Fix my PR's branch is the PR's head, so a retired branch restarts there, not at its old tip.
+                answers[checked.check.resource_id] = _Checked(_check_adopt(git, name=name), checked.checkout)
+                continue
             resume_tip = remote_tip = None
             if receipt := retired.get(checked.check.resource_id):
                 try:
@@ -499,7 +591,7 @@ def check_branch(
 ) -> BranchCheck:
     """Whether ``flow_agent`` can start with ``name`` as the work item's branch."""
     own = name == item.branch
-    if flow_agent not in CODE_FIRST_AGENTS:
+    if not makes_branch(flow_agent=flow_agent, work_kind=item.work_kind):
         return BranchCheck(name=name, own=own, refusal=None, startable=True, repositories=[])
     repositories, _ = branch_repositories(db_uri=db_uri, item=item)
     if not repositories:
@@ -531,7 +623,10 @@ def _start_answers(
     that proposes ``flow_agent`` for this work item."""
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
-        if row is not None and row.handoff is not None:
+        if row is not None and (row.handoff is not None or row.note_continuation is not None):
+            if row.note_continuation is not None and (approval is not None or row.go_used_at is not None
+                                                      or row.launch_session_id is not None):
+                return False
             if approval is None:
                 if resume_opened_seq is None:
                     return False
@@ -580,7 +675,7 @@ def create_branch(
 
     with work_item_lock(work_item_id), branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
         item = get_work_item(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id)
-        if flow_agent not in CODE_FIRST_AGENTS:
+        if not makes_branch(flow_agent=flow_agent, work_kind=item.work_kind):
             if approval is not None or resume_opened_seq is not None:
                 raise AskChanged
             return BranchResult(branch=item.branch, repositories=[])
@@ -618,17 +713,26 @@ def create_repository_branches(*, db_uri: str, item: WorkItem, branch: str, repo
         entry.check.resource_id: datetime.now(UTC) for entry in checked
         if entry.check.state == "own" and entry.checkout is not None
     }
+    pr_fix = item.work_kind == PR_FIX
     to_make = [
-        _Git(checkout=entry.checkout, environment=environment) for entry in checked
-        if entry.check.state == "free" and entry.checkout is not None
+        (_Git(checkout=entry.checkout, environment=environment), entry.check.state) for entry in checked
+        if entry.check.state in (("free", "behind") if pr_fix else ("free",)) and entry.checkout is not None
     ]
     resume_tips = {e.check.resource_id: (e.resume_tip, e.remote_tip) for e in checked}
-    starts = [_restart_point(git, branch, *resume_tips[git.checkout.repository.resource_id]) for git in to_make]
+    # Fix my PR's branch starts at the PR's head, which its own fetch brings, not at the base.
+    starts = [
+        _pr_head(git, name=branch) if pr_fix else _restart_point(git, branch, *resume_tips[git.checkout.repository.resource_id])
+        for git, _ in to_make
+    ]
     made: list[_Made] = []
     failure: GitFailed | None = None
-    for git, start in zip(to_make, starts, strict=True):
+    for (git, state), start in zip(to_make, starts, strict=True):
         try:
-            made.append(_make_one(git, name=branch, start=start))
+            if state == "behind":
+                # A fast-forward only moved the user's branch along the PR, so a failed record keeps it.
+                _fast_forward(git, name=branch, head=start)
+            else:
+                made.append(_make_one(git, name=branch, start=start))
         except GitFailed as error:
             failure = error
             break

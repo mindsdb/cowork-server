@@ -1,19 +1,74 @@
 """Bodies the factory's routes answer with."""
 
+import functools
+import hashlib
+import re
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, Field, JsonValue, NonNegativeInt, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, NonNegativeInt, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk
+from cowork.factory.go_records import GoPick
 from cowork.factory.measurement_contracts import Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
 
-#: The version of the factory API this server speaks. A caller reads it before
-#: it relies on any other factory route. cowork's
-#: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
-#: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 107
+#: The folder of contract markers, one ``<marker>.md`` file for each change to
+#: the factory API. It ships in the wheel with the rest of the ``cowork`` package.
+FACTORY_API_MARKERS_DIR = Path(__file__).parent / "api_markers"
+
+#: A contract marker's name: lowercase letters and digits in words joined by
+#: single hyphens. cowork's src/renderer/cowork/factory/factoryVersion.js
+#: mirrors this pattern and ``FACTORY_API_MARKER_MAX_CHARS``, and cowork's
+#: src/shared/factory-contract.test.ts checks the mirror against the files in
+#: ``FACTORY_API_MARKERS_DIR``. Change both sides together.
+FACTORY_API_MARKER_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+#: The longest contract marker name, in characters.
+FACTORY_API_MARKER_MAX_CHARS = 64
+
+
+def read_api_markers(*, folder: Path) -> tuple[str, ...]:
+    """The sorted contract markers that ``folder`` holds.
+
+    Each change to the factory API adds its own ``<marker>.md`` file, whose one
+    or two sentences say what the change adds, so two changes never edit the
+    same line. A caller reads the set from ``GET /api/v1/factory/version``
+    before it relies on any other factory route, and checks for the markers it
+    needs. Files without the ``.md`` suffix are not markers.
+
+    Raises ``ValueError`` for a name that fails ``FACTORY_API_MARKER_PATTERN``
+    or is longer than ``FACTORY_API_MARKER_MAX_CHARS``, and for a folder with
+    no marker, which is how a build that dropped the files would show.
+    """
+    markers = sorted(path.stem for path in folder.glob("*.md"))
+    if not markers:
+        raise ValueError(f"no factory API marker in {folder}")
+    for marker in markers:
+        if len(marker) > FACTORY_API_MARKER_MAX_CHARS or not re.fullmatch(FACTORY_API_MARKER_PATTERN, marker):
+            raise ValueError(f"factory API marker {marker!r} in {folder} is not a valid marker name")
+    return tuple(markers)
+
+
+@functools.cache
+def factory_api_markers() -> tuple[str, ...]:
+    """The contract markers this server speaks, read once from ``FACTORY_API_MARKERS_DIR``."""
+    return read_api_markers(folder=FACTORY_API_MARKERS_DIR)
+
+
+def factory_api_digest(*, markers: Iterable[str]) -> str:
+    """The first 12 hex characters of the SHA-256 of the sorted markers joined
+    by newlines, in UTF-8. The order the markers come in doesn't change it.
+
+    cowork's src/renderer/cowork/factory/factoryVersion.js mirrors this digest,
+    and cowork's src/shared/factory-contract.test.ts checks the mirror against
+    the files in ``FACTORY_API_MARKERS_DIR``.
+    """
+    return hashlib.sha256("\n".join(sorted(markers)).encode("utf-8")).hexdigest()[:12]
+
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -26,14 +81,18 @@ FACTORY_COMMIT_PATTERN = r"^[0-9a-f]{40}$"
 
 
 class FactoryVersion(BaseModel):
-    """Which factory API version this server speaks, and the source it runs.
+    """Which factory API contract markers this server speaks, and the source it runs.
 
-    cowork's src/renderer/cowork/factory/factoryVersion.js mirrors
-    ``branch`` and ``commit``, and reads a body without them as an older
+    cowork's src/renderer/cowork/factory/factoryVersion.js mirrors every
+    field, and reads a body without ``branch`` and ``commit`` as an older
     sidecar's.
     """
 
-    factory_api_version: int = FACTORY_API_VERSION
+    #: ``factory_api_digest`` of ``factory_api_markers``, which tells a caller
+    #: in one comparison whether the set changed.
+    factory_api_version: str = Field(default_factory=lambda: factory_api_digest(markers=factory_api_markers()))
+    #: The sorted contract markers, ``factory_api_markers()``.
+    factory_api_markers: list[str] = Field(default_factory=lambda: list(factory_api_markers()))
     # The desktop checks this before enabling the memory modes on older factory sidecars.
     rule_cards: Literal[True] = True
     #: The sidecar checkout's branch, such as ``factory-m0``; ``None`` when HEAD
@@ -166,6 +225,90 @@ class FactoryState(BaseModel):
     #: has a session record; empty when no owner is signed in.
     session_costs: list[SessionCost] = Field(default_factory=list)
     today: TodayTotals
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+_MAX_SEQ = 2**63 - 1
+
+
+class AnswerCursor(BaseModel):
+    """Where a page of the answer history ends: its last ask's close and opening. The next page holds the asks
+    that closed before it, or at the same time and opened before it.
+
+    On the wire it is one opaque string, the close in microseconds since the epoch and the opening's seq,
+    such as ``1797159389123456_4211``.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    closed_at: AwareDatetime
+    #: At most SQLite's largest integer, so a cursor never fails the read.
+    opened_seq: int = Field(gt=0, le=_MAX_SEQ)
+
+    def encode(self) -> str:
+        return f"{(self.closed_at - _EPOCH) // _MICROSECOND}_{self.opened_seq}"
+
+    @classmethod
+    def decode(cls, value: str) -> Self:
+        """The cursor ``encode`` wrote. Anything else raises ``ValueError``, which the route answers with 422."""
+        micros, _, seq = value.partition("_")
+        if not (micros.isascii() and micros.isdigit() and seq.isascii() and seq.isdigit()):
+            raise ValueError("an answer cursor is the next_before a page gave")
+        try:
+            closed_at = _EPOCH + int(micros) * _MICROSECOND
+        except OverflowError as error:
+            raise ValueError("an answer cursor is the next_before a page gave") from error
+        if not 0 < int(seq) <= _MAX_SEQ:
+            raise ValueError("an answer cursor is the next_before a page gave")
+        return cls(closed_at=closed_at, opened_seq=int(seq))
+
+
+class AnswerHistoryQuery(BaseModel):
+    """Which closed asks ``GET /api/v1/factory/answers`` lists: one work item's, or one agent's."""
+
+    work_item_id: str | None = None
+    #: The agent, as ``AskRow.session_id`` names it.
+    session_id: str | None = None
+    #: A page's ``next_before``, to read the page after it; None reads the newest.
+    before: str | None = Field(default=None, max_length=40)
+    limit: int = Field(default=100, ge=1, le=200)
+
+    @model_validator(mode="after")
+    def _one_subject(self) -> Self:
+        if (self.work_item_id is None) == (self.session_id is None):
+            raise ValueError("name exactly one of work_item_id and session_id")
+        if self.before is not None:
+            AnswerCursor.decode(self.before)
+        return self
+
+    @property
+    def cursor(self) -> AnswerCursor | None:
+        return None if self.before is None else AnswerCursor.decode(self.before)
+
+
+class AnsweredAsk(OpenAsk):
+    """A closed ask as the answer history carries it."""
+
+    #: The picks the user clicked Start on, for a next-agent ask whose go is recorded; None for every other
+    #: ask, such as one closed with Not now.
+    go_pick: GoPick | None = None
+
+
+class AnswerHistory(BaseModel):
+    """One page of the signed-in owner's closed asks of a work item or an agent, newest close first.
+
+    Each ask is answered, answered in its tab, withdrawn or expired, and carries ``closed_at``. A withdrawn ask
+    carries ``withdrawal_reason`` when its reason is one ``OpenAsk`` names. An answered sign-off that Send back
+    answered carries the user's note as ``handoff.note``. A typed answer to a question keeps only its length,
+    ``answer_chars``, never its words, a Library page question's included. The page is empty when no owner is
+    signed in.
+    """
+
+    asks: list[AnsweredAsk]
+    #: The page's ``AnswerCursor`` when the page is full, to pass as ``before`` for the next page; None on the last
+    #: page.
+    next_before: str | None
 
 
 class StreamRefusal(BaseModel):

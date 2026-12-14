@@ -205,8 +205,11 @@ def cell_id(*, scenario: str, work_kind: WorkKind | None, flow_agent: FlowAgent)
     return f"{scenario}/{work_kind or '-'}/{flow_agent}"
 
 
+#: Kinds Factory added after the base commit, which has no row to hold them to. Fix my PR's Review starts only from a
+#: PR link; test_pr_fix_start checks the skills its start line names.
+ADDED_AFTER_THE_BASE: frozenset[WorkKind] = frozenset({"pr_fix"})
 NOTHING_ADAPTED = (
-    *((kind, agent) for kind in KIND_SKILLS for agent in kind_agents(kind=kind)),
+    *((kind, agent) for kind in KIND_SKILLS if kind not in ADDED_AFTER_THE_BASE for agent in kind_agents(kind=kind)),
     (None, "coordinator"),
 )
 

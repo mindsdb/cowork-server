@@ -200,6 +200,7 @@ def test_a_release_while_the_writer_still_takes_no_text_keeps_the_send_queued(
     # Cowork never answers a dialog for the user, so Send now stays off.
     ("needs_you", "queued", None),
     # Nor does it type into a writer that waits for Resume.
+    ("stopped", "queued", None),
     ("interrupted", "queued", None),
     ("failed", "queued", None),
 ])
@@ -213,6 +214,20 @@ def test_send_now_types_through_no_input_state_but_not_a_dialog_or_a_resume_wait
     assert _stored(factory_home=factory_home, send_id=send_id).state == (
         "sending" if delivered == "to_type" else "queued"
     )
+
+
+@pytest.mark.parametrize("after_resume", ["working", "idle"])
+def test_notes_for_a_stopped_writer_wait_until_the_writers_turn_resumes(
+    *, factory_home, library_api, page, writer, after_resume,
+):
+    held = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="stopped")
+    send_id = held["send_id"]
+    for send_now in (False, True):
+        answer = release(client=library_api, send_id=send_id, send_now=send_now).json()
+        assert (answer["delivered"], answer["reason"]) == ("queued", "stopped")
+    set_state(db_uri=factory_home.db_uri, state=after_resume)
+    answer = release(client=library_api, send_id=send_id).json()
+    assert (answer["delivered"], answer["writer_state"], answer["parts"]) == ("to_type", after_resume, held["parts"])
 
 
 def test_without_send_now_a_writer_that_waits_for_resume_holds_the_send(*, factory_home, library_api, page, writer):

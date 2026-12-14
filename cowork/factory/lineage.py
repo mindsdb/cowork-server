@@ -162,7 +162,11 @@ def _head(*, ref: str | None, commit: str) -> CheckoutHead:
 
 
 def _pending_revisions(*, script: ScriptDirectory, current: tuple[str, ...]) -> list[str]:
-    """The revisions an upgrade to head applies, in the order it applies them."""
+    """The revisions an upgrade to every head applies, in the order it applies them.
+
+    With several heads, that includes the revisions of a sibling branch that
+    ``current`` doesn't descend from, as alembic's upgrade to ``heads`` does.
+    """
     # Alembic's own traversal, so the list names the revisions in the order the upgrade runs them.
     steps = script.iterate_revisions("heads", current or "base", implicit_base=True)
     return [revision.revision for revision in reversed(list(steps))]
@@ -177,7 +181,8 @@ def record_lineage_commit(*, connection: sa.Connection) -> None:
     records in a transaction of its own right after the app's chain commits, so
     a move of the app's chain keeps its row even when the factory step then fails.
     ``run_factory_migrations`` records again, inside its own transaction, when
-    the factory head moves. Records nothing while the table doesn't exist, as
+    the factory heads move. Several heads are named in one column, sorted and
+    joined with commas. Records nothing while the table doesn't exist, as
     on a database the factory lineage has never run on.
     """
     if not sa.inspect(connection).has_table(FactoryLineageCommit.__tablename__):
@@ -202,7 +207,11 @@ def record_lineage_commit(*, connection: sa.Connection) -> None:
 
 
 def run_factory_migrations(*, db_uri: str) -> None:
-    """Upgrade the factory lineage to head on its own connection.
+    """Upgrade the factory lineage to every head of its script on its own connection.
+
+    The script can hold several heads: two revisions that each name the same
+    parent, from two pull requests that merged in either order. The upgrade
+    applies both, and the version table then holds both.
 
     Every pending revision runs in one transaction with foreign keys off.
     ``env.py`` runs ``PRAGMA foreign_key_check`` after each revision, and this
@@ -218,18 +227,20 @@ def run_factory_migrations(*, db_uri: str) -> None:
         with engine.begin() as connection:
             config.attributes["connection"] = connection
             current = factory_heads(connection=connection)
-            pending = _pending_revisions(script=migration_script(config), current=current)
+            script = migration_script(config)
+            pending = _pending_revisions(script=script, current=current)
             try:
                 if pending:
-                    command.upgrade(config, "head")
+                    command.upgrade(config, "heads")
                 record_lineage_commit(connection=connection)
                 check_foreign_keys(
                     dbapi_connection=connection.connection.driver_connection, step="the factory migration"
                 )
             except Exception as error:
                 # The first pending revision env.py didn't record as applied;
-                # after every revision applied, the head this step reached.
-                reached = pending[-1] if pending else ",".join(current) or "base"
+                # after every revision applied, every head this step reached,
+                # named as ``record_lineage_commit`` names them.
+                reached = ",".join(sorted(script.get_heads())) if pending else ",".join(current) or "base"
                 failed = next((revision for revision in pending if revision not in applied), reached)
                 raise FactoryMigrationFailed(revision=failed, error=error) from error
     finally:
