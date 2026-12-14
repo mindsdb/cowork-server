@@ -520,7 +520,9 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     head_report = {**report, "markdown": report["markdown"] + "\r\n## Risks"}
     raced = await library_call(client, writer, "library_write", **head_report, page_id=page_id, base_version=1)
     assert raced == {**first, "version": 3, "concurrent_with": 2}
-    for address in (page_id, f"library:{page_id}", f"library:{page_id}#doc-", f"library:{page_id}#doc-scope"):
+    # A tray send's thread address reads as the bare page.
+    thread = f"library:{page_id}#snd_0123456789abcdef0123456789abcdef"
+    for address in (page_id, f"library:{page_id}", f"library:{page_id}#doc-", f"library:{page_id}#doc-scope", thread):
         read = await library_call(client, writer, "library_read", address=address)
         assert read == {
             "page_id": page_id, "title": head_report["title"], "version": 3, "markdown": head_report["markdown"],
@@ -528,7 +530,8 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     read = await library_call(client, writer, "library_read", address=f"library:{page_id}#L42")
     assert read["markdown"].splitlines() == [f"{n}: actual {n}" for n in range(22, 63)]
     assert await library_call(client, writer, "library_read", address="library:missing") == "not_found"
-    for fragment in ("#L0", "#", "#doc", "#doc-a b", "#doc-#"):
+    snd_refused = ("#snd_x", "#snd_", "#snd_" + "a" * 31, "#snd_" + "A" * 32, "#snd_" + "a" * 33, "#snd_" + "g" * 32)
+    for fragment in ("#L0", "#", "#doc", "#doc-a b", "#doc-#", *snd_refused):
         assert await library_call(client, writer, "library_read", address=f"library:{page_id}{fragment}") == "invalid_argument"
     assert await library_call(client, writer, "library_read", address=page_id, project_id="other") == "invalid_argument"
 

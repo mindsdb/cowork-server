@@ -171,6 +171,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/release", ("POST",)): (
         "move a queued Library tray send to typing, so its notes go into the writer's terminal as the person's input"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/retry", ("POST",)): (
+        "type a stalled Library tray send's notes into the page writer's terminal again as the person's own input"
+    ),
     ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
         "rewrite the person's words in a queued Library tray send's notes before they are typed"
     ),
@@ -1041,7 +1044,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
     # Adapting a Factory skill, keeping the person's version and resetting it add three.
     # Close, Drop and Reopen affect one item. A bulk transition and its grouped Undo affect the selection.
-    assert len(proof_routes) <= 233, (
+    # A tray send's Retry or Ask again types its notes again as the person's own input.
+    assert len(proof_routes) <= 234, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

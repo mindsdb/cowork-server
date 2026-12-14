@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "ca86e8fbff19"
+FACTORY_HEAD = "ef7e5a025404"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -521,7 +521,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations"} | {"factory_work_item_counters"})
-            assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
+            assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:

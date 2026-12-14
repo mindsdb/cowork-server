@@ -55,9 +55,9 @@ from cowork.factory.models import (
 from cowork.factory.session_end import end_session
 from cowork.factory.prompt_origins import _digest
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_message import prompt_digest
 from cowork.factory.write_path import read_transaction, write_transaction
-from cowork.factory.tray import TRAY_SENDING_TIMEOUT
 from tests.factory.tray_setup import (
     FIRST,
     MAIN,
@@ -197,6 +197,8 @@ def test_the_reading_turns_reply_answers_the_send(*, factory_home, library_api, 
 
 
 def test_a_turn_without_the_send_id_or_with_an_empty_reply_answers_nothing(*, factory_home, library_api, writer):
+    """The reading turn's Stop with no reply leaves the send Finished without
+    answering, and a later turn's reply is not its answer."""
     page_id, capability = writer
     answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
     hook(capability=capability, kind="UserPromptSubmit", prompt="Something else first.", prompt_id="p-1")
@@ -207,11 +209,11 @@ def test_a_turn_without_the_send_id_or_with_an_empty_reply_answers_nothing(*, fa
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-2")
     hook(capability=capability, kind="Stop", last_assistant_message="   ")
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.reply) == ("read", None)
+    assert (stored.state, stored.reply) == ("finished_unanswered", None)
     # A later turn's reply is not the reading turn's.
     hook(capability=capability, kind="UserPromptSubmit", prompt="And now?", prompt_id="p-3")
     hook(capability=capability, kind="Stop", last_assistant_message="A later answer.")
-    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "read"
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "finished_unanswered"
     listed, = sends(client=library_api, page_id=page_id, open=False)
     assert (listed["send_id"], listed["reply"]) == (answer["send_id"], None)
 
@@ -383,7 +385,7 @@ def test_a_save_after_the_reading_turn_or_on_another_page_answers_nothing(*, fac
     hook(capability=capability, kind="Stop", last_assistant_message="")
     write(db_uri=factory_home.db_uri, markdown="# Clock test\n\nLater.\n", base_version=1)
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.answered_version) == ("read", None)
+    assert (stored.state, stored.answered_version) == ("finished_unanswered", None)
 
 
 def test_a_failed_join_fails_neither_the_hook_nor_the_save(*, factory_home, library_api, writer, monkeypatch, caplog):
@@ -396,7 +398,7 @@ def test_a_failed_join_fails_neither_the_hook_nor_the_save(*, factory_home, libr
     def broken(**_):
         raise RuntimeError("join broke")
 
-    for join in ("_read", "_answer", "_writer_turns"):
+    for join in ("_read", "_answer", "_writer_turns", "_settle_ended_reads"):
         monkeypatch.setattr(tray_joins, join, broken)
     with caplog.at_level(logging.ERROR, logger="cowork.factory.tray_joins"):
         saved = write(db_uri=factory_home.db_uri, markdown="# Clock test\n\nStill saved.\n", base_version=1)
@@ -411,7 +413,7 @@ def test_a_failed_join_fails_neither_the_hook_nor_the_save(*, factory_home, libr
     assert _send(factory_home=factory_home, send_id=reading["send_id"]).state == "read"
     assert _send(factory_home=factory_home, send_id=unread["send_id"]).state == "typed"
     assert [record.join for record in caplog.records if record.message == "A tray send join failed"] == [
-        "version", "turn", "turn",
+        "version", "turn", "turn_end", "turn",
     ]
 
 
@@ -602,13 +604,14 @@ def test_a_prompt_with_part_of_a_returned_send_keeps_its_notes_in_the_tray(*, fa
 
 
 def test_a_message_cut_right_after_a_link_its_last_part_repeats_reads_nothing(*, factory_home, library_api, writer):
-    """Two highlights on one line: the last part is the second link, and the
-    part after the first passage starts with the same link."""
+    """Two highlights on one line: the last part starts with the second link,
+    and the part after the first passage starts with the same link."""
     page_id, capability = writer
     answer, _ = _two_note_send(library_api=library_api, page_id=page_id, notes=(None, None))
     texts = [part["text"] for part in answer["parts"]]
-    assert texts[2].startswith(texts[4]) and texts[2] != texts[4]
-    hook(capability=capability, kind="UserPromptSubmit", prompt="".join(texts[:2]) + texts[4], prompt_id="p-1")
+    link = texts[4][:texts[4].index("\n\nThread: ")]
+    assert texts[2].startswith(link) and texts[2] != link
+    hook(capability=capability, kind="UserPromptSubmit", prompt="".join(texts[:2]) + link, prompt_id="p-1")
     assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "sending"
 
 
@@ -663,7 +666,7 @@ def test_a_note_with_what_claude_code_keeps_is_typed_whole_and_read(*, factory_h
     )
 
 
-def test_resolve_closes_a_read_or_answered_send(*, factory_home, library_api, writer):
+def test_resolve_closes_a_finished_unanswered_or_answered_send(*, factory_home, library_api, writer):
     page_id, capability = writer
     read = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=read), prompt_id="p-1")
@@ -673,7 +676,7 @@ def test_resolve_closes_a_read_or_answered_send(*, factory_home, library_api, wr
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answered), prompt_id="p-2")
     hook(capability=capability, kind="Stop", last_assistant_message="Answered.")
     assert [_send(factory_home=factory_home, send_id=sent["send_id"]).state for sent in (read, answered)] == [
-        "read", "answered",
+        "finished_unanswered", "answered",
     ]
     for sent in (read, answered):
         resolved = library_api.post(_resolve(send_id=sent["send_id"]), headers=WINDOW)
@@ -1565,8 +1568,9 @@ def test_the_launchs_end_reads_a_send_whose_drain_join_failed_at_its_drain(
              received_at=drained)
     assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "next_step"
     _end_launch(factory_home=factory_home, how="process_exit")
+    # The queue's drain read the send, and the launch's end cut its reading turn.
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.read_at, stored.updated_at) == ("read", drained, drained)
+    assert (stored.state, stored.reason, stored.read_at) == ("needs_attention", "writer_ended", drained)
     assert tray_notes(client=library_api, page_id=page_id) == []
 
 
@@ -1741,13 +1745,14 @@ def test_the_users_stop_before_a_tool_step_returns_a_send_read_at_its_prompt(
 
 @pytest.mark.parametrize("order", ESC_ORDERS)
 @pytest.mark.parametrize("case", ["tool_step", "dialog_rejected", "key_before_prompt", "queued", "client"])
-def test_a_take_back_leaves_a_send_read_at_its_prompt_unless_the_users_stop_came_before_a_tool_step(
+def test_a_take_back_returns_no_send_read_at_its_prompt_unless_the_users_stop_came_before_a_tool_step(
     *, factory_home, library_api, writer, case, order,
 ):
     """A tool step shows the writer ran the prompt, an Esc on a dialog came
     after one, a key before the prompt took back an earlier one, an Esc with
     a prompt queued submits that prompt, and a client's interrupt is no key
-    in the tab."""
+    in the tab. An Interrupt after the prompt ended the reading turn, so the
+    send needs attention, its notes still out of the tray."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer = _read_at_a_fresh_prompt(factory_home=factory_home, library_api=library_api, page_id=page_id,
@@ -1763,8 +1768,15 @@ def test_a_take_back_leaves_a_send_read_at_its_prompt_unless_the_users_stop_came
         reason="permission_denied" if case == "dialog_rejected" else "stop",
         via="client" if case == "client" else "terminal",
     )
-    assert (taken.status_code, taken.json()["state"]) == (200, "read")
-    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "read"
+    if case == "key_before_prompt":
+        # That key's Interrupt ended a turn before the reading one.
+        answered, stored_as = "read", ("read", None)
+    else:
+        answered = "read" if order == "report_first" else "needs_attention"
+        stored_as = ("needs_attention", "writer_interrupted")
+    assert (taken.status_code, taken.json()["state"]) == (200, answered)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.reason) == stored_as
     assert tray_notes(client=library_api, page_id=page_id) == []
 
 
@@ -1788,26 +1800,30 @@ def test_the_users_stop_of_a_drained_turn_before_a_tool_step_returns_its_send(
     assert _projection(factory_home=factory_home).state == "idle"
 
 
-@pytest.mark.parametrize("seconds", [TRAY_SENDING_TIMEOUT.total_seconds() - 5, TRAY_SENDING_TIMEOUT.total_seconds() + 1])
-def test_a_typed_send_no_prompt_holds_returns_once_the_sending_timeout_passes(
-    *, factory_home, library_api, writer, seconds,
+def test_a_typed_send_no_prompt_holds_needs_attention_at_its_submit_check_however_old(
+    *, factory_home, library_api, writer,
 ):
     """Claude Code runs UserPromptSubmit at the Enter of a prompt typed into
-    an idle writer, so a typed send no prompt held by then never reached one."""
+    an idle writer, so a typed send no prompt held by then never reached
+    one. The sends list moves it nowhere: its submit check, 30 s after
+    Cowork's Enter, moves it to Needs attention, and its notes stay out of
+    the tray for the user's Retry."""
     page_id, _ = writer
     answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
+    old = datetime.now(UTC) - timedelta(seconds=600)
     with write_transaction(db_uri=factory_home.db_uri) as session:
         row = session.get(LibraryTraySendRow, answer["send_id"])
-        row.updated_at = datetime.now(UTC) - timedelta(seconds=seconds)
+        row.updated_at = old
         # Desktop main saw the hooks row draw after Cowork's Enter.
-        row.hooks_running_at = datetime.now(UTC) - timedelta(seconds=seconds)
+        row.hooks_running_at = old
         session.add(row)
+        due = row.check_due_at
     sends(client=library_api, page_id=page_id)
-    if seconds < TRAY_SENDING_TIMEOUT.total_seconds():
-        assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "typed"
-        return
-    _returned_undelivered(factory_home=factory_home, library_api=library_api, page_id=page_id,
-                          send_id=answer["send_id"])
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "typed"
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=due) == 1
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    assert (stored.state, stored.reason, stored.check_due_at) == ("needs_attention", "typed_not_sent", None)
+    assert tray_notes(client=library_api, page_id=page_id) == []
 
 
 @pytest.mark.parametrize("works", [True, False], ids=["working", "idle"])
@@ -1846,8 +1862,9 @@ def test_a_relaunch_reads_a_send_whose_drain_join_failed_at_its_drain(
              received_at=drained)
     assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "next_step"
     ready_writer(db_uri=factory_home.db_uri)
+    # The relaunch cut the reading turn of the send the replaced launch's drain read.
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.read_at) == ("read", drained)
+    assert (stored.state, stored.reason, stored.read_at) == ("needs_attention", "writer_ended", drained)
 
 
 def test_a_take_back_from_the_drain_margin_on_leaves_the_send_read_or_answered(*, factory_home, library_api, writer):
@@ -3478,8 +3495,9 @@ def test_the_stop_of_a_prompt_whose_hook_never_came_ends_the_reading_turn_withou
     hooks are back, that prompt's Stop carries an id no hook carried, and
     the receipt's turn index names the list's turn. The Stop ends the
     reading turn, so the next prompt runs at once, but its reply is the
-    later prompt's and answers no send. When the list ended its own turn
-    too, the Stop is kept historical for the tray."""
+    later prompt's and answers no send, which is left Finished without
+    answering. When the list ended its own turn too, the Stop is kept
+    historical for the tray."""
     page_id, capability = writer
     start = datetime.now(UTC)
     answer = _read_at_a_fresh_prompt(factory_home=factory_home, library_api=library_api, page_id=page_id,
@@ -3509,7 +3527,7 @@ def test_the_stop_of_a_prompt_whose_hook_never_came_ends_the_reading_turn_withou
         ).order_by(col(FactoryEventRow.seq).desc())).first()
     assert (ended.data["turn_index"], ended.data.get("historical")) == (3, True if list_ended_it else None)
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
-    assert (stored.state, stored.reply) == ("read", None)
+    assert (stored.state, stored.reply) == ("finished_unanswered", None)
     assert _projection(factory_home=factory_home).state == "idle"
     following = _typed_send(factory_home=factory_home, library_api=library_api, page_id=page_id)
     hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=following), prompt_id="p-4",

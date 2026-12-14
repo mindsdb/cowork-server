@@ -884,6 +884,7 @@ async def lifespan(app: FastAPI):
     codex_trust_watch = None
     library_purge = None
     library_reminders = None
+    tray_checks = None
     mindshub_reads = None
     library_watch = None
     pr_worker = None
@@ -911,11 +912,14 @@ async def lifespan(app: FastAPI):
             from cowork.factory.library_reminders import watch_library_reminders
             from cowork.factory.library_watcher import watch_library
             from cowork.factory.pr_worker import follow_work_item_prs
+            from cowork.factory.tray_checks import watch_tray_checks
             from cowork.factory.work_item_lifecycle import follow_pending_cleanup
 
             request_settlement = asyncio.create_task(settle_pending_requests(db_uri=factory_store))
             library_purge = asyncio.create_task(purge_trash_hourly(db_uri=factory_store))
             library_reminders = asyncio.create_task(watch_library_reminders(db_uri=factory_store))
+            # Its first pass settles the tray checks that fell due while no sidecar ran.
+            tray_checks = asyncio.create_task(watch_tray_checks(db_uri=factory_store))
             library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
             if factory_owner_user_id():
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
@@ -967,6 +971,7 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(codex_trust_watch)
         await _cancel_and_wait(library_purge)
         await _cancel_and_wait(library_reminders)
+        await _cancel_and_wait(tray_checks)
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)
         await _cancel_and_wait(price_refresh)

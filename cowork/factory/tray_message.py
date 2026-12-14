@@ -2,8 +2,10 @@
 
 The message opens with the send id, so it never starts with ``!`` or ``/``,
 which Claude Code reads as a shell command or a slash command. Each note gets
-a framing line naming its file and line, its passage fenced as the page's
-text, the user's note as the user's own words, and a link back to the page.
+a framing line naming its number in the tray, its file and line, its passage
+fenced as the page's text, the user's note as the user's own words, and a
+link back to the page. The message closes with the send's thread address,
+``library:<page_id>#<send_id>``, and where the writer answers.
 Claude Code 2.1.337 reads an "@" at the start of the prompt, after
 whitespace, or after 。、？ or ！ as a file mention, fenced text included:
 it reads the file into context and draws a Read row. So the page's text and
@@ -199,6 +201,8 @@ class TrayMessageNote(BaseModel):
     anchor: Anchor
     note: str | None
     line: int = Field(ge=1)
+    #: The note's number in the tray at Send, which names its passage.
+    number: int = Field(ge=1)
 
 
 class TrayMessagePart(BaseModel):
@@ -298,6 +302,16 @@ def _header(*, send_id: str, file_name: str) -> str:
     return f"{send_id}: notes from the Library tray on {file_name}"
 
 
+def _thread_lines(*, send_id: str, page_id: str) -> str:
+    """The message's closing lines: the send's thread address, once, and
+    where the writer answers, citing each passage by its number."""
+    return (
+        f"\n\nThread: library:{page_id}#{send_id}\nReply under \"Replies to your notes\" on your own findings page,"
+        " never on another writer's page, citing each passage by its number and this thread address; if you have no"
+        " findings page, create it with library_write, kind findings."
+    )
+
+
 def build_message(
     *, send_id: str, page_id: str, file_name: str, harness: TrayRecipientHarness, notes: Sequence[TrayMessageNote],
 ) -> TrayMessage:
@@ -309,9 +323,9 @@ def build_message(
     builder = _Builder()
     first_line = _header(send_id=send_id, file_name=file_name) + "."
     builder.add(kind="typed", text=f"{first_line} {FULLWIDTH_AT_NOTE}" if fullwidth else first_line)
-    for index, item in enumerate(notes, start=1):
+    for item in notes:
         where = f"{file_name}:{item.line}"
-        builder.add(kind="typed", text=f"\n\nPassage {index} at {where}. {PAGE_TEXT_LABEL}\n")
+        builder.add(kind="typed", text=f"\n\nPassage {item.number} at {where}. {PAGE_TEXT_LABEL}\n")
         passage = page_passage(anchor=item.anchor, harness=harness)
         fence = fence_for(passage=passage)
         builder.add(kind="pasted", text=f"{fence}{PAGE_TEXT_INFO}\n{passage}\n{fence}", origin="tray_fence")
@@ -320,11 +334,13 @@ def build_message(
             builder.add(kind="typed", text="\nMy note: ")
             builder.add(kind="typed", text=note, origin="typed")
         builder.add(kind="typed", text=f"\n[{where}](library:{page_id}#L{item.line})")
+    thread = _thread_lines(send_id=send_id, page_id=page_id)
+    builder.add(kind="typed", text=thread)
     if builder.length <= TRAY_TYPED_MAX_CHARS:
         return TrayMessage(parts=builder.parts, spans=builder.spans, inline=True)
     pointer = (
         f"{_header(send_id=send_id, file_name=file_name)}, too long to type here. Read them with the tray_read"
-        f" tool: call it with send_id {send_id}, then again with each next cursor until next is null."
+        f" tool: call it with send_id {send_id}, then again with each next cursor until next is null.{thread}"
     )
     return TrayMessage(parts=[TrayMessagePart(kind="typed", text=pointer, offset=0)], spans=[], inline=False)
 
@@ -361,9 +377,8 @@ def holds_whole_message(*, prompt: str, send_id: str, parts: Sequence[TrayMessag
     Claude Code's placeholder, so it isn't looked for. The last part is
     always typed, and desktop main types the parts in order, so it reaches
     the prompt only after every part before it. Each typed part is still
-    looked for in turn: a highlight's last part is its link, which an
-    earlier note's link on the same line repeats at the start of the part
-    after it, so a message cut short there holds the last part's text too.
+    looked for in turn: two notes on one line carry the same link, so a
+    part's text can show in a message cut short before the part itself.
     Both sides are compared as Claude Code submits them (``submitted_text``)."""
     if not parts or parts[-1].kind != "typed" or send_id not in prompt:
         return False

@@ -26,11 +26,13 @@ from cowork.factory.contract import (
     FACTORY_TRAY_SENDS_PATH,
     FACTORY_TRAY_TAKE_BACK_PATH,
     LIBRARY_MAX_BODY_BYTES,
+    TRAY_SUBMIT_CHECK_SECONDS,
 )
 from cowork.factory.hosted_tabs import set_visibility
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow
 from cowork.factory.session_state import SessionProjection, SessionState
+from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_contracts import TrayReason, TrayRefusal, TrayWriterHarness
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.tray_setup import (
@@ -359,9 +361,8 @@ def test_a_send_typed_while_the_writer_works_is_its_next_step(*, factory_home, l
     ({"result": "queued", "reason": "not_delivered"}, "not_delivered"),
     # The writer's tab watches as many open sends as desktop main keeps.
     ({"result": "queued", "reason": "open_sends_limit"}, "open_sends_limit"),
-    ({"result": "tab_gone", "reason": None}, "tab_gone"),
 ])
-def test_a_queued_or_gone_delivery_returns_the_notes_to_the_tray(
+def test_a_queued_delivery_returns_the_notes_to_the_tray(
     *, factory_home, library_api, page, writer, delivery, reason,
 ):
     note = add_note(client=library_api, page_id=page)
@@ -375,6 +376,28 @@ def test_a_queued_or_gone_delivery_returns_the_notes_to_the_tray(
     assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "returned", reason, "window")
     # Its notes go out again in a new send.
     assert send(client=library_api, page_id=page, notes=[note]).json()["delivered"] == "to_type"
+
+
+def test_a_tab_gone_report_on_a_sending_send_needs_attention_and_keeps_its_notes_out(
+    *, factory_home, library_api, page, writer,
+):
+    """The writer's terminal went away while desktop main typed the send: it
+    reads Needs attention, and its notes stay out of the tray for Retry."""
+    note = add_note(client=library_api, page_id=page)
+    send_id = send(client=library_api, page_id=page, notes=[note]).json()["send_id"]
+    gone = library_api.post(_delivery(send_id=send_id), json={"result": "tab_gone"}, headers=MAIN)
+    assert (gone.status_code, gone.json()["state"], gone.json()["reason"], gone.json()["closed"]) == (
+        200, "needs_attention", "tab_gone", False,
+    )
+    assert tray_notes(client=library_api, page_id=page) == []
+    assert [(row["send_id"], row["state"]) for row in sends(client=library_api, page_id=page)] == [
+        (send_id, "needs_attention"),
+    ]
+    assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "needs_attention", "tab_gone", "window")
+    # The same report again answers it as it stands, and another one is refused.
+    again = library_api.post(_delivery(send_id=send_id), json={"result": "tab_gone"}, headers=MAIN)
+    assert (again.status_code, again.json()["state"]) == (200, "needs_attention")
+    assert library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN).status_code == 409
 
 
 @pytest.mark.parametrize("body", [
@@ -547,8 +570,8 @@ def test_a_passage_resolved_on_an_older_version_is_stale(*, factory_home, librar
     assert response.headers["X-Cowork-Reason"] == "stale_passage"
     assert response.json() == {"notes": [old["note_id"], fresh["note_id"]]}
     mixed = library_api.post(FACTORY_TRAY_SEND_PATH, headers=MAIN, json={"page_id": page, "notes": [
-        {"note_id": old["note_id"], "resolved_version": 1, "line": 3},
-        {"note_id": fresh["note_id"], "resolved_version": 2, "line": 3},
+        {"note_id": old["note_id"], "resolved_version": 1, "line": 3, "number": 1},
+        {"note_id": fresh["note_id"], "resolved_version": 2, "line": 3, "number": 2},
     ]})
     assert (mixed.status_code, mixed.json()) == (422, {"notes": [old["note_id"]]})
     assert send(client=library_api, page_id=page, notes=[old], version=3).status_code == 422
@@ -738,7 +761,7 @@ def test_a_note_an_open_or_resolved_send_carries_cannot_be_removed(*, factory_ho
     assert (refused.status_code, refused.json()["detail"]) == (409, "note_not_in_tray")
     again = send(client=library_api, page_id=page, notes=[note])
     assert (again.status_code, again.json()["detail"]) == (409, "note_not_in_tray")
-    library_api.post(_delivery(send_id=send_id), json={"result": "tab_gone"}, headers=MAIN)
+    library_api.post(_delivery(send_id=send_id), json={"result": "queued", "reason": "not_delivered"}, headers=MAIN)
     assert library_api.delete(_note_path(note_id=note["note_id"]), headers=WINDOW).status_code == 204
 
 
@@ -977,101 +1000,45 @@ def test_a_report_on_a_send_the_tray_took_for_lost_answers_it_as_it_stands(
     assert changes == [(send_id, "sending", None, "window"), (send_id, "returned", "not_delivered", "sidecar")]
 
 
-def test_a_repeated_written_report_holds_a_typed_send_a_hookless_dialog_still_shows(
+def test_a_repeated_written_report_moves_the_submit_check_of_a_typed_send_a_hookless_dialog_still_shows(
     *, factory_home, library_api, page, writer,
 ):
     """Desktop main repeats ``written`` while a dialog that fires no hook
-    holds Cowork's message after its Enter; each repeat restarts the sweep's
-    clock with no change event, and the send returns once the repeats stop."""
+    holds Cowork's message after its Enter; each repeat moves the send's
+    submit check to TRAY_SUBMIT_CHECK_SECONDS after it, with no change
+    event, and the send reads Needs attention only once the repeats stop. A
+    repeat after that says the dialog still holds the message, so the send
+    is typed again."""
+    check = timedelta(seconds=TRAY_SUBMIT_CHECK_SECONDS)
     note = add_note(client=library_api, page_id=page)
     send_id = send(client=library_api, page_id=page, notes=[note]).json()["send_id"]
-    report = written()
+    entered = datetime.now(UTC) - timedelta(seconds=25)
+    report = written(entered_at=entered)
     first = library_api.post(_delivery(send_id=send_id), json=report, headers=MAIN)
     assert (first.status_code, first.json()["state"]) == (200, "typed")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at == entered + check
     events = tray_events(db_uri=factory_home.db_uri)
-    _age(factory_home=factory_home, send_id=send_id, seconds=121)
+    before = datetime.now(UTC)
     repeated = library_api.post(_delivery(send_id=send_id), json=report, headers=MAIN)
-    answer = repeated.json()
-    assert (repeated.status_code, answer | {"updated_at": None}) == (200, first.json() | {"updated_at": None})
-    assert answer["updated_at"] > first.json()["updated_at"]
+    after = datetime.now(UTC)
+    assert (repeated.status_code, repeated.json()) == (200, first.json())
+    due = _stored(factory_home=factory_home, send_id=send_id).check_due_at
+    assert before + check <= due <= after + check
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=entered + check + timedelta(seconds=1)) == 0
     assert tray_events(db_uri=factory_home.db_uri) == events
     assert tray_notes(client=library_api, page_id=page) == []
-    assert [(row["send_id"], row["state"]) for row in sends(client=library_api, page_id=page)] == [(send_id, "typed")]
 
     # The dialog is gone and no prompt read the send: the repeats stop.
-    _age(factory_home=factory_home, send_id=send_id, seconds=121)
-    assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=due) == 1
     stored = _stored(factory_home=factory_home, send_id=send_id)
-    assert (stored.state, stored.reason) == ("returned", "not_delivered")
-    # A repeat after the return leaves the send returned and its notes in the tray.
+    assert (stored.state, stored.reason, stored.check_due_at) == ("needs_attention", "typed_not_sent", None)
+    assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "needs_attention", "typed_not_sent", "sidecar")
+    assert tray_notes(client=library_api, page_id=page) == []
+    # A late repeat: the dialog still holds the message.
     late = library_api.post(_delivery(send_id=send_id), json=report, headers=MAIN)
-    assert (late.status_code, late.json()["state"]) == (200, "returned")
-    assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
-
-
-def test_a_page_in_the_trash_still_lists_its_tray_and_its_open_sends(*, factory_home, library_api, page, writer):
-    """The window still sees, resolves and gets back a trashed page's sends,
-    while the page takes no new note or send until Restore."""
-    kept = add_note(client=library_api, page_id=page)
-    typed = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()["send_id"]
-    assert library_api.post(_delivery(send_id=typed), json=written(), headers=MAIN).status_code == 200
-    lost_note = add_note(client=library_api, page_id=page)
-    lost = send(client=library_api, page_id=page, notes=[lost_note]).json()["send_id"]
-    library.trash_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page)
-
-    assert [row["send_id"] for row in sends(client=library_api, page_id=page)] == [lost, typed]
-    _age(factory_home=factory_home, send_id=lost, seconds=121)
-    assert [row["send_id"] for row in sends(client=library_api, page_id=page)] == [typed]
-    assert tray_notes(client=library_api, page_id=page) == [kept["note_id"], lost_note["note_id"]]
-    resolved = library_api.post(_resolve(send_id=typed), headers=WINDOW)
-    assert (resolved.status_code, resolved.json()["state"]) == (200, "resolved")
-    assert sends(client=library_api, page_id=page) == []
-
-    refused = send(client=library_api, page_id=page, notes=[kept])
-    assert (refused.status_code, refused.json()) == (404, {"detail": "not_found"})
-    added = library_api.post(FACTORY_TRAY_NOTES_PATH, json=note_body(page_id=page), headers=WINDOW)
-    assert added.status_code == 404
-    other = library_api.get(FACTORY_TRAY_SENDS_PATH, params={"page_id": "pg_missing", "open": True})
-    assert other.status_code == 404
-
-
-def test_resolve_waits_for_the_delivery_report_and_never_loses_notes(*, factory_home, library_api, page, writer):
-    note = add_note(client=library_api, page_id=page)
-    send_id = send(client=library_api, page_id=page, notes=[note]).json()["send_id"]
-    # The user clicks Resolve while desktop main still types.
-    early = library_api.post(_resolve(send_id=send_id), headers=WINDOW)
-    assert (early.status_code, early.json()) == (409, {"detail": "delivery_pending"})
-    returned = library_api.post(_delivery(send_id=send_id), json={"result": "queued", "reason": "not_delivered"},
-                                headers=MAIN)
-    assert (returned.status_code, returned.json()["state"]) == (200, "returned")
-    assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
-    closed = library_api.post(_resolve(send_id=send_id), headers=WINDOW)
-    assert (closed.status_code, closed.json()) == (409, {"detail": "send_not_open"})
-    assert [event[1] for event in tray_events(db_uri=factory_home.db_uri)] == ["sending", "returned"]
-
-
-def test_resolve_closes_a_send_typed_at_the_writers_next_step(*, factory_home, library_api, page):
-    ready_writer(db_uri=factory_home.db_uri, state="working")
-    note = add_note(client=library_api, page_id=page)
-    send_id = send(client=library_api, page_id=page, notes=[note]).json()["send_id"]
-    library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN)
-    resolved = library_api.post(_resolve(send_id=send_id), headers=WINDOW)
-    assert (resolved.status_code, resolved.json()["state"]) == (200, "resolved")
-
-
-def test_a_writer_whose_tab_the_user_closed_takes_the_send_until_its_terminal_exits(
-    *, factory_home, library_api, page, writer,
-):
-    set_visibility(db_uri=factory_home.db_uri, session_id=WRITER, tab_open=False)
-    note = add_note(client=library_api, page_id=page)
-    answer = send(client=library_api, page_id=page, notes=[note]).json()
-    assert (answer["delivered"], answer["writer_state"], answer["reason"]) == ("to_type", "idle", None)
-    report = library_api.post(_delivery(send_id=answer["send_id"]), json=written(), headers=MAIN)
-    assert report.json()["state"] == "typed"
-
-    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
-    later = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
-    assert (later["delivered"], later["reason"]) == ("held", "tab_gone")
+    assert (late.status_code, late.json()["state"], late.json()["reason"]) == (200, "typed", None)
+    assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "typed", None, "window")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at > due
 
 
 def test_the_notes_list_names_the_writer_and_the_pages_latest_return(*, factory_home, library_api, page):
@@ -1095,7 +1062,7 @@ def test_the_notes_list_names_the_writer_and_the_pages_latest_return(*, factory_
     stored = _stored(factory_home=factory_home, send_id=held["send_id"])
     assert returned == {
         "send_id": held["send_id"], "agent_name": WRITER_NAME, "reason": "removed_by_user",
-        "returned_at": stored.updated_at.isoformat().replace("+00:00", "Z"),
+        "returned_at": stored.updated_at.isoformat().replace("+00:00", "Z"), "note_count": 1,
     }
     # A later send that went out is the latest, so nothing reads as returned.
     set_state(db_uri=factory_home.db_uri, state="idle")

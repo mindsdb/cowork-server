@@ -1,0 +1,92 @@
+"""The tray sends' timed checks, which move a stalled send to Needs attention.
+
+A ``typed`` send, or a ``next_step`` one whose turn ended, that no prompt
+held by its check (``TRAY_SUBMIT_CHECK_SECONDS``) moves to
+``needs_attention`` with ``typed_not_sent``, and a ``queued`` one that waited
+in desktop main's queue past its check (``TRAY_QUEUED_CHECK_SECONDS``) with
+``queued_too_long``. The delivery reports and the turn-end joins set each
+send's ``check_due_at`` (``tray``, ``tray_joins``); a background worker
+settles the sends that fall due every ``TRAY_CHECK_INTERVAL_SECONDS``, and once
+at the sidecar's start.
+"""
+
+import asyncio
+import logging
+from datetime import UTC, datetime
+
+from sqlalchemy import and_, or_
+from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import Session, col, select
+
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.models import LibraryTraySendRow
+from cowork.factory.notifier import notifier_for
+from cowork.factory.tray_joins import attend, send_changed
+from cowork.factory.write_path import read_transaction, write_transaction
+
+logger = logging.getLogger(__name__)
+
+#: How often the worker looks for sends whose check fell due. A check reads
+#: Needs attention at most this long after it falls due.
+TRAY_CHECK_INTERVAL_SECONDS = 5.0
+
+
+def _due(*, now: datetime) -> tuple[ColumnElement[bool], ...]:
+    """The sends whose check fell due by ``now`` and that still wait on it:
+    a typed one no prompt holds, and a queued one that doesn't wait on the
+    user's dialog (``needs_you``)."""
+    return (
+        col(LibraryTraySendRow.check_due_at).is_not(None), col(LibraryTraySendRow.check_due_at) <= now,
+        or_(
+            and_(col(LibraryTraySendRow.state).in_(("typed", "next_step")),
+                 col(LibraryTraySendRow.reading_turn_index).is_(None)),
+            and_(LibraryTraySendRow.state == "queued", LibraryTraySendRow.reason != "needs_you"),
+        ),
+    )
+
+
+def _settle(*, session: Session, now: datetime) -> int:
+    """Move each due send to ``needs_attention`` at ``now``, with its change
+    event, under the writer lock, which rechecks that the send still waits
+    on the check; how many moved."""
+    sends = session.exec(select(LibraryTraySendRow).where(*_due(now=now)).order_by(
+        col(LibraryTraySendRow.check_due_at), col(LibraryTraySendRow.send_id),
+    )).all()
+    for send in sends:
+        attend(send=send, reason="queued_too_long" if send.state == "queued" else "typed_not_sent", at=now)
+        session.add(send)
+    session.flush()
+    for send in sends:
+        append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+    return len(sends)
+
+
+def settle_due_sends(*, db_uri: str, now: datetime | None = None) -> int:
+    """Move each tray send whose check fell due by ``now``, the clock by
+    default, to ``needs_attention``; how many moved. A store with no due
+    send takes no writer lock."""
+    now = now or datetime.now(UTC)
+    with read_transaction(db_uri=db_uri) as session:
+        if session.exec(select(LibraryTraySendRow.send_id).where(*_due(now=now)).limit(1)).first() is None:
+            return 0
+    with write_transaction(db_uri=db_uri) as session:
+        moved = _settle(session=session, now=now)
+    if moved:
+        notifier_for(db_uri=db_uri).publish()
+    return moved
+
+
+async def watch_tray_checks(*, db_uri: str) -> None:
+    """Settle the due checks at once, for the ones that fell due while no
+    sidecar ran, and then every ``TRAY_CHECK_INTERVAL_SECONDS``. The clock is
+    read after each wait, so an OS sleep or a clock change strands no check.
+    A failed pass, as with a writer lock another process holds, is logged,
+    and the next pass tries again."""
+    while True:
+        try:
+            await asyncio.to_thread(settle_due_sends, db_uri=db_uri)
+        except Exception:
+            logger.exception(
+                "Could not settle the tray sends' due checks", extra={"event": "factory_tray_checks_failed"},
+            )
+        await asyncio.sleep(TRAY_CHECK_INTERVAL_SECONDS)
