@@ -400,11 +400,6 @@ def supports_launch_mode(*, harness: str, mode: LaunchMode | None) -> bool:
     return mode in ("own_login", "mindshub") if harness == "claude_code" else mode is None
 
 
-def waiting_for_served_model_records(*, mode: LaunchMode | None) -> bool:
-    """Factory can start this billing path once it records the release that served each request."""
-    return mode == "mindshub"
-
-
 #: Effort values supported by the hosted Claude Start box, mirrored in cowork src/shared/factory-contract.ts.
 ClaudeStartEffort = Literal["low", "medium", "high", "xhigh", "max"]
 

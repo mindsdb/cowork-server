@@ -119,7 +119,8 @@ async def reserve(client, store, body, *, codex=False, trust_step=False):
                              **({"trust_step": True} if trust_step else {}))
     assert checked.status_code == 200, checked.text
     assert checked.json()["start_line"] == body["start_line"]
-    assert (await panel(client, store))["coordinator"]["session_id"] == body["target_session_id"]
+    held = (await panel(client, store))["coordinator"]
+    assert (held["session_id"], held["launch_mode"]) == (body["target_session_id"], None if codex else "own_login")
     assert (await post_review(client, body)).status_code == 409
     return Agent(session_id=new_id, launch_seq=checked.json()["launch_seq"], conversation=str(uuid4()))
 
@@ -127,6 +128,7 @@ async def reserve(client, store, body, *, codex=False, trust_step=False):
 async def assert_published(client, store, old_id, new_id):
     current = await panel(client, store)
     assert current["coordinator"]["session_id"] == new_id and current.get("lifecycle") is None
+    assert current["coordinator"]["launch_mode"] == (None if current["coordinator"]["harness"] == "codex_tab" else "own_login")
     with read_transaction(db_uri=store.db_uri) as session:
         assert successor_id(session=session, owner=OWNER, project_id=store.project_id, session_id=old_id) == new_id
         assert not replacement_reservation(session=session, owner=OWNER, project_id=store.project_id)

@@ -76,6 +76,32 @@ class TestStore:
         assert token.encode() not in capability_tokens._records
         assert all(len(digest) == 32 for digest in capability_tokens._records)
 
+    def test_hosted_inference_retry_preserves_a_bound_grant_and_its_close_deadline(self):
+        session_id = "hosted-registration-retry"
+        tab = capability_tokens.AnthropicTab(task_id=session_id, generation=1)
+        scope = capability_tokens.SessionScope(
+            db_uri="sqlite:///unused.db", user_id="user", project_id="project", work_item_id=None,
+            harness="claude_code", flow_agent="build", launch_mode="mindshub", launch_seq=1,
+        )
+        token = capability_tokens.mint(purpose="inference", session_id=session_id, anthropic_tab=tab)
+        minted = capability_tokens.anthropic_registration(token=token, db_uri=scope.db_uri)
+        hashes = {"inference": capability_tokens.token_digest(token=token)}
+
+        def register():
+            capability_tokens.register_hashes(session_id=session_id, scope=scope, hashes=hashes, anthropic_tab=tab)
+            return capability_tokens.anthropic_registration(token=token, db_uri=scope.db_uri)
+
+        bound = register()
+        assert bound.registration_id != minted.registration_id
+        assert register().registration_id == bound.registration_id
+        capability_tokens.revoke_session(session_id=session_id, db_uri=scope.db_uri, launch_seq=1)
+        closing = capability_tokens.anthropic_registration(token=token, db_uri=scope.db_uri)
+        assert closing.expires_at is not None
+        assert register() is closing
+        assert capability_tokens.revoke(token=token)
+        with pytest.raises(PermissionError):
+            register()
+
 
 class _FailingEngine(FakeEngine):
     def __init__(self) -> None:

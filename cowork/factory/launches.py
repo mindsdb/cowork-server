@@ -69,7 +69,6 @@ from cowork.factory.contract import (
     SideloadAnswer,
     StartHarness,
     supports_launch_mode,
-    waiting_for_served_model_records,
 )
 from cowork.factory.coordinator import CoordinatorProject, coordinator_project
 from cowork.factory.coordinator_successors import AbandonedReplacement, replacement_reservation
@@ -442,7 +441,7 @@ def _coordinator_project(*, session: Session, row: AskRow) -> CoordinatorProject
 
 #: A go check's refusal whose write commits before its caller raises it: the
 #: go's ask closes, or the Start box's card reopens for a changed kind.
-CommittedRefusal = Literal["go_changed", "go_work_item_closed", "mindshub_cost_records_pending", "coordinator_running"]
+CommittedRefusal = Literal["go_changed", "go_work_item_closed", "coordinator_running"]
 
 
 def _first_agent_refused(
@@ -689,14 +688,6 @@ def go_write_in_transaction(
     if row.start_opening is not None:
         opening = StartPrefill.model_validate(row.start_opening)
         prefill, prefill_source = opening.prefill, opening.prefill_source
-
-    if waiting_for_served_model_records(mode=pick.launch_mode):
-        if work_item is None:
-            # The coordinator panel opens a fresh ask for its next Start click.
-            withdraw_in_transaction(session=session, row=row, reason="mindshub_cost_records_pending")
-        else:
-            reopen_launch_ask(session=session, row=row, reason="mindshub_cost_records_pending")
-        return GoWrite(answer="mindshub_cost_records_pending", created_page_ids=[])
 
     continues = None
     if row.note_continuation is not None:
