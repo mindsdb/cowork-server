@@ -159,16 +159,13 @@ class FactoryCoordinatorStartReceipt(BaseModel):
     name: str
 
 
-#: Every agent but the coordinator, which only the start card starts.
-ProposableAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_review"]
-
 #: The most parts a proposal may ask for. Build's plan settles the count.
 PROPOSAL_PARTS_MAX = 20
 PROPOSAL_PART_LABEL_MAX_CHARS = 200
 
 
 class AgentProposal(BaseModel):
-    """An agent a coordinator proposes on a work item in its project.
+    """An agent a coordinator proposes on a work item, or its own replacement.
 
     Its card starts the agent on Claude Code only, and the sidecar refuses a
     Start that picks another harness with ``unsupported_start_proposal``
@@ -177,9 +174,13 @@ class AgentProposal(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    flow_agent: ProposableAgent
-    work_item_id: str = Field(
-        min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    flow_agent: FlowAgent
+    replaces: str | None = Field(
+        default=None, min_length=1, description="For a replacement coordinator, your own name or session ID.",
+    )
+    work_item_id: str | None = Field(
+        default=None, min_length=1,
+        description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f. Omit for a replacement coordinator.",
     )
     start_line: str = Field(
         min_length=1, max_length=MAX_SANITIZED_STRING_CHARS,
@@ -224,7 +225,12 @@ class AgentProposal(BaseModel):
         return line
 
     @model_validator(mode="after")
-    def _picks_fit_the_harness(self) -> Self:
+    def _check_proposal(self) -> Self:
+        if self.flow_agent == "coordinator":
+            if self.work_item_id is not None or self.replaces is None:
+                raise ValueError("A coordinator replacement names its predecessor and takes no work item")
+        elif self.work_item_id is None or self.replaces is not None:
+            raise ValueError("A work-item proposal needs its work item and cannot replace a coordinator")
         harness = self.recommended_harness or "claude_code"
         if not harness_offers(harness=harness, effort=self.recommended_effort):
             raise ValueError("the suggested harness offers no such effort")
@@ -234,8 +240,7 @@ class AgentProposal(BaseModel):
 
 
 class ProposalRefused(ValueError):
-    """A work item that can't take the proposal: one that is neither a Draft nor In progress, or a kind of work
-    other than the item's own."""
+    """The work item or current coordinator cannot take this proposal."""
 
 
 _URL = re.compile(r"""(?<![\w/:])https?://[^\s<>"']+""", re.IGNORECASE)
@@ -589,9 +594,16 @@ def start_coordinator(
         row = session.get(AskRow, ask_id)
         if row is not None and (row.user_id != owner or row.start_request_digest != digest):
             raise AskError(status_code=409, body={"reason": "start_request_conflict"})
+        if row is not None and row.launch_failure_reason == COORDINATOR_RUNNING:
+            raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
         project = coordinator_project(session=session, project_id=str(request.project_id))
+        running = False
         if row is None:
-            check_coordinator_repositories(session=session, project_id=project.project_id)
+            from cowork.factory.coordinator_lifecycle import stale_start
+
+            running = stale_start(session=session, owner=owner, project_id=project.project_id)
+            if not running:
+                check_coordinator_repositories(session=session, project_id=project.project_id)
             # Older sidecars reopened a metering-held coordinator ask. This click replaces it.
             for previous in session.exec(select(AskRow).where(
                 AskRow.user_id == owner, AskRow.project_id == project.project_id, AskRow.state == "open",
@@ -607,10 +619,18 @@ def start_coordinator(
                 session=session, ask_id=ask_id, owner=owner, project_id=project.project_id, proposal=proposal,
             )
             row.start_request_digest = digest
-            _record_click(
-                session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
-            )
+            if running:
+                # Bind the refusal to this request. A network replay after Cancel cannot raise another
+                # offer or, after the old coordinator ends, turn this stale Start into a real launch.
+                row.launch_failure_reason = COORDINATOR_RUNNING
+                withdraw_in_transaction(session=session, row=row, reason=COORDINATOR_RUNNING)
+            else:
+                _record_click(
+                    session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
+                )
     notifier_for(db_uri=db_uri).publish()
+    if running:
+        raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
     return FactoryCoordinatorStartReceipt(proposal_ask_id=ask_id, name=project.name)
 
 
@@ -618,7 +638,7 @@ def propose_agent(
     *, db_uri: str, owner: str, project_id: str, proposed_by_session_id: str, proposed_by_name: str,
     proposal: AgentProposal,
 ) -> str:
-    """Open one next-agent proposal on a work item in the coordinator's project, and return its ask id.
+    """Open a next-agent proposal on a work item, or the current coordinator's replacement card, and return its ask id.
 
     The ask names no session, so the coordinator keeps working while it waits.
     The proposal stores the coordinator's session id and its launch name,
@@ -629,6 +649,16 @@ def propose_agent(
     ``ProposalRefused`` for a work item that is neither a Draft nor In
     progress, or a ``work_kind`` other than the work item's own.
     """
+    if proposal.replaces is not None:
+        from cowork.factory.coordinator_lifecycle import CoordinatorChanged, propose_replacement
+
+        if proposal.replaces not in (proposed_by_session_id, proposed_by_name):
+            raise ProposalRefused("a coordinator may replace only itself")
+        try:
+            return propose_replacement(db_uri=db_uri, owner=owner, project_id=project_id, session_id=proposed_by_session_id)
+        except CoordinatorChanged as exc:
+            raise ProposalRefused("the coordinator changed") from exc
+    assert proposal.work_item_id is not None
     with write_transaction(db_uri=db_uri) as session:
         item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=proposal.work_item_id)
         if item.project_id != project_id:

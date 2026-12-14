@@ -89,7 +89,7 @@ from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
 from cowork.factory.project_extra_folders import go_extra_folders
@@ -415,16 +415,29 @@ def _coordinator_name(*, session: Session, row: AskRow) -> str:
         raise GoRefused(status_code=404, detail="project_not_found") from None
     # The start route refuses a second coordinator first. This refuses one
     # whose go was recorded before the first coordinator launched.
-    if active_agent_launch_in_transaction(
+    from cowork.factory.coordinator_successors import pending_replacement
+
+    incumbent = active_agent_launch_in_transaction(
         session=session, user_id=row.user_id, project_id=row.project_id, flow_agent="coordinator",
-    ) is not None:
+    )
+    pending = pending_replacement(owner=row.user_id, project_id=row.project_id).where(AskRow.ask_id != row.ask_id)
+    if session.exec(pending).first() is not None:
+        raise GoRefused(status_code=409, detail=COORDINATOR_RUNNING)
+    binding = row.note_continuation or {}
+    if binding.get("replacement_ask_id"):
+        previous = binding["target_session_id"]
+        if incumbent is None or incumbent.session_id == previous:
+            # The predecessor may be stopped with its process already gone. The
+            # continuation rechecked its card and state in this transaction.
+            return session.get(FactorySessionRow, previous).projection["name"]
+    if incumbent is not None or binding.get("replacement_ask_id"):
         raise GoRefused(status_code=409, detail=COORDINATOR_RUNNING)
     return project.name
 
 
 #: A go check's refusal whose write commits before its caller raises it: the
 #: go's ask closes, or the Start box's card reopens for a changed kind.
-CommittedRefusal = Literal["go_changed", "go_work_item_closed", "mindshub_cost_records_pending"]
+CommittedRefusal = Literal["go_changed", "go_work_item_closed", "mindshub_cost_records_pending", "coordinator_running"]
 
 
 def _first_agent_refused(
@@ -605,6 +618,12 @@ def use_go_in_transaction(
     (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     proposal = proposal_of(row=row)
+    if pick.flow_agent == "coordinator" and row.note_continuation is None:
+        from cowork.factory.coordinator_lifecycle import stale_start
+
+        if stale_start(session=session, owner=row.user_id, project_id=row.project_id):
+            withdraw_in_transaction(session=session, row=row, reason=COORDINATOR_RUNNING)
+            return COORDINATOR_RUNNING
     if work_item is not None:
         refused = _first_agent_refused(session=session, row=row, proposal=proposal, pick=pick, item=work_item)
         if refused is not None:
@@ -668,7 +687,8 @@ def use_go_in_transaction(
     # leaving the predecessor in charge until the desktop confirms the spawn.
     # The coordinator joins no work item.
     row.launch_session_id = request.session_id
-    if row.handoff is None or pick.harness not in HOSTED_HARNESSES:
+    replaces = continues if (row.note_continuation or {}).get("replacement_ask_id") else None
+    if (row.handoff is None and replaces is None) or pick.harness not in HOSTED_HARNESSES:
         row.go_used_at = datetime.now(UTC)
         if work_item is not None:
             _join(session=session, row=row, work_item=work_item, pick=pick, session_id=request.session_id)
@@ -692,7 +712,7 @@ def use_go_in_transaction(
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
                            by_auto=row.go_by == "auto"),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
-        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, trust_step=request.trust_step,
+        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, replaces=replaces, trust_step=request.trust_step,
     )
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,

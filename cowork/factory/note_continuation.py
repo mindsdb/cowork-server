@@ -12,6 +12,7 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.factory.ask_broker import reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal
 from cowork.factory.branch_worktrees import authority, branch_leases
+from cowork.factory.coordinator_successors import AbandonedReplacement, replacement_is_pending
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_RESUME_CONTINUATION_PATH, SessionIdText
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.go_records import GoNotRecorded, GoPick, claude_command_line, record_go_in_transaction
@@ -38,6 +39,7 @@ class ContinuationRequest(BaseModel):
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
     target_session_id: SessionIdText
     missing_transcript: bool = False
+    replacement_ask_id: str | None = Field(default=None, min_length=1, max_length=255)
     start_line: str | None = None
 
 
@@ -63,6 +65,16 @@ def _reviewed_target(*, session: Session, owner: str, subject: str, body: Contin
     target = preview.agent if subject == body.target_session_id else preview.coordinator
     if preview.revision != body.revision or target is None or target.session_id != body.target_session_id:
         raise ResumeError("resume_changed")
+    if body.replacement_ask_id is not None:
+        from cowork.factory.coordinator_lifecycle import reviewing_replacement
+
+        if (body.missing_transcript or subject != target.session_id or target.flow_agent != "coordinator"
+                or target.harness not in HOSTED_HARNESSES or target.state != "stopped" or target.note is None
+                or body.start_line is None or not body.start_line.strip()
+                or not reviewing_replacement(session=session, owner=owner, project_id=target.project_id,
+                                             session_id=subject, ask_id=body.replacement_ask_id)):
+            raise ResumeError("resume_changed")
+        return target, body.start_line
     missing = body.missing_transcript and target.session_id == subject and target.harness == "claude_code"
     if (target.harness not in HOSTED_HARNESSES
             or (missing and (target.conversation_empty or not target.harness_session_id))
@@ -86,6 +98,11 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
     target, line = _reviewed_target(session=session, owner=owner, subject=session_id, body=body)
     if target.harness == "claude_code" and claude_command_line(start_line=line):
         raise HTTPException(status_code=422, detail="invalid_start_line")
+    if body.replacement_ask_id and replacement_is_pending(
+        session=session, owner=owner, project_id=target.project_id, predecessor=target.session_id,
+        ask_id=body.replacement_ask_id,
+    ):
+        raise _changed()
     previous = session.exec(select(AskRow).where(
         AskRow.launch_session_id == target.session_id, AskRow.user_id == owner, AskRow.project_id == target.project_id,
     )).first()
@@ -117,9 +134,12 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
         effort=pick.effort, ultracode=pick.ultracode, work_item_id=target.work_item_id,
         work_kind=item.work_kind if item else None, repositories=item.repositories if item else [],
         branch=item.branch if item else None, working_folder=folder.cwd, part_label=part, start_line=line,
+        replaces=target.session_id if body.replacement_ask_id else None,
     )
     # Both entry points and a lost response recover the same opening for this predecessor.
     opening_key = f"factory/resume-note/{owner}/{target.session_id}/{body.revision}"
+    if body.replacement_ask_id:
+        opening_key += "/replacement/" + body.replacement_ask_id
     if body.start_line is not None:
         opening_key += "/" + hashlib.sha256(body.start_line.encode()).hexdigest()
     ask_id = str(uuid5(NAMESPACE_URL, opening_key))
@@ -189,10 +209,24 @@ router = APIRouter(route_class=LaunchRoute, dependencies=[Depends(require(Window
 @router.post(factory_route(SESSION_RESUME_CONTINUATION_PATH))
 def start_from_note(*, session_id: SessionIdText, db_uri: RegistrationStore, owner: Annotated[str, Depends(start_owner)],
                     body: ContinuationRequest) -> ContinuationOpening:
-    try:
+    def open_reviewed() -> ContinuationOpening:
         with write_transaction(db_uri=db_uri) as session:
-            result = _open(session=session, db_uri=db_uri, owner=owner, session_id=session_id, body=body)
-    except WorkItemNotFound:
+            return _open(session=session, db_uri=db_uri, owner=owner, session_id=session_id, body=body)
+
+    try:
+        try:
+            result = open_reviewed()
+        except AbandonedReplacement as abandoned:
+            # fail_launch owns cancellation of the exact launcher ID, including its skill snapshot. A spawn
+            # that registered since the check wins; the retry never ends a confirmed or different process.
+            from cowork.factory.launches import LaunchNotFound, fail_launch
+
+            try:
+                fail_launch(db_uri=db_uri, session_id=abandoned.session_id, ask_id=abandoned.ask_id, reason="spawn_failed")
+            except LaunchNotFound:
+                raise _changed() from None
+            result = open_reviewed()
+    except (AbandonedReplacement, WorkItemNotFound):
         raise _changed() from None
     except ResumeError as exc:
         raise HTTPException(status_code=404 if str(exc) == "session_not_found" else 409, detail=str(exc)) from None

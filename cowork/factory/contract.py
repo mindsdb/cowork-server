@@ -301,6 +301,8 @@ FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
 #: the start card, and GET reads whether one runs. Mirrored in cowork
 #: src/shared/factory-contract.ts.
 FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
+REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
+FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex

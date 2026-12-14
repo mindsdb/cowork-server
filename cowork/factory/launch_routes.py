@@ -33,6 +33,7 @@ from cowork.factory.contract import (
     HOSTED_TAB_VISIBILITY_PATH,
     HOSTED_TABS_RESTORABLE_PATH,
     NEWEST_LAUNCH_SEQ_HEADER,
+    REPLACED_SESSION_HEADER,
     REPAIR_MCP_SHIM_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
@@ -196,7 +197,7 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
                    launch_seq: LaunchSequence = None) -> Response:
     """Record the spawned tab against the session's open launch."""
     try:
-        record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq)
+        replaced = record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq)
     except LaunchEnded:
         # A subclass of HostedTabNotFound, so it is caught first.
         raise HTTPException(status_code=404, detail="launch_ended") from None
@@ -204,7 +205,7 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
         raise HTTPException(status_code=404, detail="launch_not_found") from None
     except SessionIdMissing:
         raise HTTPException(status_code=422, detail="harness_session_id_required") from None
-    return Response(status_code=204)
+    return Response(status_code=204, headers={REPLACED_SESSION_HEADER: replaced} if replaced else None)
 
 
 @router.post(factory_route(HOSTED_TAB_EXIT_PATH), status_code=204)

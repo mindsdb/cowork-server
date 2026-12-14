@@ -35,6 +35,7 @@ def test_the_mirrored_values():
     assert contract.SESSION_CLOSE_KEEP_PATH == "/api/v1/factory/sessions/{session_id}/close-request/keep"
     assert contract.FACTORY_NOTIFIER_CURSOR_PATH == "/api/v1/factory/notifier/cursor"
     assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
+    assert contract.REPLACED_SESSION_HEADER == "X-Factory-Replaced-Session"
     assert contract.LAUNCH_SEQ_HEADER == "X-Cowork-Launch-Seq"
     assert contract.SESSION_RECORDS_PATH == "/api/v1/factory/sessions/{session_id}/records"
     assert contract.FACTORY_RECORDS_PATH == "/api/v1/factory/records"
@@ -861,12 +862,13 @@ def test_the_coordinator_values():
     # test_factory_version.py pins the current markers.
     assert "factory-api-110" in factory_api_markers()
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
+    assert contract.FACTORY_COORDINATOR_LIFECYCLE_PATH == "/api/v1/factory/coordinator/lifecycle"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
     assert get_args(StartedBy) == ("user", "flow_step", "proposal", "library_update")
     assert list(FactoryCoordinatorStartRequest.model_fields) == ["request_id", "project_id", "pick", "memory_level"]
     assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
-    assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "replies", "started"]
+    assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "lifecycle", "replies", "started"]
     assert list(FactoryCoordinatorSession.model_fields) == ["session_id", "name", "state", "launched_at"]
     assert list(FactoryCoordinatorReply.model_fields) == ["id", "sender", "subject", "body", "sent_at"]
     assert list(FactoryCoordinatorStart.model_fields) == [
@@ -935,8 +937,8 @@ def test_the_startable_agents():
     assert contract.FIRST_AGENTS == {"start_work", "pr_review", "review"}
     assert {first_agent(kind) for kind in get_args(WorkKind)} == contract.FIRST_AGENTS
     assert start_box._STARTABLE_AGENTS == contract.FIRST_AGENTS | {"coordinator"}
-    # A coordinator proposes any agent but itself.
-    assert set(get_args(start_box.ProposableAgent)) == set(get_args(FlowAgent)) - {"coordinator"}
+    # Coordinator proposals can name a project coordinator when the current one proposes its replacement.
+    assert start_box.AgentProposal.model_fields["flow_agent"].annotation == FlowAgent
 
 
 def test_the_effort_sets():

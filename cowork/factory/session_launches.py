@@ -12,6 +12,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
+from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
 from cowork.factory.library_listing import listed
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow, PageVersionRow
@@ -265,12 +266,20 @@ def _open_launches() -> SelectOfScalar[FactoryEventRow]:
     )).where(
         FactoryEventRow.source == "launcher",
         FactoryEventRow.kind == "session.launching",
-        _launch_is_active(),
+        _launch_is_active(), visible_coordinator(col(FactoryEventRow.session_id)),
     )
 
 
 def _active_launches(*, user_id: str, project_id: str) -> SelectOfScalar[FactoryEventRow]:
     return _open_launches().where(FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id)
+
+
+def active_project_launch(*, db_uri: str, user_id: str, project_id: str, session_id: str) -> FactoryEventRow | None:
+    """The published launch that can use tools in this user's project."""
+    with read_transaction(db_uri=db_uri) as session:
+        return session.exec(_active_launches(user_id=user_id, project_id=project_id).where(
+            FactoryEventRow.session_id == session_id,
+        )).one_or_none()
 
 
 def _named(name: str) -> ColumnElement[bool]:
@@ -296,14 +305,17 @@ def launch_name_held_in_transaction(
 def active_launch_named(*, db_uri: str, user_id: str, project_id: str, name: str) -> FactoryEventRow | None:
     """Match one open launch in the caller's project. A name may have been reused."""
     with read_transaction(db_uri=db_uri) as db:
-        rows = db.exec(_active_launches(user_id=user_id, project_id=project_id).where(_named(name)).limit(2)).all()
+        return active_launch_named_in_transaction(session=db, user_id=user_id, project_id=project_id, name=name)
+
+
+def active_launch_named_in_transaction(*, session: Session, user_id: str, project_id: str, name: str) -> FactoryEventRow | None:
+    rows = session.exec(_active_launches(user_id=user_id, project_id=project_id).where(_named(name)).limit(2)).all()
     return rows[0] if len(rows) == 1 else None
 
 
-def another_users_launch_named(*, db_uri: str, user_id: str, name: str) -> bool:
+def another_users_launch_named(*, session: Session, user_id: str, name: str) -> bool:
     """Whether an open launch of a user other than ``user_id`` goes by ``name``."""
-    with read_transaction(db_uri=db_uri) as db:
-        return db.exec(_open_launches().where(FactoryEventRow.user_id != user_id, _named(name)).limit(1)).first() is not None
+    return session.exec(_open_launches().where(FactoryEventRow.user_id != user_id, _named(name)).limit(1)).first() is not None
 
 
 def agent_names(*, session: Session, user_id: str, project_id: str, session_ids: Collection[str]) -> dict[str, str]:
@@ -334,11 +346,7 @@ def open_session_ids_in_transaction(*, session: Session, user_id: str, project_i
 def open_agents(*, db_uri: str, user_id: str, project_id: str) -> list[OpenAgent]:
     """The agents with an open launch in one user's Cowork project, in launch order."""
     with read_transaction(db_uri=db_uri) as db:
-        launches = db.exec(select(FactoryEventRow).where(
-            FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
-            FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
-            _launch_is_active(),
-        ).order_by(col(FactoryEventRow.seq))).all()
+        launches = db.exec(_active_launches(user_id=user_id, project_id=project_id).order_by(col(FactoryEventRow.seq))).all()
         session_ids = [launch.session_id for launch in launches if launch.session_id is not None]
         names = agent_names(session=db, user_id=user_id, project_id=project_id, session_ids=session_ids)
         states = {

@@ -215,6 +215,39 @@ def _cancel_anton_turn(*, session_id: str) -> None:
     cancel.add_done_callback(log_failure)
 
 
+def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[str] | None = None) -> tuple[SessionRow, list[str]]:
+    """End the current session in the caller's write; release the returned broker waits after commit."""
+    released = []
+    stored = _stored_row(db=db, session_id=session_id)
+    row = SessionRow.model_validate(stored.projection)
+    if row.state != "done":
+        asks = _open_asks(db=db, stored=stored, row=row)
+        if ask_ids is not None and set(ask_ids) != {ask.ask_id for ask in _withdrawn_by_end(asks)}:
+            raise CloseCheckChanged(session_id)
+        for request in _close_requests(asks):
+            settle_in_transaction(session=db, row=request, decision="end_agent", source="launcher", answered_in="inbox")
+        event = SessionEnded(
+            user_id=stored.user_id, project_id=stored.project_id, session_id=session_id,
+            work_item_id=row.work_item_id, harness=row.harness, source="launcher",
+            data=ReasonData(reason=END_AGENT_REASON),
+        )
+        append_in_transaction(session=db, event=event)
+        released = withdraw_for_session_event(session=db, event=event)
+        # The ended agent's row closes now, so no restart brings it back.
+        # Its pid stays for the exit that desktop main's stop reports.
+        tab = db.get(FactoryHostedTab, session_id)
+        if tab is not None and tab.closed_at is None:
+            tab.closed_at = datetime.now(UTC)
+            db.add(tab)
+        claim = db.exec(select(AskRow).where(
+            AskRow.launch_session_id == session_id, col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
+        )).first()
+        if claim is not None:
+            db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
+            reopen_launch_ask(session=db, row=claim, reason=END_AGENT_REASON)
+    return row, released
+
+
 def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = None) -> None:
     """End the agent for the user, in one write: answer its ``session_close``
     request, store ``session.ended`` with reason ``end_agent``, and withdraw
@@ -228,35 +261,8 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     only stops a Codex · MindsHub agent's engine session, or an Anton agent's
     running turn, again.
     """
-    released: list[str] = []
     with write_transaction(db_uri=db_uri) as db:
-        stored = _stored_row(db=db, session_id=session_id)
-        row = SessionRow.model_validate(stored.projection)
-        if row.state != "done":
-            asks = _open_asks(db=db, stored=stored, row=row)
-            if ask_ids is not None and set(ask_ids) != {ask.ask_id for ask in _withdrawn_by_end(asks)}:
-                raise CloseCheckChanged(session_id)
-            for request in _close_requests(asks):
-                settle_in_transaction(session=db, row=request, decision="end_agent", source="launcher", answered_in="inbox")
-            event = SessionEnded(
-                user_id=stored.user_id, project_id=stored.project_id, session_id=session_id,
-                work_item_id=row.work_item_id, harness=row.harness, source="launcher",
-                data=ReasonData(reason=END_AGENT_REASON),
-            )
-            append_in_transaction(session=db, event=event)
-            released = withdraw_for_session_event(session=db, event=event)
-            # The ended agent's row closes now, so no restart brings it back.
-            # Its pid stays for the exit that desktop main's stop reports.
-            tab = db.get(FactoryHostedTab, session_id)
-            if tab is not None and tab.closed_at is None:
-                tab.closed_at = datetime.now(UTC)
-                db.add(tab)
-            claim = db.exec(select(AskRow).where(
-                AskRow.launch_session_id == session_id, col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
-            )).first()
-            if claim is not None:
-                db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
-                reopen_launch_ask(session=db, row=claim, reason=END_AGENT_REASON)
+        row, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)

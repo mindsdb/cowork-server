@@ -50,11 +50,13 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
+    "coordinator_replace", "coordinator_restart",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
 #: or cancels in the Inbox (``cowork.factory.session_end``).
-NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
+NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
+                                    "coordinator_replace", "coordinator_restart"})
 MemorySlot = Literal["profile", "rules", "lessons"]
 MemoryScope = Literal["global", "project"]
 
@@ -97,6 +99,8 @@ class ProposedPart(BaseModel):
 
 
 class Proposal(BaseModel):
+    #: The predecessor's immutable session ID on a coordinator replacement.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None

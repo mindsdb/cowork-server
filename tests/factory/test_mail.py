@@ -18,7 +18,7 @@ from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import MailMessage
+from cowork.factory.models import AskRow, MailMessage
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import end, launch, rpc
 
@@ -209,6 +209,67 @@ async def test_a_reply_goes_back_to_the_sender_on_the_same_thread(mailroom):
     error, refused = await mailroom.call("start-13", "mail_reply", id=read["messages"][0]["id"], body="late")
     assert error and refused["error"] == "unknown_session"
     assert set(refused["names"]) == {"start-13", "start-15"}
+
+
+async def test_successive_replacements_keep_delivering_to_the_current_coordinator(mailroom):
+    first = mailroom.start("coord-auth", session_id="coord-first", flow_agent="coordinator", work_item_id=None)
+    _, original = await mailroom.send("coord-auth", "start-12", "Which check is waiting?")
+    predecessor = first
+    for successor_id in ("coord-second", "coord-third"):
+        current = mailroom.start("coord-auth", session_id=successor_id, flow_agent="coordinator", work_item_id=None)
+        with write_transaction(db_uri=current.scope.db_uri) as session:
+            session.add(AskRow(
+                ask_id=f"continue-{successor_id}", user_id=current.scope.user_id, project_id=current.scope.project_id,
+                kind="next_agent", state="answered", source="sidecar", summary="Continue coordinating",
+                note_continuation={"replacement_ask_id": f"replace-{predecessor.session_id}",
+                                   "target_session_id": predecessor.session_id},
+                launch_session_id=successor_id, opened_at=START, answered_at=START,
+                questions=[], parts=[], secret=False, messages_unchecked=False, rules=[], changes=[], files=[],
+                answerable_in=["inbox"],
+            ))
+        # While the successor is reserved it cannot act, and same-name sends still reach the incumbent.
+        assert await mailroom.call("coord-auth", "mail_send", to="user", subject="early", body="early") == (True, "unknown_session")
+        _, pending = await mailroom.send("start-12", "coord-auth", "Before the switch to " + successor_id)
+        assert mailroom.row(pending["id"]).to_session == predecessor.session_id
+        _, who = await mailroom.call("start-12", "mail_who")
+        assert sum(agent["name"] == "coord-auth" for agent in who["agents"]) == 1
+
+        end(predecessor.scope, predecessor.session_id)
+        with write_transaction(db_uri=current.scope.db_uri) as session:
+            claim = session.get(AskRow, f"continue-{successor_id}")
+            claim.go_used_at = START
+            session.add(claim)
+            mail.write_replaced_notice(session=session, owner=current.scope.user_id, project_id=current.scope.project_id,
+                                       session_id=successor_id, predecessor_id=predecessor.session_id,
+                                       predecessor_name="coord-auth")
+        predecessor = current
+
+    # Reading the quiet notice through either tool consumes it once.
+    _, listed = await mailroom.call("coord-auth", "session_list")
+    [notice] = listed["notices"]
+    assert (notice["kind"], notice["subject"]) == ("notice", "replaced")
+    assert "coord-auth" in notice["body"] and "coord-second" in notice["body"]
+    assert await mailroom.call("coord-auth", "mail_read") == (False, {"messages": []})
+
+    _, reply = await mailroom.call("start-12", "mail_reply", id=original["id"], body="The lint check.")
+    _, by_id = await mailroom.send("start-13", first.session_id, "To the original coordinator ID")
+    _, by_name = await mailroom.send("start-15", "coord-auth", "To the project coordinator")
+    _, read = await mailroom.call("coord-auth", "mail_read")
+    assert {row["id"] for row in read["messages"]} == {reply["id"], by_id["id"], by_name["id"]}
+    assert mailroom.row(reply["id"]).in_reply_to == original["id"]
+
+    mailroom.start("other-user", user_id="elsewhere")
+    for sender in ("start-14", "other-user"):
+        error, refused = await mailroom.send(sender, first.session_id, "Cross-scope send")
+        assert error and refused["error"] == "unknown_session"
+    assert await mailroom.call("coord-auth", "mail_read") == (False, {"messages": []})
+
+    # A later, unrelated first coordinator with the same name must never inherit an old reply.
+    end(current.scope, current.session_id)
+    mailroom.start("coord-auth", session_id="unrelated", flow_agent="coordinator", work_item_id=None)
+    error, refused = await mailroom.call("start-12", "mail_reply", id=original["id"], body="Late reply")
+    assert error and refused["error"] == "unknown_session"
+    assert await mailroom.call("coord-auth", "mail_read") == (False, {"messages": []})
 
 
 async def test_mail_who_lists_the_agents_of_the_callers_project(mailroom):

@@ -52,6 +52,10 @@ Factory Review includes teammates’ open GitHub review threads in its findings 
 
 The desktop window previews a stopped agent’s latest resume note with `GET /api/v1/factory/sessions/{session_id}/resume` and confirms it with `POST /api/v1/factory/sessions/{session_id}/resume/confirm`. Confirmation binds the displayed note version and session state. The sidecar records a resumed intervention when it receives evidence of the submitted turn. Starting a new agent from a reviewed note keeps the predecessor’s attempt number and records its session ID in `continues`.
 
+## Project coordinators
+
+Each user has one coordinator per Factory project. The sidecar offers a replacement every four hours from the first session start, on compaction, or when a second Start encounters the running coordinator. The window can cancel the offer or ask the coordinator to write its resume note. Starting the successor from the reviewed note preserves the attempt and redirects mail, including replies to the old coordinator. Restart resumes the stopped coordinator on its existing conversation.
+
 ## Factory work item outcomes
 
 The Factory desktop can close, drop, or reopen a work item. With no PR, Close records an accepted outcome and a finish time on the work item and its session records. Drop records an abandoned outcome. Undo restores the previous state and leaves a stopped agent stopped. An open or draft PR keeps the outcome open.

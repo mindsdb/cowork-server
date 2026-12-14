@@ -375,7 +375,7 @@ def _open_asks(
         for row, name in session.exec(
             _asks_with_agent_name().where(
                 AskRow.state == "open",
-                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change")), AskRow.user_id == owner),
+                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change", "coordinator_replace", "coordinator_restart")), AskRow.user_id == owner),
             ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]

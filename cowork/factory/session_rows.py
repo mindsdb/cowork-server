@@ -9,6 +9,7 @@ from sqlalchemy import ColumnElement, ScalarSelect
 from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
+from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
@@ -221,7 +222,9 @@ def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> li
 
 def read_session_rows(*, session: Session) -> list[SessionRow]:
     """Read the agents at the caller's snapshot cursor, including ended agents."""
-    rows = session.exec(select(FactorySessionRow).order_by(FactorySessionRow.session_id))
+    rows = session.exec(select(FactorySessionRow).where(
+        visible_coordinator(col(FactorySessionRow.session_id)),
+    ).order_by(FactorySessionRow.session_id))
     return _public_rows(session=session, stored=rows)
 
 
@@ -229,6 +232,7 @@ def read_project_sessions_in_transaction(*, session: Session, user_id: str, proj
     """Every agent the user launched in the project, ended agents included, oldest launch first."""
     rows = session.exec(select(FactorySessionRow).where(
         FactorySessionRow.user_id == user_id, FactorySessionRow.project_id == project_id,
+        visible_coordinator(col(FactorySessionRow.session_id)),
     ))
     projections = [SessionProjection.model_validate(row.projection) for row in rows]
     return sorted(projections, key=lambda row: (row.launched_at, row.session_id))

@@ -146,6 +146,8 @@ class SessionLaunchingData(EventData):
     redo_of: str | None = None
     #: The session this one continues from its resume card.
     continues: str | None = None
+    #: The previous coordinator's immutable session ID on a user-approved replacement launch.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
     #: (``cowork``) or left it out because the user already exports telemetry
     #: (``user_exporter``). The choice only, never a variable's value or an

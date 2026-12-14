@@ -50,7 +50,7 @@ def _launch(*, db: Session, session_id: str, expected_seq: int | None) -> Factor
     return launch
 
 
-def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, expected_seq: int | None = None) -> None:
+def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, expected_seq: int | None = None) -> str | None:
     """Register a spawn once. A delayed PUT cannot reset an exited process or a hidden terminal.
 
     Only the session's first registration, which creates its row, leaves the
@@ -77,6 +77,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     """
     tab_fields = spawned.model_dump(exclude={"cowork_tools"})
     published_start = False
+    released: list[str] = []
     with write_transaction(db_uri=db_uri) as db:
         launch = _launch(db=db, session_id=session_id, expected_seq=expected_seq)
         if launch.harness == "claude_code" and (
@@ -96,6 +97,17 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                           and expected_seq is None and receipt.pid != spawned.pid)
         if receipt is not None and receipt.pid is not None and receipt.pid != spawned.pid and not legacy_restore:
             return
+        replaced = None
+        if launch.data.get("replaces"):
+            from cowork.factory.coordinator_successors import ReplacementChanged, confirm_replacement_spawn
+
+            try:
+                replaced, released = confirm_replacement_spawn(
+                    session=db, launch=launch, agent_spawned=not spawned.trust_step and receipt is None,
+                )
+            except ReplacementChanged:
+                raise LaunchEnded(session_id) from None
+            published_start = True
         go = db.exec(select(AskRow).where(
             AskRow.launch_session_id == session_id, col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
         )).first()
@@ -139,7 +151,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
             # An explicit restore after quit gets a new process. Day-one registrations and
             # retries, including a delayed duplicate after exit, never reopen a closed row.
             if row.closed_at is not None or row.pid is not None:
-                return
+                return replaced
             if receipt is not None and not legacy_restore:
                 return
             # An open row from a build before exit receipts has no PID after quit.
@@ -215,10 +227,13 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                     published_start = append_in_transaction(session=db, event=start).stored or published_start
         elif hook_state is not None and hook_state.launch_seq == launch.seq and hook_state.harness_session_id is not None:
             row.harness_session_id = hook_state.harness_session_id
+    if released:
+        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
     if published_start:
         notifier_for(db_uri=db_uri).publish()
     elif launch.harness == "codex_tab" and initial_registration:
         notifier_for(db_uri=db_uri).publish_deadline()
+    return replaced
 
 
 def _reached_harness(*, db: Session, launch: FactoryEventRow) -> bool:
@@ -385,6 +400,16 @@ def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected
                 branch_worktrees.release_in_transaction(session=db, session_id=session_id, owner=launch.user_id)
         finish_managed_hook_gap(session=db, session_id=session_id, until=receipt.at)
         released = _project_exit(db=db, launch=launch, receipt=receipt)
+        if launch.data.get("replaces") and row is None:
+            from cowork.factory.coordinator_successors import pending_replacement
+            from cowork.factory.ask_broker import reopen_launch_ask
+
+            claim = db.exec(pending_replacement(owner=launch.user_id, project_id=launch.project_id).where(
+                AskRow.launch_session_id == session_id,
+            )).first()
+            if claim is not None:
+                db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
+                reopen_launch_ask(session=db, row=claim, reason="spawn_failed")
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
