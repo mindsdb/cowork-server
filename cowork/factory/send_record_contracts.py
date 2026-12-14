@@ -33,7 +33,8 @@ SendRecordWriteState = Literal["queued", "written", "tab_gone", "removed"]
 #: the sidecar moves a ``written`` record to after its typing. ``read`` is a
 #: record whose text a prompt of the writer's held, and ``answered`` one
 #: whose reading turn answered: Chat's reply, or for the coordinator's panel
-#: a message to the user or a work item change card. ``needs_attention``
+#: a message to the user (``mail_send`` to ``user``), since nothing on this
+#: branch makes a work item change card yet. ``needs_attention``
 #: stalled, with a ``SendRecordAttentionReason``, and ``finished_unanswered``
 #: is a record whose reading turn ended with a Stop and no answer. A record
 #: keeps its text from ``queued`` until it is ``answered`` or ``resolved``, so
