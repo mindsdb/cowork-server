@@ -22,6 +22,7 @@ from cowork.factory.library_update import update_page_of
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_launch_in_transaction
+from cowork.factory.sign_off_line import LINE_HARNESSES
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
 )
@@ -133,7 +134,8 @@ def _redo_predecessor(*, session: Session, item: WorkItem, role: FlowAgent) -> s
 def _check_subject(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem) -> None:
     if row.state != "open" or row.sent_at is not None:
         raise AskError(status_code=409, body={"reason": "ask_closed"})
-    if item.state != "in_progress" or item.work_kind is None:
+    # Only Start work runs on a work item with no kind: it picks the kind, and runs again or goes back with none.
+    if item.state != "in_progress" or (item.work_kind is None and handoff.flow_agent != "start_work"):
         raise AskError(status_code=409, body={"reason": "not_open"})
     if (not row.session_id or handoff.flow_agent != item.flow_step
             or row.session_id != handoffs.current_flow_session(session=session, item=item)):
@@ -318,6 +320,11 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # Only Send back carries a note. The answered sign-off keeps it beside the decision. A new value, since
         # SQLAlchemy does not see a change made inside a JSON column's value.
         row.handoff = handoff.model_copy(update={"note": choice.note}).model_dump(mode="json")
+    if (handoff.kind == "sign_off" and choice.decision == "sign_off" and next_agent is None
+            and row.harness in LINE_HARNESSES):
+        # The agent's own work goes on after this sign-off, such as Review's Ask for reviews or PR review's Post, and
+        # Cowork has a sender of its line (cowork.factory.sign_off_line).
+        row.handoff = handoff.model_copy(update={"continue_line": True}).model_dump(mode="json")
     settle_in_transaction(session=session, row=row, decision=choice.decision, source="window", answered_in="inbox")
     if handoff.kind == "ended" and choice.decision == "start":
         handoffs.open_manual_gate_in_transaction(

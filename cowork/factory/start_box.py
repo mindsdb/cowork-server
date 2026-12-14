@@ -98,7 +98,8 @@ class FactoryStartRequest(BaseModel):
     request_id: UUID
     project_id: UUID
     text: str
-    work_kind: WorkKind
+    #: None starts the work item with no kind of work, and its Start work picks one at its sign-off.
+    work_kind: WorkKind | None
     pick: FactoryStartPick
     memory_level: MemoryLevel | None
     # Omit the absent field so retries from older windows still hash to the stored digest.
@@ -265,7 +266,7 @@ def _source(*, url: str) -> SourceLink | None:
     return None
 
 
-def _draft(*, text: str, kind: WorkKind, pr: PrFixTarget | None = None) -> WorkItemCreate:
+def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -> WorkItemCreate:
     sources = {}
     kept_lines = []
     removed_link = False
@@ -404,7 +405,7 @@ def _record_click(
         # The Start box's line names its first agent's skills for the harness the box showed, and the box never
         # lets the user edit it, so a click on another harness records the line for that harness.
         item = _proposal_item(session=session, row=row)
-        if item is not None and item.work_kind is not None:
+        if item is not None:
             start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
     try:
         return record_go_in_transaction(
@@ -505,6 +506,7 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
         row = first_start_row(session=session, owner=owner, work_item_id=work_item_id)
         if row is None or row.state not in ("open", "answered") or row.proposal is None:
             raise AskError(status_code=404, body={"detail": "first_start_not_found"})
+        proposal = Proposal.model_validate(row.proposal)
         if row.state == "open":
             state = "open"
             fields = row.proposal
@@ -516,7 +518,7 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
         return FactoryFirstStart(
             work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
             original_opening=is_original_opening(session=session, row=row),
-            work_kind=row.proposal["work_kind"], flow_agent=fields["flow_agent"],
+            work_kind=proposal.work_kind, flow_agent=fields["flow_agent"],
             state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=row.launch_session_id,
             launch_failure_reason=row.launch_failure_reason,
         )
@@ -670,12 +672,13 @@ def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: st
         else:
             query = query.where(AskRow.ask_id == ask_id)
         row = session.exec(query.order_by(col(AskRow.go_recorded_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
-        if row is None or row.go_pick is None or not row.proposal or not row.proposal.get("work_kind") or row.go_start_line is None:
+        if row is None or row.go_pick is None or not row.proposal or row.go_start_line is None:
             raise AskError(status_code=404, body={"detail": "launch_opening_not_found"})
+        proposal = Proposal.model_validate(row.proposal)
         return FactoryLaunchOpening(
             work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
             original_opening=row.start_request_digest is not None and is_original_opening(session=session, row=row),
-            work_kind=row.proposal["work_kind"], flow_agent=row.go_pick["flow_agent"],
+            work_kind=proposal.work_kind, flow_agent=row.go_pick["flow_agent"],
             state="used" if row.go_used_at is not None else "approved", pick=displayed_pick(row.go_pick),
             opening=row.start_opening, session_id=row.launch_session_id, start_line=row.go_start_line,
         )

@@ -50,7 +50,9 @@ def kind_of_work_rows(project_id: UUID | None = None) -> list[KindOfWorkPick]:
 
 
 @router.get(FACTORY_START_PREFILL_PATH.removeprefix("/api/v1/factory"))
-def start_prefill(work_kind: WorkKind, project_id: UUID | None = None, harness: StartHarness | None = None) -> StartPrefill:
+def start_prefill(
+    work_kind: WorkKind | None = None, project_id: UUID | None = None, harness: StartHarness | None = None,
+) -> StartPrefill:
     with read_transaction(db_uri=get_app_settings().database.uri) as session:
         try:
             return resolve_start_prefill(session=session, owner=_owner(), project_id=str(project_id) if project_id else None,

@@ -172,6 +172,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/release", ("POST",)): (
         "move a queued Library tray send to typing, so its notes go into the writer's terminal as the person's input"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/retry", ("POST",)): (
+        "type a stalled Library tray send's notes into the page writer's terminal again as the person's own input"
+    ),
     ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
         "rewrite the person's words in a queued Library tray send's notes before they are typed"
     ),
@@ -182,6 +185,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/send-records/{record_id}/taken", ("POST",)): (
         "mark the person's returned text from Chat or the coordinator's panel taken back into a box, which drops "
         "the only stored copy of the words"
+    ),
+    ("/api/v1/factory/send-records/{record_id}/resolve", ("POST",)): (
+        "close the person's stalled text from Chat or the coordinator's panel, which drops the only stored copy of "
+        "the words its Retry would type again"
     ),
     ("/api/v1/factory/queued-sends", ("GET",)): (
         "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel, "

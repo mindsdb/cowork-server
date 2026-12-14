@@ -246,9 +246,11 @@ def test_a_release_reads_only_the_writers_own_idle_screen(*, factory_home, libra
 
 
 @pytest.mark.parametrize("gone", ["exited", "relaunched-elsewhere"])
-def test_a_release_once_the_writers_terminal_is_gone_returns_the_send_for_good(
+def test_a_release_once_the_writers_terminal_is_gone_moves_the_send_to_needs_attention(
     *, factory_home, library_api, page, writer, gone,
 ):
+    """The notes stay with the send, out of the tray, until the user's Retry,
+    Resolve or Back to tray."""
     held = _queued(factory_home=factory_home, library_api=library_api, page_id=page)
     send_id = held["send_id"]
     if gone == "exited":
@@ -259,13 +261,15 @@ def test_a_release_once_the_writers_terminal_is_gone_returns_the_send_for_good(
         launch(db_uri=factory_home.db_uri, project="beta")
     answer = release(client=library_api, send_id=send_id).json()
     assert {key: answer[key] for key in ("delivered", "reason", "writer_state", "parts")} == {
-        "delivered": "held", "reason": "tab_gone", "writer_state": None, "parts": [],
+        "delivered": "held", "reason": "writer_ended", "writer_state": None, "parts": [],
     }
-    assert len(tray_notes(client=library_api, page_id=page)) == 1
+    assert tray_notes(client=library_api, page_id=page) == []
     stored = _stored(factory_home=factory_home, send_id=send_id)
-    assert (stored.state, stored.reason) == ("returned", "tab_gone")
-    assert sends(client=library_api, page_id=page) == []
-    assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "returned", "tab_gone", "window")
+    assert (stored.state, stored.reason, stored.check_due_at) == ("needs_attention", "writer_ended", None)
+    assert [(row["send_id"], row["state"]) for row in sends(client=library_api, page_id=page)] == [
+        (send_id, "needs_attention"),
+    ]
+    assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "needs_attention", "writer_ended", "window")
     again = release(client=library_api, send_id=send_id)
     assert (again.status_code, again.json()["detail"]) == (409, "send_not_queued")
 
@@ -399,11 +403,13 @@ def test_a_queued_report_on_a_send_a_prompt_already_holds_is_recorded_and_queues
     assert _stored(factory_home=factory_home, send_id=answer["send_id"]).delivery_result == "queued"
 
 
-def test_a_tab_gone_report_returns_a_queued_send_for_good(*, factory_home, library_api, page, writer):
+def test_a_tab_gone_report_moves_a_queued_send_to_needs_attention(*, factory_home, library_api, page, writer):
     send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
     gone = _report(client=library_api, send_id=send_id, body={"result": "tab_gone"})
-    assert (gone.json()["state"], gone.json()["reason"], gone.json()["closed"]) == ("returned", "tab_gone", True)
-    assert len(tray_notes(client=library_api, page_id=page)) == 1
+    assert (gone.json()["state"], gone.json()["reason"], gone.json()["closed"]) == (
+        "needs_attention", "writer_ended", False,
+    )
+    assert tray_notes(client=library_api, page_id=page) == []
 
 
 @pytest.mark.parametrize("reason", ["removed_by_user", "restarted", "switched_accounts"])
@@ -492,8 +498,8 @@ def test_the_notes_edit_rebuilds_a_queued_sends_message_and_the_tray_keeps_the_n
         page_row = session.get(LibraryPageRow, page)
         notes = {row.note_id: row for row in session.exec(select(LibraryTrayNoteRow)).all()}
     rebuilt = tray._message(send_id=send_id, page=page_row, notes=[
-        TrayMessageNote(anchor=Anchor.model_validate(notes[note["note_id"]].anchor), note=words, line=3)
-        for note, words in ((first, "Only on Mondays after the update?"), (second, None))
+        TrayMessageNote(anchor=Anchor.model_validate(notes[note["note_id"]].anchor), note=words, line=3, number=number)
+        for number, (note, words) in enumerate(((first, "Only on Mondays after the update?"), (second, None)), start=1)
     ])
     assert stored.spans == [span.model_dump() for span in rebuilt.spans]
     assert stored.parts == [part.model_dump() for part in rebuilt.parts]
@@ -502,7 +508,9 @@ def test_the_notes_edit_rebuilds_a_queued_sends_message_and_the_tray_keeps_the_n
     assert typed == ["Only on Mondays after the update?"]
     assert [span["origin"] for span in stored.spans] == ["tray_fence", "typed", "tray_fence"]
 
-    _report(client=library_api, send_id=send_id, body={"result": "tab_gone"})
+    # The typing fails, so its notes come back to the tray.
+    returned = _report(client=library_api, send_id=send_id, body={"result": "queued", "reason": "not_delivered"})
+    assert (returned.status_code, returned.json()["state"]) == (200, "returned"), returned.text
     assert _tray_words(client=library_api, page_id=page) == ["Only on Mondays after the update?", None]
 
 
@@ -566,11 +574,12 @@ def _stop_tab(*, factory_home) -> None:
 
 @pytest.mark.parametrize("send_state", ["queued", "sending"])
 @pytest.mark.parametrize("writer_at_quit", ["idle", "in_a_turn", "stopped"])
-def test_every_quit_returns_each_unwritten_send_with_restarted(
+def test_every_quit_moves_a_queued_send_to_needs_attention_and_returns_an_unwritten_one_with_restarted(
     *, factory_home, library_api, page, writer_at_quit, send_state,
 ):
-    """A queued send, and one a release moved to ``sending`` when the quit
-    came before desktop main reported its typing, both come back at once."""
+    """A queued send's writer ends with the quit, so it needs attention. One a
+    release moved to ``sending`` when the quit came before desktop main
+    reported its typing comes back at once."""
     seq = ready_writer(db_uri=factory_home.db_uri)
     if writer_at_quit == "in_a_turn":
         capability = hook_capability(db_uri=factory_home.db_uri, seq=seq)
@@ -585,6 +594,13 @@ def test_every_quit_returns_each_unwritten_send_with_restarted(
         _stop_tab(factory_home=factory_home)
     record_exit(db_uri=factory_home.db_uri, session_id=WRITER, exited=HostedTabExit(quitting=True, pid=4242))
     stored = _stored(factory_home=factory_home, send_id=held["send_id"])
+    if send_state == "queued":
+        assert (stored.state, stored.reason) == ("needs_attention", "writer_ended")
+        assert tray_notes(client=library_api, page_id=page) == []
+        assert tray_events(db_uri=factory_home.db_uri)[-1] == (
+            held["send_id"], "needs_attention", "writer_ended", "sidecar",
+        )
+        return
     assert (stored.state, stored.reason) == ("returned", "restarted")
     assert len(tray_notes(client=library_api, page_id=page)) == 1
     assert sends(client=library_api, page_id=page) == []
@@ -721,19 +737,19 @@ def test_a_release_after_an_exit_resume_can_continue_keeps_the_send_for_the_resu
     assert (later["delivered"], later["reason"]) == ("queued", "stopped")
 
 
-def test_a_release_after_an_exit_before_any_hook_returns_the_send_for_good(*, factory_home, library_api, page):
+def test_a_release_after_an_exit_before_any_hook_moves_the_send_to_needs_attention(*, factory_home, library_api, page):
     """The writer's row is Failed with Open terminal, not Resume, so the send
-    comes back rather than wait for a Resume nobody offers."""
+    needs attention rather than wait for a Resume nobody offers."""
     spawn(db_uri=factory_home.db_uri, expected_seq=launch(db_uri=factory_home.db_uri))
     send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="starting")["send_id"]
     exit_before_any_hook(db_uri=factory_home.db_uri)
     answer = release(client=library_api, send_id=send_id).json()
-    assert (answer["delivered"], answer["reason"]) == ("held", "tab_gone")
+    assert (answer["delivered"], answer["reason"]) == ("held", "writer_ended")
     stored = _stored(factory_home=factory_home, send_id=send_id)
-    assert (stored.state, stored.reason) == ("returned", "tab_gone")
+    assert (stored.state, stored.reason) == ("needs_attention", "writer_ended")
 
 
-def test_a_release_after_end_agent_returns_the_send_for_good(*, factory_home, library_api, page, writer):
+def test_a_release_after_end_agent_moves_the_send_to_needs_attention(*, factory_home, library_api, page, writer):
     send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
     exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=1)
     append_event(db_uri=factory_home.db_uri, event=events.SessionEnded(
@@ -741,7 +757,8 @@ def test_a_release_after_end_agent_returns_the_send_for_good(*, factory_home, li
         source="launcher", data=events.ReasonData(reason=events.END_AGENT_REASON),
     ))
     answer = release(client=library_api, send_id=send_id).json()
-    assert (answer["delivered"], answer["reason"]) == ("held", "tab_gone")
+    assert (answer["delivered"], answer["reason"]) == ("held", "writer_ended")
+    assert _stored(factory_home=factory_home, send_id=send_id).state == "needs_attention"
 
 
 def _projection(*, factory_home) -> SessionProjection:
