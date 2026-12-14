@@ -68,9 +68,32 @@ def displayable_command(value: object) -> str | None:
     # The text redactor handles labelled assignments. A separate shell argument
     # has no label of its own, so omit the entire grant before making a rule.
     try:
-        arguments = shlex.split(command)
+        shlex.split(command)
     except ValueError:
         return None
+    return displayable_tool_command(command)
+
+
+def displayable_tool_command(value: object) -> str | None:
+    """A command a tool ran, as tool history may keep it, or None when it may carry a credential.
+
+    Unlike a grant, it needs no separate arguments. Text ``shlex`` can't
+    split, such as a heredoc with an apostrophe in a comment, gets the same
+    checks with its whole text as one argument. That text, and each argument
+    that holds white space, such as the script of ``bash -c``, is a script a
+    shell reads again, so each is checked again without its quotes and
+    backslashes. A quoted ``"curl"``, an escaped ``c\\url`` or a split
+    ``my"sql"`` then still reaches its check.
+    """
+    command = _text(value)
+    if command is None:
+        return None
+    try:
+        arguments = shlex.split(command)
+        scripts = [argument for argument in arguments if any(character.isspace() for character in argument)]
+    except ValueError:
+        arguments = scripts = [command]
+    arguments = [*arguments, *(re.sub(r"[\"'\\]", "", script) for script in scripts)]
     # An argument may itself be a shell command, for example the body of sh -c.
     if any(_CREDENTIAL_OPTION.search(arg) for arg in arguments):
         return None

@@ -33,7 +33,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
     trust_step_in_place,
 )
-from cowork.factory.starter_skills import approval_instruction, skills_instruction
+from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
 )
@@ -279,7 +279,8 @@ def _start_line_head(*, item: WorkItem, next_agent: FlowAgent, harness: Harness,
         head += PICK_KIND_INSTRUCTION
     if update_page_id:
         head += f" Then {update_page_instruction(update_page_id)}"
-    return head + approval_instruction(next_agent, harness=harness)
+    return (head + review_facts_instruction(next_agent, harness=harness)
+            + approval_instruction(next_agent, harness=harness))
 
 
 def start_line_for_harness(

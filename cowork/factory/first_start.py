@@ -15,7 +15,7 @@ from cowork.factory.go_records import GoPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryEventRow
-from cowork.factory.starter_skills import approval_instruction, skills_instruction
+from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
     FLOW_AGENT_LABELS, PR_FIX, FlowAgent, WorkItem, WorkKind, short_work_item_id,
 )
@@ -144,7 +144,7 @@ def _first_start_line(*, item: WorkItem, agent: FirstAgent, harness: StartHarnes
     short_id = short_work_item_id(work_item_id=item.id)
     pick_kind = PICK_KIND_INSTRUCTION if item.work_kind is None else ""
     return (f"{FIRST_AGENT_LABELS[agent]} on work item {short_id}{kind_words(item.work_kind)}. {read}. Then {then}"
-            f"{pick_kind}{approval_instruction(agent, harness=harness)}")
+            f"{pick_kind}{review_facts_instruction(agent, harness=harness)}{approval_instruction(agent, harness=harness)}")
 
 
 def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: str | None = None) -> Proposal:

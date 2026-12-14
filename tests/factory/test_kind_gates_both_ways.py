@@ -252,6 +252,11 @@ GROUPS: list[ExpectedChange] = [
                for cell in _go("first_start", [(None, None)], harness)],
     ),
     ExpectedChange(
+        reason="Start line only, from factory-m0: on a Codex tab, which PR review's skill doesn't reach, PR review's "
+               "start line adds the sentence that reads the repository's facts after the provisional findings.",
+        cells=_go("first_start", [("pr_review", None)], "codex_tab"),
+    ),
+    ExpectedChange(
         reason="New allow: the whole flow with no kind: Start work picks the kind at its sign-off, after a send back "
                "or a run again too, and the kind's next agent's card opens.",
         cells=[*_go("flow", [(None, "general"), (None, "small_fix")]), *_go("flow_send_back", [(None, "small_fix")]),
