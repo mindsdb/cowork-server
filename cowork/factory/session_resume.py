@@ -23,7 +23,8 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import has_recorded_conversation_in_transaction, latest_conversation_empty_in_transaction
 from cowork.factory.session_launches import (
-    active_agent_launch_in_transaction, ended_by_user_in_transaction, last_launch_state_in_transaction,
+    active_agent_launch_in_transaction, continued_predecessors, ended_by_user_in_transaction, last_launch_state_in_transaction,
+    uncancelled_launch,
 )
 from cowork.factory.session_state import AgentHarness, SessionProjection, SessionState
 from cowork.factory.tray_contracts import TrayPrompt
@@ -247,11 +248,7 @@ def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended
         raise ResumeError("not_resumable")
     if row.trust_step or row.engine_thread_deleted or row.blocking_asks:
         raise ResumeError("not_resumable")
-    if row.state == "done" and session.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.user_id == owner, FactoryEventRow.project_id == row.project_id,
-        FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
-        col(FactoryEventRow.data)["continues"].as_string() == row.session_id, _uncancelled_launch(),
-    ).limit(1)).first() is not None:
+    if row.state == "done" and continued_predecessors(session=session, candidates=[(owner, row.project_id, row.session_id)]):
         raise ResumeError("not_resumable")
     if row.state != "done" and branch_worktrees.approved_writer(
         session=session, session_id=row.session_id, flow_agent=row.flow_agent,
@@ -276,12 +273,6 @@ def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended
                         conversation_empty=empty)
 
 
-def _uncancelled_launch():
-    return ~select(FactoryLaunchCancellation.session_id).where(
-        FactoryLaunchCancellation.session_id == FactoryEventRow.session_id,
-    ).exists()
-
-
 def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> SessionProjection | None:
     if row.flow_agent == "coordinator":
         return None
@@ -293,7 +284,7 @@ def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> Ses
         current = session.exec(select(FactoryEventRow).where(
             FactoryEventRow.user_id == owner, FactoryEventRow.project_id == row.project_id,
             FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
-            col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator", _uncancelled_launch(),
+            col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator", uncancelled_launch(),
         ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if current is None or current.session_id is None:
         return None

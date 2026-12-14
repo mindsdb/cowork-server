@@ -27,6 +27,13 @@ async def open_note(client, subject, target, revision, missing=False, headers=ST
     })
 
 
+async def public_status(client, session_id):
+    response = await client.get("/api/v1/factory/state", headers=DESKTOP)
+    assert response.status_code == 200, response.text
+    row = next(row for row in response.json()["sessions"] if row["session_id"] == session_id)
+    return row["state"], row["line_code"], row["action_code"]
+
+
 async def test_missing_transcript_uses_reviewed_note_once_and_preserves_lineage(store):
     async with _client() as client:
         old = await launched(client=client, store=store)
@@ -66,6 +73,14 @@ async def test_missing_transcript_uses_reviewed_note_once_and_preserves_lineage(
         with read_transaction(db_uri=store.db_uri) as session:
             assert session.get(FactorySessionRow, old.session_id).projection["line_code"] == "transcript_missing"
             assert session.get(FactorySessionRow, fresh).projection["resume_after_seq"] == 0
+        assert await public_status(client, old.session_id) == ("done", "done", None)
+        assert (await preview(client=client, session_id=old.session_id, params={"missing_transcript": "true"})).status_code == 409
+
+        # A go may fail before its process starts. The historical row must offer another attempt.
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=fresh), headers=DESKTOP, json={"reason": "spawn_failed"})
+        assert failed.status_code == 204, failed.text
+        assert await public_status(client, old.session_id) == ("done", "transcript_missing", "resume")
+        assert (await preview(client=client, session_id=old.session_id, params={"missing_transcript": "true"})).status_code == 200
 
 
 async def test_note_changed_after_opening_holds_the_go_and_preserves_the_stopped_agent(store):
