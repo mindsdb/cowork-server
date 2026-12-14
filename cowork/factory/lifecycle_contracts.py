@@ -8,6 +8,8 @@ from cowork.factory.work_item_contracts import WorkItem
 
 
 Action = Literal["done", "drop", "reopen"]
+#: The stop a Close dialog offers a running launch. ``graceful`` is Stop: the agent writes its note, then stops.
+StopCapability = Literal["graceful"]
 
 
 class PendingCheck(BaseModel):
@@ -50,7 +52,7 @@ class OpenAsk(BaseModel):
 
 
 class RunningAgent(BaseModel):
-    stop_capability: Literal["graceful", "now"] | None
+    stop_capability: StopCapability | None
     launch_seq: int | None
     work_item_id: str
     session_id: str

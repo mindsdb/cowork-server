@@ -209,6 +209,17 @@ async def test_handshake_and_typed_tool(caller):
     assert malformed.json()["error"]["code"] == -32700
 
 
+async def test_the_session_server_never_offers_the_hooks_permission_tool(caller):
+    """Only ``cowork-mcp hooks`` serves ``permission_request``, at its own route: a session's ``/mcp`` neither
+    lists nor calls it, for a Codex tab either."""
+    scope, token, client = caller
+    for agent in (token, agent_token(scope, "codex-tab", harness="codex_tab", launch_mode=None)):
+        tools = {tool["name"] for tool in (await rpc(client, agent, "tools/list"))["result"]["tools"]}
+        assert "ask_user" in tools and "permission_request" not in tools
+        refused = await rpc(client, agent, "tools/call", name="permission_request", arguments={})
+        assert refused["error"] == {"code": -32602, "message": "Unknown tool"}
+
+
 async def test_client_requesting_the_batch_revision_is_offered_a_supported_version(caller):
     _, token, client = caller
     hello = (await rpc(client, token, "initialize", protocolVersion="2025-03-26"))["result"]
@@ -516,7 +527,7 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     second = await library_call(client, writer, "library_write", **report, base_version=1)
     assert second == {**first, "version": 2}
     missing_base = await library_call(client, writer, "library_write", **report)
-    assert missing_base == {"error": "base_version_required", "head_version": 2}
+    assert missing_base == {"error": "base_version_required", "head_version": 2, "page_id": page_id}
     head_report = {**report, "markdown": report["markdown"] + "\r\n## Risks"}
     raced = await library_call(client, writer, "library_write", **head_report, page_id=page_id, base_version=1)
     assert raced == {**first, "version": 3, "concurrent_with": 2}
@@ -1090,7 +1101,7 @@ async def test_an_update_keeps_the_pages_base_version_rules(caller, factory_home
     page_id = await written_page(client, writer)
     updater = started_token(scope, "updater", started_by="library_update", update_page_id=page_id)
     missing = await library_call(client, updater, "library_write", **CLOCK_TEST, markdown="update\n", page_id=page_id)
-    assert missing == {"error": "base_version_required", "head_version": 1}
+    assert missing == {"error": "base_version_required", "head_version": 1, "page_id": page_id}
     for base_version in (0, 2):
         out_of_range = await library_call(
             client, updater, "library_write", **CLOCK_TEST, markdown="update\n", page_id=page_id, base_version=base_version,
@@ -1459,8 +1470,8 @@ async def test_session_list_keeps_every_open_agent_and_the_newest_ended_ones(cal
         reads.append(arguments["session_ids"])
         return latest_findings(**arguments)
 
-    latest_findings = session_rows.latest_findings_page_ids_in_transaction
-    monkeypatch.setattr(session_rows, "latest_findings_page_ids_in_transaction", counted)
+    latest_findings = session_rows.latest_page_ids_in_transaction
+    monkeypatch.setattr(session_rows, "latest_page_ids_in_transaction", counted)
 
     listed = (await call(client, token, "session_list"))["sessions"]
 

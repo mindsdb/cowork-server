@@ -49,7 +49,8 @@ def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced
         assert store.rows(sql=settled) == [("opus", None, "not_proxied")]
 
         downgrade()
-        assert store.rows(sql=version) == [("f17cfa212d09",)]
+        # The Inbox read state's join, f8aac905e9d7, sits beside the proxy's revisions and stays.
+        assert store.rows(sql=version) == [("f17cfa212d09",), ("f8aac905e9d7",)]
         assert store.rows(sql=settled) == [("opus", None, None)]
         assert store.rows(sql="""SELECT json_extract(data, '$.price_source'), json_extract(data, '$.unpriced_reason')
                                    FROM factory_events WHERE kind='usage.request' AND session_id='hosted'""") == [
