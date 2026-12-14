@@ -14,10 +14,11 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import proposal_of
+from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, read_card
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
 from cowork.factory.models import AskRow
-from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
+from cowork.factory.session_launches import agent_names
 from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionState
 from cowork.factory.work_item_contracts import FlowAgent
@@ -87,6 +88,7 @@ class FactoryCoordinator(BaseModel):
     project_id: str
     name: str
     coordinator: FactoryCoordinatorSession | None
+    lifecycle: LifecycleCard | None = None
     #: Oldest first: the newest ``PANEL_LIST_LIMIT`` of them, from this coordinator and any earlier one.
     replies: list[FactoryCoordinatorReply]
     #: Oldest first: the newest ``PANEL_LIST_LIMIT`` agents started from this project's coordinator proposals,
@@ -166,7 +168,9 @@ def coordinator_start_line(*, label: str) -> str:
         "When an agent should start on a work item, propose it with session_propose, and the user decides "
         "whether to start it. Start nothing yourself. You keep the project's State, Log and Context pages: read "
         "them with library_read as project:state, project:log and project:context. Add one Log entry with "
-        "library_write and kind log for each close, drop, reopen or hand-off, and never write the README."
+        "library_write and kind log for each close, drop, reopen or hand-off, and check work_item_list's done and "
+        "dropped work items against the Log. Keep Context's Repositories section equal to work_item_list's "
+        "project.repositories, and never write the README."
     )
 
 
@@ -186,9 +190,7 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         project = coordinator_project(session=session, project_id=project_id)
         replies = _replies(session=session, owner=owner, project=project)
         started = _started(session=session, owner=owner, project=project)
-        launch = active_agent_launch_in_transaction(
-            session=session, user_id=owner, project_id=project.project_id, flow_agent="coordinator",
-        )
+        launch = current_launch(session=session, owner=owner, project_id=project.project_id)
         if launch is None or launch.session_id is None:
             return FactoryCoordinator(
                 project_id=project.project_id, name=project.name, coordinator=None, replies=replies, started=started,
@@ -196,6 +198,7 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         row = read_session_row_in_transaction(
             session=session, user_id=owner, project_id=project.project_id, session_id=launch.session_id,
         )
+        card = read_card(session=session, owner=owner, project_id=project.project_id, session_id=launch.session_id)
     # The go check refuses a session ID that launched before, and its launch
     # event writes the agent's row in the same write, so the row is there.
     # Should a store lack it, the panel answers from the launch alone.
@@ -206,5 +209,5 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         launched_at=launch.at,
     )
     return FactoryCoordinator(
-        project_id=project.project_id, name=project.name, coordinator=running, replies=replies, started=started,
+        project_id=project.project_id, name=project.name, coordinator=running, lifecycle=card, replies=replies, started=started,
     )

@@ -22,13 +22,12 @@ from cowork.factory.lifecycle_contracts import (
     Action, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
 )
 from cowork.factory.lifecycle_wake import cleanup_wake
-from cowork.factory.mail import write_notice_in_transaction
+from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
 from cowork.factory.models import (
     AskRow, FactoryBranchWorktree, FactoryLifecycleOperation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import coordinator_notice_session_id_in_transaction
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
@@ -198,23 +197,13 @@ _NOTICE_OUTCOMES: dict[Action, str] = {"done": "closed: Done", "drop": "closed: 
 
 
 def _notify_coordinators(*, session: Session, items: Sequence[WorkItem], action: Action) -> None:
-    """Tell each project's coordinator (``coordinator_notice_session_id_in_transaction``), in the caller's write,
-    that its ``items`` closed or reopened, looking each project's coordinator up once. The notice names only the
-    work item's ids and the outcome, never its title. A project with no coordinator to tell gets nothing."""
+    """Tell the project's coordinator (``notify_coordinator_in_transaction``), in the caller's write, that each of
+    ``items`` closed or reopened. The notice names only the work item's ids and the outcome, never its title."""
     outcome = _NOTICE_OUTCOMES[action]
-    coordinators: dict[tuple[str, str], str | None] = {}
     for item in items:
-        project = (item.owner_user_id, item.project_id)
-        if project not in coordinators:
-            coordinators[project] = coordinator_notice_session_id_in_transaction(
-                session=session, user_id=item.owner_user_id, project_id=item.project_id,
-            )
-        to_session = coordinators[project]
-        if to_session is None:
-            continue
         short_id = short_work_item_id(work_item_id=item.id)
-        write_notice_in_transaction(
-            session=session, user_id=item.owner_user_id, project_id=item.project_id, to_session=to_session,
+        notify_coordinator_in_transaction(
+            session=session, user_id=item.owner_user_id, project_id=item.project_id,
             subject=f"Work item {short_id} {outcome}", body=f"Work item {short_id} ({item.id}) {outcome}.",
         )
 

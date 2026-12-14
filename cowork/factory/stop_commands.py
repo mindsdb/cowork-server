@@ -21,7 +21,7 @@ from cowork.factory.events import (
     StopUpdated,
     StopUpdatedData,
 )
-from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.models import AskRow, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
@@ -168,6 +168,12 @@ def _claimable(row: SessionProjection, at: datetime) -> bool:
 def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_only: bool) -> StopBatch:
     query = select(FactorySessionRow.session_id).where(FactorySessionRow.user_id == owner, _PHASE.in_(_PENDING))
     pending = session.exec(query.limit(1)).first() is not None
+    if not pending:
+        # A Replace clicked during launch waits for the first prompt, then uses this same ready poll.
+        pending = session.exec(select(AskRow.ask_id).where(
+            AskRow.user_id == owner, AskRow.kind == "coordinator_replace", AskRow.state == "open",
+            AskRow.decision == "replace_on_start",
+        ).limit(1)).first() is not None
     watches = []
     if ready_only:
         issued = select(FactorySessionRow).where(
@@ -208,7 +214,8 @@ def _append(session: Session, record: FactorySessionRow, data: StopRequestedData
 
 
 def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequest | None, ready_only: bool,
-               at: datetime, how: StopHow = "now", closed_item: FactoryWorkItemRow | None = None) -> tuple[StopCommand | None, bool]:
+               at: datetime, how: StopHow = "now", closed_item: FactoryWorkItemRow | None = None,
+               defer_command: bool = False) -> tuple[StopCommand | None, bool]:
     row = SessionProjection.model_validate(record.projection)
     attempt = row.stop_attempt
     force = request is not None and request.force
@@ -250,14 +257,21 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         if closed_item and attempt and attempt.id == attempt_id:
             work_item_cleanup_stops.bind_attempt(closed_item, record, attempt_id)
         changed = True
-    if attempt is None or (not force and attempt.phase != "ready"):
+    if defer_command or attempt is None or (not force and attempt.phase != "ready"):
         return None, changed
     if not force and not _claimable(row, at):
         # A receipt that typed none of the wrap-up sent it back to ready a moment ago.
         return None, changed
     # A records delete leaves idle a row whose agent may still run the turn it was in
     # (``SessionProjection.deleted_turn_index``), so that agent gets its key, as a Working one does.
-    if row.state in {"idle", "waiting_outside"} and row.deleted_turn_index is None:
+    # A replacement must get a fresh note even if the old coordinator was idle.
+    writing_replacement = (row.flow_agent == "coordinator" and attempt.how == "wrap_up" and
+                           session.exec(select(AskRow.ask_id).where(
+                               AskRow.user_id == record.user_id, AskRow.project_id == record.project_id,
+                               AskRow.session_id == record.session_id, AskRow.kind == "coordinator_replace",
+                               AskRow.state == "open", col(AskRow.sent_at).is_not(None),
+                           ).limit(1)).first() is not None)
+    if row.state in {"idle", "waiting_outside"} and row.deleted_turn_index is None and not writing_replacement:
         # An idle agent stops with nothing typed, and keeps the note it wrote last.
         _append(session, record, StoppedData(attempt_id=attempt.id, how=attempt.how), deferred=attempt.deferred, at=at)
         return None, True

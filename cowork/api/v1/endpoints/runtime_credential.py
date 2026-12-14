@@ -75,6 +75,7 @@ def _send_due_build_turns() -> None:
     push's response, and a failure here leaves the push as it was."""
     from cowork.dev_setup import local_factory_store
     from cowork.factory.engine_plan_go import send_due_build_turns
+    from cowork.factory.sign_off_line import send_due_sign_off_lines
 
     db_uri = local_factory_store()
     if db_uri is None:
@@ -83,6 +84,12 @@ def _send_due_build_turns() -> None:
         send_due_build_turns(db_uri=db_uri)
     except Exception as error:  # noqa: BLE001 - the next push runs the sweep again.
         logger.warning("Could not send the build turns due at a MindsHub credential push",
+                       extra={"error_type": type(error).__name__})
+    # A Codex engine agent's Sign off line that waited for the key goes now too (send_due_sign_off_lines).
+    try:
+        send_due_sign_off_lines(db_uri=db_uri)
+    except Exception as error:  # noqa: BLE001 - the next push runs the sweep again.
+        logger.warning("Could not send the sign-off lines due at a MindsHub credential push",
                        extra={"error_type": type(error).__name__})
 
 

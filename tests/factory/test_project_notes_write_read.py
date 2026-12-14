@@ -255,15 +255,16 @@ async def test_each_log_write_puts_one_entry_on_top_with_the_sidecars_day(zone, 
         before = today()
         first = await library_call(mcp, coord.token, "library_write", kind="log", title="Log",
                                    markdown="  3f9a1c2e closed: Done.\n\n")
-        # A Log entry needs no base version, and an older one still lands on the head.
+        # A Log entry needs no base version, and an older one still lands on the head. Its line breaks fold to one
+        # space, so the entry stays one line and can't start a heading of its own.
         second = await library_call(mcp, coord.token, "library_write", kind="log", title="Log",
-                                    markdown="build-3f9a1c2e handed off Build: next Review", base_version=1)
+                                    markdown="build-3f9a1c2e handed off\n\n# Build:\t next Review", base_version=1)
         after = today()
         assert first == {"page_id": log["page_id"], "version": 2, "concurrent_with": None}
         assert second == {"page_id": log["page_id"], "version": 3, "concurrent_with": None}
         read = await library_call(mcp, coord.token, "library_read", address="project:log")
         assert undated(read["markdown"], days={before, after}) == (
-            "# Log\n\n**DAY** · build-3f9a1c2e handed off Build: next Review\n\n**DAY** · 3f9a1c2e closed: Done.\n\n"
+            "# Log\n\n**DAY** · build-3f9a1c2e handed off # Build: next Review\n\n**DAY** · 3f9a1c2e closed: Done.\n\n"
         )
         for empty in ("", "  \n\t "):
             assert await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown=empty) == (

@@ -993,7 +993,8 @@ def _write_project_page(
     ``LIBRARY_MAX_BODY_BYTES`` refuses with ``page_file_too_large``, since the
     Log only grows and the user moves older entries out of it.
     """
-    entry = markdown.strip() if kind == "log" else None
+    # A Log entry is one line: each run of whitespace, line breaks included, folds to one space.
+    entry = " ".join(markdown.split()) if kind == "log" else None
     with write_transaction(db_uri=db_uri) as session:
         # Who writes comes first, so any other session gets not_your_page whatever it sent.
         if not _is_current_coordinator(
@@ -1056,7 +1057,9 @@ def _write_project_page(
                 page_id=page.page_id, report_kind=page.kind, version=saved.version, actor_name=actor_name,
             ),
         ))
-        answer_sends_with_version(session=session, page=page, session_id=session_id, version=saved.version)
+        answer_sends_with_version(
+            session=session, page=page, session_id=session_id, version=saved.version, markdown=body,
+        )
         result = PageWriteResult(page_id=page.page_id, version=saved.version, concurrent_with=None)
     notifier_for(db_uri=db_uri).publish()
     if saved.moved:
@@ -1178,7 +1181,9 @@ def write_page(
                 concurrent_actor=concurrent_actor, actor_name=actor_name,
             ),
         ))
-        answer_sends_with_version(session=session, page=page, session_id=session_id, version=version)
+        answer_sends_with_version(
+            session=session, page=page, session_id=session_id, version=version, markdown=markdown,
+        )
         result = PageWriteResult(page_id=page.page_id, version=version, concurrent_with=concurrent_with)
     notifier_for(db_uri=db_uri).publish()
     if saved.moved:
