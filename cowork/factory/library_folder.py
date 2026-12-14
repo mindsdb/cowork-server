@@ -372,12 +372,44 @@ def walk_skips_folder(*, name: str) -> bool:
     return name.startswith(".") or name == _SKIPPED_FOLDER or path_key(path=name) == _WORKTREES_FOLDER_KEY
 
 
+class _FolderId(NamedTuple):
+    """A folder as its volume tells it apart: its device and inode numbers,
+    which ``os.path.samefile`` compares too."""
+
+    device: int
+    inode: int
+
+
+def _managed_folder_id() -> _FolderId | None:
+    """The operator's managed folder (``COWORK_MANAGED_DIR``) as its volume
+    tells it apart, or None when no managed folder is set or its path opens
+    no folder."""
+    managed = managed_folder()
+    if managed is None:
+        return None
+    try:
+        info = os.stat(managed.root)
+    except OSError:
+        return None
+    return _FolderId(device=info.st_dev, inode=info.st_ino) if stat.S_ISDIR(info.st_mode) else None
+
+
 class _Walker:
     """One walk of a Library folder, which follows no link and opens no file."""
 
-    def __init__(self, *, folder: Path) -> None:
+    def __init__(self, *, folder: Path, managed: _FolderId | None) -> None:
         self.folder = folder
+        #: The operator's managed folder, which the walk never enters wherever it meets it.
+        self.managed = managed
         self.found = FolderWalk()
+
+    def _is_managed(self, *, entry: os.DirEntry[str]) -> bool:
+        """Whether the folder ``entry`` names is the operator's managed folder
+        on disk, by any path."""
+        if self.managed is None:
+            return False
+        info = entry.stat(follow_symlinks=False)
+        return _FolderId(device=info.st_dev, inode=info.st_ino) == self.managed
 
     def walk(self, *, pinned: PinnedDir, parts: tuple[str, ...]) -> None:
         folders: list[str] = []
@@ -424,7 +456,8 @@ class _Walker:
             return True
         if entry.is_dir(follow_symlinks=False):
             # A file below this folder needs one part more.
-            if not walk_skips_folder(name=name) and len(parts) + 2 <= MAX_PATH_PARTS and _listable_name(name=name):
+            if (not walk_skips_folder(name=name) and not self._is_managed(entry=entry)
+                    and len(parts) + 2 <= MAX_PATH_PARTS and _listable_name(name=name)):
                 folders.append(name)
             return True
         if not name.lower().endswith(".md") or not entry.is_file(follow_symlinks=False):
@@ -453,9 +486,13 @@ def walk_library_folder(*, folder: Path) -> FolderWalk:
     (``_page_folder``), and skips every link and junction, file or folder,
     every name that starts with ``.``, each folder named exactly
     ``node_modules``, each folder named ``_cowork-factory`` in any case,
-    where Factory keeps worktrees (``walk_skips_folder``), every file
-    whose name doesn't end with ``.md`` in any case, and every path
-    ``folder_page_location`` refuses. It counts each
+    where Factory keeps worktrees (``walk_skips_folder``), the operator's
+    managed folder (``COWORK_MANAGED_DIR``) wherever it meets it, as its
+    volume tells it apart (``_managed_folder_id``), every file whose name
+    doesn't end with ``.md`` in any case, and every path
+    ``folder_page_location`` refuses. A Save refuses a folder that holds the
+    managed folder, and the walk keeps out one named there after the Save,
+    so the operator's rules and skills never list as pages. It counts each
     Markdown file it doesn't skip as a link or a hidden name, those under a
     name a page can't hold included, and stops once it has counted
     ``LIBRARY_FOLDER_FILE_LIMIT`` + 1 or visited more than
@@ -468,7 +505,7 @@ def walk_library_folder(*, folder: Path) -> FolderWalk:
     folder itself raises; a folder below it that can't be read is left out
     and counted.
     """
-    walker = _Walker(folder=folder)
+    walker = _Walker(folder=folder, managed=_managed_folder_id())
     try:
         with _page_folder(folder=_own_folder(folder=folder), create=False) as pinned:
             walker.walk(pinned=pinned, parts=())

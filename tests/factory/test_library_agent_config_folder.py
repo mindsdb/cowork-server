@@ -33,6 +33,7 @@ from cowork.factory.library_folder import list_library_folders_at_start
 from cowork.managed import ManagedFolder
 from tests.factory.test_library_folder import (  # noqa: F401  (folder_api is a fixture)
     POSIX_ONLY,
+    _look,
     _save,
     folder_api,
 )
@@ -234,6 +235,40 @@ def test_a_save_refuses_the_operators_managed_folder_and_lists_nothing(
         folder_api, db_uri=factory_home.db_uri, project_id=factory_work_item_project, picked=user / picked,
         refusal=AGENT_CONFIG_REFUSAL,
     )
+
+
+@pytest.mark.parametrize("named", [
+    pytest.param("notes/ops/managed", id="by-its-path"),
+    pytest.param("notes-link/ops/managed", id="through-a-link-to-the-saved-folder", marks=POSIX_ONLY),
+])
+def test_a_managed_folder_named_inside_a_saved_library_folder_never_lists(
+    folder_api, factory_home, factory_work_item_project, user, monkeypatch, named,
+):
+    """The Save refuses a folder that holds the operator's managed folder, but ``COWORK_MANAGED_DIR`` can name a
+    folder inside a saved Library folder later, as after a restart with a hand-edited ``.env``. Every walk of the
+    Library folder leaves the managed folder out wherever it is, as it leaves out a store's ``_cowork-factory``
+    folder, so the start's listing and Look for new files never list the operator's rules and skills as pages that
+    a page edit would rewrite. The person's own new file still lists."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _put(folder=user / "notes", path="plan.md", body=b"# Plan\n")
+    saved = _save(folder_api, project_id=project, folder=user / "notes")
+    assert (saved.status_code, saved.json()["listed"]) == (200, 1), saved.text
+    (user / "notes-link").symlink_to(user / "notes")
+    managed = ManagedFolder.at(user / "notes" / "ops" / "managed")
+    _put(folder=managed.skills_dir / "kickoff-ticket", path="SKILL.md", body=b"# Kickoff ticket\n")
+    _put(folder=managed.memory_dir, path="rules.md", body=b"# Rules\n")
+    _put(folder=user / "notes" / "ops", path="runbook.md", body=b"# Runbook\n")
+    monkeypatch.setenv("COWORK_MANAGED_DIR", str(user / named))
+    get_app_settings.cache_clear()
+
+    list_library_folders_at_start(db_uri=db_uri)
+    assert _listed(db_uri=db_uri, project_id=project) == {"plan.md", "ops/runbook.md"}
+    _put(folder=managed.memory_dir, path="later.md", body=b"# Later\n")
+    looked = _look(folder_api, project_id=project)
+
+    assert (looked.status_code, looked.json()["listed"]) == (200, 0), looked.text
+    assert _listed(db_uri=db_uri, project_id=project) == {"plan.md", "ops/runbook.md"}
+    assert (managed.memory_dir / "rules.md").read_bytes() == b"# Rules\n"
 
 
 def test_a_notes_folder_beside_the_managed_folder_saves(
