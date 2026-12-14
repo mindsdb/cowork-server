@@ -225,8 +225,8 @@ def edit_work_item(
 
 @router.get("/version", response_model=FactoryVersion)
 async def get_factory_version() -> FactoryVersion:
-    """The factory API version this server speaks, and its checkout's branch
-    and commit."""
+    """The factory API contract markers this server speaks with their digest,
+    and its checkout's branch and commit."""
     revision = await asyncio.to_thread(read_checkout_revision)
     return FactoryVersion(branch=revision.branch, commit=revision.commit)
 

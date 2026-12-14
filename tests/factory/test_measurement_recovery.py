@@ -29,7 +29,7 @@ def previous_measurement_schema(store):
             config.attributes["connection"] = db
             command.downgrade(config, "aa09f73c815b")
             yield db
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
 
