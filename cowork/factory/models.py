@@ -628,7 +628,8 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     prs: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     combined_from: list[str] = Field(sa_type=sa.JSON)
-    # The first start fixes only a user-picked kind. The coordinator can classify an unpicked one later.
+    # The first start fixes only a user-picked kind. Start work picks an unpicked one with its sign-off, and that
+    # pick stays open to the user's Change until the agent after Start work starts.
     work_kind_fixed: bool = False
     first_session_id: str | None = None
     first_launch_id: str | None = None

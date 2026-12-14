@@ -64,8 +64,12 @@ from tests.factory.test_launch_go import (  # noqa: F401 - store is the capture'
 HARNESSES: tuple[StartHarness, ...] = ("claude_code", "codex_tab", "codex_engine")
 #: The engine session's own developer instructions, which its runtime composes after the frame.
 ENGINE_INSTRUCTIONS = "Keep each commit to one change, and run the tests before it."
-#: A kind whose flow holds the agent, for each agent whose frame the store's work item, which has no kind, can't hold.
-_KINDS: dict[FlowAgent, WorkKind] = {"debug": "debug", "answer": "general", "pr_review": "pr_review"}
+#: The kind the store's work item, which has none, takes before each agent's go: one whose flow holds the agent. The
+#: frame of Start work on a work item with no kind has its own test (test_launch_frame.py).
+_KINDS: dict[FlowAgent, WorkKind] = {
+    "start_work": "feature", "build": "feature", "review": "feature", "debug": "debug", "answer": "general",
+    "pr_review": "pr_review",
+}
 #: The capture's settings: the fixture's path, and the commit the run is at.
 CAPTURE_PATH_VAR = "STANDARDS_BOTH_WAYS_CAPTURE"
 CAPTURE_COMMIT_VAR = "STANDARDS_BOTH_WAYS_COMMIT"

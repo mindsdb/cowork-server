@@ -624,7 +624,9 @@ STEP_DONE = Tool(
     description=(
         "Report progress with agent_step alone. For Your sign-off, send agent_step='sign_off' and summary, "
         "without next. Start work submits the full draft this way and ends its turn. Cowork saves it on the item "
-        "and opens the next prompt when the person signs off. Build and Debug also end their turn at sign-off "
+        "and opens the next prompt when the person signs off. On a work item with no kind of work, Start work also "
+        "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
+        "changes nothing. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
         "Only the user's Start can launch the proposed agent. "
