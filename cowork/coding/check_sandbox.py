@@ -25,7 +25,7 @@ from cowork.coding.workspace import WorkspaceError, _org_mode
 # These names cover process launch, paths, locale and Git author identity on
 # our supported platforms. Project-specific tools get overrides separately.
 _PLATFORM_ENVIRONMENT = {
-    "PATH", "PATHEXT", "HOME", "USER", "LOGNAME", "SHELL", "TMP", "TEMP", "TMPDIR",
+    "PATH", "PATHEXT", "HOME", "USER", "LOGNAME", "USERNAME", "SHELL", "TMP", "TEMP", "TMPDIR",
     "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
     "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
     "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_TIME", "TZ",

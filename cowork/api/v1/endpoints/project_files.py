@@ -87,6 +87,8 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
+from cowork.services.artifact_ownership import project_root_source
+from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
@@ -775,6 +777,38 @@ def _require_canonical_workspace(path: _ValidatedProjectPath, scoped: ScopedSess
         return  # not a conversation workspace: a shared project folder
     if workspace_conversation_id(parts[1]) is None:
         raise HTTPException(status_code=404, detail="File not found")
+
+
+_ARTIFACTS_ROOT_REFUSED = "Only an artifact's owner can change files in the artifacts folder"
+
+
+def _require_artifact_owner_for_mutation(
+    path: _ValidatedProjectPath, scoped: ScopedSession, project_name: str
+) -> None:
+    """In org mode, a path at or below `.anton/artifacts/<slug>` changes
+    only for that artifact's owner, as in the artifact routes. Every other
+    spelling or entry of the root is refused: nobody owns it, and a file
+    planted there could stand in for the root. A conversation's legacy root
+    is its creator's alone already (_require_workspace_path)."""
+    parts = path.parts
+    if not scoped.scope.org_mode or parts[0] == CONVERSATIONS_DIRNAME:
+        return
+    folded = tuple(part.casefold() for part in parts)
+    in_root = folded[:2] == _ARTIFACTS_SUBPATH or folded == _ARTIFACTS_SUBPATH[:1]
+    if not in_root:
+        return
+    if parts[:2] != _ARTIFACTS_SUBPATH or len(parts) < 3 or parts[2].startswith("."):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ARTIFACTS_ROOT_REFUSED)
+    # The owner is looked up by the folder's name on disk, never by the request's
+    # text, so an unknown name from a request writes nothing to the owner log.
+    try:
+        with _opened_selected_project_directory(project_name, scoped) as directory:
+            with _opened_existing_project_entry(directory, parts[:3]) as (_, slug):
+                pass
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN) from None
+    project = _project_for_name(project_name, scoped)
+    require_artifact_owner(scoped, project_root_source(project), slug)
 
 
 @contextmanager
@@ -1943,6 +1977,7 @@ def _write_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     body = req.content or ""
     encoded = body.encode("utf-8")
@@ -2373,6 +2408,7 @@ def _delete_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     instructions_context: _InstructionsDeleteContext | None = None
     if is_instructions_path:

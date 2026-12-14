@@ -70,8 +70,7 @@ logger = setup_logging()
 # Declared per route, not on the router: options_handler below has to be
 # genuinely open, and a route-level dependency is ADDED to its router's rather
 # than substituted for it — a router-level AuthenticatedInOrgMode would still
-# run on the preflight and 401 it, because TrustedHeaderMiddleware builds no
-# Principal for an OPTIONS request. Every route that carries
+# run on a bare OPTIONS that reaches this route and 401 it. Every route that carries
 # AuthenticatedInOrgMode below already fails closed on its own too
 # (_require_streaming_scope in this module raises MissingTenantScopeError ->
 # 401 exactly like ScopedSession, and POST / scopes its own sessions

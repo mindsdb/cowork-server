@@ -449,6 +449,7 @@ async def test_artifact_capabilities_reflect_current_role_and_execution(
         # permissions (ENG-4227; tests/test_artifact_quick_edit.py).
         "canQuickEdit": False,
         "quickEditDirect": False,
+        "canRename": can_edit,
     }
     assert original["canEdit"] is True
 
@@ -467,7 +468,7 @@ async def test_artifact_role_permissions_never_elevate_a_reviewer(monkeypatch):
         await artifact_workspace._current_capabilities(
             ORG, original
         )
-        == {**original, "canQuickEdit": False, "quickEditDirect": False}
+        == {**original, "canQuickEdit": False, "quickEditDirect": False, "canRename": False}
     )
     assert call == []
 
@@ -598,7 +599,7 @@ async def test_a_role_grant_does_not_override_narrow_artifact_operation_flags(
         await artifact_workspace._current_capabilities(
             ORG, narrow
         )
-        == {**narrow, "canQuickEdit": False, "quickEditDirect": False}
+        == {**narrow, "canQuickEdit": False, "quickEditDirect": False, "canRename": True}
     )
 
 

@@ -759,6 +759,23 @@ class OwnedLog:
 
 
 @pytest.fixture
+def duplicates(caplog):
+    """The duplicate artifact folders cowork.services.artifact_locations
+    logged, each as the name of the folder the id's location row names and
+    the name of the other folder holding the id."""
+    name = "cowork.services.artifact_locations"
+    caplog.set_level(logging.WARNING, logger=name)
+
+    def logged() -> list[tuple[str, ...]]:
+        return [
+            tuple(record.artifact_slugs) for record in caplog.records
+            if record.name == name and hasattr(record, "artifact_slugs")
+        ]
+
+    return logged
+
+
+@pytest.fixture
 def owned_logger(monkeypatch, caplog, tmp_path):
     """Route a logger through one production handler, then caplog.
 
@@ -943,3 +960,23 @@ def with_and_without_key_file(request, monkeypatch):
     yield request.param
     sealing_keys.cache_clear()
     get_fernet.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_link_title_sync(request):
+    """Turn-end tests don't reach the publisher for link titles; tests of the
+    sync itself opt out with the `link_title_sync` marker.
+
+    Uses its own MonkeyPatch: requesting the shared `monkeypatch` fixture here
+    would set it up before every other fixture and undo it last, after their
+    teardowns."""
+    if request.node.get_closest_marker("link_title_sync"):
+        yield
+        return
+
+    async def _noop(*_args, **_kwargs):
+        return None
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("cowork.services.artifact_rename.sync_turn_link_titles", _noop)
+        yield
