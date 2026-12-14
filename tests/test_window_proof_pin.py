@@ -199,6 +199,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/skills/{skill_id}/reset", ("POST",)): (
         "discard the person's version of a Factory skill and put the built-in back"
     ),
+    ("/api/v1/factory/sessions/{session_id}/resume", ("GET",)): "read the private resume notes of an agent and its coordinator",
+    ("/api/v1/factory/sessions/{session_id}/resume/confirm", ("POST",)): "edit those notes and authorize resuming work on the person's behalf",
+    ("/api/v1/factory/sessions/{session_id}/resume/signal", ("GET",)): "read the launch, conversation and turn the window is waiting for",
+    ("/api/v1/factory/sessions/{session_id}/resume/receipt", ("POST",)): "record a turn as a resume intervention by the person",
+    ("/api/v1/factory/sessions/{session_id}/resume/missing-transcript", ("POST",)): "end a Claude agent by reporting its transcript missing",
+    ("/api/v1/factory/sessions/{session_id}/resume/continuation", ("POST",)): "approve a new agent to continue work from the reviewed note",
     ("/api/v1/factory/sessions/{session_id}/close-request/keep", ("POST",)): (
         "refuse, on the person's behalf, an agent's request that the person end it"
     ),

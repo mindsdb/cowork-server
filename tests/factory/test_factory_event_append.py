@@ -315,6 +315,7 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.ConversationStarted(**SESSION, source="hook", data=ev.ConversationStartedData(
         opened_by="clear", previous_harness_session_id="h-0")),
     ev.SessionEnded(**SESSION, source="launcher", data=ev.ReasonData(reason="end_agent")),
+    ev.Resumed(**SESSION, data=ev.ResumedData(launch_seq=1, turn_seq=3, turn_index=0)),
     ev.TurnStarted(**SESSION, source="hook", data=ev.TurnStartedData(
         turn_index=1, opened_by="user", prompt="go", spans=[ev.PromptSpan(start=0, end=2, origin="typed")])),
     ev.TurnEnded(**SESSION, source="hook", data=ev.TurnEndedData(

@@ -130,7 +130,7 @@ def test_every_marker_file_is_named_by_the_pattern():
     """The folder holds markers, and each file's name is one, so the module's
     reader serves them all."""
     assert MARKERS
-    assert "factory-api-91" in MARKERS
+    assert "factory-api-110" in MARKERS
     assert "api-markers" in MARKERS
     for marker in MARKERS:
         assert re.fullmatch(FACTORY_API_MARKER_PATTERN, marker), marker
@@ -145,8 +145,8 @@ def test_the_mirrored_marker_bounds_hold_their_values():
 
 
 def test_the_digest_is_the_sha256_of_the_sorted_markers_in_any_order():
-    markers = ["factory-api-91", "api-markers", "b2"]
-    expected = hashlib.sha256("api-markers\nb2\nfactory-api-91".encode("utf-8")).hexdigest()[:12]
+    markers = ["factory-api-110", "api-markers", "b2"]
+    expected = hashlib.sha256("api-markers\nb2\nfactory-api-110".encode("utf-8")).hexdigest()[:12]
 
     assert factory_api_digest(markers=markers) == expected
     assert factory_api_digest(markers=reversed(markers)) == expected
