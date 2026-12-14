@@ -26,8 +26,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
-    trust_step_in_place,
+    active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.starter_skills import approval_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
@@ -196,7 +195,9 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
     return signed
 
 
-def _outstanding(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+def outstanding_handoff(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    """The subject's newest hand-off ask that holds its hand-off: an open one, or a go recorded and not used yet.
+    While one exists, no path opens another hand-off ask on the subject."""
     asks = _subject_asks(item=item, subject_session_id=subject_session_id)
     return session.exec(asks.where(
         (AskRow.state == "open") | ((AskRow.decision == "start") & col(AskRow.go_recorded_at).is_not(None)
@@ -331,10 +332,14 @@ def _open(
 def open_next_in_transaction(
     *, session: Session, item: WorkItem, subject_session_id: str, next_agent: FlowAgent | None,
     summary: str, redo_of: str | None = None, note: str | None = None, update_page_id: str | None = None,
+    source: EventSource = "sidecar",
 ) -> Ask:
+    """Open the subject's next-agent ask. ``source`` is ``window`` when the user's own call opens it, so the go
+    on it records ``started_by`` ``user`` (``launches._started_by``)."""
     return _open(
         session=session, item=item, subject_session_id=subject_session_id, kind="next" if next_agent else "final",
-        next_agent=next_agent, summary=summary, redo_of=redo_of, note=note, update_page_id=update_page_id,
+        next_agent=next_agent, summary=summary, source=source, redo_of=redo_of, note=note,
+        update_page_id=update_page_id,
     )
 
 
@@ -363,12 +368,16 @@ def open_manual_gate_in_transaction(*, session: Session, item: WorkItem, subject
     signed = None
     if request.kind == "next_agent":
         signed = _require_start_draft(session=session, item=item, subject_session_id=subject_session_id)
-    if _outstanding(session=session, item=item, subject_session_id=subject_session_id):
+    if outstanding_handoff(session=session, item=item, subject_session_id=subject_session_id):
         raise HandoffError("gate_open")
     if item.flow_step is None:
         raise HandoffError("not_open")
     if request.kind == "sign_off":
         _check_sign_off(item=item)
+        # A signed-off agent's work is accepted, so a second sign-off would only open another next-agent ask.
+        latest = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
+        if latest is not None and latest.state == "answered" and latest.decision == "sign_off":
+            raise HandoffError("signed_off")
         target = None
         kind = "sign_off"
     else:
@@ -517,7 +526,7 @@ def _plan_submission(
 def _submit(
     *, session: Session, item: WorkItem, session_id: str, scope: SessionScope, args: StepDoneInput,
 ) -> tuple[dict, Literal["event", "refresh"] | None]:
-    existing = _outstanding(session=session, item=item, subject_session_id=session_id)
+    existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
         raise HandoffError("invalid_argument")
     if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
@@ -700,7 +709,7 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
         return
     users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
     launch, tab = subject[0], session.get(FactoryHostedTab, event.session_id)
-    if not users_end and (owes_start_line(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)):
+    if not users_end and started_no_agent(launch=launch, tab=tab):
         # No agent ran in this launch: Codex's trust step sends no start line, a Start again that no process
         # registered on started nothing, and the trust step desktop main opened in place of a resume resumed
         # nothing. The user's Start again starts or resumes this agent, and an ended card's Run again would start

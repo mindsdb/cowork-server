@@ -202,6 +202,8 @@ class FactoryEventRow(FactoryModel, table=True):
         sa.Index("ix_factory_event_prompt_opener", "session_id", "prompt_id", "seq",
                  sqlite_where=sa.text("kind = 'turn.started' AND source = 'hook' AND prompt_id IS NOT NULL")),
         sa.Index("ix_factory_events_session_seq", "session_id", "seq"),
+        # A work item's history (``cowork.factory.work_item_events``).
+        sa.Index("ix_factory_events_work_item_seq", "user_id", "work_item_id", "seq"),
         sa.Index(
             "ix_factory_events_recent_asks", "received_at", "session_id",
             sqlite_where=sa.text("kind = 'ask.opened'"),
@@ -1278,6 +1280,8 @@ class LibraryTraySendRow(FactoryModel, table=True):
     __table_args__ = (
         sa.Index("ix_library_tray_sends_page", "page_id", "created_at"),
         sa.Index("ix_library_tray_sends_recipient", "session_id", "state"),
+        # A work item's sends across its pages (``tray.list_work_item_sends``).
+        sa.Index("ix_library_tray_sends_work_item", "owner_user_id", "work_item_id", "created_at"),
     )
 
     send_id: str = Field(primary_key=True)
@@ -1359,6 +1363,11 @@ class LibraryTraySendNoteRow(FactoryModel, table=True):
     position: int
     resolved_version: int
     line: int
+    #: The user's words this send carries for the note, None for a highlight.
+    #: The tray's row holds the note's current words, which a later send's
+    #: Edit of the same note changes while that send is ``queued``; this
+    #: keeps what this send carried.
+    note: str | None = None
 
 
 class FactorySendRecordRow(FactoryModel, table=True):

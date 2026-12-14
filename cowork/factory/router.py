@@ -53,6 +53,7 @@ from cowork.factory.project_extra_folders import (
     save_extra_folders,
 )
 from cowork.factory.lifecycle_routes import router as lifecycle_router
+from cowork.factory.next_agent_routes import router as next_agent_router
 from cowork.factory.prompt_origins import router as prompt_router
 from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
@@ -64,6 +65,7 @@ from cowork.factory.start_routes import router as start_router, start_owner
 from cowork.factory.token_routes import router as token_router
 from cowork.factory.tray_routes import router as tray_router
 from cowork.factory.work_item_contracts import WorkItem, WorkItemPatch
+from cowork.factory.work_item_event_routes import router as work_item_event_router
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
 from cowork.factory.work_items import RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item
 from cowork.factory.worktree_folder_routes import router as worktree_folder_router
@@ -92,6 +94,8 @@ router.include_router(branch_router)
 router.include_router(session_end_router)
 router.include_router(agent_view_router)
 router.include_router(records_delete_router)
+router.include_router(work_item_event_router)
+router.include_router(next_agent_router)
 
 def _db_uri() -> str:
     return get_app_settings().database.uri

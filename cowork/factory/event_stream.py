@@ -479,6 +479,19 @@ def parse_after(*, value: str) -> EventCursor | None:
     return parse_event_id(value=value)
 
 
+def frame_body(*, row: FactoryEventRow) -> dict[str, Any]:
+    """The JSON a stream frame carries for the owner's own ``row``, which
+    ``GET WORK_ITEM_EVENTS_PATH`` answers as an item too.
+
+    ``partial_fields`` comes with every work item event and with no other.
+    """
+    message = row.model_dump(mode="json", exclude={"partial_fields"})
+    if row.kind in ("work_item.created", "work_item.changed"):
+        # Earlier rows carry no record of what the preview omitted.
+        message["partial_fields"] = row.partial_fields if row.partial_fields is not None else list(row.data)
+    return message
+
+
 def sse_frame(*, row: FactoryEventRow, epoch: int, desktop_owner: str | None = None) -> str:
     """One Server-Sent Events frame for ``row``. The JSON is ASCII, so the
     frame encodes whatever text the event holds."""
@@ -489,10 +502,7 @@ def sse_frame(*, row: FactoryEventRow, epoch: int, desktop_owner: str | None = N
         # factory-event. Advance them without disclosing another owner's record.
         message = {"seq": row.seq, "kind": "stream.cursor", "project_id": "", "data": {}}
     else:
-        message = row.model_dump(mode="json", exclude={"partial_fields"})
-        if row.kind in ("work_item.created", "work_item.changed"):
-            # Earlier rows carry no record of what the preview omitted.
-            message["partial_fields"] = row.partial_fields if row.partial_fields is not None else list(row.data)
+        message = frame_body(row=row)
     payload = json.dumps(message)
     return f"id: {epoch}:{row.seq}\nevent: factory-event\ndata: {payload}\n\n"
 

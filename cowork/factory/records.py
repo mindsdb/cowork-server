@@ -127,7 +127,8 @@ class _SessionRecordFields(BaseModel):
 
 
 class StartBoxSessionRecord(_SessionRecordFields):
-    """An agent the user started from the Start box, or a coordinator from its start card."""
+    """An agent the user started from the Start box, a coordinator from its start card, or an agent from a
+    hand-off ask the window opened: the work item page's Start, or the ended card's Rerun or Start."""
 
     started_by: Literal["user"]
 
@@ -599,10 +600,13 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
     outcome, outcome_source, finished_at = "open", "none", None
     item = _joined_work_item(session=session, session_id=event.session_id, work_item_id=event.work_item_id)
     reserved = False
-    if item is None and event.work_item_id and event.source == "launcher" and data.started_by in ("flow_step", "library_update"):
+    if item is None and event.work_item_id and event.source == "launcher" and data.started_by in (
+        "flow_step", "library_update", "user",
+    ):
         # Hosted setup has reserved a hand-off's click, such as a run again of
-        # an update agent. Its process joins the item only after spawn, but its
-        # attempt already has the approved launch context.
+        # an update agent or a Start the user opened from the work item's
+        # page. Its process joins the item only after spawn, but its attempt
+        # already has the approved launch context.
         claim = session.exec(select(AskRow.ask_id).where(
             AskRow.launch_session_id == event.session_id, AskRow.work_item_id == event.work_item_id,
             AskRow.user_id == event.user_id, AskRow.project_id == event.project_id, AskRow.kind == "next_agent",
@@ -615,7 +619,8 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
             reserved = item is not None and (item.owner_user_id, item.project_id) == (event.user_id, event.project_id)
     if item is not None and (item.owner_user_id, item.project_id) == (event.user_id, event.project_id):
         work_kind = item.work_kind
-        flow_step = data.flow_agent if data.started_by == "flow_step" else item.flow_step
+        # A hosted hand-off advances the item only at spawn, so the item still names the agent before this one.
+        flow_step = data.flow_agent if data.started_by in ("flow_step", "user") else item.flow_step
         if item.sources:
             source_ref = source_ref_without_title(source=SourceLink.model_validate(item.sources[0])).model_dump()
         repo = session.exec(

@@ -1,8 +1,9 @@
 """The Library tray's routes, and the routes of the text sends desktop main
 queues beside the tray's sends.
 
-The window adds, lists and removes a page's notes, lists a page's sends, and
-resolves one or takes it back to the tray (Back to tray). Desktop main alone
+The window adds, lists and removes a page's notes, lists a page's sends or
+a work item's sends across its pages, and resolves one or takes it back to
+the tray (Back to tray). Desktop main alone
 makes a send, reports its delivery, releases a queued send and edits a
 queued send's notes, so those take the launch's app secret as well as the
 window's proof. It also writes each text send's record, marks the words of
@@ -75,6 +76,7 @@ from cowork.factory.tray import (
     edit_send_notes,
     list_notes,
     list_sends,
+    list_work_item_sends,
     record_delivery,
     release_send,
     resolve_send,
@@ -131,6 +133,7 @@ REFUSAL_STATUS: dict[TrayRefusal | TraySendRefusal, int] = {
     "page_check_failed": 409,
     "send_queued": 409,
     "send_not_queued": 409,
+    "work_item_not_found": 404,
     "invalid_argument": 422,
     "stale_passage": 422,
     "no_writer": 422,
@@ -246,11 +249,24 @@ def report_tray_delivery(
 
 
 @router.get(_route(path=FACTORY_TRAY_SENDS_PATH))
-def read_tray_sends(*, page_id: str, owner: Owner, open: bool = True) -> TraySendList:
-    """``open`` lists the sends that may still change, which desktop main's
-    watch reads; ``open=false`` lists the Sent tab's sends (``list_sends``)."""
+def read_tray_sends(
+    *, owner: Owner, page_id: str | None = None, work_item_id: str | None = None, open: bool = True,
+) -> TraySendList:
+    """A page's sends, or with ``work_item_id`` a work item's sends across
+    its pages (``list_work_item_sends``); exactly one of the two, or
+    ``invalid_argument``. ``open`` lists the sends that may still change,
+    which desktop main's watch reads; ``open=false`` lists the Sent tab's
+    sends (``list_sends``)."""
     with _tray_errors():
-        return TraySendList(sends=list_sends(db_uri=_db_uri(), owner_user_id=owner, page_id=page_id, open_only=open))
+        if page_id is not None and work_item_id is None:
+            sends = list_sends(db_uri=_db_uri(), owner_user_id=owner, page_id=page_id, open_only=open)
+        elif work_item_id is not None and page_id is None:
+            sends = list_work_item_sends(
+                db_uri=_db_uri(), owner_user_id=owner, work_item_id=work_item_id, open_only=open,
+            )
+        else:
+            raise TrayError(code="invalid_argument")
+        return TraySendList(sends=sends)
 
 
 @router.post(_route(path=FACTORY_TRAY_RESOLVE_PATH), dependencies=_WINDOW)

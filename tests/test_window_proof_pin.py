@@ -223,6 +223,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
     ("/api/v1/factory/work-items/{work_item_id}/gate", ("POST",)): "open the hand-off or sign-off for the current agent",
+    ("/api/v1/factory/work-items/{work_item_id}/next-agent", ("POST",)): (
+        "open the person's Start for the next agent or the current one again, settling an ended agent's card"
+    ),
     ("/api/v1/factory/work-items", ("POST",)): "create a work item and authorize its first agent",
     ("/api/v1/factory/work-items/{work_item_id}/done", ("POST",)): (
         "close the person's work item, withdraw its held asks and discard its approved local work"
@@ -1041,7 +1044,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
     # Adapting a Factory skill, keeping the person's version and resetting it add three.
     # Close, Drop and Reopen affect one item. A bulk transition and its grouped Undo affect the selection.
-    assert len(proof_routes) <= 233, (
+    # The work item page's Start for an agent opens the hand-off ask its Start launches, and adds one.
+    assert len(proof_routes) <= 234, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

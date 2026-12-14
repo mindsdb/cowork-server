@@ -597,8 +597,10 @@ async def test_refusal_and_two_consecutive_redos_then_a_fresh_review(
         assert (from_review.proposal.flow_agent, from_review.handoff.redo_of) == (role, third)
 
     records = [read_session_record(db_uri=factory_home.db_uri, session_id=sid) for sid in (writer, second, third, review)]
+    # The ended card's Rerun opens the window's own ask, so its go records the user. A sign-off's successor and a
+    # Send back open the sidecar's.
     assert [(record.started_by, record.attempt, record.redo_of) for record in records] == [
-        ("flow_step", 1, None), ("flow_step", 2, writer), ("flow_step", 3, second), ("flow_step", 1, None),
+        ("flow_step", 1, None), ("user", 2, writer), ("flow_step", 3, second), ("flow_step", 1, None),
     ]
 
 

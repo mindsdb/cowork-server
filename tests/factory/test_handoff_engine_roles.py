@@ -223,7 +223,10 @@ async def test_review_inherits_two_dirty_checkouts_and_old_writer_must_reclaim(
             assert Path(task.workspace_path) in folders.values()
             assert engine.configs[-1].factory_mcp.name == "cowork"
             record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
-            assert (record.flow_agent, record.started_by, record.attempt) == (role, "flow_step", 1)
+            # Start work's sign-off opens the writer's ask. The writer never hands off, so the window opens
+            # Review's through the gate, and the user's Start on it records the user.
+            started_by = "flow_step" if role == writer else "user"
+            assert (record.flow_agent, record.started_by, record.attempt) == (role, started_by, 1)
             assert {(a.repo, a.branch) for a in record.confirmed_worktrees} == {
                 (f"example/{name}", branch) for name in originals}
             for name, folder in folders.items():

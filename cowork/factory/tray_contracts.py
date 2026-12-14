@@ -184,6 +184,8 @@ TrayTakeBackEvidence = Literal["queued", "fresh", "restored", "stopped"]
 #: couldn't be checked for an outside edit. ``send_queued`` refuses a Resolve
 #: or Back to tray on a ``queued`` send, which desktop main may be typing, and
 #: ``send_not_queued`` a release or a notes edit of a send that isn't queued.
+#: ``work_item_not_found`` refuses a read of a work item's sends when the work
+#: item isn't the signed-in account's.
 TrayRefusal = Literal[
     "not_found",
     "request_conflict",
@@ -195,6 +197,7 @@ TrayRefusal = Literal[
     "invalid_argument",
     "send_queued",
     "send_not_queued",
+    "work_item_not_found",
 ]
 
 #: The harnesses a page's writer can run, as its launch names them
@@ -498,8 +501,9 @@ class TrayDelivery(BaseModel):
 
 
 class TraySendRowNote(BaseModel):
-    """One note a queued send carries, for Edit and Copy as Markdown: its
-    passage, the user's words and the line the reader resolved it on."""
+    """One note a send carries: its passage, the user's words and the line
+    the reader resolved it on. A queued send's notes serve Edit and Copy as
+    Markdown."""
 
     note_id: str
     anchor: Anchor
@@ -514,11 +518,14 @@ class TraySentPassage(TraySendNote):
 
 
 class TraySendRow(BaseModel):
-    """One send in a page's Sent tab."""
+    """One send in a page's Sent tab, or in a work item's sends."""
 
     send_id: str
     page_id: str
     project_id: str
+    #: The work item of the send's page when the send was made; None for a
+    #: page of no work item.
+    work_item_id: str | None
     session_id: str
     agent_name: str
     state: TraySendState
@@ -556,6 +563,18 @@ class TraySendRow(BaseModel):
     #: The send's notes, in its note order, only while it is ``queued``;
     #: empty otherwise.
     notes: list[TraySendRowNote] = Field(default_factory=list)
+    #: The notes the send carried, in its note order, in every state. Each
+    #: holds the words this send carried (``LibraryTraySendNoteRow.note``),
+    #: which only this send's own Edit changes while it is ``queued``. A
+    #: note the user removes from the tray after the send came back takes
+    #: its link to the send with it, so this can hold fewer notes than
+    #: ``note_count``, and ``sent_message`` then holds the text.
+    sent_notes: list[TraySendRowNote]
+    #: The text the send typed, its stored message parts joined, while
+    #: ``sent_notes`` holds fewer notes than ``note_count``; None while it
+    #: holds them all, and for a send that typed no message. The text of a
+    #: message too long to type is its pointer to the ``tray_read`` tool.
+    sent_message: str | None
     #: The Sent tab gets the carried passages in send order. Returned notes are back
     #: in the tray. Delivery, resolve and desktop main's watch omit this field.
     passages: list[TraySentPassage] | None = Field(default=None, exclude_if=lambda value: value is None)

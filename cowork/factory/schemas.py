@@ -2,7 +2,7 @@
 
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, Field, NonNegativeInt, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, JsonValue, NonNegativeInt, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk
 from cowork.factory.measurement_contracts import Maker, TurnSource
@@ -13,7 +13,7 @@ from cowork.factory.work_item_contracts import WorkItem
 #: it relies on any other factory route. cowork's
 #: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
 #: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 88
+FACTORY_API_VERSION = 107
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -178,6 +178,33 @@ class StreamRefusal(BaseModel):
     """
 
     error: Literal["cursor_stale", "cursor_invalid"]
+
+
+class WorkItemEventsPage(BaseModel):
+    """One page of a work item's stored events, which
+    ``GET /api/v1/factory/work-items/{work_item_id}/events``
+    (``cowork.factory.contract.WORK_ITEM_EVENTS_PATH``) answers. cowork's
+    src/shared/factory-contract.ts mirrors its fields; change both sides
+    together.
+
+    A consumer reads pages with ``?after=`` set to the last item's ``seq``
+    and ``?epoch=`` set to the first page's ``epoch`` while ``more`` is true,
+    then follows the stream from ``<epoch>:<as_of_seq>`` of the last page.
+    """
+
+    #: The work item's events with ``seq`` above ``?after=`` and at or below
+    #: ``as_of_seq``, in ``seq`` order, as ``cowork.factory.work_item_events``
+    #: selects them. Each is the JSON body the stream's frame carries for the
+    #: owner's own event (``cowork.factory.event_stream.frame_body``).
+    items: list[dict[str, JsonValue]]
+    #: The stream's last ``seq`` when the page was read, which may name
+    #: another work item's event; not the last item's ``seq``.
+    as_of_seq: int
+    #: The stream's epoch from the same read.
+    epoch: int
+    #: Whether more of the work item's events with ``seq`` at or below
+    #: ``as_of_seq`` follow this page.
+    more: bool
 
 
 #: The coverage route's path, relative to the factory router, which serves

@@ -21,7 +21,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_
+from sqlalchemy import Select, and_, func, or_
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
@@ -341,15 +342,46 @@ def _open_asks(
     return result
 
 
+def with_members[Q: Select](query: Q) -> Q:
+    """``query`` over ``factory_events`` with each event's session's work
+    item membership outer-joined beside it, NULL for a session that joined
+    no work item. A session joins at most one work item, so each event stays
+    one row."""
+    return query.outerjoin(
+        FactoryWorkItemMember, col(FactoryWorkItemMember.session_id) == col(FactoryEventRow.session_id),
+    )
+
+
+def named_by_work_item(*, work_item_id: str) -> ColumnElement[bool]:
+    """Whether an event names the work item: the first way an event belongs to it (``of_work_item``)."""
+    return FactoryEventRow.work_item_id == work_item_id
+
+
+def joined_member(*, work_item_id: str) -> ColumnElement[bool]:
+    """Whether an event of a ``with_members`` query names no work item and
+    its session joined this one: the second way an event belongs to it
+    (``of_work_item``)."""
+    return col(FactoryEventRow.work_item_id).is_(None) & (FactoryWorkItemMember.work_item_id == work_item_id)
+
+
+def of_work_item(*, work_item_id: str) -> ColumnElement[bool]:
+    """Whether an event of a ``with_members`` query belongs to the work item:
+    it names the item, or it names none and its session joined the item. A
+    reader that pages through one item's events runs each way as its own
+    query (``work_item_events``), so each finds its events by an index."""
+    return or_(named_by_work_item(work_item_id=work_item_id), joined_member(work_item_id=work_item_id))
+
+
 def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
     """Each work item's last seq that changes its Inbox entry, by the item's ID."""
     user_change = or_(*(
         func.json_type(FactoryEventRow.data, f"$.{field}").is_not(None) for field in INBOX_USER_FIELDS
     ))
     query = (
-        select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))
-        .select_from(FactoryEventRow)
-        .outerjoin(FactoryWorkItemMember, col(FactoryWorkItemMember.session_id) == col(FactoryEventRow.session_id))
+        with_members(
+            select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))
+            .select_from(FactoryEventRow)
+        )
         .where(
             FactoryEventRow.user_id == owner_user_id,
             or_(col(FactoryEventRow.work_item_id).is_not(None), col(FactoryWorkItemMember.work_item_id).is_not(None)),
@@ -362,8 +394,7 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
         .group_by(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id)
     )
     if work_item_id is not None:
-        query = query.where(or_(FactoryEventRow.work_item_id == work_item_id,
-                                col(FactoryEventRow.work_item_id).is_(None) & (FactoryWorkItemMember.work_item_id == work_item_id)))
+        query = query.where(of_work_item(work_item_id=work_item_id))
     changed: dict[str, int] = {}
     for event_item_id, member_item_id, seq in session.exec(query):
         # An event that names its work item counts for that item; otherwise

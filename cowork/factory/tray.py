@@ -1,10 +1,10 @@
 """The Library tray: a page's notes, and the sends that carry them to the page's writer.
 
-The window adds, lists and removes a page's notes, lists its sends, and
-resolves one or takes it back to the tray (Back to tray). Desktop main makes
-a send and reports how its typing went, each key, restore or stop row that
-may have taken the message back, and Claude Code's hooks row after Cowork's
-Enter. Every row belongs to one owner and one Cowork project. A send's
+The window adds, lists and removes a page's notes, lists its sends or a
+work item's sends across its pages, and resolves one or takes it back to the
+tray (Back to tray). Desktop main makes a send and reports how its typing
+went, each key, restore or stop row that may have taken the message back,
+and Claude Code's hooks row after Cowork's Enter. Every row belongs to one owner and one Cowork project. A send's
 recipient comes from the page's record, never from the caller.
 
 A writer whose state takes no typed input yet holds a send ``queued`` in
@@ -122,6 +122,7 @@ from cowork.factory.tray_turns import (
     launch_of,
     typing_reads,
 )
+from cowork.factory.work_items import owned_work_item_id
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -717,7 +718,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         session.add_all(
             LibraryTraySendNoteRow(
                 send_id=send_id, note_id=note.note_id, position=position, resolved_version=note.resolved_version,
-                line=note.line,
+                line=note.line, note=rows[note.note_id].note,
             )
             for position, note in enumerate(request.notes)
         )
@@ -771,26 +772,62 @@ def _closed(*, session: Session, send: LibraryTraySendRow) -> bool:
     return closed_for_good(send=send, launch=latest[0] if latest else None, active=latest is not None and latest[1])
 
 
-def _carried_notes(*, session: Session, send_id: str) -> Sequence[tuple[LibraryTraySendNoteRow, LibraryTrayNoteRow]]:
-    """The notes the send still carries, each with its link to the send, in the send's note order."""
-    return session.exec(select(LibraryTraySendNoteRow, LibraryTrayNoteRow).join(
+#: A note a send still carries: its link to the send, which holds the words
+#: the send carried, and its tray row, which holds its passage.
+_Carried = tuple[LibraryTraySendNoteRow, LibraryTrayNoteRow]
+
+
+def _carried_by_send(*, session: Session, send_ids: Sequence[str]) -> dict[str, list[_Carried]]:
+    """The notes each of ``send_ids`` still carries, in the send's note
+    order, by send id, read in one query."""
+    carried: dict[str, list[_Carried]] = {send_id: [] for send_id in send_ids}
+    if not send_ids:
+        return carried
+    for link, row in session.exec(select(LibraryTraySendNoteRow, LibraryTrayNoteRow).join(
         LibraryTrayNoteRow, col(LibraryTrayNoteRow.note_id) == col(LibraryTraySendNoteRow.note_id),
-    ).where(LibraryTraySendNoteRow.send_id == send_id).order_by(col(LibraryTraySendNoteRow.position))).all()
+    ).where(col(LibraryTraySendNoteRow.send_id).in_(send_ids)).order_by(
+        col(LibraryTraySendNoteRow.send_id), col(LibraryTraySendNoteRow.position),
+    )):
+        carried[link.send_id].append((link, row))
+    return carried
 
 
-def _send_row(*, session: Session, send: LibraryTraySendRow, closed: bool) -> TraySendRow:
-    """The send as the Sent tab lists it, with its notes while it is ``queued``."""
-    notes = [
-        TraySendRowNote(note_id=row.note_id, anchor=Anchor.model_validate(row.anchor), note=row.note, line=link.line)
-        for link, row in _carried_notes(session=session, send_id=send.send_id)
-    ] if send.state == "queued" else []
+def _carried_notes(*, session: Session, send_id: str) -> list[_Carried]:
+    """The notes the send still carries, in the send's note order (``_carried_by_send``)."""
+    return _carried_by_send(session=session, send_ids=[send_id])[send_id]
+
+
+def _send_rows(*, session: Session, sends: Sequence[tuple[LibraryTraySendRow, bool]]) -> list[TraySendRow]:
+    """Each of ``sends``, with whether the sidecar closed it, as the Sent tab
+    lists it (``_send_row``), with the notes of all of them read at once."""
+    carried = _carried_by_send(session=session, send_ids=[send.send_id for send, _ in sends])
+    return [_send_row(send=send, closed=closed, carried=carried[send.send_id]) for send, closed in sends]
+
+
+def _send_row(*, send: LibraryTraySendRow, closed: bool, carried: Sequence[_Carried]) -> TraySendRow:
+    """The send as the Sent tab lists it, with the notes it still carries
+    (``carried``): each with the words the send carried, which are its
+    ``notes`` too while it is ``queued``, and its typed text when one of
+    those notes has left the store since."""
+    sent_notes = [
+        TraySendRowNote(note_id=row.note_id, anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line)
+        for link, row in carried
+    ]
     return TraySendRow(
-        send_id=send.send_id, page_id=send.page_id, project_id=send.project_id, session_id=send.session_id,
-        agent_name=send.agent_name, state=send.state, reason=send.reason, note_count=send.note_count,
-        created_at=send.created_at, updated_at=send.updated_at, read_at=send.read_at,
+        send_id=send.send_id, page_id=send.page_id, project_id=send.project_id, work_item_id=send.work_item_id,
+        session_id=send.session_id, agent_name=send.agent_name, state=send.state, reason=send.reason,
+        note_count=send.note_count, created_at=send.created_at, updated_at=send.updated_at, read_at=send.read_at,
         answered_at=send.answered_at, resolved_at=send.resolved_at, reply=send.reply,
-        answered_version=send.answered_version, closed=closed, notes=notes,
+        answered_version=send.answered_version, closed=closed, notes=sent_notes if send.state == "queued" else [],
+        sent_notes=sent_notes,
+        sent_message=_message_text(send=send) if len(sent_notes) < send.note_count else None,
     )
+
+
+def _message_text(*, send: LibraryTraySendRow) -> str | None:
+    """The text of the send's stored message, its parts joined, or None for
+    a send that holds no message, as one held before any typing."""
+    return "".join(part.text for part in _stored_parts(send=send)) or None
 
 
 def _change(
@@ -810,7 +847,7 @@ def _change(
             append_in_transaction(
                 session=session, event=send_changed(session=session, send=send, source="window", at=at),
             )
-        row = _send_row(session=session, send=send, closed=_closed(session=session, send=send))
+        row, = _send_rows(session=session, sends=[(send, _closed(session=session, send=send))])
     if changed:
         notifier_for(db_uri=db_uri).publish()
     return row
@@ -1109,14 +1146,15 @@ def _released(*, send: LibraryTraySendRow, reads: TypingReads) -> TraySendAnswer
 
 
 def edit_send_notes(*, db_uri: str, owner_user_id: str, send_id: str, edit: TrayNotesEdit) -> TraySendRow:
-    """Desktop main's Edit of a ``queued`` send's notes: each named note's
-    tray row takes the user's new words, so the tray keeps them if the send
-    comes back, and the send's message parts and spans are built again from
-    its notes on the lines the reader resolved (``build_message``). The
-    passages stay. A send that isn't ``queued`` is refused with
-    ``send_not_queued``, and a note the send doesn't carry, or one named
-    twice, with ``invalid_argument``. An edit that changes no words answers
-    the send as it stands."""
+    """Desktop main's Edit of a ``queued`` send's notes: the send's link to
+    each named note takes the user's new words, and so does the note's tray
+    row, so the tray keeps them if the send comes back. An earlier send of
+    the note keeps the words it carried. The send's message parts and spans
+    are built again from its notes on the lines the reader resolved
+    (``build_message``). The passages stay. A send that isn't ``queued`` is
+    refused with ``send_not_queued``, and a note the send doesn't carry, or
+    one named twice, with ``invalid_argument``. An edit that changes no words
+    answers the send as it stands."""
     note_ids = [note.note_id for note in edit.notes]
     if len(set(note_ids)) != len(note_ids):
         raise TrayError(code="invalid_argument")
@@ -1127,19 +1165,21 @@ def edit_send_notes(*, db_uri: str, owner_user_id: str, send_id: str, edit: Tray
         if send.state != "queued":
             raise TrayError(code="send_not_queued")
         carried = _carried_notes(session=session, send_id=send.send_id)
-        rows = {row.note_id: row for _, row in carried}
-        if not words.keys() <= rows.keys():
+        by_note = {row.note_id: (link, row) for link, row in carried}
+        if not words.keys() <= by_note.keys():
             raise TrayError(code="invalid_argument")
-        edited = [rows[note_id] for note_id, note in words.items() if rows[note_id].note != note]
+        edited = [by_note[note_id] for note_id, note in words.items() if by_note[note_id][0].note != note]
         if not edited:
             return False
-        for row in edited:
-            row.note = words[row.note_id]
-            session.add(row)
+        # The send carries the new words, and the tray keeps them for the
+        # note. An earlier send of the note keeps the words it carried.
+        for link, row in edited:
+            link.note = row.note = words[row.note_id]
+            session.add_all([link, row])
         page = session.get(LibraryPageRow, send.page_id)
         assert page is not None
         message = _message(send_id=send.send_id, page=page, notes=[
-            TrayMessageNote(anchor=Anchor.model_validate(row.anchor), note=row.note, line=link.line)
+            TrayMessageNote(anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line)
             for link, row in carried
         ])
         send.parts = [part.model_dump() for part in message.parts]
@@ -1155,7 +1195,7 @@ def queued_tray_sends(*, session: Session, owner_user_id: str) -> list[TraySendR
     sends = session.exec(select(LibraryTraySendRow).where(
         LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.state == "queued",
     ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
-    return [_send_row(session=session, send=send, closed=False) for send in sends]
+    return _send_rows(session=session, sends=[(send, False) for send in sends])
 
 
 def _record_hooks(*, send: LibraryTraySendRow, at: datetime, running: bool) -> None:
@@ -1455,9 +1495,12 @@ def _entered_return() -> ColumnElement[bool]:
     ))
 
 
-def _sent_tab_returns(*, session: Session, owner_user_id: str, page_id: str) -> list[str]:
-    """The page's returned sends the Sent tab lists: for each note still in
-    the tray, the newest return of a message Cowork entered that carried it
+def _sent_tab_returns(
+    *, session: Session, owner_user_id: str, sends: ColumnElement[bool], tray_notes: ColumnElement[bool],
+) -> list[str]:
+    """The returned sends among ``sends`` that the Sent tab lists: for each
+    note still in the tray of their pages (``tray_notes``), the newest
+    return of a message Cowork entered that carried it
     (``_entered_return``). So a return keeps its row, with its reason, while
     one of its notes is in the tray and no newer such return carries that
     note. The row goes once newer sends carry each of those notes, from the
@@ -1467,27 +1510,28 @@ def _sent_tab_returns(*, session: Session, owner_user_id: str, page_id: str) -> 
     the notes back to the tray, and it gave the writer nothing, so it lists
     no row of its own."""
     in_tray = select(LibraryTrayNoteRow.note_id).where(
-        LibraryTrayNoteRow.owner_user_id == owner_user_id, LibraryTrayNoteRow.page_id == page_id, ~_carried(),
+        LibraryTrayNoteRow.owner_user_id == owner_user_id, tray_notes, ~_carried(),
     )
     carriers = session.exec(select(LibraryTraySendNoteRow.note_id, LibraryTraySendRow.send_id).join(
         LibraryTraySendRow, col(LibraryTraySendRow.send_id) == col(LibraryTraySendNoteRow.send_id),
     ).where(
-        LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id,
+        LibraryTraySendRow.owner_user_id == owner_user_id, sends,
         _entered_return(), col(LibraryTraySendNoteRow.note_id).in_(in_tray),
     ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
     newest = {note_id: send_id for note_id, send_id in carriers}
     return sorted(set(newest.values()))
 
 
-def _page_passages(*, session: Session, owner_user_id: str, page_id: str) -> dict[str, list[TraySentPassage]]:
-    """The ordered notes still carried by each send on the page, including resolved sends."""
+def _send_passages(
+    *, session: Session, owner_user_id: str, sends: ColumnElement[bool],
+) -> dict[str, list[TraySentPassage]]:
+    """The ordered notes still carried by each of ``sends``, including resolved sends."""
     records = session.exec(select(LibraryTraySendNoteRow, LibraryTrayNoteRow.anchor).join(
         LibraryTrayNoteRow, col(LibraryTrayNoteRow.note_id) == col(LibraryTraySendNoteRow.note_id),
     ).join(
         LibraryTraySendRow, col(LibraryTraySendRow.send_id) == col(LibraryTraySendNoteRow.send_id),
     ).where(
-        LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id,
-        LibraryTraySendRow.state != "returned",
+        LibraryTraySendRow.owner_user_id == owner_user_id, sends, LibraryTraySendRow.state != "returned",
     ).order_by(col(LibraryTraySendNoteRow.send_id), col(LibraryTraySendNoteRow.position)))
     passages: dict[str, list[TraySentPassage]] = {}
     for link, anchor in records:
@@ -1514,33 +1558,69 @@ def list_sends(*, db_uri: str, owner_user_id: str, page_id: str, open_only: bool
     _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
     with read_transaction(db_uri=db_uri) as session:
         _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, trashed=True)
-        listed = _watched() if open_only else or_(
-            col(LibraryTraySendRow.state).in_(TRAY_OPEN_STATES), LibraryTraySendRow.state == "resolved",
-            col(LibraryTraySendRow.send_id).in_(
-                _sent_tab_returns(session=session, owner_user_id=owner_user_id, page_id=page_id),
-            ),
+        return _listed_sends(
+            session=session, owner_user_id=owner_user_id, open_only=open_only,
+            sends=LibraryTraySendRow.page_id == page_id, tray_notes=LibraryTrayNoteRow.page_id == page_id,
         )
-        sends = session.exec(select(LibraryTraySendRow).where(
-            LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id, listed,
-        ).order_by(col(LibraryTraySendRow.created_at).desc(), col(LibraryTraySendRow.send_id).desc())).all()
-        launches = {
-            session_id: last_launch_state_in_transaction(session=session, session_id=session_id)
-            for session_id in {send.session_id for send in sends if send.state in ("returned", "resolved")}
-        }
 
-        def closed(send: LibraryTraySendRow) -> bool:
-            latest = launches.get(send.session_id)
-            return closed_for_good(send=send, launch=latest[0] if latest else None, active=bool(latest and latest[1]))
 
-        rows = [(send, closed(send)) for send in sends]
-        if open_only:
-            rows = [(send, is_closed) for send, is_closed in rows if not is_closed]
-        result = [_send_row(session=session, send=send, closed=is_closed) for send, is_closed in rows]
-        if not open_only:
-            passages = _page_passages(session=session, owner_user_id=owner_user_id, page_id=page_id)
-            for row in result:
-                row.passages = passages.get(row.send_id, [])
-        return result
+def list_work_item_sends(*, db_uri: str, owner_user_id: str, work_item_id: str, open_only: bool) -> list[TraySendRow]:
+    """The work item's sends across its pages, newest first, each one listed
+    as ``list_sends`` lists it on its page, for the work item's page. A send
+    belongs to the work item its page had when the send was made
+    (``LibraryTraySendRow.work_item_id``). The list returns each lost send
+    of those pages first, as a page's list does. A work item that isn't the
+    owner's is ``work_item_not_found``."""
+    with read_transaction(db_uri=db_uri) as session:
+        stored_id = owned_work_item_id(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+        if stored_id is None:
+            raise TrayError(code="work_item_not_found")
+        item_sends = and_(
+            LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.work_item_id == stored_id,
+        )
+        page_ids = session.exec(select(LibraryTraySendRow.page_id).where(item_sends).distinct()).all()
+    for page_id in page_ids:
+        _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
+    with read_transaction(db_uri=db_uri) as session:
+        return _listed_sends(
+            session=session, owner_user_id=owner_user_id, open_only=open_only, sends=item_sends,
+            tray_notes=col(LibraryTrayNoteRow.page_id).in_(select(LibraryTraySendRow.page_id).where(item_sends)),
+        )
+
+
+def _listed_sends(
+    *, session: Session, owner_user_id: str, open_only: bool, sends: ColumnElement[bool],
+    tray_notes: ColumnElement[bool],
+) -> list[TraySendRow]:
+    """The owner's ``sends`` that ``list_sends`` lists, newest first, with
+    ``tray_notes`` naming the tray notes of their pages."""
+    listed = _watched() if open_only else or_(
+        col(LibraryTraySendRow.state).in_(TRAY_OPEN_STATES), LibraryTraySendRow.state == "resolved",
+        col(LibraryTraySendRow.send_id).in_(
+            _sent_tab_returns(session=session, owner_user_id=owner_user_id, sends=sends, tray_notes=tray_notes),
+        ),
+    )
+    found = session.exec(select(LibraryTraySendRow).where(
+        LibraryTraySendRow.owner_user_id == owner_user_id, sends, listed,
+    ).order_by(col(LibraryTraySendRow.created_at).desc(), col(LibraryTraySendRow.send_id).desc())).all()
+    launches = {
+        session_id: last_launch_state_in_transaction(session=session, session_id=session_id)
+        for session_id in {send.session_id for send in found if send.state in ("returned", "resolved")}
+    }
+
+    def closed(send: LibraryTraySendRow) -> bool:
+        latest = launches.get(send.session_id)
+        return closed_for_good(send=send, launch=latest[0] if latest else None, active=bool(latest and latest[1]))
+
+    rows = [(send, closed(send)) for send in found]
+    if open_only:
+        rows = [(send, is_closed) for send, is_closed in rows if not is_closed]
+    result = _send_rows(session=session, sends=rows)
+    if not open_only:
+        passages = _send_passages(session=session, owner_user_id=owner_user_id, sends=sends)
+        for row in result:
+            row.passages = passages.get(row.send_id, [])
+    return result
 
 
 def _cursor_position(*, cursor: str | None) -> int:
@@ -1583,9 +1663,9 @@ def read_send_notes(
     *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, send_id: str, cursor: str | None,
 ) -> TrayRead | None:
     """One part of a send's notes, for its recipient alone; None for anyone
-    else and for a send that doesn't exist. A part holds at least one note,
-    and otherwise no more than ``TRAY_READ_PART_TOKENS`` of the text the
-    tool sends."""
+    else and for a send that doesn't exist. Each note holds the words the
+    send carried. A part holds at least one note, and otherwise no more than
+    ``TRAY_READ_PART_TOKENS`` of the text the tool sends."""
     start = _cursor_position(cursor=cursor)
     with read_transaction(db_uri=db_uri) as session:
         send = session.get(LibraryTraySendRow, send_id) if send_id.isascii() else None
@@ -1605,7 +1685,7 @@ def read_send_notes(
             quote=tray_text(text=anchor.quote),
             end_quote=None if anchor.end_quote is None else tray_text(text=anchor.end_quote),
             prefix=tray_text(text=anchor.prefix), suffix=tray_text(text=anchor.suffix),
-            note=None if row.note is None else tray_text(text=row.note),
+            note=None if link.note is None else tray_text(text=link.note),
         )
         size = _sent_tokens(value=note)
         # The part as sent if it ends with this note: its envelope, its notes
