@@ -8,12 +8,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StrictBool, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk
+from cowork.factory.contract import ClaudeStartEffort, ModelId
 from cowork.factory.go_records import GoPick
 from cowork.factory.library_contracts import PageId
-from cowork.factory.measurement_contracts import Maker, TurnSource
+from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
 
@@ -342,6 +343,34 @@ class StreamRefusal(BaseModel):
     """
 
     error: Literal["cursor_stale", "cursor_invalid"]
+
+
+class SessionPicksWrite(BaseModel):
+    """A hosted Claude Code agent's composer picks for its next resume, which
+    ``PUT /api/v1/factory/sessions/{session_id}/picks``
+    (``cowork.factory.contract.SESSION_PICKS_PATH``) takes. The composer sends
+    its whole pick. cowork's src/shared/factory-contract.ts mirrors its
+    fields; change both sides together."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: None keeps the agent's model.
+    model: ModelId | None
+    #: None picks Default effort: the resume passes no ``--effort``.
+    effort: ClaudeStartEffort | None
+    ultracode: StrictBool
+
+
+class SessionPicks(BaseModel):
+    """The agent's pick after a ``SESSION_PICKS_PATH`` save, as its Agents row
+    holds it. cowork's src/shared/factory-contract.ts mirrors its fields;
+    change both sides together."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str | None
+    effort: Effort | None
+    ultracode: bool
 
 
 #: The coverage route's path, relative to the factory router, which serves
