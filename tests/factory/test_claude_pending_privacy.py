@@ -31,7 +31,7 @@ def _upgrade(store, check_previous=None):
             command.downgrade(config, "d46ae7f16144")
             if check_previous:
                 check_previous(db)
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
 

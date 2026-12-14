@@ -1016,48 +1016,15 @@ def test_no_write_without_the_proof_outlives_its_route(app):
     )
 
 
-def test_the_proof_set_is_small_enough_to_read(proof_routes):
-    """A number someone notices moving, as the open-by-design pin keeps one.
-    The bound is loose on purpose: it is a tripwire for a bulk change, not a
-    budget to spend down. Code mode's write routes are most of the set;
-    Anton's twins of them (its turns, scheduled tasks, skills, memory and
-    publishing) and the other writes the criterion covers are the rest. Both
-    walkers put each new write route in it unless the route says why not."""
-    # Includes both Library creation routes, the organization-pinned key read/revocation and
-    # the Inbox's Cancel on an agent's close request.
-    # Creating a Factory work item approves its first agent on the same click,
-    # and the coordinator's start card approves the coordinator on its click.
-    # Saving the notification cursor acknowledges the desktop's deliveries.
-    # A Library restore saves a version as the person.
-    # Reading a question's conflicting file contents requires the window too.
-    # A later Factory start reads its approved opening; opening a hand-off also needs the window.
-    # Rule cards add the source and Undo routes and both submitted-input methods.
-    # Moving a Library page to the Trash, its Restore and Restore file act for the person.
-    # The Library tray's six writes act as the person.
-    # The send queue's release, notes edit, send-record write and taken mark act as the person, and its
-    # start read reads the person's queued and returned words and closes the ones a prompt took as typed.
-    # The Factory's branch prefix, branch check and branch creation add three.
-    # Changing or removing a kind, resetting it, and changing or removing a harness default act for the owner.
-    # A Library action and its Undo each change the user's page records.
-    # The window previews branch handoffs, reads write authority, and reclaims a stopped writer’s folders.
-    # Factory search can read the signed-in person’s work and correspondence across projects.
-    # The window reads the exact memory diff for its displayed outside revision.
-    # Cloning a repository writes a new folder wherever the person picked, and
-    # stopping a clone ends one the window started.
-    # Deleting one agent's records and deleting all of them add two, and a Library save from the editor,
-    # which writes a version as the person, adds one.
-    # More time on an Anton agent's question moves the deadline Anton waits until.
-    # The default and per-Project worktree folder writes add two. Saving a Project's extra folders widens what
-    # every agent of the Project can write.
-    # The send queue adds five: the release, the notes edit, the send record, the start read, and the mark
-    # that a box took back a closed record's words, which drops them.
-    # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
-    # Adapting a Factory skill, keeping the person's version and resetting it add three.
-    # Close, Drop and Reopen affect one item. A bulk transition and its grouped Undo affect the selection.
-    # A tray send's Retry or Ask again types its notes again as the person's own input.
-    # A text send's Resolve closes it and drops the words its Retry would type again.
-    # Resume adds six routes for reviewing a note, confirming and acknowledging the turn, and continuing after a missing transcript.
-    assert len(proof_routes) <= 241, (
-        f"{len(proof_routes)} routes now ask for the window proof. If that is "
-        "right, raise the bound in the same commit that explains why."
-    )
+def test_the_growth_check_counts_the_routes_this_pin_holds(proof_routes):
+    """scripts/check_window_proof_growth.py fails a change that adds more proof
+    routes than one change should, a tripwire for a bulk change. It counts this
+    file's WINDOW_PROOF_REASONS without importing it, so the count it reads must
+    be the number of proof routes, which
+    test_no_route_asks_for_the_proof_without_a_written_reason and
+    test_no_reason_outlives_its_route hold equal to the pin."""
+    from pathlib import Path
+
+    from scripts.check_window_proof_growth import count_pinned_routes
+
+    assert count_pinned_routes(Path(__file__).read_text(encoding="utf-8")) == len(proof_routes)

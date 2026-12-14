@@ -143,9 +143,9 @@ jobs:
           retention-days: 14
 
   builtin-skills-manifest:
-    # A changed or new builtin skill must bump its store's version, or stores
-    # already at that version never receive it. The script refuses that, but
-    # only if something runs it.
+    # A changed or new builtin skill must bump its store's version above its
+    # baseline's, or stores already at that version never receive it on a
+    # release. The script refuses that, but only if something runs it.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -163,8 +163,11 @@ jobs:
         env:
           # A pull request is compared with its base branch. A push is compared
           # with the commit before it, so of two PRs that both bumped from the
-          # same version, the second to merge fails here.
-          BUILTIN_SKILLS_BASELINE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          # same version, the second to merge fails here. factory-m0, as a pull
+          # request's base or a pushed branch, is compared with staging: its
+          # stores also re-seed when the packaged builtins differ from what they
+          # recorded at the same version, so its PRs never bump the version.
+          BUILTIN_SKILLS_BASELINE_REF: ${{ (github.base_ref || github.ref_name) == 'factory-m0' && 'origin/staging' || (github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before) }}
         run: uv run --locked python scripts/builtin_skills_shipped.py --check
 
   unit-tests:
