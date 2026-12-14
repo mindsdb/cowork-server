@@ -86,6 +86,8 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
+from cowork.services.artifact_ownership import project_root_source
+from cowork.services.artifact_permissions import require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
@@ -780,31 +782,20 @@ _ARTIFACTS_ROOT_REFUSED = "Only an artifact's owner can change files in the arti
 def _require_artifact_owner_for_mutation(
     path: _ValidatedProjectPath, scoped: ScopedSession, project_name: str
 ) -> None:
-    """403 before a PUT or DELETE inside a project's shared artifacts root
-    unless the caller owns the artifact, with the artifact routes' rule and
-    answers (artifact_permissions.require_artifact_owner): an artifact with
-    no recorded owner, a new folder included, is refused to everyone.
-
-    `.anton/artifacts/<slug>` itself counts as the artifact's path. Every
-    other entry of the root is refused: `.anton` and `.anton/artifacts`
-    themselves, a dot folder in the root, and every other spelling of them.
-    A file planted there could stand in for the root, and nobody owns it.
-
-    A conversation's legacy root needs no check: only the conversation's
-    creator reaches it (_require_workspace_path), and that creator owns its
-    artifacts. Outside org mode one person owns everything.
-    """
+    """In org mode, a path at or below `.anton/artifacts/<slug>` changes
+    only for that artifact's owner, as in the artifact routes. Every other
+    spelling or entry of the root is refused: nobody owns it, and a file
+    planted there could stand in for the root. A conversation's legacy root
+    is its creator's alone already (_require_workspace_path)."""
     parts = path.parts
     if not scoped.scope.org_mode or parts[0] == CONVERSATIONS_DIRNAME:
         return
     folded = tuple(part.casefold() for part in parts)
-    if folded[:2] != _ARTIFACTS_SUBPATH and folded != _ARTIFACTS_SUBPATH[:1]:
+    in_root = folded[:2] == _ARTIFACTS_SUBPATH or folded == _ARTIFACTS_SUBPATH[:1]
+    if not in_root:
         return
     if parts[:2] != _ARTIFACTS_SUBPATH or len(parts) < 3 or parts[2].startswith("."):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ARTIFACTS_ROOT_REFUSED)
-    from cowork.services.artifact_ownership import project_root_source
-    from cowork.services.artifact_permissions import require_artifact_owner
-
     project = _project_for_name(project_name, scoped)
     require_artifact_owner(scoped, project_root_source(project), parts[2])
 

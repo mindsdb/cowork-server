@@ -36,13 +36,10 @@ from cowork.models.artifact_sort_time import ArtifactSortTime
 from cowork.models.conversation import Conversation
 from cowork.models.held_artifact_root import HeldArtifactRoot
 from cowork.models.project import Project
-from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.services import artifact_autopublish as ap
-from cowork.services.artifact_ownership import artifact_resource_key
 from cowork.services.artifact_roots import workspace_conversation_id
 from cowork.services.artifact_sort_times import SortTime
 from cowork.services.held_artifact_roots import HeldRoot
-from cowork.services.shared_resources import ARTIFACT
 from test_org_list_scaling import (  # noqa: F401  (fixtures)
     ALICE,
     BOB,
@@ -51,6 +48,7 @@ from test_org_list_scaling import (  # noqa: F401  (fixtures)
     _engine,
     _headers,
     _project_id,
+    _record_artifact_owner,
     _write_artifact,
     client,
     held_roots,
@@ -81,26 +79,11 @@ def _conversation(org_id: str, project_path: Path, owner: str) -> UUID:
         return conversation.id
 
 
-def _owned(org_id: str, project_path: Path, conversation_id: UUID | None, *slugs: str) -> None:
-    """Alice as the recorded owner of each of `slugs` in the project's shared
-    root, as a turn end records her: the PUT and the DELETE change a shared
-    root's artifact only for its owner. A legacy root has no rows, since its
-    conversation's creator owns its artifacts."""
-    if conversation_id is not None:
-        return
-    project_id = _project_id(org_id, project_path)
-    with Session(_engine()) as raw:
-        for slug in slugs:
-            raw.add(
-                SharedResourceAttribution(
-                    org_id=org_id,
-                    resource_kind=ARTIFACT,
-                    resource_key=artifact_resource_key(project_id, slug),
-                    created_by_id=ALICE,
-                    updated_by_id=ALICE,
-                )
-            )
-        raw.commit()
+def _owned(org_id: str, project_path: Path, conversation_id: UUID | None, slug: str) -> None:
+    """Alice as the owner of the shared root's `slug`, whom the PUT and the
+    DELETE require there. A legacy root has no owner rows."""
+    if conversation_id is None:
+        _record_artifact_owner(org_id, project_path, ALICE, slug)
 
 
 def _sort_times(org_id: str) -> set[SortTime]:

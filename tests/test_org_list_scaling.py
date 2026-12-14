@@ -265,6 +265,12 @@ def _project_root_artifact(org: str, project_path: Path, owner: str, slug: str) 
     """An artifact in the project root, with the attribution row its create
     records."""
     _write_artifact(project_path / ".anton" / "artifacts", slug)
+    _record_artifact_owner(org, project_path, owner, slug)
+
+
+def _record_artifact_owner(org: str, project_path: Path, owner: str, slug: str) -> None:
+    """The attribution row that records `owner` as the owner of the project
+    root's artifact `slug`."""
     with Session(_engine()) as raw:
         raw.add(
             SharedResourceAttribution(

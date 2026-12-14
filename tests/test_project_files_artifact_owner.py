@@ -6,24 +6,19 @@ is every entry of the root that is no artifact folder.
 from __future__ import annotations
 
 from pathlib import Path
-from uuid import UUID
 
 import pytest
-from sqlmodel import Session
 
-from cowork.models.conversation import Conversation
 from test_org_list_scaling import (  # noqa: F401  (fixtures)
     ALICE,
     BOB,
-    _bulk_paths,
-    _engine,
     _headers,
-    _project_id,
     _project_root_artifact,
     _write_artifact,
     client,
     org,
 )
+from test_project_files_artifact_roots import _conversation, _project
 
 pytestmark = pytest.mark.usefixtures("granted_product_permissions")
 
@@ -31,12 +26,6 @@ OWNER_ONLY = {"detail": "Only the artifact owner can change this draft"}
 OWNER_UNKNOWN = {"detail": "Artifact owner is unknown"}
 ROOT_REFUSED = {"detail": "Only an artifact's owner can change files in the artifacts folder"}
 PAGE = "<html>owner's page</html>"
-
-
-def _project(api, org_id: str) -> Path:
-    [path] = _bulk_paths(api, org_id, 0, 1)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
 
 
 def _artifact(api, org_id: str, owner: str | None, slug: str = "deck") -> Path:
@@ -61,6 +50,9 @@ def _put(api, org_id: str, user: str, project_path: Path, rel: str):
 
 def _delete(api, org_id: str, user: str, project_path: Path, rel: str):
     return api.delete(f"/api/v1/projects/{project_path.name}/files/{rel}", headers=_headers(org_id, user))
+
+
+_SEND = {"put": _put, "delete": _delete}
 
 
 @pytest.mark.parametrize("name", ["index.html", "metadata.json", "assets/new.js"])
@@ -151,7 +143,7 @@ def test_entries_of_the_root_that_are_no_artifact_folder_are_refused(client, org
     path = _artifact(client, org, ALICE)
     before = sorted(p.relative_to(path) for p in path.rglob("*"))
 
-    send = _put if method == "put" else _delete
+    send = _SEND[method]
     response = send(client, org, ALICE, path, rel)
 
     assert (response.status_code, response.json()) == (403, ROOT_REFUSED)
@@ -163,7 +155,7 @@ def test_the_folder_itself_is_the_artifacts_path(client, org, method):  # noqa: 
     """Its owner gets the answer a folder always got, everyone else the
     owner's refusal."""
     path = _artifact(client, org, ALICE)
-    send = _put if method == "put" else _delete
+    send = _SEND[method]
 
     owner = send(client, org, ALICE, path, ".anton/artifacts/deck")
     other = send(client, org, BOB, path, ".anton/artifacts/deck")
@@ -179,7 +171,7 @@ def test_a_file_directly_in_the_root_has_no_owner(client, org, method):  # noqa:
     loose = path / ".anton" / "artifacts" / "loose.txt"
     if method == "delete":
         loose.write_text("kept")
-    send = _put if method == "put" else _delete
+    send = _SEND[method]
 
     response = send(client, org, ALICE, path, ".anton/artifacts/loose.txt")
 
@@ -196,16 +188,6 @@ def test_other_project_files_stay_writable_by_every_member(client, org, rel):  #
 
     assert written.status_code == 200, written.text
     assert deleted.status_code == 200, deleted.text
-
-
-def _conversation(org_id: str, project_path: Path, owner: str) -> UUID:
-    with Session(_engine()) as raw:
-        conversation = Conversation(
-            topic="task", project_id=_project_id(org_id, project_path), org_id=org_id, created_by=owner
-        )
-        raw.add(conversation)
-        raw.commit()
-        return conversation.id
 
 
 def test_a_legacy_root_stays_its_conversations_creators(client, org):  # noqa: F811
