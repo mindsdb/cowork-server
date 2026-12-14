@@ -19,6 +19,7 @@ from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, SaveRefusal
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.library import (
     LibraryError,
+    delete_archived,
     get_page,
     get_page_version,
     list_page_versions,
@@ -254,7 +255,7 @@ def restore_library_page_version(request: Request, page_id: str, version: int, r
 
 @router.delete("/{page_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
 def move_library_page_to_trash(request: Request, page_id: str) -> Response:
-    # Moving a page toward the purge deletes the user's records, so only Cowork's window may.
+    # Archiving a page takes it out of every list and agent read, so only Cowork's window may.
     refuse_without_handoff(request)
     try:
         with _page_or_404():
@@ -269,6 +270,18 @@ def restore_library_page_from_trash(request: Request, page_id: str) -> Response:
     refuse_without_handoff(request)
     with _page_or_404():
         restore_trashed_page(db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id)
+    return Response(status_code=204)
+
+
+@router.post("/{page_id}/delete", status_code=204, dependencies=[Depends(require(WindowProof))])
+def delete_archived_library_page(request: Request, page_id: str) -> Response:
+    # Deleting an archived page removes the user's records for good, so only Cowork's window may.
+    refuse_without_handoff(request)
+    try:
+        with _page_or_404():
+            delete_archived(db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_id)
+    except LibraryError as error:
+        raise HTTPException(status_code=409, detail={"error": error.code}) from None
     return Response(status_code=204)
 
 

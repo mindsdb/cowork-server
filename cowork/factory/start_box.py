@@ -182,9 +182,9 @@ class AgentProposal(BaseModel):
         default=None, min_length=1,
         description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f. Omit for a replacement coordinator.",
     )
-    start_line: str = Field(
-        min_length=1, max_length=MAX_SANITIZED_STRING_CHARS,
-        description="The proposed agent's first prompt, which the user reads on the card before Start.",
+    start_line: str | None = Field(
+        default=None, min_length=1, max_length=MAX_SANITIZED_STRING_CHARS,
+        description="The first prompt the user reviews. Required for work-item proposals. Omit for self-replacement.",
     )
     recommended_harness: Harness | None = Field(
         default=None,
@@ -217,7 +217,9 @@ class AgentProposal(BaseModel):
 
     @field_validator("start_line")
     @classmethod
-    def _start_line(cls, value: str) -> str:
+    def _start_line(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         # The checks Start applies when it records and launches the go, on the line the card stores.
         line = valid_start_line(start_line=value).strip()
         if claude_command_line(start_line=line):
@@ -231,6 +233,8 @@ class AgentProposal(BaseModel):
                 raise ValueError("A coordinator replacement names its predecessor and takes no work item")
         elif self.work_item_id is None or self.replaces is not None:
             raise ValueError("A work-item proposal needs its work item and cannot replace a coordinator")
+        elif self.start_line is None:
+            raise ValueError("A work-item proposal needs its start line")
         harness = self.recommended_harness or "claude_code"
         if not harness_offers(harness=harness, effort=self.recommended_effort):
             raise ValueError("the suggested harness offers no such effort")

@@ -30,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, NotRequired, TypedDict
 from uuid import uuid4
 
-from sqlalchemy import func
+from sqlalchemy import case, func, update
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -428,10 +428,23 @@ def write_notice_in_transaction(
     return mail.id
 
 
-def write_replaced_notice(
+def hand_off_mail(
     *, session: Session, owner: str, project_id: str, session_id: str, predecessor_id: str, predecessor_name: str,
 ) -> str:
-    """Leave the successor a quiet receipt identifying the coordinator whose name it now holds."""
+    """Transfer unread peer messages and leave a quiet receipt in the same write as the switch."""
+    from cowork.factory.mail_wake import refresh_mail
+
+    session.execute(update(MailMessage).where(
+        MailMessage.user_id == owner, MailMessage.project_id == project_id, MailMessage.to_session == predecessor_id,
+        col(MailMessage.kind).in_(_PEER_KINDS), col(MailMessage.read_at).is_(None),
+    ).values(
+        original_to_session=func.coalesce(MailMessage.original_to_session, MailMessage.to_session),
+        prior_wake_session=case((col(MailMessage.announced_at).is_not(None),
+                                 func.coalesce(MailMessage.prior_wake_session, MailMessage.to_session))),
+        to_session=session_id,
+    ))
+    for recipient in (predecessor_id, session_id):
+        refresh_mail(session=session, session_id=recipient, user_id=owner, project_id=project_id)
     return write_notice_in_transaction(
         session=session, user_id=owner, project_id=project_id, to_session=session_id, subject="replaced",
         body=f"You replaced {predecessor_name} (session {predecessor_id}).",

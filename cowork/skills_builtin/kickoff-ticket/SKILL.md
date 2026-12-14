@@ -2,12 +2,14 @@
 name: kickoff-ticket
 description: Plan, implement and verify an approved Factory work item on its branch, then hand the result to Review.
 metadata:
-  version: "7"
+  version: "8"
   cowork.builtin: "kickoff-ticket"
   cowork.requires: "cowork-review, findings-format"
 ---
 
 # Build
+
+Before you run a repository's checks, read its facts with `memory_read` (scope `repository`).
 
 In a Codex session, request Git escalation with a separate, verb-specific `prefix_rule` for `git add`, `git commit`, `git checkout -b` and `git merge`, when each is needed.
 

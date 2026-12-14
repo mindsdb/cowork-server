@@ -1,11 +1,12 @@
 """Read the coordinator handoff recorded by the window's note-continuation go."""
 
 from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, select
 
-from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 
 
 def _replacements():
@@ -19,6 +20,7 @@ def pending_replacement(*, owner: str, project_id: str):
     """A reserved successor whose hosted process has not confirmed its spawn."""
     return _replacements().where(
         AskRow.user_id == owner, AskRow.project_id == project_id, col(AskRow.go_used_at).is_(None),
+        ~select(FactoryLaunchCancellation.session_id).where(FactoryLaunchCancellation.session_id == AskRow.launch_session_id).exists(),
     )
 
 
@@ -34,28 +36,54 @@ class AbandonedReplacement(Exception):
         self.ask_id = ask_id
 
 
-def replacement_is_pending(*, session: Session, owner: str, project_id: str, predecessor: str, ask_id: str) -> bool:
-    """Detect an unconfirmed reservation, including an abandoned one bound to the exact card the user reviewed."""
-    pending = session.exec(pending_replacement(owner=owner, project_id=project_id)).first()
+class ReplacementReservation(NamedTuple):
+    ask: AskRow
+    trust_session_id: str | None = None
+
+
+def replacement_reservation(*, session: Session, owner: str, project_id: str,
+                            except_ask: str | None = None) -> ReplacementReservation | None:
+    """Check all reservations in this project, including a card whose predecessor has ended."""
+    query = pending_replacement(owner=owner, project_id=project_id)
+    if except_ask is not None:
+        query = query.where(AskRow.ask_id != except_ask)
+    pending = session.exec(query).first()
     if pending is None:
-        return False
-    scope = pending.note_continuation or {}
-    if scope.get("target_session_id") == predecessor and scope.get("replacement_ask_id") == ask_id:
-        launch = session.exec(select(FactoryEventRow).where(
-            FactoryEventRow.user_id == owner, FactoryEventRow.project_id == project_id,
-            FactoryEventRow.session_id == pending.launch_session_id,
-            FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
-        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-        if launch is not None and datetime.now(UTC) - launch.received_at >= REPLACEMENT_RESERVATION_TIMEOUT:
+        return None
+    launch = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.user_id == owner, FactoryEventRow.project_id == project_id,
+        FactoryEventRow.session_id == pending.launch_session_id,
+        FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if launch is not None:
+        tab = session.get(FactoryHostedTab, pending.launch_session_id)
+        if tab is not None and tab.launch_seq == launch.seq and (launch.data.get("trust_step") or tab.trust_step):
+            review = session.get(AskRow, pending.note_continuation["replacement_ask_id"])
+            if tab.pid is not None and review is not None and review.state == "open":
+                return ReplacementReservation(pending, pending.launch_session_id)
+            # A fresh Start can repeat a completed trust step even after desktop restart.
+            receipt = session.get(FactoryHostedExit, pending.launch_session_id)
+            if receipt is not None and receipt.launch_seq == launch.seq:
+                raise AbandonedReplacement(pending.launch_session_id, pending.ask_id)
+        if datetime.now(UTC) - launch.received_at >= REPLACEMENT_RESERVATION_TIMEOUT:
             raise AbandonedReplacement(pending.launch_session_id, pending.ask_id)
-    return True
+    return ReplacementReservation(pending)
 
 
 def visible_coordinator(session_id: ColumnElement) -> ColumnElement[bool]:
     """Unconfirmed successors don't yet own the panel, the agent name, or mail."""
-    return ~_replacements().where(
+    pending = _replacements().where(
         AskRow.launch_session_id == session_id, col(AskRow.go_used_at).is_(None),
     ).exists()
+    # Reopening the click clears its launch_session_id. The durable cancellation still
+    # names that exact failed attempt, including after the same click launches a successor.
+    cancelled = select(FactoryLaunchCancellation.session_id).join(
+        AskRow, AskRow.ask_id == FactoryLaunchCancellation.ask_id,
+    ).where(
+        FactoryLaunchCancellation.session_id == session_id,
+        col(AskRow.note_continuation)["replacement_ask_id"].as_string().is_not(None),
+    ).exists()
+    return ~pending & ~cancelled
 
 
 def successor_id(*, session: Session, owner: str, project_id: str, session_id: str) -> str | None:
@@ -76,7 +104,7 @@ def confirm_replacement_spawn(*, session: Session, launch: FactoryEventRow, agen
     from cowork.factory.coordinator_lifecycle import finish_replacement
     from cowork.factory.go_records import GoPick
     from cowork.factory.library import LibraryError
-    from cowork.factory.mail import write_replaced_notice
+    from cowork.factory.mail import hand_off_mail
     from cowork.factory.note_continuation import consume_continuation
     from cowork.factory.session_end import end_session_in_transaction
     from cowork.factory.session_resume import ResumeError
@@ -100,6 +128,6 @@ def confirm_replacement_spawn(*, session: Session, launch: FactoryEventRow, agen
     old, _, released = end_session_in_transaction(db=session, session_id=predecessor)
     claim.go_used_at = datetime.now(UTC)
     session.add(claim)
-    write_replaced_notice(session=session, session_id=launch.session_id, predecessor_id=predecessor,
-                          predecessor_name=old.name, **scope)
+    hand_off_mail(session=session, session_id=launch.session_id, predecessor_id=predecessor,
+                  predecessor_name=old.name, **scope)
     return predecessor, released

@@ -18,6 +18,7 @@ from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.mail_history import read_history
 from cowork.factory.models import AskRow, MailMessage
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import end, launch, rpc
@@ -214,6 +215,9 @@ async def test_a_reply_goes_back_to_the_sender_on_the_same_thread(mailroom):
 async def test_successive_replacements_keep_delivering_to_the_current_coordinator(mailroom):
     first = mailroom.start("coord-auth", session_id="coord-first", flow_agent="coordinator", work_item_id=None)
     _, original = await mailroom.send("coord-auth", "start-12", "Which check is waiting?")
+    _, consumed = await mailroom.send("start-13", "coord-auth", "Already read")
+    await mailroom.call("coord-auth", "mail_read")
+    pending_by_id = {}
     predecessor = first
     for successor_id in ("coord-second", "coord-third"):
         current = mailroom.start("coord-auth", session_id=successor_id, flow_agent="coordinator", work_item_id=None)
@@ -231,6 +235,11 @@ async def test_successive_replacements_keep_delivering_to_the_current_coordinato
         assert await mailroom.call("coord-auth", "mail_send", to="user", subject="early", body="early") == (True, "unknown_session")
         _, pending = await mailroom.send("start-12", "coord-auth", "Before the switch to " + successor_id)
         assert mailroom.row(pending["id"]).to_session == predecessor.session_id
+        pending_by_id[pending["id"]] = predecessor.session_id
+        if predecessor is first:
+            # It was already announced in the predecessor but had not been read.
+            with write_transaction(db_uri=current.scope.db_uri) as session:
+                session.get(MailMessage, pending["id"]).announced_at = START
         _, who = await mailroom.call("start-12", "mail_who")
         assert sum(agent["name"] == "coord-auth" for agent in who["agents"]) == 1
 
@@ -239,7 +248,7 @@ async def test_successive_replacements_keep_delivering_to_the_current_coordinato
             claim = session.get(AskRow, f"continue-{successor_id}")
             claim.go_used_at = START
             session.add(claim)
-            mail.write_replaced_notice(session=session, owner=current.scope.user_id, project_id=current.scope.project_id,
+            mail.hand_off_mail(session=session, owner=current.scope.user_id, project_id=current.scope.project_id,
                                        session_id=successor_id, predecessor_id=predecessor.session_id,
                                        predecessor_name="coord-auth")
         predecessor = current
@@ -249,6 +258,19 @@ async def test_successive_replacements_keep_delivering_to_the_current_coordinato
     [notice] = listed["notices"]
     assert (notice["kind"], notice["subject"]) == ("notice", "replaced")
     assert "coord-auth" in notice["body"] and "coord-second" in notice["body"]
+    _, inherited = await mailroom.call("coord-auth", "mail_read")
+    assert {row["id"] for row in inherited["messages"]} == set(pending_by_id)
+    for mail_id, original_receiver in pending_by_id.items():
+        stored = mailroom.row(mail_id)
+        assert (stored.original_to_session, stored.to_session) == (original_receiver, current.session_id)
+        history = read_history(db_uri=current.scope.db_uri, owner=current.scope.user_id, session_id=original_receiver)
+        view = next(row for row in history.messages if row.id == mail_id)
+        assert view.to_session == original_receiver
+        if original_receiver == first.session_id:
+            assert view.wake_recipient.session_id == original_receiver
+        else:
+            assert view.wake_recipient is None
+    assert mailroom.row(consumed["id"]).to_session == first.session_id
     assert await mailroom.call("coord-auth", "mail_read") == (False, {"messages": []})
 
     _, reply = await mailroom.call("start-12", "mail_reply", id=original["id"], body="The lint check.")

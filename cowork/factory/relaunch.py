@@ -88,6 +88,7 @@ from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import (
     TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
     skill_refusal_headers, unique_launch_name,
@@ -522,6 +523,7 @@ def _relaunch_in_transaction(
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
+            replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
     launched = append_in_transaction(session=session, event=event)
@@ -622,6 +624,9 @@ def relaunch(
             session=db, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
         )
         project_path = memory_project_path(session=db, project_id=launch.project_id)
+        tiers = work_item_repository_tiers(
+            session=db, owner_user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
+        )
         tab = db.get(FactoryHostedTab, session_id)
         own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
@@ -630,7 +635,7 @@ def relaunch(
         # A failed repair, as on a full disk, is the sidecar's own failure, as
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
-    memory_md = FactoryLaunchMemory().compose(project_path=project_path)
+    memory_md = FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
     # Only Claude Code has a memory folder setting, as at the go.
     auto_memory_directory = (
         effective_memory_folder(db_uri=db_uri, owner=launch.user_id, project_id=launch.project_id)

@@ -80,8 +80,8 @@ TOOL_FIELDS = {
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
     "ask_user": {"question", "options", "files"},
-    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces"},
-    "memory_read": {"scope", "slot"},
+    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
+    "memory_read": {"scope", "slot", "repo"},
 }
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.
@@ -1341,7 +1341,8 @@ async def test_the_coordinators_tool_schemas(caller):
     assert tools["work_item_list"]["annotations"] == {"readOnlyHint": True}
     assert tools["session_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     propose = tools["session_propose"]["inputSchema"]
-    assert set(propose["required"]) == {"flow_agent", "start_line"}
+    assert set(propose["required"]) == {"flow_agent"}
+    assert "Required for work-item proposals" in propose["properties"]["start_line"]["description"]
     assert "coordinator" in propose["properties"]["flow_agent"]["enum"]
     assert "harness" not in propose["properties"]
     # The coordinator reads each recommendation's rule in tools/list.
@@ -1590,9 +1591,9 @@ async def test_only_the_current_coordinator_can_propose_its_replacement(caller, 
     seq = launch(scope, "original", "coord-alpha").row.seq
     token = capability_tokens.mint(purpose="mcp", session_id="original", scope=replace(scope, launch_seq=seq))
 
-    async def propose(predecessor):
+    async def propose(predecessor, **options):
         return await rpc(client, token, "tools/call", name="session_propose", arguments={
-            "flow_agent": "coordinator", "start_line": "Continue coordinating.", "replaces": predecessor,
+            "flow_agent": "coordinator", "replaces": predecessor, **options,
         })
 
     refused = (await propose("build-12"))["result"]
@@ -1601,7 +1602,7 @@ async def test_only_the_current_coordinator_can_propose_its_replacement(caller, 
     opened = (await propose("coord-alpha"))["result"]
     assert opened["isError"] is False
     ask_id = json.loads(opened["content"][0]["text"])["proposal_ask_id"]
-    assert (await propose("original"))["result"] == opened
+    assert (await propose("original", start_line="Continue coordinating."))["result"] == opened
     [card] = read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks
     assert card.ask_id == ask_id and card.proposal.replaces == "original"
     assert len(read_factory_state(db_uri=scope.db_uri).sessions) == 2
@@ -1623,6 +1624,7 @@ async def test_session_propose_refuses_work_outside_the_project_and_the_coordina
     def propose(**arguments):
         return call(client, coordinator, "session_propose", **{"flow_agent": "build", "start_line": "Go.", **arguments})
 
+    assert await call(client, coordinator, "session_propose", flow_agent="build", work_item_id=inside.id) == "invalid_argument"
     for work_item_id in (outside.id, theirs.id, "wi_999", "not-an-id"):
         assert await propose(work_item_id=work_item_id) == "not_your_work_item"
     for arguments in (

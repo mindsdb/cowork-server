@@ -122,6 +122,8 @@ FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
 
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
 LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
+#: Desktop sends the JSON exit receipt with a registration when it already observed that process exit.
+KNOWN_EXIT_HEADER = "X-Cowork-Known-Exit"
 
 #: Desktop main's durable position in the active store's notification stream.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
@@ -748,7 +750,7 @@ GoRefusal = Literal[
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 StartRefusal = Literal[
     # A missing page, another owner's or Project's page, a page outside the
-    # nine analysis kinds, or a page in the Trash.
+    # nine analysis kinds, or an archived page.
     "update_page_not_found",
     # The Start's text no longer holds the page's ``library:`` address.
     "update_page_not_in_text",

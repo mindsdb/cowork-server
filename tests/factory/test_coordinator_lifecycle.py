@@ -4,15 +4,18 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import event
 
 from cowork.factory import events as ev
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT,
 )
-from cowork.factory.coordinator_lifecycle import INTERVAL, CoordinatorChanged, check_thresholds, propose_replacement
+from cowork.factory.coordinator_lifecycle import INTERVAL, CoordinatorChanged, _due, check_thresholds, propose_replacement
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
+from cowork.factory.records_delete import delete_all_records
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.write_path import read_transaction
 from tests.factory.test_coordinator import _start
 from tests.factory.test_hosted_tab_relaunch import Agent, hook_scope, spawned, worked, stop_now
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, START_HEADERS, _client, check, store  # noqa: F401
@@ -99,6 +102,8 @@ async def test_replace_on_idle_requests_fresh_note_once(store):
         assert replay.status_code == 200, replay.text
         assert replay.json()["commands"] == []
         assert (await card(client, store))["stage"] == "writing"
+        [writing] = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+        assert writing.coordinator_writing
         assert (await answer(client, store, opened, "cancel")).status_code == 409
         command, = selected.json()["commands"]
         for outcome in ("authorized", "dispatched"):
@@ -115,6 +120,99 @@ async def test_replace_on_idle_requests_fresh_note_once(store):
         append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
         ready = await card(client, store)
         assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (opened["ask_id"], "review", "New handoff")
+        [review] = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+        assert not review.coordinator_writing
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            **scope, data=ev.TurnStartedData(turn_index=3, opened_by="user"),
+        ))
+        assert await card(client, store) is None
+        assert (await answer(client, store, opened, "replace")).status_code == 409
+
+
+async def test_change_of_conversation_abandons_accepted_replacement(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        scope = hook_scope(store=store, agent=agent)
+        ask_id = propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id)
+        assert (await answer(client, store, await card(client, store), "replace")).status_code == 200
+        append_event(db_uri=store.db_uri, event=ev.ConversationStarted(
+            **(scope | {"harness_session_id": str(uuid4())}),
+            data=ev.ConversationStartedData(opened_by="clear", previous_harness_session_id=agent.conversation),
+        ))
+        assert await card(client, store) is None
+        assert propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id) != ask_id
+
+
+async def test_live_coordinator_keeps_its_first_start_clock_after_delete_all_records(store):
+    async with _client() as client:
+        first = datetime.now(UTC) - timedelta(hours=1)
+        agent = await coordinator(client, store, first)
+        delete_all_records(db_uri=store.db_uri, user_id=OWNER)
+        # A later SessionStart on the retained launch must keep the original deadline.
+        append_event(db_uri=store.db_uri, event=ev.SessionStarted(
+            **hook_scope(store=store, agent=agent), data=ev.SessionStartedData(cwd="/work/wt"),
+        ))
+        check_thresholds(db_uri=store.db_uri, now=first + INTERVAL - timedelta(seconds=1))
+        assert await card(client, store) is None
+        check_thresholds(db_uri=store.db_uri, now=first + INTERVAL)
+        assert (await card(client, store))["kind"] == "coordinator_replace"
+
+
+async def test_reminder_tick_uses_the_active_coordinator_index_before_a_reminder_is_due(store):
+    now = datetime.now(UTC)
+    async with _client() as client:
+        await coordinator(client, store, now)
+    with read_transaction(db_uri=store.db_uri) as session:
+        connection = session.connection()
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append((statement, parameters))
+
+        event.listen(connection, "before_cursor_execute", capture)
+        try:
+            assert list(_due(session, now)) == []
+        finally:
+            event.remove(connection, "before_cursor_execute", capture)
+        # The idle path reads no event timestamps or per-agent rows after this indexed query.
+        [(statement, parameters)] = statements
+        plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+        assert any("USING INDEX ix_factory_coordinator_reminders" in step for *_, step in plan), plan
+
+
+def test_migration_recovers_first_native_start_or_retained_launch_after_records_deletion(factory_home, empty_factory_database):
+    from alembic import command
+    from cowork.factory.connection_rules import migration_engine
+    from cowork.factory.lineage import factory_alembic_config
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "e97b69664e07")
+            connection.exec_driver_sql("""
+                INSERT INTO factory_session_rows (session_id, user_id, project_id, projection)
+                VALUES ('running','owner','project','{"flow_agent":"coordinator","harness":"claude_code"}'),
+                       ('purged','owner','project','{"flow_agent":"coordinator","reseeded_launch_seq":4,"conversation_count":1}'),
+                       ('starting','owner','project','{"flow_agent":"coordinator","reseeded_launch_seq":5,"conversation_count":0}')
+            """)
+            for seq, session_id, kind, source in (
+                (1, "running", "session.started", "engine"),
+                (2, "running", "session.started", "hook"), (3, "running", "session.started", "hook"),
+                (4, "purged", "session.launching", "launcher"), (5, "starting", "session.launching", "launcher"),
+            ):
+                connection.exec_driver_sql("""
+                    INSERT INTO factory_events (seq, event_id, schema_version, kind, at, received_at, user_id, project_id,
+                                                session_id, harness, source, data)
+                    VALUES (?, ?, 1, ?, ?, CURRENT_TIMESTAMP, 'owner', 'project', ?, 'claude_code', ?, '{}')
+                """, (seq, str(uuid4()), kind, f"2026-12-10 12:00:0{seq}", session_id, source))
+            command.upgrade(config, "4d72b9ea6f31")
+            assert connection.exec_driver_sql("""
+                SELECT session_id, coordinator_first_started_at FROM factory_session_rows ORDER BY session_id
+            """).all() == [("purged", "2026-12-10 12:00:04"), ("running", "2026-12-10 12:00:02"), ("starting", None)]
+    finally:
+        engine.dispose()
 
 
 async def test_stop_with_note_shows_restart_until_same_session_works(store):

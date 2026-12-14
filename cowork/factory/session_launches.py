@@ -109,9 +109,13 @@ def owes_start_line(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) ->
     (``ended_by_user_in_transaction``)."""
     if opened_the_trust_step(launch=launch):
         return True
-    if launch.harness != "codex_tab" or SessionLaunchingData.model_validate(launch.data).relaunch != "start_again":
+    if launch.harness != "codex_tab":
         return False
-    return not registered_on(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
+    data = SessionLaunchingData.model_validate(launch.data)
+    if data.relaunch == "start_again":
+        return not registered_on(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
+    # A coordinator's reviewed line is still owed if trust changed between its go and its first spawn.
+    return data.replaces is not None and trust_step_in_place(launch=launch, tab=tab)
 
 
 def start_lines_owed_in_transaction(*, session: Session, rows: Collection[SessionRow]) -> set[str]:
@@ -378,7 +382,7 @@ def active_agent_launch_in_transaction(
 def latest_findings_page_ids_in_transaction(
     *, session: Session, user_id: str, project_id: str, session_ids: Collection[str],
 ) -> dict[str, str]:
-    """The findings page each session most recently saved in this project, among the pages outside the Trash, by
+    """The findings page each session most recently saved in this project, among the listed pages, by
     session ID, in the caller's transaction: a writer's own newest findings page, or else the findings page an
     update agent saved its newest version of (``cowork.factory.library_update``). A session that saved none has
     no entry."""
@@ -421,7 +425,7 @@ def latest_findings_page_ids_in_transaction(
 
 def latest_findings_page_id(*, db_uri: str, user_id: str, project_id: str, session_id: str) -> str | None:
     """Return the findings page this writer most recently saved in this
-    project, among the pages outside the Trash."""
+    project, among the listed pages."""
     with read_transaction(db_uri=db_uri) as db:
         return latest_findings_page_ids_in_transaction(
             session=db, user_id=user_id, project_id=project_id, session_ids=[session_id],

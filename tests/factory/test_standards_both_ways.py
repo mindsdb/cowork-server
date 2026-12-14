@@ -3,10 +3,13 @@ session, at its go and at its relaunch, with Memory on and off, through the rout
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured in an export
 of bde243d45. That commit has no standards, and its Review launches include the approval for GitHub thread actions.
 
-With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte. With all three
-saved, each agent gets exactly the standards it takes, with Memory on and off alike: after the rest of a hosted tab's
-memory.md, and in an engine session's instructions after its memory and before the memory proposal instruction. An
-engine session's go still answers an empty memory.md.
+With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte, but for the memory
+proposal instruction that ends an engine session's instructions, whose lines on repository facts came after the base
+(``BASE_MEMORY_PROPOSAL_INSTRUCTION``). With all three saved, each agent gets exactly the standards it takes, with
+Memory on and off alike: after the rest of a hosted tab's memory.md, and in an engine session's instructions after its
+memory and before the memory proposal instruction. An engine session's go still answers an empty memory.md. Review's
+and PR review's frames gained a line after the base, right after the one that reads the work item, that has the agent
+list its provisional findings before it reads a repository's facts (``with_findings_first``).
 
 To capture the base again, export bde243d45 with `git archive`, copy both_ways_standards.py into its tests/factory,
 and run that file there as a test file with STANDARDS_BOTH_WAYS_CAPTURE naming this fixture's path and
@@ -19,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.launch_frame import FINDINGS_BEFORE_FACTS, FINDINGS_FIRST_AGENTS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.standards import STANDARDS_HEADING, STANDARDS_PRECEDENCE
 from cowork.factory.standards_contract import FACTORY_STANDARD_PATH
@@ -59,8 +63,52 @@ def signed_in(monkeypatch):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
 
 
+#: The memory proposal instruction that ends every engine session's instructions at the base. Repository facts came
+#: after the base and add lines to it on reading and citing a repository's facts, so the head ends an engine session's
+#: instructions with ``MEMORY_PROPOSAL_INSTRUCTION`` instead.
+BASE_MEMORY_PROPOSAL_INSTRUCTION = (
+    "When the user corrects you or states a preference for later work, call memory_propose once "
+    "with the rule and the user's exact typed words as quote, without asking first, then keep working. "
+    "A one-off instruction for the current task is not a rule."
+)
+
+
+def _with_head_instruction(launch: StandardsLaunch) -> StandardsLaunch:
+    """``launch`` with the head's memory proposal instruction in place of the base's, which ends an engine session's
+    instructions."""
+    if launch.engine_instructions is None:
+        return launch
+    assert launch.engine_instructions.endswith(BASE_MEMORY_PROPOSAL_INSTRUCTION)
+    before = launch.engine_instructions.removesuffix(BASE_MEMORY_PROPOSAL_INSTRUCTION)
+    return launch.model_copy(update={"engine_instructions": before + MEMORY_PROPOSAL_INSTRUCTION})
+
+
+#: The frame's line that reads the work item, which the head's Review and PR review frames follow with
+#: ``FINDINGS_BEFORE_FACTS``.
+READ_ITEM_LINE = "Read the work item, its description and its gates"
+
+
+def with_findings_first(text: str) -> str:
+    """``text`` with ``FINDINGS_BEFORE_FACTS`` right after its frame's line that reads the work item, as the head's
+    Review and PR review frames have it."""
+    lines = text.split("\n")
+    at, = (index for index, line in enumerate(lines) if line.startswith(READ_ITEM_LINE))
+    return "\n".join([*lines[:at + 1], FINDINGS_BEFORE_FACTS, *lines[at + 1:]])
+
+
+def _with_head_frame(launch: StandardsLaunch) -> StandardsLaunch:
+    """A Review or PR review ``launch`` with the head's line on provisional findings in the text that holds its frame:
+    a Claude Code agent's memory.md or an engine session's instructions. A Codex tab's text holds no frame."""
+    if launch.case.flow_agent not in FINDINGS_FIRST_AGENTS:
+        return launch
+    return launch.model_copy(update={
+        field: with_findings_first(text) for field in ("memory_md", "engine_instructions")
+        if (text := getattr(launch, field)) is not None and READ_ITEM_LINE in text
+    })
+
+
 def _base(case: StandardsCase) -> list[StandardsLaunch]:
-    return [launch for launch in BASE.launches if launch.case == case]
+    return [_with_head_frame(_with_head_instruction(launch)) for launch in BASE.launches if launch.case == case]
 
 
 async def _run(

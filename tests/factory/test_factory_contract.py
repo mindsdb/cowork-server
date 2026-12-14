@@ -37,6 +37,7 @@ def test_the_mirrored_values():
     assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
     assert contract.REPLACED_SESSION_HEADER == "X-Factory-Replaced-Session"
     assert contract.LAUNCH_SEQ_HEADER == "X-Cowork-Launch-Seq"
+    assert contract.KNOWN_EXIT_HEADER == "X-Cowork-Known-Exit"
     assert contract.SESSION_RECORDS_PATH == "/api/v1/factory/sessions/{session_id}/records"
     assert contract.FACTORY_RECORDS_PATH == "/api/v1/factory/records"
     assert get_args(contract.RecordsDeleteRefusal) == ("agent_running", "unknown_agent")

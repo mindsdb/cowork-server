@@ -58,7 +58,9 @@ AskKind = Literal[
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
                                     "coordinator_replace", "coordinator_restart"})
 MemorySlot = Literal["profile", "rules", "lessons"]
-MemoryScope = Literal["global", "project"]
+#: A repository item is a fact an agent learned about one of its work item's
+#: repositories; it lives in that repository's ``lessons`` slot.
+MemoryScope = Literal["global", "project", "repository"]
 
 
 class Grant(BaseModel):
@@ -173,17 +175,35 @@ class RuleItem(BaseModel):
     replaces: str | None = None
     replaces_kind: Literal["always", "never", "when"] | None = Field(default=None, exclude_if=lambda value: value is None)
     learned_by_anton: bool = False
+    #: A repository fact's tier: the host and repository path, such as ``github.com/mindsdb/cowork-server``.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The repository path's last segment, such as ``cowork-server``.
+    repo_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The command the fact's evidence ran, as Cowork displays it.
+    command: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sequence of the ``tool.used`` event the fact cites; a Save copies that event beside the fact.
+    evidence_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _repository(self) -> Self:
+        if (self.scope == "repository") != (self.repo is not None) or (self.repo is None) != (self.repo_name is None):
+            raise ValueError("Only a repository fact names its repository")
+        if self.scope == "repository" and self.slot != "lessons":
+            raise ValueError("A repository fact is a lesson")
+        return self
 
 
-#: Where the changed file sits: a memory tier, or the user's standards in Cowork's home. Mirrored in cowork's
-#: parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
-MemoryChangeScope = Literal["global", "project", "managed", "standards"]
+#: Where the changed file sits: a memory tier, a repository's facts, or the user's standards in Cowork's home.
+#: Mirrored in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+MemoryChangeScope = Literal["global", "project", "managed", "repository", "standards"]
 
 
 class MemoryChange(BaseModel):
     #: A ``StandardSlot`` exactly when ``scope`` is ``standards``.
     slot: MemorySlot | StandardSlot
     scope: MemoryChangeScope
+    #: The repository tier's host and path, for the repository scope only.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
     external_version_id: str
     diff: str
     initial_snapshot: bool = False
@@ -334,6 +354,8 @@ class Ask(AskOpening):
 
 
 class OpenAsk(Ask):
+    #: A replacement waiting for the incumbent's handoff has no action for the user yet.
+    coordinator_writing: bool = Field(default=False, exclude_if=lambda value: not value)
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     opened_seq: int = 0
     project_id: str

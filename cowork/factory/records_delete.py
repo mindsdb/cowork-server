@@ -307,6 +307,10 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "factory_launch_cancellations": "the go a cancelled launch can no longer use, which the work item's flow reads",
     "asks": "the person's asks and answers stay, hand-off asks included",
     "factory_memory_rule_quotes": "memory stays, with the turns its rules quote",
+    "factory_memory_sources": (
+        "memory stays, with the command each repository fact cites and the agent behind each lesson Cowork saved, "
+        "on a card or by Autopilot"
+    ),
     "factory_mail": "mail stays, with the agents that sent and received it",
     "library_pages": "Library pages stay, with the agent that wrote them",
     "library_tray_sends": (
@@ -839,8 +843,7 @@ def apply_pending_records_delete_at_start(*, db_uri: str) -> None:
     remove the files ended engine agents still wait on.
 
     Each step runs on its own, and one that fails logs its error's class
-    while the start goes on to serve, as the Library's start purge does. A
-    marker whose delete or scrub fails stays for the next start. The
+    while the start goes on to serve. A marker whose delete or scrub fails stays for the next start. The
     checkpoint copies the WAL into the database and empties it, so nothing an
     earlier process deleted stays in the WAL file; one that fails is left for
     the next start's.

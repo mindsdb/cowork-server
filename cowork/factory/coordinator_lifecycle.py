@@ -8,6 +8,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
+from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import finish_in_transaction, record_opening_in_transaction, withdraw_in_transaction
@@ -17,7 +18,9 @@ from cowork.factory.events import STREAM_SOURCES, SessionLaunchingData
 from cowork.factory.library import _head_body, _markdown
 from cowork.factory.library_contracts import PageActor
 from cowork.factory.library_listing import listed
-from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow, LibraryPageRow, PageVersionRow
+from cowork.factory.models import (
+    COORDINATOR_REMINDER_CANDIDATE, AskRow, FactoryEventRow, FactorySessionRow, LibraryPageRow, PageVersionRow,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, uncancelled_launch
 from cowork.factory.session_resume import ResumeNote
@@ -251,11 +254,14 @@ def observe_event(*, session: Session, event: FactoryEventRow) -> None:
             return
         # Stop now supersedes this wrap-up. A completed Stop without its fresh note cannot offer Start.
         stop_now = event.kind == "stop.requested" and event.data.get("how") == "now"
+        # A new conversation can abandon the wrap-up, and a terminal turn can resume the reviewed incumbent.
+        abandoned = (ask.kind == "coordinator_replace" and ask.sent_at is not None and ask.decision != "replace_on_start"
+                     and state != "stopped" and not record.projection.get("stop_attempt"))
         if ask.kind == "coordinator_replace" and (
             stop_now or state == "stopped" and not reviewing_replacement(session=session, ask_id=ask.ask_id, **scope)
         ):
             withdraw_in_transaction(session=session, row=ask, reason="coordinator_stopped")
-        elif state in ("done", "failed") or ask.kind == "coordinator_restart" and state != "stopped":
+        elif abandoned or state in ("done", "failed") or ask.kind == "coordinator_restart" and state != "stopped":
             withdraw_in_transaction(session=session, row=ask, reason="coordinator_state_changed")
         else:
             return
@@ -284,10 +290,9 @@ def _due(session: Session, now: datetime) -> Iterator[tuple[FactoryEventRow, Lif
     ).exists()
     candidates = session.exec(select(FactorySessionRow).where(
         ~open_card, visible_coordinator(col(FactorySessionRow.session_id)),
-        col(FactorySessionRow.projection)["flow_agent"].as_string() == "coordinator",
-        col(FactorySessionRow.projection)["state"].as_string().in_((
-            "working", "idle", "needs_you", "waiting_outside", "limit_reached", "stopped",
-        )),
+        COORDINATOR_REMINDER_CANDIDATE,
+        or_(col(FactorySessionRow.coordinator_first_started_at) <= now - INTERVAL,
+            col(FactorySessionRow.projection)["state"].as_string() == "stopped"),
     ))
     for record in candidates:
         if record.projection["state"] == "stopped":
@@ -297,13 +302,8 @@ def _due(session: Session, now: datetime) -> Iterator[tuple[FactoryEventRow, Lif
                 continue
             kind: LifecycleKind = "coordinator_restart"
         else:
-            first = session.exec(select(FactoryEventRow.at).where(
-                FactoryEventRow.kind == "session.started", FactoryEventRow.user_id == record.user_id,
-                FactoryEventRow.project_id == record.project_id, FactoryEventRow.session_id == record.session_id,
-                FactoryEventRow.harness == record.projection["harness"], col(FactoryEventRow.work_item_id).is_(None),
-            ).order_by(FactoryEventRow.seq).limit(1)).first()
-            if first is None or now - first < INTERVAL:
-                continue
+            first = record.coordinator_first_started_at
+            assert first is not None
             mark = first + ((now - first) // INTERVAL) * INTERVAL
             latest = session.exec(_asks(owner=record.user_id, project_id=record.project_id, session_id=record.session_id)
                                   .where(AskRow.kind == "coordinator_replace", AskRow.state == "answered",
