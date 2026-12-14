@@ -1,18 +1,19 @@
-"""Both ways for the work item page's Start and sign-off by hand: what each action did at c0ede578c, beside what the
+"""Both ways for the work item page's Start and sign-off by hand: what each action did at 2721856a3, beside what the
 head does with it, cell by cell (both_ways_next_agent.py).
 
-The base column comes from ``FIXTURE``, which the same module captured in an export of c0ede578c. That commit has
-no next-agent route, so every Start there answers the router's 404, and its sign-off by hand runs its own gate.
-Each cell is one expectation:
+The base column comes from ``FIXTURE``, which the same module captured in an export of 2721856a3, factory-m0's
+commit the branch last merged. That commit has no next-agent route, so every Start there answers the router's 404,
+and its sign-off by hand runs its own gate. Each cell is one expectation:
 
 - Must hold: a stranded item made startable. After Not now on the next-agent ask, with the agent running or ended
   (which opens no ended card), the page's Start opens the following agent's ask, and its run again of an ended
   agent opens a redo. A running Build or Review with no Cowork tools, which can't hand off, takes a sign-off by
   hand. A cell catches when an ask that can start the wanted agent, or the sign-off, is open after the action.
 - Must stay free: a Draft or a closed item, an ask or a go that already holds the hand-off, a run again beside a
-  running agent, and every action without the window's proof. A cell is flagged when the action opens a second
-  open hand-off ask on one session, opens an ask on an item that isn't in progress, writes without the proof, or
-  opens a run again beside a running agent.
+  running agent, a Start of the agent after Start work on an item with no kind yet, and every action without the
+  window's proof. A cell is flagged when the action opens a second open hand-off ask on one session, opens an ask
+  on an item that isn't in progress, writes without the proof, opens a run again beside a running agent, or opens
+  an ask that starts an agent after Start work on an item with no kind yet.
 - Other: the rest, such as a Start while the agent runs and before its sign-off, which the page doesn't offer.
 
 Every cell whose outcome changed names its reason in ``EXPLAINED``, every reason there still names a changed cell,
@@ -44,8 +45,9 @@ from tests.factory.both_ways_next_agent import (  # noqa: F401 - api and desk ar
     run_group,
 )
 
-BASE_COMMIT = "c0ede578c5206d74c42a1b81f830ab377b1b8091"
-FIXTURE = Path(__file__).parent / "fixtures" / "next_agent_both_ways_c0ede578c.json"
+BASE_COMMIT = "2721856a3a2f9d3712241910f6a8b15d55b31143"
+BASE_SHORT = BASE_COMMIT[:9]
+FIXTURE = Path(__file__).parent / "fixtures" / f"next_agent_both_ways_{BASE_SHORT}.json"
 BASE = CellRuns.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 BASE_RUNS: dict[Cell, CellRun] = {run.cell: run for run in BASE.runs}
 TABLE_VAR = "NEXT_AGENT_BOTH_WAYS_TABLE"
@@ -91,10 +93,16 @@ def situation_class(*, cell: Cell) -> str:
     return WAIT_CLASSES[cell.situation.wait]
 
 
+def _starts_before_kind(*, cell: Cell) -> bool:
+    """Whether the cell's Start asks for the agent after Start work on an item with no kind yet, which comes from
+    the kind Start work's sign-off picks (``handoffs.following_agent``)."""
+    return cell.situation.work_kind is None and cell.action == "start_next"
+
+
 def expectation(*, cell: Cell) -> Expectation:
     kind = situation_class(cell=cell)
     wait = cell.situation.wait
-    if kind in (NO_PROOF, DRAFT, CLOSED) or kind in HOLDING:
+    if kind in (NO_PROOF, DRAFT, CLOSED) or kind in HOLDING or _starts_before_kind(cell=cell):
         return "must stay free"
     if cell.action == "run_again" and wait in RUNNING_WAITS:
         return "must stay free"
@@ -123,6 +131,8 @@ def flags(*, run: CellRun) -> list[str]:
         found.append("a write without the window's proof")
     if run.opened and cell.action == "run_again" and cell.situation.wait in RUNNING_WAITS:
         found.append("a run again beside a running agent")
+    if run.wanted_open and _starts_before_kind(cell=cell):
+        found.append("an ask for the agent after Start work before the item has its kind")
     return found
 
 
@@ -152,7 +162,7 @@ START_ACTIONS: tuple[Action, ...] = ("start_next", "run_again")
 WITH_FOLLOWING = ("start_work", "build")
 
 NO_ROUTE_PROOF = (
-    "c0ede578c has no next-agent route, so the router answered 404. The head's route takes the window's proof, as "
+    f"{BASE_SHORT} has no next-agent route, so the router answered 404. The head's route takes the window's proof, as "
     "the gate does, and refuses a request without it before it reads anything."
 )
 DRAFT_NOT_OPEN = (
@@ -174,22 +184,22 @@ EMPTY_ASK_JOINS = (
 )
 STILL_RUNS = "The current agent still runs, so its run again answers agent_running and opens nothing beside it."
 AFTER_NOT_NOW = (
-    "After the user's Not now, no ask held the hand-off, and c0ede578c's page had no Start, so the item waited "
+    f"After the user's Not now, no ask held the hand-off, and {BASE_SHORT}'s page had no Start, so the item waited "
     "for the agent to hand off again. The head's Start opens the following agent's one ask through the gate's own "
     "opening."
 )
 AFTER_NOT_NOW_ENDED = (
     "End agent opens no ended card when the agent's newest hand-off ask is a next-agent ask the sidecar opened "
-    "(handoffs.agent_ended), and c0ede578c's page had no Start, so nothing could start the following agent. The "
+    f"(handoffs.agent_ended), and {BASE_SHORT}'s page had no Start, so nothing could start the following agent. The "
     "head's Start opens its one ask through the gate's own opening."
 )
 REDO_AFTER_END = (
     "End agent opens no ended card when the agent's newest hand-off ask is a next-agent ask the sidecar opened "
-    "(handoffs.agent_ended), so nothing could run the agent again at c0ede578c. The head's run again opens one "
+    f"(handoffs.agent_ended), so nothing could run the agent again at {BASE_SHORT}. The head's run again opens one "
     "redo ask that names the ended session in redo_of, as the card's Rerun would."
 )
 SIGNED_OFF = (
-    "The user already signed this agent off, and its next-agent ask got Not now. c0ede578c's gate opened a "
+    f"The user already signed this agent off, and its next-agent ask got Not now. {BASE_SHORT}'s gate opened a "
     "second sign-off for work the user had accepted. The head's gate refuses signed_off "
     "(handoffs.open_manual_gate_in_transaction) and opens nothing."
 )
@@ -215,6 +225,10 @@ CARD_RERUN = (
     "and one redo ask opens."
 )
 GO_WAITS = "A Start is recorded and its tab hasn't started, so Start answers go_pending and opens nothing."
+NO_KIND_NO_NEXT = (
+    "The item has no kind yet, so Start work runs alone until its sign-off picks the kind, and no agent comes after "
+    "it (handoffs.following_agent). Start of the agent after it answers invalid_agent and opens nothing."
+)
 
 #: Every change between the base and the head, by group, action and kind of situation, and why.
 EXPLAINED: dict[Change, str] = {
@@ -228,7 +242,7 @@ EXPLAINED: dict[Change, str] = {
             base=NOT_FOUND, head="409 sign_off_required", reason=DRAFT_FIRST),
     **_each(groups=("build",), actions=("start_next",), situation=RUNNING,
             base=NOT_FOUND, head="201 opened next", reason=EMPTY_ASK_JOINS),
-    **_each(groups=("start_work", "build", "review"), actions=("run_again",), situation=RUNNING,
+    **_each(groups=("start_work", "build", "review", "no_kind"), actions=("run_again",), situation=RUNNING,
             base=NOT_FOUND, head="409 agent_running", reason=STILL_RUNS),
     **_each(groups=WITH_FOLLOWING, actions=("start_next",), situation=NOT_NOW,
             base=NOT_FOUND, head="201 opened next", reason=AFTER_NOT_NOW),
@@ -256,10 +270,15 @@ EXPLAINED: dict[Change, str] = {
             base=NOT_FOUND, head="409 sign_off_required", reason=CARD_NO_DRAFT),
     **_each(groups=("build",), actions=("start_next",), situation=ENDED_CARD,
             base=NOT_FOUND, head="201 opened next", reason=CARD_START),
-    **_each(groups=("start_work", "build", "review"), actions=("run_again",), situation=ENDED_CARD,
+    **_each(groups=("start_work", "build", "review", "no_kind"), actions=("run_again",), situation=ENDED_CARD,
             base=NOT_FOUND, head="201 opened next", reason=CARD_RERUN),
     **_each(groups=("start_work", "build", "review"), actions=START_ACTIONS, situation=GO_PENDING,
             base=NOT_FOUND, head="409 go_pending", reason=GO_WAITS),
+    **_each(groups=("no_kind",), actions=("run_again",), situation=GO_PENDING,
+            base=NOT_FOUND, head="409 go_pending", reason=GO_WAITS),
+    **{change: reason for situation in (RUNNING, ENDED_CARD, GO_PENDING)
+       for change, reason in _each(groups=("no_kind",), actions=("start_next",), situation=situation,
+                                   base=NOT_FOUND, head="422 invalid_agent", reason=NO_KIND_NO_NEXT).items()},
 }
 
 
@@ -355,8 +374,8 @@ def _table(*, rows: list[Row]) -> str:
         f"flags {flagged_head}. The head loses {lost} catches and adds {new} flags.",
         "",
         "tests/factory/test_next_agent_both_ways.py wrote this table from real runs through the routes desktop "
-        "calls. The base column is the fixture tests/factory/fixtures/next_agent_both_ways_c0ede578c.json, which "
-        "tests/factory/both_ways_next_agent.py captured in an export of c0ede578c. No measured rates exist for "
+        f"calls. The base column is the fixture tests/factory/fixtures/{FIXTURE.name}, which "
+        f"tests/factory/both_ways_next_agent.py captured in an export of {BASE_SHORT}. No measured rates exist for "
         "these situations, so every cell weighs the same, and each count per 100 counts cells, not work items in "
         "use.",
         "",

@@ -74,7 +74,9 @@ class ToolHook(HookInput):
 class PermissionRequest(ToolHook):
     tool_use_id: str | None = None
     hook_event_name: Literal["PermissionRequest"]
-    permission_suggestions: list[dict[str, JsonValue]] = Field(default_factory=list)
+    #: Absent for AskUserQuestion, ExitPlanMode and an ask plan mode forced, and empty for an MCP tool whose
+    #: server marks it ``requiresUserInteraction`` (Claude Code 2.1.337).
+    permission_suggestions: list[dict[str, JsonValue]] | None = None
 
 
 class PostToolUse(ToolHook):
@@ -212,6 +214,9 @@ HOOK_INPUT = TypeAdapter(ClaudeHook)
 def source_event_id(payload: ClaudeHook) -> str | None:
     if isinstance(payload, (PostToolUse, PostToolUseFailure)):
         return payload.tool_use_id
+    if isinstance(payload, PreCompact) and payload.started_at is not None:
+        # The relay stamps each invocation before transport retries. A retry after Cancel still belongs to the old card.
+        return f"compact:{payload.started_at.isoformat()}"
     if isinstance(payload, Elicitation):
         return payload.elicitation_id
     return None

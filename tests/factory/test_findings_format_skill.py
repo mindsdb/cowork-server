@@ -145,6 +145,7 @@ def test_replies_cite_the_passage_and_the_sends_thread_on_the_writers_own_page()
     assert re.search(r"^Build: ", replies, flags=re.M)
     assert "right before `## How I checked`" in body
     assert "Quote the passage's text with `>` at the start of each line" in body
-    assert "With `tray_read`, number the notes in the order it returns them" in body
+    assert "With `tray_read`, use each note's `number`" in body
+    assert "the address on the message's `Thread:` line" in body
     assert "Never write them on a page another agent wrote" in body
     assert replies in page("answered_item.md")

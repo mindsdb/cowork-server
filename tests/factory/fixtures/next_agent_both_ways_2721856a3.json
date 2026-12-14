@@ -1,12 +1,13 @@
 {
-  "commit": "c0ede578c5206d74c42a1b81f830ab377b1b8091",
+  "commit": "2721856a3a2f9d3712241910f6a8b15d55b31143",
   "runs": [
     {
       "cell": {
         "situation": {
           "state": "draft",
           "agent": null,
-          "wait": "first_go_pending"
+          "wait": "first_go_pending",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -24,7 +25,8 @@
         "situation": {
           "state": "draft",
           "agent": null,
-          "wait": "first_go_pending"
+          "wait": "first_go_pending",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -42,7 +44,8 @@
         "situation": {
           "state": "draft",
           "agent": null,
-          "wait": "first_go_pending"
+          "wait": "first_go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -60,7 +63,8 @@
         "situation": {
           "state": "draft",
           "agent": null,
-          "wait": "first_go_pending"
+          "wait": "first_go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -78,7 +82,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -96,7 +101,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -114,7 +120,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -132,7 +139,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -150,7 +158,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -170,7 +179,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -188,7 +198,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -206,7 +217,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -224,7 +236,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -242,7 +255,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -260,7 +274,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -280,7 +295,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -298,7 +314,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -316,7 +333,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -334,7 +352,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -352,7 +371,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -370,7 +390,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -390,7 +411,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -408,7 +430,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -426,7 +449,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -444,7 +468,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -462,7 +487,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -480,7 +506,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -498,7 +525,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -516,7 +544,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -534,7 +563,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -552,7 +582,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -570,7 +601,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -588,7 +620,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -606,7 +639,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -624,7 +658,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -642,7 +677,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -660,7 +696,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -678,7 +715,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -696,7 +734,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -714,7 +753,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -732,7 +772,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -750,7 +791,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -768,7 +810,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -786,7 +829,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -804,7 +848,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -822,7 +867,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "start_work",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -840,7 +886,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -858,7 +905,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -876,7 +924,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -894,7 +943,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -912,7 +962,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -932,7 +983,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -950,7 +1002,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -968,7 +1021,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -986,7 +1040,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1004,7 +1059,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1022,7 +1078,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1042,7 +1099,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now"
+          "wait": "not_now",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1060,7 +1118,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -1078,7 +1137,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -1096,7 +1156,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1114,7 +1175,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1132,7 +1194,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1152,7 +1215,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "not_now_ended"
+          "wait": "not_now_ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1170,7 +1234,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -1188,7 +1253,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -1206,7 +1272,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1224,7 +1291,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1242,7 +1310,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1260,7 +1329,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1278,7 +1348,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -1296,7 +1367,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -1314,7 +1386,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1332,7 +1405,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1350,7 +1424,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1368,7 +1443,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1386,7 +1462,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -1404,7 +1481,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -1422,7 +1500,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1440,7 +1519,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1458,7 +1538,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1476,7 +1557,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1494,7 +1576,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -1512,7 +1595,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -1530,7 +1614,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1548,7 +1633,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1566,7 +1652,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1584,7 +1671,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1602,7 +1690,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -1620,7 +1709,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -1638,7 +1728,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1656,7 +1747,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1674,7 +1766,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1692,7 +1785,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "build",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1710,7 +1804,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1728,7 +1823,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1746,7 +1842,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1766,7 +1863,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "running"
+          "wait": "running",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1784,7 +1882,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1802,7 +1901,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1820,7 +1920,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1838,7 +1939,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "next_open"
+          "wait": "next_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1856,7 +1958,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1874,7 +1977,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1892,7 +1996,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1910,7 +2015,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "sign_off_open"
+          "wait": "sign_off_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -1928,7 +2034,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -1946,7 +2053,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -1964,7 +2072,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -1982,7 +2091,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "ended_card"
+          "wait": "ended_card",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2000,7 +2110,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2018,7 +2129,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2036,7 +2148,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2054,7 +2167,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "plan_open"
+          "wait": "plan_open",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2072,7 +2186,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2090,7 +2205,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2108,7 +2224,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2126,7 +2243,8 @@
         "situation": {
           "state": "in_progress",
           "agent": "review",
-          "wait": "go_pending"
+          "wait": "go_pending",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2144,7 +2262,8 @@
         "situation": {
           "state": "done",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -2162,7 +2281,8 @@
         "situation": {
           "state": "done",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -2180,7 +2300,8 @@
         "situation": {
           "state": "done",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2198,7 +2319,8 @@
         "situation": {
           "state": "done",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2216,7 +2338,8 @@
         "situation": {
           "state": "done",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2234,7 +2357,8 @@
         "situation": {
           "state": "done",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2252,7 +2376,8 @@
         "situation": {
           "state": "done",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -2270,7 +2395,8 @@
         "situation": {
           "state": "done",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -2288,7 +2414,8 @@
         "situation": {
           "state": "done",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2306,7 +2433,8 @@
         "situation": {
           "state": "done",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2324,7 +2452,8 @@
         "situation": {
           "state": "done",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2342,7 +2471,8 @@
         "situation": {
           "state": "done",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2360,7 +2490,8 @@
         "situation": {
           "state": "done",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2378,7 +2509,8 @@
         "situation": {
           "state": "done",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2396,7 +2528,8 @@
         "situation": {
           "state": "done",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2414,7 +2547,8 @@
         "situation": {
           "state": "done",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2432,7 +2566,8 @@
         "situation": {
           "state": "dropped",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -2450,7 +2585,8 @@
         "situation": {
           "state": "dropped",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -2468,7 +2604,8 @@
         "situation": {
           "state": "dropped",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2486,7 +2623,8 @@
         "situation": {
           "state": "dropped",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2504,7 +2642,8 @@
         "situation": {
           "state": "dropped",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2522,7 +2661,8 @@
         "situation": {
           "state": "dropped",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2540,7 +2680,8 @@
         "situation": {
           "state": "dropped",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -2558,7 +2699,8 @@
         "situation": {
           "state": "dropped",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -2576,7 +2718,8 @@
         "situation": {
           "state": "dropped",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2594,7 +2737,8 @@
         "situation": {
           "state": "dropped",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2612,7 +2756,8 @@
         "situation": {
           "state": "dropped",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2630,7 +2775,8 @@
         "situation": {
           "state": "dropped",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2648,7 +2794,8 @@
         "situation": {
           "state": "dropped",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2666,7 +2813,8 @@
         "situation": {
           "state": "dropped",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2684,7 +2832,8 @@
         "situation": {
           "state": "dropped",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2702,7 +2851,8 @@
         "situation": {
           "state": "dropped",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2720,7 +2870,8 @@
         "situation": {
           "state": "combined",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -2738,7 +2889,8 @@
         "situation": {
           "state": "combined",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -2756,7 +2908,8 @@
         "situation": {
           "state": "combined",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2774,7 +2927,8 @@
         "situation": {
           "state": "combined",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2792,7 +2946,8 @@
         "situation": {
           "state": "combined",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2810,7 +2965,8 @@
         "situation": {
           "state": "combined",
           "agent": "start_work",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2828,7 +2984,8 @@
         "situation": {
           "state": "combined",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": true
@@ -2846,7 +3003,8 @@
         "situation": {
           "state": "combined",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "start_next",
         "proof": false
@@ -2864,7 +3022,8 @@
         "situation": {
           "state": "combined",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2882,7 +3041,8 @@
         "situation": {
           "state": "combined",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2900,7 +3060,8 @@
         "situation": {
           "state": "combined",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2918,7 +3079,8 @@
         "situation": {
           "state": "combined",
           "agent": "build",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2936,7 +3098,8 @@
         "situation": {
           "state": "combined",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": true
@@ -2954,7 +3117,8 @@
         "situation": {
           "state": "combined",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "run_again",
         "proof": false
@@ -2972,7 +3136,8 @@
         "situation": {
           "state": "combined",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": true
@@ -2990,7 +3155,8 @@
         "situation": {
           "state": "combined",
           "agent": "review",
-          "wait": "ended"
+          "wait": "ended",
+          "work_kind": "feature"
         },
         "action": "sign_off",
         "proof": false
@@ -2999,6 +3165,350 @@
       "answer": "window_proof_required",
       "open_handoffs": 1,
       "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running",
+          "work_kind": null
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running",
+          "work_kind": null
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running",
+          "work_kind": null
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running",
+          "work_kind": null
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running",
+          "work_kind": null
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running",
+          "work_kind": null
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card",
+          "work_kind": null
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card",
+          "work_kind": null
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card",
+          "work_kind": null
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card",
+          "work_kind": null
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card",
+          "work_kind": null
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card",
+          "work_kind": null
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending",
+          "work_kind": null
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending",
+          "work_kind": null
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending",
+          "work_kind": null
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending",
+          "work_kind": null
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending",
+          "work_kind": null
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending",
+          "work_kind": null
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
       "opened": [],
       "wanted_open": false,
       "wrote": false

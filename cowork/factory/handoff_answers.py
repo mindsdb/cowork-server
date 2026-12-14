@@ -12,7 +12,7 @@ from cowork.factory import handoffs, worktrees
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Proposal, ask_from_row, proposal_of
-from cowork.factory.contract import ASK_ID_MAX_CHARS, NextAgentRefusalCode
+from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
@@ -25,6 +25,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
     active_launch_in_transaction, ended_by_user_in_transaction, last_launch_state_in_transaction, started_no_agent,
 )
+from cowork.factory.sign_off_line import LINE_HARNESSES
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
 )
@@ -56,16 +57,7 @@ class HandoffAnswer(BaseModel):
 
     decision: HandoffDecision
     opened_seq: Annotated[int, Field(gt=0)]
-    note: str | None = Field(default=None, max_length=4_000)
-
-    @field_validator("note")
-    @classmethod
-    def _nonempty_note(cls, value: str | None) -> str | None:
-        if value is not None:
-            if not value.strip() or "\x00" in value:
-                raise ValueError("A redo needs a note")
-            value.encode("utf-8")
-        return value
+    note: AskNoteText | None = None
 
 
 class CoordinatorProposalLink(BaseModel):
@@ -136,7 +128,8 @@ def _redo_predecessor(*, session: Session, item: WorkItem, role: FlowAgent) -> s
 def _check_subject(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem) -> None:
     if row.state != "open" or row.sent_at is not None:
         raise AskError(status_code=409, body={"reason": "ask_closed"})
-    if item.state != "in_progress" or item.work_kind is None:
+    # Only Start work runs on a work item with no kind: it picks the kind, and runs again or goes back with none.
+    if item.state != "in_progress" or (item.work_kind is None and handoff.flow_agent != "start_work"):
         raise AskError(status_code=409, body={"reason": "not_open"})
     if (not row.session_id or handoff.flow_agent != item.flow_step
             or row.session_id != handoffs.current_flow_session(session=session, item=item)):
@@ -329,6 +322,11 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # Only Send back carries a note. The answered sign-off keeps it beside the decision. A new value, since
         # SQLAlchemy does not see a change made inside a JSON column's value.
         row.handoff = handoff.model_copy(update={"note": choice.note}).model_dump(mode="json")
+    if (handoff.kind == "sign_off" and choice.decision == "sign_off" and next_agent is None
+            and row.harness in LINE_HARNESSES):
+        # The agent's own work goes on after this sign-off, such as Review's Ask for reviews or PR review's Post, and
+        # Cowork has a sender of its line (cowork.factory.sign_off_line).
+        row.handoff = handoff.model_copy(update={"continue_line": True}).model_dump(mode="json")
     settle_in_transaction(session=session, row=row, decision=choice.decision, source="window", answered_in="inbox")
     opened = None
     if handoff.kind == "ended" and choice.decision == "start":
@@ -453,13 +451,14 @@ def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: 
     subject = handoffs.current_flow_session(session=session, item=item)
     if subject is None:
         raise NextAgentRefused("not_open")
-    # A proposal's start line names the kind, so a work item with no kind yet runs no agent the page can start.
-    flow = handoffs.flow_agents(item.work_kind) if item.work_kind is not None else ()
+    # A work item with no kind yet runs Start work alone, which may run again, and has no agent after it until Start
+    # work's sign-off picks the kind (``handoffs.following_agent`` refuses a kindless item).
+    flow = handoffs.flow_agents(item.work_kind)
     if flow_agent not in flow:
         raise NextAgentRefused("invalid_agent")
     again = flow_agent == item.flow_step
     following = (handoffs.following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
-                 if item.flow_step in flow else None)
+                 if item.work_kind is not None and item.flow_step in flow else None)
     if not again and flow_agent != following:
         raise NextAgentRefused("wrong_agent")
     held = handoffs.outstanding_handoff(session=session, item=item, subject_session_id=subject)

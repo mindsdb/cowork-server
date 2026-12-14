@@ -80,13 +80,16 @@ def _next_gates(db_uri, item_id):
             if ask.work_item_id == item_id and ask.handoff and ask.handoff.kind == "next"]
 
 
-def _submit_draft(*, db_uri, item, sid, draft):
+def _submit_draft(*, db_uri, item, sid, draft, work_kind=None):
+    """The current agent's sign-off of ``draft``, with ``work_kind`` as Start work's pick on a work item with no
+    kind."""
     with read_transaction(db_uri=db_uri) as db:
         launch = active_launch_in_transaction(session=db, session_id=sid)
     scope = SessionScope(db_uri=db_uri, user_id=OWNER, project_id=item.project_id, work_item_id=item.id,
                          harness=launch.harness, flow_agent=item.flow_step, launch_mode=launch.data.get("launch_mode"),
                          launch_seq=launch.seq)
-    receipt = step_done(session_id=sid, scope=scope, args=StepDoneInput(agent_step="sign_off", summary=draft))
+    receipt = step_done(session_id=sid, scope=scope,
+                        args=StepDoneInput(agent_step="sign_off", summary=draft, work_kind=work_kind))
     return next(ask for ask in read_factory_state(db_uri=db_uri).open_asks if ask.ask_id == receipt["gate_ask_id"])
 
 
@@ -274,22 +277,18 @@ async def _cancel_launch(client, session_id, cancel):
     assert result.status_code == 204, result.text
 
 
-@pytest.mark.parametrize("cancel", ["spawn_failed", "end_agent", "mindshub_cost_records_pending"])
-async def test_a_failed_routed_launch_reopens_both_cards(api, body, factory_home, cancel):
+@pytest.mark.parametrize("payer", ["own_login", "mindshub"])
+@pytest.mark.parametrize("cancel", ["spawn_failed", "end_agent"])
+async def test_a_failed_routed_launch_reopens_both_cards(api, body, factory_home, cancel, payer):
     """The go that a proposal's card recorded fails as any hand-off's does, and its card opens again with the
     hand-off's, so either Start can follow. Each card keeps its own start line, and the proposal's card keeps
     the user's model, effort and Ultracode."""
-    payer = "mindshub" if cancel == "mindshub_cost_records_pending" else "own_login"
     picked = {"model": "claude-sonnet-5-5", "effort": "max", "ultracode": True, "launch_mode": payer}
     async with api as client:
         _, proposal, gate = await _routed_cards(client, body, factory_home)
         assert gate.proposal.start_line != proposal.proposal.start_line
         assert (await _answer(client, gate, "start", pick=picked, **_route(proposal))).status_code == 200
-        if cancel == "mindshub_cost_records_pending":
-            held = await check(client, session_id=str(uuid4()), ask_id=gate.ask_id)
-            assert (held.status_code, held.json()) == (409, {"detail": cancel})
-        else:
-            await _cancel_launch(client, await _launch(client, gate.ask_id, confirm=False), cancel)
+        await _cancel_launch(client, await _launch(client, gate.ask_id, confirm=False), cancel)
         cards = {card.ask_id: card for card in read_factory_state(db_uri=factory_home.db_uri).open_asks}
         assert set(cards) == {proposal.ask_id, gate.ask_id}
         assert cards[proposal.ask_id].opened_seq > proposal.opened_seq

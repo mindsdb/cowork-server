@@ -302,14 +302,29 @@ async def test_the_page_runs_an_ended_agent_again_with_no_card_as_a_redo(api, bo
     )
 
 
-async def test_a_work_item_with_no_kind_yet_offers_no_start(caller, factory_work_item_project, api):
-    """A proposal's start line names the kind, so the page starts no agent until Start work picks one."""
-    item, scope, _, _, _ = running(caller, factory_work_item_project, role="start_work", kind=None)
+async def test_a_work_item_with_no_kind_yet_runs_only_start_work_again(caller, factory_work_item_project, api):
+    """A work item with no kind runs Start work alone until Start work's sign-off picks the kind, so the page starts
+    no agent after it, and runs Start work again once it ended, through its ended card's Rerun."""
+    item, scope, name, _, _ = running(caller, factory_work_item_project, role="start_work", kind=None)
     async with api as web:
-        for flow_agent in ("start_work", "build"):
-            refused = await _next(web, item.id, flow_agent)
-            assert (refused.status_code, refused.json()) == (422, {"error": "invalid_agent"})
-    assert _handoffs(scope.db_uri, item.id) == []
+        refused = await _next(web, item.id, "build")
+        assert (refused.status_code, refused.json()) == (422, {"error": "invalid_agent"})
+        refused = await _next(web, item.id, "start_work")
+        assert (refused.status_code, refused.json()) == (409, {"error": "agent_running"})
+        assert _handoffs(scope.db_uri, item.id) == []
+
+        end_event(scope, name, "end_agent")
+        ended, = _handoffs(scope.db_uri, item.id)
+        assert ended.handoff["kind"] == "ended"
+        refused = await _next(web, item.id, "build")
+        assert (refused.status_code, refused.json()) == (422, {"error": "invalid_agent"})
+        created = await _next(web, item.id, "start_work")
+        assert created.status_code == 201, created.text
+    assert (_row(scope.db_uri, ended.ask_id).state, _row(scope.db_uri, ended.ask_id).decision) == ("answered", "rerun")
+    row, = _handoffs(scope.db_uri, item.id)
+    assert (row.ask_id, row.source, row.session_id, row.handoff["redo_of"], row.proposal["flow_agent"]) == (
+        created.json()["ask_id"], "window", name, name, "start_work",
+    )
 
 
 async def test_a_draft_a_done_item_and_a_dropped_item_offer_no_start(api, body, factory_home):

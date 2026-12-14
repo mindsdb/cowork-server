@@ -13,6 +13,7 @@ from sqlmodel import Session, select
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import proposal_of
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
@@ -55,6 +56,18 @@ def _plan_stop(agent: FlowAgent, name: str) -> Stop:
 
 
 _SIGN_OFF = Stop(step="sign_off", name="Your sign-off")
+#: What Sign off sends an agent whose own work goes on after its sign-off (``cowork.factory.sign_off_line``), and what
+#: the agent does first whatever starts its next turn, so a person's own "continue" works when the line never went.
+_LINE_STARTS_NEXT_TURN = ("On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
+                          "turn, read sign_off with `work_item_get` first")
+#: Review's and PR review's sign-off stop.
+SIGN_OFF_STOP_TEXT = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
+                      f"your turn. {_LINE_STARTS_NEXT_TURN}, and go on only after Sign off. On Send back, Cowork "
+                      "sends nothing; stop.")
+#: What opens Build's and Debug's hand-off once ``pr_create_draft`` is offered to them, so their Sign off opens no
+#: next agent.
+AFTER_DRAFT_PR_SIGN_OFF_TEXT = (f"{_LINE_STARTS_NEXT_TURN}, and complete the separately approved draft PR requests "
+                                "only after Sign off. ")
 
 #: Each work-item agent's stops and hand-off. Every step id is one the sidecar's step table holds.
 AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
@@ -115,12 +128,31 @@ def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> st
                 "at the go. If a turn ends before the go, report the plan again the same way.")
     split = ""
     if flow_agent == "build":
+        # An agent that edits code stays in plan mode until its go. So in plan mode the split's step_done runs
+        # once the user allows it, its decision is the go, and only then does ExitPlanMode leave plan mode, where
+        # Approve plan sets the mode the agent goes on in.
         split = (f"For a split, call `step_done` with agent_step \"{step}\", the summary and parts, then read "
-                 "plan_review with `work_item_get` until it records the decision. For one item, ")
+                 "plan_review with `work_item_get` until it records the decision, which is the go. In plan mode, "
+                 "make that call before the go: it runs once the user allows it. The go leaves you in plan mode, so "
+                 "then present the approved plan with ExitPlanMode before your next write. For one item, ")
     enter = "if" if split else "If"
     return (f"Before you edit a file, get the plan go. {split}{enter} you are not in plan mode, call EnterPlanMode, "
-            "then present the plan with ExitPlanMode and wait for the answer in the tab. An ExitPlanMode error is "
-            "never a go.")
+            "then present the plan with ExitPlanMode and wait for the answer, from the Inbox or the tab. An "
+            f"ExitPlanMode error is never a go. Keep the plan under {ASK_PLAN_MAX_CHARS:,} characters, with no "
+            "credential-shaped name: value or name=value text, such as a token: str field, or only the tab can answer "
+            "it.")
+
+
+#: Every Claude Code agent can run in plan mode, writer or not, and plan mode asks before each of Cowork's tools
+#: that write, whatever Cowork's allow rule says. So the frame's step report line says when a report asks.
+_CLAUDE_CODE_PLAN_MODE = (
+    "Outside plan mode a progress report opens no ask. Plan mode asks the user before each of Cowork's tools that "
+    "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
+    "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
+)
+#: Build's split reports its plan in plan mode before the go, so Build's step report line names that one report.
+_CLAUDE_CODE_SPLIT_REPORT = (" The one exception is a split's `step_done`, which you make in plan mode before the go, "
+                             "as your plan stop says.")
 
 
 def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> str:
@@ -134,9 +166,7 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
         how = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
                "your turn. On Send back, Cowork offers another attempt with the person's note.")
     elif stop.step == "sign_off":
-        how = ("After your checks, call `step_done` with agent_step \"sign_off\", a summary and no next, then end "
-               "your turn. On your next turn, read sign_off with `work_item_get`. Go on only after Sign off; on Send "
-               "back, stop.")
+        how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
         how = "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits."
     elif stop.step == "ask_for_reviews":
@@ -151,17 +181,24 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
 
 
 def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness, served: frozenset[str]) -> str:
-    following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
-    target = f"next set to \"{following}\"" if following else "next set to null"
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
+    if item.work_kind is None and flow_agent == "start_work":
+        # Start work on a work item with no kind picks the kind with its sign-off, and that kind names the next
+        # agent. A hand-off to any other agent needs a kind (``handoffs._start_line_head``).
+        return (f"To hand off: {card}read the work item again with `work_item_get`. If it has a kind of work now, "
+                "submit the sign-off summary. If it still has none, pick one kind other than pr_review or pr_fix and "
+                "send it as work_kind with the sign-off summary. End your turn. On Sign off, Cowork offers the kind's "
+                f"next agent. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next "
+                "agent yourself.")
+    following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
+    target = f"next set to \"{following}\"" if following else "next set to null"
     successor = sign_off_successor(item=item, flow_agent=flow_agent, harness=harness)
     if successor is not None:
         return (f"To hand off: {card}submit the sign-off summary and end your turn. On Sign off, Cowork offers "
                 f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
-    after_pr = ("After Sign off, read the decision with `work_item_get` and complete the separately approved "
-                "draft PR requests. " if flow_agent in ("build", "debug") else "")
+    after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") else ""
     return (f"To hand off: {after_pr}{card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
@@ -192,6 +229,9 @@ def agent_frame(
     title = flat if len(flat) <= FRAME_TITLE_MAX_CHARS else flat[:FRAME_TITLE_MAX_CHARS - 1] + "…"
     note = (" Append your conclusions and evidence with `work_item_note_append`."
             if "work_item_note_append" in served else "")
+    report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
+    if harness == "claude_code" and flow_agent == "build":
+        report_asks += _CLAUDE_CODE_SPLIT_REPORT
     if flow_agent == "build" and part_label is not None:
         lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill)
     else:
@@ -201,8 +241,7 @@ def agent_frame(
             f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. Follow your "
             f"kind's skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "
             f"of investigation within each approved step.{note} Report each step you "
-            "reach with `step_done` and only its agent_step id, unless a stop below says more; a progress report "
-            "opens no ask.",
+            f"reach with `step_done` and only its agent_step id, unless a stop below says more{report_asks}",
         ]
         if flow_agent in FINDINGS_FIRST_AGENTS and "memory_read" in served:
             lines.append(FINDINGS_BEFORE_FACTS)

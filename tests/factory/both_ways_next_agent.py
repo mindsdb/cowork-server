@@ -1,10 +1,12 @@
 """Real runs of the work item page's Start and sign-off by hand, both ways, through the routes desktop calls.
 
-A cell is one situation of a feature work item, one action of the page, and the window's proof sent or left out.
-The situations cross the work item's state (a Draft, in progress, done, dropped and combined) with its current
-agent (Start work, Build and Review) and what waits on that agent's session (``WAITS``). The actions are the
-page's Start of the agent after the current one, its run again of the current agent, both through
-``POST .../next-agent``, and its sign-off by hand through ``POST .../gate`` with ``{"kind": "sign_off"}``.
+A cell is one situation of a work item, one action of the page, and the window's proof sent or left out. The
+situations cross a feature work item's state (a Draft, in progress, done, dropped and combined) with its current
+agent (Start work, Build and Review) and what waits on that agent's session (``WAITS``). A work item with no kind
+yet adds the situations of its Start work (``NO_KIND_WAITS``), which runs alone until its sign-off picks the
+kind. The actions are the page's Start of the agent after the current one, its run again of the current agent,
+both through ``POST .../next-agent``, and its sign-off by hand through ``POST .../gate`` with
+``{"kind": "sign_off"}``.
 
 Each cell builds its own work item from the start, through the Start box, the go check, the hosted tab's spawn,
 desktop main's token registration, the agent's ``step_done`` over MCP, the Inbox's answers, the branch route, the
@@ -13,9 +15,9 @@ work item. The run then sends the action once and reads the store: the action's 
 asks on the work item, the most open on one session, the asks the action opened, whether an ask that can start the
 wanted agent is open, and whether the action wrote anything.
 
-The module imports only what c0ede578c had, which has no next-agent route, so a Start there answers the router's
+The module imports only what 2721856a3 had, which has no next-agent route, so a Start there answers the router's
 404. test_next_agent_both_ways.py runs it at the head and compares each cell with
-fixtures/next_agent_both_ways_c0ede578c.json, which the same module captured in an export of c0ede578c: run there
+fixtures/next_agent_both_ways_2721856a3.json, which the same module captured in an export of 2721856a3: run there
 as a test file, with NEXT_AGENT_BOTH_WAYS_CAPTURE naming the fixture's path and NEXT_AGENT_BOTH_WAYS_COMMIT the
 full commit, ``test_capture_cells`` runs every group of cells (``GROUPS``), each in a store of its own, and writes
 the fixture once all of them ran.
@@ -43,7 +45,7 @@ from cowork.factory.contract import (
 from cowork.factory.handoffs import flow_agents, following_agent
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryWorkItemRow
-from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemState
+from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemState, WorkKind
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box
 from tests.factory.test_codex_tab_handoffs import CODEX, codex_go, codex_registers
@@ -54,8 +56,8 @@ from tests.factory.test_worktrees import make_repository
 
 api = test_start_box.api
 
-KIND = "feature"
-#: The page's Start. The head names it ``WORK_ITEM_NEXT_AGENT_PATH``; c0ede578c has no such route.
+KIND: WorkKind = "feature"
+#: The page's Start. The head names it ``WORK_ITEM_NEXT_AGENT_PATH``; 2721856a3 has no such route.
 NEXT_AGENT_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/next-agent"
 GATE_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/gate"
 WORKTREES_PATH = "/api/v1/factory/worktrees"
@@ -92,6 +94,11 @@ WAITS: dict[FlowAgent, tuple[Wait, ...]] = {
     ),
     "review": ("running", "next_open", "sign_off_open", "ended_card", "plan_open", "go_pending"),
 }
+#: What waits on Start work's session on a work item with no kind yet. Start work's sign-off picks the kind
+#: (``handoffs._take_kind_pick``), so each situation comes before it, and End agent always opens the ended card,
+#: since such an item has no next-agent ask: Start work runs, its ended card is open, or the card's Rerun recorded
+#: a go its tab hasn't used.
+NO_KIND_WAITS: tuple[Wait, ...] = ("running", "ended_card", "go_pending")
 AGENTS: tuple[FlowAgent, ...] = flow_agents(KIND)
 CLOSED: tuple[WorkItemState, ...] = ("done", "dropped", "combined")
 SUMMARIES: dict[FlowAgent, str] = {
@@ -104,13 +111,15 @@ PLAN = "Patch the retry loop"
 
 
 class Situation(BaseModel):
-    """A feature work item's state, its current agent (None on a Draft), and what waits on that agent's session."""
+    """A work item's state, its current agent (None on a Draft), what waits on that agent's session, and its kind:
+    the feature kind, or None before Start work picks one."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     state: WorkItemState
     agent: FlowAgent | None
     wait: Wait
+    work_kind: WorkKind | None = KIND
 
 
 class Cell(BaseModel):
@@ -125,13 +134,15 @@ class Cell(BaseModel):
     @property
     def id(self) -> str:
         situation = self.situation
-        return " / ".join((situation.state, situation.agent or "-", situation.wait, self.action,
-                           "proof" if self.proof else "no proof"))
+        agent = situation.agent or "-"
+        return " / ".join((situation.state, agent if situation.work_kind else f"{agent}, no kind", situation.wait,
+                           self.action, "proof" if self.proof else "no proof"))
 
     @property
     def wanted(self) -> FlowAgent | None:
         """The agent the action asks to start: the one after the current agent, the first on a Draft, or the
-        current one again. None for a sign-off."""
+        current one again. None for a sign-off. On a work item with no kind yet, Start asks for the agent a feature
+        item starts after Start work, which the item can't run until Start work picks its kind."""
         agent = self.situation.agent
         if self.action == "sign_off":
             return None
@@ -191,16 +202,20 @@ SITUATIONS: list[Situation] = [
     Situation(state="draft", agent=None, wait="first_go_pending"),
     *(Situation(state="in_progress", agent=agent, wait=wait) for agent in AGENTS for wait in WAITS[agent]),
     *(Situation(state=state, agent=agent, wait="ended") for state in CLOSED for agent in AGENTS),
+    *(Situation(state="in_progress", agent="start_work", wait=wait, work_kind=None) for wait in NO_KIND_WAITS),
 ]
 CELLS: list[Cell] = [
     Cell(situation=situation, action=action, proof=proof)
     for situation in SITUATIONS for action in _actions(situation) for proof in (True, False)
 ]
-#: Each run builds one group's cells in a store of its own: the Draft's, and each current agent's.
-GROUPS: tuple[str, ...] = ("draft", *AGENTS)
+#: Each run builds one group's cells in a store of its own: the Draft's, each current agent's, and those of the
+#: work items with no kind yet.
+GROUPS: tuple[str, ...] = ("draft", *AGENTS, "no_kind")
 
 
 def group_of(cell: Cell) -> str:
+    if cell.situation.work_kind is None:
+        return "no_kind"
     return cell.situation.agent or "draft"
 
 
@@ -382,9 +397,10 @@ async def _end_agent(*, desk: Desk, session_id: str) -> None:
     assert ended.status_code == 204, ended.text
 
 
-async def _draft(*, desk: Desk) -> Draft:
+async def _draft(*, desk: Desk, work_kind: WorkKind | None = KIND) -> Draft:
+    """A Draft from the Start box, of ``work_kind`` or with no kind, which launches Start work first."""
     created = await desk.client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
-        "request_id": str(uuid4()), "project_id": desk.project_id, "work_kind": KIND,
+        "request_id": str(uuid4()), "project_id": desk.project_id, "work_kind": work_kind,
         "text": "Add retries to the sync job", "pick": PICK, "memory_level": None,
     })
     assert created.status_code == 201, created.text
@@ -494,9 +510,28 @@ async def _closed(*, desk: Desk, agent: FlowAgent, state: WorkItemState) -> Item
     return item
 
 
+async def _no_kind(*, desk: Desk, wait: Wait) -> Item:
+    """An in-progress item with no kind yet, whose Start work has ``wait`` on its session (``NO_KIND_WAITS``)."""
+    assert wait in NO_KIND_WAITS, wait
+    item, card = await _draft(desk=desk, work_kind=None)
+    item.launched(flow_agent="start_work",
+                  agent=await _go(desk=desk, item=item, ask=card, tools="none" if wait == "running" else "flags"))
+    assert item.agent is not None
+    if wait == "running":
+        return item
+    await _end_agent(desk=desk, session_id=item.agent.session_id)
+    if wait == "go_pending":
+        ended = _open_handoff(desk=desk, item_id=item.item_id, kind="ended")
+        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun")
+        await _start(desk=desk, item=item, ask=_open_handoff(desk=desk, item_id=item.item_id, kind="next"))
+    return item
+
+
 async def build_situation(*, desk: Desk, situation: Situation) -> Item:
     if situation.state == "draft":
         return (await _draft(desk=desk)).item
+    if situation.work_kind is None:
+        return await _no_kind(desk=desk, wait=situation.wait)
     assert situation.agent is not None
     if situation.state == "in_progress":
         return await _waiting(desk=desk, agent=situation.agent, wait=situation.wait)

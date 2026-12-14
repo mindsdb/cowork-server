@@ -10,11 +10,15 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import prepare_opening
-from cowork.factory.ask_broker import finish_in_transaction, pending_start_draft, record_opening_in_transaction
-from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row
+from cowork.factory.ask_broker import (
+    finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
+)
+from cowork.factory.ask_records import (
+    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row, proposal_of,
+)
 from cowork.factory.contract import LaunchFailedReason, StartHarness
 from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
-from cowork.factory.first_start import first_start_row, update_page_instruction
+from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import publish_pending_page, save_start_draft
@@ -32,7 +36,9 @@ from cowork.factory.starter_skills import approval_instruction, review_facts_ins
 from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
 )
-from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, report_agent_step
+from cowork.factory.work_items import (
+    WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, report_agent_step, set_agent_kind_pick,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
@@ -56,6 +62,11 @@ class StepDoneInput(BaseModel):
     next: FlowAgent | None = None
     findings: dict | None = None
     parts: list[ProposedPart] | None = None
+    #: Start work's pick of the kind of work, sent with its sign-off. It sets the kind only on a work item that has
+    #: none, and needs one there; on a work item with a kind, it changes nothing. The field takes every kind, and
+    #: ``_take_kind_pick`` refuses pr_review with ``KIND_REQUIRED_HINT``, which lists the kinds Start work may pick,
+    #: since the MCP layer answers a validation error with a bare invalid_argument and no hint.
+    work_kind: WorkKind | None = None
 
     @field_validator("summary")
     @classmethod
@@ -74,6 +85,9 @@ class GateRequest(BaseModel):
 
 
 def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
+    if work_kind is None:
+        # Until its kind arrives, a work item's flow is Start work alone, which picks the kind.
+        return ("start_work",)
     if work_kind == "pr_review":
         return ("pr_review",)
     if work_kind == PR_FIX:
@@ -84,16 +98,32 @@ def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
 
 
 def first_writer(work_kind: WorkKind | None) -> FlowAgent:
-    """The writer a sign-off's send back runs again: the first writer in the kind's flow, Review on Fix my PR."""
+    """The writer a sign-off's send back runs again: the first writer in the kind's flow, Review on Fix my PR. A work
+    item with no kind has no writer yet, so it is refused, as ``following_agent`` refuses it."""
+    if work_kind is None:
+        raise HandoffError("invalid_argument", hint=KIND_REQUIRED_HINT)
     return next(agent for agent in flow_agents(work_kind) if agent in WRITERS)
 
 
 def following_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> FlowAgent | None:
+    """The agent after ``flow_agent`` in the kind's flow, or None after the last. A work item with no kind has no
+    next agent yet, so it is refused rather than read as the end of the flow."""
+    if work_kind is None:
+        raise HandoffError("invalid_argument", hint=KIND_REQUIRED_HINT)
     flow = flow_agents(work_kind)
     if flow_agent not in flow:
         raise HandoffError("invalid_argument")
     index = flow.index(flow_agent) + 1
     return flow[index] if index < len(flow) else None
+
+
+#: The kinds Start work may pick: every kind but PR review and Fix my PR, whose flows have no Start work. A work item
+#: becomes Fix my PR only at its Start, which names the PR.
+START_WORK_KINDS: frozenset[WorkKind] = frozenset(get_args(WorkKind)) - {"pr_review", PR_FIX}
+KIND_REQUIRED_HINT = (
+    "This work item has no kind of work yet. Read it again with work_item_get. If it still has none, pick one of "
+    + ", ".join(sorted(START_WORK_KINDS)) + " and send it as work_kind with your sign-off."
+)
 
 
 #: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
@@ -238,14 +268,16 @@ def _report_written(*, session: Session, item: WorkItem, subject_session_id: str
 def _start_line_head(*, item: WorkItem, next_agent: FlowAgent, harness: Harness, update_page_id: str | None) -> str:
     """The sidecar's own words that open a hand-off's start line on ``harness``. A note follows on its own line."""
     kind = item.work_kind
-    if kind is None:
-        raise HandoffError("invalid_argument")
+    if kind is None and next_agent != "start_work":
+        raise HandoffError("invalid_argument", hint=KIND_REQUIRED_HINT)
     skills = skills_instruction(kind, next_agent, harness=harness)
     short_id = short_work_item_id(work_item_id=item.id)
     head = (
-        f"{FLOW_AGENT_LABELS[next_agent]} on work item {short_id} ({kind.replace('_', ' ')}). "
+        f"{FLOW_AGENT_LABELS[next_agent]} on work item {short_id}{kind_words(kind)}. "
         f"Read it with work_item_get for {item.id}" + (f", and {skills}." if skills else ".")
     )
+    if kind is None:
+        head += PICK_KIND_INSTRUCTION
     if update_page_id:
         head += f" Then {update_page_instruction(update_page_id)}"
     return (head + review_facts_instruction(next_agent, harness=harness)
@@ -272,8 +304,6 @@ def _proposal(
     *, item: WorkItem, next_agent: FlowAgent, note: str | None, opening: StartPrefill, update_page_id: str | None,
 ) -> Proposal:
     kind = item.work_kind
-    if kind is None:
-        raise HandoffError("invalid_argument")
     start_line = _start_line_head(item=item, next_agent=next_agent, harness=opening.prefill.harness,
                                   update_page_id=update_page_id)
     if note:
@@ -285,6 +315,61 @@ def _proposal(
         repositories=item.repositories, branch=item.branch, working_folder="", start_line_heads=heads,
         **opening.prefill.model_dump(exclude={"mode"}),
     )
+
+
+def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
+    """The picks a hand-off's next agent opens on, from the work item's kind as it stands now."""
+    # A gate opened by the agent has no window to supply the user's defaults.
+    # Keep the original default available below any current kind or project setting.
+    first = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
+    default = None
+    fallback_harness = None
+    if first and first.start_opening:
+        original = StartPrefill.model_validate(first.start_opening)
+        if original.prefill_source == "user_default":
+            default = original.prefill
+        elif original.prefill_source in ("project_default", "harness_default"):
+            fallback_harness = original.prefill.harness
+    return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
+                                 work_kind=item.work_kind, user_default=default, fallback_harness=fallback_harness)
+
+
+def _handoff_note(proposal: Proposal) -> str | None:
+    """The person's note on a hand-off's start line, which follows the sidecar's opening words for the proposal's
+    harness on its own line (``_proposal``). A line whose opening words the person edited is all their own words."""
+    head = (proposal.start_line_heads or {}).get(proposal.harness, "")
+    return proposal.start_line.removeprefix(head).removeprefix("\n") or None
+
+
+def reopen_handoffs_for_kind(*, session: Session, item: WorkItem) -> None:
+    """Open each waiting hand-off of ``item`` to a next agent again on its new kind and that kind's picks, in the
+    caller's write. A run again or a Send back offers the same agent again on the new kind, a Send back with the
+    person's note; any other hand-off offers the new kind's next agent. A go that already claimed its launch keeps
+    the kind, since that agent is starting."""
+    rows = session.exec(select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        AskRow.kind == "next_agent", col(AskRow.go_used_at).is_(None),
+        (AskRow.state == "open") | (AskRow.decision == "start"),
+    )).all()
+    for row in rows:
+        proposal = proposal_of(row=row)
+        # An ended agent's card holds no proposal until the person picks, and that pick reads the kind then.
+        if row.handoff is None or proposal is None:
+            continue
+        if row.launch_session_id is not None:
+            raise WorkKindFixed
+        subject = Handoff.model_validate(row.handoff).flow_agent
+        if proposal.flow_agent == subject:
+            next_agent, note = subject, _handoff_note(proposal)
+        else:
+            next_agent, note = following_agent(work_kind=item.work_kind, flow_agent=subject), None
+        if next_agent is None:
+            continue
+        opening = _handoff_opening(session=session, item=item)
+        row.start_opening = opening.model_dump(mode="json")
+        reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=_proposal(
+            item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=row.update_page_id,
+        ))
 
 
 def _open(
@@ -307,21 +392,7 @@ def _open(
     mark_read_due(session=session, session_id=subject_session_id)
     opening = proposal = None
     if next_agent:
-        if item.work_kind is None:
-            raise HandoffError("invalid_argument")
-        # A gate opened by the agent has no window to supply the user's defaults.
-        # Keep the original default available below any current kind or project setting.
-        first = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
-        default = None
-        fallback_harness = None
-        if first and first.start_opening:
-            original = StartPrefill.model_validate(first.start_opening)
-            if original.prefill_source == "user_default":
-                default = original.prefill
-            elif original.prefill_source in ("project_default", "harness_default"):
-                fallback_harness = original.prefill.harness
-        opening = resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
-                                        work_kind=item.work_kind, user_default=default, fallback_harness=fallback_harness)
+        opening = _handoff_opening(session=session, item=item)
         proposal = _proposal(item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=update_page_id)
     opened, _ = record_opening_in_transaction(
         db=session, user_id=item.owner_user_id, project_id=item.project_id, source=source,
@@ -538,12 +609,28 @@ def _plan_submission(
     return PlanSubmission(ask_id=opened.ask_id, opened=True, is_open=True)
 
 
+def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
+    """Apply Start work's pick of the kind, sent with its sign-off, and return the work item as the rest of the call
+    reads it. The first kind to arrive stays: a pick on a work item that has a kind changes nothing. A sign-off on a
+    work item with no kind needs a pick, since the next agent comes from the kind. A sign-off that also sends next
+    gets the hint to omit next (``_submit``)."""
+    signs_off = args.agent_step == "sign_off" and args.summary is not None
+    if args.work_kind is not None and not signs_off:
+        raise HandoffError("invalid_argument", hint="Send work_kind only with your sign-off.")
+    if item.work_kind is not None or not signs_off or "next" in args.model_fields_set:
+        return item
+    if args.work_kind is None or args.work_kind not in START_WORK_KINDS:
+        raise HandoffError("invalid_argument", hint=KIND_REQUIRED_HINT)
+    return set_agent_kind_pick(session=session, item=item, work_kind=args.work_kind)
+
+
 def _submit(
     *, session: Session, item: WorkItem, session_id: str, scope: SessionScope, args: StepDoneInput,
 ) -> tuple[dict, Literal["event", "refresh"] | None]:
     existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
         raise HandoffError("invalid_argument")
+    item = _take_kind_pick(session=session, item=item, args=args)
     if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
         _require_start_draft(session=session, item=item, subject_session_id=session_id)
     sign_off_digest = None
@@ -592,10 +679,12 @@ def _submit(
                 changed = True
             return {"gate_ask_id": plan.ask_id}, "event" if changed else None
     if "next" in args.model_fields_set:
-        target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
         if args.agent_step is not None:
             if args.agent_step == "sign_off" and item.flow_step in _SIGN_OFF_AGENTS:
                 opening = 'Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+                if item.work_kind is None:
+                    # The sign-off carries Start work's pick, and the kind names the agent Cowork offers next.
+                    raise HandoffError("invalid_argument", hint=f"{opening} {KIND_REQUIRED_HINT}")
                 successor = sign_off_successor(item=item, flow_agent=item.flow_step, harness=scope.harness)
                 if successor is not None:
                     raise HandoffError("invalid_argument", hint=(
@@ -608,6 +697,7 @@ def _submit(
                 "invalid_argument",
                 hint=f"{first_call} hand off with step_done(summary=..., next=...), omitting agent_step.",
             )
+        target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
         if args.next != target:
             raise HandoffError("invalid_argument")
         kind = "next" if target else "final"

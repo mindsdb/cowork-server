@@ -1,5 +1,6 @@
 """Claude Code's desktop session capabilities and the two routes they authorize."""
 
+import asyncio
 from typing import Annotated
 from uuid import UUID
 
@@ -9,18 +10,17 @@ from pydantic import Field
 from cowork import capability_tokens
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.coding import anthropic_access
-from cowork.coding.anthropic_proxy import anthropic_error, forward_anthropic
+from cowork.coding.anthropic_proxy import MAX_MESSAGES_BODY_BYTES, anthropic_error, forward_anthropic, request_model
 from cowork.coding.inference_proxy import read_inference_body
-from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.app_settings import caller_inference_origin, get_app_settings
 from cowork.common.settings.runtime_credential import missing_minds_key_message
+from cowork.factory.claude_proxy_usage import record_proxy_reach
 from cowork.schemas.base import CamelRequest, CamelResponse
 
 router = APIRouter()
 MESSAGES = "v1/messages"
 COUNT_TOKENS = "v1/messages/count_tokens"
 AGENT_PATHS = frozenset(f"/api/v1/coding/anthropic/{path}" for path in (MESSAGES, COUNT_TOKENS))
-# Anthropic documents 32 MB for a Messages request, and MindsHub sets no lower cap.
-MAX_MESSAGES_BODY_BYTES = 32 * 1024 * 1024
 
 
 class TokenStatus(CamelResponse):
@@ -64,15 +64,15 @@ async def revoke(session_id: UUID, if_match: Annotated[str | None, Header()] = N
     return Response(status_code=204)
 
 
-def _authorization(token: str | None) -> tuple[str, str] | Response:
-    tab = capability_tokens.anthropic_tab(token=token, db_uri=get_app_settings().database.uri)
+def _authorization(token: str | None) -> tuple[anthropic_access.BillingCredential, capability_tokens.CapabilityRecord] | Response:
+    row = capability_tokens.anthropic_registration(token=token, db_uri=get_app_settings().database.uri)
     access = anthropic_access.desktop_access
-    if tab is None or tab.generation != access.generation:
+    if row is None or row.anthropic_tab is None or row.anthropic_tab.generation != access.generation:
         return anthropic_error(401, "authentication_error", "Invalid or revoked session token.")
-    credential = access.credential()
+    credential = access.billing_credential()
     if not anthropic_access.is_desktop_sidecar() or not credential:
         return anthropic_error(403, "permission_error", missing_minds_key_message())
-    return credential, tab.task_id
+    return credential, row
 
 
 async def _forward(request: Request, path: str) -> Response:
@@ -87,8 +87,33 @@ async def _forward(request: Request, path: str) -> Response:
     # The tab can close or the credential can rotate while the request body arrives.
     if isinstance(authorization := _authorization(token), Response):
         return authorization
-    credential, task_id = authorization
-    return await forward_anthropic(request=request, path=path, body=body, credential=credential, task_id=task_id)
+    credential, row = authorization
+    store = row.scope.db_uri if row.scope else None
+    requested_model = None
+    usage_session_id = None
+    if path == MESSAGES and store is not None:
+        pinned_digest = credential.saved_key_digest
+        identity = anthropic_access.desktop_access.identity
+        origin = caller_inference_origin().rstrip("/")
+        if identity is not None and row.scope.launch_seq is not None:
+            usage_session_id = await asyncio.to_thread(
+                record_proxy_reach, db_uri=store, session_id=row.session_id, identity=identity, origin=origin,
+                key_digest=pinned_digest, credential_fingerprint=credential.fingerprint, launch_seq=row.scope.launch_seq,
+            )
+        if usage_session_id is None:
+            return anthropic_error(403, "permission_error", "This session has no matching MindsHub billing record.")
+        requested_model = await asyncio.to_thread(request_model, body, request.headers.get("content-encoding", "identity"))
+        # Reading the model and recording the visit may wait. Honor any intervening revoke or organization change.
+        if isinstance(authorization := _authorization(token), Response):
+            return authorization
+        credential, current = authorization
+        if (current.registration_id != row.registration_id or caller_inference_origin().rstrip("/") != origin
+                or anthropic_access.desktop_access.identity != identity or credential.saved_key_digest != pinned_digest):
+            return anthropic_error(401, "authentication_error", "The session's inference registration changed.")
+    return await forward_anthropic(
+        request=request, path=path, body=body, credential=credential.value, task_id=row.anthropic_tab.task_id,
+        store=store, requested_model=requested_model, usage_session_id=usage_session_id,
+    )
 
 
 @router.post(f"/{MESSAGES}")

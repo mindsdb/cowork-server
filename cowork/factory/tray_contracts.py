@@ -27,10 +27,28 @@ from cowork.factory.library_contracts import ANCHOR_QUOTE_PART, Anchor
 #: message arrived in a queued prompt stays ``next_step`` until that prompt's
 #: queue drains. ``returned`` is a send desktop main didn't type, or one the
 #: user took back: its notes are back in the tray, and ``reason`` says why.
-TraySendState = Literal["sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved"]
+#: ``needs_attention`` is a send that stalled after it left the tray, with a
+#: ``TrayAttentionReason``: its notes stay out of the tray, and only the
+#: user's Retry types it again. ``finished_unanswered`` is a send whose
+#: reading turn ended with a Stop and no answer, which the user's Ask again
+#: types again. Neither has an end of its own: Resolve or Back to tray ends
+#: it, and a late prompt that reads a ``typed_not_sent`` send moves it to
+#: ``read``.
+TraySendState = Literal[
+    "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved", "needs_attention",
+    "finished_unanswered",
+]
 
-#: The states the tray's Sent tab counts and lists as open.
-TRAY_OPEN_STATES: frozenset[TraySendState] = frozenset({"sending", "queued", "typed", "next_step", "read", "answered"})
+#: The states the tray's Sent tab counts and lists as open, with Resolve and
+#: Back to tray, and that desktop main's limit of open sends for one tab
+#: counts.
+TRAY_OPEN_STATES: frozenset[TraySendState] = frozenset({
+    "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
+})
+
+#: The states the user's Retry (``needs_attention``) and Ask again
+#: (``finished_unanswered``) type again, under the same send id.
+TRAY_RETRY_STATES: frozenset[TraySendState] = frozenset({"needs_attention", "finished_unanswered"})
 
 #: Why a send typed nothing, or waits in desktop main's queue. The window
 #: turns each code into its own words. ``stale_passage``, ``no_writer`` and
@@ -101,6 +119,34 @@ TrayReason = Literal[
     # Cowork signed out or switched accounts while the send was queued. It
     # typed nothing, and the sidecar closes it for good.
     "switched_accounts",
+    # The reasons of a ``needs_attention`` send (``TrayAttentionReason``),
+    # with ``tab_gone``. No prompt held the typed message within
+    # TRAY_SUBMIT_CHECK_SECONDS of its typing, or of the end of the turn it
+    # was typed under.
+    "typed_not_sent",
+    # The send waited in desktop main's queue TRAY_QUEUED_CHECK_SECONDS past
+    # the later of its queuing and the writer's last turn end.
+    "queued_too_long",
+    # The turn that read the notes ended with Cowork's Stop.
+    "writer_stopped",
+    # The turn that read the notes ended with an Interrupt the user's
+    # take-back didn't cause, or Cowork quit while it ran.
+    "writer_interrupted",
+    # The turn that read the notes ended with a failure.
+    "writer_failed",
+    # The turn that read the notes ended at the account's usage limit.
+    "writer_limited",
+    # The turn that read the notes ended with an error the writer reported.
+    "turn_error",
+    # The writer's launch ended while the send waited or was read.
+    "writer_ended",
+]
+
+#: Why a send is ``needs_attention``. ``tab_gone`` here is a send whose
+#: terminal went away while desktop main was typing it.
+TrayAttentionReason = Literal[
+    "typed_not_sent", "queued_too_long", "tab_gone", "writer_stopped", "writer_interrupted", "writer_failed",
+    "writer_limited", "turn_error", "writer_ended",
 ]
 
 #: The reasons a queued send carries: the sidecar's own answer of the
@@ -197,6 +243,8 @@ TrayRefusal = Literal[
     "invalid_argument",
     "send_queued",
     "send_not_queued",
+    # Retry or Ask again on a send outside ``TRAY_RETRY_STATES``.
+    "send_not_retryable",
     "work_item_not_found",
 ]
 
@@ -302,6 +350,8 @@ class TrayReturned(BaseModel):
     agent_name: str
     reason: TrayReason
     returned_at: AwareDatetime
+    #: The notes the returned send carried when it was made.
+    note_count: int = Field(ge=1)
 
 
 class TrayNoteList(BaseModel):
@@ -319,6 +369,9 @@ class TraySendNote(BaseModel):
     resolved_version: int = Field(ge=1)
     #: The source line of the passage's block on ``resolved_version``.
     line: int = Field(ge=1, le=TRAY_LINE_MAX)
+    #: The note's number in the tray, as the user saw it at Send. The
+    #: message names the passage by it, so the writer's answer can too.
+    number: int = Field(ge=1, le=TRAY_LINE_MAX)
 
 
 class TrayScreenRead(BaseModel):
@@ -603,6 +656,23 @@ class TrayRelease(BaseModel):
     #: answers ``to_type`` again with the stored parts rather than refuse
     #: with ``send_not_queued``.
     attempt_id: str | None = Field(default=None, pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
+
+
+class TrayRetry(BaseModel):
+    """Desktop main's body for the user's Retry or Ask again, which types a
+    ``needs_attention`` or ``finished_unanswered`` send's notes again under
+    the same send id, as a new typing. The sidecar checks every note against
+    the page's head, as Send does, and answers as it answers a send."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The writer's screen just before the try; None when it can't tell.
+    screen: TrayScreenRead | None = None
+    #: Desktop main's id for this try, which it sends again while it doesn't
+    #: know the try's outcome. A retry that names the attempt id that moved
+    #: the send to ``sending``, while no typing of it was reported, answers
+    #: ``to_type`` again with the stored parts.
+    attempt_id: str = Field(pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
 
 
 class TrayNoteEdit(BaseModel):

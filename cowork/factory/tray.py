@@ -1,11 +1,12 @@
 """The Library tray: a page's notes, and the sends that carry them to the page's writer.
 
-The window adds, lists and removes a page's notes, lists its sends or a
-work item's sends across its pages, and resolves one or takes it back to the
-tray (Back to tray). Desktop main makes a send and reports how its typing
-went, each key, restore or stop row that may have taken the message back,
-and Claude Code's hooks row after Cowork's Enter. Every row belongs to one owner and one Cowork project. A send's
-recipient comes from the page's record, never from the caller.
+The window adds, lists and removes a page's notes, lists its sends, a work
+item's sends across its pages or every open send, and resolves one or takes
+it back to the tray (Back to tray). Desktop main makes a send and reports
+how its typing went, each key, restore or stop row that may have taken the
+message back, and Claude Code's hooks row after Cowork's Enter. Every row
+belongs to one owner and one Cowork project. A send's recipient comes from
+the page's record, never from the caller.
 
 A writer whose state takes no typed input yet holds a send ``queued`` in
 desktop main's queue, with its message built. Desktop main releases a
@@ -22,6 +23,15 @@ page's notes or sends, or the next send on its page, returns it with
 ``not_delivered``. So does the end or relaunch of the writer's launch for a
 send typed into its tab that no prompt read, or whose queued prompt never
 drained, since Claude Code's input and queue go with its process.
+
+A send that stalls after it left the tray moves to ``needs_attention``, with
+its notes still out of the tray: a typed send no prompt held in time and a
+queued send that waited too long (``tray_checks``), a send whose terminal
+went away while desktop main typed it, a queued send whose writer ended,
+and a read send whose reading turn ended without its reply
+(``tray_joins``). A read send whose turn stopped with no answer is
+``finished_unanswered``. The user's Retry or Ask again types either again
+under the same send id (``retry_send``).
 
 A rewind in the writer's tab to a prompt before Cowork's drops a read or
 answered message from the writer's conversation with no hook and no
@@ -42,7 +52,7 @@ from typing import Literal, NamedTuple, get_args
 from uuid import uuid4
 
 from pydantic import BaseModel
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, true
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
@@ -71,6 +81,7 @@ from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
     TRAY_REOPENABLE_REASONS,
+    TRAY_RETRY_STATES,
     TrayDelivered,
     TrayDelivery,
     TrayHoldReason,
@@ -82,6 +93,7 @@ from cowork.factory.tray_contracts import (
     TrayReason,
     TrayRefusal,
     TrayRelease,
+    TrayRetry,
     TrayReturned,
     TrayScreenRead,
     TrayScreenTurn,
@@ -97,13 +109,18 @@ from cowork.factory.tray_joins import (
     _ENTERED_RETURNS,
     DRAWN_EVIDENCE,
     ReadingPrompt,
+    attend,
+    clear_typing,
     close_carried_returns,
     closed_for_good,
+    queue_check,
     reading_prompt,
     return_send,
     return_taken_back,
     send_changed,
+    submit_check,
     taken_back_before_relay,
+    working,
 )
 from cowork.factory.tray_message import (
     TrayMessage,
@@ -165,9 +182,8 @@ STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "done": "tab_gone",
 }
 
-#: How long a send may stay in ``sending``, and a ``typed`` send that no
-#: prompt holds may go without a ``written`` report, before the tray takes it
-#: for lost (``_return_lost_sends``).
+#: How long a send may stay in ``sending`` before the tray takes it for lost
+#: (``_return_lost_sends``).
 TRAY_SENDING_TIMEOUT = timedelta(seconds=TRAY_SENDING_TIMEOUT_SECONDS)
 
 #: A take-back key less than this after a queued prompt's drain still counts
@@ -222,6 +238,8 @@ class TrayReadNote(BaseModel):
     prefix: str
     suffix: str
     note: str | None
+    #: The note's number in the tray at Send, as the typed message names its passage.
+    number: int
 
 
 class TrayRead(BaseModel):
@@ -341,8 +359,8 @@ def _require_utf8(*, texts: Sequence[str | None]) -> None:
 
 
 def _owned_page(*, session: Session, owner_user_id: str, page_id: str, trashed: bool = False) -> LibraryPageRow:
-    """The owner's listed page, and with ``trashed`` one in the Trash too:
-    a page moved to the Trash keeps its tray and its open sends, which the
+    """The owner's listed page, and with ``trashed`` an archived one too:
+    an archived page keeps its tray and its open sends, which the
     window still lists, and which a list still returns once lost."""
     for in_trash in (False, True) if trashed else (False,):
         try:
@@ -420,22 +438,20 @@ def create_note(*, db_uri: str, owner_user_id: str, create: TrayNoteCreate) -> T
         return _note(row=row)
 
 
-def _return_lost_sends(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Return with ``not_delivered`` each of the page's sends that stayed in
-    ``sending`` past ``TRAY_SENDING_TIMEOUT``, and each ``typed`` send that
-    no prompt held that long after its latest written report, so its notes
-    come back to the tray. A send's ``updated_at`` marks its move to
-    ``sending``, at the send or at the release of a ``queued`` send
-    (``release_send``), so a send that waited in desktop main's queue gets
-    the whole timeout from its release. A ``queued`` send is never lost:
-    desktop main's queue holds it until it releases or removes it. Claude Code runs UserPromptSubmit at the Enter of
-    a prompt typed into an idle writer, so such a send never reached the
-    prompt, unless a dialog that fires no hook holds the message, which
-    desktop main reports by repeating ``written`` (``record_delivery``). The
-    return closes the send for good (``closed_for_good``): a prompt that
-    holds its message later reads nothing, its notes stay in the tray, and
-    the writer may get them twice. A page with no lost send takes no writer
-    lock.
+def _return_lost_sends(*, db_uri: str, owner_user_id: str, page_id: str | None) -> None:
+    """Return with ``not_delivered`` each of the page's sends, or with no
+    ``page_id`` each of the owner's, that stayed in ``sending`` past
+    ``TRAY_SENDING_TIMEOUT``, so its notes come back to the tray. A send's
+    ``updated_at`` marks its move to ``sending``, at the send, at the
+    release of a ``queued`` send (``release_send``) or at a Retry
+    (``retry_send``), so a send that waited in desktop main's queue gets the
+    whole timeout from its release. A ``queued`` send is never lost:
+    desktop main's queue holds it until it releases or removes it, and a
+    typed one that no prompt holds in time moves to ``needs_attention``
+    instead (``tray_checks``). The return closes the send for good
+    (``closed_for_good``): a prompt that holds its message later reads
+    nothing, its notes stay in the tray, and the writer may get them twice.
+    A page with no lost send takes no writer lock.
 
     The return rides on a list or a send as a side job: when the store can't
     take it, as with a writer lock another process holds, it is logged, the
@@ -444,11 +460,9 @@ def _return_lost_sends(*, db_uri: str, owner_user_id: str, page_id: str) -> None
 
     def lost(*, now: datetime) -> tuple[ColumnElement[bool], ...]:
         return (
-            LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.page_id == page_id,
-            or_(LibraryTraySendRow.state == "sending", and_(
-                LibraryTraySendRow.state == "typed", col(LibraryTraySendRow.reading_turn_index).is_(None),
-            )),
-            col(LibraryTraySendRow.updated_at) < now - TRAY_SENDING_TIMEOUT,
+            LibraryTraySendRow.owner_user_id == owner_user_id,
+            true() if page_id is None else LibraryTraySendRow.page_id == page_id,
+            LibraryTraySendRow.state == "sending", col(LibraryTraySendRow.updated_at) < now - TRAY_SENDING_TIMEOUT,
         )
 
     with read_transaction(db_uri=db_uri) as session:
@@ -507,13 +521,14 @@ def _last_return(*, session: Session, owner_user_id: str, page_id: str, in_tray:
         return None
     return TrayReturned(
         send_id=latest.send_id, agent_name=latest.agent_name, reason=latest.reason, returned_at=latest.updated_at,
+        note_count=latest.note_count,
     )
 
 
 def list_notes(*, db_uri: str, owner_user_id: str, page_id: str) -> TrayNoteList:
     """The page's notes still in the tray, oldest first, with the page's
-    writer and the latest return that gave back one of them. A page in the
-    Trash still lists its tray."""
+    writer and the latest return that gave back one of them. An archived
+    page still lists its tray."""
     _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
     with read_transaction(db_uri=db_uri) as session:
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, trashed=True)
@@ -649,6 +664,12 @@ def _check_page_for_a_send(*, db_uri: str, page_id: str) -> None:
         raise TrayError(code="page_check_failed")
 
 
+def _number(*, link: LibraryTraySendNoteRow) -> int:
+    """A carried note's number in the tray at Send. A send stored before the
+    tray sent its numbers carried its notes in the tray's order."""
+    return link.number if link.number is not None else link.position + 1
+
+
 def _message(*, send_id: str, page: LibraryPageRow, notes: Sequence[TrayMessageNote]) -> TrayMessage:
     """The message a send of ``notes`` on ``page`` types into a Claude Code writer."""
     return build_message(
@@ -696,7 +717,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         queued = outcome.delivered == "queued"
         message = _message(send_id=send_id, page=page, notes=[
             TrayMessageNote(anchor=Anchor.model_validate(rows[note.note_id].anchor), note=rows[note.note_id].note,
-                            line=note.line)
+                            line=note.line, number=note.number)
             for note in request.notes
         ]) if to_type or queued else None
         # Desktop main reads these only when it types.
@@ -712,12 +733,13 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
             spans=[span.model_dump() for span in message.spans] if message else [],
             created_at=now, updated_at=now,
         )
+        queue_check(send=send, now=now)
         session.add(send)
         session.flush()
         session.add_all(
             LibraryTraySendNoteRow(
                 send_id=send_id, note_id=note.note_id, position=position, resolved_version=note.resolved_version,
-                line=note.line, note=rows[note.note_id].note,
+                line=note.line, number=note.number, note=rows[note.note_id].note,
             )
             for position, note in enumerate(request.notes)
         )
@@ -858,9 +880,15 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     the send's own or its latest release's, makes it ``typed`` or
     ``next_step``. A queued report whose reason is a ``TrayHoldReason`` holds
     a ``sending`` send that desktop main typed nothing of in its queue, as
-    ``queued``. A queued report of any other reason, one with ``after_keys``
-    (Cowork's typing stopped after its first key) whatever its reason, and
-    tab_gone, return the send, and its notes go back to the tray.
+    ``queued``. A queued report of any other reason, and one with
+    ``after_keys`` (Cowork's typing stopped after its first key) whatever its
+    reason, return the send, and its notes go back to the tray. ``tab_gone``
+    moves a ``sending`` send to ``needs_attention`` with ``tab_gone``: its
+    notes stay out of the tray, and the user's Retry types it again. A
+    ``written`` report sets a ``typed`` send's submit check, due
+    ``TRAY_SUBMIT_CHECK_SECONDS`` after Cowork's Enter, and a ``next_step``
+    one's once the writer's turn it was typed under has ended
+    (``tray_checks``).
     A ``written`` send carries its notes to the writer, so it closes for good
     each returned send of the same writer that may still read and carries
     one of them (``close_carried_returns``). A ``written`` report with
@@ -871,8 +899,9 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     A ``queued`` send typed nothing and has no delivery result while it
     waits (``_deliver_queued``): a queued report with a hold reason changes
     its reason, except that ``no_input_state`` leaves a hold desktop main's
-    own checks found (``_held_reason``), and ``tab_gone``, ``removed`` or a
-    queued report of another reason returns it and closes it for good.
+    own checks found (``_held_reason``); ``tab_gone`` moves it to
+    ``needs_attention`` with ``writer_ended``; and ``removed`` or a queued
+    report of another reason returns it and closes it for good.
     ``written`` waits for a release to move it to ``sending``, and
     ``removed`` on a send in any state but ``queued`` is refused, both with
     ``delivery_conflict``.
@@ -887,9 +916,12 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     message (``_end_closed_send_turn``). The same report again answers the
     send as it stands, and a different one is refused. Desktop main repeats
     ``written`` while the writer's screen shows Cowork's message waiting in
-    a dialog that fires no hook: each repeat restarts a ``typed`` send's
-    ``TRAY_SENDING_TIMEOUT`` while no prompt holds it, with no change event,
-    so the send returns only once the repeats stop and no prompt read it.
+    a dialog that fires no hook: while no prompt holds the send, each repeat
+    moves its submit check to ``TRAY_SUBMIT_CHECK_SECONDS`` after the
+    repeat, with no change event, so it reads Needs attention only once the
+    repeats stop. A repeat that comes after the check moved the send to
+    ``needs_attention`` (``typed_not_sent``) moves it back, since the dialog
+    still holds the message.
     ``taken_back`` follows the report of the typing, under ``_take_back``'s
     rules. ``hooks_running`` and ``hooks_done`` record on an open send when
     the writer's screen drew and cleared Claude Code's hooks row after
@@ -941,10 +973,8 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
         if send.delivery_result is not None:
             if (send.delivery_result, send.delivery_reason) != (delivery.result, reason):
                 raise TrayError(code="delivery_conflict")
-            if delivery.result == "written" and send.state == "typed" and send.reading_turn_index is None:
-                # The message still waits in the writer's tab.
-                send.updated_at = datetime.now(UTC)
-                session.add(send)
+            if delivery.result == "written" and send.reading_turn_index is None:
+                return _written_again(session=session, send=send)
             return False
         # A returned send that is not closed came back at a take-back or a restore.
         taken_back = send.state == "returned"
@@ -958,6 +988,8 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
             send.state = "queued"
             send.reason = _held_reason(stored=send.reason, hold=delivery.reason)
             send.writer_state = None
+            send.check_due_at = None
+            queue_check(send=send, now=datetime.now(UTC))
             return True
         send.delivery_result = delivery.result
         send.delivery_reason = reason
@@ -980,8 +1012,17 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
             return_taken_back(session=session, send=send, taken_at=send.taken_back_at, evidence=None)
             return True
         if delivery.result == "written":
+            assert delivery.entered_at is not None
             send.state = "next_step" if send.writer_state == "working" else "typed"
             send.reason = None
+            if send.state == "typed":
+                submit_check(send=send, since=delivery.entered_at)
+            elif not _writer_works(session=session, send=send, at=datetime.now(UTC)):
+                # The turn the send was typed under ended before this report.
+                submit_check(send=send, since=datetime.now(UTC))
+        elif delivery.result == "tab_gone":
+            # The terminal went away while desktop main typed the send.
+            attend(send=send, reason="tab_gone", at=datetime.now(UTC))
         else:
             send.state = "returned"
             if send.reason == reason:
@@ -995,26 +1036,55 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     return row
 
 
+def _written_again(*, session: Session, send: LibraryTraySendRow) -> bool:
+    """A repeated ``written`` report on a send no prompt holds: a dialog that
+    fires no hook still holds Cowork's message in the writer's tab. A
+    ``typed`` send's submit check, or a ``next_step`` one's that its turn's
+    end started, moves to ``TRAY_SUBMIT_CHECK_SECONDS`` after the repeat. A
+    send the check already moved to ``needs_attention`` (``typed_not_sent``)
+    goes back to what it was typed as, with that new check. Whether the
+    send changed state."""
+    attention = send.state == "needs_attention" and send.reason == "typed_not_sent"
+    if not attention and (send.state not in ("typed", "next_step") or (
+        send.state == "next_step" and send.check_due_at is None
+    )):
+        return False
+    submit_check(send=send, since=datetime.now(UTC))
+    session.add(send)
+    if not attention:
+        return False
+    send.state = "next_step" if send.writer_state == "working" else "typed"
+    send.reason = None
+    return True
+
+
 def _deliver_queued(*, send: LibraryTraySendRow, delivery: TrayDelivery, reason: TrayReason | None) -> bool:
     """A report on a send that waits in desktop main's queue, which typed
     nothing and has no delivery result yet. A queued report whose reason is
     a ``TrayHoldReason`` changes the send's reason by ``_held_reason``'s
-    rule, and is a change only when the reason changed. ``tab_gone``,
-    ``removed``, a queued report of any other reason and one with
-    ``after_keys`` return the send with that reason, which closes it for
+    rule, and is a change only when the reason changed. ``tab_gone``, the
+    writer's terminal gone, moves the send to ``needs_attention`` with
+    ``writer_ended``: its notes stay out of the tray, and the user's Retry
+    types it again. ``removed``, a queued report of any other reason and one
+    with ``after_keys`` return the send with that reason, which closes it for
     good, and its notes come back to the tray. ``written`` comes only after a
     release moved the send to ``sending``, so it is refused here. Whether the
     send changed."""
     if delivery.result == "written":
         raise TrayError(code="delivery_conflict")
     assert reason is not None
+    now = datetime.now(UTC)
     if delivery.result == "queued" and delivery.reason in _HOLD_REASONS and not delivery.after_keys:
         held = _held_reason(stored=send.reason, hold=delivery.reason)
         if send.reason == held:
             return False
         send.reason = held
+        queue_check(send=send, now=now)
         return True
-    return_send(send=send, reason=reason, at=datetime.now(UTC))
+    if delivery.result == "tab_gone":
+        attend(send=send, reason="writer_ended", at=now)
+    else:
+        return_send(send=send, reason=reason, at=now)
     send.delivery_result = delivery.result
     send.delivery_reason = reason
     return True
@@ -1055,9 +1125,9 @@ def release_send(*, db_uri: str, owner_user_id: str, send_id: str, release: Tray
     ``no_input_state`` moves it to ``sending`` as a working writer's, while
     a dialog's ``needs_you`` and a writer that waits for Resume
     (``stopped``) still hold it. A writer whose terminal is gone, or whose
-    session has no launch left in the send's account and project, returns
-    the send with ``tab_gone``, which closes it for good, and answers
-    ``held``.
+    session has no launch left in the send's account and project, has ended:
+    the send moves to ``needs_attention`` with ``writer_ended``, its notes
+    stay out of the tray, and the answer is ``held``.
 
     A send that isn't ``queued`` is refused with ``send_not_queued``, but
     for a repeat of the release that moved it to ``sending``: one that names
@@ -1075,7 +1145,7 @@ def release_send(*, db_uri: str, owner_user_id: str, send_id: str, release: Tray
         if latest is not None and (latest[0].user_id, latest[0].project_id) == (send.owner_user_id, send.project_id):
             launch = latest[0]
         if send.state != "queued":
-            if not _repeats_release(send=send, release=release):
+            if not _repeats_attempt(send=send, attempt_id=release.attempt_id):
                 raise TrayError(code="send_not_queued")
             if launch is None:
                 return _released(send=send, reads=NO_TYPING_READS)
@@ -1104,11 +1174,13 @@ def release_send(*, db_uri: str, owner_user_id: str, send_id: str, release: Tray
             send.reason = None
             send.writer_state = outcome.writer_state
             send.release_attempt_id = release.attempt_id
+            send.check_due_at = None
             reads = typing_reads(session=session, launch=launch)
         elif outcome.delivered == "held":
-            return_send(send=send, reason="tab_gone", at=now)
+            attend(send=send, reason="writer_ended", at=now)
         else:
             send.reason = outcome.reason
+            queue_check(send=send, now=now)
         changed = (send.state, send.reason) != before
         if changed:
             send.updated_at = now
@@ -1121,13 +1193,14 @@ def release_send(*, db_uri: str, owner_user_id: str, send_id: str, release: Tray
     return released
 
 
-def _repeats_release(*, send: LibraryTraySendRow, release: TrayRelease) -> bool:
-    """Whether ``release`` repeats the release that moved ``send`` to
-    ``sending``, whose answer desktop main never got: it names that
-    release's attempt id, and nothing of the send's typing reached the
-    sidecar since, no delivery report, no Enter and no prompt that read it."""
+def _repeats_attempt(*, send: LibraryTraySendRow, attempt_id: str | None) -> bool:
+    """Whether a release or a Retry that names ``attempt_id`` repeats the one
+    that moved ``send`` to ``sending``, whose answer desktop main never got:
+    it names that try's attempt id, and nothing of the send's typing reached
+    the sidecar since, no delivery report, no Enter and no prompt that read
+    it."""
     return (
-        release.attempt_id is not None and send.release_attempt_id == release.attempt_id
+        attempt_id is not None and send.release_attempt_id == attempt_id
         and send.state == "sending" and send.delivery_result is None and send.entered_at is None
         and send.reading_turn_index is None
     )
@@ -1142,6 +1215,99 @@ def _released(*, send: LibraryTraySendRow, reads: TypingReads) -> TraySendAnswer
         parts=_stored_parts(send=send) if delivered != "held" else [], inline=send.inline,
         asked_since_prompt=reads.asked_since_prompt, recent_prompts=reads.recent_prompts,
     )
+
+
+def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetry) -> TraySendAnswer:
+    """The user's Retry of a ``needs_attention`` send, or Ask again of a
+    ``finished_unanswered`` one: a new typing of the same send, under the
+    same send id, as ``send_notes`` makes one. The page's file is checked for
+    an outside edit first, and every note the send carries is checked
+    against the page's head as Send checks it: a note resolved on an older
+    version returns the send with ``stale_passage``, its notes come back to
+    the tray, and the refusal names them (``TrayStale``). Otherwise the
+    page's writer answers as it answers a send (``_recipient``): the send
+    moves to ``sending`` or ``queued`` with its message built again from
+    the words it carried for its notes (``_type_again``) and their tray
+    numbers, and its earlier typing, reading and answer cleared, or, the
+    writer's terminal gone, it returns with ``tab_gone`` and answers
+    ``held``. The send takes the page's writer as its recipient, as a new
+    send would.
+
+    A Retry that names the attempt id that moved the send to ``sending``,
+    while no typing of it was reported and no prompt read it, answers
+    ``to_type`` again with the stored parts, as a repeated release does. A
+    send in any other state is refused with ``send_not_retryable``."""
+    with read_transaction(db_uri=db_uri) as session:
+        page_id = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id).page_id
+    _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
+    stale: list[str] = []
+    with write_transaction(db_uri=db_uri) as session:
+        send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
+        if _repeats_attempt(send=send, attempt_id=retry.attempt_id):
+            latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
+            if latest is None or (latest[0].user_id, latest[0].project_id) != (send.owner_user_id, send.project_id):
+                return _released(send=send, reads=NO_TYPING_READS)
+            return _released(send=send, reads=typing_reads(session=session, launch=latest[0]))
+        if send.state not in TRAY_RETRY_STATES:
+            raise TrayError(code="send_not_retryable")
+        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=send.page_id)
+        carried = _carried_notes(session=session, send_id=send.send_id)
+        now = datetime.now(UTC)
+        stale = [link.note_id for link, _ in carried if link.resolved_version < page.head_version]
+        reads = NO_TYPING_READS
+        if stale:
+            return_send(send=send, reason="stale_passage", at=now)
+        else:
+            recipient = _recipient(session=session, page=page, screen=retry.screen)
+            outcome = queue_outcome(answer=recipient.answer, send_now=False)
+            if outcome.delivered == "held":
+                return_send(send=send, reason="tab_gone", at=now)
+            else:
+                _type_again(session=session, send=send, page=page, carried=carried, now=now)
+                send.session_id = recipient.session_id
+                send.agent_name = recipient.agent_name
+                send.state = "sending" if outcome.delivered == "to_type" else "queued"
+                send.reason = outcome.reason
+                send.writer_state = outcome.writer_state
+                send.release_attempt_id = retry.attempt_id
+                queue_check(send=send, now=now)
+                if outcome.delivered == "to_type":
+                    reads = typing_reads(session=session, launch=recipient.launch)
+        session.add(send)
+        session.flush()
+        append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
+        answer = _released(send=send, reads=reads)
+    notifier_for(db_uri=db_uri).publish()
+    if stale:
+        raise TrayStale(note_ids=stale)
+    return answer
+
+
+def _type_again(
+    *, session: Session, send: LibraryTraySendRow, page: LibraryPageRow,
+    carried: Sequence[_Carried], now: datetime,
+) -> None:
+    """Make ``send`` a new typing of its ``carried`` notes at ``now``: its
+    message built again from the words the send carried, on the lines the
+    reader resolved and with their tray numbers, and everything its earlier
+    typing, reading, answer and take-back left cleared, so its next reports
+    and prompts count as the first."""
+    message = _message(send_id=send.send_id, page=page, notes=[
+        TrayMessageNote(anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line, number=_number(link=link))
+        for link, row in carried
+    ])
+    send.parts = [part.model_dump() for part in message.parts]
+    send.spans = [span.model_dump() for span in message.spans]
+    send.inline = message.inline
+    send.updated_at = now
+    clear_typing(send=send)
+    send.delivery_result = None
+    send.delivery_reason = None
+    send.relayed_at = None
+    send.taken_back_at = None
+    send.taken_back_evidence = None
+    send.closed_at = None
+    session.add(send)
 
 
 def edit_send_notes(*, db_uri: str, owner_user_id: str, send_id: str, edit: TrayNotesEdit) -> TraySendRow:
@@ -1178,7 +1344,7 @@ def edit_send_notes(*, db_uri: str, owner_user_id: str, send_id: str, edit: Tray
         page = session.get(LibraryPageRow, send.page_id)
         assert page is not None
         message = _message(send_id=send.send_id, page=page, notes=[
-            TrayMessageNote(anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line)
+            TrayMessageNote(anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line, number=_number(link=link))
             for link, row in carried
         ])
         send.parts = [part.model_dump() for part in message.parts]
@@ -1353,7 +1519,10 @@ def _take_back(
     Interrupt hook for it lands about 100 ms later. So a ``read`` send keeps
     a key at or after its prompt in ``taken_back_at``, and the Interrupt that
     ends its reading turn returns it if that stop puts the prompt back
-    (``tray_joins``)."""
+    (``tray_joins``). A send that Cowork's Stop or an Interrupt moved to
+    ``needs_attention`` counts as ``read`` here (``tray_joins.working``),
+    since the key may still say that stop put its prompt back."""
+    state = "read" if working(send=send) else send.state
     if evidence in DRAWN_EVIDENCE and send.state == "returned" and send.reason in TRAY_REOPENABLE_REASONS and (
         send.taken_back_at is not None and send.taken_back_at < at
     ):
@@ -1368,7 +1537,7 @@ def _take_back(
             return False
         send.reason = "stopped_by_hook"
         return True
-    if evidence is not None and send.state in _EVIDENCE_RETURNS[evidence]:
+    if evidence is not None and state in _EVIDENCE_RETURNS[evidence]:
         reading = reading_prompt(session=session, send=send)
         if reading is not None and reading.began is not None and at < reading.began:
             return False
@@ -1381,7 +1550,7 @@ def _take_back(
         return True
     typing = send.state == "sending" and send.writer_state == "working"
     unheld = send.state == "typed" and send.reading_turn_index is None and _writer_works(session=session, send=send, at=at)
-    if not typing and not unheld and send.state not in ("next_step", "read"):
+    if not typing and not unheld and state not in ("next_step", "read"):
         if send.state in ("sending", "typed") and send.reading_turn_index is None and (
             send.entered_at is None or send.entered_at <= at
         ):
@@ -1395,7 +1564,7 @@ def _take_back(
         return_taken_back(session=session, send=send, taken_at=at, evidence=None)
         return True
     restored = (
-        send.state == "read" and reading is not None and at >= (reading.began or reading.place.at)
+        state == "read" and reading is not None and at >= (reading.began or reading.place.at)
         and _restored(session=session, send=send, reading=reading)
     )
     if reading is not None and not restored:
@@ -1407,11 +1576,11 @@ def _take_back(
             # A key after the prompt may still be the stop whose Interrupt
             # puts the prompt back, and one before it may have come after
             # Cowork's Enter, which the typing report tells.
-            if (send.state == "read" and not earlier) or (earlier and send.delivery_result is None):
+            if (state == "read" and not earlier) or (earlier and send.delivery_result is None):
                 send.taken_back_at = at
                 session.add(send)
             return False
-    if send.state == "read" and not restored and (reading is None or reading.drained_at is None):
+    if state == "read" and not restored and (reading is None or reading.drained_at is None):
         return False
     return_taken_back(session=session, send=send, taken_at=at, evidence=None)
     return True
@@ -1536,13 +1705,17 @@ def _send_passages(
     for link, anchor in records:
         passages.setdefault(link.send_id, []).append(TraySentPassage(
             note_id=link.note_id, anchor=Anchor.model_validate(anchor),
-            resolved_version=link.resolved_version, line=link.line,
+            resolved_version=link.resolved_version, line=link.line, number=_number(link=link),
         ))
     return passages
 
 
-def list_sends(*, db_uri: str, owner_user_id: str, page_id: str, open_only: bool) -> list[TraySendRow]:
-    """The page's sends, newest first. With ``open_only``, the sends that may
+def list_sends(*, db_uri: str, owner_user_id: str, page_id: str | None, open_only: bool) -> list[TraySendRow]:
+    """The page's sends, newest first, or with no ``page_id`` the owner's
+    sends on every page that ``open_only`` lists, with no passages: the
+    window's read of every open send, as for each writer's Agents row. A
+    list of every page needs ``open_only``, and is refused with
+    ``invalid_argument`` otherwise. With ``open_only``, the sends that may
     still change: the open sends, and each returned send the sidecar has not
     closed for good (``closed_for_good``), which desktop main still watches,
     since the user can submit its message again. A returned send drops out of
@@ -1552,14 +1725,18 @@ def list_sends(*, db_uri: str, owner_user_id: str, page_id: str, open_only: bool
     the open sends, the resolved ones, and each return of a message Cowork
     entered while its notes are in the tray (``_sent_tab_returns``), so the
     window can say for each one that the writer may already hold its notes.
-    A page in the Trash still lists its sends, so the window can see and
+    An archived page still lists its sends, so the window can see and
     resolve them, and the list returns the lost ones."""
+    if page_id is None and not open_only:
+        raise TrayError(code="invalid_argument")
     _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
     with read_transaction(db_uri=db_uri) as session:
-        _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, trashed=True)
+        if page_id is not None:
+            _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, trashed=True)
         return _listed_sends(
             session=session, owner_user_id=owner_user_id, open_only=open_only,
-            sends=LibraryTraySendRow.page_id == page_id, tray_notes=LibraryTrayNoteRow.page_id == page_id,
+            sends=true() if page_id is None else LibraryTraySendRow.page_id == page_id,
+            tray_notes=true() if page_id is None else LibraryTrayNoteRow.page_id == page_id,
         )
 
 
@@ -1684,7 +1861,7 @@ def read_send_notes(
             quote=tray_text(text=anchor.quote),
             end_quote=None if anchor.end_quote is None else tray_text(text=anchor.end_quote),
             prefix=tray_text(text=anchor.prefix), suffix=tray_text(text=anchor.suffix),
-            note=None if link.note is None else tray_text(text=link.note),
+            note=None if link.note is None else tray_text(text=link.note), number=_number(link=link),
         )
         size = _sent_tokens(value=note)
         # The part as sent if it ends with this note: its envelope, its notes

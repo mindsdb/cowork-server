@@ -103,12 +103,17 @@ def make_repository(root: Path, name: str) -> Path:
     return repo
 
 
-def failing_hook(repo: Path, *, says: str = "") -> Path:
-    """A post-checkout hook that exits 1, as git-lfs's does when git-lfs isn't on PATH."""
-    hook = repo / ".git" / "hooks" / "post-checkout"
-    hook.write_text(f"#!/bin/sh\n{f'echo {says} >&2' if says else ''}\nexit 1\n")
-    hook.chmod(0o755)
-    return hook
+def failing_filter(repo: Path, *, says: str = "lfs is missing") -> Path:
+    """A required smudge filter on every file that exits 1, as git-lfs's does when
+    git-lfs isn't on PATH. Cowork runs no repository hook in its own process, so a
+    checkout fails on a filter, not a post-checkout hook. Removing the returned
+    attributes file lets checkouts succeed again."""
+    git(repo, "config", "filter.lfs-missing.smudge", f"sh -c 'echo {says} >&2; exit 1'")
+    git(repo, "config", "filter.lfs-missing.clean", "cat")
+    git(repo, "config", "filter.lfs-missing.required", "true")
+    attributes = repo / ".git" / "info" / "attributes"
+    attributes.write_text("* filter=lfs-missing\n")
+    return attributes
 
 
 def snapshot(repo: Path) -> dict[str, str]:
@@ -1520,19 +1525,19 @@ def test_a_restore_that_fails_on_the_second_repository_keeps_nothing_and_the_ret
         assert (Path(entry["path"]) / ".env.local").exists() and (Path(entry["path"]) / "setup-env.txt").exists()
 
 
-def test_a_failing_post_checkout_hook_leaves_nothing_behind_and_the_retry_succeeds(api, factory_home):
+def test_a_failing_checkout_leaves_nothing_behind_and_the_retry_succeeds(api, factory_home):
     repo = api.repository("server")
-    hook = failing_hook(repo)
+    broken = failing_filter(repo)
 
     refused = api.prepare(api.work_item())
 
     assert (refused.status_code, refused.json()["error"]) == (422, "checkout_failed")
     assert refused.json()["git"].startswith("Preparing worktree (detached HEAD ")
-    assert refused.json()["git"].endswith("\nGit exited with status 1")
+    assert refused.json()["git"].endswith("smudge filter lfs-missing failed")
     assert factory_home.rows(sql="SELECT count(*) FROM factory_worktrees") == [(0,)]
     assert len(worktree_list(repo)) == 1
     assert not (api.home / "factory" / "worktrees" / "workspaces" / "session-1").exists()
-    hook.unlink()
+    broken.unlink()
 
     retried = api.prepare(api.work_item())
 
@@ -1540,20 +1545,20 @@ def test_a_failing_post_checkout_hook_leaves_nothing_behind_and_the_retry_succee
     assert len(worktree_list(repo)) == 2
 
 
-def test_a_hook_that_explains_its_failure_answers_its_own_words(api):
+def test_a_filter_that_explains_its_failure_answers_in_its_own_words(api):
     repo = api.repository("server")
-    failing_hook(repo, says="lfs is missing")
+    failing_filter(repo, says="git-lfs was not found on your path")
 
     refused = api.prepare(api.work_item()).json()
 
-    assert refused["git"].endswith("\nlfs is missing")
+    assert "\ngit-lfs was not found on your path\n" in refused["git"]
 
 
 def test_a_restore_whose_add_fails_leaves_nothing_and_the_retry_sets_it_up(api, factory_home):
     repo = api.repository("server", commands=[SETUP])
     entry = api.prepare(api.work_item()).json()["worktrees"][0]
     api.delete(entry["worktree_id"])
-    hook = failing_hook(repo)
+    broken = failing_filter(repo)
 
     refused = api.restore()
 
@@ -1562,7 +1567,7 @@ def test_a_restore_whose_add_fails_leaves_nothing_and_the_retry_sets_it_up(api, 
     assert len(worktree_list(repo)) == 1
     [(removed_at,)] = factory_home.rows(sql="SELECT removed_at FROM factory_worktrees")
     assert removed_at is not None
-    hook.unlink()
+    broken.unlink()
 
     restored = api.restore().json()
 
@@ -1801,7 +1806,7 @@ def test_a_removal_keeps_gits_record_of_a_users_worktree_whose_folder_is_away(ap
         volume.rename(unplugged)
         assert api.release().json() == {"removed": [entry["worktree_id"]]}
     else:
-        failing_hook(repo)
+        failing_filter(repo)
         volume.rename(unplugged)
         assert api.prepare(api.work_item()).status_code == 422
 

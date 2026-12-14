@@ -215,8 +215,9 @@ def test_an_earlier_send_keeps_the_words_it_carried_when_a_later_send_edits_them
     assert [note.note for note in read.notes] == ["Edited later"]
 
 
-@pytest.mark.parametrize("params", [{}, "both"], ids=["neither", "both"])
-def test_a_read_names_exactly_one_of_a_page_and_a_work_item(library_api, item, params):
+@pytest.mark.parametrize("params", [{"open": "false"}, "both"], ids=["neither_for_the_sent_tab", "both"])
+def test_a_read_names_at_most_one_of_a_page_and_a_work_item(library_api, item, params):
+    """Neither lists every page's open sends, so only the Sent tab's read of neither is refused."""
     if params == "both":
         params = {"page_id": item["first"], "work_item_id": item["id"]}
 
