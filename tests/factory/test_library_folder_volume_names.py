@@ -35,6 +35,7 @@ import pytest
 from sqlmodel import Session
 
 from cowork.coding.project_models import LocalFolderResource
+from cowork.common.paths import rejoined_path
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import library, library_contracts, library_folder, library_purge, worktree_folder_settings
@@ -129,7 +130,7 @@ def _case_sensitive_place(tmp_path: Path) -> Path | None:
     volume does, else None."""
     named = os.environ.get(CASE_SENSITIVE_VOLUME_VAR)
     if named:
-        place = Path(os.path.realpath(named))
+        place = rejoined_path(os.path.realpath(named))
         assert _tells_case_apart(place), f"{CASE_SENSITIVE_VOLUME_VAR} names a folder on a case-folding volume"
         return place
     return tmp_path if _tells_case_apart(tmp_path) else None

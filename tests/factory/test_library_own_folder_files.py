@@ -27,6 +27,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from cowork.common import paths
+from cowork.common.paths import rejoined_path
 from cowork.common.structured_logging import make_formatter
 from cowork.factory import library, library_actions, library_purge, library_watcher, write_path
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, LIBRARY_MAX_BODY_BYTES
@@ -1849,8 +1850,8 @@ def no_link_place(tmp_path, monkeypatch, request, record_property) -> Path:
     file, such as a mounted exFAT or FAT32 disk image on a Mac, else ``tmp_path``, with the purge's exclusive publish
     refused as such a volume refuses it. The test's ``no_link_place`` property says which."""
     for place in filter(None, os.environ.get(FOLDING_VOLUMES_VAR, "").split(os.pathsep)):
-        if not _links_files(Path(place)):
-            folder = Path(place) / f"notes-{uuid4().hex[:8]}"
+        if not _links_files(rejoined_path(place)):
+            folder = rejoined_path(place) / f"notes-{uuid4().hex[:8]}"
             folder.mkdir()
             request.addfinalizer(lambda: shutil.rmtree(folder, ignore_errors=True))
             record_property("no_link_place", place)
@@ -2337,7 +2338,7 @@ def volume_root(tmp_path, record_property) -> Iterator[Path]:
     import fcntl  # POSIX only, as the tests that use the root are
 
     named = os.environ.get(VOLUME_ROOT_VAR)
-    root = Path(os.path.realpath(named)) if named else tmp_path / "Volume"
+    root = rejoined_path(os.path.realpath(named)) if named else tmp_path / "Volume"
     if named:
         assert os.path.ismount(root), f"{VOLUME_ROOT_VAR} names a folder that is no volume's root"
     else:

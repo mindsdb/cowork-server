@@ -35,6 +35,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 from sqlmodel import select
 
+from cowork.common.paths import rejoined_path
 from cowork.factory.contract import HOSTED_TAB_PATH, GoCheckAnswer, GoCheckRequest, StartHarness
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
@@ -239,7 +240,7 @@ def _capture_file():
     yield
     if len(_captured) == 2 * len(CASES):
         fixture = standards_fixture(commit=os.environ[CAPTURE_COMMIT_VAR], launches=_captured)
-        Path(os.environ[CAPTURE_PATH_VAR]).write_text(fixture.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        rejoined_path(os.environ[CAPTURE_PATH_VAR]).write_text(fixture.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
 
 @pytest.mark.skipif(CAPTURE_PATH_VAR not in os.environ, reason=f"captures the fixture only with {CAPTURE_PATH_VAR} set")

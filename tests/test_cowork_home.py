@@ -144,16 +144,16 @@ def test_the_windows_lists_hold_only_absolute_windows_paths(monkeypatch, tmp_pat
     where no folder by those names exists."""
     from cowork import desktop_sandbox
 
-    user = "C:\\Users\\person"
+    home = "C:\\Users\\person"
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", user)
-    monkeypatch.setenv("USERPROFILE", user)
-    monkeypatch.setenv("APPDATA", user + "\\AppData\\Roaming")
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.setenv("APPDATA", home + "\\AppData\\Roaming")
     monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
 
     for roots in (
         cowork_data_locations(platform="win32"),
-        desktop_sandbox._windows_denied_roots(Path(user + "\\.cowork")),
+        desktop_sandbox._windows_denied_roots(Path(home + "\\.cowork")),
     ):
         assert [str(root) for root in roots if not PureWindowsPath(str(root)).is_absolute()] == []
         assert paths.SYSTEM_PROVISION not in roots

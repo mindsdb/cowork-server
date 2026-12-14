@@ -38,6 +38,7 @@ from sqlmodel import Session
 
 from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.common import paths
+from cowork.common.paths import rejoined_path
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
@@ -734,7 +735,7 @@ def _a_folder_on_another_volume(scene: Scene) -> Seen:
     volume = os.environ.get(OTHER_VOLUME_VAR)
     if not volume:
         pytest.skip(f"set {OTHER_VOLUME_VAR} to a writable folder on another volume")
-    notes = Path(os.path.realpath(volume)) / f"Notes {uuid4().hex}"
+    notes = rejoined_path(os.path.realpath(volume)) / f"Notes {uuid4().hex}"
     scene.request.addfinalizer(lambda: shutil.rmtree(notes, ignore_errors=True))
     _put(folder=notes, path="trips/Field trip.md", body=b"# Field trip\n")
     assert os.stat(notes).st_dev != os.stat(scene.store.home).st_dev
