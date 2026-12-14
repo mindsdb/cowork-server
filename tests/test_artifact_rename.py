@@ -205,6 +205,20 @@ def test_sync_sets_the_title_with_the_artifacts_own_key(tmp_path, monkeypatch):
     assert after == before
 
 
+def test_a_failed_record_still_answers_updated(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder)
+    calls = _fake_set_title(monkeypatch)
+
+    def boom(*_a, **_kw):
+        raise OSError("read-only store")
+
+    monkeypatch.setattr(rename, "_record_link_title", boom)
+
+    assert _sync(folder, base) == "updated"
+    assert len(calls) == 1
+
+
 def test_a_failed_send_records_no_title(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path)
     _publish_entry(folder, link_title="Old name")
@@ -228,6 +242,16 @@ def test_link_title_outdated(tmp_path, entry, outdated):
     if entry is not None:
         _publish_entry(folder, **entry)
     assert rename.link_title_outdated(folder, base) is outdated
+
+
+@pytest.mark.parametrize("origin, outdated", [
+    pytest.param(MINDSHUB, True, id="this-publisher"),
+    pytest.param("https://publisher.example.com", False, id="another-publisher"),
+])
+def test_a_link_of_another_publisher_is_never_outdated(tmp_path, origin, outdated):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, publisher_origin=origin)
+    assert rename.link_title_outdated(folder, base, publish_url=MINDSHUB) is outdated
 
 
 def test_sync_does_nothing_for_a_draft(tmp_path, monkeypatch):
@@ -413,7 +437,7 @@ async def test_turn_sync_keeps_preparation_inside_the_budget(tmp_path, monkeypat
         return _credential(key)
 
     monkeypatch.setattr(rename, "publish_credential", slow_credential)
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
     loop = asyncio.get_running_loop()
     started = loop.time()
     await rename.sync_turn_link_titles(
@@ -432,7 +456,7 @@ async def test_turn_sync_revokes_its_key_when_the_budget_runs_out_in_the_loop(tm
         await asyncio.sleep(5)
 
     monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
     monkeypatch.setattr(rename, "sync_link_title", slow_sync)
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -492,7 +516,7 @@ async def test_turn_sync_deadline_during_the_lock_take_leaves_no_lock(tmp_path, 
     calls = _fake_set_title(monkeypatch)
     _slow_lock_take(monkeypatch, lambda: time.sleep(0.4))
     monkeypatch.setattr(rename, "publish_credential", _returns(_credential(RecordingKey())))
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
 
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.2)
 
@@ -509,7 +533,7 @@ async def test_turn_sync_keeps_its_key_for_an_abandoned_thread(tmp_path, monkeyp
     started, release = _blocking_set_title(monkeypatch)
     key = RecordingKey()
     monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
     try:
         sync = asyncio.ensure_future(rename.sync_turn_link_titles(
             base, LOCAL_SCOPE, project_id=None, tracked={folder.name},
@@ -549,7 +573,7 @@ async def test_turn_sync_revokes_its_key_after_an_abandoned_thread_that_raised(t
     monkeypatch.setattr(rename, "sync_published_title", failing)
     key = RecordingKey()
     monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
     try:
         await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name}, budget_s=0.5)
         assert started.is_set()
@@ -702,7 +726,7 @@ async def test_turn_sync_covers_a_metadata_only_rename_with_one_key(tmp_path, mo
         return "updated"
 
     monkeypatch.setattr(rename, "publish_credential", fake_credential)
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
     monkeypatch.setattr(rename, "sync_link_title", fake_sync)
 
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name, "gone"})
@@ -717,13 +741,20 @@ async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch
     folder, base = _artifact(tmp_path)
     _publish_entry(folder)
     calls = _fake_set_title(monkeypatch)
-    monkeypatch.setattr(rename, "publish_credential", _returns(_credential()))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
+    taken = []
+
+    async def credential(scope):
+        taken.append(True)
+        return _credential()
+
+    monkeypatch.setattr(rename, "publish_credential", credential)
     assert artifact_locks.acquire(base, folder.name, ttl_s=180)  # an abandoned autopublish holds it
     loop = asyncio.get_running_loop()
     started = loop.time()
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={folder.name})
     assert loop.time() - started < 1.0
-    assert calls == []
+    assert taken == [True] and calls == []
 
 
 @pytest.mark.parametrize("tracked, published, offered", [
@@ -732,14 +763,17 @@ async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch
     pytest.param("artifact", False, True, id="only-drafts"),
     pytest.param("artifact", True, False, id="no-title-route"),
     pytest.param("artifact", "title-already-sent", True, id="title-already-sent"),
+    pytest.param("artifact", "another-publisher", True, id="another-publisher"),
 ])
 async def test_turn_sync_fetches_no_credential(tmp_path, monkeypatch, tracked, published, offered):
     folder, base = _artifact(tmp_path)
     if published == "title-already-sent":
         _publish_entry(folder, link_title="Sample slide")
+    elif published == "another-publisher":
+        _publish_entry(folder, publisher_origin="https://publisher.example.com")
     elif published:
         _publish_entry(folder)
-    monkeypatch.setattr(rename, "title_route_offered", _returns(offered))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB if offered else None))
     monkeypatch.setattr(rename, "publish_credential", _refuses("no credential is needed"))
     tracked = {folder.name} if tracked == "artifact" else tracked
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked=tracked)
@@ -768,7 +802,7 @@ async def test_turn_sync_in_org_mode(tmp_path, monkeypatch, owned, project_id, a
         return "updated"
 
     monkeypatch.setattr("cowork.services.artifact_autopublish._owned_slugs", owned_slugs)
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
     monkeypatch.setattr(rename, "publish_credential", _returns(_credential()))
     monkeypatch.setattr(rename, "sync_link_title", fake_sync)
 
@@ -799,7 +833,7 @@ async def test_turn_sync_goes_on_after_one_artifact_fails_and_revokes_once(tmp_p
         return "updated"
 
     monkeypatch.setattr(rename, "publish_credential", _returns(_credential(key)))
-    monkeypatch.setattr(rename, "title_route_offered", _returns(True))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
     monkeypatch.setattr(rename, "sync_link_title", fake_sync)
 
     await rename.sync_turn_link_titles(base, LOCAL_SCOPE, project_id=None, tracked={first.name, second.name})

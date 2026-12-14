@@ -356,7 +356,7 @@ async def test_a_turn_checks_out_off_the_event_loop_one_connection_per_thread(mo
         )).first() is not None
 
 
-async def test_a_turn_hands_the_agents_list_to_the_link_title_sync_after_its_cards(monkeypatch):
+async def test_a_turn_hands_the_agents_list_to_the_link_title_sync(monkeypatch):
     conversation_id = _conversation(turns=[("q1", "a1")])
     with unit_session(scope=LOCAL_SCOPE) as session:
         project_path = Path(ConversationService(session).get_conversation(conversation_id).project.path)

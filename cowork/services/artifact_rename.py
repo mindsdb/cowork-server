@@ -177,18 +177,23 @@ def published_entry_exists(folder: Path, artifacts_base: Path) -> bool:
     return _live_entry(published_dir, key) is not None
 
 
-def link_title_outdated(folder: Path, artifacts_base: Path) -> bool:
+def link_title_outdated(folder: Path, artifacts_base: Path, *, publish_url: str | None = None) -> bool:
     """Whether *folder* has a live published entry whose recorded link title
     (`link_title`, the title last sent) isn't its name: the cheap check a turn
-    end makes before any credential is fetched. The pod can write the entry;
-    a planted title at worst leaves its own link's title behind until the
-    next rename or publish sends it."""
+    end makes before any credential is fetched. An entry another publisher
+    owns (`publisher_origin` other than *publish_url*) never reads as outdated:
+    the sync would only answer "unsupported" and record nothing. The pod can
+    write the entry; a planted value at worst leaves its own link's title
+    behind until the next rename or publish sends it."""
     from cowork.services.publish import _resolve_publish_target
 
     try:
         _t, published_dir, key, _f = _resolve_publish_target(folder, container_dirs=[artifacts_base])
         live = _live_entry(published_dir, key)
         if live is None:
+            return False
+        origin = live[1].get("publisher_origin")
+        if publish_url is not None and origin and origin != publish_url:
             return False
         title = artifact_link_title(folder, published_dir, key, artifacts_base)
     except (OSError, ValueError):
@@ -261,7 +266,11 @@ def sync_published_title(
                 report_id, title, timeout=max(1, int(timeout_s)), artifact_key=artifact_key,
                 api_key=api_key, publish_url=publish_url, ssl_verify=publisher_request_ssl_verify(),
             )
-            _record_link_title(published_dir, published_key, report_id, title)
+            try:
+                _record_link_title(published_dir, published_key, report_id, title)
+            except Exception:
+                # The link has the title; at worst the next turn end sends it again.
+                logger.warning("Could not record the link title of %s", folder, exc_info=True)
             return "updated"
     except urllib.error.HTTPError as exc:
         answer = _route_answer(exc)
@@ -280,19 +289,26 @@ class PublishCredential:
     key: object | None = None
 
 
+async def title_publish_url(scope) -> str | None:
+    """The publish URL a title sync would send to, when one can do anything
+    there; None otherwise. Read from settings, before any credential."""
+    if anton_titles().set_title is None:
+        return None
+    from cowork.db.units import run_on_unit_threads
+    from cowork.services.artifact_autopublish import _publish_url
+    from cowork.services.providers import is_mindshub_publish_url
+
+    publish_url = await run_on_unit_threads(partial(_publish_url, scope))
+    return publish_url if is_mindshub_publish_url(publish_url) else None
+
+
 async def title_route_offered(scope) -> bool:
     """Whether a title sync can do anything here, decided before a credential
     is fetched: no key is minted for an answer of "unsupported"."""
-    if anton_titles().set_title is None:
-        return False
     if scope is not None and scope.org_mode:
-        from cowork.db.units import run_on_unit_threads
-        from cowork.services.artifact_autopublish import _publish_url
-        from cowork.services.providers import is_mindshub_publish_url
-
-        return is_mindshub_publish_url(await run_on_unit_threads(partial(_publish_url, scope)))
+        return await title_publish_url(scope) is not None
     # Desktop: the URL comes with the local credential and is checked in the thread.
-    return True
+    return anton_titles().set_title is not None
 
 
 async def publish_credential(scope) -> PublishCredential | None:
@@ -514,12 +530,17 @@ async def _sync_turn(
         slugs = (await _owned_slugs(
             artifacts_base=base, scope=scope, project_id=project_id, slugs=slugs,
         )).owned
+    if not slugs:
+        return
+    publish_url = await title_publish_url(scope)
+    if publish_url is None:
+        return
     # Only a published link whose title lags the name needs a credential.
     slugs = [
         slug for slug in slugs
-        if await run_efs(partial(link_title_outdated, base / slug, base), scope=scope)
+        if await run_efs(partial(link_title_outdated, base / slug, base, publish_url=publish_url), scope=scope)
     ]
-    if not slugs or not await title_route_offered(scope):
+    if not slugs:
         return
     credential = await publish_credential(scope)
     if credential is None:
