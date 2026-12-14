@@ -16,7 +16,7 @@
       "964b55860f60d92ea17b3c2d92a596dcee27b8f2ee6415fcd25452c8ed929687",
       "abb431cb5f9c107508f0fcb1057dfb08d0fc84865ea73fb77fc94778171832f0"
     ],
-    "version": 22
+    "version": 25
   },
   "anton-git-pr": {
     "current": "84b660b6362fca170a107b0f5053b10fedce471111e3773bbc126a5cf701c0b1",
@@ -173,7 +173,7 @@
       "d157c49fc65a150f9303c806add57c0058547e616e700782229ffff500d3eea6",
       "edc88a8f316e2440b01c4c17ab68b245832f86946b983b9bed259a002fd66b3a"
     ],
-    "version": 22
+    "version": 25
   },
   "findings-format": {
     "current": "9adcde94865c71ecc157f7e64552b60551d79d9d451ab517e428280a408b365e",
@@ -264,7 +264,7 @@
       "bf5636421b2c91bcfe3af21654256b062a2f216365be1a590b4a71a29b3e4f60",
       "db0390800abd2b142e4861ceee6529df1ea6233b29742871328c5655d3537833"
     ],
-    "version": 22
+    "version": 25
   },
   "ops": {
     "current": "bd9ab07a0790d76d8356f9e088f6945509c819376a0b17ec38f07b1b7014b616",
@@ -322,7 +322,7 @@
       "b93508374339839f10e2bbae628ad5c58536008de22dbedc94ea743e1cacd832",
       "dd3da4abeda4ca10d0fbaf25a219a6f5f9eadf2666e8435c29fbd067c509982c"
     ],
-    "version": 22
+    "version": 25
   },
   "presentations": {
     "current": "b0cadb3210f4e8d528897e02a6b87c1b5a3f696eab6fb2e5d2ed7595aa8185a4",
@@ -381,7 +381,7 @@
       "ba4df3ef9470fbca82eb0a541ee77a7544e1845c5ef46bd171965fa9b6b98bd4",
       "e007cda71c1af33f1863c798bde4aaa4dd80bcb5a44ce8c97bbff5ea22e9c326"
     ],
-    "version": 22
+    "version": 25
   },
   "scheduled-artifact-refresh": {
     "current": "6389e685490a1984f6a66f5926292ddf230e9791481a493421514fa9aeb2e509",
@@ -462,7 +462,7 @@
       "e046bcaf02690ab47bd1ec996492e29b2bbeb76ffe412e257b7c40a29efb65d2",
       "ff523391f9ce8ae2af5f5a6fb1efa937126d335cd84400ea9af280156f50125d"
     ],
-    "version": 22
+    "version": 25
   },
   "tests": {
     "current": "345232ffe5e02b31c6379439a95388e4cb1d5c24fab6760e04fe50f59effab05",
