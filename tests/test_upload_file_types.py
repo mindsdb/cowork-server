@@ -279,10 +279,13 @@ async def test_the_editor_cannot_write_an_svg_into_a_project(org_deployment):
 
 
 def _own_artifact(project_name: str, slug: str) -> None:
-    """Record USER as the owner of the project root's artifact ``slug``: in org
-    mode the editor writes into an artifact folder only for its owner."""
+    """Make the project root's artifact ``slug``, owned by USER: in org mode the
+    editor writes only into an existing artifact folder, and only for its owner."""
     with Session(get_engine(get_app_settings().database.uri)) as raw:
-        project_id = raw.exec(select(Project.id).where(Project.name == project_name, Project.org_id == ORG)).one()
+        project_id, project_path = raw.exec(
+            select(Project.id, Project.path).where(Project.name == project_name, Project.org_id == ORG)
+        ).one()
+        (Path(project_path) / ".anton" / "artifacts" / slug).mkdir(parents=True)
         raw.add(SharedResourceAttribution(
             org_id=ORG,
             resource_kind=ARTIFACT,
