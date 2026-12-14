@@ -13,9 +13,9 @@ import pytest
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library, library_routes
+from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.library import LibraryError
-from cowork.factory.library_files import LIBRARY_MAX_FILE_BYTES
 from cowork.services import artifact_files
 
 PAGES = "/api/v1/factory/library/pages"

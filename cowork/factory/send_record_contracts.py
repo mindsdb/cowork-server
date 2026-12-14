@@ -28,11 +28,42 @@ FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
 #: src/shared/factory-send-queue.ts.
 SIGN_OFF_LINE = "Sign off is recorded. Read sign_off with work_item_get and go on."
 
-#: Where a text send stands. ``queued`` waits in desktop main's queue and
-#: keeps its text; ``written`` is typed and entered, and keeps only the
-#: text's digest; ``tab_gone`` and ``removed`` closed unsent, and keep the
-#: text until a box takes it back. Every state but ``queued`` is final.
-SendRecordState = Literal["queued", "written", "tab_gone", "removed"]
+#: The states desktop main writes. ``queued`` waits in desktop main's queue
+#: and keeps its text; ``written`` is typed and entered; ``tab_gone`` and
+#: ``removed`` closed unsent, and keep the text until a box takes it back.
+SendRecordWriteState = Literal["queued", "written", "tab_gone", "removed"]
+
+#: Where a text send stands: the states desktop main writes, and the ones
+#: the sidecar moves a ``written`` record to after its typing. ``read`` is a
+#: record whose text a prompt of the writer's held, and ``answered`` one
+#: whose reading turn answered: Chat's reply, or for the coordinator's panel
+#: a message to the user (``mail_send`` to ``user``), since nothing on this
+#: branch makes a work item change card yet. ``needs_attention``
+#: stalled, with a ``SendRecordAttentionReason``, and ``finished_unanswered``
+#: is a record whose reading turn ended with a Stop and no answer. A record
+#: keeps its text from ``queued`` until it is ``answered`` or ``resolved``, so
+#: the user's Retry or Ask again, a ``queued`` write of the same text, can
+#: type it again. ``tab_gone``, ``removed``, ``answered`` and ``resolved``
+#: are final.
+SendRecordState = Literal[
+    "queued", "written", "tab_gone", "removed", "read", "answered", "needs_attention", "finished_unanswered",
+    "resolved",
+]
+
+#: The states Retry or Ask again, a ``queued`` write, and Resolve take a
+#: record from.
+SEND_RECORD_RETRY_STATES: frozenset[SendRecordState] = frozenset({"needs_attention", "finished_unanswered"})
+
+#: The states the list of a session's records after their typing returns
+#: (``GET FACTORY_SEND_RECORDS_PATH``), which the box that sent them shows.
+SEND_RECORD_AFTER_STATES: frozenset[SendRecordState] = frozenset(
+    {"written", "read", "needs_attention", "finished_unanswered"},
+)
+
+#: The states whose record keeps its text for a later Retry or Ask again.
+SEND_RECORD_TEXT_STATES: frozenset[SendRecordState] = frozenset(
+    {"queued", "written", "read", "needs_attention", "finished_unanswered"},
+)
 
 #: Why a record holds or closed: the sidecar's answer of the writer's state
 #: on a queued record (``needs_you``, ``no_input_state``, ``stopped``), the
@@ -43,6 +74,15 @@ SendRecordState = Literal["queued", "written", "tab_gone", "removed"]
 SendRecordReason = Literal[
     "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
     "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+    "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+    "turn_error", "writer_ended",
+]
+
+#: Why a record is ``needs_attention``, as ``TrayAttentionReason`` names
+#: them for a tray send; a record whose terminal is gone closes ``tab_gone``.
+SendRecordAttentionReason = Literal[
+    "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+    "turn_error", "writer_ended",
 ]
 
 #: The reasons a ``removed`` write gives.
@@ -58,9 +98,11 @@ _REMOVED_REASONS: frozenset[SendRecordReason] = frozenset(
 #: no longer queued and doesn't repeat its final state.
 #: ``send_record_queued`` is 409: a take of a record that is still
 #: ``queued``, which desktop main may still type. ``invalid_argument`` and
-#: ``harness_not_supported`` are 422.
+#: ``harness_not_supported`` are 422. ``send_record_not_open`` is 409: a
+#: Resolve of a record outside ``SEND_RECORD_RETRY_STATES``.
 SendRecordRefusal = Literal[
     "not_found", "send_record_closed", "invalid_argument", "harness_not_supported", "send_record_queued",
+    "send_record_not_open",
 ]
 
 #: The most characters a text send carries: ``TRAY_TYPED_MAX_CHARS``, the
@@ -79,7 +121,10 @@ class SendRecordWrite(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    state: SendRecordState
+    #: A ``queued`` write with ``retry`` on a record in
+    #: ``SEND_RECORD_RETRY_STATES`` is the user's Retry or Ask again, and must
+    #: carry the record's text.
+    state: SendRecordWriteState
     #: The hosted tab the text goes to. It must stay the record's session
     #: after the first write.
     session_id: str = Field(min_length=1)
@@ -103,6 +148,12 @@ class SendRecordWrite(BaseModel):
     #: When desktop main pressed Cowork's Enter on the text: required with
     #: ``written``, and refused otherwise.
     entered_at: AwareDatetime | None = None
+    #: The user's Retry or Ask again, only with ``queued``. Desktop main's
+    #: release check writes ``queued`` again each second for an item still in
+    #: its queue, so without it a ``queued`` write on a record in
+    #: ``SEND_RECORD_RETRY_STATES`` answers the record as it stands, and a
+    #: record the 10-minute check flagged stays flagged.
+    retry: bool = False
 
     @field_validator("text")
     @classmethod
@@ -131,6 +182,8 @@ class SendRecordWrite(BaseModel):
             raise ValueError("a screen read comes only with a queued write")
         if self.send_now and self.state not in ("queued", "written"):
             raise ValueError("send_now comes only with a queued or written write")
+        if self.retry and self.state != "queued":
+            raise ValueError("retry comes only with a queued write")
         if (self.state == "written") != (self.entered_at is not None):
             raise ValueError("Cowork's Enter comes with a written write, and only with it")
         return self
@@ -145,7 +198,7 @@ class SendRecordRow(BaseModel):
     box: SendBox
     state: SendRecordState
     reason: SendRecordReason | None
-    #: The text: while the record is ``queued``, and on a record that closed
+    #: The text: in ``SEND_RECORD_TEXT_STATES``, and on a record that closed
     #: ``tab_gone`` or ``removed`` until a box takes it back (``taken_at``).
     text: str | None
     created_at: AwareDatetime
@@ -154,6 +207,11 @@ class SendRecordRow(BaseModel):
     written_at: AwareDatetime | None
     #: When a box took back the words of a record that closed unsent.
     taken_at: AwareDatetime | None
+    #: When a prompt of the writer's held the text, when its turn answered,
+    #: and when the user resolved the record.
+    read_at: AwareDatetime | None = None
+    answered_at: AwareDatetime | None = None
+    resolved_at: AwareDatetime | None = None
 
 
 class SendRecordAnswer(BaseModel):

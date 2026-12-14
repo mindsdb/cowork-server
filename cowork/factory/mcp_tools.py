@@ -46,7 +46,7 @@ from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propos
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
 from cowork.factory.session_end import SessionNotFound, request_close
-from cowork.factory.session_launches import active_launch, active_launch_named, latest_findings_page_id
+from cowork.factory.session_launches import active_project_launch, active_launch_named, latest_findings_page_id
 from cowork.factory.session_rows import (
     SESSION_LIST_ENDED_LIMIT,
     SessionSummary,
@@ -54,7 +54,7 @@ from cowork.factory.session_rows import (
     read_session_state,
 )
 from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
-from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes
+from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes, send_key
 from cowork.factory.work_item_contracts import WorkItem, WorkItemState, WorkItemSummary
 from cowork.factory.work_items import WorkItemNotFound, get_agent_work_item, list_project_work_items
 
@@ -105,7 +105,9 @@ class SessionProposeResult(ToolResult):
 
 
 class LibraryReadInput(ToolInput):
-    address: str = Field(min_length=1, description="A page ID or library: address, optionally with #L42 or #doc-heading.")
+    address: str = Field(min_length=1, description=(
+        "A page ID or library: address, optionally with #L42, #doc-heading or a tray send's #snd_ thread address."
+    ))
 
 
 class TrayReadInput(ToolInput):
@@ -231,7 +233,8 @@ def caller_for(*, session_id: str, scope: SessionScope, request: QuestionRequest
 
     Every path to a tool checks its caller here: an MCP token's session, and an
     Anton agent's chat (``cowork.factory.anton_bridge``)."""
-    row = active_launch(db_uri=scope.db_uri, session_id=session_id)
+    row = active_project_launch(db_uri=scope.db_uri, user_id=scope.user_id, project_id=scope.project_id,
+                                session_id=session_id)
     if row is None or row.seq != scope.launch_seq or (row.user_id, row.project_id, row.work_item_id, row.harness) != (
         scope.user_id, scope.project_id, scope.work_item_id, scope.harness,
     ):
@@ -397,7 +400,8 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
     if separator:
         if re.fullmatch(r"L[1-9][0-9]{0,9}", anchor):
             line_number = int(anchor[1:])
-        elif not re.fullmatch(r"doc-[^\s#]*", anchor):
+        # A send's thread address names the whole page, as a heading's does.
+        elif not re.fullmatch(r"doc-[^\s#]*", anchor) and send_key(anchor) is None:
             raise ToolRefusal("invalid_argument")
     scope = caller.scope
     page = get_agent_page(
@@ -621,7 +625,9 @@ SESSION_PROPOSE = Tool(
         "Propose an agent on a Draft or In progress work item in the project you coordinate. The user sees a"
         " card and decides whether to start it, and you keep working meanwhile. Opening the card starts nothing."
         " While your proposal of the same agent on the same work item is open, a second call returns its"
-        " proposal_ask_id and opens nothing."
+        " proposal_ask_id and opens nothing. To propose replacing yourself, set flow_agent to coordinator and"
+        " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."
+        " The user reviews the successor's start line and settings in the coordinator panel."
     ),
     input_model=SessionProposeInput,
     allowed_agents=frozenset({"coordinator"}),
@@ -647,7 +653,9 @@ STEP_DONE = Tool(
     description=(
         "Report progress with agent_step alone. For Your sign-off, send agent_step='sign_off' and summary, "
         "without next. Start work submits the full draft this way and ends its turn. Cowork saves it on the item "
-        "and opens the next prompt when the person signs off. Build and Debug also end their turn at sign-off "
+        "and opens the next prompt when the person signs off. On a work item with no kind of work, Start work also "
+        "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
+        "changes nothing. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
         "Only the user's Start can launch the proposed agent. "

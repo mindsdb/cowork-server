@@ -529,6 +529,9 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             # the upgrade and rollback with the rows that the published head could actually store.
             seed_columns = (("asks", "update_page_id", "VARCHAR"),
                             ("factory_mail", "manually_delivered_at", "DATETIME"),
+                            ("factory_mail", "original_to_session", "VARCHAR"),
+                            ("factory_mail", "prior_wake_session", "VARCHAR"),
+                            ("factory_session_rows", "coordinator_first_started_at", "DATETIME"),
                             ("factory_session_records", "update_page_id", "VARCHAR"),
                             ("factory_session_records", "finished_at", "DATETIME"),
                             ("factory_session_records", "verified_launch_item", "BOOLEAN NOT NULL DEFAULT 0"))
@@ -681,7 +684,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources"} | {"factory_work_item_counters"})
-            assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
+            assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -802,6 +805,7 @@ def test_start_and_mail_join_preserves_published_data(factory_home, tip):
                 "ix_factory_mail_inbox": ["to_session", "read_at", "created_at"],
                 "ix_factory_mail_sent": ["from_session", "to_session", "created_at"],
                 "ix_factory_mail_chain": ["chain_id", "to_session"],
+                "ix_factory_mail_history_original": ["user_id", "project_id", "original_to_session", "created_at", "id"],
                 "ix_factory_mail_history_incoming": ["user_id", "project_id", "to_session", "created_at", "id"],
                 "ix_factory_mail_history_outgoing": ["user_id", "project_id", "from_session", "created_at", "id"],
             }
@@ -1759,9 +1763,10 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             # The facts' revision is a sibling on the standards' revision, and the join e97b69664e07 names it and the
-            # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both.
+            # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both,
+            # with the join a75b245539e9 above them, and leaves the send checks' revision ef7e5a025404 as the head.
             command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
-            assert lineage.factory_heads(connection=connection) == ("a6e9c78b1510",)
+            assert lineage.factory_heads(connection=connection) == ("ef7e5a025404",)
             assert "factory_memory_sources" not in inspect(connection).get_table_names()
             assert connection.exec_driver_sql(
                 "SELECT project_key, slot FROM factory_memory_slot_versions",

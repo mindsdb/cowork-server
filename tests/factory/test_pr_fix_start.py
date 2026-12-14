@@ -9,7 +9,7 @@ import pytest
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, ProjectConnection, RepositoryResource
 from cowork.factory import pr_fix_start, start_box
-from cowork.factory.handoffs import first_writer
+from cowork.factory.handoffs import HandoffError, first_writer
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.lineage import run_factory_migrations
@@ -198,9 +198,14 @@ def test_a_coordinator_cant_propose_fix_my_pr(factory_home, factory_work_item_pr
 
 
 @pytest.mark.parametrize(("kind", "writer"), [("small_fix", "build"), ("feature", "build"), ("debug", "debug"),
-                                              ("pr_fix", "review"), (None, "build")])
+                                              ("pr_fix", "review")])
 def test_a_send_back_runs_the_kinds_first_writer_again(kind, writer):
     assert first_writer(kind) == writer
+
+
+def test_a_work_item_with_no_kind_has_no_first_writer_yet():
+    with pytest.raises(HandoffError, match="invalid_argument"):
+        first_writer(None)
 
 
 @pytest.mark.parametrize(("kind", "shows"), [("pr_fix", True), ("small_fix", False), (None, False)])

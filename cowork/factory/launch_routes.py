@@ -14,11 +14,12 @@ secret, get 403.
 import hmac
 import time
 from collections.abc import Callable, Coroutine
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from pydantic import ValidationError
 
 from cowork import app_secret
 from cowork.agent_warmup import request_agent_warmup
@@ -33,7 +34,9 @@ from cowork.factory.contract import (
     HOSTED_TAB_RELAUNCH_PATH,
     HOSTED_TAB_VISIBILITY_PATH,
     HOSTED_TABS_RESTORABLE_PATH,
+    KNOWN_EXIT_HEADER,
     NEWEST_LAUNCH_SEQ_HEADER,
+    REPLACED_SESSION_HEADER,
     REPAIR_MCP_SHIM_PATH,
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
@@ -188,16 +191,21 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
 
 @router.put(factory_route(HOSTED_TAB_PATH), status_code=204, responses={
     404: {"description": (
-        "launch_ended: the user ended this launch with End agent; "
+        "launch_ended: the session ended or its replacement can no longer take ownership; "
         "launch_not_found: the session has no hosted launch to record the tab against"
     )},
     422: {"description": "harness_session_id_required: a Claude Code spawn named no v4 session id"},
 })
 def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: RegistrationStore,
-                   launch_seq: LaunchSequence = None) -> Response:
-    """Record the spawned tab against the session's open launch."""
+                   launch_seq: LaunchSequence = None,
+                   known_exit: Annotated[str | None, Header(alias=KNOWN_EXIT_HEADER, max_length=256)] = None) -> Response:
+    """Record the spawned tab and any exit the desktop already observed for that same process."""
     try:
-        record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq)
+        exited = HostedTabExit.model_validate_json(known_exit, strict=True) if known_exit is not None else None
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="invalid launch request") from None
+    try:
+        replaced = record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq, known_exit=exited)
     except LaunchEnded:
         # A subclass of HostedTabNotFound, so it is caught first.
         raise HTTPException(status_code=404, detail="launch_ended") from None
@@ -205,7 +213,7 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
         raise HTTPException(status_code=404, detail="launch_not_found") from None
     except SessionIdMissing:
         raise HTTPException(status_code=422, detail="harness_session_id_required") from None
-    return Response(status_code=204)
+    return Response(status_code=204, headers={REPLACED_SESSION_HEADER: replaced} if replaced else None)
 
 
 @router.post(factory_route(HOSTED_TAB_EXIT_PATH), status_code=204)
