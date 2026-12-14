@@ -332,6 +332,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/branch-prefix", ("PUT",)): (
         "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
     ),
+    ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
+        "decide whether the person's next Start also starts or resumes the project's coordinator"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"
     ),

@@ -17,13 +17,13 @@ planted, and records the text its agent gets at its go and at its relaunch (``St
 Nothing a case records names a session id, a path or a time. The work item's id, a new UUID in each store, and its
 short form stand as placeholders, so a capture holds each text as the agent got it otherwise.
 
-The module imports only what bde243d45 had, but for ``rejoined_path``, and its go passes ``library_folders``, which
-bde243d45's go check doesn't take; a capture there uses ``Path`` and drops that argument (test_standards_both_ways.py
-says how). test_standards_both_ways.py runs it at the head, after it saves all three
-standards through the route desktop calls, or saves none. The same module ran in an export of bde243d45, which has no
-standards, to capture the fixture fixtures/standards_launches_bde243d45.json: run there as a test file, with
-STANDARDS_BOTH_WAYS_CAPTURE naming the fixture's path and STANDARDS_BOTH_WAYS_COMMIT the commit,
-``test_capture_launches`` runs every case and writes the fixture once all of them ran.
+test_standards_both_ways.py runs it at the head, after it saves all three standards through the route desktop calls,
+or saves none. The same module ran in an export of the tree that adds the fixture
+fixtures/standards_launches_4ce9ed78f.json, with no standard saved, to capture it: run there as a test file, with
+STANDARDS_BOTH_WAYS_CAPTURE naming the fixture's path and STANDARDS_BOTH_WAYS_COMMIT the factory-m0 commit the tree
+merged in last, ``test_capture_launches`` runs every case and writes the fixture once all of them ran. That commit
+names the fixture but doesn't produce it: an export of 4ce9ed78f gives the Claude Code texts without this tree's plan
+mode lines.
 """
 
 import os
@@ -99,7 +99,8 @@ class StandardsLaunch(BaseModel):
 
 
 class StandardsLaunches(BaseModel):
-    """A fixture: every case's go and relaunch in ``CASES`` order, with the commit they ran at."""
+    """A fixture: every case's go and relaunch in ``CASES`` order, with the factory-m0 commit their tree merged in
+    last."""
 
     commit: str
     launches: list[StandardsLaunch]

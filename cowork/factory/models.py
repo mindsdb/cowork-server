@@ -488,6 +488,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     claude_config_dir: str | None = None
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
+    #: The first permission mode a hook event reported, the mode the agent started in when the go passed no flag.
+    start_permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
     permission_pick: str | None = None
     #: Opening of the hosted Codex writer plan approved in the Inbox.
