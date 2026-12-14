@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import logging
 import os
-import posixpath
-import shlex
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -42,6 +40,7 @@ from cowork.factory.contract import EngineWithdrawal
 from cowork.factory.engine_capture import ENGINE_APPROVAL_CLOSES, is_quit_marker, is_stop_marker
 from cowork.factory.engine_events import EngineAskInput, EngineAskWrites
 from cowork.factory.models import AskRow
+from cowork.factory.shell_commands import wrapped_script
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +50,6 @@ _ENGINE_WITHDRAWALS: dict[str, EngineWithdrawal] = {
 
 _ENGINE_DECISIONS = {"allow_once": ApprovalDecision.approve_once, "deny": ApprovalDecision.deny}
 _INBOX_DECISIONS = {engine: inbox for inbox, engine in _ENGINE_DECISIONS.items()}
-#: The shells whose ``-c`` or ``-lc`` wrapper a card takes off its command.
-_DISPLAY_SHELLS = frozenset({"sh", "bash", "zsh"})
-#: The system folders a shell may come from and still leave the card. A shell
-#: anywhere else may be the agent's own program, so its card keeps it.
-_SYSTEM_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 
 
 @contextmanager
@@ -100,21 +94,13 @@ def _engine_delivery(*, session_id: str, waiting: Callable[[], bool]) -> Iterato
 def shell_script(command: str) -> str:
     """The script inside a ``<shell> -c|-lc '<script>'`` wrapper, such as Codex's ``/bin/zsh -lc``, or the command as written.
 
-    It takes off sh, bash or zsh by name or from a system folder, so the card
-    shows every program that runs. ``command_rule`` remembers only the shells
-    ``shell_argv`` lists.
+    It takes off only a shell named without a folder or from a system
+    folder (``wrapped_script``). A shell anywhere else may be the agent's own
+    program, so the card keeps it and shows every program that runs.
+    ``command_rule`` remembers only the shells ``shell_argv`` lists.
     """
-    try:
-        outer = shlex.split(command)
-    except ValueError:
-        return command
-    if len(outer) != 3 or outer[1] not in {"-c", "-lc"}:
-        return command
-    shell = outer[0]
-    folder, name = posixpath.split(shell)
-    if name not in _DISPLAY_SHELLS or (folder and folder not in _SYSTEM_BIN_DIRS):
-        return command
-    return outer[2]
+    script = wrapped_script(command, from_any_folder=False)
+    return command if script is None else script
 
 
 def _inside(path: str | None, *, root: str) -> bool:
