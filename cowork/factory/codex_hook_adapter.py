@@ -14,7 +14,7 @@ from cowork.coding.redaction import redact_text
 from cowork.common.paths import read_bounded
 from cowork.factory import codex_hook_inputs as inputs
 from cowork.factory import events
-from cowork.factory.claude_hook_mapping import HookEnvelope, tool_used_data
+from cowork.factory.claude_hook_mapping import HookEnvelope, HookObservation, tool_used_data
 from cowork.factory.codex_rollout import reset_time
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.handoffs import withdraw_hosted_plan_on_conversation_change
@@ -292,7 +292,7 @@ def _session_start(*, db: Session, state: FactoryClaudeHookState, payload: input
 
 
 def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHook, envelope: HookEnvelope,
-         key: str, reset: datetime | None) -> list[events.FactoryEvent]:
+         key: str, reset: datetime | None) -> list[HookObservation]:
     if state.harness_session_id is None and not isinstance(payload, inputs.SessionStart):
         # A Codex tab takes the first id that reaches Cowork (Agents §3.4), from
         # whichever hook brings it. When the user trusts the hooks mid-session in
@@ -300,7 +300,9 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
         _remember(db=db, state=state, conversation=payload.session_id)
     match payload:
         case inputs.SessionStart():
-            return _session_start(db=db, state=state, payload=payload, envelope=envelope, key=key)
+            return [HookObservation(event) for event in _session_start(
+                db=db, state=state, payload=payload, envelope=envelope, key=key,
+            )]
         case inputs.SessionEnd():
             # The next noncompact start or the PTY exit determines what ended.
             state.pending_end_reason = redact_text(payload.reason)[:256]
@@ -321,16 +323,19 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             ))
         case inputs.AfterTool():
             success = not (isinstance(payload.tool_response, dict) and payload.tool_response.get("isError") is True)
-            event = events.ToolUsed(**envelope, source_event_id=key, data=tool_used_data(
+            tool = tool_used_data(
                 tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
                 response=payload.tool_response, success=success, from_agent=payload.agent_id is not None,
-            ))
+            )
+            return [HookObservation(events.ToolUsed(**envelope, source_event_id=key, data=tool.data), tool.cut_fields)]
         case inputs.BeforeTool():
             event = events.ToolRequested(**envelope, source_event_id=key, data=events.ToolRequestedData(
                 tool_name=payload.tool_name, tool_use_id=payload.tool_use_id,
             ))
         case inputs.BeforeRequest() | inputs.AfterRequest():
-            return _request_events(payload=payload, envelope=envelope, key=key, reset=reset)
+            return [HookObservation(event) for event in _request_events(
+                payload=payload, envelope=envelope, key=key, reset=reset,
+            )]
         case inputs.Compact():
             if payload.agent_id is not None:
                 # A subagent's compaction leaves the writer's conversation as it was.
@@ -342,7 +347,7 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             ))
         case _:
             assert_never(payload)
-    return [event]
+    return [HookObservation(event)]
 
 
 def _main_model(payload: inputs.CodexHook) -> str | None:
@@ -420,7 +425,7 @@ def store_hook(*, hook: ReceivedHook) -> bool:
         projection = _projection(db=db, session_id=launch.session_id)
         envelope = _scope(launch=launch, conversation=payload.session_id, at=hook.received_at, source="hook",
                           prompt_id=payload.turn_id)
-        observations: list[events.FactoryEvent] = []
+        observations: list[HookObservation] = []
         if seen is None:
             if payload.agent_id is None and payload.permission_mode is not None:
                 tab = db.get(FactoryHostedTab, launch.session_id)
@@ -432,32 +437,33 @@ def store_hook(*, hook: ReceivedHook) -> bool:
             if new_conversation:
                 # A conversation this launch never saw, whose SessionStart never reached Cowork, as after a /new in
                 # a sidecar gap. Compaction keeps the conversation's id.
-                observations = _conversation_change(db=db, state=state, envelope=envelope, key=f"{key}:conversation",
-                                                    opened_by="startup")
+                observations = [HookObservation(event) for event in _conversation_change(
+                    db=db, state=state, envelope=envelope, key=f"{key}:conversation", opened_by="startup",
+                )]
             observations += _map(db=db, state=state, payload=payload, envelope=envelope, key=key, reset=rollout.resets_at)
             # After the hook's own events, so a /new's conversation.started moves the row first.
             change = _model_change(db=db, launch=launch, projection=projection, payload=payload, envelope=envelope, key=key)
             if change is not None:
-                observations.append(change)
+                observations.append(HookObservation(change))
         if not observations and projection is not None and projection.watch_level != "full":
             # A first compact/end, or a callback retried just after a sidecar gap,
             # can establish hook coverage without opening a new conversation. It
             # names the hook's own conversation, which the guard above matched.
-            observations.append(events.SessionStarted(
+            observations.append(HookObservation(events.SessionStarted(
                 **envelope, source_event_id=f"{key}:coverage", data=events.SessionStartedData(cwd=payload.cwd or ""),
-            ))
+            )))
         # Checked again under the writer lock: a completed request or limit.resumed may have moved the row on
         # since the read, and a late limit.reached would put a working row back at LimitReached.
         if (rollout.resets_at is not None and rollout.missing_seq is not None
                 and _waiting_on_reset(projection=projection, conversation=payload.session_id)
-                and not any(event.kind == "limit.reached" for event in observations)):
-            observations.insert(0, events.LimitReached(
+                and not any(observation.event.kind == "limit.reached" for observation in observations)):
+            observations.insert(0, HookObservation(events.LimitReached(
                 **envelope, source_event_id=f"codex:limit_reset:{rollout.missing_seq}",
                 data=events.LimitReachedData(resets_at=rollout.resets_at),
-            ))
+            )))
         state.last_accepted_at = hook.received_at
         for observation in observations:
-            append_in_transaction(session=db, event=observation)
+            append_in_transaction(session=db, event=observation.event, cut_fields=observation.cut_fields)
     if observations:
         notifier_for(db_uri=db_uri).publish()
     return seen is None

@@ -134,7 +134,7 @@ def hook_bash(scope, tool_use_id, *, command, response):
         user_id=scope.user_id, project_id=scope.project_id, work_item_id=scope.work_item_id, session_id="caller",
         harness=scope.harness, source="hook", source_event_id=tool_use_id,
         data=tool_used_data(tool_name="Bash", tool_use_id=tool_use_id, tool_input={"command": command},
-                            response=response, success=True, from_agent=False),
+                            response=response, success=True, from_agent=False).data,
     )).row
 
 
