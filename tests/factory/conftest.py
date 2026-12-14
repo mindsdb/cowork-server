@@ -220,10 +220,16 @@ class LineageCopy:
 
     def __init__(self, *, folder: Path) -> None:
         self.folder = folder
-        #: The head the build ships, which a test's own revision sits on.
-        self.shipped_head = ScriptDirectory(str(folder)).get_current_head()
+        #: The heads the build ships, sorted. The lineage can hold sibling
+        #: revisions, so there can be more than one.
+        self.shipped_heads: tuple[str, ...] = tuple(sorted(ScriptDirectory(str(folder)).get_heads()))
+        #: The parent a test's own revision names: the one shipped head, or a
+        #: tuple of them, which joins them as a new factory revision does.
+        self.shipped_head: str | tuple[str, ...] = (
+            self.shipped_heads[0] if len(self.shipped_heads) == 1 else self.shipped_heads
+        )
 
-    def add_revision(self, *, revision: str, down_revision: str, upgrade: str) -> None:
+    def add_revision(self, *, revision: str, down_revision: str | tuple[str, ...], upgrade: str) -> None:
         """Write a revision file whose ``upgrade()`` body is ``upgrade``."""
         body = "\n".join(f"    {line}" for line in upgrade.strip().splitlines())
         (self.folder / "versions" / f"{revision}_test.py").write_text(
