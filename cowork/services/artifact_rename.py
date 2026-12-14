@@ -177,6 +177,39 @@ def published_entry_exists(folder: Path, artifacts_base: Path) -> bool:
     return _live_entry(published_dir, key) is not None
 
 
+def link_title_outdated(folder: Path, artifacts_base: Path) -> bool:
+    """Whether *folder* has a live published entry whose recorded link title
+    (`link_title`, the title last sent) isn't its name: the cheap check a turn
+    end makes before any credential is fetched. The pod can write the entry;
+    a planted title at worst leaves its own link's title behind until the
+    next rename or publish sends it."""
+    from cowork.services.publish import _resolve_publish_target
+
+    try:
+        _t, published_dir, key, _f = _resolve_publish_target(folder, container_dirs=[artifacts_base])
+        live = _live_entry(published_dir, key)
+        if live is None:
+            return False
+        title = artifact_link_title(folder, published_dir, key, artifacts_base)
+    except (OSError, ValueError):
+        return False
+    return title is not None and live[1].get("link_title") != title
+
+
+def _record_link_title(published_dir: Path, published_key: str, report_id: str, title: str) -> None:
+    """Note in the entry the title the link was just given. Runs holding the
+    artifact lock and publication_owner, as every publish writes the entry."""
+    from cowork.services.artifacts import _load_published_map
+    from cowork.services.publish import _write_published_map
+
+    published_map = _load_published_map(published_dir)
+    entry = published_map.get(published_key)
+    if not isinstance(entry, dict) or entry.get("report_id") != report_id or entry.get("link_title") == title:
+        return
+    entry["link_title"] = title
+    _write_published_map(published_dir / ".published.json", published_map)
+
+
 def _route_answer(exc: urllib.error.HTTPError) -> LinkTitle:
     from cowork.services.publish import _read_http_error_body
 
@@ -228,6 +261,7 @@ def sync_published_title(
                 report_id, title, timeout=max(1, int(timeout_s)), artifact_key=artifact_key,
                 api_key=api_key, publish_url=publish_url, ssl_verify=publisher_request_ssl_verify(),
             )
+            _record_link_title(published_dir, published_key, report_id, title)
             return "updated"
     except urllib.error.HTTPError as exc:
         answer = _route_answer(exc)
@@ -323,8 +357,8 @@ def _when_all_done(works: list[asyncio.Future], then: Callable[[], Awaitable[Non
 
 def _free_when_done(work: asyncio.Future, folder: Path, scope, key) -> None:
     """Once the abandoned thread *work* returns, release *folder*'s lock and
-    revoke *key* (None: the caller's to revoke). The thread writes no record,
-    so neither has to outlive it."""
+    revoke *key* (None: the caller's to revoke). The thread may still write
+    the entry's link title, which needs the lock until it returns."""
 
     async def _free() -> None:
         try:
@@ -419,9 +453,11 @@ async def sync_turn_link_titles(
     """After a turn's cards are out: the links of the artifacts the agent's
     tools named show their names. The agent's own list, not the turn's
     content changes: a rename rewrites only metadata.json, which no content
-    clock sees. One credential for the pass; a held publish lock is skipped
-    at once (that publish sends the name itself), and what the budget leaves
-    out the next rename, turn end or publish catches up.
+    clock sees. Only links whose recorded title isn't the name are sent, so
+    an edit that kept the name costs no round trip. One credential for the
+    pass; a held publish lock is skipped at once (that publish sends the name
+    itself), and what the budget leaves out the next rename, turn end or
+    publish catches up.
 
     A channel turn's scope names no person, so nothing is owned and nothing
     syncs; its next owner's turn or publish catches up."""
@@ -478,10 +514,10 @@ async def _sync_turn(
         slugs = (await _owned_slugs(
             artifacts_base=base, scope=scope, project_id=project_id, slugs=slugs,
         )).owned
-    # Only published artifacts need a credential at all.
+    # Only a published link whose title lags the name needs a credential.
     slugs = [
         slug for slug in slugs
-        if await run_efs(partial(published_entry_exists, base / slug, base), scope=scope)
+        if await run_efs(partial(link_title_outdated, base / slug, base), scope=scope)
     ]
     if not slugs or not await title_route_offered(scope):
         return

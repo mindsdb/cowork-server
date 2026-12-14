@@ -46,6 +46,11 @@ def test_the_artifacts_page_is_published_under_its_name(artifact, monkeypatch):
     calls = _capture(monkeypatch)
     p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
     assert calls[0]["title"] == "Usage deck"
+    assert _entry(folder)["link_title"] == "Usage deck"
+
+
+def _entry(folder):
+    return json.loads((folder / ".published.json").read_text())["report.html"]
 
 
 def test_another_page_keeps_its_own_title(artifact, monkeypatch):
@@ -53,6 +58,7 @@ def test_another_page_keeps_its_own_title(artifact, monkeypatch):
     calls = _capture(monkeypatch)
     p.publish_artifact(folder / "other.html", artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
     assert calls[0]["title"] is None
+    assert "link_title" not in json.loads((folder / ".published.json").read_text())["other.html"]
 
 
 def test_no_title_for_an_anton_without_it_or_off_mindshub(artifact, monkeypatch):
@@ -107,6 +113,7 @@ def test_a_rename_during_the_publish_is_sent_right_after(artifact, monkeypatch):
     monkeypatch.setattr("anton.publisher.set_title", fake_set_title, raising=False)
     p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
     assert titles == [("rid-1", "Renamed meanwhile")]
+    assert _entry(folder)["link_title"] == "Renamed meanwhile"
 
 
 def test_a_failing_title_lookup_does_not_fail_the_publish(artifact, monkeypatch):
@@ -138,6 +145,8 @@ def test_a_failing_title_send_does_not_fail_the_publish(artifact, monkeypatch):
     monkeypatch.setattr("anton.publisher.set_title", boom, raising=False)
     result = p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
     assert result["url"] == "https://view.example/r/1"
+    # The link keeps the title the publish sent; a turn end retries the new name.
+    assert _entry(folder)["link_title"] == "Usage deck"
 
 
 def test_a_doc_is_published_under_its_name(tmp_path, monkeypatch):

@@ -188,7 +188,7 @@ def test_sync_sets_the_title_with_the_artifacts_own_key(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path, name="  November\n usage ")
     _publish_entry(folder)
     calls = _fake_set_title(monkeypatch)
-    before = (folder / ".published.json").read_text(encoding="utf-8")
+    before = json.loads((folder / ".published.json").read_text(encoding="utf-8"))
 
     assert _sync(folder, base) == "updated"
 
@@ -199,7 +199,35 @@ def test_sync_sets_the_title_with_the_artifacts_own_key(tmp_path, monkeypatch):
     }]
     # The key comes from metadata, never from the entry the pod can write.
     assert calls[0]["artifact_key"] != "artifact/forged"
-    assert (folder / ".published.json").read_text(encoding="utf-8") == before
+    # Only the title it sent is recorded; the rest of the entry stays.
+    after = json.loads((folder / ".published.json").read_text(encoding="utf-8"))
+    assert after["index.html"].pop("link_title") == "November usage"
+    assert after == before
+
+
+def test_a_failed_send_records_no_title(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, link_title="Old name")
+    _fake_set_title(monkeypatch, raises=RuntimeError("down"))
+
+    assert _sync(folder, base) == "failed"
+
+    entry = json.loads((folder / ".published.json").read_text())["index.html"]
+    assert entry["link_title"] == "Old name"
+
+
+@pytest.mark.parametrize("entry, outdated", [
+    pytest.param(None, False, id="draft"),
+    pytest.param({"published": False}, False, id="unpublished"),
+    pytest.param({}, True, id="no-recorded-title"),
+    pytest.param({"link_title": "Old name"}, True, id="renamed"),
+    pytest.param({"link_title": "Sample slide"}, False, id="title-already-sent"),
+])
+def test_link_title_outdated(tmp_path, entry, outdated):
+    folder, base = _artifact(tmp_path)
+    if entry is not None:
+        _publish_entry(folder, **entry)
+    assert rename.link_title_outdated(folder, base) is outdated
 
 
 def test_sync_does_nothing_for_a_draft(tmp_path, monkeypatch):
@@ -577,8 +605,9 @@ async def test_the_artifact_lock_is_held_before_publication_owner(tmp_path, monk
 
 
 async def test_a_first_publish_running_alongside_keeps_its_report_id(tmp_path, monkeypatch):
-    """publish_artifact holds publication_owner while it uploads; the sync waits
-    for it and never writes .published.json, so the publish's entry stays."""
+    """publish_artifact holds publication_owner while it uploads; the sync
+    answers a draft at once and touches only the link title of the publish's
+    entry, so the publish's report id stays."""
     import threading
 
     from cowork.schemas.artifact_access import ArtifactAccessRequest
@@ -613,6 +642,8 @@ async def test_a_first_publish_running_alongside_keeps_its_report_id(tmp_path, m
     # A sync after the publish sends the name for the publish's own report.
     assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=_credential()) == "updated"
     assert titles[-1] == "rid1"
+    entry = json.loads((folder / ".published.json").read_text())["index.html"]
+    assert entry["report_id"] == "rid1" and entry["link_title"] == "Sample slide"
 
 
 def test_sync_survives_an_error_body_that_cannot_be_read(tmp_path, monkeypatch):
@@ -700,10 +731,13 @@ async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch
     pytest.param(set(), True, True, id="empty-list"),
     pytest.param("artifact", False, True, id="only-drafts"),
     pytest.param("artifact", True, False, id="no-title-route"),
+    pytest.param("artifact", "title-already-sent", True, id="title-already-sent"),
 ])
 async def test_turn_sync_fetches_no_credential(tmp_path, monkeypatch, tracked, published, offered):
     folder, base = _artifact(tmp_path)
-    if published:
+    if published == "title-already-sent":
+        _publish_entry(folder, link_title="Sample slide")
+    elif published:
         _publish_entry(folder)
     monkeypatch.setattr(rename, "title_route_offered", _returns(offered))
     monkeypatch.setattr(rename, "publish_credential", _refuses("no credential is needed"))

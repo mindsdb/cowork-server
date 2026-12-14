@@ -1974,15 +1974,18 @@ def _link_title_for_publish(
         return None, None
 
 
-def _send_link_title(titles: AntonTitles, report_id: str, title: str, **kwargs) -> None:
-    """Best effort: the next rename, turn end or publish retries a failure."""
+def _send_link_title(titles: AntonTitles, report_id: str, title: str, **kwargs) -> bool:
+    """Best effort: the next rename, turn end or publish retries a failure.
+    Whether the title was sent."""
     if titles.set_title is None:
-        return
+        return False
     try:
         # Runs holding the publication owner and the artifact lock: bound it.
         titles.send(report_id, title, timeout=10, **kwargs)
     except Exception:
         logger.warning("Could not update the link title after a publish", exc_info=True)
+        return False
+    return True
 
 
 def publish_artifact(
@@ -2488,16 +2491,20 @@ def publish_artifact(
                 entry["password_hash"] = password_hash
             if app_secret.held_handoff() is not None:
                 entry["publisher_origin"] = publish_url
+            if sent_title is not None:
+                # The title the link was given, so a turn end skips an unchanged name.
+                entry["link_title"] = sent_title
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
             if sent_title is not None:
                 # The page is known to be the artifact's own: re-read the name only.
                 current_title = link_title(artifact_name(title_root))
-                if current_title and current_title != sent_title:
-                    _send_link_title(
-                        titles, returned_report_id, current_title, artifact_key=canonical_artifact_key,
-                        api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify,
-                    )
+                if current_title and current_title != sent_title and _send_link_title(
+                    titles, returned_report_id, current_title, artifact_key=canonical_artifact_key,
+                    api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify,
+                ):
+                    entry["link_title"] = current_title
+                    _write_published_map(published_json, published_map)
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
