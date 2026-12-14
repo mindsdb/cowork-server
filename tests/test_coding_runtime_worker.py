@@ -1421,6 +1421,33 @@ def test_a_running_terminal_keeps_the_agent_and_a_later_turn_drops_web_search(
         if kind == "event" and payload["event"]["title"] == "Web search stays on for now"
     ]
     assert len(notices) == 1
+    assert notices[0]["event"]["text"] == (
+        "Zero data retention is on, so web search turns off once the task's terminal stops. "
+        "Until then, MindsHub drops any searches."
+    )
+
+
+def test_a_lease_failure_during_a_reopen_is_not_reported_as_a_failed_reopen(tmp_path: Path) -> None:
+    lease, _ = _remote_lease(tmp_path, "zdr")
+    lease.execution.web_search = True
+    first, second = _turn(lease.run, "first"), _turn(lease.run, "second", drop_web_search=True)
+    client = FakeRuntimeClient(lease, first)
+    client._commands.append(second)
+    event = client.event
+
+    def lease_lost_on_reopen(lease_, kind, payload=None):
+        if kind == "status" and (payload or {}).get("status") == "running" and first.id in client.acknowledged:
+            raise RuntimeClientError("Runtime lease expired", 409)
+        event(lease_, kind, payload)
+
+    client.event = lease_lost_on_reopen
+    registry = CodingEngineRegistry()
+    registry.register(RecordingEngine())
+
+    with pytest.raises(RuntimeClientError, match="lease expired"):
+        CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+
+    assert second.id not in client.results
 
 
 def test_a_redelivered_turn_keeps_a_zdr_drop_from_either_claim(tmp_path: Path) -> None:

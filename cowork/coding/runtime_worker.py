@@ -254,6 +254,9 @@ class CodeOnlyRuntime:
 
                     try:
                         reopened = operations.reopen_engine(reopen)
+                    except (RuntimeClientError, httpx.TransportError):
+                        # A lease or transport failure is not a failed reopen.
+                        raise
                     except Exception as exc:
                         detail = f"Could not reopen the agent without web search after ZDR came on: {exc}"[:4_000]
                         self.client.acknowledge(lease, start, error=detail)
@@ -276,7 +279,8 @@ class CodeOnlyRuntime:
         self._emit_session_event(
             lease,
             "Web search stays on for now",
-            "Zero data retention is on. Web search turns off once the task's terminal stops; until then MindsHub ignores it.",
+            "Zero data retention is on, so web search turns off once the task's terminal stops. "
+            "Until then, MindsHub drops any searches.",
             {"zdr": "web_search_postponed"},
         )
 
