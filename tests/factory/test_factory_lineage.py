@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "c9df607abc41"
+FACTORY_HEAD = "9f6704ea8d32"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -134,6 +134,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("3c7a9e1d5b20", set()),
     ("6b35af0c1ed8", set()),
     ("ca86e8fbff19", {"9ab608e54f31"}),
+    ("7e41c2a9d5f3", set()),
 ]
 
 
@@ -263,6 +264,13 @@ def test_a_store_at_each_published_head_reaches_head_applying_only_what_it_lacks
         "INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('existing-owner')",
         "SELECT owner_user_id FROM factory_kind_of_work_seeds",
         ("existing-owner",),
+    ),
+    (
+        "3c7a9e1d5b20",
+        "INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('seeded-owner')",
+        "SELECT owner_user_id, json_array_length(kinds), "
+        "EXISTS (SELECT 1 FROM json_each(kinds) WHERE value = 'pr_fix') FROM factory_kind_of_work_seeds",
+        ("seeded-owner", 12, 0),
     ),
     (
         "56817de38c73",
@@ -693,8 +701,8 @@ def test_mail_history_and_delivery_upgrade_downgrade_preserve_legacy_rows(factor
         engine.dispose()
 
 
-@pytest.mark.parametrize("old_tip", ["b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90"])
-def test_mail_preview_stores_gain_the_published_lifecycle_schema_once(factory_home, old_tip):
+@pytest.mark.parametrize("old_tip", ["b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90", "c9df607abc41"])
+def test_mail_preview_stores_gain_published_lifecycle_and_work_kinds_once(factory_home, old_tip):
     from alembic import command
     from alembic.operations import Operations
     from alembic.runtime.migration import MigrationContext
@@ -708,11 +716,13 @@ def test_mail_preview_stores_gain_the_published_lifecycle_schema_once(factory_ho
         with engine.begin() as db:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = db
-            command.upgrade(config, "3c7a9e1d5b20")
-            # These three mail revisions originally followed the standards revision directly.
+            # The first three mail previews preceded lifecycle. The fourth had
+            # lifecycle, but still predated the published per-kind seed record.
+            had_lifecycle = old_tip == "c9df607abc41"
+            command.upgrade(config, "ca86e8fbff19" if had_lifecycle else "3c7a9e1d5b20")
             script = lineage.factory_script()
             with Operations.context(MigrationContext.configure(db)):
-                for revision in ("b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90"):
+                for revision in ("b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90", "c9df607abc41"):
                     script.get_revision(revision).module.upgrade()
                     if revision == old_tip:
                         break
@@ -733,18 +743,27 @@ def test_mail_preview_stores_gain_the_published_lifecycle_schema_once(factory_ho
             )
             db.exec_driver_sql("CREATE TABLE alembic_version(version_num TEXT PRIMARY KEY)")
             db.exec_driver_sql("INSERT INTO alembic_version VALUES ('other-lineage')")
-            assert not inspect(db).has_table("factory_lifecycle_operations")
+            db.exec_driver_sql("INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('owner')")
+            assert inspect(db).has_table("factory_lifecycle_operations") == had_lifecycle
 
             command.upgrade(config, "head")
-            assert db.exec_driver_sql("SELECT title, merge_check_due FROM factory_work_items").all() == [("Existing work", 1)]
+            assert db.exec_driver_sql("SELECT title, merge_check_due FROM factory_work_items").all() == [
+                ("Existing work", 0 if had_lifecycle else 1),
+            ]
+            assert db.exec_driver_sql(
+                "SELECT json_array_length(kinds), EXISTS (SELECT 1 FROM json_each(kinds) WHERE value = 'pr_fix') "
+                "FROM factory_kind_of_work_seeds WHERE owner_user_id = 'owner'"
+            ).one() == (12, 0)
             assert db.exec_driver_sql("SELECT body FROM factory_mail").all() == [("Existing mail",)]
             assert inspect(db).has_table("factory_lifecycle_operations")
             assert "branch_generation" in {col["name"] for col in inspect(db).get_columns("factory_branch_worktrees")}
             # After the application consumes the check, revisiting the repair must preserve that decision.
             db.exec_driver_sql("UPDATE factory_work_items SET merge_check_due = 0")
+            db.exec_driver_sql("UPDATE factory_kind_of_work_seeds SET kinds = json_insert(kinds, '$[#]', 'pr_fix')")
             command.downgrade(config, "d1a76f53be90")
             command.upgrade(config, "head")
             assert db.exec_driver_sql("SELECT merge_check_due FROM factory_work_items").scalar_one() == 0
+            assert db.exec_driver_sql("SELECT json_array_length(kinds) FROM factory_kind_of_work_seeds").scalar_one() == 13
             assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "other-lineage"
             assert lineage.factory_heads(connection=db) == (FACTORY_HEAD,)
     finally:
