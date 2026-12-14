@@ -1086,16 +1086,30 @@ async def test_the_clicked_mode_reaches_the_item_and_event_together(store):
     assert change.data["mode"] == {"old": "manual", "new": "auto"}
 
 
-async def test_mcp_repair_recovers_a_damaged_shim(store):
-    shim = store.home / "bin" / "cowork-mcp"
+@pytest.mark.parametrize("name", ["cowork-mcp", "cowork-mail"])
+async def test_repair_recovers_a_missing_or_damaged_shim(store, name):
+    shim = store.home / "bin" / name
     async with _client() as client:
         assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP)).status_code == 204
         packaged = shim.read_bytes()
+        shim.unlink()
+        assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP)).status_code == 204
+        assert shim.read_bytes() == packaged
         shim.write_text("damaged")
         shim.chmod(0o600)
         assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP)).status_code == 204
         assert shim.read_bytes() == packaged
         assert shim.stat().st_mode & 0o777 == 0o700
+
+
+async def test_claude_launch_requires_the_mail_helper(store):
+    recorded_go(store)
+    async with _client() as client:
+        assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP, params={"helper": "cowork-mcp"})).status_code == 204
+        (store.home / "bin" / "cowork-mail").mkdir()
+        assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP, params={"helper": "cowork-mail"})).status_code == 503
+        refused = await check(client, session_id=_session())
+        assert (refused.status_code, refused.json()["detail"]) == (409, "mcp_shim_unavailable")
 
 
 async def test_exit_before_spawn_registration_keeps_the_final_state(store):

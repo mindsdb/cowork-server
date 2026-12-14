@@ -52,7 +52,7 @@ from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
-from cowork.factory.ask_broker import finish_in_transaction, reopen_launch_ask, withdraw_in_transaction
+from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal, proposal_of
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
@@ -330,9 +330,8 @@ def relaunch_plugin_skills(
     ), resolved_afresh=True)
 
 
-def reinstall_mcp_shim_if_missing() -> None:
-    """Repair ``<cowork home>/bin/cowork-mcp`` when absent or unusable. The session's
-    ``mcp.json`` starts it, and this sidecar owns its interpreter."""
+def reinstall_mcp_shim_if_missing(*, helper: str | None = None) -> None:
+    """Install or repair the MCP bridge and mail-wait shims with this sidecar's interpreter."""
     if sys.platform == "win32":
         # The engine starts the installed Python module directly on Windows.
         from cowork.factory.windows_mcp import check_listener
@@ -340,7 +339,7 @@ def reinstall_mcp_shim_if_missing() -> None:
         check_listener()
         return
     home = cowork_home()
-    install_mcp_shim(home=home)
+    install_mcp_shim(home=home, helper=helper)
 
 
 def _launch_names(*, flow_agent: FlowAgent, work_item_id: str) -> list[str]:
@@ -398,6 +397,8 @@ def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     coordinator's go."""
     if row.update_page_id is not None:
         return "library_update"
+    if row.note_continuation is not None and flow_agent == "coordinator":
+        return "user"
     if row.handoff is not None:
         return "flow_step"
     proposal = proposal_of(row=row)
@@ -595,7 +596,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
-    auto_memory_directory: str | None = None,
+    auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
@@ -650,6 +651,20 @@ def use_go_in_transaction(
             reopen_launch_ask(session=session, row=row, reason="mindshub_cost_records_pending")
         return "mindshub_cost_records_pending"
 
+    continues = None
+    if row.note_continuation is not None:
+        from cowork.factory.library import LibraryError
+        from cowork.factory.note_continuation import consume_continuation
+        from cowork.factory.session_resume import ResumeError
+
+        if released_asks is None or request.trust_step:
+            raise GoRefused(status_code=409, detail="go_changed")
+        try:
+            continues, attempt, released = consume_continuation(session=session, row=row, pick=pick)
+            released_asks.extend(released)
+        except (ResumeError, WorkItemNotFound, LibraryError):
+            raise GoRefused(status_code=409, detail="go_changed") from None
+
     # The PTY still needs setup and a process. Reserve this exact click first,
     # leaving the predecessor in charge until the desktop confirms the spawn.
     # The coordinator joins no work item.
@@ -678,12 +693,17 @@ def use_go_in_transaction(
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
                            by_auto=row.go_by == "auto"),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
-        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, trust_step=request.trust_step,
+        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, trust_step=request.trust_step,
     )
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
     ))
+    if continues is not None:
+        from cowork.factory.session_resume import mark_resume_confirmed_in_transaction
+
+        mark_resume_confirmed_in_transaction(session=session, owner=row.user_id, session_id=request.session_id,
+                                             turn_seq=0, expected_input=row.go_start_line)
     if pick.harness == "claude_code":
         # The engine reads its frame when its runtime opens. A Codex tab receives the memory slots on SessionStart.
         memory_md = with_frame(agent_frame(
@@ -763,7 +783,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
         raise GoRefused(status_code=409, detail="go_unsupported")
     started = time.monotonic()
     try:
-        reinstall_mcp_shim_if_missing()
+        reinstall_mcp_shim_if_missing(helper="cowork-mcp" if request.harness == "codex_tab" else None)
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
@@ -772,13 +792,14 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
         go_memory_folder(db_uri=db_uri, ask_id=request.ask_id) if request.harness == "claude_code" else None
     )
     extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
+    released_asks: list[str] = []
     answer: GoCheckAnswer | CommittedRefusal | None = None
     try:
         with writer_lock(db_uri=db_uri):
             with write_transaction(db_uri=db_uri) as db:
                 answer = use_go_in_transaction(
                     session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
-                    auto_memory_directory=auto_memory_directory,
+                    auto_memory_directory=auto_memory_directory, released_asks=released_asks,
                 )
                 # Raised inside the write, so it rolls back.
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
@@ -788,6 +809,8 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
         if isinstance(answer, GoCheckAnswer):
             hosted_skill_runtime().cleanup(request.session_id)
         raise
+    if released_asks:
+        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released_asks)
     notifier_for(db_uri=db_uri).publish()
     if not isinstance(answer, GoCheckAnswer):
         raise GoRefused(status_code=409, detail=answer)
@@ -863,7 +886,7 @@ def fail_launch(
         if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
                 and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)):
             proposal = proposal_of(row=go)
-            if proposal is not None and proposal.flow_agent == "coordinator":
+            if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
                 reopen_launch_ask(session=db, row=go, reason=reason)

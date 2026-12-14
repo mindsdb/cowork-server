@@ -60,6 +60,6 @@ def test_the_command_line_refuses_without_database_uri(home_without_database_uri
 
 
 def test_the_command_line_runs_on_the_database_database_uri_names(factory_home):
-    command.upgrade(factory_alembic_config(), "head")
+    command.upgrade(factory_alembic_config(), "heads")
 
-    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(factory_script().get_current_head(),)]
+    assert sorted(factory_home.rows(sql="SELECT version_num FROM alembic_version_factory")) == [(head,) for head in sorted(factory_script().get_heads())]

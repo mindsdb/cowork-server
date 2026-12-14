@@ -436,7 +436,7 @@ async def test_upgrade_corrects_a_legacy_managed_gap_and_keeps_an_independent_ou
             command.downgrade(config, "1fe29c6f08ab")
             turns = "SELECT complete FROM factory_turn_records WHERE session_id=? ORDER BY turn_index"
             assert db.exec_driver_sql(turns, (SESSION,)).all() == [(0,), (0,), (0,)]
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     assert _turns(factory_home) == [(1, False), (2, False), (3, False)]

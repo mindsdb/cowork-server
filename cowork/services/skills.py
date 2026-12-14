@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, NamedTuple
 from uuid import uuid4
 
+from pydantic import BaseModel, ValidationError
+
 from anton.core.tools.skill_format import (
     SKILL_FILE,
     dump_skill,
@@ -151,13 +153,20 @@ SKILL_MD_TOO_LARGE = (
 )
 SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 
-# Packaged skills shipped with cowork. Bump BUILTIN_SKILLS_VERSION when the set
-# changes; seeding re-runs only when the stored version is lower, so a future
-# release can ship more skills without touching ones the user edited or deleted.
+# Packaged skills shipped with cowork. A release to staging that changes the
+# set bumps BUILTIN_SKILLS_VERSION above staging's number. Between bumps, as on
+# factory-m0, a change to a builtin needs no bump: each store keeps a record of
+# what its last seeding brought it (SeededBuiltins), and a store at this
+# version whose record differs from the packaged builtins seeds again
+# (builtin_seeding_due). Seeding never touches a skill the user edited or
+# deleted, and never runs in a store whose version is higher than this one.
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
+# 25 and the Code store's 2 are the last bumps on factory-m0: a store seeded
+# before records existed crosses them once and writes its first record, so a
+# builtin added later reaches it by the record, not by the version it came in.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 26
+BUILTIN_SKILLS_VERSION = 25
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -176,7 +185,11 @@ BUILTIN_SKILL_SLUGS = frozenset(
 ) | FACTORY_SKILL_SLUGS
 #: Org-mode version marker, a file in the org's own store. See
 #: ``SkillService.ensure_builtin_skills`` for why this is not a Setting row.
+#: It holds only the number: an older build reads it with ``isdigit``.
 BUILTIN_SKILLS_MARKER = ".builtins_seeded"
+#: Org-mode record of the last seeding (``SeededBuiltins`` as JSON), a file
+#: beside the marker.
+BUILTIN_SKILLS_RECORD = ".builtins_seeded.json"
 
 #: Every version of each packaged builtin we have shipped, as fingerprints, and
 #: the BUILTIN_SKILLS_VERSION each one first shipped in. For a Factory
@@ -312,14 +325,79 @@ def builtin_introduced_in(slug: str) -> int:
     manifest doesn't know counts as new, so it is still seeded."""
     return int(_builtin_skills_shipped().get(slug, {}).get("introduced", 1 << 30))
 
+
+class SeededBuiltins(BaseModel):
+    """What one seeding brought a store: the store's version number then, and
+    each packaged builtin the store includes, by slug, with the fingerprint of
+    its packaged folder (``builtin_fingerprint``).
+
+    A store keeps it beside its integer version marker, which keeps its format
+    because an older build reads only the marker.
+    """
+
+    version: int
+    builtins: dict[str, str]
+
+    @classmethod
+    def parse(cls, raw: str | None) -> SeededBuiltins | None:
+        """The record stored as ``raw``, or None when there is none or it is not
+        a record (a torn write, say). None seeds as a store without a record."""
+        if raw is None:
+            return None
+        try:
+            return cls.model_validate_json(raw)
+        except ValidationError:
+            return None
+
+
+@lru_cache(maxsize=4)
+def _packaged_builtin_fingerprints(builtin_dir: Path) -> dict[str, str]:
+    """Each packaged builtin in ``builtin_dir`` by slug, with its fingerprint
+    (empty for a folder holding a link). The package doesn't change while the
+    server runs, and every skills read and turn asks, so it is read once.
+    Callers must not change the dict."""
+    if not builtin_dir.is_dir():
+        return {}
+    return {
+        src.name: builtin_fingerprint(src) or ""
+        for src in sorted(builtin_dir.iterdir())
+        if src.is_dir() and (src / SKILL_FILE).exists()
+    }
+
+
+def builtin_seeding_due(*, stored: int, seeded: SeededBuiltins | None, packaged: SeededBuiltins) -> bool:
+    """Whether a store whose marker holds ``stored`` and whose record is
+    ``seeded`` needs seeding with ``packaged``.
+
+    A lower number seeds. A higher number never does: a newer build seeded the
+    store, and this older one leaves it alone. At the same number, a store seeds
+    when its record differs from ``packaged``, so each change to a builtin under
+    one number reaches a store seeded before it. A store without a record, or
+    with one of another number, seeds once too, by the introduced-in rule
+    (``SkillService._copy_builtin_skills``).
+    """
+    if stored != packaged.version:
+        return stored < packaged.version
+    return seeded != packaged
+
+
+def _seeded_before(slug: str, *, seeded_version: int, recorded: dict[str, str] | None) -> bool:
+    """Whether a seeding of the store before this one brought it the builtin
+    ``slug``: by ``recorded``, the builtins of its record of ``seeded_version``,
+    or without such a record, by the version the builtin was introduced in."""
+    if recorded is not None:
+        return slug in recorded
+    return bool(seeded_version) and builtin_introduced_in(slug) <= seeded_version
+
 # Skills in this set belong to the coding product, not the general Cowork
 # assistant. They remain packaged beside the other builtins for now, but are
 # seeded into a separate store and are never exposed by ``SkillService``.
 CODE_ONLY_BUILTIN_SKILL_NAMES = frozenset({
     "thermo-nuclear-code-quality-review",
 })
-CODE_BUILTIN_SKILLS_VERSION = 1
+CODE_BUILTIN_SKILLS_VERSION = 2
 CODE_BUILTIN_SKILLS_MARKER = ".builtins_seeded"
+CODE_BUILTIN_SKILLS_RECORD = ".builtins_seeded.json"
 
 
 # The org's Brand guidelines skill: generated from the org's branding in
@@ -1278,6 +1356,18 @@ class SkillService:
     @property
     def builtin_skills_marker(self) -> str:
         return BUILTIN_SKILLS_MARKER
+
+    @property
+    def builtin_skills_record(self) -> str:
+        return BUILTIN_SKILLS_RECORD
+
+    def packaged_builtins_record(self) -> SeededBuiltins:
+        """The record a seeding of this store with the packaged builtins writes."""
+        fingerprints = _packaged_builtin_fingerprints(self.builtin_skills_dir)
+        return SeededBuiltins(
+            version=self.builtin_skills_version,
+            builtins={slug: fp for slug, fp in fingerprints.items() if self.includes_packaged_builtin(slug)},
+        )
 
     def allows_skill(self, slug: str) -> bool:
         """Whether this store owns ``slug`` at its product boundary."""
@@ -2738,20 +2828,24 @@ class SkillService:
             shutil.copy2(child, target)
         return True
 
-    def _copy_builtin_skills(self, seeded_version: int = 0) -> int:
+    def _copy_builtin_skills(self, seeded_version: int = 0, *, seeded: SeededBuiltins | None = None) -> int:
         """Bring this store's packaged builtins up to the packaged versions.
 
         ``seeded_version`` is the version this store was last seeded at (0 for
-        never). A builtin the store lacks is copied only if it is new since
-        then, so a builtin someone deleted stays deleted. A builtin the store
-        has is replaced only when it is exactly a version we shipped, so a
-        skill someone edited stays as they left it.
+        never), and ``seeded`` the store's record of that seeding, if any. A
+        builtin the store lacks is copied only if it is new since then, so a
+        builtin someone deleted stays deleted: with a record of
+        ``seeded_version``, new means its slug is not in the record; without
+        one, it means the builtin was introduced after ``seeded_version``. A
+        builtin the store has is replaced only when it is exactly a version we
+        shipped, so a skill someone edited stays as they left it.
 
         Returns how many were copied or updated.
         """
         builtin_dir = self.builtin_skills_dir
         if not builtin_dir.exists():
             return 0
+        recorded = seeded.builtins if seeded is not None and seeded.version == seeded_version else None
         self._ensure_root()
         copied = 0
         for src in sorted(builtin_dir.iterdir()):
@@ -2764,7 +2858,7 @@ class SkillService:
                 if os.path.lexists(self._skill_entry(slug)):
                     if not self._refresh_builtin_skill(src=src):
                         continue  # current already, or edited: leave it
-                elif seeded_version and builtin_introduced_in(slug) <= seeded_version:
+                elif _seeded_before(slug, seeded_version=seeded_version, recorded=recorded):
                     continue  # it was seeded before and has been deleted since
                 elif not self._copy_builtin_skill(src):
                     continue
@@ -2784,7 +2878,7 @@ class SkillService:
             except OSError as exc:
                 # A locked or unreadable file (Windows antivirus, say) costs
                 # this one builtin, never the boot or the request. Its old copy
-                # is still a shipped version, so the next version bump retries.
+                # is still a shipped version, so the next change retries.
                 logger.warning("Could not update builtin %r: %s", slug, type(exc).__name__)
                 continue
             copied += 1
@@ -2807,6 +2901,9 @@ class SkillService:
         - a deliberate deletion of every skill is still respected, since the marker
           survives it and blocks a re-seed
 
+        The record of the last seeding (``SeededBuiltins``) is a second file
+        beside the marker. Seeding runs when ``builtin_seeding_due`` says so.
+
         Returns True if seeding ran. Fail-soft: a filesystem problem leaves the org
         unseeded and retries on the next read rather than failing the request.
         """
@@ -2820,11 +2917,14 @@ class SkillService:
             return False
         try:
             marker = self.root / self.builtin_skills_marker
+            record = self.root / self.builtin_skills_record
             current = 0
             if marker.is_file():
                 raw = marker.read_text(encoding="utf-8").strip()
                 current = int(raw) if raw.isdigit() else 0
-            if current >= self.builtin_skills_version:
+            seeded = SeededBuiltins.parse(record.read_text(encoding="utf-8") if record.is_file() else None)
+            packaged = self.packaged_builtins_record()
+            if not builtin_seeding_due(stored=current, seeded=seeded, packaged=packaged):
                 return False
             if not self.builtin_skills_dir.exists():
                 # Nothing to seed from — a packaging fault, not a seeded org. Writing
@@ -2836,8 +2936,9 @@ class SkillService:
                     self.root,
                 )
                 return False
-            copied = self._copy_builtin_skills(current)
-            marker.write_text(f"{self.builtin_skills_version}\n", encoding="utf-8")
+            copied = self._copy_builtin_skills(current, seeded=seeded)
+            marker.write_text(f"{packaged.version}\n", encoding="utf-8")
+            record.write_text(packaged.model_dump_json(), encoding="utf-8")
         except OSError:
             logger.warning(
                 "Could not seed builtin skills for org %s",
@@ -2863,6 +2964,10 @@ class CodeSkillService(SkillService):
     @property
     def builtin_skills_marker(self) -> str:
         return CODE_BUILTIN_SKILLS_MARKER
+
+    @property
+    def builtin_skills_record(self) -> str:
+        return CODE_BUILTIN_SKILLS_RECORD
 
     def allows_skill(self, slug: str) -> bool:
         return True

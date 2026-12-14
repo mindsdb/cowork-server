@@ -123,7 +123,7 @@ def test_corrected_times_survive_downgrade_and_reupgrade(tab, monkeypatch):
             for table in ("factory_turn_records", "factory_run_rollups"):
                 assert db.exec_driver_sql(f"SELECT working_seconds, idle_gap_seconds FROM {table}").all() == [(300, 1100)]
             assert db.exec_driver_sql("SELECT count(*) FROM factory_unclaimed_work WHERE idle").scalar_one() == 0
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     check_totals(store, working=300, idle=1100)

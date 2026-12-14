@@ -172,18 +172,25 @@ def _valid_step(*, item: WorkItem, step: str) -> bool:
     return step_allowed(work_kind=item.work_kind, flow_agent=item.flow_step, step=step)
 
 
-def current_flow_session(*, session: Session, item: WorkItem) -> str | None:
+def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str | None = None) -> str | None:
     """Only the most recent successful start owns this role, including after a redo."""
     if item.state != "in_progress" or not item.flow_step:
         return None
     cancelled = select(FactoryLaunchCancellation.session_id)
-    current = session.exec(select(AskRow.launch_session_id).where(
+    launches = select(AskRow.launch_session_id).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
         AskRow.kind == "next_agent", col(AskRow.go_used_at).is_not(None),
         col(AskRow.launch_session_id).is_not(None), col(AskRow.launch_session_id).not_in(cancelled),
         col(AskRow.go_pick)["flow_agent"].as_string() == item.flow_step,
-    ).order_by(col(AskRow.go_used_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
-    if current is not None:
+    )
+    part = None
+    if same_part_as is not None:
+        from cowork.factory.launch_frame import launch_part_label
+
+        part = launch_part_label(session=session, session_id=same_part_as)
+        launches = launches.where(col(AskRow.proposal)["part_label"].as_string() == part)
+    current = session.exec(launches.order_by(col(AskRow.go_used_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
+    if current is not None or part is not None:
         return current
     # Earlier stores recorded the first go on the work item itself.
     first = session.exec(select(FactoryWorkItemRow.first_session_id).where(
@@ -754,7 +761,7 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
             saved_page = item.notes_page_id
             if saved_page is None:
                 raise HandoffError("draft_page_missing")
-            save_start_draft(session=db, db_uri=scope.db_uri, page_id=saved_page, owner=item.owner_user_id,
+            save_start_draft(session=db, page_id=saved_page, owner=item.owner_user_id,
                              project_id=item.project_id, work_item_id=item.id, session_id=session_id, draft=ask.summary)
     if saved_page:
         publish_pending_page(db_uri=scope.db_uri, page_id=saved_page)

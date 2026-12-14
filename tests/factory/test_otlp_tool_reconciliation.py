@@ -96,7 +96,7 @@ def test_receipts_and_legacy_counts_survive_downgrade_upgrade_and_replay(tab):
             """)
             for table in ("factory_run_rollups", "factory_turn_rollups"):
                 db.exec_driver_sql(f"""UPDATE {table} SET tool_calls='{{"Read":2}}',tool_failures=0""")
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     ingest_logs(capability=cap, observations=observations)
@@ -127,7 +127,7 @@ def test_unknown_tool_names_match_the_native_other_bucket_and_round_trip(tab, ho
             calls, failures = db.exec_driver_sql(query).one()
             assert json.loads(calls) == {"other": 1, "CustomHookTool": 1}
             assert failures == 1
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
             assert db.exec_driver_sql(query).one() == ('{"other": 1}', 1)
     finally:
         engine.dispose()
@@ -149,7 +149,7 @@ def test_upgrade_restores_anonymous_only_tools_on_a_still_open_turn(tab):
                                   WHERE kind='tool.used' AND source='otel'""")
             db.exec_driver_sql("DELETE FROM factory_turn_rollups WHERE session_id='tab' AND turn_index=0")
             db.exec_driver_sql("UPDATE factory_run_rollups SET tool_calls='{}',tool_failures=NULL WHERE session_id='tab'")
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     boundary(store, cap, 3, 0, open_turn=False, prompt="one")
