@@ -307,12 +307,22 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
+def test_start_work_with_no_kind_picks_one_with_its_sign_off(harness):
+    frame = agent_frame(item=work_item(kind=None), flow_agent="start_work", harness=harness)
+
+    line = line_starting(frame, "To hand off:")
+    assert "read the work item again with `work_item_get`" in line
+    assert "send it as work_kind with the sign-off summary" in line
+    assert "On Sign off, Cowork offers the kind's next agent." in line
+    assert "Start Build" not in line and "next set to" not in line
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize(("flow_agent", "kind", "following"), [
     ("start_work", "feature", "build"),
     ("start_work", "small_fix", "build"),
     ("start_work", "debug", "debug"),
     ("start_work", "general", "answer"),
-    ("start_work", None, "build"),
     ("build", "feature", "review"),
     ("debug", "debug", "review"),
     ("review", "feature", None),

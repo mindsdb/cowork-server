@@ -667,23 +667,25 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
     def tab_columns(connection) -> set[str]:
         return {column["name"] for column in inspect(connection).get_columns("factory_hosted_tabs")}
 
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
     try:
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            head_tables = set(inspect(connection).get_table_names())
             head_columns = tab_columns(connection)
+            every_column = all_columns(connection)
             assert "start_permission_mode" in head_columns
-            # The start mode revision is a sibling under the joins: a downgrade to the resume preview's ask history
-            # revision drops the joins above it, and then one step down the start mode's own branch drops it alone.
-            command.downgrade(config, "a6e9c78b1510")
-            siblings = lineage.factory_heads(connection=connection)
-            assert "07f2d2869f47" in siblings
+            # The start mode revision is a sibling under the joins: a downgrade to it drops only the joins above it,
+            # and then one step down its own branch drops it alone. One step from the head is an "Ambiguous walk".
+            command.downgrade(config, "07f2d2869f47")
+            assert "07f2d2869f47" in lineage.factory_heads(connection=connection)
             command.downgrade(config, "07f2d2869f47@-1")
-            assert lineage.factory_heads(connection=connection) == tuple(head for head in siblings if head != "07f2d2869f47")
-            assert set(inspect(connection).get_table_names()) == head_tables
-            assert tab_columns(connection) == head_columns - {"start_permission_mode"}
+            assert lineage.factory_heads(connection=connection) == _heads_without(revision="07f2d2869f47")
+            assert all_columns(connection) == every_column - {("factory_hosted_tabs", "start_permission_mode")}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -730,7 +732,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources"} | {"factory_work_item_counters"})
-            assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
+            assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1809,7 +1811,7 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
             config.attributes["connection"] = connection
             # The facts' revision is a sibling on the standards' revision, and the join e97b69664e07 names it and the
             # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both,
-            # and any join above them, and leaves the other heads.
+            # with any join above them, such as a75b245539e9, and leaves the other heads.
             command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
             assert lineage.factory_heads(connection=connection) == _heads_without(revision="9137e8a10e7d")
             assert "factory_memory_sources" not in inspect(connection).get_table_names()

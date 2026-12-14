@@ -125,7 +125,8 @@ def _redo_predecessor(*, session: Session, item: WorkItem, role: FlowAgent) -> s
 def _check_subject(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem) -> None:
     if row.state != "open" or row.sent_at is not None:
         raise AskError(status_code=409, body={"reason": "ask_closed"})
-    if item.state != "in_progress" or item.work_kind is None:
+    # Only Start work runs on a work item with no kind: it picks the kind, and runs again or goes back with none.
+    if item.state != "in_progress" or (item.work_kind is None and handoff.flow_agent != "start_work"):
         raise AskError(status_code=409, body={"reason": "not_open"})
     if (not row.session_id or handoff.flow_agent != item.flow_step
             or row.session_id != handoffs.current_flow_session(session=session, item=item)):

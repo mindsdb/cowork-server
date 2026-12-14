@@ -130,13 +130,20 @@ def test_the_tray_literals_and_bodies():
     """The send states, reasons and body fields the window and desktop main
     read under these names."""
     assert get_args(tray_contracts.TraySendState) == (
-        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
+        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved", "needs_attention",
+        "finished_unanswered",
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
         "stale_passage", "no_writer", "harness_not_supported", "input_not_clear", "not_delivered", "taken_back",
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
         "removed_by_user", "restarted", "switched_accounts",
+        "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+        "turn_error", "writer_ended",
+    )
+    assert get_args(tray_contracts.TrayAttentionReason) == (
+        "typed_not_sent", "queued_too_long", "tab_gone", "writer_stopped", "writer_interrupted", "writer_failed",
+        "writer_limited", "turn_error", "writer_ended",
     )
     assert get_args(tray_contracts.TrayHoldReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
@@ -153,6 +160,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
+        "send_not_retryable",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -162,7 +170,10 @@ def test_the_tray_literals_and_bodies():
     )
     assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held")
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
-    assert tray_contracts.TRAY_OPEN_STATES == {"sending", "queued", "typed", "next_step", "read", "answered"}
+    assert tray_contracts.TRAY_OPEN_STATES == {
+        "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
+    }
+    assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
         "agent_name", "asked_since_prompt", "delivered", "harness", "inline", "parts", "reason", "recent_prompts",
         "send_id", "session_id", "writer_state",
@@ -180,8 +191,8 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
     assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id"]
-    assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "reason", "returned_at", "send_id"]
-    assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "resolved_version"]
+    assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "note_count", "reason", "returned_at", "send_id"]
+    assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
         "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id",
@@ -193,15 +204,17 @@ def test_the_tray_literals_and_bodies():
     with pytest.raises(ValidationError):
         tray_contracts.TraySendRequest.model_validate(
             {"page_id": "p", "to": "writer", "session_id": "s",
-             "notes": [{"note_id": "n", "resolved_version": 1, "line": 1}]},
+             "notes": [{"note_id": "n", "resolved_version": 1, "line": 1, "number": 1}]},
         )
     with pytest.raises(ValidationError):
         tray_contracts.TraySendNote.model_validate(
-            {"note_id": "n", "resolved_version": 1, "line": contract.TRAY_LINE_MAX + 1},
+            {"note_id": "n", "resolved_version": 1, "line": contract.TRAY_LINE_MAX + 1, "number": 1},
         )
     with pytest.raises(ValidationError):
+        tray_contracts.TraySendNote.model_validate({"note_id": "n", "resolved_version": 1, "line": 1, "number": 0})
+    with pytest.raises(ValidationError):
         tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "tab_gone"})
-    note = {"note_id": "n", "resolved_version": 1, "line": 1}
+    note = {"note_id": "n", "resolved_version": 1, "line": 1, "number": 1}
     assert tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note]}).screen is None
     for turn in ("idle", "working"):
         request = {"page_id": "p", "notes": [note], "screen": {"session_id": "s", "turn": turn}}
@@ -312,22 +325,39 @@ def test_the_send_record_literals_and_bodies():
     records = send_record_contracts
     assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery", "sign_off_delivery")
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
-    assert get_args(records.SendRecordState) == ("queued", "written", "tab_gone", "removed")
+    assert get_args(records.SendRecordState) == (
+        "queued", "written", "tab_gone", "removed", "read", "answered", "needs_attention", "finished_unanswered",
+        "resolved",
+    )
+    assert records.SEND_RECORD_RETRY_STATES == {"needs_attention", "finished_unanswered"}
+    assert records.SEND_RECORD_TEXT_STATES == {"queued", "written", "read", "needs_attention", "finished_unanswered"}
+    assert records.SEND_RECORD_AFTER_STATES == {"written", "read", "needs_attention", "finished_unanswered"}
+    assert get_args(records.SendRecordAttentionReason) == (
+        "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+        "turn_error", "writer_ended",
+    )
     assert get_args(records.SendRecordReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
         "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+        "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+        "turn_error", "writer_ended",
     )
     assert get_args(records.SendRecordRefusal) == (
         "not_found", "send_record_closed", "invalid_argument", "harness_not_supported", "send_record_queued",
+        "send_record_not_open",
     )
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "ask_id", "box", "entered_at", "mail_batch_id", "reason", "screen", "send_now", "session_id", "state", "text",
+        "ask_id", "box", "entered_at", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state", "text",
     ]
+    with pytest.raises(ValidationError):
+        records.SendRecordWrite.model_validate({
+            "state": "written", "session_id": "s", "box": "dock", "entered_at": "2026-12-14T03:00:00Z", "retry": True,
+        })
     assert sorted(records.SendRecordRow.model_fields) == [
-        "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "taken_at", "text",
-        "updated_at", "written_at",
+        "agent_name", "answered_at", "box", "created_at", "read_at", "reason", "record_id", "resolved_at",
+        "session_id", "state", "taken_at", "text", "updated_at", "written_at",
     ]
     assert sorted(records.SendRecordAnswer.model_fields) == [
         "asked_since_prompt", "delivered", "harness", "recent_prompts", "record", "writer_state",
