@@ -104,6 +104,7 @@ from cowork.factory.records import (
 from cowork.factory.session_launches import (
     LaunchSequenceError,
     ended_by_user_in_transaction,
+    hosted_launch_mode,
     last_launch_state_in_transaction,
     launch_for_sequence,
     launch_name_held_in_transaction,
@@ -465,7 +466,7 @@ def _relaunch_in_transaction(
     started = newest.data
     # Only a registered process completed the switch. A failed transcript import
     # leaves that conversation in its previous configuration and on its original payer.
-    launch_mode = None if codex else (tab.launch_mode or started.launch_mode or "own_login")
+    launch_mode = hosted_launch_mode(launch=launch, tab=tab)
     if request.launch_mode is not None:
         if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
