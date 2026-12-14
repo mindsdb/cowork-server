@@ -749,6 +749,58 @@ def test_an_image_resolves_against_the_projects_own_folder(factory_home, own_fol
         assert error.value.code == "not_found"
 
 
+def _paste(*, library_api, page_id: str, data: bytes):
+    """Paste an image into the page's editor through the route the window calls."""
+    from cowork import app_secret
+    from tests._launch_handoff import PROOF
+
+    return library_api.post(
+        f"/api/v1/factory/library/pages/{page_id}/images", files={"file": ("shot.png", data, "image/png")},
+        headers={app_secret.WINDOW_PROOF_HEADER: PROOF},
+    )
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_pasted_image_lands_in_the_projects_own_folder_where_a_page_at_any_depth_links_it(
+    factory_home, own_folder, library_api,
+):
+    """A page of a project with its own Library folder links a pasted image by a path relative to its own folder,
+    and the page file route reads that path in the project's own Library folder. So the paste stores the image
+    under ``images/`` there, never in the store's Library folder, for a nested listed page as for one Cowork made."""
+    nested = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=b"# Notes\n")
+    made = _store_page(db_uri=factory_home.db_uri, project_id=own_folder.project_id)
+    store = factory_home.home / "library" / own_folder.project_id
+
+    for page_id, up in ((nested, "../../"), (made, "../")):
+        response = _paste(library_api=library_api, page_id=page_id, data=PNG)
+
+        assert response.status_code == 201, response.text
+        stored = response.json()
+        assert stored["link"] == f"{up}{stored['path']}"
+        assert (own_folder.folder / stored["path"]).read_bytes() == PNG
+        served = library_api.get(f"/api/v1/factory/library/pages/{page_id}/files/{stored['path']}")
+        assert (served.status_code, served.content) == (200, PNG)
+    assert not (store / "images").exists()
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_paste_while_the_projects_own_folder_is_away_is_refused_and_writes_nothing(
+    factory_home, own_folder, library_api,
+):
+    """Cowork never makes a project's own Library folder, so while it is away, as on a drive the person unplugged,
+    the paste answers ``images_folder_missing`` and writes nothing, in the folder's place or in the store."""
+    page_id = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=b"# Notes\n")
+    away = own_folder.folder.with_name("Team notes (drive away)")
+    own_folder.folder.rename(away)
+
+    response = _paste(library_api=library_api, page_id=page_id, data=PNG)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "images_folder_missing"}})
+    assert not own_folder.folder.exists()
+    assert not (away / "images").exists()
+    assert not (factory_home.home / "library" / own_folder.project_id / "images").exists()
+
+
 @POSIX_ONLY
 def test_an_image_behind_a_link_in_the_projects_own_folder_is_not_served(factory_home, own_folder):
     _put(folder=own_folder.folder, path="reports/parser.png", body=PNG)

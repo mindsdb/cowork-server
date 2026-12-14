@@ -51,12 +51,13 @@ SaveRefusal = Literal[
 #: with a status of its own: an image over ``LIBRARY_MAX_FILE_BYTES`` (413),
 #: bytes that are no PNG, JPEG, GIF or WebP (415), a link, a file in place of
 #: a folder, or a folder the sidecar may not write on the way to the
-#: project's ``images/`` (409), and a disk without room (507).
+#: project's ``images/`` (409), a project's own Library folder that isn't
+#: there, which Cowork never makes (409), and a disk without room (507).
 #: Mirrored in cowork's src/renderer/cowork/factory/library/pages.ts
 #: (``uploadPageImage``) and PageEditor.tsx (``IMAGES_FOLDER_REFUSALS``).
 PastedImageRefusal = Literal[
     "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
-    "disk_full",
+    "images_folder_missing", "disk_full",
 ]
 
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask

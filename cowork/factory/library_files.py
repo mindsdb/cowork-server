@@ -10,8 +10,8 @@ the pinned no-follow walk the artifact drafts use, and it is served only as
 the image type its own bytes say it is.
 
 A pasted image is stored in the project's Library folder under ``images/``,
-by the same folder lookup the read uses, so a page links it by a path
-relative to its own folder. The sidecar names the file: a uuid4 hex plus the
+by the same folder lookup the read uses (``LibraryRoots.project_folder``), so
+a page links it by a path relative to its own folder, at any depth. The sidecar names the file: a uuid4 hex plus the
 extension of the type its bytes show, as a comment image is named.
 """
 
@@ -31,9 +31,7 @@ from cowork.factory.library import (
     LibraryError,
     _page_folder,
     _refuse_without_room,
-    _store_folder,
     library_roots,
-    store_library_folder,
     owned_page,
 )
 from cowork.factory.write_path import read_transaction
@@ -292,7 +290,9 @@ def _write_new_image(*, folder: PinnedDir, name: str, data: bytes) -> None:
 
 
 def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: bytes) -> PastedImage:
-    """Store *data* under ``images/`` in the project Library folder of the owner's listed page.
+    """Store *data* under ``images/`` in the project Library folder of the owner's listed page: the
+    project's own Library folder when it has one, else its folder in the store's
+    (``LibraryRoots.project_folder``), as the page file route reads it.
 
     The file's name comes from the sidecar alone, never from the request, so
     every write lands in ``images/`` and no name overwrites another. Raises
@@ -306,7 +306,11 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
     FIFO or socket in place of one raises
     ``LibraryError("images_folder_not_a_folder")``. A folder the sidecar may
     not write, or a read-only volume, raises
-    ``LibraryError("images_folder_read_only")``. Each refusal writes nothing.
+    ``LibraryError("images_folder_read_only")``. A project's own Library
+    folder that isn't there, as on a drive that is away, raises
+    ``LibraryError("images_folder_missing")``, since Cowork never makes that
+    folder; ``images/`` inside it is made when it is missing. Each refusal
+    writes nothing.
     The image is not a page version: the page's next save keeps the link the
     window inserts.
     """
@@ -317,15 +321,13 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         raise LibraryError("unsupported_image")
     with read_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
-        project_id = page.project_id
+        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(project_id=page.project_id)
         page_path = page.path
     name = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[media_type]}"
     path = f"{PASTED_IMAGES_DIRNAME}/{name}"
     # Both paths are rooted, so ``relpath`` never reads the working folder.
     link = posixpath.relpath(f"/{path}", start=f"/{posixpath.dirname(page_path)}")
-    images = _store_folder(store=store_library_folder(db_uri=db_uri), project_id=project_id).below(
-        PASTED_IMAGES_DIRNAME,
-    )
+    images = project_folder.below(PASTED_IMAGES_DIRNAME)
     # The room check reads the deepest folder that already exists on the way
     # to ``images/``, before the walk creates any, so a disk without room
     # leaves no empty folder behind. It descends as the walk does: it follows
@@ -354,6 +356,9 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         # A file, FIFO or socket stands where the walk needs a folder.
         if error.errno == errno.ENOTDIR:
             raise LibraryError("images_folder_not_a_folder") from None
+        # Only a folder Cowork never makes can be missing: the project's own Library folder.
+        if error.errno == errno.ENOENT and images.picked:
+            raise LibraryError("images_folder_missing") from None
         # The sidecar may not create a folder or a file on the way.
         if error.errno in _CANNOT_WRITE_FOLDER:
             raise LibraryError("images_folder_read_only") from None

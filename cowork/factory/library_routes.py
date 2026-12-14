@@ -390,6 +390,7 @@ _PASTED_IMAGE_REFUSALS: dict[PastedImageRefusal, int] = {
     "images_folder_link": 409,
     "images_folder_not_a_folder": 409,
     "images_folder_read_only": 409,
+    "images_folder_missing": 409,
     "disk_full": 507,
 }
 

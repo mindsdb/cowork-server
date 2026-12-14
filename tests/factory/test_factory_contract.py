@@ -75,6 +75,7 @@ def test_the_mirrored_values():
     )
     assert get_args(contract.PastedImageRefusal) == (
         "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
+        "images_folder_missing",
         "disk_full",
     )
 
