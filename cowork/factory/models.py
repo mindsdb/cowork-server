@@ -35,11 +35,14 @@ FACTORY_METADATA = FactoryModel.metadata
 
 
 class KindOfWorkSeedRow(FactoryModel, table=True):
-    """Kept even if the owner deletes every pick."""
+    """Kept even if the owner deletes every pick. ``kinds`` names each kind whose shipped row the owner received."""
 
     __tablename__ = "factory_kind_of_work_seeds"
 
     owner_user_id: str = Field(primary_key=True)
+    kinds: list[str] = Field(
+        default_factory=list, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'[]'")),
+    )
 
 
 class KindOfWorkRow(FactoryModel, table=True):
