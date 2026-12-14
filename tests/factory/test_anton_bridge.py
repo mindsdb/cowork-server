@@ -20,7 +20,7 @@ from anton.core.tools.tool_defs import ToolDef
 from pydantic import Field
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.factory import anton_bridge, anton_events, mcp_tools
+from cowork.factory import anton_events, events, mcp_tools
 from cowork.factory.anton_bridge import (
     LEFT_OUT,
     LIBRARY_REPORT_LINE,
@@ -28,9 +28,11 @@ from cowork.factory.anton_bridge import (
     agent_scope,
     agent_tools,
 )
+from cowork.factory.event_stream import append_event
 from cowork.factory.library import trash_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import Tool, ToolInput
+from cowork.factory.records import launch_pick
 from cowork.factory.schemas import LatestPage
 from cowork.factory.session_end import end_session
 from cowork.factory.snapshot import read_factory_state
@@ -236,13 +238,23 @@ def test_the_harness_reads_the_scope_from_the_registered_factory_store(store, fa
     assert isinstance(scope, SessionScope) and scope.harness == "anton"
 
 
-def test_the_harness_adds_the_bridged_tools_and_the_prompt_line_to_each_turn():
-    source = harness.inspect.getsource(harness.AntonHarness._build_turn_session)
+def test_a_launch_replaced_since_the_turn_began_answers_unknown_session(store, factory_work_item_project):
+    session_id = launch_anton(store=store, project=factory_work_item_project, coordinator=True)
+    tools = _tools(store, session_id)
+    launched = agent_scope(db_uri=store.db_uri, session_id=session_id)
+    pick = events.HarnessPick(harness="anton", model="m", mode="manual")
+    append_event(db_uri=store.db_uri, event=events.SessionLaunching(
+        user_id=USER, project_id=factory_work_item_project, session_id=session_id, harness_session_id=session_id,
+        work_item_id=None, harness="anton", source="launcher",
+        data=events.SessionLaunchingData(name="Anton", flow_agent="coordinator", model="m", mode="manual",
+                                         launch=launch_pick(launched=pick), started_by="user"),
+    ))
+    assert agent_scope(db_uri=store.db_uri, session_id=session_id).launch_seq > launched.launch_seq
 
-    assert "agent_tools(scope=factory_scope, session_id=str(conversation.id))" in source
-    assert "agent_prompt(factory_scope)" in source
-    assert "_factory_agent_scope(str(conversation.id)) if interactive else None" in source
-    assert anton_bridge.agent_tools is agent_tools
+    refused = _call(tools, "library_write", _findings())
+
+    assert (refused.content, refused.ok) == ("unknown_session", False)
+    assert _call(_tools(store, session_id), "library_write", _findings()).ok
 
 
 def _row(store, session_id: str, *, owner=USER):
@@ -283,3 +295,18 @@ def test_each_agents_row_names_its_own_page(store, factory_work_item_project):
 
     assert _row(store, first_id).latest_page == LatestPage(page_id=page["page_id"], title="Retry limits")
     assert _row(store, second_id).latest_page is None
+
+
+def test_an_anton_agent_reads_its_work_item_and_reports_its_sign_off_with_step_done(store, factory_work_item_project):
+    session_id = launch_anton(store=store, project=factory_work_item_project)
+    scope = agent_scope(db_uri=store.db_uri, session_id=session_id)
+    tools = _tools(store, session_id)
+
+    item = _call(tools, "work_item_get", {"work_item_id": scope.work_item_id})
+    early = _call(tools, "step_done", {"next": "build", "summary": "Found why make test fails"})
+    signed = _call(tools, "step_done", {"agent_step": "sign_off", "summary": "Found why make test fails"})
+
+    assert item.ok and json.loads(item.content)["id"] == scope.work_item_id
+    # The registry's own flow answers: Start work signs off before it hands off.
+    assert not early.ok and early.content.startswith("sign_off_required")
+    assert signed.ok, signed.content

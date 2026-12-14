@@ -970,14 +970,22 @@ def _live_apps_rule(apps: TurnLiveApps | None) -> str:
 
 async def _factory_agent_scope(conversation_id: str) -> "SessionScope | None":
     """The scope of the Factory Anton agent whose chat is ``conversation_id``, or
-    None for any other chat and in a deployment with no Factory store."""
+    None for any other chat and in a deployment with no Factory store. A failed
+    read is logged and gives the turn no Factory tool, as it leaves the turn
+    unrecorded (``AntonEvents.observe``), so the chat still answers."""
     from cowork.factory.anton_bridge import agent_scope
     from cowork.factory.anton_events import registered_anton_store
 
     db_uri = registered_anton_store()
     if db_uri is None:
         return None
-    return await asyncio.to_thread(agent_scope, db_uri=db_uri, session_id=conversation_id)
+    try:
+        return await asyncio.to_thread(agent_scope, db_uri=db_uri, session_id=conversation_id)
+    except Exception:
+        logger.warning("Could not read the chat's Factory launch, so its turn gets no Factory tool", exc_info=True,
+                       extra={"event": "operation_failed", "operation": "read_anton_launch",
+                              **log_context(conversation_id=conversation_id)})
+        return None
 
 
 async def _turn_zdr_state(user) -> ZdrState:

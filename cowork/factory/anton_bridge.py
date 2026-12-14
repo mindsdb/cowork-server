@@ -9,9 +9,11 @@ refusals as the MCP call. A tool added to the registry reaches Anton on the
 agent's next turn, since the harness builds the list each turn.
 
 The caller is always the chat the harness runs: its conversation id is the
-agent's session id, and every call reads the chat's active launch again
-(``read_anton_launch``) and checks it as an MCP call's token is checked
-(``caller_for``). Nothing in a call's arguments names the caller, and each
+agent's session id. The turn reads the chat's active launch once to list the
+tools (``agent_scope``), and each call checks that the launch is still active
+and the same one, as an MCP call's token pins its launch (``caller_for``), so a
+launch that ended or was replaced since the turn began answers
+``unknown_session``. Nothing in a call's arguments names the caller, and each
 input model refuses a field it doesn't declare. A chat with no Factory launch,
 as every chat started in Cowork's composer is, gets no tool.
 """
@@ -25,7 +27,7 @@ from anton.core.tools.tool_defs import ToolDef
 from cowork.capability_tokens import SessionScope
 from cowork.factory import mcp_tools
 from cowork.factory.anton_events import read_anton_launch
-from cowork.factory.mcp_tools import Caller, Tool, ToolRefusal, caller_for
+from cowork.factory.mcp_tools import Tool, caller_for
 from cowork.factory.write_path import read_transaction
 
 #: Registry tools an Anton agent never gets: it asks the user with Anton's own
@@ -55,18 +57,9 @@ def agent_scope(*, db_uri: str, session_id: str) -> SessionScope | None:
     )
 
 
-def _caller(*, db_uri: str, session_id: str) -> Caller:
-    """The chat's agent as the caller, read again at each call, so a launch that
-    ended or was replaced since the turn began answers ``unknown_session``."""
-    scope = agent_scope(db_uri=db_uri, session_id=session_id)
-    if scope is None:
-        raise ToolRefusal("unknown_session")
-    return caller_for(session_id=session_id, scope=scope)
-
-
-def _handler(tool: Tool, *, db_uri: str, session_id: str):
+def _handler(tool: Tool, *, scope: SessionScope, session_id: str):
     async def handle(_session: Any, tc_input: dict) -> ToolOutcome:
-        answer = await tool.answer(caller=partial(_caller, db_uri=db_uri, session_id=session_id), arguments=tc_input)
+        answer = await tool.answer(caller=partial(caller_for, session_id=session_id, scope=scope), arguments=tc_input)
         return ToolOutcome(content=answer.text, ok=not answer.is_error)
 
     return handle
@@ -80,7 +73,7 @@ def agent_tools(*, scope: SessionScope | None, session_id: str) -> list[ToolDef]
     # Read at call time, so a tool the registry gains reaches the next turn.
     return [
         ToolDef(name=tool.name, description=tool.description, input_schema=tool.input_model.model_json_schema(),
-                handler=_handler(tool, db_uri=scope.db_uri, session_id=session_id))
+                handler=_handler(tool, scope=scope, session_id=session_id))
         for tool in mcp_tools.TOOLS.values()
         if tool.name not in LEFT_OUT and tool.allows(scope)
     ]
