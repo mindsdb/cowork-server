@@ -418,7 +418,7 @@ def test_a_reviewer_reads_the_doc_without_the_owners_card(monkeypatch, tmp_path,
     monkeypatch.setattr(docs, "_card", lambda *a: pytest.fail("a reviewer was handed the owner's card"))
     got = asyncio.run(docs.get_doc("local", "0" * 32, SimpleNamespace(org_mode=False)))
     assert got["card"] is None
-    assert got["capabilities"] == {**reviewer, "exportFormats": ["docx", "md", "html"]}
+    assert got["capabilities"] == {**reviewer, "exportFormats": ["docx", "md", "html"], "themes": True}
 
 
 def test_only_the_owner_writes_to_a_doc(monkeypatch, tmp_path, inline_units):
@@ -1462,3 +1462,35 @@ def test_clipboard_refuses_a_malformed_block_with_a_422(client, doc, blocks):
 def test_clipboard_needs_a_block(client, doc):
     tab = doc["doc"]["tabs"][0]
     assert client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": []}).status_code == 422
+
+
+# ---------------------------------------------------------------- appearance
+
+DARK = {"name": "Dark", "font": "inter", "text": "#e6e6e6", "background": "#1e1f22", "pageWidth": 760, "tabs": "left"}
+
+
+def test_the_read_says_this_server_takes_themes(client, doc):
+    assert client.get(_url(doc)).json()["capabilities"]["themes"] is True
+
+
+def test_set_theme_is_saved_drawn_on_the_page_and_undone(client, doc):
+    res = client.post(_url(doc, "/ops"), json={"ops": [{"op": "set_theme", "theme": {**DARK, "text": "#E6E6E6"}}]})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["doc"]["theme"] == DARK and body["rev"] == 2
+    assert body["undo"] == [{"op": "set_theme", "theme": None}]
+    assert client.get(_url(doc)).json()["doc"]["theme"] == DARK
+    page = client.get(_url(doc, "/export?format=html")).text
+    assert "@media screen{:root{color-scheme:dark;" in page
+
+    back = client.post(_url(doc, "/ops"), json={"ops": body["undo"]}).json()
+    assert "theme" not in back["doc"]
+    assert back["undo"] == [{"op": "set_theme", "theme": DARK}]
+
+
+def test_an_invalid_theme_is_a_422_and_changes_nothing(client, doc):
+    res = client.post(_url(doc, "/ops"), json={"ops": [{"op": "set_theme", "theme": {**DARK, "background": None}}]})
+    assert res.status_code == 422
+    assert res.json()["detail"]["code"] == "bad_op"
+    got = client.get(_url(doc)).json()["doc"]
+    assert "theme" not in got and got["rev"] == 1

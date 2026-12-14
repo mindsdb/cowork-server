@@ -107,7 +107,7 @@ Everything is under `/api/v1/docs` and addressed like the artifact workspace rou
 | Method | Path | What |
 | --- | --- | --- |
 | POST | `/` | Create a doc the person starts: `{projectId, title, markdown?}` |
-| GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only |
+| GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only. `capabilities.themes` says this server keeps a doc's theme. |
 | POST | `/{project}/{artifact}/ops` | `{ops, tab?, ifRev?, clientId?}` → `{doc, rev, results, touched, removed, undo}`; 409 for `stale`. The editor's Cmd+Z sends `undo` back. |
 | POST | `/{project}/{artifact}/images` | An image's bytes (PNG, JPEG, GIF or WebP, 10 MB at most), kept beside the doc as `images/<hash>.<ext>` → `{src}`, for the editor's next insert |
 | GET | `/{project}/{artifact}/events` | SSE `doc.updated` with the doc. Hears other replicas' writes through the relay, and catches writes no hub announced by watching the file. |
@@ -167,6 +167,7 @@ Tests, in `tests/`:
 - `test_docs_tools.py`: the agent's tools.
 - `test_docs_sharing.py`: which docs are shared, catching them up at startup, and the debouncer.
 - `test_docs_history.py`: what changed between versions, the history listed, restoring and undoing.
+- `test_docs_theme.py`, `test_docs_theme_ops.py`, `test_docs_page_theme.py`: a doc's theme, `set_theme`, and the page drawn in it.
 
 By hand: run the app against a server with a throwaway `COWORK_HOME` (never your own `~/.cowork`). The editor's tests sit beside it in the cowork repo, under `src/renderer/cowork/components/doc/`.
 
