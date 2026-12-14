@@ -18,7 +18,8 @@ open, which it closes for good without its text
 The prompt that carried a written text gets a ``typed`` span over the text,
 in the join that labels a tray send's prompt spans (``typed_record_labels``),
 so the rule card's quote check counts the user's words from Chat and the
-panel as typed.
+panel as typed. A fixed line that desktop main supplies, a Deliver now's or a
+Sign off's, gets no span, since no person typed its words.
 
 After its typing a record follows the writer's turns as a tray send does
 (``tray_joins``), with the same checks and the same reasons. The prompt that
@@ -81,6 +82,7 @@ from cowork.factory.send_record_contracts import (
 )
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.session_state import held_mail_ids
+from cowork.factory.sign_off_line import claim_typed_line
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     count_send_now,
@@ -114,6 +116,8 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
+#: The boxes whose text is a fixed line that desktop main supplies, which no box takes back once it closed unsent.
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery")
 
 
 class SendRecordError(Exception):
@@ -285,6 +289,11 @@ def write_send_record(
                 raise SendRecordError(code="not_found")
             mail_ids = (_claim_mail_batch(session=session, owner=owner_user_id, project=launch.project_id, write=write)
                         if write.box == "mail_delivery" else None)
+            if write.box == "sign_off_delivery":
+                assert write.ask_id is not None
+                if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
+                                        ask_id=write.ask_id, session_id=write.session_id):
+                    raise SendRecordError(code="send_record_closed")
             names = agent_names(
                 session=session, user_id=owner_user_id, project_id=launch.project_id, session_ids=[write.session_id],
             )
@@ -334,7 +343,7 @@ def write_send_record(
                 delivered = "queued"
             else:
                 _close(record=record, state="tab_gone", reason=None)
-            if record.box != "mail_delivery":
+            if record.box not in _FIXED_LINE_BOXES:
                 queue_check(send=record, now=now)
         elif write.state == "written":
             assert write.entered_at is not None
@@ -353,11 +362,11 @@ def write_send_record(
                 redirect_at = record.written_at
         else:
             _close(record=record, state=write.state, reason=write.reason)
-        # A mail delivery is shown nowhere after its typing, so its moves write no event.
-        if before is not None and record.state != before and record.box != "mail_delivery":
+        # A fixed line is shown nowhere after its typing, so its moves write no event.
+        if before is not None and record.state != before and record.box not in _FIXED_LINE_BOXES:
             changes.append(record_changed(record=record, source="window"))
-        # A mail delivery's prompt marks it, and it never reads.
-        if not repeat and record.state == "written" and record.typed_at is not None and record.box != "mail_delivery":
+        # A fixed line's prompt marks it, and it never reads.
+        if not repeat and record.state == "written" and record.typed_at is not None and record.box not in _FIXED_LINE_BOXES:
             _read(record=record, at=record.typed_at)
             changes.append(record_changed(record=record, source="window"))
         session.add(record)
@@ -430,7 +439,7 @@ def list_send_records(*, db_uri: str, owner_user_id: str, session_id: str) -> Se
     record = FactorySendRecordRow
     with read_transaction(db_uri=db_uri) as session:
         rows = session.exec(select(record).where(
-            record.owner_user_id == owner_user_id, record.session_id == session_id, record.box != "mail_delivery",
+            record.owner_user_id == owner_user_id, record.session_id == session_id, col(record.box).not_in(_FIXED_LINE_BOXES),
             col(record.state).in_(sorted(SEND_RECORD_AFTER_STATES)),
         ).order_by(col(record.created_at), col(record.record_id))).all()
         return SendRecordList(records=[_row(record=found) for found in rows])
@@ -478,7 +487,8 @@ def _close(
         record.text = None
     else:
         record.writer_state = None
-        if record.box == "mail_delivery":
+        if record.box in _FIXED_LINE_BOXES:
+            # A fixed line has no box to go back to.
             record.text = None
             record.mail_ids = None
 
@@ -492,7 +502,9 @@ def _type(*, record: FactorySendRecordRow, at: datetime) -> None:
     record.written_at = at
     record.state = "written"
     record.reason = None
-    submit_check(send=record, since=at)
+    # A fixed line wants no answer, so nothing checks that a prompt carried it.
+    if record.box not in _FIXED_LINE_BOXES:
+        submit_check(send=record, since=at)
 
 
 def _writer_works(*, session: Session, record: FactorySendRecordRow, at: datetime) -> bool:
@@ -612,7 +624,8 @@ class TypedMark(NamedTuple):
 def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime) -> TypedMark:
     """The ``typed`` span of the text send the prompt ``started``, stamped
     ``at``, carries at its end, as typed alone or after the user's draft by
-    Send anyway, and the record it marks; empty when it carries none.
+    Send anyway, and the record it marks; empty when it carries none. A
+    fixed line's record (``_FIXED_LINE_BOXES``) is marked with no span.
 
     The prompt carries a record's text when the end of the prompt's
     comparison form (``_comparison_form``) has the SHA-256 and length of the
@@ -652,7 +665,7 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
         or_(
             and_(record.state == "written", col(record.written_at) <= at, or_(
                 col(record.written_at) >= earliest,
-                and_(record.box != "mail_delivery", or_(
+                and_(col(record.box).not_in(_FIXED_LINE_BOXES), or_(
                     col(record.check_due_at).is_(None), col(record.check_due_at) >= earliest + SUBMIT_CHECK,
                 )),
             )),
@@ -693,13 +706,17 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     found.typed_at = at
     found.reading_turn_index = started.data.turn_index
     changed = None
-    # A mail delivery is a fixed nudge, not a message that wants an answer:
-    # its prompt marks it, and it never reads.
-    if found.state != "queued" and found.box != "mail_delivery":
+    # A fixed line, a mail delivery's nudge or a Sign off's line, wants no
+    # answer: its prompt marks it, and it never reads.
+    if found.state != "queued" and found.box not in _FIXED_LINE_BOXES:
         _read(record=found, at=at)
         found.updated_at = at
         changed = record_changed(record=found, source="sidecar")
     session.add(found)
+    if found.box in _FIXED_LINE_BOXES:
+        # Cowork's fixed line is no person's words, so the rule card's quote check never counts it as typed. The mark
+        # stays, so the start read still closes the record as written (queued_sends).
+        return TypedMark(spans=[], changed=changed)
     return TypedMark(spans=[PromptSpan(start=form[len(form) - length][1], end=form[-1][1] + 1, origin="typed")],
                      changed=changed)
 
@@ -746,7 +763,7 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
     # A record typed at the next step of the turn this end ended, that no
     # prompt carried yet, gets its submit check from the end.
     for typed in writer_records(matching=and_(
-        record.state == "written", record.box != "mail_delivery", col(record.check_due_at).is_(None),
+        record.state == "written", col(record.box).not_in(_FIXED_LINE_BOXES), col(record.check_due_at).is_(None),
         col(record.written_at) <= row.at,
     )):
         submit_check(send=typed, since=row.at)
@@ -755,7 +772,7 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
     if outcome is None:
         return
     reading = writer_records(matching=and_(
-        record.state == "read", record.box != "mail_delivery", col(record.reading_turn_index).is_not(None),
+        record.state == "read", col(record.box).not_in(_FIXED_LINE_BOXES), col(record.reading_turn_index).is_not(None),
     ))
     launch = launch_of(session=session, session_id=end.session_id, seq=UNSTORED_SEQ) if reading else None
     if launch is None:
@@ -841,7 +858,7 @@ def attend_records_at_launch_end(
     record = FactorySendRecordRow
     for found in _writer_records(
         session=session, session_id=session_id, user_id=user_id, project_id=project_id,
-        matching=and_(col(record.launch_seq) < before, record.box != "mail_delivery", or_(
+        matching=and_(col(record.launch_seq) < before, col(record.box).not_in(_FIXED_LINE_BOXES), or_(
             record.state == "read",
             and_(record.state == "queued", col(record.reading_turn_index).is_not(None)),
         )),
