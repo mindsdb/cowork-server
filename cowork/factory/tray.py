@@ -146,9 +146,8 @@ _HOLD_REASONS: frozenset[str] = frozenset(get_args(TrayHoldReason))
 
 #: Each Agents state's answer. ``working`` holds with ``needs_you`` while an
 #: ask is open, and ``done`` answers ``no_input_state`` while its terminal
-#: still runs. ``stopped``, the user's Stop that ended the turn, takes text as
-#: an idle writer does; ``interrupted`` and ``failed``, an exit Resume can
-#: continue, hold the send until the writer resumes.
+#: still runs. A stopped writer holds its notes until Resume opens a turn,
+#: even when its terminal still shows an idle prompt.
 STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "starting": "no_input_state",
     "waiting_on_trust": "needs_you",
@@ -159,7 +158,7 @@ STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "limit_reached": "no_input_state",
     "idle": "idle",
     "stopping": "no_input_state",
-    "stopped": "idle",
+    "stopped": "stopped",
     "interrupted": "stopped",
     "failed": "stopped",
     "done": "tab_gone",
@@ -258,8 +257,8 @@ def writer_answer(
 ) -> WriterAnswer:
     """What the writer's Agents row answers a send. A dialog, as a
     ``needs_you``, ``waiting_on_trust`` or ``waiting_on_approval`` row or an
-    ask the writer waits on, answers ``needs_you``, and an exit Resume can
-    continue answers ``stopped``, whatever the row's watch level: the agent
+    ask the writer waits on, answers ``needs_you``, and a writer waiting
+    for Resume answers ``stopped``, whatever the row's watch level: the agent
     list alone opens the trust and approval states, and a sidecar restart
     keeps the asks it found open. Otherwise a row whose hooks don't all
     reach the sidecar can't be trusted to say the writer takes input,
@@ -565,7 +564,7 @@ def _writer_answer(
 
     A launch that is no longer open (``active`` False) answers ``tab_gone``,
     unless it waits for Resume: its tab closed on an exit that wasn't a quit
-    of Cowork's, its row reads ``interrupted`` or ``failed`` and offers
+    of Cowork's, its row waits for Resume and offers
     Resume (``action_code`` ``resume``), and End agent didn't end it. That
     one answers ``stopped``, so the send waits in desktop main's queue for
     the Resume, as at an exit while it waited. A Failed row that offers no

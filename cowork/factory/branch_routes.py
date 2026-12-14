@@ -33,6 +33,7 @@ from cowork.factory.start_routes import start_owner
 from cowork.factory.token_routes import RegistrationStore
 from cowork.factory.work_item_branch import (
     AskChanged,
+    BlockedError,
     BranchBlocked,
     BranchCheck,
     BranchResult,
@@ -45,7 +46,7 @@ from cowork.factory.work_item_branch import (
     check_branch,
     create_branch,
 )
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent
+from cowork.factory.work_item_contracts import FlowAgent, makes_branch
 from cowork.factory.work_items import WorkItemNotFound, get_work_item
 from cowork.factory.worktree_routes import EnvironmentName, EnvironmentValue
 
@@ -104,10 +105,11 @@ class NoRepositoryRefusal(BaseModel):
 
 
 class BranchBlockedRefusal(BaseModel):
-    """``branch_taken`` when a repository holds the name, else ``repository_missing``
-    when one is no longer in the Project or has no checkout on this computer."""
+    """``branch_taken`` when a repository holds the name; for Fix my PR's head branch, ``branch_checked_out`` when a
+    folder has it checked out and ``branch_diverged`` when it has commits the PR lacks; else ``repository_missing``
+    when a repository is no longer in the Project or has no checkout on this computer."""
 
-    error: Literal["branch_taken", "repository_missing"]
+    error: BlockedError
     repositories: list[RepositoryCheck]
 
 
@@ -159,7 +161,7 @@ async def post_branch_check(
         item = await asyncio.to_thread(get_work_item, db_uri=db_uri, owner_user_id=owner, work_item_id=work_item_id)
     except WorkItemNotFound:
         return _refusal(404, "work_item_not_found")
-    if body.flow_agent not in CODE_FIRST_AGENTS:
+    if not makes_branch(flow_agent=body.flow_agent, work_kind=item.work_kind):
         # This agent makes no branch, so its name is only shown: no GitHub call and no refusal.
         name = item.branch or body.name or proposed_name(item=item, prefix=await stored_branch_prefix())
     else:

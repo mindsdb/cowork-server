@@ -108,7 +108,7 @@ def observe_measurement_event(*, session: Session, event: FactoryEvent, row: Fac
     if event.kind == "tool.used" and index is not None:
         observe_tool(session=session, event=event, turn_index=index)
     if event.harness == "claude_code" and event.kind in {
-        "session.launching", "turn.started", "turn.ended", "stopped", "subagent.started",
+        "session.launching", "turn.started", "turn.ended", "stopped", "subagent.started", "mail.wake_observed",
         "failed", "interrupted", "session.ended",
     }:
         from cowork.factory.otlp_store import reconcile_turn

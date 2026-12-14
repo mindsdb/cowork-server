@@ -152,6 +152,9 @@ class Handoff(BaseModel):
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The note the user typed with Send back, which Send back stores when it answers a sign-off, so the answered
+    #: sign-off shows what the agent was asked to redo. It is never part of an opening.
+    note: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RuleItem(BaseModel):
@@ -339,11 +342,12 @@ class OpenAsk(Ask):
     repeatedly_asking: bool
     repeatedly_asking_until: AwareDatetime | None
     queue_blocked: bool
-    #: When an ask in ``recent_expired_asks`` expired, or one in ``recent_restarted_asks`` was withdrawn; an open
-    #: ask sends none.
+    #: When an ask in ``recent_expired_asks`` expired, one in ``recent_restarted_asks`` was withdrawn, or one in
+    #: the answer history closed (``cowork.factory.schemas.AnswerHistory``); an open ask sends none.
     closed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: Why an ask in ``recent_restarted_asks`` was withdrawn, the reason its ``ask.withdrawn`` event gives; every
-    #: other ask sends none.
+    #: Why an ask in ``recent_restarted_asks`` or a withdrawn ask in the answer history was withdrawn, the reason
+    #: its ``ask.withdrawn`` event gives; every other ask sends none, and so does a withdrawal whose reason is
+    #: none of these.
     withdrawal_reason: EngineWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
     # A next-agent ask with a work item carries both of these, whatever its proposal's harness, since its card
     # lets the user switch harness; ``cowork.factory.snapshot`` says when either is None.

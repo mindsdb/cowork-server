@@ -24,7 +24,7 @@ from cowork.factory.ask_ids import decode_ask_id
 from cowork.factory.ask_refusals import record_window_refusal
 from cowork.factory.contract import (
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH, GO_CHECK_PATH, HOSTED_TAB_PATH, OTLP_PATH, SESSION_END_PATH, SIDELOAD_PATH, STOP_ALL_NOW_PATH,
-    STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH,
+    STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, SESSION_RESUME_PATH,
 )
 from cowork.factory.engine_inference import observe_engine_response
 from cowork.factory.event_stream import append_event
@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 HOOKS_PATH = "/api/v1/factory/hooks"
 MCP_PATH = "/mcp"
+MAIL_WAIT_PATH = MCP_PATH + "/mail-wait"
 HOOK_TOKEN_HEADER = "X-Cowork-Hook-Token"
 MCP_TOKEN_HEADER = "X-Cowork-MCP-Token"
 _OTLP_PREFIX = OTLP_PATH + "/"
@@ -49,6 +50,7 @@ _BRANCH_PATH = re.compile(r"/api/v1/factory/work-items/[^/]+/branch(?:-check)?/?
 _LAUNCH_PREFIXES = (GO_CHECK_PATH.rsplit("/", 1)[0] + "/", HOSTED_TAB_PATH.split("{", 1)[0])
 #: Desktop main's End agent, which takes the same bearer.
 _SESSION_END = re.compile(SESSION_END_PATH.format(session_id="[^/]+") + "/?")
+_SESSION_RESUME = re.compile(SESSION_RESUME_PATH.format(session_id="[^/]+") + r"(?:/(?:confirm|signal|receipt|continuation|missing-transcript))?/?")
 #: A Project's extra folders, which every agent of the Project may read and write.
 _EXTRA_FOLDERS = re.compile(FACTORY_PROJECT_EXTRA_FOLDERS_PATH.format(project_id="[^/]+") + "/?")
 _CODEX_INFERENCE = frozenset(f"/api/v1/coding/inference/{path}" for path in INFERENCE_PATHS)
@@ -106,7 +108,7 @@ class SocketCapabilityMiddleware:
             refusal = await _authorize(
                 request, token=request.headers.get(HOOK_TOKEN_HEADER), purpose="hooks", db_uri=self.db_uri,
             )
-        elif path == MCP_PATH:
+        elif path in (MCP_PATH, MAIL_WAIT_PATH):
             refusal = await _authorize(
                 request, token=request.headers.get(MCP_TOKEN_HEADER), purpose="mcp", db_uri=self.db_uri,
             )
@@ -165,8 +167,8 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
                         "event": "operation_failed", "operation": "record_window_refusal",
                     })
             return response
-        if path.rstrip("/") in (HOOKS_PATH, MCP_PATH):
-            if path.rstrip("/") == MCP_PATH and MCP_TOKEN_HEADER in request.headers:
+        if path.rstrip("/") in (HOOKS_PATH, MCP_PATH, MAIL_WAIT_PATH):
+            if path.rstrip("/") in (MCP_PATH, MAIL_WAIT_PATH) and MCP_TOKEN_HEADER in request.headers:
                 return _unauthorized()
             return JSONResponse({"detail": "Not Found"}, status_code=404)
 
@@ -197,7 +199,8 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
 
         if (path.startswith("/api/v1/factory/sessions/") and path.rstrip("/").endswith("/tokens")) or (
             path.rstrip("/") == _WORKTREES_PATH or path.startswith(_WORKTREES_PATH + "/") or _BRANCH_PATH.fullmatch(path)
-            or path.startswith(_LAUNCH_PREFIXES) or _SESSION_END.fullmatch(path) or _EXTRA_FOLDERS.fullmatch(path)
+            or path.startswith(_LAUNCH_PREFIXES) or _SESSION_END.fullmatch(path) or _SESSION_RESUME.fullmatch(path)
+            or _EXTRA_FOLDERS.fullmatch(path)
             or path in (FACTORY_KIND_OF_WORK_PATH, FACTORY_DEFAULT_PICKS_PATH)
             or path.startswith((FACTORY_KIND_OF_WORK_PATH + "/", FACTORY_DEFAULT_PICKS_PATH + "/"))
             or path in {STOP_NOW_PATH, STOP_ALL_NOW_PATH, STOP_READY_PATH, STOP_OBSERVATION_PATH, SIDELOAD_PATH}

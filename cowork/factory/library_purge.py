@@ -616,7 +616,7 @@ def return_set_aside_files_in_transaction(*, session: Session, db_uri: str, page
     if marker is None:
         return
     try:
-        location = _location(session=session, db_uri=db_uri, page=page)
+        location = _location(session=session, page=page)
     except PageLocationError:
         location = None
     stored = (
@@ -733,7 +733,7 @@ def _mark_the_move(*, session: Session, db_uri: str, page_id: str, now: datetime
     if not _due(page=page, now=now) or page.set_aside_root is not None or page.file_origin != "cowork":
         return None
     try:
-        location = _location(session=session, db_uri=db_uri, page=page)
+        location = _location(session=session, page=page)
     except PageLocationError:
         return None
     if not location.folder.picked:
@@ -801,7 +801,7 @@ def _purge_page(
     listed = page.file_origin == "folder"
     unlisted = listed
     try:
-        location = _location(session=session, db_uri=db_uri, page=page)
+        location = _location(session=session, page=page)
     except PageLocationError:
         location = None
     marker = _marker(page)

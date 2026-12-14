@@ -72,7 +72,14 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
 from cowork.factory.session_rows import agents_row_name
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
-from cowork.factory.watched_files import _check_parts, is_link, named_folder, read_named_file
+from cowork.factory.watched_files import (
+    NamedFileSnapshot,
+    _check_parts,
+    is_link,
+    named_folder,
+    read_named_file,
+    read_named_file_snapshot,
+)
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
@@ -335,10 +342,33 @@ def _own_folder(*, folder: Path) -> LibraryFolder:
     return LibraryFolder(base=folder.parent, names=(folder.name,), fixed=1, host_root=True)
 
 
+def _stored_path(*, page: LibraryPageRow) -> str:
+    """The page's stored path, relative to its project's Library folder.
+
+    A resume card's file name is fixed when the card is made, from its kind,
+    its creation day, its original title's slug and its own page id, so a
+    display rename never moves it. That name is made again from the page's
+    identity before any file of the card is opened or watched, in the store's
+    Library folder and in a project's own alike, and a stored path it doesn't
+    make raises ``PageLocationError``."""
+    if page.kind != "resume":
+        return page.path
+    try:
+        page_id = f"pg_{UUID(hex=page.page_id.removeprefix('pg_')).hex}"
+    except (ValueError, AttributeError) as error:
+        raise PageLocationError("a resume card's page id that names no page") from error
+    day = page.created_at.date()
+    slug = page.path.removeprefix(f"resume/{day}-").removesuffix(f"-{page_id}.md")
+    path = initial_path(kind="resume", title=slug, day=day, page_id=page_id)
+    if page_id != page.page_id or path != page.path:
+        raise PageLocationError("a resume card's stored path that its identity doesn't make")
+    return path
+
+
 def _store_page_location(*, store: Path, page: LibraryPageRow) -> PageLocation:
     """A page's file in the store's Library folder: exactly ``<kind>/<name>``
     in its project's folder there."""
-    parts = PurePosixPath(page.path).parts
+    parts = PurePosixPath(_stored_path(page=page)).parts
     if (len(parts) != 2 or parts[0] != page.kind or page.kind not in PAGE_KINDS
             or not all(is_child_name(name) for name in (page.project_id, *parts))):
         raise PageLocationError("invalid stored Library file path")
@@ -399,12 +429,13 @@ class LibraryRoots(NamedTuple):
         """Where the page's file lives. In a project with its own Library
         folder, the page's path there, at any depth (``folder_page_location``);
         in any other project, ``<kind>/<name>`` in its folder in the store's
-        Library folder. A stored path the folder can't hold raises
+        Library folder. A stored path the folder can't hold, and a resume
+        card's path that its identity doesn't make (``_stored_path``), raise
         ``PageLocationError``."""
         own = self._own(project_id=page.project_id)
         if own is None:
             return _store_page_location(store=self.store, page=page)
-        return folder_page_location(folder=own, path=page.path)
+        return folder_page_location(folder=own, path=_stored_path(page=page))
 
     def kind_folders(self, *, project_id: str) -> list["WatchedFolder"]:
         """Each kind folder of a project that keeps its pages in the store's
@@ -425,9 +456,10 @@ def library_roots(*, session: Session, db_uri: str) -> LibraryRoots:
     )
 
 
-def _location(*, session: Session, db_uri: str, page: LibraryPageRow) -> PageLocation:
-    """Where one page's file lives, read in the caller's transaction."""
-    return library_roots(session=session, db_uri=db_uri).location(page=page)
+def _location(*, session: Session, page: LibraryPageRow) -> PageLocation:
+    """Where one page's file lives, read in the caller's transaction, for the
+    store that supplied its rows: the store ``session`` is bound to."""
+    return library_roots(session=session, db_uri=str(session.get_bind().url)).location(page=page)
 
 
 def _placed_pages(
@@ -563,11 +595,15 @@ _NoFileBody = Literal["missing", "link", "too_large"]
 _FileRead = bytes | _NoFileBody
 
 
-def _read_page_file(*, location: PageLocation) -> _FileRead:
-    read = read_named_file(
+def _page_snapshot(*, location: PageLocation) -> NamedFileSnapshot:
+    return read_named_file_snapshot(
         base=location.folder.base, parts=(*location.folder.names, location.name), limit=LIBRARY_MAX_BODY_BYTES,
         host_root=location.folder.host_root,
     )
+
+
+def _read_page_file(*, location: PageLocation) -> _FileRead:
+    read = _page_snapshot(location=location).body
     return "missing" if read == "not_regular" else read
 
 
@@ -705,7 +741,8 @@ def _log_not_text(*, page_id: str) -> None:
     )
 
 
-def _capture_outside_edit(*, session: Session, location: PageLocation, page: LibraryPageRow, at: datetime) -> OutsideCheck:
+def _capture_outside_edit(*, session: Session, location: PageLocation, page: LibraryPageRow, at: datetime,
+                          snapshot: NamedFileSnapshot | None = None) -> OutsideCheck:
     """Keep the page's file as an ``external`` version when it holds a body
     Cowork didn't write there. The project's one working session, when one
     works, is the suspected writer the version names. The edit kept at
@@ -719,9 +756,9 @@ def _capture_outside_edit(*, session: Session, location: PageLocation, page: Lib
     edit. A file that isn't valid UTF-8 is never kept, and answers
     ``not_text``. A file that can't be read raises ``OSError``.
     """
-    read = _read_page_file(location=location)
+    read = snapshot.body if snapshot is not None else _read_page_file(location=location)
     if not isinstance(read, bytes):
-        return read
+        return "missing" if read == "not_regular" else read
     if _written_by_cowork(session=session, page=page, body=read):
         return "unchanged"
     if not _is_text(body=read):
@@ -749,14 +786,14 @@ def page_file_path(*, session: Session, page: LibraryPageRow) -> Path:
     writes: its project's own Library folder at the page's path when it has
     one (``LibraryRoots.location``). A stored path no Library folder holds
     raises ``PageLocationError``."""
-    return _location(session=session, db_uri=str(session.get_bind().url), page=page).path()
+    return _location(session=session, page=page).path()
 
 
 def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
     """The SHA-256 of what ``page``'s file holds now, read as the outside
     change check reads it; None when there is no file it would keep, or the
     file can't be read."""
-    location = _location(session=session, db_uri=str(session.get_bind().url), page=page)
+    location = _location(session=session, page=page)
     try:
         read = _read_page_file(location=location)
     except OSError:
@@ -793,7 +830,7 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
         return None
     from cowork.factory.library_watcher import refresh_watch_targets
 
-    location = _location(session=session, db_uri=db_uri, page=page)
+    location = _location(session=session, page=page)
     outside = _capture_outside_edit(session=session, location=location, page=page, at=at)
     if outside in ("missing", "unchanged"):
         _publish_file(
@@ -970,7 +1007,7 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> Outsid
         if page is None or page.trashed_at is not None:
             return "missing"
         still_pending = page.pending_version is not None
-        location = _location(session=session, db_uri=db_uri, page=page)
+        location = _location(session=session, page=page)
         head_sha256 = _head_sha256(session=session, page=page)
     read = _read_page_file(location=location)
     if read == "too_large":
@@ -998,7 +1035,7 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> Outsid
         outcome = (
             "missing" if page is None or page.trashed_at is not None
             else _capture_outside_edit(
-                session=session, location=_location(session=session, db_uri=db_uri, page=page), page=page,
+                session=session, location=_location(session=session, page=page), page=page,
                 at=datetime.now(UTC),
             )
         )
@@ -1009,7 +1046,7 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> Outsid
     return outcome
 
 
-def _keep_outside_edit_before_save(*, session: Session, db_uri: str, page: LibraryPageRow, at: datetime) -> None:
+def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at: datetime) -> NamedFileSnapshot:
     """Before a save replaces the page's file, keep whatever an editor or a
     command wrote there as its own version, under the same lock and stamped no
     later than the save. A pending write needs no publish first: the publish
@@ -1017,11 +1054,12 @@ def _keep_outside_edit_before_save(*, session: Session, db_uri: str, page: Libra
     folder holds has no file this save can read, so it refuses as an
     unreadable file does."""
     try:
-        location = _location(session=session, db_uri=db_uri, page=page)
+        location = _location(session=session, page=page)
     except PageLocationError as error:
         raise LibraryError("page_file_unreadable") from error
     try:
-        outside = _capture_outside_edit(session=session, location=location, page=page, at=at)
+        snapshot = _page_snapshot(location=location)
+        outside = _capture_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
     except OSError as error:
         # A file this save can't read may hold someone's words, so it isn't replaced.
         raise LibraryError("page_file_unreadable") from error
@@ -1032,9 +1070,10 @@ def _keep_outside_edit_before_save(*, session: Session, db_uri: str, page: Libra
     if outside == "not_text":
         # Bytes that aren't text can't be kept as a version, so a save doesn't replace them.
         raise LibraryError("page_file_not_text")
+    return snapshot
 
 
-def save_start_draft(*, session: Session, db_uri: str, page_id: str, owner: str, project_id: str,
+def save_start_draft(*, session: Session, page_id: str, owner: str, project_id: str,
                      work_item_id: str, session_id: str, draft: str) -> None:
     """Append the submitted draft to the current description in the sign-off's transaction."""
     page = session.get(LibraryPageRow, page_id)
@@ -1043,14 +1082,14 @@ def save_start_draft(*, session: Session, db_uri: str, page_id: str, owner: str,
     ):
         raise LibraryError("not_found")
     now = datetime.now(UTC)
-    _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=now)
+    _keep_outside_edit_before_save(session=session, page=page, at=now)
     description = _markdown(body=_head_body(session=session, page=page))
     body = _body_bytes(markdown=description + "\n\n## Start work draft\n\n" + draft)
     _save_version(session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
                   base_version=page.head_version, at=now, summary="Start work draft")
 
 
-def answer_page_question_in_transaction(*, session: Session, db_uri: str, ask: AskRow, settle: Callable[[], None]) -> None:
+def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle: Callable[[], None]) -> None:
     """Write the user's Inbox answer under its item, in the answer's own write.
 
     The broker kept any edit in the page's file in its own write first
@@ -1068,7 +1107,7 @@ def answer_page_question_in_transaction(*, session: Session, db_uri: str, ask: A
     page = session.get(LibraryPageRow, ask.page_id)
     if page is None or page.trashed_at is not None or (page.owner_user_id, page.project_id) != (ask.user_id, ask.project_id):
         raise LibraryError("ask_closed")
-    _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=datetime.now(UTC))
+    _keep_outside_edit_before_save(session=session, page=page, at=datetime.now(UTC))
     markdown = _markdown(body=_head_body(session=session, page=page))
     item = next((item for item in read_needs_your_word(markdown) if item.key == ask.item_key), None)
     if ask.state != "open" or item is None or item.answered:
@@ -1181,7 +1220,7 @@ def write_page(
                 raise LibraryError("base_version_required", head_version=page.head_version)
             if not 1 <= base_version <= page.head_version:
                 raise LibraryError("invalid_argument")
-            _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+            _keep_outside_edit_before_save(session=session, page=page, at=at)
             if base_version < page.head_version:
                 concurrent_with = page.head_version
                 concurrent_actor = _head_actor(session=session, page=page).kind
@@ -1250,7 +1289,7 @@ def write_resume_card(
                 kind="resume", at=at, writer_session_id=session_id, writer_flow_agent=flow_agent,
             )
         else:
-            _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+            _keep_outside_edit_before_save(session=session, page=page, at=at)
             base_version = page.head_version
         saved = _save_version(
             session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
@@ -1620,7 +1659,7 @@ def list_page_versions(*, db_uri: str, owner_user_id: str, page_id: str) -> list
 
 
 def _save_as_user(
-    *, session: Session, db_uri: str, owner_user_id: str, page: LibraryPageRow, body: bytes, base_version: int,
+    *, session: Session, owner_user_id: str, page: LibraryPageRow, body: bytes, base_version: int,
     restored_from: int | None = None, summary: str | None = None, save_id: str | None = None,
 ) -> PageWriteResult:
     """Save ``body`` as the owner's page's new head with the actor ``user``,
@@ -1637,7 +1676,7 @@ def _save_as_user(
     if not 1 <= base_version <= page.head_version:
         raise LibraryError("invalid_argument")
     at = datetime.now(UTC)
-    _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
     concurrent_with = page.head_version if base_version < page.head_version else None
     # A save from the editor writes back an Inbox answer that came after its
     # base, as a writer's save does. A restore puts back the version's body
@@ -1682,9 +1721,7 @@ def _unreplaceable(*, info: os.stat_result) -> bool:
     return bool(flags or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)
 
 
-def _refuse_a_file_the_save_cannot_write(
-    *, session: Session, db_uri: str, page: LibraryPageRow, size: int,
-) -> None:
+def _refuse_a_file_the_save_cannot_write(*, session: Session, page: LibraryPageRow, size: int) -> None:
     """Refuse a save or a restore from the window before it adds a version
     when its publish couldn't write the page's file, which it places as the
     publish does (``LibraryRoots.location``), in the project's own Library
@@ -1720,7 +1757,7 @@ def _refuse_a_file_the_save_cannot_write(
     says.
     """
     try:
-        location = _location(session=session, db_uri=db_uri, page=page)
+        location = _location(session=session, page=page)
     except PageLocationError as error:
         # No Library folder holds the page's stored path, so no file there is
         # one the publish could write, as ``_keep_outside_edit_before_save`` refuses.
@@ -1741,7 +1778,7 @@ def _refuse_a_file_the_save_cannot_write(
         raise LibraryError("page_file_link")
     if info is not None and not stat.S_ISREG(info.st_mode):
         raise LibraryError("page_file_unreadable")
-    store = _database_file(db_uri=db_uri).parent
+    store = _database_file(db_uri=str(session.get_bind().url)).parent
     picked = location.folder.picked_folder()
     folder = path.parent
     while folder != picked and folder != folder.parent and not os.path.isdir(folder):
@@ -1846,9 +1883,9 @@ def save_page_version(
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         result = _earlier_save(session=session, page=page, save_id=save_id, body=body)
         if result is None:
-            _refuse_a_file_the_save_cannot_write(session=session, db_uri=db_uri, page=page, size=len(body))
+            _refuse_a_file_the_save_cannot_write(session=session, page=page, size=len(body))
             result = _save_as_user(
-                session=session, db_uri=db_uri, owner_user_id=owner_user_id, page=page, body=body,
+                session=session, owner_user_id=owner_user_id, page=page, body=body,
                 base_version=base_version, summary=summary, save_id=save_id,
             )
     # A state change tells an open Library list, reader and Versions panel to
@@ -1889,9 +1926,9 @@ def restore_page_version(
             raise LibraryError("not_found")
         result = _earlier_save(session=session, page=page, save_id=restore_id, body=body)
         if result is None:
-            _refuse_a_file_the_save_cannot_write(session=session, db_uri=db_uri, page=page, size=len(body))
+            _refuse_a_file_the_save_cannot_write(session=session, page=page, size=len(body))
             result = _save_as_user(
-                session=session, db_uri=db_uri, owner_user_id=owner_user_id, page=page, body=body,
+                session=session, owner_user_id=owner_user_id, page=page, body=body,
                 base_version=base_version, restored_from=version, save_id=restore_id,
             )
     # No session wrote this version, so no event names it. A state change tells
@@ -1993,7 +2030,7 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         try:
-            location = _location(session=session, db_uri=db_uri, page=page)
+            location = _location(session=session, page=page)
         except PageLocationError as error:
             raise LibraryError("page_file_unwritable") from error
         try:
@@ -2313,7 +2350,9 @@ def copy_pages_into_folder_in_transaction(
         _keep_store_file_edit(session=session, store=store, page=page, at=at)
     copies = []
     for page in pages:
-        copy = _page_copy(session=session, location=folder_page_location(folder=folder, path=page.path), page=page)
+        copy = _page_copy(
+            session=session, location=folder_page_location(folder=folder, path=_stored_path(page=page)), page=page,
+        )
         if copy.target == "taken":
             raise LibraryError("library_folder_file_exists", path=page.path)
         copies.append(copy)

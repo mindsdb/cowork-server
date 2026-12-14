@@ -1002,7 +1002,7 @@ def test_the_start_gives_back_without_removing_the_file_of_a_page_whose_projects
 
 
 def _downgrade_here(*, db_uri: str) -> tuple[str, ...]:
-    """Downgrade the factory lineage to ``ca86e8fbff19`` in this process, as the alembic command line does, and
+    """Downgrade the factory lineage to ``a6e9c78b1510`` in this process, as the alembic command line does, and
     return the heads it reaches."""
     from alembic import command
 
@@ -1014,7 +1014,7 @@ def _downgrade_here(*, db_uri: str) -> tuple[str, ...]:
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, "ca86e8fbff19")
+            command.downgrade(config, "a6e9c78b1510")
             return lineage.factory_heads(connection=connection)
     finally:
         engine.dispose()
@@ -1066,7 +1066,7 @@ def test_the_downgrade_gives_back_a_file_a_purge_left_aside_before_any_start_of_
         assert (left[file.name], left[beside[0]]) == (landed, words)
     else:
         assert left == {file.name: words}
-    assert heads == ("ca86e8fbff19",)
+    assert heads == ("a6e9c78b1510",)
     columns = [row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_pages)")]
     assert not {"set_aside_root", "set_aside_path"} & set(columns)
 
@@ -1247,9 +1247,9 @@ def test_the_walk_enters_no_link_and_no_folder_the_librarys_own_walk_leaves_out(
         file.parent.rename(holder)
 
     if next_run == "downgrade":
-        down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
     else:
         library.recover_pending_pages(db_uri=db_uri)
         assert _marker(db_uri=db_uri, page_id=page_id) is None
@@ -1281,7 +1281,7 @@ def test_the_start_and_the_downgrade_give_the_file_back_in_the_first_folder_dept
         library.recover_pending_pages(db_uri=db_uri)
         assert _marker(db_uri=db_uri, page_id=page_id) is None
     else:
-        down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
 
     assert _left_in(first) == {file.name: words}
@@ -1321,7 +1321,7 @@ def test_a_walk_leaves_out_a_folder_it_cant_read_unless_the_folder_is_on_the_mar
         with caplog.at_level(logging.WARNING):
             library.recover_pending_pages(db_uri=db_uri)
             purged = library_purge.purge_trash(db_uri=db_uri, now=_past_retention())
-        refused = None if where == "off-its-path" else _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        refused = None if where == "off-its-path" else _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
     finally:
         locked.chmod(0o755)
 
@@ -1375,7 +1375,7 @@ def test_the_start_and_the_downgrade_leave_out_a_folder_off_the_markers_path_tha
     holder.chmod(mode)
     try:
         if next_run == "downgrade":
-            down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+            down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
         else:
             library.recover_pending_pages(db_uri=db_uri)
             marker = _marker(db_uri=db_uri, page_id=page_id)
@@ -1385,7 +1385,7 @@ def test_the_start_and_the_downgrade_leave_out_a_folder_off_the_markers_path_tha
 
     if next_run == "downgrade":
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
     else:
         assert marker is None
         assert purged == 1
@@ -1468,7 +1468,7 @@ def test_a_folder_the_sidecar_may_not_read_beside_the_page_never_keeps_a_marked_
         _mark_with_nothing_aside(home=factory_home, page_id=page_id, monkeypatch=monkeypatch, trigger=trigger)
         caplog.clear()
         if next_run == "downgrade":
-            down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+            down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
         else:
             with caplog.at_level(logging.WARNING):
                 purged = []
@@ -1480,7 +1480,7 @@ def test_a_folder_the_sidecar_may_not_read_beside_the_page_never_keeps_a_marked_
 
     if next_run == "downgrade":
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
         assert file.exists() == (trigger != "crash-after-the-unlink")
     else:
         assert purged == [1, 0]
@@ -1699,7 +1699,7 @@ def test_a_file_of_the_same_size_that_took_the_pages_name_never_reads_as_the_hid
     elif next_run == "purge":
         assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
     else:
-        assert _downgrade_here(db_uri=db_uri) == ("ca86e8fbff19",)
+        assert _downgrade_here(db_uri=db_uri) == ("a6e9c78b1510",)
 
     left = _left_in(file.parent)
     [kept] = set(left) - {file.name}
@@ -1745,7 +1745,7 @@ def test_a_volume_that_reports_one_inode_number_for_every_file_never_reads_anoth
     with monkeypatch.context() as patch:
         if next_run == "downgrade":
             patch.setattr(os.path, "samestat", lambda first, second: first.st_dev == second.st_dev)
-            assert _downgrade_here(db_uri=db_uri) == ("ca86e8fbff19",)
+            assert _downgrade_here(db_uri=db_uri) == ("a6e9c78b1510",)
         else:
             patch.setattr(library_purge, "dir_lstat", lambda folder, name: _OneInodeNumber(lstat(folder, name)))
             if next_run == "start":
@@ -1911,7 +1911,7 @@ def test_a_crash_between_a_put_backs_link_or_copy_and_its_unlink_leaves_one_visi
     elif next_run == "purge":
         assert library_purge.purge_trash(db_uri=db_uri, now=_past_retention()) == 1
     else:
-        down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
 
     left = _files_in(file.parent)
@@ -1957,7 +1957,7 @@ def test_a_crash_between_a_put_backs_copy_and_its_unlink_leaves_one_visible_name
     if next_run == "start":
         library.recover_pending_pages(db_uri=db_uri)
     else:
-        down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
 
     assert _files_in(file.parent) == {file.name: words}
@@ -2269,7 +2269,7 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
     else:
         file.parent.chmod(0o555)
     try:
-        refused = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        refused = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
     finally:
         if why == "folder-away":
             away.rename(own)
@@ -2284,7 +2284,7 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
     }[why]
     command = (
         f"DATABASE_URI={shlex.quote(db_uri)} uv run alembic -c cowork/factory/alembic.ini -x set_aside=leave "
-        "downgrade ca86e8fbff19"
+        "downgrade a6e9c78b1510"
     )
     assert refused.returncode != 0
     assert (
@@ -2296,10 +2296,10 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=own, aside=aside)
     assert _left_in(file.parent) == {aside: words}
 
-    again = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+    again = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
 
     assert again.returncode == 0, again.stdout + again.stderr
-    assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+    assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
     assert _left_in(file.parent) == {file.name: words}
 
 
@@ -2318,11 +2318,11 @@ def test_the_downgrade_with_the_override_prints_each_file_it_leaves_and_goes_on(
     away = own.with_name("Team notes (drive away)")
     own.rename(away)
 
-    left = _factory_alembic("-x", "set_aside=leave", "downgrade", "ca86e8fbff19", db_uri=db_uri)
+    left = _factory_alembic("-x", "set_aside=leave", "downgrade", "a6e9c78b1510", db_uri=db_uri)
 
     assert left.returncode == 0, left.stdout + left.stderr
     assert str(file.parent / aside) in left.stderr and str(file) in left.stderr
-    assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+    assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
     columns = [row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_pages)")]
     assert not {"set_aside_root", "set_aside_path"} & set(columns)
     assert _left_in(away / file.parent.name) == {aside: words}
@@ -2382,10 +2382,10 @@ def test_a_marker_in_a_library_folder_at_a_volumes_root_settles_past_its_trashes
     caplog.clear()
 
     if next_run == "downgrade":
-        down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
 
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
         assert _left_in(file.parent) == {file.name: b"# source\n"}
         return
     with caplog.at_level(logging.WARNING):
@@ -2429,11 +2429,11 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
     away = beta_notes.with_name("Beta notes (drive away)")
     beta_notes.rename(away)
 
-    refused = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+    refused = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
 
     command = (
         f"DATABASE_URI={shlex.quote(db_uri)} uv run alembic -c cowork/factory/alembic.ini -x set_aside=leave "
-        "downgrade ca86e8fbff19"
+        "downgrade a6e9c78b1510"
     )
     assert refused.returncode != 0
     assert (
@@ -2449,10 +2449,10 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
     away.rename(beta_notes)
 
     if then == "downgrade-again":
-        again = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+        again = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
 
         assert again.returncode == 0, again.stdout + again.stderr
-        assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+        assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
     else:
         with caplog.at_level(logging.WARNING):
             library.recover_pending_pages(db_uri=db_uri)
@@ -2477,10 +2477,10 @@ def test_the_downgrade_gives_back_the_file_of_a_page_whose_project_was_deleted(
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
     _delete_project(db_uri=db_uri, project_id=project)
 
-    down = _factory_alembic("downgrade", "ca86e8fbff19", db_uri=db_uri)
+    down = _factory_alembic("downgrade", "a6e9c78b1510", db_uri=db_uri)
 
     assert down.returncode == 0, down.stdout + down.stderr
-    assert _factory_head(home=factory_home) == [("ca86e8fbff19",)]
+    assert _factory_head(home=factory_home) == [("a6e9c78b1510",)]
     assert _left_in(file.parent) == {file.name: words}
 
 

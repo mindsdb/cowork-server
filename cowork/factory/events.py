@@ -516,6 +516,17 @@ class MailSentData(EventData):
     to_session_id: str
 
 
+MailWakeReason = Literal["stopped", "loop_stopped", "permission_class", "no_wait"]
+
+
+def mail_blocked_source_id(mail_id: str, reason: MailWakeReason) -> str:
+    return f"mail-blocked:{mail_id}:{reason}"
+
+
+class MailWakeBlockedData(MailSentData):
+    reason: MailWakeReason
+
+
 class MailReadData(EventData):
     mail_id: str
 
@@ -745,6 +756,18 @@ class Stopped(_Envelope):
     data: StoppedData
 
 
+class ResumedData(EventData):
+    launch_seq: int = Field(gt=0)
+    turn_seq: int = Field(gt=0)
+    turn_index: int = Field(ge=0)
+
+
+class Resumed(_Envelope):
+    kind: Literal["resumed"] = "resumed"
+    source: Literal["window"] = "window"
+    data: ResumedData
+
+
 class TurnStarted(_Envelope):
     kind: Literal["turn.started"] = "turn.started"
     data: TurnStartedData
@@ -890,6 +913,24 @@ class MailSent(_Envelope):
     data: MailSentData
 
 
+class MailWakeBlocked(_Envelope):
+    kind: Literal["mail.wake_blocked"] = "mail.wake_blocked"
+    data: MailWakeBlockedData
+
+
+class MailWakeObservedData(EventData):
+    turn_index: int = Field(ge=0)
+
+
+class MailWakeObserved(_Envelope):
+    """Claude's own Stop feedback supplies a native prompt ID for a sidecar-opened turn."""
+
+    kind: Literal["mail.wake_observed"] = "mail.wake_observed"
+    source: Literal["hook"] = "hook"
+    prompt_id: str
+    data: MailWakeObservedData
+
+
 class MailRead(_Envelope):
     kind: Literal["mail.read"] = "mail.read"
     data: MailReadData
@@ -982,6 +1023,7 @@ FactoryEvent = Annotated[
     | StopRequested
     | StopUpdated
     | Stopped
+    | Resumed
     | TurnStarted
     | TurnEnded
     | ModelRequestObserved
@@ -1011,6 +1053,8 @@ FactoryEvent = Annotated[
     | TraySendChanged
     | MailSent
     | MailRead
+    | MailWakeBlocked
+    | MailWakeObserved
     | MemoryProposed
     | MemoryDecision
     | ResumeCardWritten

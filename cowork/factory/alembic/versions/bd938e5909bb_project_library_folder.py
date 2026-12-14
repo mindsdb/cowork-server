@@ -20,7 +20,7 @@ from alembic import context, op
 from alembic.util import CommandError
 
 revision = "bd938e5909bb"
-down_revision = "ca86e8fbff19"
+down_revision = "a6e9c78b1510"
 branch_labels = None
 depends_on = None
 

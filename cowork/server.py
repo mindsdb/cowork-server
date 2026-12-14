@@ -945,7 +945,7 @@ async def lifespan(app: FastAPI):
             # the code this process loaded.
             await asyncio.to_thread(read_checkout_revision)
         draft_listener = await start_draft_listener()
-        hook_listener = await start_hook_listener(app)
+        hook_listener = await start_hook_listener(app, factory_store=factory_store)
 
         from cowork.factory.price_refresh import refresh_prices_daily
 
@@ -985,6 +985,8 @@ async def lifespan(app: FastAPI):
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
         await stop_hook_listener(hook_listener)
+        if (receiver := getattr(app.state, "hook_receiver", None)) is not None:
+            await receiver.stop_feedback()
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes
