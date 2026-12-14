@@ -244,6 +244,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_subagent_rollups",
     "factory_subagent_ids",
     "factory_mindshub_reads",
+    "factory_claude_usage_periods",
     "factory_send_records",
 )
 
@@ -740,10 +741,14 @@ def _only_the_seed_left(
     if row is None or row.reseeded_launch_seq != launch_seq or record_version != 1:
         return False
     checks = [select(FactoryEventRow.seq).where(agent_events)]
-    checks += [
-        sa.select(sa.literal(1)).select_from(rows.table).where(rows.where)
-        for rows in doomed if rows.table.name not in _SEEDED_TABLES
-    ]
+    for rows in doomed:
+        where = rows.where
+        if rows.table.name == "factory_mindshub_reads":
+            # A reseeded mark is empty. A new Claude proxy visit records its billing identity there.
+            where = sa.and_(where, rows.table.c.claude_proxy_origin.is_not(None))
+        elif rows.table.name in _SEEDED_TABLES:
+            continue
+        checks.append(sa.select(sa.literal(1)).select_from(rows.table).where(where))
     return not any(session.execute(check.limit(1)).first() is not None for check in checks)
 
 

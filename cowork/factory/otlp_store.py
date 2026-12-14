@@ -2,9 +2,9 @@
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
-from itertools import batched
+from itertools import batched, groupby
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
@@ -12,7 +12,9 @@ from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.factory.claude_proxy_usage import observed_models
 from cowork.factory.events import SessionLaunchingData
+from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.measurement_queue import next_due
 from cowork.factory.measurement_timing import SETTLE_DELAY
 from cowork.factory.models import (
@@ -31,7 +33,7 @@ _INACTIVE = {"done", "failed", "interrupted", "stopped"}
 
 
 def _turn(session: Session, session_id: str, launch_seq: int, observation: Observation,
-          closing: tuple[int, datetime] | None) -> MeasurementClock | None:
+          closing: tuple[int, datetime] | None, through_seq: int) -> MeasurementClock | None:
     # A turn number alone persists across launches. Its opener proves which launch owns it.
     clocks = select(MeasurementClock).join(
         FactoryEventRow,
@@ -40,7 +42,7 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
             MeasurementClock.turn_index == col(FactoryEventRow.data)["turn_index"].as_integer(),
         ),
     ).where(
-        MeasurementClock.session_id == session_id, FactoryEventRow.seq > launch_seq,
+        MeasurementClock.session_id == session_id, col(FactoryEventRow.seq).between(launch_seq + 1, through_seq),
         FactoryEventRow.harness == "claude_code",
     )
     if observation.prompt_id is not None:
@@ -56,7 +58,7 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
     receipt = aliased(FactoryEventRow)
     mail_opener = sa.and_(FactoryEventRow.source == "sidecar", col(FactoryEventRow.data)["opened_by"].as_string() == "mail")
     known_mail_prompt = sa.exists(select(receipt.seq).where(
-        receipt.session_id == session_id, receipt.seq > launch_seq, receipt.kind == "mail.wake_observed",
+        receipt.session_id == session_id, receipt.seq.between(launch_seq + 1, through_seq), receipt.kind == "mail.wake_observed",
         receipt.source == "hook", col(receipt.prompt_id).is_not(None),
         col(receipt.data)["turn_index"].as_integer() == MeasurementClock.turn_index,
     ).correlate(MeasurementClock))
@@ -77,16 +79,16 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
 
 
 def _write_if_matched(session: Session, capability: CapabilityRecord, observation: Observation, now: datetime,
-                      closing: tuple[int, datetime] | None = None) -> bool:
+                      closing: tuple[int, datetime] | None = None, through_seq: int = SQLITE_MAX) -> bool:
     from cowork.factory.otlp_measurements import write_observation
 
     assert capability.scope is not None and capability.scope.launch_seq is not None
-    turn = _turn(session, capability.session_id, capability.scope.launch_seq, observation, closing)
+    turn = _turn(session, capability.session_id, capability.scope.launch_seq, observation, closing, through_seq)
     if turn is None:
         return False
     write_observation(
         session=session, capability=capability, observation=observation, now=now,
-        turn_index=turn.turn_index, harness_session_id=turn.harness_session_id,
+        turn_index=turn.turn_index, harness_session_id=turn.harness_session_id, through_seq=through_seq,
     )
     return True
 
@@ -98,6 +100,20 @@ def _pending_values(session_id: str, launch_seq: int, observation: Observation) 
         "session_id": session_id, "launch_seq": launch_seq, "digest": hashlib.sha256(encoded).hexdigest(),
         "at": observation.at, "prompt_id": observation.prompt_id, "observation": safe,
     }
+
+
+def _snapshot_proxy_models(*, session: Session, db_uri: str, session_id: str, staged: list[dict]) -> None:
+    requests = [item["observation"] for item in staged if item["observation"]["kind"] == "api_request"]
+    if not requests:
+        return
+    # Only the upstream request_id matches the proxy. The client id still identifies a replay.
+    response_ids = [report["attributes"].get("request_id") for report in requests]
+    evidence = observed_models(session=session, db_uri=db_uri, session_id=session_id, request_ids=set(response_ids))
+    for report, response_id in zip(requests, response_ids, strict=True):
+        served, requested, miss = evidence[response_id]
+        # The digest was computed from the export alone. A duplicate cannot replace
+        # evidence admitted before cache eviction or restart.
+        report.update(served_model=served, proxy_requested_model=requested, proxy_miss=miss)
 
 
 def last_received_managed_settings(
@@ -163,7 +179,9 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
     # the write lock. Project and hash outside it; defer the costly turn lookups and
     # journal/rollup writes to bounded transactions that other tabs can interleave.
     staged = []
-    if len(reports) > BATCH_SIZE:
+    # Hosted reports stage even when small: the first receipt keeps its proxy evidence
+    # if Claude re-exports a batch while it is still waiting for a turn.
+    if len(reports) > BATCH_SIZE or scope.launch_mode == "mindshub":
         staged = [_pending_values(capability.session_id, scope.launch_seq, obs) for obs in reports]
     if not reports and not settings:
         return
@@ -202,6 +220,8 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
             reconcile_managed_hook_settings(session=session, launch=launch, changed=changed, received_at=now)
         table = PendingClaudeObservation.__table__
         if staged:
+            if scope.launch_mode == "mindshub":
+                _snapshot_proxy_models(session=session, db_uri=scope.db_uri, session_id=capability.session_id, staged=staged)
             statement = insert(table).values(replay_at=now, expires_at=expires_at)
             session.execute(statement.on_conflict_do_update(
                 index_elements=[table.c.session_id, table.c.launch_seq, table.c.digest],
@@ -279,11 +299,6 @@ def _identify_pending_requests(session: Session, row: FactoryEventRow) -> None:
 
 def reconcile_turn(*, session: Session, row: FactoryEventRow) -> None:
     """Revisit just the reports this newly journaled boundary could identify."""
-    if row.kind == "session.launching" and row.source == "launcher":
-        session.execute(sa.delete(PendingClaudeObservation).where(
-            PendingClaudeObservation.session_id == row.session_id, PendingClaudeObservation.launch_seq < row.seq,
-        ))
-        return
     terminal = row.kind in {"failed", "interrupted", "stopped", "session.ended"}
     if terminal:
         state = session.scalar(select(col(FactorySessionRow.projection)["state"].as_string()).where(
@@ -294,7 +309,14 @@ def reconcile_turn(*, session: Session, row: FactoryEventRow) -> None:
                 PendingClaudeObservation.session_id == row.session_id,
                 col(PendingClaudeObservation.expires_at).is_(None),
             ).values(expires_at=row.received_at + SETTLE_DELAY))
-    if row.kind in {"failed", "interrupted", "session.ended"}:
+    if row.kind == "session.launching" and row.source == "launcher":
+        criterion = PendingClaudeObservation.launch_seq < row.seq
+        # First launches and tabs with no backlog need only the original observation key.
+        if session.scalar(select(PendingClaudeObservation.launch_seq).where(
+            PendingClaudeObservation.session_id == row.session_id, criterion,
+        ).limit(1)) is None:
+            return
+    elif row.kind in {"failed", "interrupted", "session.ended"}:
         # These terminal events close clocks without carrying a turn index.
         criterion = sa.true()
     elif row.kind == "subagent.started" and row.source == "hook":
@@ -337,13 +359,24 @@ def _replay(session: Session, session_id: str, criterion: sa.ColumnElement[bool]
 
 def _drain(session: Session, session_id: str, pending: Sequence[PendingClaudeObservation], *, now: datetime,
            closing: tuple[int, datetime] | None = None) -> None:
-    latest = last_launch_state_in_transaction(session=session, session_id=session_id)
-    if latest is None:
+    ordered = sorted(pending, key=lambda item: item.launch_seq)
+    for launch_seq, items in groupby(ordered, key=lambda item: item.launch_seq):
+        launch = session.get(FactoryEventRow, launch_seq)
+        next_launch = session.scalar(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
+            FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
+        ).order_by(FactoryEventRow.seq).limit(1))
+        _drain_launch(session, session_id, items, launch=launch, now=now, closing=closing, next_launch=next_launch)
+
+
+def _drain_launch(session: Session, session_id: str, pending: Iterable[PendingClaudeObservation], *,
+                  launch: FactoryEventRow | None, now: datetime, closing: tuple[int, datetime] | None = None,
+                  next_launch: int | None = None) -> None:
+    if launch is None or launch.session_id != session_id or launch.kind != "session.launching" or launch.source != "launcher":
         # The launch was removed before recovery; these receipts cannot be attributed.
         for item in pending:
             session.delete(item)
         return
-    launch = latest[0]
     data = SessionLaunchingData.model_validate(launch.data)
     scope = SessionScope(
         db_uri=str(session.get_bind().engine.url), user_id=launch.user_id, project_id=launch.project_id,
@@ -352,11 +385,13 @@ def _drain(session: Session, session_id: str, pending: Sequence[PendingClaudeObs
     )
     # These facts were admitted under this launch's capability. No token is persisted or minted.
     capability = CapabilityRecord(purpose="telemetry", session_id=session_id, scope=scope)
+    through_seq = next_launch - 1 if next_launch is not None else SQLITE_MAX
     for item in pending:
-        matched = item.launch_seq == launch.seq and _write_if_matched(
+        matched = _write_if_matched(
             session, capability, Observation.model_validate(item.observation), item.replay_at or now, closing,
+            through_seq=through_seq,
         )
-        if matched or item.launch_seq != launch.seq or (item.expires_at is not None and item.expires_at <= now):
+        if matched or next_launch is not None or (item.expires_at is not None and item.expires_at <= now):
             session.delete(item)
         else:
             item.replay_at = None
