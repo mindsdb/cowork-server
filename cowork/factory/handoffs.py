@@ -533,8 +533,8 @@ def _notify_handoff(
     *, session: Session, item: WorkItem, launch_name: str, kind: Literal["next", "final", "sign_off"],
     next_agent: FlowAgent | None,
 ) -> None:
-    """Tell the project's newest coordinator session, in the caller's write, that the agent ``launch_name`` handed
-    off its step on ``item``. The notice names only the agent's launch name, the work item's ids, the step's label
+    """Tell the project's coordinator (``notify_coordinator_in_transaction``), in the caller's write, that the agent
+    ``launch_name`` handed off its step on ``item``. The notice names only the agent's launch name, the work item's ids, the step's label
     and its stop: the next agent's label, ``final`` or ``sign-off``. It never carries the agent's summary or the
     work item's title."""
     assert item.flow_step is not None

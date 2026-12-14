@@ -10,8 +10,8 @@ import stat
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, date, datetime
-from pathlib import Path, PurePosixPath
 from functools import partial
+from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 
@@ -988,7 +988,10 @@ def _write_project_page(
     edit. ``log`` takes ``markdown``
     as one new entry, which goes on top of the head's entries with the day it
     was saved in the sidecar's time zone (``_with_log_entry``); its
-    ``base_version`` is never needed, and one it gets changes nothing.
+    ``base_version`` is never needed, and one it gets changes nothing. An
+    entry runs to ``LOG_ENTRY_MAX_CHARS``, and one that would push the Log past
+    ``LIBRARY_MAX_BODY_BYTES`` refuses with ``page_file_too_large``, since the
+    Log only grows and the user moves older entries out of it.
     """
     entry = markdown.strip() if kind == "log" else None
     with write_transaction(db_uri=db_uri) as session:
