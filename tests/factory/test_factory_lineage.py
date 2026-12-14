@@ -54,6 +54,9 @@ def _app_head() -> str:
 LIBRARY_FOLDER_ROLLBACK = "bd938e5909bb@a6e9c78b1510"
 #: The head that rollback leaves: the base's own, the start mode's join, which the preceding sidecar starts on.
 LIBRARY_FOLDER_ROLLBACK_HEAD = "f17cfa212d09"
+#: The head FACTORY.md's rollback of the hosted tabs' start mode leaves: the coordinator hand-offs' join, the head of
+#: the sidecar before the start mode.
+START_MODE_ROLLBACK_HEAD = "186f95842523"
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -982,9 +985,12 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
 
 
 def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades_again(factory_home):
-    """Rolling back the hosted tab's start mode revision drops ``factory_hosted_tabs.start_permission_mode`` and
-    nothing else, and the next upgrade adds it again, empty, so a writer that passed no flag and is in plan mode
-    then goes on in ``default`` after Approve plan."""
+    """Rolling back the hosted tab's start mode revision as FACTORY.md says drops
+    ``factory_hosted_tabs.start_permission_mode`` and nothing else, and the next upgrade adds it again, empty, so a
+    writer that passed no flag and is in plan mode then goes on in ``default`` after Approve plan. A project's own
+    Library folder goes first (``LIBRARY_FOLDER_ROLLBACK``), since its joins build on the start mode's join: without
+    it, the two steps leave the join ``4a0ea1b10325`` as the head, which the sidecar before the start mode refuses.
+    With it, they leave that sidecar's own head, ``START_MODE_ROLLBACK_HEAD``."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1005,14 +1011,15 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             head_columns = tab_columns(connection)
-            every_column = all_columns(connection)
             assert "start_permission_mode" in head_columns
+            command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
+            every_column = all_columns(connection)
             # The start mode revision is a sibling under the joins: a downgrade to it drops only the joins above it,
             # and then one step down its own branch drops it alone. One step from the head is an "Ambiguous walk".
             command.downgrade(config, "07f2d2869f47")
             assert "07f2d2869f47" in lineage.factory_heads(connection=connection)
             command.downgrade(config, "07f2d2869f47@-1")
-            assert lineage.factory_heads(connection=connection) == _heads_without(revision="07f2d2869f47")
+            assert lineage.factory_heads(connection=connection) == (START_MODE_ROLLBACK_HEAD,)
             assert all_columns(connection) == every_column - {("factory_hosted_tabs", "start_permission_mode")}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
