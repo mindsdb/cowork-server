@@ -38,7 +38,7 @@ from cowork.factory.ask_answers import ReachesPeopleAnswer, WindowAnswer, prepar
 from cowork.factory.ask_broker import HOLD_LOST, AskHold, HoldLost, finish_in_transaction, get_ask_broker
 from cowork.factory.ask_records import Ask, DraftPr, Grant, draft_pr_of
 from cowork.factory.branch_worktrees import branch_leases
-from cowork.factory.claude_permission_grants import PermissionDecision, PermissionRequestOutput
+from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectGitHubScope, ProjectRepository
 from cowork.factory.contract import COWORK_MCP_SERVER, DRAFT_PR_TOOL, EngineWithdrawal
 from cowork.factory.launch_frame import launch_part_label
@@ -164,12 +164,12 @@ def ask_summary(*, draft: DraftPr) -> str:
     return f"Push {draft.head} and open a draft PR on {draft.repo} into {draft.base}?"
 
 
-def hook_decision(*, answer: ReachesPeopleAnswer) -> PermissionRequestOutput:
+def hook_decision(*, answer: ReachesPeopleAnswer) -> HookAnswer:
     """The PermissionRequest hook's answer for a draft PR ask: Allow once lets the call reach the tool, which then
     reads the same answer, and Deny names ``ask_denied`` to the agent."""
     if answer.decision == "allow_once":
-        return PermissionRequestOutput(decision=PermissionDecision(behavior="allow"))
-    return PermissionRequestOutput(decision=PermissionDecision(behavior="deny", message="ask_denied"))
+        return HookAnswer.of(PermissionDecision(behavior="allow"))
+    return HookAnswer.of(PermissionDecision(behavior="deny", message="ask_denied"))
 
 
 def _decision(*, value: str | None) -> DraftPrDecision | None:

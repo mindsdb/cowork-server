@@ -12,12 +12,16 @@ from cowork.factory.launch_frame import agent_frame, launch_part_label
 from cowork.factory.launch_memory import engine_memory_instructions
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.models import AskRow
-from cowork.factory.work_items import get_work_item
+from cowork.factory.work_item_contracts import WorkItemPatch
+from cowork.factory.work_items import get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_launch_go import OWNER, Store, plant_memory, store  # noqa: F401
 
 
 def launched_build(store: Store) -> str:
+    # Build runs only once a work item has its kind, and the kind's flow names Review after it.
+    patch_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id,
+                    patch=WorkItemPatch(work_kind="feature"))
     session_id = str(uuid4())
     append_event(db_uri=store.db_uri, event=SessionLaunching(
         user_id=OWNER, project_id=store.project_id, session_id=session_id, work_item_id=store.work_item_id,

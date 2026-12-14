@@ -11,8 +11,8 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionChanges, PermissionWait
-from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, PermissionChanges
+from cowork.factory.claude_hook_mapping import HookObservation, hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
 from cowork.factory.mail_wake import (
@@ -340,7 +340,7 @@ def store_hook(hook: ReceivedHook) -> bool:
 
 def store_hook_with_permissions(
     hook: ReceivedHook, *, permissions: ClaudePermissions | None = None,
-) -> tuple[bool, PermissionWait | None]:
+) -> tuple[bool, HookWait | None]:
     """Commit the observation, its receipt and its asks together, then wake live waiters."""
     scope = hook.capability.scope
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
@@ -381,7 +381,12 @@ def _store_in_transaction(
     scope = hook.capability.scope
     session_id = hook.capability.session_id
     latest = last_launch_state_in_transaction(session=db, session_id=session_id)
-    if latest is None or latest[0].seq != scope.launch_seq:
+    if latest is None:
+        return False, False
+    launch = latest[0]
+    if (launch.seq, launch.user_id, launch.project_id, launch.work_item_id, launch.harness) != (
+        scope.launch_seq, scope.user_id, scope.project_id, scope.work_item_id, scope.harness,
+    ):
         return False, False
     state = _receipt(db, hook, scope.launch_seq)
     tab = db.get(FactoryHostedTab, session_id)
@@ -463,24 +468,28 @@ def _store_in_transaction(
         if matched is not None:
             turn_index = matched
         current = not stale_turn
-    if (current and tab is not None and payload.agent_id is None and payload.permission_mode is not None
-            and tab.permission_mode != payload.permission_mode):
-        from cowork.factory.mail_wake import notify_mail_permission_change
+    if current and tab is not None and payload.agent_id is None and payload.permission_mode is not None:
+        # Claude Code 2.1.337's SessionStart carries no mode, so the first hook that reports one says how it started,
+        # also when the tab already holds that mode.
+        tab.start_permission_mode = tab.start_permission_mode or payload.permission_mode
+        if tab.permission_mode != payload.permission_mode:
+            from cowork.factory.mail_wake import notify_mail_permission_change
 
-        tab.permission_mode = payload.permission_mode
-        notify_mail_permission_change(db, session_id=session_id)
+            tab.permission_mode = payload.permission_mode
+            notify_mail_permission_change(db, session_id=session_id)
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
+    observations: list[HookObservation]
     if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):
         pending = db.get(FactoryPromptSubmission, (scope.launch_seq, "next"))
         if pending is not None:
             db.delete(pending)
-        observations = _lifecycle(hook, state, tab)
+        observations = [HookObservation(event) for event in _lifecycle(hook, state, tab)]
     elif agents_turn:
         observations = []
     elif (wake_line is not None and feedback_tab(db, hook) is not None
           and (feedback := _mail_feedback(db=db, hook=hook, line=wake_line)) is not None):
-        observations = [feedback]
+        observations = [HookObservation(feedback)]
     else:
         opened_by = "user"
         if isinstance(payload, hook_inputs.UserPromptSubmit):
@@ -500,7 +509,8 @@ def _store_in_transaction(
                 opened_by = "wrap_up"
             state.turn_index += 1
             turn_index = state.turn_index
-        event = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
+        mapped = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
+        event = None if mapped is None else mapped.event
         if event is not None and _answered_hook(hook=hook):
             event = event.model_copy(update={"at": answered})
         if isinstance(event, events.TurnEnded) and _ended_by_agent_list(
@@ -537,7 +547,8 @@ def _store_in_transaction(
                 "after_process_exit": not active, "after_conversation_end": stale_conversation, "after_turn_end": stale_turn,
             })
             event = event.model_copy(update={"data": data})
-        observations = [event] if event is not None else []
+        # The changes above leave the fields the mapping cut as they were.
+        observations = [] if mapped is None or event is None else [HookObservation(event, mapped.cut_fields)]
     # An Esc that rejected a dialog closes its ask before the Interrupt ends
     # the turn, so the writer reads idle after it, not working.
     settled_first = current and isinstance(payload, hook_inputs.Interrupt)
@@ -548,7 +559,7 @@ def _store_in_transaction(
     observations = observe_tray_turns(session=db, observations=observations, relayed_at=hook.answered_at())
     stored = False
     for observation in observations:
-        if append_in_transaction(session=db, event=observation).stored:
+        if append_in_transaction(session=db, event=observation.event, cut_fields=observation.cut_fields).stored:
             stored = True
     accepted = current and (stored or not observations)
     if permissions is not None and not settled_first:

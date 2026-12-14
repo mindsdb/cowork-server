@@ -93,7 +93,7 @@ def test_only_unambiguous_literal_commands_can_be_remembered(command):
 def test_remember_translates_only_the_exact_confirmed_rule_for_this_session():
     grant = permission_grant(_request("Bash", {"command": "pnpm test"}))
     answer = PermissionAnswer(decision="allow_rule", rule="Bash(pnpm test)")
-    assert hook_decision(grant, answer).response() == {
+    assert hook_decision(grant, answer).body() == {
         "hookSpecificOutput": {
             "hookEventName": "PermissionRequest", "decision": {
                 "behavior": "allow", "updatedPermissions": [{
@@ -111,6 +111,6 @@ def test_remember_translates_only_the_exact_confirmed_rule_for_this_session():
 @pytest.mark.parametrize(("choice", "behavior"), [("allow_once", "allow"), ("deny", "deny")])
 def test_once_and_deny_return_no_permission_changes(choice, behavior):
     grant = permission_grant(_request("Bash", {"command": "pnpm test"}))
-    assert hook_decision(grant, PermissionAnswer(decision=choice)).response() == {
+    assert hook_decision(grant, PermissionAnswer(decision=choice)).body() == {
         "hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": behavior}},
     }

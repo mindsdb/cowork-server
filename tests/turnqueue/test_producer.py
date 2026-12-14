@@ -2287,6 +2287,26 @@ async def test_worker_cannot_change_an_acknowledged_mount_policy(monkeypatch):
     assert items[1][1]["code"] == "permission_unavailable"
 
 
+@pytest.mark.parametrize(("mount", "passed"), [("ro", "ro"), ("rw", "rw"), (None, None), ("other", None)])
+async def test_the_acknowledgement_passes_on_the_artifacts_mount(monkeypatch, mount, passed):
+    authorized = {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+    if mount is not None:
+        authorized["artifacts_mount"] = mount
+    fake = FakeRedis([
+        ("scratchpad:reply:conv-1", _reply("progress", authorized)),
+        ("scratchpad:reply:conv-1", _reply("turn_completed", {})),
+    ], workspace_mode=None)
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    items = await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"
+    ), include_policy=True)
+    expected = {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+    if passed is not None:
+        expected["artifacts_mount"] = passed
+    assert items[0] == ("progress", expected)
+
+
 async def test_artifact_authority_outage_stops_before_queue_side_effects(monkeypatch):
     from unittest.mock import Mock
 
@@ -3620,6 +3640,31 @@ async def test_host_tools_reach_the_job_only_for_a_persistent_workspace(monkeypa
                                             host_tools=host_tools))
     params = json.loads(fake.added[0][1]["payload"])["params"]
     assert params.get("host_tools") == (host_tools if expected else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writable,expected", [
+    (["new-mine", "old-mine"], ["new-mine", "old-mine"]),
+    ([], []),
+    (None, []),
+])
+async def test_writable_artifacts_always_reach_the_job(monkeypatch, writable, expected):
+    """scratchpad-controller decides whether to use the list; an absent list
+    would leave every artifact read-only, so the field is always sent."""
+    params = await _enqueued_params(monkeypatch, None, writable_artifacts=writable)
+
+    assert params["writable_artifacts"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_a_writable_workspace_gets_no_writable_artifacts(monkeypatch):
+    monkeypatch.setattr(prod, "require_product_permission", AsyncMock())
+    monkeypatch.setattr(prod.product_permissions, "has_product_permission", AsyncMock(return_value=False))
+
+    params = await _enqueued_params(monkeypatch, None, writable_artifacts=["mine-1"])
+
+    assert params["workspace_mode"] == "ephemeral"
+    assert params["writable_artifacts"] == []
 
 
 @pytest.mark.parametrize("enabled, expected", [(True, True), (False, False), (None, True)])

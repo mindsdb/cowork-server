@@ -82,20 +82,24 @@ import os
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from operator import attrgetter
 from pathlib import Path
-from typing import Literal, NamedTuple, get_args
+from typing import Literal, NamedTuple, Protocol, get_args
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import ColumnElement, and_, or_, true
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
+from cowork.factory.claude_hook_mapping import HookObservation
+from cowork.factory.contract import TRAY_QUEUED_CHECK_SECONDS, TRAY_SUBMIT_CHECK_SECONDS
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.events import (
     FactoryEvent,
+    MailSent,
     PromptSpan,
+    Stopped,
     ToolUsed,
     TraySendChanged,
     TraySendChangedData,
@@ -103,6 +107,7 @@ from cowork.factory.events import (
     TurnEndedData,
     TurnStarted,
 )
+from cowork.factory.mail import USER_RECIPIENT
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import (
     FactoryEventRow,
@@ -115,6 +120,7 @@ from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
     TRAY_REOPENABLE_KEPT,
     TRAY_REOPENABLE_REASONS,
+    TrayAttentionReason,
     TrayReason,
     TrayTakeBackEvidence,
 )
@@ -135,12 +141,15 @@ from cowork.factory.tray_turns import (
     launch_events,
     launch_of,
     placed_after,
+    placed_before,
     stored_prompt_digest,
 )
 
 logger = logging.getLogger(__name__)
 
-#: The states a send moves to ``read`` from.
+#: The states a send moves to ``read`` from, beside a ``needs_attention``
+#: send that no prompt held in time (``typed_not_sent``): its message may
+#: still wait in the writer's input, and the user may submit it late.
 UNREAD_STATES = ("sending", "typed", "next_step", "returned")
 #: The states a send is answered from.
 READ_STATES = ("read", "answered")
@@ -158,9 +167,32 @@ DRAWN_EVIDENCE: frozenset[TrayTakeBackEvidence] = frozenset({"restored", "stoppe
 #: desktop main keeps reporting on after the sidecar closes them, so a later
 #: prompt that holds their message is the one those reports name.
 _ENTERED_RETURNS: frozenset[TrayReason] = frozenset({"taken_back", "taken_back_by_user", "stopped_by_hook"})
+#: How long a typed send waits for the prompt that holds its message
+#: (``TRAY_SUBMIT_CHECK_SECONDS``), and a queued send waits in desktop main's
+#: queue (``TRAY_QUEUED_CHECK_SECONDS``), before it reads Needs attention.
+SUBMIT_CHECK = timedelta(seconds=TRAY_SUBMIT_CHECK_SECONDS)
+QUEUED_CHECK = timedelta(seconds=TRAY_QUEUED_CHECK_SECONDS)
 #: The Claude Code tools whose step writes the file its input's ``file_path`` names.
 EditTool = Literal["Edit", "Write", "MultiEdit"]
 EDIT_TOOLS: tuple[EditTool, ...] = get_args(EditTool)
+
+
+class CheckedSend(Protocol):
+    """A tray send or a text send's record (``send_records``): the fields
+    its timed checks and its move to ``needs_attention`` read and write."""
+
+    state: str
+    reason: str | None
+    updated_at: datetime
+    check_due_at: datetime | None
+
+
+class WriterSend(Protocol):
+    """A tray send or a text send's record: the writer it went to."""
+
+    owner_user_id: str
+    project_id: str
+    session_id: str
 
 
 class _EditInput(BaseModel):
@@ -210,6 +242,45 @@ def send_changed(
             note_count=send.note_count,
         ),
     )
+
+
+def _late(*, send: LibraryTraySendRow) -> bool:
+    """Whether ``send`` is a ``needs_attention`` send no prompt held in time,
+    which a prompt that holds its whole message still reads: the user
+    submitted the waiting message late."""
+    return send.state == "needs_attention" and send.reason == "typed_not_sent"
+
+
+def attend(*, send: CheckedSend, reason: TrayAttentionReason, at: datetime) -> None:
+    """Move ``send`` to ``needs_attention`` for ``reason`` at ``at``. A tray
+    send's notes stay out of the tray, and a record keeps its text; only the
+    user's Retry types either again (``tray.retry_send``,
+    ``send_records.write_send_record``). Its reading turn and delivery stay
+    for the record."""
+    send.state = "needs_attention"
+    send.reason = reason
+    send.updated_at = at
+    send.check_due_at = None
+
+
+def submit_check(*, send: CheckedSend, since: datetime) -> None:
+    """Set a typed send's check, due ``TRAY_SUBMIT_CHECK_SECONDS`` after
+    ``since``: Cowork's Enter, the latest ``written`` report, or the end of
+    the writer's turn the send was typed under (``tray_checks``)."""
+    send.check_due_at = since + SUBMIT_CHECK
+
+
+def queue_check(*, send: CheckedSend, now: datetime) -> None:
+    """Set or keep a ``queued`` send's check after its move to ``queued`` or
+    a change of its reason at ``now``. A send that waits on the user's
+    dialog (``needs_you``) gets none, and a send whose check already runs
+    keeps it, so the check counts from the later of its queuing (or the end
+    of its ``needs_you`` wait) and the writer's last turn end, which each turn
+    end moves on (``read_drained_sends``)."""
+    if send.state != "queued" or send.reason == "needs_you":
+        send.check_due_at = None
+    elif send.check_due_at is None:
+        send.check_due_at = now + QUEUED_CHECK
 
 
 @contextmanager
@@ -350,7 +421,7 @@ def _read(
     *, session: Session, started: TurnStarted, relayed_at: datetime | None,
 ) -> tuple[TurnStarted, list[FactoryEvent]]:
     """Read and label the sends the prompt ``started`` holds, and label the
-    text send it carries as typed (``send_records.typed_record_labels``).
+    text send it carries as typed and read it (``send_records.typed_record_labels``).
     ``relayed_at`` is when the sidecar answers the prompt's hook, its
     receipt by default."""
     prompt = started.data.prompt
@@ -371,7 +442,7 @@ def _read(
         labels.extend(prompt_spans(
             prompt=prompt, parts=parts, spans=[TraySpanLabel.model_validate(span) for span in send.spans],
         ))
-        if send.state not in (*UNREAD_STATES, "resolved") or not holds_whole_message(
+        if not (send.state in (*UNREAD_STATES, "resolved") or _late(send=send)) or not holds_whole_message(
             prompt=prompt, send_id=send.send_id, parts=parts,
         ):
             continue
@@ -423,6 +494,7 @@ def _read(
             queue = _prompt_queue(session=session, started=started, at=at)
         before = (send.state, send.reason)
         send.reason = None
+        send.check_due_at = None
         send.reading_turn_index = started.data.turn_index
         send.reading_prompt_id = started.prompt_id
         if queue.queued and queue.drained_at is None:
@@ -448,7 +520,10 @@ def _read(
     # send_records imports tray, which imports this module.
     from cowork.factory.send_records import typed_record_labels
 
-    labels.extend(typed_record_labels(session=session, started=started, at=at))
+    typed = typed_record_labels(session=session, started=started, at=at)
+    labels.extend(typed.spans)
+    if typed.changed is not None:
+        changes.append(typed.changed)
     if not labels:
         return started, changes
     # The send's labels name what Cowork typed: the user's notes and the
@@ -482,7 +557,7 @@ def _replied_turns(*, session: Session, ended: TurnEnded) -> frozenset[int]:
     return turns.replied_at(place=place) | turns.list_closed(prompt_id=ended.prompt_id)
 
 
-def _stop_reply(*, data: object) -> str | None:
+def stop_reply(*, data: object) -> str | None:
     """The reply a turn end's ``data``, as the stream stores it, carries
     when the turn stopped with one."""
     try:
@@ -496,7 +571,7 @@ def _stop_reply(*, data: object) -> str | None:
 
 def _reply(*, ended: TurnEnded) -> str | None:
     """The reply ``ended`` carries, as the stream stores it, when the turn stopped with one."""
-    return None if ended.data.reason != "stop" else _stop_reply(data=bounded_data(event=ended))
+    return None if ended.data.reason != "stop" else stop_reply(data=bounded_data(event=ended))
 
 
 def _stored_reply(*, session: Session, end: Place) -> tuple[str, datetime] | None:
@@ -505,7 +580,7 @@ def _stored_reply(*, session: Session, end: Place) -> tuple[str, datetime] | Non
     row = session.get(FactoryEventRow, end.seq)
     if row is None or row.kind != "turn.ended":
         return None
-    reply = _stop_reply(data=row.data)
+    reply = stop_reply(data=row.data)
     return None if reply is None else (reply, row.at)
 
 
@@ -560,6 +635,13 @@ def return_send(*, send: LibraryTraySendRow, reason: TrayReason, at: datetime) -
     send.state = "returned"
     send.reason = reason
     send.updated_at = at
+    clear_typing(send=send)
+
+
+def clear_typing(*, send: LibraryTraySendRow) -> None:
+    """Drop what Cowork's typing of ``send`` left: its Enter, its reading
+    turn and read time, its reply and answer, the hooks row desktop main
+    reported after the Enter, and its check (``return_send``)."""
     send.entered_at = None
     send.read_at = None
     send.reading_turn_index = None
@@ -569,6 +651,7 @@ def return_send(*, send: LibraryTraySendRow, reason: TrayReason, at: datetime) -
     send.answered_version = None
     send.hooks_running_at = None
     send.hooks_done_at = None
+    send.check_due_at = None
 
 
 def return_taken_back(
@@ -636,6 +719,21 @@ def close_carried_returns(*, session: Session, send: LibraryTraySendRow) -> None
     )))
 
 
+#: The ``needs_attention`` reasons of a send whose reading turn a stop
+#: ended that the user's own Esc or Ctrl+C may have made: desktop main's
+#: report of the key and Claude Code's Interrupt land in either order, and
+#: Cowork's Stop lands before the Interrupt of its key, so the key may yet
+#: say the stop put the prompt back in the input.
+_STOPPED_READS: frozenset[TrayAttentionReason] = frozenset({"writer_stopped", "writer_interrupted"})
+
+
+def working(*, send: LibraryTraySendRow) -> bool:
+    """Whether the user's take-back may still return ``send`` as a ``read``
+    one: it is ``read``, or a stop moved it to ``needs_attention``
+    (``_STOPPED_READS``)."""
+    return send.state == "read" or (send.state == "needs_attention" and send.reason in _STOPPED_READS)
+
+
 def _return_restored(*, session: Session, ended: TurnEnded) -> list[TraySendChanged]:
     """Return each read send whose reading turn ``ended``, which isn't stored
     yet, ends with the user's own Esc or Ctrl+C and puts its prompt back in
@@ -648,8 +746,8 @@ def _return_restored(*, session: Session, ended: TurnEnded) -> list[TraySendChan
         return []
     assert ended.session_id is not None
     sends = [
-        send for send in _recipient_sends(session=session, event=ended, states=("read",))
-        if send.taken_back_at is not None and send.reading_turn_index is not None
+        send for send in _recipient_sends(session=session, event=ended, states=("read", "needs_attention"))
+        if working(send=send) and send.taken_back_at is not None and send.reading_turn_index is not None
     ]
     launch = launch_of(session=session, session_id=ended.session_id, seq=UNSTORED_SEQ) if sends else None
     if launch is None:
@@ -680,33 +778,35 @@ def _return_restored(*, session: Session, ended: TurnEnded) -> list[TraySendChan
 
 
 def observe_tray_turns(
-    *, session: Session, observations: Sequence[FactoryEvent], relayed_at: datetime | None = None,
-) -> list[FactoryEvent]:
+    *, session: Session, observations: Sequence[HookObservation], relayed_at: datetime | None = None,
+) -> list[HookObservation]:
     """The hook's observations, a prompt the stream will cut with its whole
     digest and a prompt that carries a send's id labeled with the send's
     spans, then the change event of each send the observations read,
     answered or returned, and the restored end of a prompt a take-back key
     put back in the input before its hook landed (``_read``). ``relayed_at``
-    is when the sidecar answers the hook, which ends a prompt's relay."""
-    if not any(isinstance(observation, (TurnStarted, TurnEnded)) for observation in observations):
+    is when the sidecar answers the hook, which ends a prompt's relay. Each
+    observation keeps its cut fields, and the events this adds have none."""
+    if not any(isinstance(observation.event, (TurnStarted, TurnEnded)) for observation in observations):
         return list(observations)
-    observed: list[FactoryEvent] = []
+    observed: list[HookObservation] = []
     changes: list[FactoryEvent] = []
     joined = False
     with _join(session=session, join="turn"):
         for observation in observations:
-            if isinstance(observation, TurnStarted):
-                observation, read = _read(
-                    session=session, started=_with_whole_prompt_digest(started=observation), relayed_at=relayed_at,
+            event = observation.event
+            if isinstance(event, TurnStarted):
+                event, read = _read(
+                    session=session, started=_with_whole_prompt_digest(started=event), relayed_at=relayed_at,
                 )
                 changes.extend(read)
-            elif isinstance(observation, TurnEnded):
-                changes.extend(_answer(session=session, ended=observation))
-                changes.extend(_return_restored(session=session, ended=observation))
-            observed.append(observation)
+            elif isinstance(event, TurnEnded):
+                changes.extend(_answer(session=session, ended=event))
+                changes.extend(_return_restored(session=session, ended=event))
+            observed.append(observation._replace(event=event))
         session.flush()
         joined = True
-    return [*observed, *changes] if joined else list(observations)
+    return [*observed, *(HookObservation(change) for change in changes)] if joined else list(observations)
 
 
 def _reading_prompt(*, session: Session, send: LibraryTraySendRow) -> FactoryEventRow | None:
@@ -839,8 +939,25 @@ def _edit_tool_version(
 def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
     """At a turn end of the recipient's, stored as ``row``, read each
     ``next_step`` send whose whole message a queued prompt holds, once that
-    prompt's queue drained, at the time it drained (``_read_drained``). Runs
-    in the transaction that stores ``end``, after it is stored."""
+    prompt's queue drained, at the time it drained (``_read_drained``), then
+    settle each ``read`` send whose reading turn the end ended
+    (``_settle_ended_reads``) and move the writer's sends' checks on
+    (``_move_checks``), and then do the same for the writer's text send
+    records (``send_records.settle_records_at_turn_end``). Runs in the
+    transaction that stores ``end``, after it is stored."""
+    _read_drained_at_end(session=session, end=end)
+    with _join(session=session, join="turn_end"):
+        _move_checks(session=session, end=end, at=row.at)
+        for change in _settle_ended_reads(session=session, end=end, row=row):
+            append_in_transaction(session=session, event=change)
+    # send_records imports tray, which imports this module.
+    from cowork.factory.send_records import settle_records_at_turn_end
+
+    with _join(session=session, join="send_record_turn_end"):
+        settle_records_at_turn_end(session=session, end=end, row=row)
+
+
+def _read_drained_at_end(*, session: Session, end: FactoryEvent) -> None:
     with _join(session=session, join="drain"):
         pending = session.exec(select(LibraryTraySendRow).where(
             LibraryTraySendRow.session_id == end.session_id, LibraryTraySendRow.owner_user_id == end.user_id,
@@ -855,6 +972,151 @@ def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEvent
             changes.extend(_read_drained(session=session, send=send, reading=reading, drained=reading.drained_at))
         for change in changes:
             append_in_transaction(session=session, event=change)
+
+
+#: What a turn end does to a ``read`` send whose reading turn it ends:
+#: ``stop`` answers it or leaves it unanswered (``_settle_ended_reads``), and
+#: every other value moves it to ``needs_attention`` with that reason.
+EndOutcome = Literal["stop"] | TrayAttentionReason
+
+#: The outcome of each reason a writer's own ``turn.ended`` gives.
+_TURN_END_OUTCOMES: dict[str, EndOutcome] = {
+    "stop": "stop", "interrupt": "writer_interrupted", "interrupted": "writer_interrupted", "failed": "turn_error",
+    "unknown": "turn_error",
+}
+
+
+def end_outcome(*, end: FactoryEvent) -> EndOutcome | None:
+    """What ``end`` does to the ``read`` sends whose reading turn it ends.
+    Only the writer's own hooks and Cowork's Stop settle a send: the agent
+    list's end may come before the Stop whose reply answers it
+    (``LaunchTurns.list_closed``), and the sidecar's own ends close a turn
+    a take-back put back or no hook confirmed."""
+    if isinstance(end, Stopped):
+        return "writer_stopped"
+    if end.source != "hook":
+        return None
+    if isinstance(end, TurnEnded):
+        return _TURN_END_OUTCOMES[end.data.reason]
+    return {"failed": "writer_failed", "limit.reached": "writer_limited"}.get(end.kind)
+
+
+def _settle_ended_reads(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> list[TraySendChanged]:
+    """Settle each ``read`` send whose reading turn ``end``, stored as
+    ``row``, ended in the writer's newest launch. The joins that answer a
+    send and return one the user took back ran first, so a send still
+    ``read`` here has no answer. A Stop answers it when the writer sent the
+    user a message in the turn (``mailed_user``) and leaves it
+    ``finished_unanswered`` otherwise; every other end moves it to
+    ``needs_attention`` (``end_outcome``)."""
+    outcome = end_outcome(end=end)
+    if outcome is None or end.session_id is None:
+        return []
+    sends = [send for send in _recipient_sends(session=session, event=end, states=("read",))
+             if send.reading_turn_index is not None]
+    launch = launch_of(session=session, session_id=end.session_id, seq=UNSTORED_SEQ) if sends else None
+    if launch is None:
+        return []
+    place = Place(at=row.at, seq=row.seq)
+    turns = LaunchTurns(session=session, launch=launch)
+    ending = turns.ended_at(place=place)
+    if isinstance(end, TurnEnded):
+        ending |= turns.list_closed(prompt_id=end.prompt_id)
+    changes = []
+    for send in sends:
+        if send.reading_turn_index not in ending:
+            continue
+        if outcome != "stop":
+            attend(send=send, reason=outcome, at=row.at)
+        else:
+            assert isinstance(end, TurnEnded)
+            if end.data.user_stop:
+                continue
+            reading = reading_prompt(session=session, send=send)
+            mailed = None if reading is None else mailed_user(
+                session=session, send=send, after=reading.drain or reading.place, until=place,
+            )
+            if mailed is not None:
+                _answer_with_mail(send=send, at=mailed)
+            else:
+                send.state = "finished_unanswered"
+                send.reason = None
+                send.updated_at = row.at
+        session.add(send)
+        changes.append(send_changed(session=session, send=send, source="sidecar"))
+    return changes
+
+
+def _move_checks(*, session: Session, end: FactoryEvent, at: datetime) -> None:
+    """At the writer's turn end at ``at``: a ``next_step`` send no prompt
+    holds, typed before the end under the turn it ended, gets its submit
+    check, due ``TRAY_SUBMIT_CHECK_SECONDS`` after the end; and the check
+    of each ``queued`` send that has one counts from the end when that is
+    later than its queuing (``queue_check``)."""
+    sends = _writer_sends(
+        session=session, session_id=end.session_id, user_id=end.user_id, project_id=end.project_id,
+        matching=or_(
+            and_(LibraryTraySendRow.state == "next_step", col(LibraryTraySendRow.reading_turn_index).is_(None),
+                 col(LibraryTraySendRow.check_due_at).is_(None), col(LibraryTraySendRow.entered_at) <= at),
+            and_(LibraryTraySendRow.state == "queued", col(LibraryTraySendRow.check_due_at).is_not(None)),
+        ),
+    )
+    for send in sends:
+        if send.state == "next_step":
+            submit_check(send=send, since=at)
+        else:
+            assert send.check_due_at is not None
+            send.check_due_at = max(send.check_due_at, at + QUEUED_CHECK)
+        session.add(send)
+
+
+def mailed_user(*, session: Session, send: WriterSend, after: Place, until: Place | None) -> datetime | None:
+    """When the send's recipient last sent the user a message
+    (``mail.sent`` to ``mail.USER_RECIPIENT``) after ``after`` and by
+    ``until``, or since ``after`` with no ``until``; None when it sent none."""
+    data = col(FactoryEventRow.data)
+    return session.exec(select(FactoryEventRow.at).where(
+        FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
+        FactoryEventRow.project_id == send.project_id, FactoryEventRow.kind == "mail.sent",
+        data["to_session_id"].as_string() == USER_RECIPIENT, placed_after(place=after),
+        true() if until is None else placed_before(place=until),
+    ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def _answer_with_mail(*, send: LibraryTraySendRow, at: datetime) -> None:
+    """Answer ``send`` with the recipient's message to the user at ``at``."""
+    send.state = "answered"
+    send.reason = None
+    send.updated_at = at
+    send.answered_at = send.answered_at or at
+
+
+def answer_sends_with_mail(*, session: Session, mail: MailSent, row: FactoryEventRow) -> None:
+    """Mark each read send of the sender's answered when it sent the user a
+    message, stored as ``row``, while the send's reading turn is open in
+    its newest launch, as a save of the page in the reading turn answers it
+    (``answer_sends_with_version``). A turn end looks back for such a
+    message too (``_settle_ended_reads``, ``_read_drained``). The message
+    answers the sender's coordinator-panel records the same way
+    (``send_records.answer_records_with_mail``). Runs in the transaction
+    that stores ``mail``, after it is stored."""
+    if mail.data.to_session_id != USER_RECIPIENT or mail.session_id is None:
+        return
+    with _join(session=session, join="mail"):
+        sends = [send for send in _recipient_sends(session=session, event=mail, states=("read",))
+                 if send.reading_turn_index is not None]
+        turns = _writer_turns(session=session, session_id=mail.session_id) if sends else None
+        for send in sends:
+            assert send.reading_turn_index is not None
+            if turns is not None and turns.is_open(turn_index=send.reading_turn_index):
+                _answer_with_mail(send=send, at=row.at)
+                session.add(send)
+                append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+    # send_records imports tray, which imports this module.
+    from cowork.factory.send_records import answer_records_with_mail
+
+    with _join(session=session, join="send_record_mail"):
+        answer_records_with_mail(session=session, mail=mail, row=row)
 
 
 def _read_drained(
@@ -883,6 +1145,13 @@ def _read_drained(
     if replied is not None:
         reply, at = replied
         changes.extend(_answer_with_reply(session=session, sends=[send], reply=reply, at=at))
+    if send.state == "read":
+        until = None if reading.ended_at is None else Place(at=reading.ended_at, seq=UNSTORED_SEQ)
+        mailed = mailed_user(session=session, send=send, after=reading.drain or reading.place, until=until)
+        if mailed is not None:
+            _answer_with_mail(send=send, at=mailed)
+            session.add(send)
+            changes.append(send_changed(session=session, send=send, source="sidecar"))
     return changes
 
 
@@ -893,42 +1162,51 @@ def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: Factor
     hadn't drained when the launch ended, since Claude Code's queue went
     with its process. A ``next_step`` send whose prompt drained in that
     launch, which a failed drain join left behind, is read at that drain
-    instead, the launch a newer one replaced included. Runs in the
-    transaction that stores ``end`` as ``row``, after it is stored."""
+    instead, the launch a newer one replaced included. A ``read`` send no
+    turn end settled moves to ``needs_attention``: ``writer_interrupted`` at
+    the writer's ``interrupted``, as at a quit of Cowork's while its turn
+    ran, and ``writer_ended`` at the launch's end, as after a kill of the
+    writer's process, which stores the launcher's ``failed`` and then this
+    end, or at a newer launch. A text send's record the writer read moves
+    the same way (``send_records.attend_records_at_launch_end``). Runs in
+    the transaction that stores ``end`` as ``row``, after it is stored."""
     assert end.session_id is not None
     _return_undrainable(
         session=session, session_id=end.session_id, user_id=end.user_id, project_id=end.project_id,
-        before=row.seq, at=row.at,
+        before=row.seq, at=row.at, attention="writer_interrupted" if end.kind == "interrupted" else "writer_ended",
     )
 
 
 def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
     """At a quit of Cowork that stores no end of the writer's launch, as
-    when the writer is idle, return the writer's queued and sending sends
-    with ``restarted`` (``return_unwritten_sends_at_quit``), and the sends no
-    prompt can read anymore, as ``return_undrainable_sends`` does: Claude
-    Code's input and queue go with its process."""
+    when the writer is idle, settle the writer's queued and sending sends
+    (``return_unwritten_sends_at_quit``), return the sends no prompt can
+    read anymore, as ``return_undrainable_sends`` does, since Claude Code's
+    input and queue go with its process, and move a ``read`` send to
+    ``needs_attention`` with ``writer_interrupted``."""
     assert launch.session_id is not None
     return_unwritten_sends_at_quit(session=session, launch=launch, at=at)
     _return_undrainable(
         session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
-        before=UNSTORED_SEQ, at=at,
+        before=UNSTORED_SEQ, at=at, attention="writer_interrupted",
     )
 
 
 def return_unwritten_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
-    """At any quit of Cowork, return with ``restarted`` each of the writer's
-    sends that has no ``written`` report: a ``queued`` one, and a
-    ``sending`` one no prompt holds, which a release moved to ``sending``
-    when the quit came before desktop main reported its typing. Each closes
-    for good, and its notes come back to the tray. Desktop main types
-    nothing more after a quit and reports nothing, so this is the backstop
-    its read of the queued sends at the next app run's start would
-    otherwise be (``FACTORY_QUEUED_SENDS_PATH``), and a sending send doesn't
-    wait for the sending clock to return it as lost. Every quit runs it:
-    one that stores no end of the launch (``return_sends_at_quit``), one
-    that stores the writer's ``interrupted``, and one at a Stopped writer,
-    which stores nothing."""
+    """At any quit of Cowork, settle each of the writer's sends that has no
+    ``written`` report. A ``queued`` one moves to ``needs_attention`` with
+    ``writer_ended``: its notes stay out of the tray, and the user's Retry
+    types it again. A ``sending`` one no prompt holds, which a release moved
+    to ``sending`` when the quit came before desktop main reported its
+    typing, returns with ``restarted``, closes for good, and its notes come
+    back to the tray. Desktop main types nothing more after a quit and
+    reports nothing, so this is the backstop its read of the queued sends at
+    the next app run's start would otherwise be
+    (``FACTORY_QUEUED_SENDS_PATH``), and a sending send doesn't wait for the
+    sending clock to return it as lost. Every quit runs it: one that stores
+    no end of the launch (``return_sends_at_quit``), one that stores the
+    writer's ``interrupted``, and one at a Stopped writer, which stores
+    nothing."""
     assert launch.session_id is not None
     with _join(session=session, join="quit"):
         sends = _writer_sends(
@@ -939,7 +1217,10 @@ def return_unwritten_sends_at_quit(*, session: Session, launch: FactoryEventRow,
             ),
         )
         for send in sends:
-            return_send(send=send, reason="restarted", at=at)
+            if send.state == "queued":
+                attend(send=send, reason="writer_ended", at=at)
+            else:
+                return_send(send=send, reason="restarted", at=at)
             session.add(send)
         session.flush()
         for send in sends:
@@ -992,23 +1273,41 @@ def close_sends_at_records_delete(*, session: Session, session_id: str, user_id:
 
 def _return_undrainable(
     *, session: Session, session_id: str, user_id: str, project_id: str, before: int, at: datetime,
+    attention: TrayAttentionReason,
 ) -> None:
     with _join(session=session, join="launch_end"):
         sends = _writer_sends(
             session=session, session_id=session_id, user_id=user_id, project_id=project_id,
-            matching=col(LibraryTraySendRow.state).in_(_TYPED_STATES),
+            matching=col(LibraryTraySendRow.state).in_((*_TYPED_STATES, "read")),
         )
         changes: list[TraySendChanged] = []
         for send in sends:
+            if send.state == "read":
+                attend(send=send, reason=attention, at=at)
+                session.add(send)
+                changes.append(send_changed(session=session, send=send, source="sidecar"))
+                continue
             reading = reading_prompt(session=session, send=send, before=before)
             if reading is not None and reading.drained_at is not None:
                 changes.extend(_read_drained(session=session, send=send, reading=reading, drained=reading.drained_at))
+                if send.state == "read":
+                    attend(send=send, reason=attention, at=at)
+                    session.add(send)
+                    changes.append(send_changed(session=session, send=send, source="sidecar"))
                 continue
             return_send(send=send, reason="not_delivered", at=at)
             session.add(send)
             changes.append(send_changed(session=session, send=send, source="sidecar"))
         for change in changes:
             append_in_transaction(session=session, event=change)
+    # send_records imports tray, which imports this module.
+    from cowork.factory.send_records import attend_records_at_launch_end
+
+    with _join(session=session, join="send_record_launch_end"):
+        attend_records_at_launch_end(
+            session=session, session_id=session_id, user_id=user_id, project_id=project_id, before=before, at=at,
+            attention=attention,
+        )
 
 
 def _writer_turns(*, session: Session, session_id: str) -> LaunchTurns | None:
@@ -1042,19 +1341,47 @@ def _answer_with_version(*, session: Session, send: LibraryTraySendRow, version:
     append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
 
 
-def answer_sends_with_version(*, session: Session, page: LibraryPageRow, session_id: str, version: int) -> None:
+def answer_sends_with_version(
+    *, session: Session, page: LibraryPageRow, session_id: str, version: int, markdown: str,
+) -> None:
     """Mark each read send on ``page`` answered when its recipient saved
     ``version`` while the reading turn is open in the recipient's newest
     launch, by its own hooks' turn starts and ends (``tray_turns``).
     Versions record no turn, so the save's turn is the recipient's open
-    turn."""
+    turn. A save of the recipient's own findings page in ``markdown`` also
+    answers each of its read sends on another page whose thread address
+    (``library:<page_id>#<send_id>``) the save holds, since the message asks
+    for the replies there under that address; that answer names no version,
+    which is always one of the send's own page."""
     with _join(session=session, join="version"):
         sends = _page_sends(session=session, page=page, matching=LibraryTraySendRow.session_id == session_id)
-        turns = _writer_turns(session=session, session_id=session_id) if sends else None
-        for send in sends:
+        elsewhere = [
+            send for send in _writer_read_sends(session=session, page=page, session_id=session_id)
+            if f"library:{send.page_id}#{send.send_id}" in markdown
+        ] if page.kind == "findings" and page.writer_session_id == session_id else []
+        turns = _writer_turns(session=session, session_id=session_id) if sends or elsewhere else None
+        for send in [*sends, *elsewhere]:
             assert send.reading_turn_index is not None
-            if turns is not None and turns.is_open(turn_index=send.reading_turn_index):
+            if turns is None or not turns.is_open(turn_index=send.reading_turn_index):
+                continue
+            if send.page_id == page.page_id:
                 _answer_with_version(session=session, send=send, version=version)
+            elif send.state != "answered":
+                send.state = "answered"
+                send.updated_at = datetime.now(UTC)
+                send.answered_at = send.answered_at or send.updated_at
+                session.add(send)
+                append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+
+
+def _writer_read_sends(*, session: Session, page: LibraryPageRow, session_id: str) -> Sequence[LibraryTraySendRow]:
+    """The read sends to ``session_id`` on pages other than ``page``, in
+    ``page``'s owner and project, oldest first."""
+    return session.exec(select(LibraryTraySendRow).where(
+        LibraryTraySendRow.session_id == session_id, LibraryTraySendRow.page_id != page.page_id,
+        LibraryTraySendRow.owner_user_id == page.owner_user_id, LibraryTraySendRow.project_id == page.project_id,
+        col(LibraryTraySendRow.state).in_(READ_STATES), col(LibraryTraySendRow.reading_turn_index).is_not(None),
+    ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
 
 
 def _names_file(*, path: str, file: Path) -> bool:

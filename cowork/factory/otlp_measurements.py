@@ -18,7 +18,7 @@ from cowork.factory.otlp_observations import Observation
 
 
 def _agent_type(*, session: Session, capability: CapabilityRecord, observation: Observation,
-                harness_session_id: str | None) -> str | None:
+                harness_session_id: str | None, through_seq: int) -> str | None:
     name = observation.attributes.get("agent.name")
     agent_id = observation.attributes.get("agent_id")
     if name != "custom" or not agent_id:
@@ -28,7 +28,7 @@ def _agent_type(*, session: Session, capability: CapabilityRecord, observation: 
     return session.exec(select(col(FactoryEventRow.data)["agent_type"].as_string()).where(
         FactoryEventRow.session_id == capability.session_id,
         FactoryEventRow.harness_session_id == harness_session_id,
-        FactoryEventRow.seq > capability.scope.launch_seq,
+        col(FactoryEventRow.seq).between(capability.scope.launch_seq + 1, through_seq),
         FactoryEventRow.source == "hook", FactoryEventRow.kind == "subagent.started",
         col(FactoryEventRow.data)["agent_id"].as_string() == agent_id,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first() or name
@@ -57,7 +57,7 @@ def _tool(*, session: Session, capability: CapabilityRecord, observation: Observ
 
 
 def write_observation(*, session: Session, capability: CapabilityRecord, observation: Observation,
-                      turn_index: int, harness_session_id: str | None, now: datetime) -> None:
+                      turn_index: int, harness_session_id: str | None, now: datetime, through_seq: int) -> None:
     if observation.kind == "tool_result":
         _tool(session=session, capability=capability, observation=observation,
               turn_index=turn_index, harness_session_id=harness_session_id, now=now)
@@ -81,12 +81,29 @@ def write_observation(*, session: Session, capability: CapabilityRecord, observa
     cost = attrs.get("cost_usd")
     if cost is None and "cost_usd_micros" in attrs:
         cost = Decimal(attrs["cost_usd_micros"]).scaleb(-6)
+    reported_model = attrs["model"]
+    model = reported_model
+    requested_model = None
+    proxy_outcome = None
+    if scope.launch_mode == "mindshub":
+        if observation.kind == "api_error":
+            proxy_outcome = "error"
+        elif observation.served_model is not None:
+            proxy_outcome = "served"
+            model = observation.served_model
+            # The CLI can report the reply's model on failover. The proxy saw the actual request body.
+            asked = observation.proxy_requested_model
+            requested_model = asked if asked != model else None
+        else:
+            # An observation buffered by an older sidecar has no proxy snapshot.
+            proxy_outcome = observation.proxy_miss or "served_unknown"
     try:
         request = RequestInput(
             session_id=capability.session_id, harness_session_id=harness_session_id,
             turn_index=turn_index, prompt_id=observation.prompt_id,
             request_id=request_id or observation.replay_id(scope.launch_seq),
-            source_event_id=request_id, source="otel", model=attrs["model"],
+            source_event_id=request_id, source="otel", model=model, requested_model=requested_model,
+            claude_proxy=proxy_outcome,
             began_at=observation.at - timedelta(milliseconds=attrs.get("duration_ms", 0)),
             latency_ms=attrs.get("duration_ms"), effort=attrs.get("effort"), speed=attrs.get("speed"),
             status="error" if observation.kind == "api_error" else "ok",
@@ -96,7 +113,7 @@ def write_observation(*, session: Session, capability: CapabilityRecord, observa
             cost_usd=cost if scope.launch_mode == "own_login" else None,
             maker=maker, agent_id=agent_id, parent_agent_id=attrs.get("parent_agent_id"),
             agent_type=_agent_type(session=session, capability=capability, observation=observation,
-                                   harness_session_id=harness_session_id),
+                                   harness_session_id=harness_session_id, through_seq=through_seq),
             workflow_run_id=workflow_id, query_source=query_source, skill=attrs.get("skill.name"),
             tokens=dict(input_uncached=attrs.get("input_tokens", 0), cache_read=attrs.get("cache_read_tokens", 0),
                         cache_write_5m=five, cache_write_1h=hour, cache_write_unsplit=unsplit,

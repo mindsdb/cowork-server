@@ -536,8 +536,9 @@ def observe_agent_view(*, db_uri: str, poll: AgentViewPoll, now: datetime) -> Ag
 
 
 def open_agent_list_ask_in_transaction(*, db: Session, session_id: str) -> AskRow | None:
-    """The session's open card that the agent list opened for a wait no hook reported, which a hook's report of a
-    wait takes over. The list opens one only while the session has no open wait."""
+    """The session's open card that the agent list opened for a wait no hook reported, which a hook's later report
+    of that wait takes over (``claude_permission_asks._agent_list_card``). The list opens one only while the session
+    has no open wait."""
     return db.exec(select(AskRow).where(
         AskRow.session_id == session_id, AskRow.source == "agent_view", AskRow.state == "open",
     ).order_by(AskRow.opened_seq).limit(1)).first()

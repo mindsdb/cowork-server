@@ -17,7 +17,8 @@ permission line until that hand-off can take its Start.
 """
 
 import logging
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import get_args
 
@@ -28,12 +29,15 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_broker import (
-    COWORK_RESTARTED, TerminalState, deadline_action, event_session_id, get_ask_broker, queues_inbox_answers,
+    COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
+    queues_inbox_answers,
 )
 from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, proposal_of, terminal_reason,
 )
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
+from cowork.factory.coordinator_lifecycle import reviewing_replacement
+from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
@@ -42,10 +46,11 @@ from cowork.factory.permission_setting import claude_mindshub_skips_asks, projec
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
     INBOX_CHANGE_KINDS, INBOX_USER_FIELDS, AnswerCursor, AnsweredAsk, AnswerHistory, AnswerHistoryQuery, FactoryState,
-    SnapshotSessionRow, SnapshotWorkItem,
+    LatestPage, SnapshotSessionRow, SnapshotWorkItem,
 )
-from cowork.factory.session_launches import start_lines_owed_in_transaction
+from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
+from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import PR_FIX, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
@@ -375,7 +380,7 @@ def _open_asks(
         for row, name in session.exec(
             _asks_with_agent_name().where(
                 AskRow.state == "open",
-                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change")), AskRow.user_id == owner),
+                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change", "coordinator_replace", "coordinator_restart")), AskRow.user_id == owner),
             ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]
@@ -390,8 +395,9 @@ def _open_asks(
     queued: set[tuple[str, str, str | None]] = set()
     result: list[OpenAsk] = []
     for row, name, proposal, handoff in rows:
-        # A Library page's question waits on the user alone, so no ask of its writer holds it back.
-        blocking = row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None
+        # A Library page's question waits on the user alone, and the Inbox answers a Codex tab's hook card in any
+        # order, so no ask of its writer holds either back.
+        blocking = row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None and not answers_in_any_order(row=row)
         agent = (row.user_id, row.project_id, row.session_id)
         permission, agent_folder = None, None
         if proposal is not None and _shows_permission_line(
@@ -402,6 +408,11 @@ def _open_asks(
         result.append(OpenAsk(
             **(row.model_dump() | {"proposal": proposal, "handoff": handoff}),
             terminal_reason=terminal_reason(row=row), agent_name=name,
+            coordinator_writing=(
+                row.kind == "coordinator_replace" and row.sent_at is not None and not reviewing_replacement(
+                    session=session, owner=row.user_id, project_id=row.project_id, session_id=row.session_id, ask_id=row.ask_id,
+                )
+            ),
             rule_publication_pending=save_pending(row=row), queue_blocked=blocking and agent in queued,
             repeatedly_asking=agent in fold_deadlines,
             repeatedly_asking_until=fold_deadlines.get(agent),
@@ -460,6 +471,33 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
     ]
 
 
+def _latest_pages(
+    *, session: Session, owner_user_id: str | None, rows: Collection[SessionRow],
+) -> dict[str, LatestPage]:
+    """The analysis page each of the owner's agents among ``rows`` most recently saved, by session ID
+    (``SnapshotSessionRow.latest_page``); none with no owner. It reads one query per project for the pages, and
+    one more for their titles."""
+    if owner_user_id is None:
+        return {}
+    by_project: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        by_project[row.project_id].append(row.session_id)
+    page_ids: dict[str, str] = {}
+    for project_id, session_ids in by_project.items():
+        page_ids.update(latest_page_ids_in_transaction(
+            session=session, user_id=owner_user_id, project_id=project_id, session_ids=session_ids,
+            kinds=ANALYSIS_KINDS,
+        ))
+    if not page_ids:
+        return {}
+    titles = dict(session.exec(select(LibraryPageRow.page_id, LibraryPageRow.title).where(
+        col(LibraryPageRow.page_id).in_(set(page_ids.values())),
+    )).all())
+    return {
+        session_id: LatestPage(page_id=page_id, title=titles[page_id]) for session_id, page_id in page_ids.items()
+    }
+
+
 def _read_snapshot(
     *, db_uri: str, now: datetime, owner_user_id: str | None, stopped_waiting: Callable[[str], bool] = lambda _: False,
 ) -> FactoryState:
@@ -467,13 +505,18 @@ def _read_snapshot(
         position = read_stream_position(session=session)
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
+        pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch,
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
             recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
             recent_expired_asks=_recent_expired_asks(session=session, owner=owner_user_id),
             recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
-            sessions=[SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed) for row in rows],
+            sessions=[
+                SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
+                                   latest_page=pages.get(row.session_id))
+                for row in rows
+            ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),
             session_costs=read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id),
             today=read_today(session=session, owner_user_id=owner_user_id, since=local_midnight(now=now)),
@@ -481,9 +524,9 @@ def _read_snapshot(
 
 
 def read_factory_state(*, db_uri: str, owner_user_id: str | None = None) -> FactoryState:
-    """The snapshot; ``work_items``, ``session_costs`` and ``today`` hold
-    ``owner_user_id``'s work items, agents' costs and totals, and none without
-    an owner."""
+    """The snapshot; ``work_items``, ``session_costs``, ``today`` and each row's
+    ``latest_page`` hold ``owner_user_id``'s work items, agents' costs and
+    totals and pages, and none without an owner."""
     now = datetime.now(UTC)
     broker = get_ask_broker(db_uri=db_uri)
 

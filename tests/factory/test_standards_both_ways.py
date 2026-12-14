@@ -1,7 +1,12 @@
 """Both ways for the user's standards: every flow agent on Claude Code, a Codex tab and a Codex · MindsHub engine
 session, at its go and at its relaunch, with Memory on and off, through the routes desktop calls
-(both_ways_standards.py). The base launches come from the fixture below, which the same module captured in an export
-of bde243d45. That commit has no standards, and its Review launches include the approval for GitHub thread actions.
+(both_ways_standards.py). The base launches come from the fixture below, which the same module captured with no
+standard saved, in an export of the tree that adds it: factory-m0 at 4ce9ed78f with the Claude Code frame's plan mode
+lines. Against the earlier capture at bde243d45, which has no standards, only the Claude Code launches change, and
+only by those lines. 4ce9ed78f names the factory-m0 commit this tree had merged in when it captured the fixture, not a
+commit that produces the file: an export of 4ce9ed78f gives the Claude Code texts without the plan mode lines, so a
+recapture runs in the tree that adds the fixture.
+The test reads Review's and PR review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop).
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte, but for the memory
 proposal instruction that ends an engine session's instructions, whose lines on repository facts came after the base
@@ -17,9 +22,9 @@ then name Review themselves, and Review's frame gains a Push fixes line before i
 (``both_ways_draft_prs.with_draft_pr_hand_off``). The fixture keeps the base's text, and
 ``test_the_draft_pr_hand_off_changes_only_the_frames_of_the_agents_that_push`` pins which launches change.
 
-To capture the base again, export bde243d45 with `git archive`, copy both_ways_standards.py into its tests/factory,
-and run that file there as a test file with STANDARDS_BOTH_WAYS_CAPTURE naming this fixture's path and
-STANDARDS_BOTH_WAYS_COMMIT the full commit.
+To capture the base again after a launch's text changes, export the tree to capture with `git archive`, and run its
+tests/factory/both_ways_standards.py there as a test file with STANDARDS_BOTH_WAYS_CAPTURE naming this fixture's path
+and STANDARDS_BOTH_WAYS_COMMIT the full factory-m0 commit the tree merged in last.
 """
 
 from collections.abc import Callable
@@ -36,6 +41,7 @@ from cowork.factory.standards_contract import FACTORY_STANDARD_PATH
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
+from tests.factory.both_ways_frame import with_head_sign_off_stop
 from tests.factory.both_ways_standards import (
     CASES,
     StandardsCase,
@@ -47,10 +53,10 @@ from tests.factory.both_ways_standards import (
 from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F401 - store is a fixture
 from tests.factory.test_start_box import START
 
-BASE_COMMIT = "bde243d450430bd507d4fd5e83f77040a3e7930f"
-BASE = StandardsLaunches.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "standards_launches_bde243d45.json").read_text(encoding="utf-8"),
-)
+BASE_COMMIT = "4ce9ed78f41e923061241559b04bb97873ed938b"
+BASE = StandardsLaunches.model_validate_json(with_head_sign_off_stop(
+    (Path(__file__).parent / "fixtures" / "standards_launches_4ce9ed78f.json").read_text(encoding="utf-8"),
+))
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW
 #: Each standard as the user saves it.
 TEXTS = {

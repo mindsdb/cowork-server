@@ -9,11 +9,12 @@ from sqlalchemy import ColumnElement, ScalarSelect
 from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
-from cowork.factory.events import Stopped
+from cowork.factory.coordinator_successors import visible_coordinator
+from cowork.factory.events import STREAM_SOURCES, Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.session_launches import (
-    continued_predecessors, latest_findings_page_ids_in_transaction, open_session_ids_in_transaction,
+    continued_predecessors, latest_page_ids_in_transaction, open_session_ids_in_transaction,
 )
 from cowork.factory.session_state import SessionProjection, SessionRow, SessionState, reduce_session
 from cowork.factory.session_stops import confirmation, forget_stop, signal_attempt
@@ -164,6 +165,12 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         finish_managed_hook_gap(session=session, session_id=row.session_id, until=row.at)
         current = current.model_copy(update={"managed_hook_gap_since": None})
     updated = reduce_session(current, row)
+    if (stored is not None and stored.coordinator_first_started_at is None and current.flow_agent == "coordinator"
+            and row.kind == "session.started" and (
+                row.source == STREAM_SOURCES.get(row.harness, "hook")
+                or row.harness == "codex_tab" and row.source == "otel" and updated != current
+            )):
+        stored.coordinator_first_started_at = row.at
     effects = SessionEffects()
     if current is not None and updated is not None and (current.stop_attempt or current.past_stops):
         updated, effects = _stop_effects(session, current, updated, row)
@@ -221,7 +228,9 @@ def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> li
 
 def read_session_rows(*, session: Session) -> list[SessionRow]:
     """Read the agents at the caller's snapshot cursor, including ended agents."""
-    rows = session.exec(select(FactorySessionRow).order_by(FactorySessionRow.session_id))
+    rows = session.exec(select(FactorySessionRow).where(
+        visible_coordinator(col(FactorySessionRow.session_id)),
+    ).order_by(FactorySessionRow.session_id))
     return _public_rows(session=session, stored=rows)
 
 
@@ -229,6 +238,7 @@ def read_project_sessions_in_transaction(*, session: Session, user_id: str, proj
     """Every agent the user launched in the project, ended agents included, oldest launch first."""
     rows = session.exec(select(FactorySessionRow).where(
         FactorySessionRow.user_id == user_id, FactorySessionRow.project_id == project_id,
+        visible_coordinator(col(FactorySessionRow.session_id)),
     ))
     projections = [SessionProjection.model_validate(row.projection) for row in rows]
     return sorted(projections, key=lambda row: (row.launched_at, row.session_id))
@@ -244,8 +254,9 @@ def list_project_sessions(*, db_uri: str, user_id: str, project_id: str) -> list
         ended = [row.session_id for row in rows if row.session_id not in open_ids]
         dropped = set(ended[:max(len(ended) - SESSION_LIST_ENDED_LIMIT, 0)])
         listed = [row for row in rows if row.session_id not in dropped]
-        findings = latest_findings_page_ids_in_transaction(
+        findings = latest_page_ids_in_transaction(
             session=session, user_id=user_id, project_id=project_id, session_ids=[row.session_id for row in listed],
+            kinds=("findings",),
         )
     return [
         SessionSummary(

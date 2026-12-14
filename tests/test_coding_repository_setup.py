@@ -179,17 +179,20 @@ def test_explicit_existing_branch_is_reused_and_preserved_on_rollback(tmp_path):
 
 
 @pytest.mark.parametrize("exists", [False, True])
-def test_post_checkout_failure_only_rolls_back_a_new_branch(tmp_path, exists):
+def test_a_failed_checkout_only_rolls_back_a_new_branch(tmp_path, exists):
     source = repository(tmp_path, "app")
     if exists:
-        git(source, "branch", "feat/hook")
-    hook = source / ".git" / "hooks" / "post-checkout"
-    hook.write_text("#!/bin/sh\ntest \"$(git symbolic-ref --short -q HEAD)\" != feat/hook\n")
-    hook.chmod(0o755)
+        git(source, "branch", "feat/checkout")
+    # A required filter that fails, as git-lfs's does without git-lfs on PATH.
+    # Cowork runs no repository hook itself, so a post-checkout hook can't fail it.
+    git(source, "config", "filter.lfs-missing.smudge", "sh -c 'exit 1'")
+    git(source, "config", "filter.lfs-missing.clean", "cat")
+    git(source, "config", "filter.lfs-missing.required", "true")
+    (source / ".git" / "info" / "attributes").write_text("* filter=lfs-missing\n")
     manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
     with pytest.raises(WorkspaceError):
-        manager.prepare("failed", project_for(source), TaskRepositorySetup(branch="feat/hook"))
-    assert bool(git(source, "branch", "--list", "feat/hook")) == exists
+        manager.prepare("failed", project_for(source), TaskRepositorySetup(branch="feat/checkout"))
+    assert bool(git(source, "branch", "--list", "feat/checkout")) == exists
     assert git(source, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 

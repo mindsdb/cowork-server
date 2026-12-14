@@ -1,7 +1,7 @@
 """The world the ``pr_create_draft`` tests and its both-ways run share: a work item with two repositories on a fake
 GitHub, a real Git checkout and bare remote for each, agents that hold its branch, and the MCP and hook routes.
 
-The module imports only what the base commit c0ede578c had, where the tool doesn't exist, so both_ways_draft_prs.py
+The module imports only what the base commit 22755186b had, where the tool doesn't exist, so both_ways_draft_prs.py
 runs it there too. ``tool_module`` finds the tool's module only where it exists, and the tool's types are imported
 for annotations alone.
 """

@@ -2,8 +2,8 @@
 the world of draft_pr_world.py, recording what each case leaves: the asks, the pushes, the PRs opened and each call's
 result.
 
-The module imports only what the base commit c0ede578c had, where the tool doesn't exist. It ran in an export of that
-commit to capture fixtures/draft_prs_both_ways_c0ede578c.json, and test_draft_prs_both_ways.py runs it at the head and
+The module imports only what the base commit 22755186b had, where the tool doesn't exist. It ran in an export of that
+commit to capture fixtures/draft_prs_both_ways_22755186b.json, and test_draft_prs_both_ways.py runs it at the head and
 compares. To capture the base again, export the commit with `git archive`, copy this module and draft_pr_world.py into
 its tests/factory and the recorded hook (``RECORDED``) into its fixtures, and run this module there as a test file,
 without xdist, with DRAFT_PRS_BOTH_WAYS_CAPTURE naming the fixture's path and DRAFT_PRS_BOTH_WAYS_COMMIT the full
@@ -15,13 +15,15 @@ Must stay free: an unrelated Cowork tool, an ``ask_user`` question that expires 
 about, another kind of ask in a work item in Auto, and ordinary Bash cards that settle through the code the draft PR ask
 shares: one whose hook drops, one the agent list closes, one the user's next prompt closes, and one that waits through
 a restart. Each leaves the same cards as the base.
-Changed: at the base, Build's Sign off offers Review. At the head, Build opens its draft PR after Sign off and offers
-Review with its own hand-off (``build_sign_off``).
+Changed: at the base, Build's Sign off offers Review and queues no Sign off line. At the head, the Sign off offers no
+agent and queues the Sign off line for Build's tab, and Build opens its draft PR in the turn that line starts and then
+offers Review with its own hand-off (``build_sign_off``).
 """
 
 import asyncio
 import os
 import re
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,6 +37,8 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.handoff_answers import answer_gate
 from cowork.factory.models import FactoryWorkItemRow
+from cowork.factory.send_record_contracts import SIGN_OFF_LINE, SendRecordWrite
+from cowork.factory.send_records import SendRecordError, record_key, write_send_record
 from cowork.factory.work_items import start_work_item
 from cowork.factory.write_path import write_transaction
 from tests.factory.draft_pr_world import (  # noqa: F401 - world is the capture's fixture
@@ -101,9 +105,10 @@ def with_draft_pr_hand_off(text: str) -> str:
     fixes line, as the head's frame writes them once the sidecar serves the tool. The both-ways tests of launches
     captured before the tool existed expect it as a changed case."""
     handed_off = _OFFERED_REVIEW.sub(lambda match: (
-        "To hand off: After Sign off, read the decision with `work_item_get`, then call `pr_create_draft` once per "
-        f"changed repository and wait for each answer; never push with git or gh. Then {match['card']}call "
-        '`step_done` with a summary and next set to "review", and no agent_step. '
+        "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next turn, "
+        "read sign_off with `work_item_get` first. Only after Sign off, call `pr_create_draft` once per changed "
+        f"repository and wait for each answer; never push with git or gh. Then {match['card']}call `step_done` with a "
+        'summary and next set to "review", and no agent_step. '
     ), text)
     return _REVIEW_HAND_OFF.sub(f"\n{_PUSH_FIXES}\n", handed_off)
 
@@ -258,24 +263,40 @@ def _offered(world: World) -> str:
     return ", ".join(agents) or "none"
 
 
+def _sign_off_line(world: World, *, ask_id: str, session_id: str) -> str:
+    """Desktop main's create of the ``sign_off_delivery`` record that types the Sign off line into the agent's tab, as
+    the window asks for it when the answer's receipt says ``continue_line``: the record's state, or the refusal."""
+    write = SendRecordWrite(state="queued", session_id=session_id, box="sign_off_delivery", text=SIGN_OFF_LINE,
+                            ask_id=ask_id)
+    try:
+        answer = write_send_record(db_uri=world.db_uri, owner_user_id="owner",
+                                   record_id=record_key(f"rec_{uuid.uuid4().hex}"), write=write)
+    except SendRecordError as refused:
+        return f"Sign off line: {refused.code}"
+    return f"Sign off line: {answer.record.state}"
+
+
 async def _build_sign_off(world, monkeypatch) -> list[str]:
-    """Build submits its sign-off summary and the user signs it off in the window. Build then calls the tool and hands
-    off to Review, as the head's frame tells it to, and the user allows the draft PR. Each step records its result and
-    the agents the open Next cards offer."""
+    """Build, in a Claude Code tab, submits its sign-off summary and the user signs it off in the window. Desktop main
+    then tries to queue the Sign off line for Build's tab. Build calls the tool and hands off to Review, as the head's
+    frame tells it to, and the user allows the draft PR. Each step records its result and the agents the open Next
+    cards offer."""
     with write_transaction(db_uri=world.db_uri) as db:
         # The kind Start work picks, whose flow goes from Build to Review.
         db.get(FactoryWorkItemRow, world.item_id).work_kind = "feature"
     start_work_item(db_uri=world.db_uri, owner_user_id="owner", work_item_id=world.item_id, session_id="build-1",
                     flow_step="build", launch_id="build-1", start_line="Add retry to the sync job")
-    mcp = token(launch(world, "build-1"), "build-1")
+    mcp = token(launch(world, "build-1", harness="claude_code"), "build-1")
     submitted = await _tool(world, mcp, "step_done", agent_step="sign_off", summary="Retries the sync job three times.")
     gate, = (row for row in asks(world) if row.state == "open")
     await asyncio.to_thread(answer_gate, db_uri=world.db_uri, owner="owner", ask_id=gate.ask_id,
                             body={"decision": "sign_off", "opened_seq": gate.opened_seq})
     signed_off = _offered(world)
+    line = _sign_off_line(world, ask_id=gate.ask_id, session_id="build-1")
     pushed = await _called(world, mcp, decide="allow")
     handed_off = await _tool(world, mcp, "step_done", summary="Opened the draft PR.", next="review")
-    return [submitted, f"Sign off offers {signed_off}", pushed, handed_off, f"the hand-off offers {_offered(world)}"]
+    return [submitted, f"Sign off offers {signed_off}", line, pushed, handed_off,
+            f"the hand-off offers {_offered(world)}"]
 
 
 async def _unrelated_tool(world, monkeypatch) -> list[str]:
@@ -298,7 +319,8 @@ async def _tab_git_push(world, monkeypatch) -> list[str]:
     row, = asks(world)
     if "inbox" in row.answerable_in:
         await answer(world, row, _window(row, "allow"))
-    decision = await wait.wait() if wait is not None else {}
+    answered = await wait.wait() if wait is not None else None
+    decision = answered.body() if answered is not None else {}
     return [str(decision.get("hookSpecificOutput", {}).get("decision", {}).get("behavior"))]
 
 

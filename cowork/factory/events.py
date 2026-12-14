@@ -41,6 +41,7 @@ from cowork.factory.contract import LaunchMode as LaunchMode
 from cowork.factory.contract import RelaunchIntent, StopHow
 from cowork.factory.library_contracts import PageActorKind, PageId, PageKind
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
+from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkKind
 
@@ -150,6 +151,8 @@ class SessionLaunchingData(EventData):
     redo_of: str | None = None
     #: The session this one continues from its resume card.
     continues: str | None = None
+    #: The previous coordinator's immutable session ID on a user-approved replacement launch.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
     #: (``cowork``) or left it out because the user already exports telemetry
     #: (``user_exporter``). The choice only, never a variable's value or an
@@ -435,7 +438,8 @@ class AskSentData(EventData):
 
 
 class AskReturnedData(EventData):
-    """A sent allow that Claude Code never applied: its Terminal still shows the prompt, so the agent waits again."""
+    """A sent answer the agent never applied, such as a Claude Code allow, or a Codex tab answer whose hold the sidecar
+    lost: its Terminal still shows the prompt, so the agent waits again."""
 
     ask_id: str
     opened_seq: int | None = Field(default=None, gt=0)
@@ -499,9 +503,19 @@ class ModelChangedData(EventData):
 
 
 class EffortChangedData(EventData):
+    #: The pick before the change.
     from_effort: Effort | None = None
     #: None restores the model's own default.
     to_effort: Effort | None
+    #: Claude Code only: the composer's Ultracode pick, which rides on the
+    #: effort. None, as every other producer leaves it, keeps the agent's
+    #: Ultracode as it is.
+    ultracode: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Claude Code's composer pick only (``cowork.factory.session_picks``):
+    #: the level the agent's process runs at (``resume_effort.running_level``),
+    #: which its Stops go on reporting until the agent resumes at the pick.
+    #: None when no record says that level, and on every other producer's event.
+    running_effort: Effort | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PermissionModeChangedData(EventData):
@@ -540,6 +554,17 @@ class TraySendChangedData(EventData):
     state: TraySendState
     reason: TrayReason | None = None
     note_count: int = Field(ge=0)
+
+
+class SendRecordChangedData(EventData):
+    # A text send's record, its box, its state and its reason, written at
+    # each move of a record that exists: desktop main's writes (source
+    # ``window``), the sidecar's checks and joins, and the user's Resolve.
+    # The event's envelope names the session the text went to.
+    record_id: str
+    box: SendBox
+    state: SendRecordState
+    reason: SendRecordReason | None = None
 
 
 class MailSentData(EventData):
@@ -938,6 +963,14 @@ class TraySendChanged(_Envelope):
     data: TraySendChangedData
 
 
+class SendRecordChanged(_Envelope):
+    """A text send's record moved. ``session_id`` names the session the text
+    went to."""
+
+    kind: Literal["send_record.changed"] = "send_record.changed"
+    data: SendRecordChangedData
+
+
 class MailSent(_Envelope):
     kind: Literal["mail.sent"] = "mail.sent"
     data: MailSentData
@@ -1081,6 +1114,7 @@ FactoryEvent = Annotated[
     | PermissionModeChanged
     | ReportWritten
     | TraySendChanged
+    | SendRecordChanged
     | MailSent
     | MailRead
     | MailWakeBlocked

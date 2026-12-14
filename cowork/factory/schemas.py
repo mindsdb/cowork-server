@@ -8,11 +8,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StrictBool, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk
+from cowork.factory.contract import ClaudeStartEffort, ModelId
 from cowork.factory.go_records import GoPick
-from cowork.factory.measurement_contracts import Maker, TurnSource
+from cowork.factory.library_contracts import PageId
+from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
 
@@ -130,9 +132,17 @@ class SnapshotWorkItem(WorkItem):
     changed_seq: NonNegativeInt
 
 
+class LatestPage(BaseModel):
+    """The Library page an agent most recently saved. cowork mirrors it as
+    ``AgentLatestPage`` in ``src/shared/factory-contract.ts``; change both sides together."""
+
+    page_id: PageId
+    title: str
+
+
 class SnapshotSessionRow(SessionRow):
     """An Agents row as the snapshot carries it, with whether its newest launch still owes the agent its go's
-    start line."""
+    start line, and the Library page the agent most recently saved."""
 
     #: The newest launch, the one ``launch_seq`` names, owes the agent its go's
     #: start line (``session_launches.owes_start_line``): it opened a Codex
@@ -153,6 +163,16 @@ class SnapshotSessionRow(SessionRow):
     #: no end, so the row keeps its state and the next start's restore
     #: relaunches it.
     owes_start_line: bool
+    #: The listed page of an analysis kind (``library_contracts.ANALYSIS_KINDS``)
+    #: the agent most recently saved with ``library_write`` in its project: its
+    #: own page or a page it saves through an update grant, whichever it saved
+    #: last (``session_launches.latest_page_ids_in_transaction``). A later save
+    #: of one of its pages by the user or another agent doesn't change it. An
+    #: archived page doesn't count, so the agent's save before it names the
+    #: page. A resume card is no such page. None when the agent saved none, and
+    #: on every row of a snapshot read with no owner. cowork shows it on an
+    #: Anton agent's row.
+    latest_page: LatestPage | None
 
 
 class SessionCost(BaseModel):
@@ -323,6 +343,34 @@ class StreamRefusal(BaseModel):
     """
 
     error: Literal["cursor_stale", "cursor_invalid"]
+
+
+class SessionPicksWrite(BaseModel):
+    """A hosted Claude Code agent's composer picks for its next resume, which
+    ``PUT /api/v1/factory/sessions/{session_id}/picks``
+    (``cowork.factory.contract.SESSION_PICKS_PATH``) takes. The composer sends
+    its whole pick. cowork's src/shared/factory-contract.ts mirrors its
+    fields; change both sides together."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: None keeps the agent's model.
+    model: ModelId | None
+    #: None picks Default effort: the resume passes no ``--effort``.
+    effort: ClaudeStartEffort | None
+    ultracode: StrictBool
+
+
+class SessionPicks(BaseModel):
+    """The agent's pick after a ``SESSION_PICKS_PATH`` save, as its Agents row
+    holds it. cowork's src/shared/factory-contract.ts mirrors its fields;
+    change both sides together."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str | None
+    effort: Effort | None
+    ultracode: bool
 
 
 #: The coverage route's path, relative to the factory router, which serves

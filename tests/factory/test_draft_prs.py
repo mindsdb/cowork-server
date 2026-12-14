@@ -24,12 +24,12 @@ from cowork.db import session as db_session
 from cowork.factory import draft_prs, events
 from cowork.factory.ask_answers import AskError, ReachesPeopleAnswer
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, DraftPrAgent, Proposal
-from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER, MCP_PATH, MCP_TOKEN_HEADER
+from cowork.factory.ask_records import Ask, DraftPrAgent, Harness, Proposal
+from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER, MCP_HOOKS_PATH, MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.draft_prs import DRAFT_PR_AGENTS, DraftPrResult, draft_pr_calls
 from cowork.factory.event_stream import append_event, append_in_transaction
 from cowork.factory.go_records import GoAskNotNextAgent, GoPick, record_go
-from cowork.factory.mcp_bridge import QUESTION_DISCONNECTED
+from cowork.factory.mcp_bridge import NO_DECISION, QUESTION_DISCONNECTED
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.mcp_tools import PR_CREATE_DRAFT
 from cowork.factory.models import (
@@ -37,6 +37,7 @@ from cowork.factory.models import (
     FactoryWorkItemRow, FactoryWorktree,
 )
 from cowork.factory.schemas import AnswerHistoryQuery
+from cowork.factory.sign_off_line import LINE_HARNESSES
 from cowork.factory.snapshot import read_answer_history, read_factory_state
 from cowork.factory.work_item_contracts import (
     Part, PullRequestRef, RepositorySelection, SourceLink, WorkItemCreate,
@@ -60,13 +61,25 @@ AUTHOR = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com")
 #: The grant every draft PR ask carries, the call's own and a Claude Code tab hook's alike.
 GRANT = {"type": "mcp_tool", "tool_name": "mcp__cowork__pr_create_draft", "command": None, "paths": [], "hosts": [],
          "remember": None}
-#: The harnesses that send no PermissionRequest hook before the call, so the call opens its own ask: Codex · MindsHub
-#: and Codex · your sign-in. Both take the same path today, and each runs it, so neither can drift alone.
+#: The harnesses whose call opens its own ask: Codex · MindsHub, which sends no PermissionRequest hook, and Codex · your
+#: sign-in, whose hook opens no card for this tool
+#: (``test_a_codex_tabs_permission_call_opens_no_card_and_the_call_opens_the_draft_pr_ask``). Both take the same path
+#: today, and each runs it, so neither can drift alone.
 NO_HOOK_HARNESSES = ("codex_engine", "codex_tab")
 
 
 def test_a_draft_pr_ask_names_exactly_the_agents_the_tool_serves():
     assert set(get_args(DraftPrAgent)) == DRAFT_PR_AGENTS
+
+
+@pytest.mark.parametrize("harness", get_args(Harness))
+def test_the_tool_serves_exactly_the_harnesses_that_get_the_sign_off_line(harness):
+    """Build's and Debug's Sign off opens no next agent while the tool is offered to them, and the Sign off line starts
+    the turn that pushes. A harness offered the tool with no sender of that line, as Anton, whose call also carries no
+    MCP request for its ask to hold, would leave the work item with no next agent."""
+    for agent in DRAFT_PR_AGENTS:
+        assert PR_CREATE_DRAFT.offered_to(flow_agent=agent, harness=harness, work_item_id="item") is (
+            harness in LINE_HARNESSES)
 
 
 def test_the_description_names_when_each_agent_calls_it():
@@ -112,6 +125,34 @@ async def test_allow_once_pushes_the_branch_and_opens_one_draft_pr_with_exactly_
     ]
     closed, = asks(world)
     assert (closed.state, closed.decision, closed.answered_in) == ("answered", "allow_once", "inbox")
+
+
+async def test_a_codex_tabs_permission_call_opens_no_card_and_the_call_opens_the_draft_pr_ask(world):
+    """Codex 0.173.0's PermissionRequest hook relays an MCP tool's permission ask as a ``permission_request`` call
+    (``codex_0_173_permission_mcp_tools.jsonl``), here for this tool with the recorded run's tool and input replaced.
+    The cowork entry sets the tool to prompt, so the hook runs before every call. The hook decides nothing and opens no
+    card, so Codex's own prompt stays in the Terminal. Yes there lets the call reach the tool, whose own draft PR ask is
+    the call's one Inbox ask, and that ask's Allow once pushes."""
+    scope = launch(world, "build-1", harness="codex_tab")
+    mcp_token = token(scope, "build-1")
+    recorded = [json.loads(line) for line in (draft_pr_world.FIXTURES / "codex_0_173_permission_mcp_tools.jsonl")
+                .read_text().splitlines()]
+    hook_call = next(message for message in recorded if message["method"] == "tools/call")
+    hook_call["params"]["arguments"].update(tool_name="mcp__cowork__pr_create_draft", tool_input=CALL)
+    response = await world.client.post(MCP_HOOKS_PATH, json=hook_call, headers={
+        MCP_TOKEN_HEADER: mcp_token, "X-Cowork-MCP-Client": BRIDGE,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == NO_DECISION
+    assert asks(world) == []
+    task = asyncio.create_task(call(world, mcp_token))
+    row = await opened(world)
+    assert (row.kind, row.source, row.grant, row.answerable_in) == ("reaches_people", "mcp", GRANT, ["inbox", "tab"])
+    await answer(world, row, ALLOW)
+    result = await task
+    assert result.number == 100 and world.github.tip("alpha") is not None and len(world.github.pushes) == 1
+    closed, = asks(world)
+    assert (closed.ask_id, closed.state, closed.decision) == (row.ask_id, "answered", "allow_once")
 
 
 async def work_item_get(world, mcp_token: str) -> dict:
@@ -695,7 +736,7 @@ async def test_a_worktree_gone_from_disk_is_refused_and_a_retry_asks_again(world
     _, wait = permission_request(world, scope, "build-1", 3)
     hook_ask, = asks(world)
     await answer(world, hook_ask, ALLOW)
-    assert (await wait.wait())["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
     alpha = world.checkouts["alpha"]
     away = alpha.with_name("alpha-away")
     alpha.rename(away)
@@ -1123,7 +1164,7 @@ async def test_a_claude_code_tabs_window_allow_is_the_calls_one_ask(world):
     assert (row.kind, row.source, row.answerable_in) == ("reaches_people", "hook", ["inbox", "tab"])
     assert (row.grant, row.draft_pr) == (GRANT, {**CALL, "agent": "build"})
     await answer(world, row, ALLOW)
-    assert await wait.wait() == {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+    assert (await wait.wait()).body() == {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                                         "decision": {"behavior": "allow"}}}
     result = await call(world, token(scope, "build-1"))
     assert result.number == 100 and world.github.tip("alpha") is not None
@@ -1160,7 +1201,7 @@ async def test_a_hook_whose_tool_input_leaves_out_merge_after_is_the_calls_one_a
     row, = asks(world)
     assert (row.source, row.draft_pr) == ("hook", {**CALL, "merge_after": [], "agent": "build"})
     await answer(world, row, ALLOW)
-    assert (await wait.wait())["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
     result = await call(world, token(scope, "build-1"), leave_out=("merge_after",))
     assert result.number == 100 and world.github.tip("alpha") is not None
     closed, = asks(world)
@@ -1171,7 +1212,7 @@ async def test_a_claude_code_tabs_window_deny_reaches_the_agent_as_ask_denied(wo
     scope = launch(world, "build-1", harness="claude_code")
     _, wait = permission_request(world, scope, "build-1", 3)
     await answer(world, asks(world)[0], DENY)
-    decision = (await wait.wait())["hookSpecificOutput"]["decision"]
+    decision = (await wait.wait()).body()["hookSpecificOutput"]["decision"]
     assert decision == {"behavior": "deny", "message": "ask_denied"}
     assert world.github.pushes == [] and len(asks(world)) == 1
 
@@ -1263,7 +1304,7 @@ async def test_a_tabs_window_allow_before_the_call_is_asked_again_when_the_call_
     _, wait = permission_request(world, scope, "build-2", 3, tool_input=BETA)
     hook_ask, = [row for row in asks(world) if row.source == "hook"]
     await answer(world, hook_ask, ALLOW)
-    assert (await wait.wait())["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
     task = asyncio.create_task(call(world, token(scope, "build-2"), repo="acme/beta", merge_after=["acme/alpha#100"]))
     # The allowed card showed no Depends-On line, so that allow publishes nothing, and the call asks again with it.
     row = await own_ask(world)
@@ -1340,7 +1381,7 @@ async def test_a_retrys_newer_hook_ask_answers_the_call_and_withdraws_the_older_
     # The window takes the older card's answer first, and the user denies it, then allows the newer one.
     await answer(world, older, DENY)
     await answer(world, newer, ALLOW)
-    assert (await second.wait())["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert (await second.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
     result = await call(world, token(scope, "build-1"))
     assert result.number == 100 and len(world.github.pushes) == 1
     assert {row.ask_id: (row.state, row.decision) for row in asks(world)} == {
@@ -1364,7 +1405,7 @@ async def test_a_window_allow_for_a_call_the_tool_refuses_answers_that_call_alon
     _, wait = permission_request(world, scope, "build-1", 3)
     hook_ask, = asks(world)
     await answer(world, hook_ask, ALLOW)
-    assert (await wait.wait())["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
     # The agent holds no worktree yet, so the tool refuses the call that the allow let through.
     refused = await call(world, token(scope, "build-1"))
     assert refused == Refused(f"invalid_argument: you hold no worktree of acme/alpha on {BRANCH}")

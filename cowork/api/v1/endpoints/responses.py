@@ -72,8 +72,7 @@ logger = setup_logging()
 # Declared per route, not on the router: options_handler below has to be
 # genuinely open, and a route-level dependency is ADDED to its router's rather
 # than substituted for it — a router-level AuthenticatedInOrgMode would still
-# run on the preflight and 401 it, because TrustedHeaderMiddleware builds no
-# Principal for an OPTIONS request. Every route that carries
+# run on a bare OPTIONS that reaches this route and 401 it. Every route that carries
 # AuthenticatedInOrgMode below already fails closed on its own too
 # (_require_streaming_scope in this module raises MissingTenantScopeError ->
 # 401 exactly like ScopedSession, and POST / scopes its own sessions
@@ -224,6 +223,17 @@ async def options_handler():
     )
 
 
+def _conversation_key(*, conversation: str | None) -> str | None:
+    """The registry's key for the conversation a request names; None for a
+    request that starts a new conversation, whose id is no UUID or missing."""
+    if not conversation:
+        return None
+    try:
+        return str(UUID(conversation))
+    except ValueError:
+        return None  # not a conversation id: handle() starts a new conversation
+
+
 async def _refuse_while_answering(*, conversation: str | None, scope: TenantScope) -> None:
     """Refuse a question into a conversation whose turn is still answering.
 
@@ -243,12 +253,9 @@ async def _refuse_while_answering(*, conversation: str | None, scope: TenantScop
     which start() releases. Raises TurnClaimUnavailable when Redis cannot
     answer.
     """
-    if not conversation:
+    conversation_id = _conversation_key(conversation=conversation)
+    if conversation_id is None:
         return
-    try:
-        conversation_id = str(UUID(conversation))
-    except ValueError:
-        return  # not a conversation id: handle() starts a new conversation
     _require_streaming_scope(scope)
     local = registry.get(conversation_id)
     handle = _authorized_handle(local, scope)
@@ -281,40 +288,45 @@ async def responses(
     await _refuse_while_answering(
         conversation=responses_request.conversation, scope=scope_from_principal(principal)
     )
-    await wait_for_request_agent_runtime(request)
-    from cowork.handlers.responses import ResponsesHandler
+    # From the check until its turn has started, or the request ended without
+    # one, the send is pending: a turn the sidecar starts in the same chat, a
+    # Factory Stop's wrap-up, goes after it rather than refusing it
+    # (RunRegistry.pending_start).
+    with registry.pending_start(conversation_id=_conversation_key(conversation=responses_request.conversation)):
+        await wait_for_request_agent_runtime(request)
+        from cowork.handlers.responses import ResponsesHandler
 
-    handler = ResponsesHandler(
-        principal=principal,
-        mindshub_bearer=caller_bearer(request),
-        # The app's language (ENG-4149): the agent replies in it when the
-        # user's own message does not say which language to use. The app's
-        # own header, never Accept-Language, which every browser sends.
-        ui_locale=normalize_ui_locale(request.headers.get(UI_LOCALE_HEADER)),
-    )
-    if responses_request.cancel_on_disconnect:
-        watch = DisconnectWatch(request.receive)
-        try:
-            result = await watch.prepare(handler.handle(responses_request))
-        except ClientDisconnect:
-            await watch.close()
-            await cancel_disconnected_run(handler.last_run_handle)
-            return HTTPResponse(status_code=204)
-        except BaseException:
-            await watch.close()
-            raise
-        handle = handler.last_run_handle
-        return DisconnectStreamingResponse(
-            result, watch=watch,
-            on_disconnect=lambda: cancel_disconnected_run(handle),
-            media_type="text/event-stream", headers=_SSE_HEADERS,
+        handler = ResponsesHandler(
+            principal=principal,
+            mindshub_bearer=caller_bearer(request),
+            # The app's language (ENG-4149): the agent replies in it when the
+            # user's own message does not say which language to use. The app's
+            # own header, never Accept-Language, which every browser sends.
+            ui_locale=normalize_ui_locale(request.headers.get(UI_LOCALE_HEADER)),
         )
-    result = await handler.handle(responses_request)
-    if responses_request.stream:
-        # `result` is sse_from_buffer(buffer, 0); the producer is already
-        # running detached in the registry.
-        return StreamingResponse(result, media_type="text/event-stream", headers=_SSE_HEADERS)
-    return result
+        if responses_request.cancel_on_disconnect:
+            watch = DisconnectWatch(request.receive)
+            try:
+                result = await watch.prepare(handler.handle(responses_request))
+            except ClientDisconnect:
+                await watch.close()
+                await cancel_disconnected_run(handler.last_run_handle)
+                return HTTPResponse(status_code=204)
+            except BaseException:
+                await watch.close()
+                raise
+            handle = handler.last_run_handle
+            return DisconnectStreamingResponse(
+                result, watch=watch,
+                on_disconnect=lambda: cancel_disconnected_run(handle),
+                media_type="text/event-stream", headers=_SSE_HEADERS,
+            )
+        result = await handler.handle(responses_request)
+        if responses_request.stream:
+            # `result` is sse_from_buffer(buffer, 0); the producer is already
+            # running detached in the registry.
+            return StreamingResponse(result, media_type="text/event-stream", headers=_SSE_HEADERS)
+        return result
 
 
 @router.get("/in-flight-list", dependencies=[Depends(require(AuthenticatedInOrgMode))])

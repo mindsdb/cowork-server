@@ -1,6 +1,6 @@
 """Both ways for ``pr_create_draft`` (both_ways_draft_prs.py). The base runs come from the fixture below, which the
-same module captured in an export of c0ede578c, the factory-m0 commit this branch merged last and its merge base, where
-no agent can call the tool. The head runs here.
+same module captured in an export of 22755186b, the factory-m0 commit this branch merged last, where no agent can call
+the tool. The head runs here.
 
 Each call shows exactly one draft PR ask, each Allow once in the window pushes once, and nothing pushes without one:
 not a deny, not Yes at the tab's own prompt, not a refused caller or argument, not a restart. The free cases leave the
@@ -31,8 +31,9 @@ The numbers, over 21 cases with 16 calls of the tool:
   - tab_window_allow: the window couldn't answer the base's card (hold_lost). At the head, the window's allow on the
     hook's card is the call's one ask, and it pushes once.
   - subagent_window_allow: the same as tab_window_allow, for a subagent's PermissionRequest.
-  - build_sign_off: the base's Sign off offers Review. At the head, the Sign off offers no agent, and Build's call asks
-    once and pushes. Build then hands off, and its hand-off offers Review.
+  - build_sign_off: the base's Sign off offers Review, and desktop main's create of the Sign off line's record for
+    Build's tab gets send_record_closed. At the head, the Sign off offers no agent and the line's record is queued for
+    Build's tab. Build's call then asks once and pushes, and Build's hand-off offers Review.
 """
 
 from pathlib import Path
@@ -44,9 +45,9 @@ from tests.factory.both_ways_draft_prs import CASES, FREE, AskSeen, CaseRun, Dra
 
 world = draft_pr_world.world
 
-BASE_COMMIT = "c0ede578c5206d74c42a1b81f830ab377b1b8091"
+BASE_COMMIT = "22755186b63b0105864ba98771a50973eeaba97d"
 BASE = DraftPrRuns.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "draft_prs_both_ways_c0ede578c.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "draft_prs_both_ways_22755186b.json").read_text(encoding="utf-8"),
 )
 PR = "acme/alpha#100 draft"
 WINDOW = ["inbox", "tab"]
@@ -77,7 +78,7 @@ HEAD = {run.case: run for run in (
     # The call acts on the window's answer to the ask the tab's hook opened, and opens none of its own.
     _run("tab_window_allow", [PR], [HOOK_ALLOWED], pushes=1, pushed=["alpha"], posts=1),
     _run("subagent_window_allow", [PR], [HOOK_ALLOWED], pushes=1, pushed=["alpha"], posts=1),
-    _run("build_sign_off", ["ok", "Sign off offers none", PR, "ok", "the hand-off offers review"], [
+    _run("build_sign_off", ["ok", "Sign off offers none", "Sign off line: queued", PR, "ok", "the hand-off offers review"], [
         AskSeen(kind="sign_off", source="sidecar", state="answered", decision="sign_off", answerable_in=WINDOW),
         ALLOWED,
         AskSeen(kind="next_agent", source="sidecar", state="open", decision=None, answerable_in=WINDOW),
@@ -113,6 +114,9 @@ def test_the_numbers_the_docstring_gives():
     assert [ask.kind for ask in HEAD[HAND_OFF].asks if ask.kind != "reaches_people"] == [
         ask.kind for ask in BASE.case(HAND_OFF).asks
     ]
+    # Build's Sign off queues the line for its tab only at the head.
+    assert "Sign off line: send_record_closed" in BASE.case(HAND_OFF).results
+    assert "Sign off line: queued" in HEAD[HAND_OFF].results
     assert len(FREE) == 8
 
 

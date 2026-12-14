@@ -50,11 +50,13 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
+    "coordinator_replace", "coordinator_restart",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
 #: or cancels in the Inbox (``cowork.factory.session_end``).
-NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
+NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
+                                    "coordinator_replace", "coordinator_restart"})
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.
@@ -99,6 +101,8 @@ class ProposedPart(BaseModel):
 
 
 class Proposal(BaseModel):
+    #: The predecessor's immutable session ID on a coordinator replacement.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None
@@ -154,6 +158,10 @@ class Handoff(BaseModel):
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set on a sign-off the person signed off when the sign-off opened no next agent, so the agent's own work goes on
+    #: after it, on a harness Cowork has a sender for: Cowork sends the agent ``SIGN_OFF_LINE`` as the person's input
+    #: (``cowork.factory.sign_off_line``).
+    continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The note the user typed with Send back, which Send back stores when it answers a sign-off, so the answered
     #: sign-off shows what the agent was asked to redo. It is never part of an opening.
     note: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -313,7 +321,8 @@ class AskOpenedData(AskOpening):
 #: Why an ask went back to its Terminal: ``still_asks`` when Claude Code still
 #: showed its permission prompt after the window's allow
 #: (``cowork.factory.claude_agent_view``), and for that tool's later asks in
-#: the same session. Mirrored in cowork's
+#: the same session, or would still show it, as for an MCP tool whose server
+#: marks it ``requiresUserInteraction``. Mirrored in cowork's
 #: src/renderer/cowork/factory/asks/types.ts (``ASK_TERMINAL_REASONS``).
 TerminalReason = Literal["still_asks"]
 
@@ -350,6 +359,23 @@ class HookMatch(BaseModel):
     #: The user's Esc or Ctrl+C rejected the dialog or stopped its turn (an
     #: Interrupt hook), so no key in the tab answered it.
     interrupted: bool = False
+    #: The digest of the Codex thread whose call waits on the card's
+    #: ``permission_request`` call, when the call named its thread
+    #: (``cowork.factory.codex_permission_asks``). That thread's next sampling
+    #: request closes a card the tab answers.
+    thread: str | None = None
+    #: A Codex tab's hook showed that the agent moved past the card while its
+    #: sent answer waited on the bridge's receipt: the call's PostToolUse, its
+    #: turn's Stop or Interrupt, or the writer's prompt of a new turn. A lost
+    #: receipt then closes the card rather than returning it to the tab
+    #: (``ask_broker._lose_hold``).
+    moved_past: bool = False
+    #: Its thread's next sampling request closed this Codex shell card before
+    #: the PostToolUse of the command's run came. A command that outlasts its
+    #: call reports its run in the PostToolUse of a later ``write_stdin``
+    #: poll, which pairs with this card rather than with a newer card for the
+    #: same command (``cowork.factory.codex_hook_adapter``).
+    run_unreported: bool = False
 
 
 class Ask(AskOpening):
@@ -378,6 +404,8 @@ class Ask(AskOpening):
 
 
 class OpenAsk(Ask):
+    #: A replacement waiting for the incumbent's handoff has no action for the user yet.
+    coordinator_writing: bool = Field(default=False, exclude_if=lambda value: not value)
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     opened_seq: int = 0
     project_id: str

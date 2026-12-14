@@ -1,5 +1,5 @@
 {
- "commit": "c0ede578c5206d74c42a1b81f830ab377b1b8091",
+ "commit": "22755186b63b0105864ba98771a50973eeaba97d",
  "runs": [
   {
    "case": "build_allow",
@@ -183,6 +183,7 @@
    "results": [
     "ok",
     "Sign off offers review",
+    "Sign off line: send_record_closed",
     "error: Unknown tool",
     "ok",
     "the hand-off offers review"
@@ -357,6 +358,7 @@
      "state": "open",
      "decision": null,
      "answerable_in": [
+      "inbox",
       "tab"
      ]
     }
