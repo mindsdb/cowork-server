@@ -180,6 +180,10 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         session.add(stored)
     else:
         stored.projection = payload
+    if current is not None and (current.permission_mode != updated.permission_mode or current.launch_seq != updated.launch_seq):
+        from cowork.factory.mail_wake import notify_mail_permission_change
+
+        notify_mail_permission_change(session, session_id=row.session_id)
     if updated.harness in HOSTED_HARNESSES and (updated.state == "stopped" or (current and current.state == "stopped")):
         tab = session.get(FactoryHostedTab, row.session_id)
         if tab is not None:

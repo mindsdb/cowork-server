@@ -519,6 +519,10 @@ class MailSentData(EventData):
 MailWakeReason = Literal["stopped", "loop_stopped", "permission_class", "no_wait"]
 
 
+def mail_blocked_source_id(mail_id: str, reason: MailWakeReason) -> str:
+    return f"mail-blocked:{mail_id}:{reason}"
+
+
 class MailWakeBlockedData(MailSentData):
     reason: MailWakeReason
 

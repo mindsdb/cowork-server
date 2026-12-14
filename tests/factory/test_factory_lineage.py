@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "94b07d8f1ce2"
+FACTORY_HEAD = "d1a76f53be90"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -368,11 +368,11 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             config.attributes["connection"] = connection
             # Seed through the application at the head published before the notifier.
             command.upgrade(config, "b7f2c8104d96")
-            # The current models read update_page_id on asks and session records,
-            # which this schema lacks, so the column stands in on both tables for
-            # the seed alone, and the next block drops it again.
+            # The current launch seed reads the page and mail delivery fields.
+            # Supply them for the seed, then restore the published schema before upgrading.
             for table in ("asks", "factory_session_records"):
                 connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN update_page_id VARCHAR")
+            connection.exec_driver_sql("ALTER TABLE factory_mail ADD COLUMN manually_delivered_at DATETIME")
         # The historical ask schema cannot serve the current broker's relaunch query.
         # Seed the launch and its session record before adding the historical ask rows below.
         with write_transaction(db_uri=factory_home.db_uri) as session:
@@ -388,6 +388,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             config.attributes["connection"] = connection
             for table in ("asks", "factory_session_records"):
                 connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN update_page_id")
+            connection.exec_driver_sql("ALTER TABLE factory_mail DROP COLUMN manually_delivered_at")
             connection.exec_driver_sql(
                 "INSERT INTO factory_pending_claude_observations "
                 "(session_id, launch_seq, digest, prompt_id, at, observation) "
@@ -637,6 +638,8 @@ def test_start_and_mail_join_preserves_published_data(factory_home, tip):
                 "ix_factory_mail_inbox": ["to_session", "read_at", "created_at"],
                 "ix_factory_mail_sent": ["from_session", "to_session", "created_at"],
                 "ix_factory_mail_chain": ["chain_id", "to_session"],
+                "ix_factory_mail_history_incoming": ["user_id", "project_id", "to_session", "created_at", "id"],
+                "ix_factory_mail_history_outgoing": ["user_id", "project_id", "from_session", "created_at", "id"],
             }
             assert "ck_factory_mail_kind" in {check["name"] for check in schema.get_check_constraints("factory_mail")}
             assert connection.exec_driver_sql("SELECT ask_id, start_request_digest FROM asks").all() == [
@@ -644,6 +647,43 @@ def test_start_and_mail_join_preserves_published_data(factory_home, tip):
             ]
             mail = connection.exec_driver_sql("SELECT id, body, read_at FROM factory_mail").all()
             assert mail == ([] if start_tip else [("prior-mail", "Ready to start", "2026-01-02")])
+    finally:
+        engine.dispose()
+
+
+def test_mail_history_and_delivery_upgrade_downgrade_preserve_legacy_rows(factory_home):
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    previous, revision = "94b07d8f1ce2", "d1a76f53be90"
+    indexes = {"ix_factory_mail_history_incoming", "ix_factory_mail_history_outgoing"}
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, previous)
+            connection.exec_driver_sql(
+                "INSERT INTO factory_mail(id, user_id, project_id, to_session, subject, body, kind, created_at) "
+                "VALUES ('prior', 'owner', 'project', 'receiver', 'prior subject', 'prior body', 'mail', '2026-12-01')"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO factory_send_records(record_id, owner_user_id, project_id, session_id, agent_name, harness, "
+                "box, state, launch_seq, created_at, updated_at) VALUES ('prior-send', 'owner', 'project', 'receiver', "
+                "'receiver', 'claude_code', 'mail', 'queued', 1, '2026-12-01', '2026-12-01')"
+            )
+            command.upgrade(config, revision)
+            assert connection.exec_driver_sql("SELECT body, manually_delivered_at FROM factory_mail").all() == [("prior body", None)]
+            assert connection.exec_driver_sql("SELECT record_id, mail_ids FROM factory_send_records").all() == [("prior-send", None)]
+            assert indexes <= {item["name"] for item in inspect(connection).get_indexes("factory_mail")}
+            command.downgrade(config, previous)
+            assert connection.exec_driver_sql("SELECT body FROM factory_mail").all() == [("prior body",)]
+            assert connection.exec_driver_sql("SELECT record_id FROM factory_send_records").all() == [("prior-send",)]
+            assert not indexes.intersection(item["name"] for item in inspect(connection).get_indexes("factory_mail"))
+            for table, field in (("factory_mail", "manually_delivered_at"), ("factory_send_records", "mail_ids")):
+                assert field not in {column["name"] for column in inspect(connection).get_columns(table)}
     finally:
         engine.dispose()
 

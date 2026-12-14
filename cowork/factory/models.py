@@ -1345,6 +1345,8 @@ class FactorySendRecordRow(FactoryModel, table=True):
 
     #: Desktop main's id, ``SEND_RECORD_ID_PATTERN``.
     record_id: str = Field(primary_key=True)
+    #: Rule-held messages this manual mail command claimed. NULL predates exact claims or belongs to another box.
+    mail_ids: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     owner_user_id: str
     project_id: str
     session_id: str
@@ -1525,6 +1527,10 @@ class MeasurementToolObservation(FactoryModel, table=True):
 #: and ``peer_message`` a Claude Code peer message the Cowork mod held.
 MailKind = Literal["mail", "notice", "peer_message"]
 
+# Use the same literal predicate in the desktop history query so SQLite can
+# use these partial indexes even with bound session and cursor values.
+PEER_HISTORY_FILTER = "kind IN ('mail', 'peer_message') AND to_session <> 'user'"
+
 
 class MailMessage(FactoryModel, table=True):
     """One message to one of a user's agents in one Cowork project. The log is
@@ -1537,6 +1543,10 @@ class MailMessage(FactoryModel, table=True):
         sa.Index("ix_factory_mail_inbox", "to_session", "read_at", "created_at"),
         sa.Index("ix_factory_mail_sent", "from_session", "to_session", "created_at"),
         sa.Index("ix_factory_mail_chain", "chain_id", "to_session"),
+        sa.Index("ix_factory_mail_history_incoming", "user_id", "project_id", "to_session", "created_at", "id",
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER)),
+        sa.Index("ix_factory_mail_history_outgoing", "user_id", "project_id", "from_session", "created_at", "id",
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER)),
     )
 
     id: str = Field(primary_key=True, max_length=64)
@@ -1556,6 +1566,8 @@ class MailMessage(FactoryModel, table=True):
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: Set when a wait announced this message to its receiver, which wakes once per message.
     announced_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: Set once when a manual delivery command covering this message reached the terminal.
+    manually_delivered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     done_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
 

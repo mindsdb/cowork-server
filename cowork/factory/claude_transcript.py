@@ -242,14 +242,6 @@ def mail_prompt_origin(
     return "unknown"
 
 
-def is_mail_task_notification(
-    *, path: str | None, conversation: str, prompt_id: str | None, prompt: str, config_dir: str | None = None,
-) -> bool:
-    """Whether the exact notice was verified as a native task notification."""
-    return mail_prompt_origin(path=path, conversation=conversation, prompt_id=prompt_id,
-                              prompt=prompt, config_dir=config_dir) == "native"
-
-
 def read_transcript_calls(path: str) -> TranscriptCalls | None:
     """Parse the transcript's tail. None means there is no transcript to read.
 

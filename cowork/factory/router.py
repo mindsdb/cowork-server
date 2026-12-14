@@ -97,8 +97,12 @@ def _db_uri() -> str:
 
 
 @router.get("/sessions/{session_id}/messages", dependencies=[Depends(require_single_user)])
-def agent_messages(session_id: str, owner: str = Depends(require_factory_owner)) -> MailHistory:
-    history = read_history(db_uri=_db_uri(), owner=owner, session_id=session_id)
+def agent_messages(
+    session_id: str, owner: str = Depends(require_factory_owner),
+    before: str | None = Query(default=None, min_length=1, max_length=64),
+    revision: str | None = Query(default=None, min_length=1, max_length=64),
+) -> MailHistory:
+    history = read_history(db_uri=_db_uri(), owner=owner, session_id=session_id, before=before, revision=revision)
     if history is None:
         raise HTTPException(status_code=404, detail="session_not_found")
     return history

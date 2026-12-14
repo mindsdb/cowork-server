@@ -8,6 +8,7 @@ from itertools import batched
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
@@ -50,12 +51,19 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
         if matches:
             return matches[0] if len(matches) == 1 else None
     clocks = clocks.where(FactoryEventRow.kind == "turn.started")
-    # ID-less hook and agent-list openers can match by event time only after the
-    # interval closes. Another open interval containing this time is still a candidate.
-    eligible = sa.or_(FactoryEventRow.source == "agent_view",
+    # A sidecar mail opener gains a prompt ID only if a later native receipt proves it.
+    # In its absence, a unique closed interval can identify a provider request.
+    receipt = aliased(FactoryEventRow)
+    mail_opener = sa.and_(FactoryEventRow.source == "sidecar", col(FactoryEventRow.data)["opened_by"].as_string() == "mail")
+    known_mail_prompt = sa.exists(select(receipt.seq).where(
+        receipt.session_id == session_id, receipt.seq > launch_seq, receipt.kind == "mail.wake_observed",
+        receipt.source == "hook", col(receipt.prompt_id).is_not(None),
+        col(receipt.data)["turn_index"].as_integer() == MeasurementClock.turn_index,
+    ).correlate(MeasurementClock))
+    eligible = sa.or_(FactoryEventRow.source == "agent_view", sa.and_(mail_opener, ~known_mail_prompt),
                       sa.and_(FactoryEventRow.source == "hook", col(FactoryEventRow.prompt_id).is_(None)))
     # A report without a prompt cannot rule out an overlapping opener with a known ID.
-    candidate = col(FactoryEventRow.source).in_(("agent_view", "hook")) if observation.prompt_id is None else eligible
+    candidate = sa.or_(mail_opener, col(FactoryEventRow.source).in_(("agent_view", "hook"))) if observation.prompt_id is None else eligible
     matches = session.execute(clocks.add_columns(sa.func.max(sa.case((eligible, 1), else_=0))).where(
         candidate, MeasurementClock.began_at <= observation.at,
         sa.or_(col(MeasurementClock.ended_at).is_(None), col(MeasurementClock.ended_at) >= observation.at),

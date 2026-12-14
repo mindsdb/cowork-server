@@ -13,9 +13,11 @@ from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionChanges, PermissionWait
 from cowork.factory.claude_hook_mapping import hook_envelope, map_observation
-from cowork.factory.claude_mail_feedback import feedback_tab, finish_feedback
+from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
-from cowork.factory.mail_wake import NATIVE_FEEDBACK_PREFIX, NATIVE_FEEDBACK_SUFFIX, issued_wake_id
+from cowork.factory.mail_wake import (
+    NATIVE_FEEDBACK_PREFIX, NATIVE_FEEDBACK_SUFFIX, ambiguous_wake_line, issued_wake_id, observe_wake_delivery, pending_wake_line,
+)
 from cowork.factory.contract import SESSION_ID_PATTERN, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.measurement_boundaries import last_turn_index, recorded_boundary
@@ -294,11 +296,17 @@ def feedback_origin(hook: ReceivedHook) -> Literal["native", "human", "unknown"]
     scope = hook.capability.scope
     with read_transaction(db_uri=scope.db_uri) as db:
         tab = feedback_tab(db, hook)
-        if tab is None or _mail_feedback(db=db, hook=hook, line=line) is None:
+        if tab is None or settled_feedback(db, hook) or not outstanding_feedback(db, hook, line):
             return "unknown"
         config_dir = tab.claude_config_dir
-    return mail_prompt_origin(path=payload.transcript_path, conversation=payload.session_id, prompt_id=payload.prompt_id,
+    return mail_prompt_origin(path=feedback_transcript(payload), conversation=payload.session_id, prompt_id=payload.prompt_id,
                               prompt=payload.prompt, config_dir=config_dir)
+
+
+def outstanding_feedback(db: Session, hook: ReceivedHook, line: str) -> bool:
+    return (_mail_feedback(db=db, hook=hook, line=line) is not None
+            or pending_wake_line(session=db, scope=hook.capability.scope, session_id=hook.capability.session_id, line=line)
+            or ambiguous_wake_line(session=db, scope=hook.capability.scope, session_id=hook.capability.session_id, line=line))
 
 
 def _mail_feedback(*, db: Session, hook: ReceivedHook, line: str) -> events.MailWakeObserved | None:
@@ -338,19 +346,31 @@ def store_hook_with_permissions(
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
         return False, None
     origin = hook.feedback_origin or feedback_origin(hook)
-    wake_line = feedback_candidate(hook) if origin == "native" else None
+    line = feedback_candidate(hook)
     changes = PermissionChanges()
     with writer_lock(db_uri=scope.db_uri):
         with write_transaction(db_uri=scope.db_uri) as db:
-            if hook.feedback_admitted and not finish_feedback(db, hook):
-                return False, None  # A concurrent recovery already committed this hook.
-            if hook.feedback_admitted and origin == "unknown" and feedback_tab(db, hook) is not None:
-                line = feedback_candidate(hook)
-                if line is not None and _mail_feedback(db=db, hook=hook, line=line) is not None:
-                    # An exact issued notice is still open, but who submitted it cannot be proven.
-                    # Keep the turn and its relay chain; mint neither a human opener nor native provenance.
+            if line is not None:
+                if settled_feedback(db, hook):
                     return False, None
-            current, stored = _store_in_transaction(db, hook, permissions, changes, wake_line=wake_line)
+                admission = admitted_feedback(db, hook) if hook.feedback_admitted else None
+                if hook.feedback_admitted and admission is None:
+                    return False, None
+                bound = feedback_tab(db, hook) is not None
+                unmatched = origin == "unknown" and (hook.feedback_admitted or (bound and outstanding_feedback(db, hook, line)))
+                if origin == "native":
+                    if not bound or ambiguous_wake_line(session=db, scope=scope, session_id=hook.capability.session_id, line=line):
+                        unmatched = True
+                    elif pending_wake_line(session=db, scope=scope, session_id=hook.capability.session_id, line=line):
+                        unmatched = not observe_wake_delivery(session=db, scope=scope, session_id=hook.capability.session_id, line=line)
+                    else:
+                        unmatched = _mail_feedback(db=db, hook=hook, line=line) is None
+                if unmatched:
+                    retain_unmatched_feedback(db, hook)
+                    return False, None
+                if admission is not None:
+                    db.delete(admission)
+            current, stored = _store_in_transaction(db, hook, permissions, changes, wake_line=line if origin == "native" else None)
         changes.after_commit(scope.db_uri, observed=stored)
     return current, changes.wait
 
@@ -443,8 +463,12 @@ def _store_in_transaction(
         if matched is not None:
             turn_index = matched
         current = not stale_turn
-    if current and tab is not None and payload.agent_id is None and payload.permission_mode is not None:
+    if (current and tab is not None and payload.agent_id is None and payload.permission_mode is not None
+            and tab.permission_mode != payload.permission_mode):
+        from cowork.factory.mail_wake import notify_mail_permission_change
+
         tab.permission_mode = payload.permission_mode
+        notify_mail_permission_change(db, session_id=session_id)
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
     if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):

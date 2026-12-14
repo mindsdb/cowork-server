@@ -825,6 +825,16 @@ async def test_repair_recovers_a_missing_or_damaged_shim(store, name):
         assert shim.stat().st_mode & 0o777 == 0o700
 
 
+async def test_claude_launch_requires_the_mail_helper(store):
+    recorded_go(store)
+    async with _client() as client:
+        assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP, params={"helper": "cowork-mcp"})).status_code == 204
+        (store.home / "bin" / "cowork-mail").mkdir()
+        assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP, params={"helper": "cowork-mail"})).status_code == 503
+        refused = await check(client, session_id=_session())
+        assert (refused.status_code, refused.json()["detail"]) == (409, "mcp_shim_unavailable")
+
+
 async def test_exit_before_spawn_registration_keeps_the_final_state(store):
     from cowork.factory.session_launches import active_launch_named
 

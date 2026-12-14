@@ -10,10 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
-from cowork.factory.credentials import MAIL_WAIT_PATH, MCP_PATH
-from cowork.factory.mail_wake import MailWaitAnswer, wait_for_idle_mail
+from cowork.factory.credentials import MAIL_WAIT_PATH, MCP_PATH, MCP_TOKEN_HEADER
+from cowork.factory.mail_wake import MailWaitAnswer, confirm_wake_receipt, wait_for_idle_mail
 from cowork.factory.mcp_bridge import (
-    MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
+    MAIL_RECEIPT_HEADER, MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
     initialize_result,
 )
 from cowork.factory.mcp_questions import QuestionRequest, question_calls
@@ -64,12 +64,18 @@ def _question_request(request: Request, request_id: object) -> QuestionRequest |
     return QuestionRequest(client=client, request_id=request_id, retry=retry is not None, started_at=started_at)
 
 
-@router.post(MAIL_WAIT_PATH)
+@router.post(MAIL_WAIT_PATH, response_model_exclude_none=True)
 async def receive_mail_wait(request: Request) -> MailWaitAnswer:
     # The socket middleware bound the caller to its own session before dispatch.
+    if (receipt := request.headers.get(MAIL_RECEIPT_HEADER)) is not None:
+        if not re.fullmatch("[0-9a-f]{32}", receipt):
+            raise HTTPException(status_code=422, detail="Invalid mail receipt")
+        await asyncio.to_thread(confirm_wake_receipt, capability=request.state.capability,
+                                token=request.headers[MCP_TOKEN_HEADER], receipt=receipt)
+        return MailWaitAnswer()
     watch = DisconnectWatch(request.receive)
     try:
-        return await watch.prepare(wait_for_idle_mail(capability=request.state.capability))
+        return await watch.prepare(wait_for_idle_mail(capability=request.state.capability, token=request.headers[MCP_TOKEN_HEADER]))
     except (ClientDisconnect, asyncio.CancelledError):
         return MailWaitAnswer()
     finally:

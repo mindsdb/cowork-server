@@ -147,7 +147,7 @@ def plugin_skills(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> list[
     ]
 
 
-def reinstall_mcp_shim_if_missing() -> None:
+def reinstall_mcp_shim_if_missing(*, helper: str | None = None) -> None:
     """Install or repair the MCP bridge and mail-wait shims with this sidecar's interpreter."""
     if sys.platform == "win32":
         # The engine starts the installed Python module directly on Windows.
@@ -156,7 +156,7 @@ def reinstall_mcp_shim_if_missing() -> None:
         check_listener()
         return
     home = cowork_home()
-    install_mcp_shim(home=home)
+    install_mcp_shim(home=home, helper=helper)
 
 
 def _launch_names(*, flow_agent: FlowAgent, work_item_id: str) -> list[str]:
@@ -565,7 +565,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
         raise GoRefused(status_code=409, detail="go_unsupported")
     started = time.monotonic()
     try:
-        reinstall_mcp_shim_if_missing()
+        reinstall_mcp_shim_if_missing(helper="cowork-mcp" if request.harness == "codex_tab" else None)
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)

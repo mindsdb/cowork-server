@@ -638,7 +638,7 @@ async def test_a_launch_still_open_is_not_reopened(store):
 
 async def test_a_shim_that_cannot_be_repaired_refuses_the_relaunch_as_the_sidecars_own_failure(store, monkeypatch):
     """A failed repair, as on a full disk, answers 503 as the repair route does, not a client's 409."""
-    def broken() -> None:
+    def broken(*, helper) -> None:
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(relaunch_module, "reinstall_mcp_shim_if_missing", broken)

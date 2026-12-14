@@ -9,7 +9,7 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory.claude_transcript import transcript_conversation
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
 
 _KIND = "mail_feedback"
+_SETTLED = "settled_mail_feedback"
 # No shell environment, working directory, capability or tool data is needed to replay this submit.
 _FIELDS = {"hook_event_name", "session_id", "prompt_id", "transcript_path", "prompt", "started_at"}
 
@@ -36,10 +37,11 @@ def _receipt_id(payload: UserPromptSubmit) -> str | None:
     return "mail-feedback:" + hashlib.sha256(pair.encode("ascii")).hexdigest()
 
 
-def _has_transcript(payload: UserPromptSubmit) -> bool:
+def feedback_transcript(payload: UserPromptSubmit) -> str | None:
     path = payload.transcript_path
-    return bool(path and len(path) <= CODEX_HOME_MAX_CHARS and ".." not in PurePath(path).parts
-                and transcript_conversation(path) == payload.session_id)
+    if path and len(path) <= CODEX_HOME_MAX_CHARS and ".." not in PurePath(path).parts and transcript_conversation(path) == payload.session_id:
+        return path
+    return None
 
 
 def _same_submit(row: FactoryPromptSubmission, payload: UserPromptSubmit) -> bool:
@@ -49,8 +51,30 @@ def _same_submit(row: FactoryPromptSubmission, payload: UserPromptSubmit) -> boo
     except ValidationError:
         return False
     return (saved.session_id, saved.prompt_id, saved.prompt, saved.transcript_path) == (
-        payload.session_id, payload.prompt_id, payload.prompt, payload.transcript_path,
+        payload.session_id, payload.prompt_id, payload.prompt, feedback_transcript(payload),
     )
+
+
+def settled_feedback(db: Session, hook: ReceivedHook) -> bool:
+    """Look up the submitted prompt in its original launch and conversation, even after a later wake."""
+    key = _receipt_id(hook.payload)
+    scope = hook.capability.scope
+    if key is None or scope is None or scope.launch_seq is None:
+        return False
+    row = db.get(FactoryPromptSubmission, (scope.launch_seq, key))
+    if row is not None and row.kind == _SETTLED and row.prompt == hashlib.sha256(hook.payload.prompt.encode()).hexdigest():
+        return True
+    # A native receipt already has a durable identity, including on older builds. Claude can
+    # give a queued human submission its running turn's ID, so match its submitted text as well.
+    known = select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == hook.capability.session_id, FactoryEventRow.seq > scope.launch_seq,
+        FactoryEventRow.harness_session_id == hook.payload.session_id, FactoryEventRow.prompt_id == hook.payload.prompt_id,
+        FactoryEventRow.source == "hook",
+    )
+    return db.exec(known.where(
+        (FactoryEventRow.kind == "mail.wake_observed") |
+        ((FactoryEventRow.kind == "turn.started") & (col(FactoryEventRow.data)["prompt"].as_string() == hook.payload.prompt)),
+    ).limit(1)).first() is not None
 
 
 def feedback_tab(db: Session, hook: ReceivedHook) -> FactoryHostedTab | None:
@@ -74,7 +98,7 @@ def feedback_tab(db: Session, hook: ReceivedHook) -> FactoryHostedTab | None:
 
 def admit_feedback(hook: ReceivedHook) -> bool:
     """Persist this exact issued wake in the private store before the socket acknowledges the submit."""
-    from cowork.factory.claude_hook_adapter import _mail_feedback, feedback_candidate
+    from cowork.factory.claude_hook_adapter import feedback_candidate, outstanding_feedback
 
     scope = hook.capability.scope
     payload = hook.payload
@@ -82,32 +106,42 @@ def admit_feedback(hook: ReceivedHook) -> bool:
         return False
     line = feedback_candidate(hook)
     key = _receipt_id(payload)
-    if line is None or key is None or not _has_transcript(payload):
+    if line is None or key is None:
         return False
     with write_transaction(db_uri=scope.db_uri) as db:
-        if feedback_tab(db, hook) is None or _mail_feedback(db=db, hook=hook, line=line) is None:
+        if feedback_tab(db, hook) is None or settled_feedback(db, hook) or not outstanding_feedback(db, hook, line):
             return False
         existing = db.get(FactoryPromptSubmission, (scope.launch_seq, key))
         if existing is None:
+            saved = payload.model_copy(update={"transcript_path": feedback_transcript(payload)})
             db.add(FactoryPromptSubmission(launch_seq=scope.launch_seq, id=key, kind=_KIND, native_turn=payload.prompt_id,
-                                           at=hook.received_at, prompt=payload.model_dump_json(include=_FIELDS, exclude_none=True),
+                                           at=hook.received_at, prompt=saved.model_dump_json(include=_FIELDS, exclude_none=True),
                                            spans=[]))
         return existing is None or (existing.kind == _KIND and _same_submit(existing, payload))
 
 
-def finish_feedback(db: Session, hook: ReceivedHook) -> bool:
-    """Claim the exact durable admission in the transaction that also settles the hook."""
-    scope = hook.capability.scope
-    if scope is None or scope.launch_seq is None or not isinstance(hook.payload, UserPromptSubmit):
-        return False
+def admitted_feedback(db: Session, hook: ReceivedHook) -> FactoryPromptSubmission | None:
+    """Find this worker's exact admission before it can act on a wake."""
     key = _receipt_id(hook.payload)
     if key is None:
-        return False
-    row = db.get(FactoryPromptSubmission, (scope.launch_seq, key))
-    if row is None or row.kind != _KIND or row.at != hook.received_at or not _same_submit(row, hook.payload):
-        return False
-    db.delete(row)
-    return True
+        return None
+    row = db.get(FactoryPromptSubmission, (hook.capability.scope.launch_seq, key))
+    return row if row is not None and row.kind == _KIND and row.at == hook.received_at and _same_submit(row, hook.payload) else None
+
+
+def retain_unmatched_feedback(db: Session, hook: ReceivedHook) -> None:
+    """Keep the submission identity when no particular mail opener can carry a receipt."""
+    key = _receipt_id(hook.payload)
+    if key is None:
+        return
+    digest = hashlib.sha256(hook.payload.prompt.encode()).hexdigest()
+    row = db.get(FactoryPromptSubmission, (hook.capability.scope.launch_seq, key))
+    if row is None:
+        db.add(FactoryPromptSubmission(launch_seq=hook.capability.scope.launch_seq, id=key, native_turn=hook.payload.prompt_id,
+                                       at=hook.received_at, kind=_SETTLED, prompt=digest, spans=[]))
+    else:
+        row.kind = _SETTLED
+        row.prompt = digest
 
 
 def _restore(db: Session, db_uri: str, row: FactoryPromptSubmission) -> ReceivedHook | None:
@@ -124,7 +158,7 @@ def _restore(db: Session, db_uri: str, row: FactoryPromptSubmission) -> Received
     except ValidationError:
         return None
     if (not payload.model_fields_set.issubset(_FIELDS) or row.native_turn != payload.prompt_id
-            or row.id != _receipt_id(payload) or not _has_transcript(payload)):
+            or row.id != _receipt_id(payload) or payload.transcript_path != feedback_transcript(payload)):
         return None
     scope = SessionScope(db_uri=db_uri, user_id=launch.user_id, project_id=launch.project_id,
                          work_item_id=launch.work_item_id, harness="claude_code", flow_agent=data.flow_agent,

@@ -160,12 +160,6 @@ def _origin(path, *, conversation="conversation", prompt_id="native-prompt", pro
                                               prompt_id=prompt_id, prompt=prompt)
 
 
-def _is_native(path, *, conversation="conversation", prompt_id="native-prompt", prompt=MAIL_PROMPT):
-    return claude_transcript.is_mail_task_notification(
-        path=str(path) if path else None, conversation=conversation, prompt_id=prompt_id, prompt=prompt,
-    )
-
-
 @pytest.fixture
 def mail_transcript(transcript, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(transcript.parents[2]))
@@ -177,16 +171,13 @@ def test_native_mail_prompt_with_the_same_text_pasted_later(mail_transcript):
     typed = {**NATIVE_NOTIFICATION, "promptId": "typed-prompt", "promptSource": "typed", "turnOrigin": "human",
              "origin": {"kind": "human"}}
     _write(mail_transcript, NATIVE_NOTIFICATION, typed)
-    assert _is_native(mail_transcript)
-    assert not _is_native(mail_transcript, prompt_id="typed-prompt")
     assert _origin(mail_transcript) == "native"
     assert _origin(mail_transcript, prompt_id="typed-prompt") == "human"
     assert _origin(mail_transcript, prompt_id="other") == "unknown"
     assert _origin(mail_transcript, conversation="other") == "unknown"
     assert _origin(mail_transcript, prompt_id="typed-prompt", prompt=MAIL_PROMPT + " ") == "unknown"
-    assert not _is_native(mail_transcript, prompt_id=None)
-    assert not _is_native(mail_transcript, prompt=MAIL_PROMPT + " ")
-    assert not _is_native(mail_transcript, conversation="other")
+    assert _origin(mail_transcript, prompt_id=None) == "unknown"
+    assert _origin(mail_transcript, prompt=MAIL_PROMPT + " ") == "unknown"
 
 
 @pytest.mark.parametrize("wrong", [
@@ -197,7 +188,7 @@ def test_native_mail_prompt_with_the_same_text_pasted_later(mail_transcript):
 ])
 def test_only_the_exact_native_mail_envelope_counts(mail_transcript, wrong):
     _write(mail_transcript, {**NATIVE_NOTIFICATION, **wrong})
-    assert not _is_native(mail_transcript)
+    assert _origin(mail_transcript) == "unknown"
 
 
 def test_a_regular_prompt_never_checks_the_filesystem(mail_transcript, monkeypatch):
@@ -206,18 +197,18 @@ def test_a_regular_prompt_never_checks_the_filesystem(mail_transcript, monkeypat
 
     monkeypatch.setattr(claude_transcript.Path, "resolve", unexpected)
     monkeypatch.setattr(claude_transcript, "opened_subdir_nofollow", unexpected)
-    assert not _is_native(mail_transcript, prompt="Please open my messages.")
+    assert _origin(mail_transcript, prompt="Please open my messages.") == "unknown"
 
 
 def test_missing_transcript_and_an_untrusted_config_folder_are_no_evidence(mail_transcript, tmp_path):
-    assert not _is_native(None)
-    assert not _is_native(mail_transcript)
+    assert _origin(None) == "unknown"
+    assert _origin(mail_transcript) == "unknown"
     outside = tmp_path / "another-config" / "projects" / "-Users-me-work" / mail_transcript.name
     _write(outside, NATIVE_NOTIFICATION)
-    assert not _is_native(outside)
-    assert not _is_native("relative/projects/folder/conversation.jsonl")
+    assert _origin(outside) == "unknown"
+    assert _origin("relative/projects/folder/conversation.jsonl") == "unknown"
     _write(mail_transcript.with_name("other.jsonl"), NATIVE_NOTIFICATION)
-    assert not _is_native(mail_transcript.with_name("other.jsonl"))
+    assert _origin(mail_transcript.with_name("other.jsonl")) == "unknown"
 
 
 @pytest.mark.skipif(not claude_transcript.O_NOFOLLOW, reason="no POSIX links")
@@ -234,7 +225,6 @@ def test_a_link_under_the_config_folder_cannot_supply_native_evidence(mail_trans
         target = (outside, *outside.parents)[depth]
         link.parent.mkdir(parents=True)
         link.symlink_to(target, target_is_directory=depth > 0)
-    assert not _is_native(mail_transcript)
     assert _origin(mail_transcript) == "unknown"
 
 
@@ -243,14 +233,14 @@ def test_mail_evidence_reads_only_complete_records_in_the_bounded_tail(mail_tran
     monkeypatch.setattr(claude_transcript, "_MAIL_TAIL_BYTES", 1024)
     padding = {"message": "x" * 2048}
     _write(mail_transcript, NATIVE_NOTIFICATION, padding)
-    assert not _is_native(mail_transcript)
+    assert _origin(mail_transcript) == "unknown"
     _write(mail_transcript, padding, NATIVE_NOTIFICATION, tail='{"turnOrigin":"task_notification",')
-    assert _is_native(mail_transcript)
+    assert _origin(mail_transcript) == "native"
 
     # A record exactly the size of the window has its newline just before the read.
     _write(mail_transcript, padding, NATIVE_NOTIFICATION)
     monkeypatch.setattr(claude_transcript, "_MAIL_TAIL_BYTES", len(json.dumps(NATIVE_NOTIFICATION).encode()) + 1)
-    assert _is_native(mail_transcript)
+    assert _origin(mail_transcript) == "native"
 
 
 @pytest.mark.skipif(not claude_transcript.O_NOFOLLOW, reason="native transcript evidence requires no-follow file reads")
@@ -260,10 +250,10 @@ def test_launch_config_pins_the_profile_even_when_the_sidecar_uses_another(mail_
     _write(launched, NATIVE_NOTIFICATION)
     _write(mail_transcript, NATIVE_NOTIFICATION)
     args = {"conversation": "conversation", "prompt_id": "native-prompt", "prompt": MAIL_PROMPT}
-    assert claude_transcript.is_mail_task_notification(path=str(launched), config_dir=str(launch_config), **args)
-    assert not claude_transcript.is_mail_task_notification(path=str(mail_transcript), config_dir=str(launch_config), **args)
-    assert not claude_transcript.is_mail_task_notification(path=str(launched), **args)
-    assert not claude_transcript.is_mail_task_notification(path=str(mail_transcript), config_dir="relative", **args)
+    assert claude_transcript.mail_prompt_origin(path=str(launched), config_dir=str(launch_config), **args) == "native"
+    assert claude_transcript.mail_prompt_origin(path=str(mail_transcript), config_dir=str(launch_config), **args) == "unknown"
+    assert claude_transcript.mail_prompt_origin(path=str(launched), **args) == "unknown"
+    assert claude_transcript.mail_prompt_origin(path=str(mail_transcript), config_dir="relative", **args) == "unknown"
 
 
 @pytest.mark.parametrize("change", [

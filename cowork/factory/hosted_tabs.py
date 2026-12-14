@@ -176,6 +176,9 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 proposed = db.get(AskRow, go.go_proposal_ask_id) if go is not None and go.go_proposal_ask_id else go
                 if proposed is not None:
                     notify_proposer_in_transaction(session=db, row=proposed, started=picks.name)
+        from cowork.factory.mail_wake import notify_mail_permission_change
+
+        notify_mail_permission_change(db, session_id=session_id)
         if spawned.cowork_tools == "none":
             published_start = append_in_transaction(session=db, event=AdapterDegraded(
                 user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,

@@ -322,7 +322,7 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "box", "entered_at", "reason", "screen", "send_now", "session_id", "state", "text",
+        "box", "entered_at", "mail_batch_id", "reason", "screen", "send_now", "session_id", "state", "text",
     ]
     assert sorted(records.SendRecordRow.model_fields) == [
         "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "taken_at", "text",

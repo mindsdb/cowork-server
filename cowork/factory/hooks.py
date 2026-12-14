@@ -128,18 +128,20 @@ class HookReceiver:
 
         async def settle() -> None:
             from cowork.factory.claude_hook_adapter import feedback_origin
+            from cowork.factory.claude_mail_feedback import feedback_transcript
 
             assert self._consumer is not None
             if previous is not None:  # A restart may recover multiple receipts in order.
                 await asyncio.shield(previous[1])
             age = max(0.0, (datetime.now(UTC) - hook.received_at).total_seconds()) if recovered else 0.0
             deadline = monotonic() + max(0.0, _FEEDBACK_TIMEOUT - age)
+            can_read = feedback_transcript(hook.payload) is not None
             while True:
                 if self._closing:
                     return  # Keep the durable receipt for the next listener.
-                origin = await asyncio.to_thread(feedback_origin, hook)
+                origin = await asyncio.to_thread(feedback_origin, hook) if can_read else "unknown"
                 remaining = deadline - monotonic()
-                if origin != "unknown" or remaining <= 0:
+                if not can_read or origin != "unknown" or remaining <= 0:
                     break
                 try:
                     await asyncio.wait_for(observed.wait(), min(_FEEDBACK_RECHECK, remaining))
