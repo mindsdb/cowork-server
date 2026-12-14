@@ -1,10 +1,11 @@
 """In org mode each member's saved connections are their own.
 
 The org-mode vault holds API keys saved through the connector form. Keyed per
-org, every member's turn read every other member's keys, a save of the same
+org, a member's vault reads listed every member's keys, a save of the same
 account overwrote another member's record, and a member could untag files on
 another member's connection. Keyed per (org, user), none of that reaches
-another member. The local cases pin that desktop keeps its one vault.
+another member, and the older org-wide records stay visible only to a channel
+turn. The local cases pin that desktop keeps its one vault.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from cowork.server import create_app
 from cowork.services.connectors.connections import ConnectionsService
 from cowork.services.connectors.persist import (
     connection_a_new_save_replaces,
+    data_vault_at,
     own_vault_root,
     persist_connection,
     turn_vault_for_scope,
@@ -49,10 +51,10 @@ def org_mode(monkeypatch, sharepoint_stores):
     get_app_settings.cache_clear()
 
 
-def _save(scope: TenantScope, token: str) -> str:
+def _save(scope: TenantScope, token: str, *, vault=None) -> str:
     return persist_connection(
         ENGINE, METHOD, "", {"graph_name": "team-graph", "api_token": token},
-        user_label="Team graph", vault=vault_for_scope(scope), scope=scope,
+        user_label="Team graph", vault=vault or vault_for_scope(scope), scope=scope,
     )
 
 
@@ -66,7 +68,6 @@ def test_a_member_never_reads_another_members_connection(org_mode):
     assert vault_for_scope(ALICE).read_record(ENGINE, name) is not None
     assert vault_for_scope(BOB).read_record(ENGINE, name) is None
     assert vault_for_scope(BOB).list_connections() == []
-    # What Bob's agent turns and artifact backends read.
     assert turn_vault_for_scope(BOB).list_connections() == []
 
 
@@ -134,6 +135,30 @@ def test_the_replace_prompt_names_no_other_members_connection(org_client):
 
     alice = org_client.post("/api/v1/connectors/submissions/replaces", json=body, headers=_headers(ALICE_ID))
     assert alice.json()["replaces"]["label"] == "Team graph"
+
+
+def test_older_org_wide_records_reach_only_a_channel_turn(org_client):
+    # A record saved when the vault was one folder per org sits at the top of
+    # that folder, next to the members' `users/` folders.
+    org_folder = own_vault_root(CHANNEL)
+    assert own_vault_root(BOB).parent.parent == org_folder
+    name = _save(CHANNEL, "older-org-token", vault=data_vault_at(org_folder))
+
+    assert vault_for_scope(BOB).read_record(ENGINE, name) is None
+    assert vault_for_scope(BOB).list_connections() == []
+    assert turn_vault_for_scope(BOB).list_connections() == []
+    replaces = org_client.post(
+        "/api/v1/connectors/submissions/replaces",
+        json={
+            "connector_id": ENGINE, "method": METHOD, "name": "",
+            "values": {"graph_name": "team-graph", "api_token": "older-org-token"},
+        },
+        headers=_headers(BOB_ID),
+    )
+    assert replaces.status_code == 200
+    assert replaces.json() == {"replaces": None}
+
+    assert [c["name"] for c in turn_vault_for_scope(CHANNEL).list_connections()] == [name]
 
 
 def test_desktop_keeps_its_one_vault(sharepoint_stores):
