@@ -13,8 +13,9 @@ and PR review's frames gained a line after the base, right after the one that re
 list its provisional findings before it reads a repository's facts (``with_findings_first``).
 
 To capture the base again, export bde243d45 with `git archive`, copy both_ways_standards.py into its tests/factory,
-and run that file there as a test file with STANDARDS_BOTH_WAYS_CAPTURE naming this fixture's path and
-STANDARDS_BOTH_WAYS_COMMIT the full commit.
+and there replace its ``rejoined_path`` with ``pathlib.Path`` and drop the ``library_folders`` argument of its go, both
+of which came after bde243d45. Then run that file there as a test file with STANDARDS_BOTH_WAYS_CAPTURE naming this
+fixture's path and STANDARDS_BOTH_WAYS_COMMIT the full commit.
 """
 
 from collections.abc import Callable
