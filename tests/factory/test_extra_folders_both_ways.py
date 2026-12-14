@@ -4,7 +4,9 @@ below, which the same module captured in an export of c65d15d95, the factory-m0 
 Its hand-off lines also name `resume_card_write`, and its Review launches include the approval for GitHub thread actions.
 
 The fixture predates repository facts, so each base launch first gains their memory line and instruction
-(``_with_repository_facts``). A Project that lists no extra folders then launches every agent as the base did, and its
+(``_with_repository_facts``), and each Review launch gains its frame's line on provisional findings
+(``_with_findings_first``).
+A Project that lists no extra folders then launches every agent as the base did, and its
 configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
 instructions as one paragraph before the memory proposal instruction, to the macOS profile as each folder's .claude
@@ -17,6 +19,7 @@ import pytest
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.contract import FACTORY_PROJECT_EXTRA_FOLDERS_PATH
+from cowork.factory.launch_frame import FINDINGS_FIRST_AGENTS
 from cowork.factory.launch_memory import extra_folders_instruction
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.work_item_contracts import short_work_item_id
@@ -24,6 +27,7 @@ from tests.factory import test_engine_launch
 from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
+from tests.factory.test_standards_both_ways import with_findings_first
 from tests.factory.test_start_box import START
 
 api = test_engine_launch.api
@@ -57,10 +61,25 @@ def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
     })
 
 
+def _with_findings_first(launch: EngineLaunch) -> EngineLaunch:
+    """A Review ``launch`` with the line on provisional findings that the head's frame adds, in its config's
+    instructions and in its thread's."""
+    if launch.agent not in FINDINGS_FIRST_AGENTS:
+        return launch
+    thread = launch.thread_params["developerInstructions"]
+    return launch.model_copy(update={
+        "developer_instructions": with_findings_first(launch.developer_instructions),
+        "thread_params": {**launch.thread_params, "developerInstructions": with_findings_first(thread)},
+    })
+
+
 def _base(mode: PermissionMode) -> EngineLaunches:
-    """The base's launches in ``mode``, with repository facts' additions, which the fixture predates."""
+    """The base's launches in ``mode``, with repository facts' additions and the Review frame's line on provisional
+    findings, which the fixture predates."""
     run, = (run for run in BASE.runs if run.project_mode == mode)
-    return run.model_copy(update={"launches": [_with_repository_facts(launch) for launch in run.launches]})
+    return run.model_copy(update={
+        "launches": [_with_findings_first(_with_repository_facts(launch)) for launch in run.launches],
+    })
 
 
 async def _run(
