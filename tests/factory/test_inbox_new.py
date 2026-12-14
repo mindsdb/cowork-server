@@ -21,7 +21,7 @@ from cowork.factory.ask_records import Ask, AskQuestion, Grant
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, stream_position
-from cowork.factory.inbox_new import mark_read, release_due_reminders
+from cowork.factory.inbox_new import NewLine, NewLineParams, mark, mark_read, release_due_reminders
 from cowork.factory.inbox_view import in_view, report_in_view
 from cowork.factory.inbox_watch import emit_idle_waits, release_due_work_items
 from cowork.factory.library_contracts import summary_line
@@ -261,6 +261,22 @@ def test_an_ask_without_a_work_item_marks_no_row(store):
     assert store.unread() == {}
 
 
+def test_an_event_from_another_owner_marks_nothing(store):
+    store.append(ev.Failed(**{**store.scope(), "user_id": "someone-else"}, work_item_id=store.item_id, source="hook",
+                           data=ev.FailedData(reason="x")))
+
+    assert store.unread() == {}
+
+
+def test_an_older_mark_never_replaces_a_newer_one(store):
+    seq = store.ask(grant=Grant(type="command", command="make deploy"))
+    with write_transaction(db_uri=store.db_uri) as session:
+        mark(session=session, user_id=OWNER, work_item_id=store.item_id, seq=seq - 1,
+             line=NewLine(code="failed", params=NewLineParams(agent="build")))
+
+    assert store.unread()[store.item_id][0] == "ask.permission.command"
+
+
 # --- Opening an entry -------------------------------------------------------------------------------------------
 
 def mark_read_now(store: Store) -> None:
@@ -279,6 +295,16 @@ def test_opening_clears_the_mark_and_never_moves_back(store):
     assert store.unread() == {}
     # The entry keeps its place: the mark still orders it.
     assert store.changed_seq() == seq
+
+
+def test_a_read_past_the_streams_end_leaves_the_next_change_new(store):
+    with write_transaction(db_uri=store.db_uri) as session:
+        state = mark_read(session=session, user_id=OWNER, work_item_id=store.item_id, through_seq=10_000)
+        assert state.last_read_seq == stream_position(db_uri=store.db_uri).last_seq
+
+    store.ask(grant=Grant(type="command", command="make deploy"))
+
+    assert store.unread()[store.item_id][0] == "ask.permission.command"
 
 
 # --- Remind me later ---------------------------------------------------------------------------------------------
@@ -313,14 +339,30 @@ def test_a_new_ask_brings_a_reminded_item_back_and_a_finding_does_not(store):
 
 # --- The wait of an agent with no wait hook ---------------------------------------------------------------------
 
+def _idle(store: Store, *, seconds: int) -> None:
+    from cowork.factory.models import FactorySessionRow
+
+    with write_transaction(db_uri=store.db_uri) as session:
+        row = session.get(FactorySessionRow, "s-codex")
+        since = datetime.now(UTC) - timedelta(seconds=seconds)
+        row.projection = {**row.projection, "state": "idle", "state_since": since.isoformat()}
+
+
+def test_an_idle_codex_agent_out_of_view_waits_after_a_minute(store):
+    store.launch(session_id="s-codex", flow_agent="start_work", harness="codex_tab")
+    _idle(store, seconds=30)
+    assert emit_idle_waits(db_uri=store.db_uri) == 0
+    assert store.unread() == {}
+
+    _idle(store, seconds=61)
+    assert emit_idle_waits(db_uri=store.db_uri) == 1
+
+    assert store.unread() == {store.item_id: ("waiting", {"agent": "start_work"})}
+
+
 def test_an_idle_codex_agent_waits_once_per_idle_stretch_and_only_out_of_view(store):
     store.launch(session_id="s-codex", flow_agent="start_work", harness="codex_tab")
-    with write_transaction(db_uri=store.db_uri) as session:
-        from cowork.factory.models import FactorySessionRow
-
-        row = session.get(FactorySessionRow, "s-codex")
-        since = datetime.now(UTC) - timedelta(seconds=61)
-        row.projection = {**row.projection, "state": "idle", "state_since": since.isoformat()}
+    _idle(store, seconds=61)
 
     report_in_view(session_ids=["s-codex"])
     assert in_view(session_id="s-codex")
