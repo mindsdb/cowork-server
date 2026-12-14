@@ -16,8 +16,12 @@ because Claude Code keeps its own prompt after a hook's allow. Must stay free: e
 exactly the base's, an older release keeps every dialog in the tab, the coordinator's permission opens no ask, no
 allow goes out without ``updatedInput``, no typed answer or note lands in an ``asks`` row or an ``ask.*`` event, and
 no sent answer closes as withdrawn. Every changed cell names its reason in ``EXPLAINED``, every reason there names a
-changed cell, and each reason changes only the fields it names. DIALOG_ASKS_TABLE=<file> writes every changed cell
-for the pull request's table.
+changed cell, and each reason changes only the fields it names. DIALOG_ASKS_TABLE=<folder> writes each tool's
+changed cells to ``<tool>.json`` there, for the pull request's table.
+
+The head column runs one tool's cells at a time, so no test replays more than 120 cells. The shard runner dumps the
+stacks of a test that runs past 120 seconds, and a worker replaying all 888 cells under coverage beside two others
+crossed that mark and died during the dump.
 """
 
 import json
@@ -33,9 +37,8 @@ from tests.factory import dialog_asks_grid
 from tests.factory.dialog_asks_grid import DIALOG_TOOLS, INPUTS, NOTE, PARSER, PARTS, TYPED, Cell, Ending, Outcome, Tool
 
 FIXTURE = Path(__file__).parent / "fixtures" / "dialog_asks_base_09303061e.json"
-#: The module fixture ``head`` replays every cell of the grid, once on each worker that runs a test here, and on a CI
-#: runner under coverage that takes longer than the suite's 180 seconds.
-pytestmark = pytest.mark.timeout(600)
+#: Each tool's cells the module fixture ``head`` replays, once on each worker that runs one of that tool's tests.
+TOOLS = sorted({cell.tool for cell in dialog_asks_grid.cells()})
 
 
 class BaseRun(BaseModel):
@@ -99,9 +102,10 @@ SENT: dict[tuple[Tool, Ending], InboxAnswer] = {
 }
 
 
-@pytest.fixture(scope="module")
-def head(tmp_path_factory) -> dict[str, Outcome]:
-    folder = tmp_path_factory.mktemp("dialog-grid")
+@pytest.fixture(scope="module", params=TOOLS)
+def head(request, tmp_path_factory) -> dict[str, Outcome]:
+    """The head's outcome for each cell of one tool."""
+    folder = tmp_path_factory.mktemp(f"dialog-grid-{request.param}")
     db_uri = f"sqlite:///{folder}/cowork.db"
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("COWORK_HOME", str(folder))
@@ -110,7 +114,7 @@ def head(tmp_path_factory) -> dict[str, Outcome]:
 
         get_app_settings.cache_clear()
         run_factory_migrations(db_uri=db_uri)
-        outcomes = dialog_asks_grid.run(db_uri=db_uri, folder=folder)
+        outcomes = dialog_asks_grid.run(db_uri=db_uri, folder=folder, tools=frozenset({request.param}))
         get_app_settings.cache_clear()
     return outcomes
 
@@ -139,15 +143,22 @@ def test_the_grid_is_the_bases_grid():
     assert FIXTURE.stem == f"dialog_asks_base_{BASE.commit[:9]}"
 
 
+def test_every_reason_names_some_cell_of_the_grid():
+    """Each reason in ``EXPLAINED`` covers a cell of the grid, so with the next test each one names a changed cell."""
+    assert {_reason(cell, BASE.cells[key]) for key, cell in _cells().items()} - {None} == set(EXPLAINED)
+
+
 def test_every_changed_cell_names_its_reason(head):
     cells = _cells()
-    changed = {key: _reason(cells[key], BASE.cells[key]) for key in cells if head[key] != BASE.cells[key]}
+    changed = {key: _reason(cells[key], BASE.cells[key]) for key in head if head[key] != BASE.cells[key]}
     unexplained = sorted(key for key, reason in changed.items() if reason is None)
     assert unexplained == []
-    assert set(changed.values()) == set(EXPLAINED)
-    if table := os.environ.get("DIALOG_ASKS_TABLE"):
-        Path(table).write_text(json.dumps({
-            "base": BASE.commit, "changed": len(changed), "cells": len(cells),
+    assert set(changed.values()) == {_reason(cells[key], BASE.cells[key]) for key in head} - {None}
+    if folder := os.environ.get("DIALOG_ASKS_TABLE"):
+        tool = cells[next(iter(head))].tool
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        (Path(folder) / f"{tool}.json").write_text(json.dumps({
+            "base": BASE.commit, "tool": tool, "changed": len(changed), "cells": len(head),
             "by_reason": Counter(changed.values()),
             "rows": [{"cell": key, "reason": changed[key], "base": BASE.cells[key].model_dump(mode="json"),
                       "head": head[key].model_dump(mode="json")} for key in sorted(changed)],
@@ -155,8 +166,9 @@ def test_every_changed_cell_names_its_reason(head):
 
 
 def test_each_reason_changes_what_it_says(head):
-    for key, cell in _cells().items():
-        base, now = BASE.cells[key], head[key]
+    cells = _cells()
+    for key in head:
+        cell, base, now = cells[key], BASE.cells[key], head[key]
         reason = _reason(cell, base) if now != base else None
         if reason is None:
             continue
@@ -186,8 +198,9 @@ def test_each_reason_changes_what_it_says(head):
 
 
 def test_what_must_stay_free(head):
-    for key, cell in _cells().items():
-        now = head[key]
+    cells = _cells()
+    for key in head:
+        cell, now = cells[key], head[key]
         assert not now.text_stored, key
         assert not (now.inbox_status == 200 and now.state == "withdrawn"), key
         if cell.tool not in DIALOG_TOOLS and cell.tool != "mcp_empty_list":

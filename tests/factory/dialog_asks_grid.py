@@ -166,7 +166,9 @@ def _hook_json(decided: HookAnswer | dict | None) -> dict:
     return decided.body()
 
 
-def run(*, db_uri: str, folder: Path) -> dict[str, Outcome]:
+def run(*, db_uri: str, folder: Path, tools: frozenset[Tool] | None = None) -> dict[str, Outcome]:
+    """Each cell's outcome, or only the cells of ``tools``. A cell keeps its number in the whole grid either way, so
+    its session and conversation IDs don't depend on which tools run."""
     from cowork.factory.ask_answers import AskError
     from cowork.factory.ask_broker import get_ask_broker
     from tests.factory.claude_hook_driver import hook_asks, launch, stored_ask_text
@@ -174,6 +176,8 @@ def run(*, db_uri: str, folder: Path) -> dict[str, Outcome]:
     broker = get_ask_broker(db_uri=db_uri)
     outcomes: dict[str, Outcome] = {}
     for number, cell in enumerate(cells()):
+        if tools is not None and cell.tool not in tools:
+            continue
         session_id = f"grid-{number}"
         conversation = f"{number:08d}-0000-4000-8000-000000000000"
         transcript = folder / "projects" / "-work" / f"{conversation}.jsonl"
