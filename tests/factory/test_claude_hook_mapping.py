@@ -6,10 +6,12 @@ from datetime import UTC, datetime
 import pytest
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.coding.redaction import REDACTED
 from cowork.factory.claude_hook_mapping import map_observation
 from cowork.factory.event_stream import bounded_data
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
+from tests.factory.test_shell_commands import NESTED_CREDENTIALS
 
 
 def observation(kind, *, login="own_login", **fields):
@@ -149,6 +151,88 @@ def test_a_subagents_or_teammates_tool_is_marked_as_an_agents():
         tool_response="", agent_id="aworker2-abf942eec50562f7", agent_type="worker2",
     )
     assert map_observation(hook, turn_index=1).data.model_dump()["from_agent"] is True
+
+
+@pytest.mark.parametrize(("tool_input", "response", "background"), [
+    ({"command": "make test", "run_in_background": True}, {"stdout": ""}, True),
+    # The task id can sit past the 8 KiB the stored output keeps.
+    ({"command": "make test"}, {"stdout": "x" * 9000, "backgroundTaskId": "bash_1"}, True),
+    ({"command": "make test"}, {"stdout": "ok", "backgroundTaskId": ""}, False),
+    ({"command": "make test", "run_in_background": "true"}, "ok", False),
+])
+def test_a_background_command_is_marked_from_its_whole_response(tool_input, response, background):
+    hook = observation("PostToolUse", tool_use_id="b1", tool_name="Bash", tool_input=tool_input, tool_response=response)
+    event = map_observation(hook, turn_index=1)
+    assert event.data.background is background
+    assert ("background" in bounded_data(event=event)) is background
+
+
+@pytest.mark.parametrize(("response", "interrupted"), [
+    # The mark can sit past the 8 KiB the stored output keeps.
+    ({"stdout": "x" * 9000, "interrupted": True}, True),
+    ({"stdout": "ok", "interrupted": False}, False),
+    ({"stdout": "ok", "interrupted": "true"}, False),
+    ("interrupted", False),
+])
+def test_an_interrupted_command_is_marked_from_its_whole_response(response, interrupted):
+    hook = observation("PostToolUse", tool_use_id="i1", tool_name="Bash", tool_input={"command": "make test"},
+                       tool_response=response)
+    event = map_observation(hook, turn_index=1)
+    assert event.data.interrupted is interrupted
+    assert ("interrupted" in bounded_data(event=event)) is interrupted
+
+
+@pytest.mark.parametrize(("command", "response", "nonzero_exit"), [
+    # Claude Code reports exit 1 of these as a success, and says so only in returnCodeInterpretation.
+    ("test -f missing", {"stdout": "", "stderr": "", "interrupted": False,
+                         "returnCodeInterpretation": "Condition is false"}, True),
+    ("[ -d missing ]", {"stdout": "", "stderr": "", "interrupted": False,
+                        "returnCodeInterpretation": "Condition is false"}, True),
+    # The field can sit past the 8 KiB the stored output keeps.
+    ("git diff --quiet", {"stdout": "x" * 9000, "returnCodeInterpretation": "Files differ"}, True),
+    ("test -f uv.lock", {"stdout": "", "stderr": "", "interrupted": False}, False),
+    ("test -f uv.lock", {"stdout": "", "returnCodeInterpretation": ""}, False),
+    ("make test", "ok", False),
+])
+def test_an_exit_claude_code_reads_as_no_error_is_marked_from_its_whole_response(command, response, nonzero_exit):
+    hook = observation("PostToolUse", tool_use_id="e1", tool_name="Bash", tool_input={"command": command},
+                       tool_response=response)
+    event = map_observation(hook, turn_index=1)
+    assert (event.data.success, event.data.nonzero_exit) == (True, nonzero_exit)
+    assert ("nonzero_exit" in bounded_data(event=event)) is nonzero_exit
+
+
+@pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])
+def test_a_tool_keeps_the_folder_its_hook_input_names(kind):
+    result = {"tool_response": {"stdout": "ok"}} if kind == "PostToolUse" else {"error": "exit 1"}
+    hook = observation(kind, tool_use_id="c1", tool_name="Bash", tool_input={"command": "npm test"},
+                       cwd="/repo/packages/a", **result)
+    event = map_observation(hook, turn_index=1)
+    assert event.data.cwd == bounded_data(event=event)["cwd"] == "/repo/packages/a"
+    no_folder = map_observation(observation(kind, tool_use_id="c2", tool_name="Bash",
+                                            tool_input={"command": "npm test"}, **result), turn_index=1)
+    assert no_folder.data.cwd is None and "cwd" not in bounded_data(event=no_folder)
+
+
+def test_a_command_shlex_cant_split_keeps_its_text_unless_the_redactor_finds_a_credential():
+    heredoc = "uv run python - <<'EOF'\n# Check the parser's output\nimport app\nEOF"
+    kept = map_observation(observation("PostToolUse", tool_name="Bash", tool_use_id="h1", tool_input={
+        "command": heredoc}, tool_response={"stdout": "ok"}), turn_index=1)
+    assert kept.data.input == {"command": heredoc} and json.loads(kept.data.output) == {"stdout": "ok"}
+    hidden = map_observation(observation("PostToolUse", tool_name="Bash", tool_use_id="h2", tool_input={
+        "command": "PASSWORD=example-fixture-value echo it's done"}, tool_response={"stdout": "ok"}), turn_index=1)
+    assert (hidden.data.input, hidden.data.output) == ({"command": "[redacted]"}, "[redacted]")
+
+
+@pytest.mark.parametrize(("command", "hidden"), [
+    *((command, True) for command in NESTED_CREDENTIALS.values()),
+    ("curl https://api.example", False),
+], ids=[*NESTED_CREDENTIALS.keys(), "plain_curl"])
+def test_a_credential_in_a_nested_script_is_omitted_however_its_program_is_quoted(command, hidden):
+    event = map_observation(observation("PostToolUse", tool_name="Bash", tool_use_id="n1", tool_input={
+        "command": command}, tool_response={"stdout": "ok"}), turn_index=1)
+    assert event.data.input == {"command": REDACTED if hidden else command}
+    assert "hunter2" not in event.model_dump_json()
 
 
 @pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])

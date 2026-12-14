@@ -55,6 +55,10 @@ JSON_COPIES = (
 )
 #: Columns whose name reads like a work item's ID but hold something else.
 NOT_ITEM_IDS: dict[tuple[str, str], str] = {}
+#: Columns in a table a later revision creates, so they hold an item's UUID from their first row, with that revision.
+CREATED_AFTER_THE_REKEY = {
+    ("factory_memory_sources", "work_item_id"): "9137e8a10e7d",
+}
 
 REBUILT_TABLES = sorted({table for table, _ in ITEM_KEYS} | {"factory_branch_leases", "factory_work_item_prompts"})
 #: What an ID from before the migration looks like: the public ``wi_<id>`` or a bare row id.
@@ -72,7 +76,7 @@ def test_every_column_that_holds_a_work_item_id_is_walked():
         (table.name, column.name) for table in FACTORY_METADATA.tables.values() for column in table.columns
         if _names_an_item_id(table, column)
     }
-    listed = ITEM_KEYS | set(TEXT_COPIES) | set(NOT_ITEM_IDS)
+    listed = ITEM_KEYS | set(TEXT_COPIES) | set(NOT_ITEM_IDS) | set(CREATED_AFTER_THE_REKEY)
     assert in_metadata - listed == set()
     # No list names a column the schema no longer has.
     for table, column, *_ in [*listed, *JSON_COPIES]:
@@ -93,7 +97,7 @@ def test_the_migrated_store_has_no_work_item_id_column_the_walk_misses(factory_h
         }
     finally:
         connection.close()
-    assert migrated - ITEM_KEYS - set(TEXT_COPIES) - set(NOT_ITEM_IDS) == set()
+    assert migrated - ITEM_KEYS - set(TEXT_COPIES) - set(NOT_ITEM_IDS) - set(CREATED_AFTER_THE_REKEY) == set()
 
 
 def _values(value: Any, path: tuple[str, ...]) -> list[Any]:

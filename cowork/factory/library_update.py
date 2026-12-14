@@ -43,8 +43,8 @@ def _refused(*, detail: StartRefusal) -> AskError:
 
 
 def check_update_page(*, session: Session, owner_user_id: str, project_id: str, page_id: str | None, text: str) -> None:
-    """Refuse a Start that names a page its first agent can't update. A page in
-    the Trash counts as gone, as every Library read treats it."""
+    """Refuse a Start that names a page its first agent can't update. An archived
+    page counts as gone, as every Library read treats it."""
     if page_id is None:
         return
     page = _updatable_page(session=session, owner_user_id=owner_user_id, project_id=project_id, page_id=page_id)
@@ -81,7 +81,7 @@ def granted_page(
     *, session: Session, owner_user_id: str, project_id: str, session_id: str, page_id: str,
 ) -> LibraryPageRow | None:
     """The page ``session_id`` was started to update, when that page is ``page_id``
-    (``update_page_of``). A page in the Trash is returned as it is, so its
+    (``update_page_of``). An archived page is returned as it is, so its
     caller can answer ``not_found`` as it does for the writer.
     """
     if update_page_of(session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id) != page_id:
