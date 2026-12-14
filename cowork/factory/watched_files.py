@@ -6,7 +6,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import UUID
 
 from cowork.common.paths import (
@@ -113,19 +113,32 @@ def open_named_file(*, base: Path, parts: tuple[str, ...], host_root: bool = Fal
             os.close(fd)
 
 
-def read_named_file(*, base: Path, parts: tuple[str, ...], limit: int, host_root: bool = False) -> FileRead:
-    """Return a bounded snapshot or the reason there is no body to compare."""
+class NamedFileSnapshot(NamedTuple):
+    body: FileRead
+    modified_ns: int | None = None
+
+
+def read_named_file_snapshot(*, base: Path, parts: tuple[str, ...], limit: int, host_root: bool = False) -> NamedFileSnapshot:
+    """Read the bounded body and its modification time from the same pinned file."""
     try:
         with open_named_file(base=base, parts=parts, host_root=host_root) as fd:
-            size = os.fstat(fd).st_size
-            if size > limit:
-                return "too_large"
-            return b"".join(read_bounded(fd, size))
+            before = os.fstat(fd)
+            if before.st_size > limit:
+                return NamedFileSnapshot("too_large")
+            body = b"".join(read_bounded(fd, before.st_size))
+            after = os.fstat(fd)
+            stable = (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size)
+            return NamedFileSnapshot(body, before.st_mtime_ns if stable else None)
     except NotRegularFile:
-        return "not_regular"
+        return NamedFileSnapshot("not_regular")
     except OSError as error:
         if error.errno == errno.ELOOP:
-            return "link"
+            return NamedFileSnapshot("link")
         if error.errno in (errno.ENOENT, errno.ENOTDIR):
-            return "missing"
+            return NamedFileSnapshot("missing")
         raise
+
+
+def read_named_file(*, base: Path, parts: tuple[str, ...], limit: int, host_root: bool = False) -> FileRead:
+    """Return a bounded snapshot or the reason there is no body to compare."""
+    return read_named_file_snapshot(base=base, parts=parts, limit=limit, host_root=host_root).body

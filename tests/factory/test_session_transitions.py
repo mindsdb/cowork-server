@@ -842,10 +842,10 @@ def test_session_relaunch_reuses_a_conversation_or_opens_one_and_ignores_old_lif
 
 @pytest.mark.parametrize("intent", ["restore", "resume", "reopen"])
 @pytest.mark.parametrize("before", ["idle", "crashed_mid_turn", "exited", "ended"])
-def test_a_relaunch_on_the_recorded_conversation_starts_idle(intent, before):
+def test_a_relaunch_on_the_recorded_conversation_keeps_an_interrupted_step_only_after_restore(intent, before):
     """A relaunch passes ``--resume`` and no start line, so its first
-    session.started leaves the agent at its prompt: after a quit while idle,
-    after a crash mid-turn with no Interrupted, and after an exit or an end."""
+    session.started leaves the terminal at its prompt. A restored turn cut
+    short by a crash still requires the user to continue it."""
     agent = Agent()
     agent.working(harness_id="h1")
     agent.apply("turn.started", harness_id="h1", turn_index=1, opened_by="user")
@@ -863,8 +863,11 @@ def test_a_relaunch_on_the_recorded_conversation_starts_idle(intent, before):
                         relaunch=intent)
     assert (start.name, start.state, start.restoring) == ("Build b", "starting", True)
     row = agent.working(harness_id="h1")
-    assert (row.state, row.line_code, row.restoring, row.conversation_count) == ("idle", "idle", False, 1)
-    assert agent.apply("turn.started", harness_id="h1", turn_index=2, opened_by="user").state == "working"
+    expected = ("interrupted", "interrupted_step") if intent == "restore" and before == "crashed_mid_turn" else ("idle", "idle")
+    assert (row.state, row.line_code) == expected
+    assert (row.restoring, row.conversation_count) == (False, 1)
+    continued = agent.apply("turn.started", harness_id="h1", turn_index=2, opened_by="user")
+    assert (continued.state, continued.interrupted_step_at) == ("working", None)
 
 
 def limit_then_relaunch(*, intent: str, at: datetime | None = None, **reported) -> Agent:
