@@ -695,6 +695,56 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
         engine.dispose()
 
 
+def test_the_send_checks_rollback_drops_its_seven_columns_alone_and_upgrades_again(factory_home):
+    """Rolling back the send checks' revision ``ef7e5a025404`` drops the seven columns it adds and nothing else, and
+    the next upgrade adds them again. It is a sibling under the joins, so the rollback goes down to it first and then
+    one step down its own branch: a downgrade to the repository facts' join ``e97b69664e07`` leaves it in place."""
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    send_checks = {
+        ("library_tray_sends", "check_due_at"), ("library_tray_send_notes", "number"),
+        ("factory_send_records", "check_due_at"), ("factory_send_records", "reading_turn_index"),
+        ("factory_send_records", "read_at"), ("factory_send_records", "answered_at"),
+        ("factory_send_records", "resolved_at"),
+    }
+
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
+    try:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            every_column = all_columns(connection)
+            assert send_checks <= every_column
+            command.downgrade(config, "e97b69664e07")
+            assert "ef7e5a025404" in lineage.factory_heads(connection=connection)
+            assert send_checks <= all_columns(connection)
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "ef7e5a025404")
+            assert "ef7e5a025404" in lineage.factory_heads(connection=connection)
+            command.downgrade(config, "ef7e5a025404@-1")
+            assert lineage.factory_heads(connection=connection) == _heads_without(revision="ef7e5a025404")
+            assert all_columns(connection) == every_column - send_checks
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
+            assert all_columns(connection) == every_column
+    finally:
+        engine.dispose()
+
+
 def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone_and_upgrades_again(factory_home):
     """Rolling back the send records revision, once the work item UUID,
     standards and repository facts' revisions above it are rolled back, drops
