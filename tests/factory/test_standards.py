@@ -332,7 +332,9 @@ def _memory(monkeypatch, *, enabled: bool) -> None:
 def _fit_kind(store, flow_agent: FlowAgent) -> None:
     """Gives the store's work item, the only one in its project, a kind whose flow holds ``flow_agent``, as the
     agent's frame requires."""
-    kind = {"debug": "debug", "answer": "general", "pr_review": "pr_review"}.get(flow_agent)
+    kind = {
+        "build": "feature", "review": "feature", "debug": "debug", "answer": "general", "pr_review": "pr_review",
+    }.get(flow_agent)
     if kind is not None:
         with write_transaction(db_uri=store.db_uri) as db:
             db.exec(select(FactoryWorkItemRow).where(
@@ -368,6 +370,7 @@ async def test_the_go_with_no_standard_answers_the_memory_alone(store, monkeypat
     if cleared:
         for kind in StandardSlot:
             save_standard(db_uri=store.db_uri, owner=OWNER, kind=kind, text="  \n", source_name=None)
+    _fit_kind(store, "build")
     store_go_directly(store, pick=PICK.model_copy(update={"flow_agent": "build"}), go_by="click")
     async with _client() as client:
         response = await check(client, session_id=_session())

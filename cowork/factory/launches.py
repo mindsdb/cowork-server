@@ -647,9 +647,10 @@ def use_go_in_transaction(
         attempt = SessionLaunchingData.model_validate(predecessor.data).attempt + 1
     prefill = None
     prefill_source: PrefillSource = "harness_default"
-    # A work item's first start follows the draft's kind. The coordinator has no work item.
+    # A work item's first start follows the draft's kind, and a draft with no kind starts Start work, which picks
+    # one. The coordinator has no work item.
     if row.start_request_digest is not None and work_item is not None:
-        if (work_item.work_kind is None or proposal is None or proposal.work_kind != work_item.work_kind
+        if (proposal is None or proposal.work_kind != work_item.work_kind
                 or pick.flow_agent != first_agent(work_item.work_kind)):
             # Older stores may already hold a Draft edit with its original
             # approval. Commit a fresh opening before refusing that old go.

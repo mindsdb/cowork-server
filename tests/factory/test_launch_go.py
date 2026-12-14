@@ -393,6 +393,9 @@ async def test_the_start_box_go_opens_a_session_record_started_by_the_user(store
 
 
 async def test_a_later_agents_go_records_the_flow_step_as_its_starter(store):
+    # A work item with no kind runs Start work alone, so Build's go needs a kind whose flow holds Build.
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).work_kind = "feature"
     build = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", mode="manual")
     recorded_go(store, pick=build)
     session = _session()
@@ -1445,7 +1448,7 @@ def _item_with_id(store: Store, *, work_item_id: str) -> str:
         patch.setattr(FactoryWorkItemRow.model_fields["id"], "default_factory", lambda: work_item_id)
         return create_work_item(
             db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
-            item=WorkItemCreate(title="Retry the upload"),
+            item=WorkItemCreate(title="Retry the upload", work_kind="feature"),
         ).id
 
 
