@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
+from functools import partial
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 
@@ -252,12 +253,24 @@ def _project_page(*, session: Session, owner_user_id: str, project_id: str, kind
     ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
 
 
+def _is_current_coordinator(*, session: Session, owner_user_id: str, project_id: str, session_id: str) -> bool:
+    """Whether ``session_id`` is the project's current coordinator: the session of its newest open coordinator
+    launch. Only that session reads and writes the project's Context, State and Log."""
+    current = active_agent_launch_in_transaction(
+        session=session, user_id=owner_user_id, project_id=project_id, flow_agent="coordinator",
+    )
+    return current is not None and current.session_id == session_id
+
+
 def _with_log_entry(*, body: str, entry: str, day: date) -> str:
     """``body`` with ``entry`` added as the newest Log entry, ``**YYYY-MM-DD** · entry``
     and a blank line. It goes right under the first line that is exactly
     ``LOG_HEADING``, with one blank line between them, so the entries read
-    newest first; with no such line, at the very top."""
+    newest first; with no such line, at the very top. A byte order mark an
+    editor put first stays first."""
     block = f"**{day.isoformat()}** · {entry}\n\n"
+    bom = "\ufeff" if body.startswith("\ufeff") else ""
+    body = body.removeprefix(bom)
     lines = body.split("\n")
     for index, line in enumerate(lines):
         if line.removesuffix("\r") != LOG_HEADING:
@@ -266,8 +279,8 @@ def _with_log_entry(*, body: str, entry: str, day: date) -> str:
         # The blank line under the heading stays one blank line.
         if len(rest) > 1 and rest[0].removesuffix("\r") == "":
             rest = rest[1:]
-        return "\n".join(lines[:index + 1]) + "\n\n" + block + "\n".join(rest)
-    return block + body
+        return bom + "\n".join(lines[:index + 1]) + "\n\n" + block + "\n".join(rest)
+    return bom + block + body
 
 
 #: The largest integer SQLite stores, so no stored version number is larger.
@@ -704,6 +717,26 @@ def publish_new_pages(*, db_uri: str, page_ids: Sequence[str]) -> None:
     notifier_for(db_uri=db_uri).publish_state_change()
 
 
+#: Runs a function once the route's answer is sent, as FastAPI's ``BackgroundTasks.add_task`` does.
+AfterResponse = Callable[[Callable[[], None]], object]
+
+
+def publish_new_pages_after(*, db_uri: str, page_ids: Sequence[str], after_response: AfterResponse | None) -> None:
+    """Publish the pages a launch's write created. Each publish waits on the
+    writer, and desktop main gives the go check and a relaunch a fixed time,
+    so a route passes ``after_response`` and answers first. The pages keep
+    their pending marker until then, so a publish that never runs happens at
+    the page's next read or the sidecar's next start. With no
+    ``after_response`` the pages publish now."""
+    if not page_ids:
+        return
+    publish = partial(publish_new_pages, db_uri=db_uri, page_ids=list(page_ids))
+    if after_response is None:
+        publish()
+    else:
+        after_response(publish)
+
+
 def recover_pending_pages(*, db_uri: str) -> None:
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
@@ -962,10 +995,9 @@ def _write_project_page(
             raise LibraryError("invalid_argument")
         _encoded(markdown=entry)
     with write_transaction(db_uri=db_uri) as session:
-        current = active_agent_launch_in_transaction(
-            session=session, user_id=owner_user_id, project_id=project_id, flow_agent="coordinator",
-        )
-        if current is None or current.session_id != session_id:
+        if not _is_current_coordinator(
+            session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
+        ):
             raise LibraryError("not_your_page")
         at = datetime.now(UTC)
         created: list[str] = []
@@ -1358,8 +1390,8 @@ def get_agent_page(
     (``cowork.factory.library_update``) before reading the body. The user adds
     a source page for the project's agents to read; ``library_read`` marks its
     text as data. The project's coordinator also reads any work item's
-    description in its project, and the project's README, Context, State and
-    Log."""
+    description in its project, and the project's current coordinator reads
+    the project's README, Context, State and Log."""
     note_item = select(FactoryWorkItemRow.id).where(
         FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
         FactoryWorkItemRow.notes_page_id == LibraryPageRow.page_id,
@@ -1375,7 +1407,12 @@ def get_agent_page(
         LibraryPageRow.kind == "source",
     ]
     if coordinator:
-        readable_pages.append(col(LibraryPageRow.kind).in_(PROJECT_NOTE_KINDS))
+        with read_transaction(db_uri=db_uri) as session:
+            current = _is_current_coordinator(
+                session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
+            )
+        if current:
+            readable_pages.append(col(LibraryPageRow.kind).in_(PROJECT_NOTE_KINDS))
     readable = query.where(or_(*readable_pages))
     try:
         return _read_page(db_uri=db_uri, page_id=page_id, query=readable)
@@ -1392,17 +1429,22 @@ def get_agent_page(
 
 
 def get_project_page(
-    *, db_uri: str, owner_user_id: str, project_id: str, kind: str, coordinator: bool,
+    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, kind: str, coordinator: bool,
 ) -> PageDetail:
-    """The project's page of ``kind`` for its coordinator's ``library_read``
-    of ``project:<kind>``. Any other caller gets ``not_found``, as for a page
-    it can't read, and so does a project with no page of that kind. A kind
-    other than the project's four pages is ``invalid_argument``."""
+    """The project's page of ``kind`` for its current coordinator's
+    ``library_read`` of ``project:<kind>``. Any other caller, another
+    coordinator included, gets ``not_found``, as for a page it can't read,
+    and so does a project with no page of that kind. A kind other than the
+    project's four pages is ``invalid_argument``."""
     if not coordinator:
         raise LibraryError("not_found")
     if kind not in PROJECT_NOTE_KINDS:
         raise LibraryError("invalid_argument", kinds=list(PROJECT_NOTE_KINDS))
     with read_transaction(db_uri=db_uri) as session:
+        if not _is_current_coordinator(
+            session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
+        ):
+            raise LibraryError("not_found")
         page = _project_page(session=session, owner_user_id=owner_user_id, project_id=project_id, kind=kind)
         if page is None:
             raise LibraryError("not_found")

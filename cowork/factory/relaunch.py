@@ -93,7 +93,7 @@ from cowork.factory.launches import (
     TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
     skill_refusal_headers, unique_launch_name,
 )
-from cowork.factory.library import create_project_pages_in_transaction, publish_new_pages
+from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
@@ -613,6 +613,7 @@ def _relaunch_in_transaction(
 
 def relaunch(
     *, db_uri: str, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
+    after_response: AfterResponse | None = None,
 ) -> RelaunchAnswer:
     """Record a new launch of the session for ``request.intent`` and answer
     what desktop main needs to start it. A refusal raises ``RelaunchRefused``
@@ -670,7 +671,7 @@ def relaunch(
         raise
     assert relaunched is not None
     notifier_for(db_uri=db_uri).publish()
-    publish_new_pages(db_uri=db_uri, page_ids=relaunched.created_page_ids)
+    publish_new_pages_after(db_uri=db_uri, page_ids=relaunched.created_page_ids, after_response=after_response)
     if relaunched.withdrawn:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=relaunched.withdrawn)
     return relaunched.answer

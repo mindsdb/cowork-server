@@ -93,18 +93,23 @@ def started_item(db_uri: str, project_id: str, *, agent: str | None = None) -> W
                            flow_step="start_work", launch_id=agent, start_line="Read the work item")
 
 
-def agent_on_item(caller, project_id: str, *, role: str, kind: WorkKind) -> tuple[WorkItem, SessionScope, str, str]:
+def agent_on_item(
+    caller, project_id: str, *, role: str, kind: WorkKind,
+) -> tuple[WorkItem, SessionScope, str, str, str]:
     """A work item with the planted title that ``role``'s agent started, launched as the launcher launches it.
-    Answer the item, the agent's scope, its launch name, which is also its session id, and its MCP token."""
+    Answer the item, the agent's scope, its launch name, its session id, which differs from the name so a notice
+    can't pass by naming the session, and its MCP token."""
     original, _, _ = caller
     item = create_work_item(db_uri=original.db_uri, owner_user_id=original.user_id, project_id=project_id,
                             item=WorkItemCreate(title=TITLE, work_kind=kind))
     name = f"{role.replace('_', '-')}-{short_work_item_id(work_item_id=item.id)}"
+    session_id = str(uuid4())
     agent_scope = replace(original, project_id=project_id, work_item_id=item.id, flow_agent=role)
-    token = mcp.agent_token(agent_scope, name)
+    seq = mcp.launch(agent_scope, session_id, name).row.seq
+    token = capability_tokens.mint(purpose="mcp", session_id=session_id, scope=replace(agent_scope, launch_seq=seq))
     item = start_work_item(db_uri=original.db_uri, owner_user_id=original.user_id, work_item_id=item.id,
-                           session_id=name, flow_step=role, launch_id=name, start_line="Read the work item")
-    return item, agent_scope, name, token
+                           session_id=session_id, flow_step=role, launch_id=name, start_line="Read the work item")
+    return item, agent_scope, name, session_id, token
 
 
 async def step_done(caller, token: str, **report):
@@ -260,18 +265,20 @@ async def test_a_hand_off_names_the_agent_its_step_and_its_stop(
 ):
     async with api as web:
         coordinator = await start_coordinator(web, factory_work_item_project)
-    item, agent_scope, name, token = agent_on_item(caller, factory_work_item_project, role=role, kind=kind)
+    item, agent_scope, name, session_id, token = agent_on_item(caller, factory_work_item_project, role=role, kind=kind)
     receipt = await step_done(caller, token, **report)
     assert set(receipt) == {"gate_ask_id"}
     expected = [handoff_notice(coordinator, name=name, item_id=item.id, step=step, stop=stop)]
     assert notices(agent_scope.db_uri) == expected
+    # The notice names the agent by its launch name, never by its session.
+    assert all(session_id not in subject + body for _, subject, body in expected)
     # A repeat of the report returns the ask it opened, which hands nothing off again.
     assert await step_done(caller, token, **report) == receipt
     assert notices(agent_scope.db_uri) == expected
 
 
 async def test_the_report_that_fills_a_gate_the_user_opened_sends_one_notice(caller, factory_work_item_project, api):
-    item, agent_scope, name, token = agent_on_item(caller, factory_work_item_project, role="build", kind="docs")
+    item, agent_scope, name, _, token = agent_on_item(caller, factory_work_item_project, role="build", kind="docs")
     report = {"summary": SUMMARY, "next": "review"}
     async with api as web:
         coordinator = await start_coordinator(web, factory_work_item_project)
@@ -289,13 +296,13 @@ async def test_the_report_that_fills_a_gate_the_user_opened_sends_one_notice(cal
 async def test_reports_that_hand_nothing_off_send_no_notice(caller, factory_work_item_project, api):
     async with api as web:
         await start_coordinator(web, factory_work_item_project)
-    _, _, _, token = agent_on_item(caller, factory_work_item_project, role="build", kind="docs")
+    _, _, _, _, token = agent_on_item(caller, factory_work_item_project, role="build", kind="docs")
     assert await step_done(caller, token, agent_step="code") == {"agent_step": "code"}
-    _, planner, _, token = agent_on_item(caller, factory_work_item_project, role="build", kind="docs")
+    _, planner, _, _, token = agent_on_item(caller, factory_work_item_project, role="build", kind="docs")
     plan = await step_done(caller, token, summary=SUMMARY, parts=PARTS, next="build")
     assert plan == {"gate_ask_id": asks(planner)[-1].ask_id} and asks(planner)[-1].kind == "plan_review"
-    _, ended, name, _ = agent_on_item(caller, factory_work_item_project, role="debug", kind="debug")
-    end_event(ended, name, "process_exit")
+    _, ended, _, ended_session, _ = agent_on_item(caller, factory_work_item_project, role="debug", kind="debug")
+    end_event(ended, ended_session, "process_exit")
     assert asks(ended)[-1].handoff["kind"] == "ended"
     assert notices(ended.db_uri) == []
 
@@ -303,7 +310,8 @@ async def test_reports_that_hand_nothing_off_send_no_notice(caller, factory_work
 async def test_a_refusal_after_the_hand_off_rolls_its_notice_back(caller, factory_work_item_project, api):
     async with api as web:
         coordinator = await start_coordinator(web, factory_work_item_project)
-    item, agent_scope, name, token = agent_on_item(caller, factory_work_item_project, role="start_work", kind="feature")
+    item, agent_scope, name, _, token = agent_on_item(caller, factory_work_item_project, role="start_work",
+                                                      kind="feature")
     # The Sign-off ask cuts a draft this long, so step_done refuses after it opened the ask and wrote the notice.
     refused = await step_done(caller, token, agent_step="sign_off", summary="x" * 9000)
     assert "draft_not_shown_in_full" in refused

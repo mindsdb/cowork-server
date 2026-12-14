@@ -139,6 +139,18 @@ def today() -> str:
     return datetime.now(UTC).astimezone().date().isoformat()
 
 
+ENTRY_DAY = re.compile(r"\*\*(\d{4}-\d{2}-\d{2})\*\* · ")
+
+
+def undated(markdown: str, *, days: set[str]) -> str:
+    """``markdown`` with each entry's day, which must be one of ``days``, as ``DAY``: a write that crosses the
+    sidecar's midnight may date its entry either day. An entry dated in 2026-01 is one the test wrote and stays."""
+    for day in ENTRY_DAY.findall(markdown):
+        assert day in days or day.startswith("2026-01-"), day
+    return ENTRY_DAY.sub(lambda match: match.group(0) if match.group(1).startswith("2026-01-") else "**DAY** · ",
+                         markdown)
+
+
 async def test_the_current_coordinator_saves_context_and_state_on_the_version_it_read(
     api, factory_home, factory_work_item_project,
 ):
@@ -184,6 +196,34 @@ async def test_the_current_coordinator_saves_context_and_state_on_the_version_it
     assert denials(factory_home, coord.session_id) == []
 
 
+@pytest.mark.parametrize("kind", ["state", "context"])
+async def test_a_users_edit_since_the_coordinators_read_refuses_its_save_until_it_reads_again(
+    kind, api, factory_home, factory_work_item_project,
+):
+    """The user edits Context or State in their own editor after the coordinator read it. The coordinator's save
+    on what it read is refused, so it never saves over the user's edit, and the edit is still on the page. Its next
+    read shows the edit, and a save on that version lands."""
+    project_id = factory_work_item_project
+    async with api as client, hooks(factory_home) as mcp:
+        coord = await coordinator(client, factory_home, project_id=project_id)
+        read = await library_call(mcp, coord.token, "library_read", address=f"project:{kind}")
+        page_file = _page_file(factory_home, read["page_id"])
+        page_file.write_text("The user's edit\n")
+        stale = await library_call(mcp, coord.token, "library_write", kind=kind, title=TEMPLATE[kind][0],
+                                   markdown="The coordinator's edit\n", base_version=read["version"])
+        assert stale == {"error": "base_version_stale", "head_version": 2, "page_id": read["page_id"]}
+        assert page_file.read_text() == "The user's edit\n"
+        again = await library_call(mcp, coord.token, "library_read", address=f"project:{kind}")
+        assert (again["version"], again["markdown"]) == (2, "The user's edit\n")
+        saved = await library_call(mcp, coord.token, "library_write", kind=kind, title=TEMPLATE[kind][0],
+                                   markdown="The user's edit\nThe coordinator's edit\n", base_version=2)
+        assert saved == {"page_id": read["page_id"], "version": 3, "concurrent_with": None}
+    assert [(version, base, actor) for version, base, actor, _ in saves(factory_home, read["page_id"])] == [
+        (1, None, "user"), (2, 1, "external"), (3, 2, "session"),
+    ]
+    assert page_file.read_text() == "The user's edit\nThe coordinator's edit\n"
+
+
 @pytest.fixture
 def zone(request):
     """The sidecar's local time zone for one test."""
@@ -216,10 +256,8 @@ async def test_each_log_write_puts_one_entry_on_top_with_the_sidecars_day(zone, 
         assert first == {"page_id": log["page_id"], "version": 2, "concurrent_with": None}
         assert second == {"page_id": log["page_id"], "version": 3, "concurrent_with": None}
         read = await library_call(mcp, coord.token, "library_read", address="project:log")
-        day = re.search(r"\*\*(\d{4}-\d{2}-\d{2})\*\*", read["markdown"]).group(1)
-        assert day in {before, after}
-        assert read["markdown"] == (
-            f"# Log\n\n**{day}** · build-3f9a1c2e handed off Build: next Review\n\n**{day}** · 3f9a1c2e closed: Done.\n\n"
+        assert undated(read["markdown"], days={before, after}) == (
+            "# Log\n\n**DAY** · build-3f9a1c2e handed off Build: next Review\n\n**DAY** · 3f9a1c2e closed: Done.\n\n"
         )
         for empty in ("", "  \n\t "):
             assert await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown=empty) == (
@@ -228,13 +266,33 @@ async def test_each_log_write_puts_one_entry_on_top_with_the_sidecars_day(zone, 
         assert len(kept_versions(factory_home, log["page_id"])) == 3
 
         # The user's editor replaced the file, heading and all: the edit is kept first, and the entry goes on top.
-        _page_file(factory_home, log["page_id"]).write_text("Notes from the user\n")
+        log_file = _page_file(factory_home, log["page_id"])
+        log_file.write_text("Notes from the user\n")
+        before = today()
         third = await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Third")
         assert third == {"page_id": log["page_id"], "version": 5, "concurrent_with": None}
-        day = today()
-        assert _page_file(factory_home, log["page_id"]).read_text() == f"**{day}** · Third\n\nNotes from the user\n"
+        assert undated(log_file.read_text(), days={before, today()}) == "**DAY** · Third\n\nNotes from the user\n"
+
+        # The heading under the user's own lines still takes the entry right below it.
+        log_file.write_text("Intro\n\n# Log\n\n**2026-01-01** · old\n\n")
+        before = today()
+        fourth = await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Fourth")
+        assert fourth == {"page_id": log["page_id"], "version": 7, "concurrent_with": None}
+        assert undated(log_file.read_text(), days={before, today()}) == (
+            "Intro\n\n# Log\n\n**DAY** · Fourth\n\n**2026-01-01** · old\n\n"
+        )
+
+        # An editor that saves a byte order mark keeps it first, and the heading still takes the entry.
+        log_file.write_text("\ufeff# Log\n\n**2026-01-01** · old\n\n", encoding="utf-8")
+        before = today()
+        fifth = await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Fifth")
+        assert fifth == {"page_id": log["page_id"], "version": 9, "concurrent_with": None}
+        assert undated(log_file.read_text(encoding="utf-8"), days={before, today()}) == (
+            "\ufeff# Log\n\n**DAY** · Fifth\n\n**2026-01-01** · old\n\n"
+        )
     assert [(version, kind) for version, _, kind, _ in saves(factory_home, log["page_id"])] == [
-        (1, "user"), (2, "session"), (3, "session"), (4, "external"), (5, "session"),
+        (1, "user"), (2, "session"), (3, "session"), (4, "external"), (5, "session"), (6, "external"), (7, "session"),
+        (8, "external"), (9, "session"),
     ]
 
 
@@ -340,6 +398,10 @@ async def test_the_newest_open_coordinator_saves_and_every_coordinator_lands_on_
         for attempt in ({**write, "markdown": "stale\n", "base_version": 3}, {"kind": "log", "title": "Log", "markdown": "stale"}):
             assert await library_call(mcp, second.token, "library_write", **attempt) == "not_your_page"
         assert as_they_stand(factory_home, page_ids(factory_home, project_id=project_id)) == before
+        # Nor does it read them any more, by address or by page id, while the reopened one does.
+        for address in ("project:state", state_id):
+            assert await library_call(mcp, second.token, "library_read", address=address) == "not_found"
+            assert (await library_call(mcp, first.token, "library_read", address=address))["page_id"] == state_id
         reopened = await library_call(mcp, first.token, "library_write", **write, markdown="reopened\n", base_version=3)
         assert reopened == {"page_id": state_id, "version": 4, "concurrent_with": None}
 
@@ -397,10 +459,11 @@ async def test_a_coordinator_that_predates_the_pages_gets_them_with_its_first_sa
         missing = await library_call(mcp, alpha_coord.token, "library_write", kind="state", title="State", markdown="x")
         assert missing == {"error": "base_version_required", "head_version": 2, "page_id": pages["state"]}
 
+        before = today()
         logged = await library_call(mcp, beta_coord.token, "library_write", kind="log", title="Log", markdown="First")
         beta_pages = page_ids(factory_home, project_id=beta)
         assert logged == {"page_id": beta_pages["log"], "version": 2, "concurrent_with": None}
-        day = today()
+        after = today()
 
     assert pages.keys() == beta_pages.keys() == TEMPLATE.keys()
     assert saves(factory_home, pages["state"]) == [(1, None, "user", OWNER), (2, 1, "session", alpha_coord.session_id)]
@@ -408,7 +471,9 @@ async def test_a_coordinator_that_predates_the_pages_gets_them_with_its_first_sa
     for kind in ("readme", "context", "log"):
         assert saves(factory_home, pages[kind]) == [(1, None, "user", OWNER)]
         assert _page_file(factory_home, pages[kind]).read_text() == TEMPLATE[kind][1]
-    assert _page_file(factory_home, beta_pages["log"]).read_text() == f"# Log\n\n**{day}** · First\n\n"
+    assert undated(_page_file(factory_home, beta_pages["log"]).read_text(), days={before, after}) == (
+        "# Log\n\n**DAY** · First\n\n"
+    )
     assert _page_file(factory_home, beta_pages["readme"]).read_text() == "# beta\n\nWhat this project is.\n"
 
 
@@ -454,9 +519,13 @@ async def test_work_item_list_names_the_project_and_its_repositories(
         add_work_item_project_resources(
             RepositoryResource(id="api", name="API", source_url="https://github.com/example/api", default_branch="main"),
             RepositoryResource(id="web", name="Web", source_url="https://github.com/example/web", default_branch="staging"),
+            # A checkout with no remote and no default branch names neither.
+            RepositoryResource(id="scratch", name="Scratch", source_url="/work/scratch", computer_id="this-mac",
+                               default_branch=""),
         )
         listed = await call(mcp, coord.token, "work_item_list", state="done")
     assert listed["project"] == {"label": "alpha", "repositories": [
         {"resource_id": "api", "repo": "example/api", "base_branch": "main"},
         {"resource_id": "web", "repo": "example/web", "base_branch": "staging"},
+        {"resource_id": "scratch", "repo": None, "base_branch": None},
     ]}

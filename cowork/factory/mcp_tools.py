@@ -174,7 +174,9 @@ class LibraryWriteInput(ToolInput):
     ))
     page_id: str | None = Field(default=None, min_length=1)
     base_version: int | None = Field(default=None, ge=1, description=(
-        "The version you read before editing. A log entry needs none."
+        "The version you read before editing. A log entry needs none. A context or state save on an older version "
+        "is refused with base_version_stale: read the page again, apply your change to what it holds now, and save "
+        "with its new version."
     ))
     asked: str | None = Field(default=None, description="The user's request this page answers. Omit on later saves to keep it.")
     summary: PageSummary = Field(
@@ -457,10 +459,11 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
     scope = caller.scope
     coordinator = scope.flow_agent == "coordinator"
     if address.startswith(PROJECT_PAGE_ADDRESS_PREFIX):
-        # project:state and the like name the project's page of that kind, which only its coordinator reads.
+        # project:state and the like name the project's page of that kind, which only its current coordinator reads.
         page = get_project_page(
             db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
-            kind=address.removeprefix(PROJECT_PAGE_ADDRESS_PREFIX), coordinator=coordinator,
+            session_id=caller.session_id, kind=address.removeprefix(PROJECT_PAGE_ADDRESS_PREFIX),
+            coordinator=coordinator,
         )
     else:
         page = get_agent_page(

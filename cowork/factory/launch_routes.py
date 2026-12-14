@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Coroutine
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
@@ -146,14 +146,14 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
     )},
     503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
 })
-def check_go(body: GoCheckRequest, db_uri: RegistrationStore) -> GoCheckAnswer:
+def check_go(body: GoCheckRequest, db_uri: RegistrationStore, background: BackgroundTasks) -> GoCheckAnswer:
     """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
     try:
         if body.harness == "codex_engine":
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
             refuse_code_mode_in_sandbox()
             return launch_engine(db_uri=db_uri, request=body, create_task=engine_task_creator(db_uri=db_uri), deadline=deadline)
-        return use_go(db_uri=db_uri, request=body)
+        return use_go(db_uri=db_uri, request=body, after_response=background.add_task)
     except CheckoutChanged as refusal:
         refresh_changed_checkout(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
@@ -304,13 +304,14 @@ def list_restorable_tabs(db_uri: RegistrationStore, include_stopped: bool = Fals
     )},
 })
 def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, request: Request, db_uri: RegistrationStore,
-                        launch_seq: LaunchSequence = None) -> RelaunchAnswer:
+                        background: BackgroundTasks, launch_seq: LaunchSequence = None) -> RelaunchAnswer:
     """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
     tab's trust step, and answer how to start its process."""
     if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
         raise WindowProof.refusal(request=request)
     try:
-        return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
+        return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
+                        after_response=background.add_task)
     except RelaunchRefused as refusal:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except StaleRelaunch as stale:

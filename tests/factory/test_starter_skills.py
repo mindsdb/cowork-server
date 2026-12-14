@@ -125,7 +125,8 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
     in_order(pages, "start of each turn", "library_read", "project:state", "project:log", "project:context",
              "session_list", "notices", "work_item_list")
     in_order(pages, "close, drop, reopen or hand-off that the log doesn't name", "library_write and kind log",
-             "only the new entry", "short id", "done, dropped or reopened", "its step and its stop",
+             "only the new entry", "short id", "its initiative when context's initiatives section names one",
+             "done, dropped or reopened", "its step and its stop",
              "cowork dates the entry and puts it on top")
     # A close with no notice, such as one before this coordinator started, still gets its entry once.
     in_order(pages, 'work_item_list(state="done")', 'work_item_list(state="dropped")', "against the log",
@@ -136,7 +137,8 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
     in_order(pages, "repositories section equal to project.repositories from work_item_list", "kind context",
              "base_version", "rules, people and initiatives come from the user", "only when the user names one",
              "linear project or repositories", "rules page")
-    in_order(pages, "concurrent_with", "read the page again and merge")
+    in_order(pages, "base_version_stale", "read it again", "apply your change to what it holds now",
+             "save with its new version")
 
 
 @pytest.mark.parametrize("name", STEPS)

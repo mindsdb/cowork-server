@@ -89,7 +89,7 @@ from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
-from cowork.factory.library import create_project_pages_in_transaction, publish_new_pages
+from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
@@ -597,7 +597,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 class GoWrite(NamedTuple):
     """The go check's write: its answer, or a first agent's refusal whose write commits, and the project pages a
-    coordinator's go created, which the caller publishes once the write commits (``library.publish_new_pages``)."""
+    coordinator's go created, which the caller publishes once the write commits (``library.publish_new_pages_after``)."""
 
     answer: GoCheckAnswer | CommittedRefusal
     created_page_ids: list[str]
@@ -789,7 +789,7 @@ def read_sideload(*, db_uri: str, user_id: str, project_id: str | None) -> Sidel
         )
 
 
-def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
+def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterResponse | None = None) -> GoCheckAnswer:
     """The go check: claim the approved opening, record the launch and answer
     its picks in one write. Raises ``GoRefused``, having written nothing,
     otherwise. A hosted hand-off advances its work item when the desktop
@@ -841,7 +841,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     if released_asks:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released_asks)
     notifier_for(db_uri=db_uri).publish()
-    publish_new_pages(db_uri=db_uri, page_ids=written.created_page_ids)
+    publish_new_pages_after(db_uri=db_uri, page_ids=written.created_page_ids, after_response=after_response)
     if not isinstance(written.answer, GoCheckAnswer):
         raise GoRefused(status_code=409, detail=written.answer)
     return written.answer
