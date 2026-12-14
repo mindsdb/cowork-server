@@ -372,6 +372,7 @@ def test_a_stale_import_temporary_is_swept_and_a_fresh_one_kept(tmp_path):
     assert backup.exists()
 
 
+@pytest.mark.windows_native
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to replace an open file")
 def test_on_windows_a_file_open_elsewhere_refuses_the_import_and_changes_nothing(tmp_path):
     (tmp_path / "a.txt").write_bytes(b"old a")

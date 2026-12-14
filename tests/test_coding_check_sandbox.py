@@ -152,6 +152,7 @@ def test_windows_offline_checks_drop_proxy_firewall_exceptions(monkeypatch: pyte
     assert sandbox_environment(environment, online) == environment
 
 
+@pytest.mark.windows_native
 @pytest.mark.skipif(sys.platform != "win32", reason="exercise the native Windows sandbox")
 def test_windows_native_checks_run_with_and_without_network_access(tmp_path: Path) -> None:
     # Network off is the default for a task, so a check has to start under it
@@ -1095,6 +1096,7 @@ def test_an_edit_made_right_after_staging_is_still_reported(tmp_path: Path, monk
     assert state.dirty
 
 
+@pytest.mark.windows_native
 def test_windows_hook_uses_git_interpreter_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from cowork.coding import check_sandbox
 
