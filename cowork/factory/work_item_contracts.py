@@ -90,6 +90,12 @@ class WorkItemRepository(WorkItemFields):
     repo: str
     base_branch: str
     branch_created_at: AwareDatetime | None = None
+    #: The repository's facts tier as ``host/owner/path``, lowercased, such as ``github.com/mindsdb/cowork-server``:
+    #: the name an outside edit's ``memory_change.repo`` and Memories' list give it. The sidecar stores the tier the
+    #: Project's repository named when the work item selected it, and answers it while the Project's repository still
+    #: names that tier. None when the Project no longer holds the repository, or its remote names no tier or another
+    #: one, on another host or at another path. Mirrored as tier_key in cowork's src/renderer/cowork/factory/workItems.ts.
+    tier_key: str | None = None
 
 
 class ConfirmedWorktree(WorkItemFields):

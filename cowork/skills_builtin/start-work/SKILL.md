@@ -2,12 +2,14 @@
 name: start-work
 description: Draft and scope a Factory work item, obtain the ticket decision and hand it to its next agent.
 metadata:
-  version: "7"
+  version: "8"
   cowork.builtin: "start-work"
   cowork.requires: "findings-format"
 ---
 
 # Start work
+
+Before you run a repository's checks, read its facts with `memory_read` (scope `repository`).
 
 Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 

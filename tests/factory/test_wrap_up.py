@@ -443,6 +443,20 @@ def test_stop_now_over_a_claimed_wrap_up_with_no_turn_open_stops_the_agent_at_on
     assert observe(desktop, claimed, "authorized").status_code == 409
 
 
+def test_stop_now_over_an_authorized_wrap_up_sends_the_key_since_the_text_may_be_going_in(desktop, factory_home):
+    """Desktop main holds the grant and may be typing into the agent's terminal, so the turn the text opens counts as
+    about to run. An Anton agent's sidecar starts no turn once replaced (tests/factory/test_anton_wrap_up.py)."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    claimed, = _ready(desktop)["commands"]
+    assert observe(desktop, claimed, "authorized").status_code == 204
+    command, = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "build"}).json()["commands"]
+    assert command["how"] == "now"
+    assert (_row(uri, "build")["state"], _stopped(uri)) == ("working", [])
+
+
 def test_stop_now_over_a_claimed_wrap_up_after_the_user_started_a_turn_sends_the_key(desktop, factory_home):
     uri = factory_home.db_uri
     scope = agent(uri, "build")

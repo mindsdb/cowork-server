@@ -467,7 +467,8 @@ def _latest_pages(
     *, session: Session, owner_user_id: str | None, rows: Collection[SessionRow],
 ) -> dict[str, LatestPage]:
     """The analysis page each of the owner's agents among ``rows`` most recently saved, by session ID
-    (``SnapshotSessionRow.latest_page``); none with no owner."""
+    (``SnapshotSessionRow.latest_page``); none with no owner. It reads one query per project for the pages, and
+    one more for their titles."""
     if owner_user_id is None:
         return {}
     by_project: dict[str, list[str]] = defaultdict(list)

@@ -968,24 +968,17 @@ def _live_apps_rule(apps: TurnLiveApps | None) -> str:
     return rule
 
 
-async def _factory_agent_scope(conversation_id: str) -> "SessionScope | None":
-    """The scope of the Factory Anton agent whose chat is ``conversation_id``, or
-    None for any other chat and in a deployment with no Factory store. A failed
-    read is logged and gives the turn no Factory tool, as it leaves the turn
-    unrecorded (``AntonEvents.observe``), so the chat still answers."""
-    from cowork.factory.anton_bridge import agent_scope
-    from cowork.factory.anton_events import registered_anton_store
+def _factory_agent_scope() -> "SessionScope | None":
+    """The scope of the Factory Anton agent whose turn runs in this context: the
+    launch the turn's observer read once at the turn's start and pinned for its
+    records (``anton_events.turn_launch``). The turn's tools and its records
+    therefore name the same launch. Any other chat gets None, and so does a
+    turn whose launch read failed, which the observer logs and leaves
+    unrecorded, so the chat still answers."""
+    from cowork.factory.anton_events import turn_launch
 
-    db_uri = registered_anton_store()
-    if db_uri is None:
-        return None
-    try:
-        return await asyncio.to_thread(agent_scope, db_uri=db_uri, session_id=conversation_id)
-    except Exception:
-        logger.warning("Could not read the chat's Factory launch, so its turn gets no Factory tool", exc_info=True,
-                       extra={"event": "operation_failed", "operation": "read_anton_launch",
-                              **log_context(conversation_id=conversation_id)})
-        return None
+    launch = turn_launch()
+    return None if launch is None else launch.tool_scope
 
 
 async def _turn_zdr_state(user) -> ZdrState:
@@ -1999,7 +1992,7 @@ class AntonHarness:
         # A Factory Anton agent's chat gets Cowork's Factory tools and the
         # Library line (cowork.factory.anton_bridge); every other chat, and a
         # turn the agent's records don't follow, gets neither.
-        factory_scope = await _factory_agent_scope(str(conversation.id)) if interactive else None
+        factory_scope = _factory_agent_scope() if interactive else None
 
         _apply_user_credentials(anton_settings, user)
 
@@ -2518,7 +2511,7 @@ class AntonHarness:
                         + _MESSAGE_TIME_CONTEXT
                         + f"{project_context}"
                         + f"{output_context}"
-                        + agent_prompt(factory_scope)
+                        + agent_prompt(scope=factory_scope)
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
                     ),

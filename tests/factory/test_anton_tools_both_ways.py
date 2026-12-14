@@ -1,5 +1,6 @@
 """Both ways for Cowork's Factory tools on Anton agents (both_ways_anton_tools.py). The base comes from the fixture
-below, which the same module captured in an export of 4ce9ed78f, where no Anton chat lists a Cowork tool.
+below, which the same module captured in an export of ``BASE_COMMIT``, the factory-m0 commit this branch merged last,
+where no Anton chat lists a Cowork tool.
 
 At the head:
 - Each Claude Code agent's tool list and every result its MCP connection gets match the base byte for byte.
@@ -7,11 +8,17 @@ At the head:
   base, so no Anton chat changed what a Claude Code agent left.
 - The composer chat lists no tool and adds no line, and a real composer turn builds the same tools and prompt as at
   the base.
-- Each Anton chat lists its twin's tools but the ones the registry offers other harnesses only, with the same
-  description and input schema, and adds the Library line. It reads each answer its twin reads, leaves the pages and
-  denials its twin leaves, and writes as its own session. A second Anton agent can't overwrite the first one's page.
+- Each Anton chat lists its twin's tools but ``ask_user`` and ``memory_propose``, with the same description and input
+  schema, and adds the Library line. It reads each answer its twin reads, leaves the pages and denials its twin
+  leaves, and writes as its own session. A second Anton agent can't overwrite the first one's page.
 - The ended Anton agent's next turn lists no tool and adds no line, and each call from the list its turn held answers
   as its twin's does.
+
+To capture the base again, export the factory-m0 commit this branch merged last with `git archive` into an empty
+folder, copy both_ways_anton_tools.py into its tests/factory, and run that file there as a test file with
+ANTON_TOOLS_BOTH_WAYS_CAPTURE naming fixtures/anton_tools_both_ways_<the commit's first nine characters>.json in this
+folder and ANTON_TOOLS_BOTH_WAYS_COMMIT the full commit. Then set ``BASE_COMMIT`` to that commit and delete the old
+fixture.
 """
 
 from pathlib import Path
@@ -19,7 +26,6 @@ from pathlib import Path
 import pytest
 
 from cowork.factory.anton_bridge import LIBRARY_REPORT_LINE
-from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
 from tests.factory.both_ways_anton_tools import (
     CALLS,
@@ -29,19 +35,20 @@ from tests.factory.both_ways_anton_tools import (
     MatrixRun,
     PageState,
     Turn,
-    composer_chat,
-    run_matrix,
+    run_in_home,
 )
 
+#: The factory-m0 commit this branch merged last, where the fixture was captured.
+BASE_COMMIT = "0294096e5da76633f5ecda97dd0a2dc552b98d9d"
 BASE = MatrixRun.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "anton_tools_both_ways_4ce9ed78f.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / f"anton_tools_both_ways_{BASE_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )
 CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_updater", "claude_code_ended")
 #: The Anton chats with a launch that stays open, each with its Claude Code twin.
 LIVE_TWINS = {chat: twin for chat, twin in TWINS.items() if chat != "anton_ended"}
-#: The registry tools offered only to other harnesses (``Tool.allowed_harnesses``): Anton asks with its own
-#: ``ask_user``, and the memory tools serve the harnesses that read memory over MCP.
-OTHER_HARNESSES_ONLY = frozenset({"ask_user", "memory_propose", "memory_read"})
+#: The registry tools an Anton chat doesn't get: it asks with Anton's own ``ask_user``, and ``memory_propose`` serves
+#: only the harnesses that propose memory over MCP (``Tool.allowed_harnesses``), since Anton keeps its own memory.
+OTHER_HARNESSES_ONLY = frozenset({"ask_user", "memory_propose"})
 #: The refusals the ticket names, which every chat on a launch gets.
 NAMED_REFUSALS = {
     "write_other_writer": "not_your_page", **{f"write_protected_{kind}": "not_your_page" for kind in (
@@ -51,12 +58,18 @@ NAMED_REFUSALS = {
 }
 
 
+#: The head's run. The first test that asks for it makes it, and every later test reads the same run, since no test
+#: changes it.
+_head_run: MatrixRun | None = None
+
+
 @pytest.fixture
 def run(factory_home, factory_work_item_project, add_factory_project, monkeypatch) -> MatrixRun:
-    run_factory_migrations(db_uri=factory_home.db_uri)
-    return run_matrix(store=factory_home, project=factory_work_item_project,
-                      other_project=add_factory_project(name="beta"), composer=composer_chat(monkeypatch),
-                      monkeypatch=monkeypatch, commit="head")
+    global _head_run
+    if _head_run is None:
+        _head_run = run_in_home(home=factory_home, project=factory_work_item_project, add_project=add_factory_project,
+                                monkeypatch=monkeypatch, commit="head")
+    return _head_run
 
 
 def _chat(run: MatrixRun, chat: str) -> ChatRun:
@@ -76,6 +89,10 @@ def _left_by(run: MatrixRun, chat: str) -> list[PageState]:
     """The pages the chat made or was started to update, with their writer, written alike for every chat."""
     return [PageState.model_validate_json(_as_any_chat(page.model_dump_json(), chat))
             for page in run.pages if page.page.endswith(f":{chat}>") and not page.page.startswith("<note:")]
+
+
+def test_the_fixture_holds_a_run_at_the_base_commit():
+    assert BASE.commit == BASE_COMMIT
 
 
 @pytest.mark.parametrize("chat", CLAUDE_CODE_CHATS)
@@ -114,12 +131,12 @@ def test_an_anton_chat_lists_its_twins_tools_but_the_ones_other_harnesses_get(ru
 
     assert _chat(BASE, chat).tools == [] and set(_chat(BASE, chat).calls.values()) == {None}
     assert anton.tools == sorted(set(base_twin.tools) - OTHER_HARNESSES_ONLY)
-    assert {"library_read", "library_write", "resume_card_write"} <= set(anton.tools)
+    assert {"library_read", "library_write", "memory_read", "resume_card_write"} <= set(anton.tools)
     assert "permission_request" not in anton.tools
     mcp = {definition["name"]: definition for definition in base_twin.definitions}
     for definition in anton.definitions:
         assert definition == {key: mcp[definition["name"]][key] for key in ("name", "description", "inputSchema")}
-    assert anton.prompt_line == "\n" + LIBRARY_REPORT_LINE
+    assert anton.prompt_line == "\n" + LIBRARY_REPORT_LINE + "\n"
 
 
 @pytest.mark.parametrize(("chat", "twin"), LIVE_TWINS.items())

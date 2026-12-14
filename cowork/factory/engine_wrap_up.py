@@ -26,11 +26,8 @@ from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.engine_plan_go import desktop_code_service, desktop_credentials
 from cowork.factory.events import StopObservationOutcome
 from cowork.factory.input_contracts import EngineSubmission
-from cowork.factory.models import FactorySessionRow
 from cowork.factory.session_launches import active_launch
-from cowork.factory.session_state import SessionProjection
 from cowork.factory.stop_commands import StopBatch, StopCommand, observe_sidecar_delivery
-from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +74,7 @@ def send_engine_text(*, db_uri: str, session_id: str, text: str, factory_input: 
 def wrap_up_is_current(*, db_uri: str, session_id: str, attempt_id: str) -> bool:
     """Whether ``attempt_id`` is still the agent's current Stop wrap-up, so its queued text may run. Code asks this
     before it runs a queued wrap-up text (``cowork.coding.service_turns``)."""
-    with read_transaction(db_uri=db_uri) as reader:
-        stored = reader.get(FactorySessionRow, session_id)
-        if stored is None:
-            return False
-        row = SessionProjection.model_validate(stored.projection)
-    return session_wrap_up.is_current(row=row, attempt_id=attempt_id)
+    return session_wrap_up.current_wrap_up(db_uri=db_uri, session_id=session_id, attempt_id=attempt_id) is not None
 
 
 def _give_text(*, db_uri: str, command: StopCommand) -> None:

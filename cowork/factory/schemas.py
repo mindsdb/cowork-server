@@ -96,6 +96,8 @@ class FactoryVersion(BaseModel):
     factory_api_markers: list[str] = Field(default_factory=lambda: list(factory_api_markers()))
     # The desktop checks this before enabling the memory modes on older factory sidecars.
     rule_cards: Literal[True] = True
+    # The desktop checks this before it says that Autopilot saves lessons and repository facts with no card.
+    autopilot_saves: Literal[True] = True
     #: The sidecar checkout's branch, such as ``factory-m0``; ``None`` when HEAD
     #: is detached or the sidecar doesn't run from a git checkout
     #: (``cowork.factory.checkout``).
@@ -130,7 +132,8 @@ class SnapshotWorkItem(WorkItem):
 
 
 class LatestPage(BaseModel):
-    """The Library page an agent most recently saved."""
+    """The Library page an agent most recently saved. cowork mirrors it as
+    ``AgentLatestPage`` in ``src/shared/factory-contract.ts``; change both sides together."""
 
     page_id: PageId
     title: str
@@ -159,12 +162,15 @@ class SnapshotSessionRow(SessionRow):
     #: no end, so the row keeps its state and the next start's restore
     #: relaunches it.
     owes_start_line: bool
-    #: The page of an analysis kind (``library_contracts.ANALYSIS_KINDS``) the
-    #: agent most recently saved with ``library_write`` in its project, outside
-    #: the Trash: its own page, or else a page it saved through an update grant
-    #: (``session_launches.latest_page_ids_in_transaction``). A resume card is
-    #: no such page. None when the agent saved none, and on every row of a
-    #: snapshot read with no owner. cowork shows it on an Anton agent's row.
+    #: The listed page of an analysis kind (``library_contracts.ANALYSIS_KINDS``)
+    #: the agent most recently saved with ``library_write`` in its project: its
+    #: own page or a page it saves through an update grant, whichever it saved
+    #: last (``session_launches.latest_page_ids_in_transaction``). A later save
+    #: of one of its pages by the user or another agent doesn't change it. An
+    #: archived page doesn't count, so the agent's save before it names the
+    #: page. A resume card is no such page. None when the agent saved none, and
+    #: on every row of a snapshot read with no owner. cowork shows it on an
+    #: Anton agent's row.
     latest_page: LatestPage | None
 
 

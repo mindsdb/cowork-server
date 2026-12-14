@@ -9,8 +9,8 @@ answers as the same call over MCP does.
 import asyncio
 import dataclasses
 import json
+import logging
 import re
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -18,9 +18,11 @@ from anton.core.tools import tool_defs
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
 from pydantic import Field
+from sqlmodel import col, select
 
-from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.factory import anton_events, events, mcp_tools
+from cowork.capability_tokens import CapabilityRecord
+from cowork.common.settings.user_settings import UserSettings
+from cowork.factory import anton_bridge, events, mcp_tools, memory_reads
 from cowork.factory.anton_bridge import (
     LEFT_OUT,
     LIBRARY_REPORT_LINE,
@@ -32,11 +34,12 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.library import trash_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import Tool, ToolInput
+from cowork.factory.models import FactoryEventRow, LibraryPageRow
 from cowork.factory.records import launch_pick
 from cowork.factory.schemas import LatestPage
 from cowork.factory.session_end import end_session
 from cowork.factory.snapshot import read_factory_state
-from cowork.harnesses.anton_harness import harness
+from cowork.factory.write_path import read_transaction
 from tests.factory.test_anton_events import USER, launch_anton
 
 
@@ -55,6 +58,17 @@ def _call(tools: dict[str, ToolDef], name: str, arguments: dict) -> ToolOutcome:
     outcome = asyncio.run(tools[name].handler(None, arguments))
     assert isinstance(outcome, ToolOutcome)
     return outcome
+
+
+def _over_mcp(store, session_id: str, name: str, arguments: dict) -> dict:
+    """The same call over MCP, from a token minted for the agent's launch."""
+    capability = CapabilityRecord("mcp", session_id, agent_scope(db_uri=store.db_uri, session_id=session_id))
+    return asyncio.run(mcp_tools.TOOLS[name].respond(capability=capability, arguments=arguments))
+
+
+def _as_mcp(outcome: ToolOutcome) -> dict:
+    """``outcome`` as an MCP ``tools/call`` result."""
+    return {"content": [{"type": "text", "text": outcome.content}], "isError": not outcome.ok}
 
 
 def _findings(title="Retry limits", markdown="# Retry limits\n\nThree jobs retry.", **more) -> dict:
@@ -86,13 +100,33 @@ def test_a_tool_the_registry_gains_reaches_the_next_turn_and_answers_as_over_mcp
     assert tools["echo_for_test"].description == ECHO.description
     assert tools["echo_for_test"].input_schema == EchoInput.model_json_schema()
     outcome = _call(tools, "echo_for_test", {"note": "hello"})
-    over_mcp = asyncio.run(ECHO.respond(
-        capability=CapabilityRecord("mcp", session_id, agent_scope(db_uri=store.db_uri, session_id=session_id)),
-        arguments={"note": "hello"},
-    ))
-    assert over_mcp == {"content": [{"type": "text", "text": outcome.content}], "isError": False}
+    assert _over_mcp(store, session_id, "echo_for_test", {"note": "hello"}) == _as_mcp(outcome)
     assert outcome.ok is True
     assert json.loads(outcome.content) == {"session": session_id, "agent": "start_work", "note": "hello"}
+
+
+def _broken(caller, args: EchoInput) -> dict:
+    raise RuntimeError(f"database is locked for {args.note}")
+
+
+def test_a_tool_that_fails_with_no_refusal_answers_a_fixed_text_and_logs_its_traceback(
+    store, factory_work_item_project, monkeypatch, caplog,
+):
+    broken = dataclasses.replace(ECHO, name="broken_for_test", handler=_broken)
+    monkeypatch.setitem(mcp_tools.TOOLS, broken.name, broken)
+    session_id = launch_anton(store=store, project=factory_work_item_project)
+    tools = _tools(store, session_id)
+
+    with caplog.at_level(logging.ERROR, logger=anton_bridge.__name__):
+        outcome = _call(tools, broken.name, {"note": "the secret table"})
+
+    # The agent never reads the exception's own text, and the server log keeps it.
+    assert (outcome.content, outcome.ok) == ("internal_error", False)
+    failure, = [record for record in caplog.records if record.name == anton_bridge.__name__]
+    assert (failure.levelno, failure.event, failure.operation, failure.tool, failure.conversation_id) == (
+        logging.ERROR, "operation_failed", "anton_tool_call", broken.name, session_id,
+    )
+    assert failure.exc_info[0] is RuntimeError and "the secret table" in str(failure.exc_info[1])
 
 
 def test_an_anton_agent_gets_every_tool_its_scope_allows_but_ask_user_and_permission_request(
@@ -111,8 +145,40 @@ def test_an_anton_agent_gets_every_tool_its_scope_allows_but_ask_user_and_permis
     assert names == expected
     assert {"library_read", "library_write", "resume_card_write", "step_done", "session_close"} <= names
     assert not names & LEFT_OUT
-    # memory_read and memory_propose answer MCP harnesses only, as the registry gates them.
-    assert not names & {"memory_read", "memory_propose"}
+    # An Anton agent reads its memory with memory_read, and writes memory through Anton's own Cortex.
+    assert "memory_read" in names
+    assert "memory_propose" not in names
+
+
+def test_an_anton_agent_reads_its_projects_memory_and_is_refused_what_its_scope_cant_read(
+    store, factory_work_item_project, monkeypatch,
+):
+    monkeypatch.setattr(memory_reads, "get_user_settings", lambda scope: UserSettings(memory_mode="copilot"))
+    rules = store.home / "projects" / "alpha" / ".anton" / "memory" / "rules.md"
+    rules.parent.mkdir(parents=True)
+    rules.write_text("## Always\n- Name the repository.\n")
+    session_id = launch_anton(store=store, project=factory_work_item_project)
+    tools = _tools(store, session_id)
+    # The work item holds no repository, so a repository read is refused with a hint that says so.
+    repository = {"scope": "repository", "repo": "mindsdb/cowork-server"}
+
+    read = _call(tools, "memory_read", {"scope": "project", "slot": "rules"})
+    refused = {
+        "no profile in project memory": _call(tools, "memory_read", {"scope": "project", "slot": "profile"}),
+        "another project": _call(tools, "memory_read", {"scope": "project", "slot": "rules", "project": str(uuid4())}),
+    }
+    no_repository = _call(tools, "memory_read", repository)
+
+    assert (json.loads(read.content), read.ok) == ({"markdown": "## Always\n- Name the repository.\n", "version": None},
+                                                   True)
+    for case, outcome in refused.items():
+        assert (outcome.content, outcome.ok) == ("invalid_argument", False), case
+    assert (no_repository.content, no_repository.ok) == (
+        "invalid_argument: your work item has no repository whose remote can name a facts folder, so it has no "
+        "repository facts",
+        False,
+    )
+    assert _over_mcp(store, session_id, "memory_read", repository) == _as_mcp(no_repository)
 
 
 def test_no_bridged_tool_shares_a_name_with_an_anton_tool(store, factory_work_item_project):
@@ -139,7 +205,7 @@ def test_a_composer_chat_gets_no_tool_and_no_prompt_line(store):
 
     assert scope is None
     assert agent_tools(scope=scope, session_id=composer_chat) == []
-    assert agent_prompt(scope) == ""
+    assert agent_prompt(scope=scope) == ""
 
 
 def test_another_harness_agent_is_no_anton_agent(store, factory_work_item_project):
@@ -148,7 +214,7 @@ def test_another_harness_agent_is_no_anton_agent(store, factory_work_item_projec
     assert agent_scope(db_uri=store.db_uri, session_id=session_id) is None
 
 
-def test_the_prompt_line_sends_reports_to_the_library_and_keeps_create_artifact_for_files(
+def test_the_prompt_line_sends_reports_to_the_library_and_leaves_a_file_the_user_asks_for_to_the_artifact_rules(
     store, factory_work_item_project,
 ):
     agent = agent_scope(db_uri=store.db_uri, session_id=launch_anton(store=store, project=factory_work_item_project))
@@ -157,11 +223,15 @@ def test_the_prompt_line_sends_reports_to_the_library_and_keeps_create_artifact_
     )
     no_item = dataclasses.replace(agent, work_item_id=None)
 
-    assert agent_prompt(agent) == "\n" + LIBRARY_REPORT_LINE
-    assert agent_prompt(coordinator) == "\n" + LIBRARY_REPORT_LINE
-    assert agent_prompt(no_item) == ""
+    # On a line of its own, so it never runs into the paragraph after it.
+    assert agent_prompt(scope=agent) == "\n" + LIBRARY_REPORT_LINE + "\n"
+    assert agent_prompt(scope=coordinator) == "\n" + LIBRARY_REPORT_LINE + "\n"
+    assert agent_prompt(scope=no_item) == ""
     assert "`library_write`" in LIBRARY_REPORT_LINE
-    assert "`create_artifact`" in LIBRARY_REPORT_LINE
+    # A report the user asks for as a file follows Anton's own artifact rules, which send it to generate_artifact.
+    assert ("When the user asks for a file, such as a PDF, a CSV, an HTML report, a dashboard, a chart or an app, "
+            "make it with your artifact tools as your artifact rules say.") in LIBRARY_REPORT_LINE
+    assert "never" not in LIBRARY_REPORT_LINE
 
 
 def test_every_tool_the_prompt_line_names_exists(store, factory_work_item_project):
@@ -172,11 +242,39 @@ def test_every_tool_the_prompt_line_names_exists(store, factory_work_item_projec
     assert named <= antons | set(_tools(store, session_id))
 
 
+def _pages(store) -> list[tuple]:
+    """Each Library page an agent wrote: its id, owner, project, work item and writer, with the version at its head.
+    A work item's note has no writer, so it isn't listed."""
+    with read_transaction(db_uri=store.db_uri) as db:
+        rows = db.exec(select(LibraryPageRow).where(col(LibraryPageRow.writer_session_id).is_not(None))
+                       .order_by(col(LibraryPageRow.created_at))).all()
+        return [
+            (row.page_id, row.owner_user_id, row.project_id, row.work_item_id, row.writer_session_id, row.head_version)
+            for row in rows
+        ]
+
+
+def _reports(store) -> list[tuple]:
+    """Each ``report.written`` event's session, harness, project and work item, with the page and version it names."""
+    with read_transaction(db_uri=store.db_uri) as db:
+        rows = db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "report.written")
+                       .order_by(col(FactoryEventRow.seq))).all()
+        return [
+            (row.session_id, row.harness, row.project_id, row.work_item_id, row.data["page_id"], row.data["version"])
+            for row in rows
+        ]
+
+
 def test_an_agent_writes_and_updates_its_own_page_and_reads_it(store, factory_work_item_project):
-    tools = _tools(store, launch_anton(store=store, project=factory_work_item_project))
+    session_id = launch_anton(store=store, project=factory_work_item_project)
+    item_id = agent_scope(db_uri=store.db_uri, session_id=session_id).work_item_id
+    tools = _tools(store, session_id)
 
     written = _call(tools, "library_write", _findings())
     page = json.loads(written.content)
+    # The page is the agent's, under its project and work item, and its save is the agent's report.
+    assert _pages(store) == [(page["page_id"], USER, factory_work_item_project, item_id, session_id, 1)]
+    assert _reports(store) == [(session_id, "anton", factory_work_item_project, item_id, page["page_id"], 1)]
     updated = _call(tools, "library_write", _findings(markdown="# Retry limits\n\nFour jobs retry.",
                                                       page_id=page["page_id"], base_version=page["version"]))
     read = _call(tools, "library_read", {"address": page["page_id"]})
@@ -184,6 +282,9 @@ def test_an_agent_writes_and_updates_its_own_page_and_reads_it(store, factory_wo
     assert written.ok and updated.ok and read.ok
     assert json.loads(updated.content)["version"] == page["version"] + 1
     assert "Four jobs retry." in read.content
+    assert _pages(store) == [(page["page_id"], USER, factory_work_item_project, item_id, session_id, 2)]
+    assert _reports(store) == [(session_id, "anton", factory_work_item_project, item_id, page["page_id"], version)
+                               for version in (1, 2)]
 
 
 def test_an_agent_cannot_name_another_session_or_an_unknown_field(store, factory_work_item_project):
@@ -206,13 +307,21 @@ def test_a_second_anton_agent_cannot_save_the_first_agents_page(store, factory_w
     assert (refused.content, refused.ok) == ("not_your_page", False)
 
 
-@pytest.mark.parametrize("kind", ["readme", "context", "state", "log", "resume"])
+@pytest.mark.parametrize("kind", ["readme", "context", "state", "log", "resume", "prompt", "source"])
 def test_an_agent_cannot_write_a_protected_kind(store, factory_work_item_project, kind):
     tools = _tools(store, launch_anton(store=store, project=factory_work_item_project))
+    page = json.loads(_call(tools, "library_write", _findings()).content)
+    before = (_call(tools, "library_read", {"address": page["page_id"]}).content, _pages(store))
 
-    refused = _call(tools, "library_write", {"kind": kind, "title": "Notes", "markdown": "# Notes"})
+    for arguments in (
+        {"kind": kind, "title": "Notes", "markdown": "# Notes"},
+        _findings(kind=kind, markdown="# Planted", page_id=page["page_id"], base_version=page["version"]),
+    ):
+        refused = _call(tools, "library_write", arguments)
 
-    assert (refused.content, refused.ok) == ("not_your_page", False)
+        assert (refused.content, refused.ok) == ("not_your_page", False), arguments
+        # The agent's page keeps its head version and text, and no page appears.
+        assert (_call(tools, "library_read", {"address": page["page_id"]}).content, _pages(store)) == before
 
 
 def test_a_launch_that_ended_since_the_turn_began_answers_unknown_session(store, factory_work_item_project):
@@ -224,18 +333,6 @@ def test_a_launch_that_ended_since_the_turn_began_answers_unknown_session(store,
 
     assert (refused.content, refused.ok) == ("unknown_session", False)
     assert _tools(store, session_id) == {}
-
-
-def test_the_harness_reads_the_scope_from_the_registered_factory_store(store, factory_work_item_project, monkeypatch):
-    session_id = launch_anton(store=store, project=factory_work_item_project)
-
-    monkeypatch.setattr(anton_events, "_registered", None)
-    assert asyncio.run(harness._factory_agent_scope(session_id)) is None
-
-    monkeypatch.setattr(anton_events, "_registered", SimpleNamespace(db_uri=store.db_uri))
-    scope = asyncio.run(harness._factory_agent_scope(session_id))
-    assert scope == agent_scope(db_uri=store.db_uri, session_id=session_id)
-    assert isinstance(scope, SessionScope) and scope.harness == "anton"
 
 
 def test_a_launch_replaced_since_the_turn_began_answers_unknown_session(store, factory_work_item_project):
@@ -301,12 +398,16 @@ def test_an_anton_agent_reads_its_work_item_and_reports_its_sign_off_with_step_d
     session_id = launch_anton(store=store, project=factory_work_item_project)
     scope = agent_scope(db_uri=store.db_uri, session_id=session_id)
     tools = _tools(store, session_id)
+    hand_off = {"next": "build", "summary": "Found why make test fails"}
 
     item = _call(tools, "work_item_get", {"work_item_id": scope.work_item_id})
-    early = _call(tools, "step_done", {"next": "build", "summary": "Found why make test fails"})
+    early = _call(tools, "step_done", hand_off)
+    early_over_mcp = _over_mcp(store, session_id, "step_done", hand_off)
     signed = _call(tools, "step_done", {"agent_step": "sign_off", "summary": "Found why make test fails"})
 
     assert item.ok and json.loads(item.content)["id"] == scope.work_item_id
-    # The registry's own flow answers: Start work signs off before it hands off.
-    assert not early.ok and early.content.startswith("sign_off_required")
+    # The registry's own flow answers: Start work signs off before it hands off. The refusal carries its hint, in
+    # the same words as over MCP.
+    assert not early.ok and early.content.startswith("sign_off_required: ")
+    assert early_over_mcp == _as_mcp(early)
     assert signed.ok, signed.content

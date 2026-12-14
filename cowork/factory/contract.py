@@ -690,7 +690,10 @@ COWORK_MCP_SERVER = "cowork"
 #: each one and allow every other Cowork tool, and an engine session's Codex
 #: config approves every Cowork tool, so a test fails when a tool in
 #: ``mcp_tools.TOOLS`` can write outside Cowork, or destroy, and is missing
-#: here. Mirrored in cowork's src/shared/factory-contract.ts.
+#: here. An Anton agent gets each tool its scope allows through
+#: ``cowork.factory.anton_bridge``, with no ask of its own and no MCP request,
+#: so, as for an engine session, the tool's own ask is the only control.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
 COWORK_WRITE_TOOLS = ("pr_create_draft", "linear_issue_create")
 
 #: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and
@@ -747,7 +750,7 @@ GoRefusal = Literal[
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 StartRefusal = Literal[
     # A missing page, another owner's or Project's page, a page outside the
-    # nine analysis kinds, or a page in the Trash.
+    # nine analysis kinds, or an archived page.
     "update_page_not_found",
     # The Start's text no longer holds the page's ``library:`` address.
     "update_page_not_in_text",

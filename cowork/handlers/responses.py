@@ -957,6 +957,7 @@ class ResponsesHandler:
     schedule_id: str | None = None
     schedule_timezone: str | None = None
     wrap_up_attempt_id: str | None = None
+    adopt_missing_conversation: bool = True
 
     def __init__(
         self,
@@ -968,6 +969,7 @@ class ResponsesHandler:
         schedule_id: str | None = None,
         schedule_timezone: str | None = None,
         wrap_up_attempt_id: str | None = None,
+        adopt_missing_conversation: bool = True,
     ) -> None:
         self.principal = principal
         # The app's language, normalized from X-Cowork-UI-Locale
@@ -1008,6 +1010,12 @@ class ResponsesHandler:
         # from it (TurnLifecycle.wrap_up_attempt_id), and it goes straight
         # to the agent, whose tools write the note.
         self.wrap_up_attempt_id = wrap_up_attempt_id
+        # Whether a request that names a conversation id no conversation has
+        # creates the conversation under that id (_read_turn_start), as the
+        # composer's first send needs. The sidecar's wrap-up start
+        # (cowork.factory.anton_wrap_up) turns it off, so a chat the person
+        # deleted refuses the start with 404 and doesn't come back.
+        self.adopt_missing_conversation = adopt_missing_conversation
         # The instant first take, started beside the gate by
         # _route_request and handed to the turn's producer if it delegates.
         self.first_take: FirstTake | None = None
@@ -1446,7 +1454,9 @@ class ResponsesHandler:
             if conv_id is not None:
                 try:
                     conversation = conversation_service.get_conversation(conv_id)
-                except ValueError:
+                except ValueError as missing:
+                    if not self.adopt_missing_conversation:
+                        raise HTTPException(status_code=404, detail="Conversation not found") from missing
                     # Unknown UUID — the composer allocates a conversation id
                     # up front so attachments can be uploaded against it before
                     # the first stream. Adopt it, otherwise those uploads strand

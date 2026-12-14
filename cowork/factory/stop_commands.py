@@ -22,6 +22,7 @@ from cowork.factory.events import (
     StopUpdated,
     StopUpdatedData,
 )
+from cowork.factory.lifecycle_contracts import StopCapability
 from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
@@ -135,7 +136,7 @@ _PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORI
 _CLAIM_TIMEOUT = timedelta(minutes=1)
 
 
-def lifecycle_stop_capability(row: SessionProjection) -> Literal["graceful", "now"] | None:
+def lifecycle_stop_capability(row: SessionProjection) -> StopCapability | None:
     """The default Stop this launch can currently accept from a Close dialog."""
     if row.launch_seq is None or row.awaiting_engine_cancel or row.state not in _ELIGIBLE or row.stop_attempt:
         return None
@@ -314,8 +315,7 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
                     continue
                 capability = lifecycle_stop_capability(projection)
                 original = closed_item.lifecycle_receipt.get("stop_capabilities", {}).get(record.session_id, capability)
-                if (capability is None or original != capability or (capability == "now" and request.how != "now")
-                        or request.force or request.interrupt_pending):
+                if capability is None or original != capability or request.force or request.interrupt_pending:
                     raise LaunchSequenceError(status_code=409, detail="this launch cannot accept the selected Stop")
             command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how,
                                           closed_item=closed_item)

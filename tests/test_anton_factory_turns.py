@@ -1,41 +1,61 @@
 """A real Anton turn lists Cowork's Factory tools and the Library line only for a Factory agent's chat
-(cowork.factory.anton_bridge, wired in AntonHarness._build_turn_session).
+(cowork.factory.anton_bridge, wired in AntonHarness._build_turn_session), under the launch its records name.
 
-Each turn is built by the real harness, with build_chat_session returning its config, as test_docs_turns does. The
-Factory store is a separate database under ``tmp_path``, registered as the running server registers it.
+Each turn is built by the real harness, with build_chat_session returning its config, as test_docs_turns does, in a
+turn the turn registry starts. The Factory store is a separate database under ``tmp_path``, and its Anton adapter
+follows the registry's turns, registered as the running server registers it. Anton's own prompt builder renders a
+turn's system prompt, and Anton's ChatSession registers a turn's tools.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from types import SimpleNamespace
+from collections.abc import Callable, Iterator
+from functools import partial
 from uuid import UUID
 
 import pytest
+from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER, ChatSystemPromptBuilder
+from anton.core.session import ChatSession
 from anton.core.tools.registry import ToolRegistry
+from anton.core.tools.tool_defs import CREATE_ARTIFACT_TOOL, GENERATE_ARTIFACT_TOOL, LIST_ARTIFACTS_TOOL
 from pydantic import SecretStr
 
 from cowork.common.settings.user_settings import Provider, UserSettings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.session import get_open_session
-from cowork.factory import anton_bridge, anton_events, events
-from cowork.factory.anton_bridge import LIBRARY_REPORT_LINE
+from cowork.factory import anton_events, events
+from cowork.factory.anton_bridge import LIBRARY_REPORT_LINE, agent_scope, agent_tools
+from cowork.factory.anton_events import close_anton_hooks, register_anton_hooks
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.records import launch_pick
 from cowork.harnesses.anton_harness import harness
 from cowork.services.conversations import ConversationService
+from cowork.streaming.buffer import FileStreamBuffer
+from cowork.streaming.registry import RunRegistry, TurnLifecycle
+from tests._fakes import opens
+from tests._turn_hooks import WRITE_WAIT_SECONDS, isolated_hooks
 
 pytestmark = pytest.mark.asyncio
 
+#: A Library address no page holds.
+MISSING_PAGE = "pg_" + "0" * 32
+
 
 @pytest.fixture
-def factory_store(tmp_path, monkeypatch) -> str:
+def factory_store(tmp_path, monkeypatch) -> Iterator[str]:
+    """A Factory store whose Anton adapter follows every turn the registry starts, as the server's start registers
+    it."""
     db_uri = f"sqlite:///{tmp_path / 'factory.db'}"
     run_factory_migrations(db_uri=db_uri)
-    monkeypatch.setattr(anton_events, "_registered", SimpleNamespace(db_uri=db_uri))
-    return db_uri
+    monkeypatch.setattr(anton_events, "_registered", None)
+    with isolated_hooks():
+        register_anton_hooks(db_uri=db_uri, drain_seconds=WRITE_WAIT_SECONDS)
+        yield db_uri
+        close_anton_hooks(timeout_seconds=WRITE_WAIT_SECONDS)
 
 
 @pytest.fixture
@@ -57,20 +77,53 @@ def conversation_id(monkeypatch) -> str:
         return str(ConversationService(ScopedSession(db, LOCAL_SCOPE)).create_conversation(topic="factory").id)
 
 
-async def _turn(conversation_id: str, *, interactive: bool = True):
-    """The turn's ChatSessionConfig, as the real harness builds it for this chat."""
-    with get_open_session() as db:
-        conversation = ConversationService(ScopedSession(db, LOCAL_SCOPE)).get_conversation(UUID(conversation_id))
-        return (await harness.AntonHarness()._build_chat_session(conversation, interactive=interactive)).session
+async def _turn(conversation_id: str, *, tmp_path, interactive: bool = True,
+                before_build: Callable[[], object] | None = None):
+    """The turn's ChatSessionConfig, as the real harness builds it for this chat in a turn the turn registry starts.
+    ``before_build`` runs in the turn after the adapter read the chat's launch, before the harness builds the turn."""
+    lifecycle = TurnLifecycle(interactive=interactive, harness="anton")
+    config = asyncio.get_running_loop().create_future()
+
+    async def produce(buffer):
+        try:
+            if before_build is not None:
+                before_build()
+            with get_open_session() as db:
+                service = ConversationService(ScopedSession(db, LOCAL_SCOPE))
+                conversation = service.get_conversation(UUID(conversation_id))
+                built = await harness.AntonHarness()._build_chat_session(conversation, interactive=interactive)
+            config.set_result(built.session)
+        except Exception as error:
+            config.set_exception(error)
+        await buffer.close("completed")
+
+    handle = await RunRegistry().start(
+        conversation_id=conversation_id, turn_id=1, produce=produce, lifecycle=lifecycle,
+        open_buffer=opens(FileStreamBuffer(tmp_path / f"turn-{lifecycle.identity.run_id}.jsonl")),
+    )
+    await handle.task
+    # The observation's end runs in the task's done callback.
+    await asyncio.sleep(0)
+    return config.result()
 
 
-def _launch_coordinator(db_uri: str, session_id: str) -> None:
+async def _dispatch(config, name: str, arguments: dict):
+    """The turn's call of its tool ``name``, as Anton's registry dispatches it."""
+    registry = ToolRegistry()
+    for tool in config.tools:
+        registry.register_tool(tool)
+    return await registry.dispatch_tool(None, name, arguments)
+
+
+def _launch(*, db_uri: str, session_id: str, work_item_id: str | None = None) -> None:
+    """Launch the chat's Anton agent: a Start work agent on ``work_item_id``, or the coordinator with none."""
     pick = events.HarnessPick(harness="anton", model="m", mode="manual")
     append_event(db_uri=db_uri, event=events.SessionLaunching(
         user_id="user", project_id="project", session_id=session_id, harness_session_id=session_id,
-        work_item_id=None, harness="anton", source="launcher",
-        data=events.SessionLaunchingData(name="Anton", flow_agent="coordinator", model="m", mode="manual",
-                                         launch=launch_pick(launched=pick), started_by="user"),
+        work_item_id=work_item_id, harness="anton", source="launcher",
+        data=events.SessionLaunchingData(name="Anton", flow_agent="start_work" if work_item_id else "coordinator",
+                                         model="m", mode="manual", launch=launch_pick(launched=pick),
+                                         started_by="user"),
     ))
 
 
@@ -78,55 +131,127 @@ def _factory_tools(config) -> set[str]:
     return {tool.name for tool in config.tools} & set(TOOLS)
 
 
-async def test_a_composer_chat_turn_gets_no_factory_tool_and_no_line(factory_store, conversation_id):
-    config = await _turn(conversation_id)
+async def test_a_composer_chat_turn_gets_no_factory_tool_and_no_line(factory_store, conversation_id, tmp_path):
+    config = await _turn(conversation_id, tmp_path=tmp_path)
 
     assert _factory_tools(config) == set()
     assert LIBRARY_REPORT_LINE not in config.system_prompt_context.suffix
 
 
-async def test_a_factory_agents_turn_gets_the_tools_and_the_line_and_a_call_reaches_the_registry(
-    factory_store, conversation_id,
+async def test_a_work_item_agents_turn_gets_its_tools_and_the_line_on_a_line_of_its_own(
+    factory_store, conversation_id, tmp_path,
 ):
-    _launch_coordinator(factory_store, conversation_id)
+    _launch(db_uri=factory_store, session_id=conversation_id, work_item_id="item")
 
-    config = await _turn(conversation_id)
+    config = await _turn(conversation_id, tmp_path=tmp_path)
+
+    assert {"library_write", "resume_card_write", "step_done", "memory_read"} <= _factory_tools(config)
+    assert not _factory_tools(config) & {"ask_user", "memory_propose", "work_item_list"}
+    assert "\n" + LIBRARY_REPORT_LINE + "\n" in config.system_prompt_context.suffix
+
+
+async def test_the_line_follows_antons_artifact_rules_in_the_rendered_prompt(factory_store, conversation_id, tmp_path):
+    _launch(db_uri=factory_store, session_id=conversation_id, work_item_id="item")
+    config = await _turn(conversation_id, tmp_path=tmp_path)
+
+    # Anton's own builder, with the artifact tools Anton registers for a Cowork turn beside the turn's own tools.
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="Monday, December 14, 2026 (UTC)", system_prompt_context=config.system_prompt_context,
+        proactive_dashboards=config.proactive_dashboards, act_first=config.act_first, output_dir="/project/out",
+        tool_defs=[CREATE_ARTIFACT_TOOL, LIST_ARTIFACTS_TOOL, GENERATE_ARTIFACT_TOOL, *config.tools],
+        chart_blocks=True, volatile_marker=True,
+    )
+
+    line = prompt.index("\n" + LIBRARY_REPORT_LINE + "\n")
+    # Anton's single-call artifact rules sit in the prompt's body. The line follows them in the suffix, after
+    # Cowork's artifact workflow, so a file the user asks for still goes to the artifact tools.
+    assert prompt.index("For a new report, dashboard") < prompt.index(SESSION_CONTEXT_MARKER) < line
+    assert prompt.index("Never write to the legacy `.anton/output/` directory") < line
+
+
+@pytest.mark.parametrize("work_item_id", ["item", None], ids=["work_item_agent", "coordinator"])
+async def test_every_factory_tool_survives_into_the_turns_tool_registry(
+    factory_store, conversation_id, tmp_path, work_item_id,
+):
+    # Anton registers its own tools first and keeps the first tool of a name, so a clash would drop a Factory tool.
+    _launch(db_uri=factory_store, session_id=conversation_id, work_item_id=work_item_id)
+    config = await _turn(conversation_id, tmp_path=tmp_path)
+    scope = agent_scope(db_uri=factory_store, session_id=conversation_id)
+    names = {tool.name for tool in agent_tools(scope=scope, session_id=conversation_id)}
+    bridged = [tool for tool in config.tools if tool.name in names]
+
+    session = ChatSession(config)
+    session._build_tools()
+    registered = session.tool_registry.get_tool_defs()
+
+    # No other tool of the turn shares a Factory tool's name, and each Factory tool is the one Anton keeps.
+    assert names and sorted(tool.name for tool in bridged) == sorted(names)
+    assert all(any(kept is tool for kept in registered) for tool in bridged)
+
+
+async def test_a_factory_agents_turn_gets_the_tools_and_the_line_and_a_call_reaches_the_registry(
+    factory_store, conversation_id, tmp_path,
+):
+    _launch(db_uri=factory_store, session_id=conversation_id)
+
+    config = await _turn(conversation_id, tmp_path=tmp_path)
 
     assert {"library_read", "library_write", "resume_card_write", "work_item_list"} <= _factory_tools(config)
     assert "ask_user" not in _factory_tools(config)
     assert LIBRARY_REPORT_LINE in config.system_prompt_context.suffix
-    registry = ToolRegistry()
-    for tool in config.tools:
-        registry.register_tool(tool)
-    missing = await registry.dispatch_tool(None, "library_read", {"address": "pg_" + "0" * 32})
-    named = await registry.dispatch_tool(None, "library_write", {
+    missing = await _dispatch(config, "library_read", {"address": MISSING_PAGE})
+    named = await _dispatch(config, "library_write", {
         "kind": "findings", "title": "T", "markdown": "# T", "session_id": "someone-else",
     })
     assert (missing.content, missing.ok) == ("not_found", False)
     assert (named.content, named.ok) == ("invalid_argument", False)
 
 
-async def test_a_turn_the_agents_records_dont_follow_gets_no_factory_tool(factory_store, conversation_id):
-    _launch_coordinator(factory_store, conversation_id)
+async def test_a_turn_the_agents_records_dont_follow_gets_no_factory_tool(factory_store, conversation_id, tmp_path):
+    _launch(db_uri=factory_store, session_id=conversation_id)
 
-    config = await _turn(conversation_id, interactive=False)
+    config = await _turn(conversation_id, tmp_path=tmp_path, interactive=False)
 
     assert _factory_tools(config) == set()
     assert LIBRARY_REPORT_LINE not in config.system_prompt_context.suffix
 
 
-async def test_a_failed_launch_read_still_answers_the_chat_without_factory_tools(
-    factory_store, conversation_id, monkeypatch, caplog,
+async def test_a_turn_whose_launch_read_fails_still_answers_with_no_factory_tool_and_no_line(
+    factory_store, conversation_id, tmp_path, monkeypatch, caplog,
 ):
-    _launch_coordinator(factory_store, conversation_id)
+    _launch(db_uri=factory_store, session_id=conversation_id, work_item_id="item")
 
     def unreadable(**_):
         raise OSError("database is locked")
 
-    monkeypatch.setattr(anton_bridge, "agent_scope", unreadable)
+    # The adapter's read at the turn's start fails. The turn reads no launch of its own, so it gets no tool, as its
+    # records get nothing.
+    monkeypatch.setattr(anton_events, "read_anton_launch", unreadable)
 
-    with caplog.at_level(logging.WARNING):
-        config = await _turn(conversation_id)
+    with caplog.at_level(logging.WARNING, logger=anton_events.__name__):
+        config = await _turn(conversation_id, tmp_path=tmp_path)
 
     assert _factory_tools(config) == set()
-    assert any(record.__dict__.get("operation") == "read_anton_launch" for record in caplog.records)
+    assert LIBRARY_REPORT_LINE not in config.system_prompt_context.suffix
+    warning, = [record for record in caplog.records if record.name == anton_events.__name__]
+    assert (warning.levelno, warning.event, warning.operation) == (
+        logging.WARNING, "operation_failed", "read_anton_launch",
+    )
+
+
+async def test_a_turns_tools_act_under_the_launch_its_records_name_when_a_relaunch_lands_before_it_builds(
+    factory_store, conversation_id, tmp_path,
+):
+    _launch(db_uri=factory_store, session_id=conversation_id)
+    relaunch = partial(_launch, db_uri=factory_store, session_id=conversation_id)
+
+    # The relaunch commits after the adapter read the first launch at the turn's start.
+    config = await _turn(conversation_id, tmp_path=tmp_path, before_build=relaunch)
+
+    # The turn's records name the first launch, which the relaunch replaced, so its tools answer as that launch's.
+    assert LIBRARY_REPORT_LINE in config.system_prompt_context.suffix
+    pinned = await _dispatch(config, "library_read", {"address": MISSING_PAGE})
+    assert (pinned.content, pinned.ok) == ("unknown_session", False)
+    # The next turn reads the relaunch, and its call reaches the registry.
+    later = await _dispatch(await _turn(conversation_id, tmp_path=tmp_path), "library_read", {"address": MISSING_PAGE})
+    assert (later.content, later.ok) == ("not_found", False)

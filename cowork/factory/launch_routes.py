@@ -11,7 +11,6 @@ own requests, which carry the bearer token and the proof but never the app
 secret, get 403.
 """
 
-import asyncio
 import hmac
 import time
 from collections.abc import Callable, Coroutine
@@ -22,6 +21,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
 from cowork import app_secret
+from cowork.agent_warmup import request_agent_warmup
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.factory.contract import (
@@ -322,17 +322,12 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
         raise _extra_folder_unavailable(unavailable) from None
 
 
-def _agent_warmup(request: Request) -> asyncio.Task | None:
-    """The server's agent runtime start, which every agent turn waits on (``cowork.agent_warmup``)."""
-    return getattr(request.app.state, "agent_warmup", None)
-
-
 @router.post(factory_route(STOP_NOW_PATH))
 def stop_agent(body: StopRequest, request: Request, db_uri: RegistrationStore,
                launch_seq: LaunchSequence = None) -> StopBatch:
     try:
         return request_stops(db_uri=db_uri, owner=_owner(), request=body, expected_seq=launch_seq,
-                             agent_warmup=_agent_warmup(request))
+                             agent_warmup=request_agent_warmup(request=request))
     except LaunchSequenceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from None
     except NoSuchAgent:
@@ -344,12 +339,13 @@ def stop_all_agents(request: Request, db_uri: RegistrationStore, body: StopAllRe
     """Stop all. An empty body is Stop now's stop-everyone-now call; ``{"how": "wrap_up"}`` is the dialog's main
     button, which has every listed agent write its note, then stop."""
     return request_stops(db_uri=db_uri, owner=_owner(), how=body.how if body is not None else "now",
-                         agent_warmup=_agent_warmup(request))
+                         agent_warmup=request_agent_warmup(request=request))
 
 
 @router.post(factory_route(STOP_READY_PATH))
 def ready_stops(request: Request, db_uri: RegistrationStore) -> StopBatch:
-    return request_stops(db_uri=db_uri, owner=_owner(), ready_only=True, agent_warmup=_agent_warmup(request))
+    return request_stops(db_uri=db_uri, owner=_owner(), ready_only=True,
+                         agent_warmup=request_agent_warmup(request=request))
 
 
 @router.post(factory_route(STOP_OBSERVATION_PATH), status_code=204)

@@ -38,19 +38,23 @@ Each page is written by what it is, such as ``<findings:claude_code>`` or ``<see
 run reads the same at every commit.
 
 The module imports only what the base had and reads the bridge through importlib. test_anton_tools_both_ways.py
-runs it at the head. The same module ran once in an export of 4ce9ed78f, the factory-m0 commit this branch last
-merged, to capture fixtures/anton_tools_both_ways_4ce9ed78f.json.
+runs it at the head (``run_in_home``) and reads the base from a fixture that the same module captured in an export of
+the base commit: run there as a test file, with ANTON_TOOLS_BOTH_WAYS_CAPTURE naming the fixture's path and
+ANTON_TOOLS_BOTH_WAYS_COMMIT the full commit, ``test_capture_matrix`` runs the same matrix and writes the fixture.
 """
 
 import asyncio
 import importlib
 import json
+import os
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
-from types import ModuleType, SimpleNamespace
+from pathlib import Path
+from types import ModuleType
 from uuid import UUID, uuid4
 
+import pytest
 from pydantic import BaseModel, SecretStr
 from sqlmodel import select
 
@@ -58,12 +62,13 @@ from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.common.settings.user_settings import Provider, UserSettings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.session import get_open_session
-from cowork.factory import anton_events, events
+from cowork.factory import events
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.library import move_to_trash, write_page, write_resume_card
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
+from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.models import FactoryEventRow, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
 from cowork.factory.records import launch_pick
@@ -74,6 +79,7 @@ from cowork.factory.work_items import create_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.harnesses.anton_harness import harness
 from cowork.services.conversations import ConversationService
+from tests.factory.conftest import FactoryHome
 
 USER = "user"
 MODEL = "claude-sonnet-4-6"
@@ -106,6 +112,9 @@ _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{
 _FINDINGS = {"kind": "findings", "title": "Findings"}
 #: The test run's home folder, which the composer turn's prompt names and which changes every run.
 _HOME = re.compile(r"/\S*?cowork-chan-test-[^/\s`'\"]+")
+#: The capture's settings: the fixture's path, and the commit the run is at.
+CAPTURE_PATH_VAR = "ANTON_TOOLS_BOTH_WAYS_CAPTURE"
+CAPTURE_COMMIT_VAR = "ANTON_TOOLS_BOTH_WAYS_COMMIT"
 
 
 class Answer(BaseModel):
@@ -278,7 +287,7 @@ def _caller_anton(*, db_uri: str, session_id: str) -> tuple[list[dict], str, Cal
 
     definitions = [{"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}
                    for tool in tools.values()]
-    return definitions, module.agent_prompt(scope), call
+    return definitions, module.agent_prompt(scope=scope), call
 
 
 class _Targets(BaseModel):
@@ -420,12 +429,10 @@ async def _composer_turn(*, conversation_id: str) -> ComposerTurn:
                         suffix=_HOME.sub("<home>", context.suffix))
 
 
-def run_matrix(*, store, project: str, other_project: str, composer: str, monkeypatch, commit: str) -> MatrixRun:
+def run_matrix(*, store, project: str, other_project: str, composer: str, commit: str) -> MatrixRun:
     """Seed the pages, launch the chats in ``project``, make every call from each, and record what happened.
     ``composer`` is a chat from Cowork's composer (``composer_chat``)."""
     db_uri = store.db_uri
-    # The store the harness reads an Anton chat's launch from, as the running server registers it.
-    monkeypatch.setattr(anton_events, "_registered", SimpleNamespace(db_uri=db_uri))
 
     def seed(where: str, title: str, writer: str = "seed-writer") -> str:
         return write_page(
@@ -519,3 +526,20 @@ def run_matrix(*, store, project: str, other_project: str, composer: str, monkey
         pages=_pages(db_uri=db_uri, names=names), denials=_denials(db_uri=db_uri, names=names),
         composer_turn=asyncio.run(_composer_turn(conversation_id=composer)),
     )
+
+
+def run_in_home(*, home: FactoryHome, project: str, add_project: Callable[..., str], monkeypatch: pytest.MonkeyPatch,
+                commit: str) -> MatrixRun:
+    """``run_matrix`` in a test's Cowork home, as tests/factory/conftest.py's fixtures give it: in ``project``, with
+    a second project and a chat from Cowork's composer. The head's tests and the base's capture both run this."""
+    run_factory_migrations(db_uri=home.db_uri)
+    return run_matrix(store=home, project=project, other_project=add_project(name="beta"),
+                      composer=composer_chat(monkeypatch), commit=commit)
+
+
+@pytest.mark.skipif(CAPTURE_PATH_VAR not in os.environ or CAPTURE_COMMIT_VAR not in os.environ,
+                    reason=f"captures the fixture only with {CAPTURE_PATH_VAR} and {CAPTURE_COMMIT_VAR} set")
+def test_capture_matrix(factory_home, factory_work_item_project, add_factory_project, monkeypatch):
+    run = run_in_home(home=factory_home, project=factory_work_item_project, add_project=add_factory_project,
+                      monkeypatch=monkeypatch, commit=os.environ[CAPTURE_COMMIT_VAR])
+    Path(os.environ[CAPTURE_PATH_VAR]).write_text(run.model_dump_json(indent=2) + "\n", encoding="utf-8")

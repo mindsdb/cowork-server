@@ -24,6 +24,11 @@ order the frames came. The writer checks in each write that the launch is
 still the one the turn started under, so a turn the user ended or whose chat
 was deleted writes nothing more.
 
+The turn's Factory tools act under the launch its observer pinned: the
+harness takes that launch for the turn whose producer runs (``turn_launch``)
+and reads none of its own. So a turn's records and its tools name the same
+launch, and a turn whose read found no launch, or failed, gets neither.
+
 The answer route's note of where the person answered waits here, in memory,
 until the turn's ``response.ask_user_answered`` frame arrives. Notes are kept
 only for conversations a live observer follows.
@@ -33,14 +38,16 @@ import logging
 import threading
 from collections import Counter, deque
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
+from cowork.capability_tokens import SessionScope
 from cowork.common.logger import log_context
 from cowork.factory import events, session_wrap_up
 from cowork.factory.anton_asks import OpenedQuestion, ask_user_tool_used, close_anton_ask, open_anton_ask, withdraw_asks
@@ -55,14 +62,16 @@ from cowork.factory.anton_event_map import (
 )
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.event_stream import append_event, append_in_transaction
-from cowork.factory.events import FlowAgent, LaunchMode, SessionLaunchingData, TurnStartedData
+from cowork.factory.events import SessionLaunchingData, TurnStartedData
 from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.session_launches import last_launch_state_in_transaction, launch_scope
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.stop_commands import NoSuchAgent, StaleObservation, StopObservation, observe_stop
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.handlers.response_routing import DIRECT_HARNESS
+from cowork.streaming.registry import running_observation
 from cowork.streaming.turn_observers import (
     AnswerNote, TurnContext, TurnEnding, TurnOutcome, TurnPicks, register_answer_hook,
     register_conversation_deleted_hook, register_turn_observer_factory, unregister_answer_hook,
@@ -73,26 +82,26 @@ logger = logging.getLogger(__name__)
 
 #: The row states a turn the previous process ran can have left behind.
 _RUNNING_STATES = ("starting", "working", "needs_you", "stopping")
+#: The phases of a Stop's wrap-up before the sidecar started its turn (``anton_wrap_up``).
+_WRAP_UP_UNSTARTED = frozenset({"ready", "claimed", "authorized"})
 #: The thought roles that end a scratchpad, memorize or recall call, by the tool each names.
 _FAMILY_TOOLS = {role: role.split(".")[1] for role in TOOL_END_ROLES}
 
 
-class AntonLaunch(BaseModel):
+@dataclass(frozen=True)
+class AntonLaunch:
     """The Factory launch an Anton turn runs under."""
-
-    model_config = ConfigDict(frozen=True)
 
     scope: AntonScope
     launch_seq: int
     model: str | None
-    #: The agent the launch runs, such as ``start_work`` or ``coordinator``.
-    flow_agent: FlowAgent
-    launch_mode: LaunchMode | None
+    #: The scope the agent's Factory tools act under (``cowork.factory.anton_bridge``).
+    tool_scope: SessionScope
 
 
-def read_anton_launch(*, db: Session, session_id: str) -> AntonLaunch | None:
-    """The conversation's active launcher launch of an Anton agent with its
-    session record, read in the caller's transaction; None for any other conversation."""
+def read_anton_launch(*, db: Session, db_uri: str, session_id: str) -> AntonLaunch | None:
+    """The conversation's active launcher launch of an Anton agent with its session record, read in the caller's
+    transaction on the store at ``db_uri``; None for any other conversation."""
     current = last_launch_state_in_transaction(session=db, session_id=session_id)
     if current is None or not current[1] or current[0].harness != "anton":
         return None
@@ -101,12 +110,17 @@ def read_anton_launch(*, db: Session, session_id: str) -> AntonLaunch | None:
     owner = ("anton", launch.user_id, launch.project_id)
     if record is None or (record.agent, record.user_id, record.project_id) != owner:
         return None
-    data = SessionLaunchingData.model_validate(launch.data)
     return AntonLaunch(
         scope=AntonScope(user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
                          session_id=session_id),
-        launch_seq=launch.seq, model=data.model, flow_agent=data.flow_agent, launch_mode=data.launch_mode,
+        launch_seq=launch.seq, model=SessionLaunchingData.model_validate(launch.data).model,
+        tool_scope=launch_scope(db_uri=db_uri, launch=launch),
     )
+
+
+#: The launch each followed turn's observer pinned, by the turn's run id, from the observer's start to the turn's
+#: end. The turn's harness takes the turn's Factory tools from it (``turn_launch``).
+_turn_launches: dict[str, AntonLaunch] = {}
 
 
 class _Write:
@@ -513,6 +527,7 @@ class AntonTurnObserver:
         #: The code of a ``response.failed`` that came before any ``response.created``.
         self._unstarted_failure: str | None = None
         self._followed = True
+        _turn_launches[context.run_id] = launch
 
     def on_frame(self, *, event_type: str, data: dict[str, Any]) -> None:
         if self._anton is False:
@@ -541,6 +556,7 @@ class AntonTurnObserver:
         ))
 
     def on_end(self, *, outcome: TurnOutcome) -> None:
+        _turn_launches.pop(self._turn.run_id, None)
         self._stop_following()
         if self._anton:
             self._adapter.submit(turn=self._turn, work=partial(
@@ -605,10 +621,10 @@ class AntonEvents:
             return None
         try:
             with read_transaction(db_uri=self.db_uri) as db:
-                launch = read_anton_launch(db=db, session_id=context.conversation_id)
+                launch = read_anton_launch(db=db, db_uri=self.db_uri, session_id=context.conversation_id)
         except Exception:
-            logger.warning("Could not read the chat's Factory launch, so an Anton agent's turn may go unrecorded",
-                           exc_info=True, extra={
+            logger.warning("Could not read the chat's Factory launch, so an Anton agent's turn may go unrecorded "
+                           "and gets no Factory tool", exc_info=True, extra={
                                "event": "operation_failed", "operation": "read_anton_launch",
                                **log_context(conversation_id=context.conversation_id),
                            })
@@ -628,7 +644,7 @@ class AntonEvents:
         at = datetime.now(UTC)
 
         def apply(*, write: _Write) -> None:
-            launch = read_anton_launch(db=write.db, session_id=conversation_id)
+            launch = read_anton_launch(db=write.db, db_uri=self.db_uri, session_id=conversation_id)
             if launch is not None:
                 write.append(event=chat_deleted(scope=launch.scope, at=at))
 
@@ -639,7 +655,7 @@ class AntonEvents:
         Anton agent's. Most are not, so a read finds that first and takes no
         write lock; ``apply`` reads the launch again inside the write."""
         with read_transaction(db_uri=self.db_uri) as db:
-            if read_anton_launch(db=db, session_id=session_id) is None:
+            if read_anton_launch(db=db, db_uri=self.db_uri, session_id=session_id) is None:
                 return
         self._commit(launch=None, apply=apply)
 
@@ -647,7 +663,7 @@ class AntonEvents:
         """Run ``apply`` in one write transaction. With ``launch``, only while it is the session's active launch."""
         with write_transaction(db_uri=self.db_uri) as db:
             if launch is not None:
-                current = read_anton_launch(db=db, session_id=launch.scope.session_id)
+                current = read_anton_launch(db=db, db_uri=self.db_uri, session_id=launch.scope.session_id)
                 if current is None or current.launch_seq != launch.launch_seq:
                     return
             write = _Write(db=db)
@@ -663,6 +679,12 @@ def sweep_interrupted_anton_agents(*, db_uri: str) -> None:
 
     Runs at startup after ``AskBroker.recover``, which has closed their asks
     as "Cowork restarted", so the row is never left Needs you.
+
+    A Stopping agent whose wrap-up turn the previous process hadn't started
+    yet runs no turn, so it keeps its Stop. A grant the previous process held
+    goes back to ``ready`` with an ``unconfirmed`` receipt
+    (``session_wrap_up.feedback``), and the next stop-ready poll starts the
+    wrap-up (``anton_wrap_up``).
     """
     state = col(FactorySessionRow.projection)["state"].as_string()
     harness = col(FactorySessionRow.projection)["harness"].as_string()
@@ -670,18 +692,32 @@ def sweep_interrupted_anton_agents(*, db_uri: str) -> None:
         rows = db.exec(select(FactorySessionRow).where(harness == "anton", state.in_(_RUNNING_STATES))).all()
     at = datetime.now(UTC)
     for row in rows:
-        scope = AntonScope(user_id=row.user_id, project_id=row.project_id,
-                           work_item_id=SessionProjection.model_validate(row.projection).work_item_id,
+        projection = SessionProjection.model_validate(row.projection)
+        attempt = projection.stop_attempt
+        if (attempt is not None and attempt.how == "wrap_up" and not attempt.turn_open
+                and attempt.phase in _WRAP_UP_UNSTARTED):
+            if attempt.phase != "ready":
+                # A refused receipt means the attempt moved on since the read, as when a Stop now replaced it.
+                with suppress(NoSuchAgent, StaleObservation):
+                    observe_stop(db_uri=db_uri, owner=row.user_id, observation=StopObservation(
+                        session_id=row.session_id, attempt_id=attempt.id, outcome="unconfirmed", at=at,
+                    ))
+            continue
+        scope = AntonScope(user_id=row.user_id, project_id=row.project_id, work_item_id=projection.work_item_id,
                            session_id=row.session_id)
         append_event(db_uri=db_uri, event=interrupted_by_restart(scope=scope, at=at))
 
 
+def turn_launch() -> AntonLaunch | None:
+    """The launch an observer pinned for the records of the turn whose producer runs in this context
+    (``AntonEvents.observe``), so the turn's Factory tools act under that same launch. None for a turn no observer
+    follows: a Composer chat's, a scheduled run's, one whose launch read failed, and one the registry started without
+    its observers (``registry.running_observation``)."""
+    observation = running_observation()
+    return None if observation is None else _turn_launches.get(observation.context.run_id)
+
+
 _registered: AntonEvents | None = None
-
-
-def registered_anton_store() -> str | None:
-    """The active Factory store, or None in an ordinary Cowork deployment."""
-    return _registered.db_uri if _registered is not None else None
 
 
 def register_anton_hooks(*, db_uri: str, drain_seconds: float) -> AntonEvents:
