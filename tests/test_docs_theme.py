@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 
 import pytest
 
+from cowork.docs.model import SCHEMA, normalize_doc
+from cowork.docs.service import apply, create_doc
+from cowork.docs.store import load_doc, mutate_doc
 from cowork.docs.theme import (
     BUILTIN_THEMES,
     FONTS,
@@ -118,3 +122,36 @@ def test_a_missing_key_or_a_theme_that_is_not_an_object_is_refused():
 
 def test_a_name_of_forty_characters_is_kept():
     assert validate_theme({**DARK, "name": "x" * 40})["name"] == "x" * 40
+
+
+# ---------------------------------------------------------------- kept through load and save
+
+
+def _raw(**extra):
+    return {"schema": SCHEMA, "title": "T", "rev": 1, "tabs": [{"id": "t_1", "title": "T", "blocks": []}], **extra}
+
+
+def test_a_loaded_doc_keeps_its_valid_theme_lowercased():
+    doc = normalize_doc(_raw(theme={**DARK, "text": "#E6E6E6"}))
+    assert doc["theme"] == DARK
+
+
+def test_a_doc_without_a_theme_or_with_a_null_one_has_no_theme_key():
+    assert "theme" not in normalize_doc(_raw())
+    assert "theme" not in normalize_doc(_raw(theme=None))
+
+
+def test_an_invalid_stored_theme_is_dropped_and_the_doc_still_opens(caplog):
+    with caplog.at_level(logging.DEBUG, logger="cowork.docs.model"):
+        doc = normalize_doc(_raw(theme={**DARK, "background": None}))
+    assert "theme" not in doc
+    assert [r.levelno for r in caplog.records if "invalid theme" in r.getMessage()] == [logging.DEBUG]
+
+
+def test_a_theme_survives_load_write_load(tmp_path):
+    folder = create_doc(tmp_path, title="Plan", markdown="Lead.", by="user").folder
+    mutate_doc(folder, lambda doc: ({**doc, "theme": DARK}, None), by="user")
+    assert load_doc(folder)["theme"] == DARK
+    lead = load_doc(folder)["tabs"][0]["blocks"][0]
+    apply(folder, [{"op": "update", "id": lead["id"], "set": {"text": "Edited."}}], by="user")
+    assert load_doc(folder)["theme"] == DARK
