@@ -19,7 +19,12 @@ line per problem, when:
   branch forks its own base, or leaves the base's heads unjoined);
 - a revision names a parent that no revision file holds, or two files hold
   one revision;
-- the lineage has more than one base.
+- the lineage has more than one base;
+- a revision the branch adds and a revision that no ancestry orders against
+  it, at the base branch's tip or here, both rewrite one factory table. A store
+  applies siblings in either order: siblings may each add columns, indexes or
+  tables, but only one may rewrite a table, such as an ``alter_column``, a
+  batch, or SQL text.
 
 It reads each file with ``ast`` and never imports one.
 
@@ -29,6 +34,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import itertools
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -36,6 +43,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSIONS = "cowork/factory/alembic/versions"
+MODELS = "cowork/factory/models.py"
+TABLE_NAME = re.compile(r'__tablename__\s*(?::\s*[^=]+)?=\s*["\']([A-Za-z0-9_]+)["\']')
 
 
 @dataclass(frozen=True)
@@ -94,6 +103,10 @@ def _git(*args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True, encoding="utf-8"
     ).stdout
+
+
+def _exists(commit: str, path: str) -> bool:
+    return subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{commit}:{path}"], capture_output=True).returncode == 0
 
 
 def _base_files(*, commit: str) -> dict[str, str]:
@@ -187,6 +200,83 @@ def lineage_problems(*, base: dict[str, Revision], head: dict[str, Revision]) ->
     return problems
 
 
+def table_names(*, models: str) -> set[str]:
+    """The ``__tablename__`` of each factory model in ``models``, the source of the factory's models file."""
+    return set(TABLE_NAME.findall(models))
+
+
+#: Operations that only add: siblings that add to one table commute, so they
+#: may share it. Every other operation, and SQL text, rewrites the table.
+ADDITIVE_OPERATIONS = frozenset({"add_column", "create_index", "create_table"})
+
+
+def _strings(node: ast.AST, *, skip: set[int]) -> str:
+    return "\n".join(
+        child.value
+        for child in ast.walk(node)
+        if isinstance(child, ast.Constant) and isinstance(child.value, str) and id(child) not in skip
+    )
+
+
+def _named_tables(text: str, tables: set[str]) -> set[str]:
+    return {table for table in tables if re.search(rf"(?<![A-Za-z0-9_]){re.escape(table)}(?![A-Za-z0-9_])", text)}
+
+
+def tables_rewritten(*, source: str, tables: set[str]) -> set[str]:
+    """The names in ``tables`` that ``source`` rewrites: named as a whole word
+    by a string outside an ``add_column``, ``create_index`` or ``create_table``
+    call, such as ``op.alter_column("asks", ...)``, a batch, or ``UPDATE asks
+    SET``. Docstrings and ``downgrade()`` don't count."""
+    tree = ast.parse(source)
+    skip = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+    }
+    for node in ast.walk(tree):
+        # A store applies siblings' upgrades; a downgrade runs only on a store
+        # going back, which a start never does.
+        if isinstance(node, ast.FunctionDef) and node.name == "downgrade":
+            skip |= {id(child) for child in ast.walk(node)}
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ADDITIVE_OPERATIONS
+        ):
+            skip |= {id(child) for child in ast.walk(node)}
+    return _named_tables(_strings(tree, skip=skip), tables)
+
+
+def sibling_problems(
+    *, lineage: dict[str, Revision], sources: dict[str, str], added: set[str], tables: set[str]
+) -> list[str]:
+    """One line for each revision in ``added`` and revision of ``lineage`` that
+    no ancestry orders against it, when both rewrite one of ``tables``.
+    ``sources`` holds each revision's file source by its id."""
+    ancestors = {revision: with_ancestors(revisions=lineage, revision=revision) for revision in lineage}
+    touched = {
+        revision: tables_rewritten(source=sources[revision], tables=tables) for revision in lineage if revision in sources
+    }
+    problems: list[str] = []
+    for first, second in itertools.combinations(sorted(lineage), 2):
+        if first not in added and second not in added:
+            continue
+        if first in ancestors[second] or second in ancestors[first]:
+            continue
+        shared = touched.get(first, set()) & touched.get(second, set())
+        if shared:
+            mine, theirs = (first, second) if first in added else (second, first)
+            problems.append(
+                f"factory revisions {mine} and {theirs} are siblings, and both rewrite {', '.join(sorted(shared))}: "
+                f"a store applies siblings in either order. Point {mine}'s down_revision at {theirs} "
+                "(a database that ran this branch then needs a fresh factory database)"
+            )
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", required=True, help="the git ref the pull request merges into")
@@ -196,6 +286,19 @@ def main(argv: list[str] | None = None) -> int:
     base = read_lineage(files=_base_files(commit=merge_base), side="base", problems=problems)
     head = read_lineage(files=_head_files(), side="here", problems=problems)
     problems.extend(lineage_problems(base=base, head=head))
+    # The base branch's tip can hold siblings that merged after this branch
+    # started: read them with the branch's own revisions, by id.
+    tip_files = _base_files(commit=args.base)
+    tip = read_lineage(files=tip_files, side="base tip", problems=[])
+    head_files = _head_files()
+    sources = {found.revision: tip_files[found.path] for found in tip.values()}
+    sources.update({found.revision: head_files[found.path] for found in head.values()})
+    tables = table_names(models=_git("show", f"{args.base}:{MODELS}") if _exists(args.base, MODELS) else "")
+    if (ROOT / MODELS).is_file():
+        tables |= table_names(models=(ROOT / MODELS).read_text(encoding="utf-8"))
+    problems.extend(
+        sibling_problems(lineage={**tip, **head}, sources=sources, added=set(head) - set(base), tables=tables)
+    )
     for problem in problems:
         print(problem)
     if problems:

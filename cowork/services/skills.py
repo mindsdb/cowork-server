@@ -162,8 +162,11 @@ SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 # deleted, and never runs in a store whose version is higher than this one.
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
+# 25 and the Code store's 2 are the last bumps on factory-m0: a store seeded
+# before records existed crosses them once and writes its first record, so a
+# builtin added later reaches it by the record, not by the version it came in.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 24
+BUILTIN_SKILLS_VERSION = 25
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -392,7 +395,7 @@ def _seeded_before(slug: str, *, seeded_version: int, recorded: dict[str, str] |
 CODE_ONLY_BUILTIN_SKILL_NAMES = frozenset({
     "thermo-nuclear-code-quality-review",
 })
-CODE_BUILTIN_SKILLS_VERSION = 1
+CODE_BUILTIN_SKILLS_VERSION = 2
 CODE_BUILTIN_SKILLS_MARKER = ".builtins_seeded"
 CODE_BUILTIN_SKILLS_RECORD = ".builtins_seeded.json"
 

@@ -30,12 +30,12 @@ def _path(revision: str) -> str:
     return f"{check.VERSIONS}/{revision}_revision.py"
 
 
-def _write(root, revision: str, *parents: str) -> None:
+def _write(root, revision: str, *parents: str, upgrade: str = "pass") -> None:
     """Write a revision file as ``alembic revision`` does: one parent as a string, several as a tuple."""
     down_revision = None if not parents else parents[0] if len(parents) == 1 else parents
     (root / _path(revision)).write_text(
-        f'"""{revision}"""\nfrom alembic import op\n\nrevision = {revision!r}\ndown_revision = {down_revision!r}\n'
-        "branch_labels = None\ndepends_on = None\n\n\ndef upgrade() -> None:\n    pass\n",
+        f'"""{revision} alters asks"""\nfrom alembic import op\n\nrevision = {revision!r}\ndown_revision = {down_revision!r}\n'
+        f"branch_labels = None\ndepends_on = None\n\n\ndef upgrade() -> None:\n    {upgrade}\n",
         encoding="utf-8",
     )
 
@@ -59,6 +59,10 @@ def repo(tmp_path, monkeypatch):
     """A repository whose ``base`` branch holds the chain r1, r2, r3, checked out on ``branch``."""
     (tmp_path / check.VERSIONS).mkdir(parents=True)
     (tmp_path / check.VERSIONS / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / check.MODELS).write_text(
+        'class Ask:\n    __tablename__ = "asks"\n\n\nclass Mail:\n    __tablename__: str = "factory_mail"\n',
+        encoding="utf-8",
+    )
     _write(tmp_path, "r1")
     _write(tmp_path, "r2", "r1")
     _write(tmp_path, "r3", "r2")
@@ -230,3 +234,65 @@ def test_each_form_alembic_writes_is_read(source, expected):
 
 def test_a_file_that_defines_no_revision_is_skipped():
     assert check.parse_revision(source="", path="versions/__init__.py") is None
+
+
+ADD_TO_ASKS = 'op.add_column("asks", sa.Column("note", sa.Text()))'
+BACKFILL_ASKS = 'op.execute("UPDATE asks SET state = \'open\'")'
+
+
+def test_siblings_that_only_add_to_one_table_pass(repo, capsys):
+    """One adds a column and backfills it, the other adds a column: either order leaves the same rows."""
+    _git(repo, "checkout", "-q", "base")
+    _write(repo, "s1", "r3", upgrade=f"{ADD_TO_ASKS}; {BACKFILL_ASKS}")
+    _commit(repo, "the other sibling merges")
+    _git(repo, "checkout", "-q", "branch")
+    _write(repo, "s2", "r3", upgrade='op.add_column("asks", sa.Column("other", sa.Text()))')
+
+    code, _ = _run(capsys)
+
+    assert code == 0
+
+
+def test_a_sibling_on_the_base_tip_that_rewrites_the_same_table_fails(repo, capsys):
+    """The other pull request merged first and rewrote the same table: a store
+    would apply the two in either order, so the branch must order them."""
+    _git(repo, "checkout", "-q", "base")
+    _write(repo, "s1", "r3", upgrade=BACKFILL_ASKS)
+    _commit(repo, "the other sibling merges")
+    _git(repo, "checkout", "-q", "branch")
+    _write(repo, "s2", "r3", upgrade='op.alter_column("asks", "state", nullable=False)')
+
+    code, lines = _run(capsys)
+
+    assert code == 1
+    assert lines == [
+        "factory revisions s2 and s1 are siblings, and both rewrite asks: a store applies siblings in either order. "
+        "Point s2's down_revision at s1 (a database that ran this branch then needs a fresh factory database)"
+    ]
+
+
+def test_a_sibling_ordered_after_the_other_passes(repo, capsys):
+    _on_base(repo, "the other sibling merges", ("s1", "r3"))
+    _git(repo, "merge", "-q", "--ff-only", "base")
+    _write(repo, "s2", "s1", upgrade=BACKFILL_ASKS)
+
+    code, _ = _run(capsys)
+
+    assert code == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('op.create_index("ix_asks_queue", "asks", ["state"])', set()),
+        ('op.add_column("asks", sa.Column("x", sa.Text()))', set()),
+        ('op.alter_column("asks", "state", nullable=False)', {"asks"}),
+        ('with op.batch_alter_table("asks") as batch:\n    batch.add_column(sa.Column("x", sa.Text()))', {"asks"}),
+        ('"""Rewrites asks and factory_mail."""\nop.drop_table("factory_mail")', {"factory_mail"}),
+        ('op.execute(f"DELETE FROM asks WHERE id = {1}")', {"asks"}),
+        ('op.execute("UPDATE ix_asks_queue_x SET a = 1")', set()),
+        ('def upgrade():\n    op.add_column("asks", sa.Column("x", sa.Text()))\n\n\ndef downgrade():\n    op.drop_column("asks", "x")', set()),
+    ],
+)
+def test_the_tables_a_revision_rewrites_are_the_names_outside_its_additions(source, expected):
+    assert check.tables_rewritten(source=source, tables={"asks", "factory_mail"}) == expected

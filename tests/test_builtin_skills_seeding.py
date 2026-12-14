@@ -674,6 +674,25 @@ def test_an_old_store_without_a_record_at_the_packaged_number_seeds_once_and_res
     assert ensure_builtin_skills(_org()) is False
 
 
+def test_a_store_seeded_before_records_gets_the_builtins_added_after_it(package):
+    """A store an older build seeded at the number below this one, with no
+    record, crosses the number once: a builtin added since then arrives, and
+    so does one added later under the same number, by the record."""
+    package.ship("alpha", "alpha")
+    store = _store()
+    store.mkdir(parents=True)
+    shutil.copytree(package.root / "alpha", store / "alpha")
+    (store / BUILTIN_SKILLS_MARKER).write_text(f"{BUILTIN_SKILLS_VERSION - 1}\n")
+    package.ship("beta", "beta")
+
+    assert ensure_builtin_skills(_org()) is True
+    assert _text(store, "beta") == _body("beta", "beta")
+    package.ship("gamma", "gamma")
+    assert ensure_builtin_skills(_org()) is True
+    assert _text(store, "gamma") == _body("gamma", "gamma")
+    assert ensure_builtin_skills(_org()) is False
+
+
 def test_a_record_of_another_number_is_not_used(package, monkeypatch):
     """A build without the record moved the marker past the record: a builtin
     it brought and the person deleted is in no record, and must stay deleted."""
