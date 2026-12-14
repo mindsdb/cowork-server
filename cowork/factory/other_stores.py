@@ -6,13 +6,14 @@ there, and every other account keeps its root in the shared home's ``ACCOUNTS_FO
 src/main/account-data.ts). A Claude Code tab that any of them launched writes into the memory folder its store keeps,
 and each store's start lists its projects' Library folders, all on one disk. So a Library folder here and a memory
 folder there, or the other way round, would still share a folder, and one organization's agent memory would list as
-another's project pages. A Library folder's Save reads every other store's memory folders, and Claude Code's memory
-folder reads every other store's Library folders.
+another's project pages. A Library folder's Save reads every other store's memory folders and the config folder each
+of its hosted Claude Code tabs ran with, and Claude Code's memory folder reads every other store's Library folders.
 
 A quarantine bucket other than the one the spawning desktop process makes is never served again
 (``records_delete.OtherStore.never_served``): no tab launches from it and no start lists its folders, so it is left
 out. A store whose database can't be read is left out with a warning, and a launch checks its stored memory folder
-again (``standards.effective_memory_folder``).
+again (``standards.effective_memory_folder``). A store whose lineage hasn't made a table or a column yet holds none
+of its folders, and says nothing.
 """
 
 import logging
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import sqlalchemy as sa
 from sqlalchemy.pool import NullPool
-from sqlmodel import SQLModel, select
+from sqlmodel import SQLModel, col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
 from cowork.common.paths import cowork_home, shared_cowork_home
@@ -31,7 +32,7 @@ from cowork.db.session import sqlite_database_file
 from cowork.factory.backup import read_only_uri
 from cowork.factory.contract import ACCOUNTS_FOLDER, ORGS_FOLDER, QUARANTINE_PREFIX, STORE_DATABASE
 from cowork.factory.environment import process_quarantine_bucket
-from cowork.factory.models import FactoryProjectLibraryFolder, MemoryFolderRow
+from cowork.factory.models import FactoryHostedTab, FactoryProjectLibraryFolder, MemoryFolderRow
 
 logger = logging.getLogger(__name__)
 
@@ -102,9 +103,9 @@ def _other_databases(*, db_uri: str) -> list[Path]:
     return databases
 
 
-def _values(*, database: Path, model: type[SQLModel], query: SelectOfScalar[str]) -> list[str]:
+def _values(*, database: Path, model: type[SQLModel], column: str, query: SelectOfScalar[str]) -> list[str]:
     """What ``query`` reads from ``database`` on a read-only connection, or nothing while the store's factory lineage
-    hasn't made ``model``'s table."""
+    hasn't made ``model``'s table or its ``column``."""
     engine = sa.create_engine(
         "sqlite://",
         creator=lambda: sqlite3.connect(read_only_uri(database=database), uri=True, check_same_thread=False),
@@ -112,18 +113,23 @@ def _values(*, database: Path, model: type[SQLModel], query: SelectOfScalar[str]
     )
     try:
         with engine.connect() as connection:
-            if not sa.inspect(connection).has_table(model.__tablename__):
+            found = sa.inspect(connection)
+            if not found.has_table(model.__tablename__) or column not in {
+                made["name"] for made in found.get_columns(model.__tablename__)
+            }:
                 return []
             return list(connection.execute(query).scalars())
     finally:
         engine.dispose()
 
 
-def _other_stores_folders(*, db_uri: str, model: type[SQLModel], query: SelectOfScalar[str]) -> list[Path]:
+def _other_stores_folders(
+    *, db_uri: str, model: type[SQLModel], column: str, query: SelectOfScalar[str],
+) -> list[Path]:
     folders: list[Path] = []
     for database in _other_databases(db_uri=db_uri):
         try:
-            folders += [Path(folder) for folder in _values(database=database, model=model, query=query)]
+            folders += [Path(folder) for folder in _values(database=database, model=model, column=column, query=query)]
         except (OSError, sqlite3.Error, sa.exc.SQLAlchemyError) as error:
             _unread(error=error, folder=database.parent)
     return folders
@@ -132,11 +138,20 @@ def _other_stores_folders(*, db_uri: str, model: type[SQLModel], query: SelectOf
 def other_stores_memory_folders(*, db_uri: str) -> list[Path]:
     """Every Claude Code memory folder the other stores on this desktop keep, any owner's default or any project's
     own, as stored."""
-    return _other_stores_folders(db_uri=db_uri, model=MemoryFolderRow, query=select(MemoryFolderRow.path))
+    return _other_stores_folders(db_uri=db_uri, model=MemoryFolderRow, column="path", query=select(MemoryFolderRow.path))
+
+
+def other_stores_claude_profiles(*, db_uri: str) -> list[Path]:
+    """The config folder each hosted Claude Code tab of the other stores on this desktop ran with, as its spawn
+    recorded it (``FactoryHostedTab.claude_config_dir``)."""
+    return _other_stores_folders(
+        db_uri=db_uri, model=FactoryHostedTab, column="claude_config_dir",
+        query=select(FactoryHostedTab.claude_config_dir).where(col(FactoryHostedTab.claude_config_dir).is_not(None)),
+    )
 
 
 def other_stores_library_folders(*, db_uri: str) -> list[Path]:
     """Every project's own Library folder the other stores on this desktop keep, as saved."""
     return _other_stores_folders(
-        db_uri=db_uri, model=FactoryProjectLibraryFolder, query=select(FactoryProjectLibraryFolder.folder),
+        db_uri=db_uri, model=FactoryProjectLibraryFolder, column="folder", query=select(FactoryProjectLibraryFolder.folder),
     )

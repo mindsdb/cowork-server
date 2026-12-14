@@ -65,9 +65,15 @@ from cowork.factory.library import (
 )
 from cowork.factory.library_contracts import NameFolding, PageKind, created_page_id, path_key
 from cowork.factory.library_watcher import refresh_watch_targets
-from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile, MemoryFolderRow
+from cowork.factory.models import (
+    FactoryHostedTab,
+    FactoryProjectLibraryFolder,
+    LibraryPageRow,
+    LibraryUnlistedFile,
+    MemoryFolderRow,
+)
 from cowork.factory.notifier import notifier_for
-from cowork.factory.other_stores import other_stores_memory_folders
+from cowork.factory.other_stores import other_stores_claude_profiles, other_stores_memory_folders
 from cowork.factory.project_extra_folders import claude_config_folders, other_user_config_folders
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
 from cowork.factory.watched_files import _check_parts, is_link
@@ -639,7 +645,8 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     inside or holds another project's Library folder in this store
     (``library_folder_in_use``); one that equals, sits inside or holds a
     Claude Code memory folder stored in any store on this desktop, any
-    owner's default or any project's own, or Claude Code's config folder
+    owner's default or any project's own, or Claude Code's config folder,
+    the sidecar's own or one a hosted tab of any store ran with
     (``library_folder_memory_folder``); and one that equals, sits inside or
     holds another agent's or tool's config folder, or the operator's managed
     folder (``library_folder_agent_config``).
@@ -660,8 +667,12 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     launch drops the stored one, Claude Code keeps each repository's memory
     in its config folder's ``projects`` folder, and it writes its own files
     elsewhere in that folder, so the whole config folder counts
-    (``project_extra_folders.claude_config_folders``). The memory folder's
-    save refuses the same overlap from its side
+    (``project_extra_folders.claude_config_folders``). A tab's login shell
+    may name another config folder, which a shell changed since no longer
+    names at the Save, and a relaunch runs with it again, so the config
+    folder each hosted Claude Code tab's spawn recorded counts too
+    (``FactoryHostedTab.claude_config_dir``), in this store and the others.
+    The memory folder's save refuses the same overlap from its side
     (``standards.memory_folder_refusal``).
 
     Cowork writes each page's file into the project's Library folder, and a
@@ -693,9 +704,14 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
             raise LibraryFolderError(
                 code="library_folder_in_use", project_name=display_label(owner) if owner else str(row.project_id),
             )
+    profiles = session.exec(
+        select(FactoryHostedTab.claude_config_dir).where(col(FactoryHostedTab.claude_config_dir).is_not(None))
+    )
     memory_folders = [
         *(Path(path) for path in session.exec(select(MemoryFolderRow.path))),
         *other_stores_memory_folders(db_uri=db_uri), *claude_config_folders(),
+        *(Path(profile) for profile in profiles if profile is not None),
+        *other_stores_claude_profiles(db_uri=db_uri),
     ]
     if any(folders_overlap(left=real, right=real_folder(folder=memory)) for memory in memory_folders):
         raise LibraryFolderError(code="library_folder_memory_folder")

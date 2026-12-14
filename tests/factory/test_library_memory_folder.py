@@ -32,6 +32,7 @@ import os
 import shutil
 import sqlite3
 import unicodedata
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -43,7 +44,7 @@ from cowork.db import session as db_session
 from cowork.factory import standards
 from cowork.factory.contract import PROCESS_QUARANTINE_BUCKET_ENV
 from cowork.factory.library_folder import list_library_folders_at_start
-from cowork.factory.models import MemoryFolderRow
+from cowork.factory.models import FactoryHostedTab, MemoryFolderRow
 from cowork.factory.standards import MemoryFolderRefused, effective_memory_folder, memory_folders, set_memory_folder
 from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH, MemoryFolders
 from cowork.factory.write_path import write_transaction
@@ -226,7 +227,8 @@ def test_a_save_refuses_the_config_folder_claude_code_config_dir_names_and_saves
     folder_api, factory_work_item_project, user, monkeypatch, picked, refused,
 ):
     """``CLAUDE_CONFIG_DIR`` in the sidecar's own environment moves Claude Code's config folder, and ``~/.claude``
-    counts as well. A folder that only a tab's login shell names is desktop main's to check."""
+    counts as well. A folder that only a tab's login shell names is desktop main's to check, until a tab runs with
+    it (below)."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user / "dotfiles" / "claude"))
     (user / "dotfiles" / "claude" / "projects" / "-Users-me-Projects-repo" / "memory").mkdir(parents=True)
     (user / ".claude").mkdir()
@@ -236,6 +238,43 @@ def test_a_save_refuses_the_config_folder_claude_code_config_dir_names_and_saves
 
     if refused:
         assert (response.status_code, response.json()) == (409, LIBRARY_REFUSAL)
+    else:
+        assert (response.status_code, response.json()["listed"]) == (200, 1)
+
+
+def _record_tab_profile(*, db_uri: str, profile: Path, tab_id: str = "tab-profile") -> None:
+    """Record a hosted Claude Code tab that ran with ``profile`` as its config folder, as its spawn records the
+    folder desktop main reports (``claude_config_dir``)."""
+    with write_transaction(db_uri=db_uri) as db:
+        db.add(FactoryHostedTab(
+            tab_id=tab_id, user_id=OWNER, project_id=str(uuid4()), harness="claude_code", name="Builder",
+            flow_agent="build", cwd=str(profile.parent), extra_dirs=[], launch_mode="own_login", ultracode=False,
+            state="stopped", opened_at=datetime.now(UTC), tab_open=False, claude_config_dir=str(profile),
+        ))
+
+
+@pytest.mark.parametrize(("picked", "refused"), [
+    pytest.param("profiles/work", True, id="the-tabs-config-folder"),
+    pytest.param("profiles/work/projects/-Users-me-Projects-repo/memory", True, id="its-repository-memory-folder"),
+    pytest.param("profiles", True, id="a-folder-that-holds-it"),
+    pytest.param("profiles/notes", False, id="notes-beside-it"),
+])
+def test_a_save_refuses_the_config_folder_a_hosted_tab_ran_with_and_saves_notes_beside_it(
+    folder_api, factory_home, factory_work_item_project, user, picked, refused,
+):
+    """A tab's login shell can set ``CLAUDE_CONFIG_DIR`` to a folder neither ``~/.claude`` nor the sidecar's own
+    environment names, and a shell changed since then no longer names it at a Save, but Claude Code still writes
+    there with no ask, and a relaunch runs with it again. Its spawn records it, so that folder counts too."""
+    profile = user / "profiles" / "work"
+    (profile / "projects" / "-Users-me-Projects-repo" / "memory").mkdir(parents=True)
+    _put(folder=user / "profiles" / "notes", path="plan.md", body=b"# Plan\n")
+    _record_tab_profile(db_uri=factory_home.db_uri, profile=profile)
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=user / picked)
+
+    if refused:
+        assert (response.status_code, response.json()) == (409, LIBRARY_REFUSAL)
+        assert _library_folder(folder_api, project_id=factory_work_item_project) is None
     else:
         assert (response.status_code, response.json()["listed"]) == (200, 1)
 
@@ -521,6 +560,24 @@ def test_a_save_refuses_a_folder_over_a_memory_folder_another_store_on_this_desk
 
 
 @pytest.mark.parametrize("store", OTHER_STORES)
+def test_a_save_refuses_a_folder_over_the_config_folder_a_tab_another_store_launched_ran_with(
+    folder_api, factory_home, factory_work_item_project, other_store, user, store,
+):
+    """That tab's Claude Code writes in its config folder on the same disk, whichever store launched it."""
+    notes = user / "notes"
+    _put(folder=notes, path="plan.md", body=b"# Plan\n")
+    there = other_store(factory_home.home / store)
+    _record_tab_profile(db_uri=there, profile=notes / "claude-profile")
+
+    refused = _save(folder_api, project_id=factory_work_item_project, folder=notes)
+
+    assert (refused.status_code, refused.json()) == (409, LIBRARY_REFUSAL)
+    beside = user / "team-notes"
+    _put(folder=beside, path="plan.md", body=b"# Plan\n")
+    assert _save(folder_api, project_id=factory_work_item_project, folder=beside).status_code == 200
+
+
+@pytest.mark.parametrize("store", OTHER_STORES)
 def test_a_memory_folder_another_store_on_this_desktop_picks_over_a_library_folder_here_is_refused(
     folder_api, factory_home, factory_work_item_project, other_store, user, store,
 ):
@@ -590,12 +647,19 @@ def test_a_quarantine_bucket_no_process_serves_again_refuses_nothing(
 def test_a_store_whose_database_cant_be_read_is_left_out_with_a_warning(
     folder_api, factory_home, factory_work_item_project, user, caplog,
 ):
-    """A store from before the factory lineage made the two tables holds neither setting, and says nothing."""
+    """A store from before the factory lineage made the two tables holds neither setting, and one from before its
+    tabs' rows kept their config folder holds none, and both say nothing."""
     broken, old = factory_home.home / "orgs" / "broken", factory_home.home / "orgs" / "old"
+    older_tabs = factory_home.home / "orgs" / "older-tabs"
     broken.mkdir(parents=True)
     (broken / "cowork.db").write_bytes(b"not a database\n" * 512)
     old.mkdir()
     sqlite3.connect(old / "cowork.db").execute("CREATE TABLE projects (id TEXT)").connection.close()
+    older_tabs.mkdir()
+    with sqlite3.connect(older_tabs / "cowork.db") as connection:
+        connection.execute("CREATE TABLE factory_hosted_tabs (tab_id TEXT PRIMARY KEY, cwd TEXT)")
+        connection.execute("INSERT INTO factory_hosted_tabs VALUES ('tab-old', '/tmp')")
+    connection.close()
     notes = user / "notes"
     _put(folder=notes, path="plan.md", body=b"# Plan\n")
 
