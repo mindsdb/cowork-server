@@ -5,9 +5,9 @@ import base64
 import json
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
@@ -104,6 +104,8 @@ from cowork.turnqueue.redis_client import (
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
+from cowork.services.artifact_adopt import adopt_before_turn, adopt_staged_artifacts
+from cowork.services.artifact_writable import writable_artifacts_for_turn
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.turnqueue.share_tools import RemoteShareTools, start_remote_share_tools
@@ -717,6 +719,8 @@ class _RemoteArtifactsDir:
     # The conversation's creator, recorded in org mode as the owner of each
     # artifact the turn creates.
     creator: str | None
+    # The project's folder, below which the conversation's staging folder lies.
+    project_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -788,7 +792,57 @@ class _RemoteTurnArtifacts:
     # repair is queued before its turn starts. None when they couldn't be read.
     repairs: QueuedRepairs | None = None
     writes_allowed: bool = False
+    # The controller mounted the project's artifacts root read-only for this
+    # turn's pod; False when it said "rw" or (an older controller) nothing.
+    root_read_only: bool = False
     recorded: bool = False
+    # What the adoption before the turn moved into the shared root: this
+    # turn's end records it as new (index row, card, publish).
+    adopted_before: frozenset[str] = frozenset()
+    # False when the pod's workspace is not this directory's project: its
+    # staging folder lies in another project, so nothing is adopted from here.
+    pod_in_project: bool = True
+    # The writable list the job carried, when it carried one (org mode, the
+    # pod in this project); None otherwise. With the controller's read-only
+    # root the pod can change only these and what is adopted.
+    writable: frozenset[str] | None = None
+    # Staging folders of the adoptions, by project path: the saved answer's
+    # image and figure-source events name where each one is or will be
+    # (_with_moved_paths).
+    moved_folders: dict[str, str] = field(default_factory=dict)
+
+
+def _with_moved_paths(events: Sequence[dict], moved: dict[str, str]) -> list[dict]:
+    """``events`` with each generated image and figure-source step under a
+    moved staging folder named at its new place, so a reload fetches a file
+    that exists. Events that change are copied; the streamed ones are left
+    as they were."""
+    if not moved:
+        return list(events)
+
+    def moved_path(path: object) -> object:
+        if isinstance(path, str):
+            for folder, target in moved.items():
+                if path.startswith(f"{folder}/"):
+                    return target + path[len(folder):]
+        return path
+
+    result: list[dict] = []
+    for event in events:
+        images = event.get("generated_images")
+        if isinstance(images, list) and images:
+            event = {**event, "generated_images": [
+                {**image, "path": moved_path(image.get("path"))} if isinstance(image, dict) else image
+                for image in images
+            ]}
+        steps = event.get("steps") if event.get("type") == "response.figure_sources" else None
+        if isinstance(steps, list) and steps:
+            event = {**event, "steps": [
+                {**step, "path": moved_path(step.get("path"))} if isinstance(step, dict) else step
+                for step in steps
+            ]}
+        result.append(event)
+    return result
 
 
 def _save_remote_question(
@@ -2895,6 +2949,7 @@ class ResponsesHandler:
                 project_id=str(conversation.project_id) if conversation.project_id else None,
                 project_name=conversation.project.name,
                 creator=conversation.created_by,
+                project_path=Path(conversation.project.path),
             )
         except Exception:
             logger.exception(
@@ -3186,6 +3241,8 @@ class ResponsesHandler:
         question_id: UUID | None = None
         turn_artifacts: _RemoteTurnArtifacts | None = None
         failure: dict = {}
+        # "Not saved" lines for the answer: the model never saw these outcomes.
+        not_saved: list[str] = []
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
         schedule_tools: RemoteScheduleTools | None = None
@@ -3221,6 +3278,30 @@ class ResponsesHandler:
             # replayed durations are approximate under consumer lag.
             collected_events.append(data)
             accumulate_answer_text(collected_text, event_type, data)
+
+        def take_not_saved() -> str | None:
+            """The pending "Not saved" lines as one answer delta, taken once."""
+            if not not_saved:
+                return None
+            text = "\n\n" + "\n".join(not_saved)
+            not_saved.clear()
+            return text
+
+        def note_not_saved() -> None:
+            """Put the "Not saved" lines no stream frame carried into the saved
+            answer, ahead of the turn's terminal event."""
+            text = take_not_saved()
+            if text is None:
+                return
+            from cowork.schemas.responses import StreamingResponseEvent
+
+            at = len(collected_events)
+            if collected_events and collected_events[-1].get("type") in (STOPPED_EVENT, "response.failed"):
+                at -= 1
+            collected_events.insert(at, {
+                "type": StreamingResponseEvent.output_text_delta.value, "delta": text, "at_ms": event_at_ms(),
+            })
+            collected_text.append(text)
 
         async def record_artifacts(
             *, completed_cleanly: bool, touched: set[str] | None = None,
@@ -3283,7 +3364,10 @@ class ResponsesHandler:
                 # On every pass, not only the first: each pass records with its own `touched`.
                 if touched is not None:
                     touched = touched | doc_tools.writes.slugs()
-            if turn_artifacts is None or not turn_artifacts.writes_allowed or turn_artifacts.recorded:
+            if turn_artifacts is None or turn_artifacts.recorded:
+                return None
+            # A turn that may not write still records what the adoption before it moved.
+            if not turn_artifacts.writes_allowed and not turn_artifacts.adopted_before:
                 return None
             turn_artifacts.recorded = True
             directory = turn_artifacts.directory
@@ -3292,6 +3376,39 @@ class ResponsesHandler:
             repairs = turn_artifacts.repairs if touched is not None else None
 
             async def record() -> ArtifactChanges | None:
+                adopted = set(turn_artifacts.adopted_before)
+                if turn_artifacts.writes_allowed and turn_artifacts.pod_in_project:
+                    # First: what it moves into the shared root joins this turn's new artifacts.
+                    try:
+                        outcome = await adopt_staged_artifacts(
+                            scope=scope, project_path=directory.project_path,
+                            project_id=directory.project_id, conversation_id=conv_id,
+                            creator=directory.creator,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[responses] could not adopt the turn's staged artifacts; they stay staged",
+                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    else:
+                        adopted |= outcome.adopted
+                        not_saved.extend(outcome.lines())
+                        turn_artifacts.moved_folders.update(outcome.moved_folders(conv_id))
+                if not turn_artifacts.writes_allowed:
+                    tracked: set[str] | None = adopted
+                elif touched is None:
+                    # Provenance claims the adopted folders: their metadata names this conversation.
+                    tracked = None
+                else:
+                    tracked = set(touched) | adopted
+                tracked_edits = tracked
+                if tracked is None and turn_artifacts.root_read_only and turn_artifacts.writable is not None:
+                    # Without the pod's list (a Stop), diffing every folder would record
+                    # another member's concurrent edit as this conversation's revision.
+                    # Only a read-only root limits the pod to the list; a writable root
+                    # keeps the full diff, so a member's own edit outside it still counts.
+                    doc_writes = doc_tools.writes.slugs() if doc_tools is not None else set()
+                    tracked_edits = set(turn_artifacts.writable) | adopted | doc_writes
                 try:
                     # It waits on each touched artifact's lock and parses its
                     # journal, so it runs off the event loop the server shares.
@@ -3312,8 +3429,8 @@ class ResponsesHandler:
                             # a folder whose provenance names this conversation
                             # is its own.
                             attribute_by_provenance=True,
-                            tracked_new=touched,
-                            tracked_edits=touched,
+                            tracked_new=tracked,
+                            tracked_edits=tracked_edits,
                             completed_cleanly=completed_cleanly,
                             repair_slugs=repairs.slugs if repairs is not None else None,
                             schedule_id=self.schedule_id,
@@ -3461,7 +3578,9 @@ class ResponsesHandler:
                 conversation_id=conv_id,
                 question_id=question_id,
                 text="".join(collected_text),
-                events=tuple(collected_events),
+                events=tuple(_with_moved_paths(
+                    collected_events, turn_artifacts.moved_folders if turn_artifacts is not None else {},
+                )),
                 tool_rows=tuple(turn_rows) if clean else (),
                 harness=harness_id,
             )
@@ -3507,6 +3626,7 @@ class ResponsesHandler:
             try:
                 await record_artifacts(completed_cleanly=False)
             finally:
+                note_not_saved()
                 saved = await persist(clean=False)
             return saved
 
@@ -3613,6 +3733,15 @@ class ResponsesHandler:
                             "folder; its pod gets no doc tools",
                             extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+            # The turn user's own artifacts, which the controller may mount writable.
+            writable_artifacts: list[str] = []
+            # Without the turn's workspace the job falls back to the default
+            # project, so this project's staging folder and writable list
+            # would point at a folder the pod does not run in.
+            pod_in_project = (
+                artifacts is not None and seed.workspace is not None
+                and seed.workspace.project_id == artifacts.project_id
+            )
             if artifacts is not None:
                 # The worker writes artifacts into the shared tree while this
                 # turn runs, so cowork-server does the same before/after diff
@@ -3628,7 +3757,64 @@ class ResponsesHandler:
                 turn_artifacts = _RemoteTurnArtifacts(
                     directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
+                    pod_in_project=pod_in_project,
                 )
+                if artifacts.project_path is not None and pod_in_project:
+                    retrying = turn_artifacts
+
+                    async def adopt_left_staged() -> None:
+                        try:
+                            # Adopting creates artifacts, which only artifact.manage
+                            # may do; an unavailable answer (it raises) skips too.
+                            if not await product_permissions.has_product_permission(scope, "artifact.manage"):
+                                return
+                            retried = await adopt_before_turn(
+                                scope=scope, project_path=artifacts.project_path,
+                                project_id=artifacts.project_id, conversation_id=conv_id,
+                                creator=artifacts.creator,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[responses] could not adopt the artifacts an earlier turn left staged",
+                                exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                            )
+                        else:
+                            retrying.adopted_before = retried.adopted
+                            not_saved.extend(retried.lines())
+                            retrying.moved_folders.update(retried.moved_folders(conv_id))
+
+                    # Before the pass, so a busy pool ends the turn before anything moves.
+                    listed = False
+                    try:
+                        writable_artifacts = await writable_artifacts_for_turn(
+                            scope=scope, project_path=artifacts.project_path,
+                            project_id=artifacts.project_id, artifacts_base=artifacts.base,
+                        )
+                        listed = True
+                    except PoolTimeoutError:
+                        # The busy frame with its Retry-After, rather than a turn
+                        # whose owner finds their own artifacts read-only.
+                        raise
+                    except Exception:
+                        # Fail closed: the pod then writes no existing artifact.
+                        logger.warning(
+                            "[responses] could not list the artifacts this turn may write; the pod gets none",
+                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    # After the snapshot: what it moves counts as this turn's new
+                    # artifacts. A cancel waits for the pass, so the turn's end
+                    # still records what it moved.
+                    await run_to_completion(adopt_left_staged())
+                    if (
+                        listed and scope.org_mode and turn_artifacts.adopted_before and scope.user_id
+                        and str(scope.user_id) == str(artifacts.creator)
+                    ):
+                        # The pass made the creator the owner of what it moved.
+                        writable_artifacts = [
+                            *sorted(turn_artifacts.adopted_before - set(writable_artifacts)), *writable_artifacts,
+                        ]
+                    if scope.org_mode:
+                        turn_artifacts.writable = frozenset(writable_artifacts)
             if remote_docs and artifacts is not None:
                 # On the folder the pod writes, with this turn's owner and provenance.
                 doc_tools = start_remote_doc_tools(
@@ -3729,6 +3915,8 @@ class ResponsesHandler:
                 # The tools this server runs for the pod: docs (cowork/docs/remote.py)
                 # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
                 host_tools=host_tools or None,
+                # The turn user's own artifacts (artifact_writable).
+                writable_artifacts=writable_artifacts,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
@@ -3754,6 +3942,7 @@ class ResponsesHandler:
                 if kind == "progress" and data.get("phase") == "workspace_authorized":
                     if turn_artifacts is not None:
                         turn_artifacts.writes_allowed = data.get("workspace_mode") == "persistent"
+                        turn_artifacts.root_read_only = data.get("artifacts_mount") == "ro"
                 elif kind == "turn_delta":
                     # The pod writes nothing while a question waits, so text
                     # means it's answered, even if that reply was lost.
@@ -3898,6 +4087,10 @@ class ResponsesHandler:
             # the in-process path, where Stop/error produce no cards. Outside
             # org mode the next turn in the project reconciles the publish.
             changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)
+            not_saved_text = take_not_saved()
+            if not_saved_text is not None:
+                # One delta, so the saved answer (collected_text) carries the lines too.
+                yield StreamTextDelta(text=not_saved_text)
             if changes is not None:
                 for card in await publish_and_card_turn_artifacts(
                     turn_artifacts.directory.base,

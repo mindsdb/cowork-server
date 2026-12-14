@@ -46,6 +46,9 @@ O_BINARY = getattr(os, "O_BINARY", 0)
 # ``O_NONBLOCK`` is POSIX-only too. An open with it never waits on a FIFO at
 # the path; Windows has no FIFOs a path can name, so 0 there loses nothing.
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+# POSIX-only: an open of a terminal device never makes it the server's
+# controlling terminal. 0 on Windows, which has no such terminals.
+O_NOCTTY = getattr(os, "O_NOCTTY", 0)
 # Linux only: a descriptor that names a directory without opening it for
 # reading, so the open checks no permission. On NFS that is one ACCESS call
 # fewer per folder. 0 where the platform has none, and dir_child_stat then
@@ -264,11 +267,11 @@ def retry_while_file_is_held(*, operation: Callable[[], None]) -> None:
             time.sleep(_HELD_FILE_RETRY_S)
 
 
-def dir_mkdir(d: PinnedDir, name: str) -> None:
+def dir_mkdir(d: PinnedDir, name: str, mode: int = 0o777) -> None:
     if d.fd is not None:
-        os.mkdir(name, dir_fd=d.fd)
+        os.mkdir(name, mode, dir_fd=d.fd)
     else:
-        os.mkdir(d.path / name)
+        os.mkdir(d.path / name, mode)
 
 
 def dir_rmdir(d: PinnedDir, name: str) -> None:
