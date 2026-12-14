@@ -14,8 +14,15 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from sqlmodel import Session, select
 
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.session import get_engine
+from cowork.models.project import Project
+from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.server import create_app
+from cowork.services.artifact_ownership import artifact_resource_key
+from cowork.services.shared_resources import ARTIFACT
 from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
 from cowork.services.upload_types import _ALWAYS_REFUSED
 
@@ -271,9 +278,25 @@ async def test_the_editor_cannot_write_an_svg_into_a_project(org_deployment):
     assert text.status_code == 200, text.text
 
 
+def _own_artifact(project_name: str, slug: str) -> None:
+    """Record USER as the owner of the project root's artifact ``slug``: in org
+    mode the editor writes into an artifact folder only for its owner."""
+    with Session(get_engine(get_app_settings().database.uri)) as raw:
+        project_id = raw.exec(select(Project.id).where(Project.name == project_name, Project.org_id == ORG)).one()
+        raw.add(SharedResourceAttribution(
+            org_id=ORG,
+            resource_kind=ARTIFACT,
+            resource_key=artifact_resource_key(project_id, slug),
+            created_by_id=USER,
+            updated_by_id=USER,
+        ))
+        raw.commit()
+
+
 async def test_the_editor_still_writes_an_svg_inside_an_artifact_folder(org_deployment, granted_product_permissions):
     async with _client() as client:
         name = await _project(client)
+        _own_artifact(name, "chart")
         response = await client.put(
             f"/api/v1/projects/{name}/files/.anton/artifacts/chart/chart.svg",
             json={"content": SVG.decode()},
