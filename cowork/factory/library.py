@@ -1470,18 +1470,13 @@ def list_pages(
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
         # An archived page keeps its pending write until a Restore.
         pending = [page.page_id for page, _, _ in rows if page.pending_version is not None and page.trashed_at is None]
+        roots = library_roots(session=session, db_uri=db_uri)
         # A pending write puts a missing file back right after this list.
-        file_states = _file_states(
-            roots=library_roots(session=session, db_uri=db_uri),
-            pages=[page for page, _, _ in rows if page.trashed_at is None],
-        )
-        from cowork.factory.library_purge import delete_keeps_file
+        file_states = _file_states(roots=roots, pages=[page for page, _, _ in rows if page.trashed_at is None])
+        from cowork.factory.library_purge import delete_keeps_files
 
         # What each archived page's Delete dialog says about its file.
-        keeps_file = {
-            page.page_id for page, _, _ in rows
-            if page.trashed_at is not None and delete_keeps_file(session=session, page=page)
-        }
+        keeps_file = delete_keeps_files(session=session, roots=roots, pages=[page for page, _, _ in rows])
         results = _list_items(
             session=session, rows=rows, owner_user_id=owner_user_id, include_note_body=work_item_id is not None,
             file_states=file_states, keeps_file=keeps_file,

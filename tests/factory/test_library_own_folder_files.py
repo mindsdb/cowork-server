@@ -389,6 +389,53 @@ def test_a_delete_while_the_projects_own_folder_is_away_says_the_file_stays_and_
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]
 
 
+def test_a_list_reads_no_folder_row_no_version_and_no_folder_a_page_at_a_time_for_its_archived_pages(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """Each list read says for every archived page whether its Delete keeps the file, and an archived page stays
+    until the person deletes it, so archived pages add up. The list reads the Library folders once and the archived
+    pages' stored versions together, and opens each folder that holds their files once, so its queries and its
+    folder opens stay the same as archived pages are added; only its reads of their files grow."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    opened = []
+    real = library_purge._page_folder
+
+    def counted(*, folder, create):
+        opened.append(folder)
+        return real(folder=folder, create=create)
+
+    monkeypatch.setattr(library_purge, "_page_folder", counted)
+
+    def a_list_read() -> tuple[int, int]:
+        statements = []
+
+        def capture(*_arguments):
+            statements.append(_arguments[2])
+
+        opened.clear()
+        event.listen(Engine, "before_cursor_execute", capture)
+        try:
+            pages = library.list_pages(db_uri=db_uri, owner_user_id=OWNER, include_trashed=True)
+        finally:
+            event.remove(Engine, "before_cursor_execute", capture)
+        assert pages and not any(page.delete_keeps_file for page in pages)
+        return len(statements), len(opened)
+
+    reads = []
+    for count in (2, 12):
+        while len(factory_home.rows(sql="SELECT page_id FROM library_pages WHERE trashed_at IS NOT NULL")) < count:
+            page_id = _store_page(db_uri=db_uri, project_id=project, kind="findings")
+            library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+        reads.append(a_list_read())
+
+    assert reads[0] == reads[1]
+    assert reads[1][1] == 1
+
+
 @pytest.mark.usefixtures("handoff_held")
 def test_a_delete_that_says_a_listed_file_goes_refuses_and_changes_nothing(
     factory_home, factory_work_item_project, tmp_path, library_api,

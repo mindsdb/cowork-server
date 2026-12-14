@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -39,12 +39,15 @@ from cowork.db.migration_backup import failure_reason
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library import (
     LibraryFolder,
+    LibraryRoots,
     PageLocation,
     PageLocationError,
+    _ListedFile,
     _location,
     _own_folder,
     _page_folder,
     _warn_and_go_on,
+    page_location,
     record_unlisted_file_in_transaction,
 )
 from cowork.factory.library_folder import walk_skips_folder
@@ -748,39 +751,91 @@ def clear_own_marker_in_transaction(*, session: Session, page_id: str, marked: S
         session.add(page)
 
 
-def delete_keeps_file(*, session: Session, page: LibraryPageRow) -> bool:
-    """Whether Delete for good, with nothing changed meanwhile, leaves a file
-    at the archived page's path, which the window's Delete dialog says: a
-    page listed from a project's own Library folder (``file_origin``
-    ``folder``), a page no Library folder places, and a page Cowork made in
-    a project's own Library folder whose file holds none of the page's
-    stored versions, as after the person edited it while the page was
-    archived, or isn't a regular file, read as the delete reads it
-    (``_holds_a_stored_version``), or whose project's own Library folder
-    isn't there, as on a drive the person unplugged, since the delete can't
-    reach the file (``_own_folder_away``). False for a page in the store's
-    Library folder, a file that isn't there or can't be read, and a listed
-    page."""
-    if page.trashed_at is None:
-        return False
-    if page.file_origin == "folder":
-        return True
+#: How many pages one query of their stored versions names (``_stored_versions_of``).
+_VERSIONS_CHUNK = 500
+
+
+def _stored_versions_of(*, session: Session, page_ids: Sequence[str]) -> dict[str, frozenset[str]]:
+    """The sha256 of each stored version of each of ``page_ids``, by page id,
+    read in one query per ``_VERSIONS_CHUNK`` pages."""
+    found: dict[str, set[str]] = {}
+    for start in range(0, len(page_ids), _VERSIONS_CHUNK):
+        chunk = page_ids[start:start + _VERSIONS_CHUNK]
+        for page_id, sha256 in session.exec(
+            select(PageVersionRow.page_id, PageVersionRow.sha256).where(col(PageVersionRow.page_id).in_(chunk))
+        ):
+            found.setdefault(page_id, set()).add(sha256)
+    return {page_id: frozenset(digests) for page_id, digests in found.items()}
+
+
+def _files_that_stay(
+    *, folder: LibraryFolder, files: Sequence[_ListedFile], stored: Mapping[str, frozenset[str]],
+) -> list[str]:
+    """The id of each page among ``files``, each one Cowork made in
+    ``folder``, in a project's own Library folder, whose file a delete
+    leaves: a file that holds none of the page's stored versions
+    (``stored``), as after the person edited it while the page was archived,
+    or isn't a regular file, read as the delete reads it
+    (``_holds_a_stored_version``), and every file while the project's own
+    Library folder isn't there, as on a drive the person unplugged, since
+    the delete can't reach it (``_own_folder_away``). Not a file that isn't
+    there, nor one that can't be read, which the delete refuses with
+    ``page_file_unwritable``. The folder is opened once for all of them."""
+    stays = []
     try:
-        location = _location(session=session, page=page)
-    except PageLocationError:
-        return True
-    if not location.folder.picked:
-        return False
-    stored = _stored_versions(session=session, page_id=page.page_id)
-    try:
-        with _page_folder(folder=location.folder, create=False) as folder:
-            return not _holds_a_stored_version(folder=folder, name=location.name, stored=stored)
+        with _page_folder(folder=folder, create=False) as pinned:
+            for file in files:
+                try:
+                    digests = stored.get(file.page_id, frozenset())
+                    if not _holds_a_stored_version(folder=pinned, name=file.location.name, stored=digests):
+                        stays.append(file.page_id)
+                except OSError:
+                    # Not there, so nothing stays, or not readable, which the delete refuses.
+                    continue
     except FileNotFoundError:
-        # Not there, so nothing stays, unless the project's own Library folder itself is away.
-        return _own_folder_away(folder=location.folder)
+        # The folder isn't there, so nothing stays, unless the project's own Library folder itself is away.
+        if _own_folder_away(folder=folder):
+            stays.extend(file.page_id for file in files)
     except OSError:
-        # Not readable: the delete refuses with ``page_file_unwritable``.
-        return False
+        # Not readable: the delete refuses.
+        pass
+    return stays
+
+
+def delete_keeps_files(*, session: Session, roots: LibraryRoots, pages: Iterable[LibraryPageRow]) -> set[str]:
+    """The id of each archived page among ``pages`` whose Delete for good,
+    with nothing changed meanwhile, leaves a file at its path, which the
+    window's Delete dialog says: a page listed from a project's own Library
+    folder (``file_origin`` ``folder``), a page no Library folder places,
+    and a page Cowork made in a project's own Library folder whose file
+    stays (``_files_that_stay``). Not a page in the store's Library folder,
+    whose file goes whatever it holds, and not a listed page. ``roots`` are
+    the Library folders the caller read once for its whole list
+    (``library_roots``). Each folder that holds such a file is opened once,
+    and the pages' stored versions come in one query per
+    ``_VERSIONS_CHUNK`` pages (``_stored_versions_of``), so a list reads no
+    folder row, no version and no folder a page at a time."""
+    keeps: set[str] = set()
+    folders: dict[LibraryFolder, list[_ListedFile]] = {}
+    for page in pages:
+        if page.trashed_at is None:
+            continue
+        if page.file_origin == "folder":
+            keeps.add(page.page_id)
+            continue
+        try:
+            location = page_location(roots=roots, page=page)
+        except PageLocationError:
+            keeps.add(page.page_id)
+            continue
+        if location.folder.picked:
+            folders.setdefault(location.folder, []).append(_ListedFile(page_id=page.page_id, location=location))
+    stored = _stored_versions_of(
+        session=session, page_ids=[file.page_id for files in folders.values() for file in files],
+    )
+    for folder, files in folders.items():
+        keeps.update(_files_that_stay(folder=folder, files=files, stored=stored))
+    return keeps
 
 
 def mark_the_move(*, session: Session, page_id: str) -> SetAsideMarker | None:
@@ -832,7 +887,7 @@ def delete_archived_page(
     Returns whether the page was deleted.
 
     ``keep_file`` is what the window's Delete dialog said about the file
-    (``delete_keeps_file``). With it, nothing removes the page's file, nor a
+    (``delete_keeps_files``). With it, nothing removes the page's file, nor a
     file an earlier delete left aside, which goes back under a visible name
     (``_settle_marked_file``). Without it, a file the delete keeps anyway,
     as one the person changed since the list read it, a listed page's or
