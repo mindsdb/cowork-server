@@ -232,10 +232,11 @@ LibraryFolderRefusal = Literal[
     "library_folder_memory_folder",
     # Another agent's or tool's config folder, which a Project's extra folders refuse as ``user_config_folder``, is
     # the picked folder, sits inside it or holds it: ``~/.codex`` or ``$CODEX_HOME``, ``~/.agents``, ``~/.ssh``,
-    # ``~/.config`` and the rest of ``project_extra_folders.other_user_config_folders``. Cowork writes a page's
-    # file into its Library folder, so a page edit would write into that agent's settings or skills, and a listing
-    # would add their Markdown files as pages. Claude Code's config folder answers ``library_folder_memory_folder``,
-    # which comes first.
+    # ``~/.config`` and the rest of ``project_extra_folders.other_user_config_folders``, or the operator's managed
+    # folder (``COWORK_MANAGED_DIR``), whose skills every Factory agent takes first and whose rules every turn reads.
+    # Cowork writes a page's file into its Library folder, so a page edit would write into that agent's settings or
+    # skills, and a listing would add their Markdown files as pages. Claude Code's config folder answers
+    # ``library_folder_memory_folder``, which comes first.
     "library_folder_agent_config",
 ]
 

@@ -75,6 +75,7 @@ from cowork.factory.work_item_repositories import in_place_folder
 from cowork.factory.worktree_folder_settings import all_worktree_roots
 from cowork.factory.worktree_roots import FACTORY_FOLDER
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.managed import managed_folder
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
 from cowork.services.project_repositories import ProjectRepositoryService
@@ -640,8 +641,8 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     Claude Code memory folder stored in any store on this desktop, any
     owner's default or any project's own, or Claude Code's config folder
     (``library_folder_memory_folder``); and one that equals, sits inside or
-    holds another agent's or tool's config folder
-    (``library_folder_agent_config``).
+    holds another agent's or tool's config folder, or the operator's managed
+    folder (``library_folder_agent_config``).
 
     An agent's worktree holds a repository's own Markdown files. This store's
     worktrees folders are ``all_worktree_roots``; any folder named
@@ -669,7 +670,11 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     count too, other than Claude Code's, which the memory folder's check
     already took (``project_extra_folders.other_user_config_folders``): a
     page edit there would rewrite Codex's ``AGENTS.md`` or a skill in
-    ``~/.agents/skills``."""
+    ``~/.agents/skills``. The operator's managed folder (``COWORK_MANAGED_DIR``)
+    counts the same way: a Factory launch bundles a managed skill of each of
+    its names above every other layer (``cowork.coding.skill_layers``), and
+    every turn reads its rules, so a page there would ride into every agent's
+    skill and a page edit would rewrite the operator's skill or rule."""
     real = real_folder(folder=folder)
     worktrees = [real_folder(folder=root) for root in all_worktree_roots(session)]
     if _WORKTREES_FOLDER_KEY in real.key or any(_within(folder=real, root=root) for root in worktrees):
@@ -694,7 +699,9 @@ def _refuse_overlaps(*, session: Session, db_uri: str, project_id: UUID, folder:
     ]
     if any(folders_overlap(left=real, right=real_folder(folder=memory)) for memory in memory_folders):
         raise LibraryFolderError(code="library_folder_memory_folder")
-    if any(folders_overlap(left=real, right=real_folder(folder=config)) for config in other_user_config_folders()):
+    managed = managed_folder()
+    agent_configs = [*other_user_config_folders(), *([] if managed is None else [managed.root])]
+    if any(folders_overlap(left=real, right=real_folder(folder=config)) for config in agent_configs):
         raise LibraryFolderError(code="library_folder_agent_config")
 
 

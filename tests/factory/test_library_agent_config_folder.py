@@ -13,13 +13,24 @@ folders as it compares its other overlaps, by real path, keyed as APFS opens
 names and confirmed by the volume, so a link and another path to a folder
 count as that folder (``library_folder.RealFolder``). A notes folder beside
 them saves.
+
+The operator's managed folder (``COWORK_MANAGED_DIR``) answers
+``library_folder_agent_config`` too: every Factory agent takes a skill from its
+``skills/`` above every other layer (``cowork.coding.skill_layers``), and every
+turn reads its rules, so a page edit there would change them. The folders a
+Factory launch writes its skills into with no ask, the Code store's skill
+snapshots and team source clones and the person's own Skills library, are
+Cowork's data, which a Save refuses as ``library_folder_data_folder`` wherever a
+setting moves them.
 """
 
 from pathlib import Path
 
 import pytest
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.library_folder import list_library_folders_at_start
+from cowork.managed import ManagedFolder
 from tests.factory.test_library_folder import (  # noqa: F401  (folder_api is a fixture)
     POSIX_ONLY,
     _save,
@@ -35,6 +46,7 @@ from tests.factory.test_library_memory_folder import (  # noqa: F401  (user is a
 from tests.factory.test_library_project_folder import _put
 
 AGENT_CONFIG_REFUSAL = {"detail": {"error": "library_folder_agent_config"}}
+DATA_FOLDER_REFUSAL = {"detail": {"error": "library_folder_data_folder"}}
 #: What Codex keeps in its config folder and loads into every session.
 AGENTS_MD = b"# Codex\n\nRun the tests before every commit.\n"
 
@@ -189,3 +201,73 @@ def test_a_link_counts_as_the_folder_it_points_to_both_ways(
     saved = _save(folder_api, project_id=project, folder=desktop / "home" / "notes")
     assert (saved.status_code, saved.json()["listed"]) == (200, 1), saved.text
     assert _library_folder(folder_api, project_id=project) == str(user / "notes")
+
+
+def _managed_folder(*, user: Path, monkeypatch) -> ManagedFolder:
+    """The operator's managed folder at ``~/ops/managed``, with a skill of a Factory built-in's name and a rule, named
+    by ``COWORK_MANAGED_DIR`` in the sidecar's environment."""
+    folder = ManagedFolder.at(user / "ops" / "managed")
+    _put(folder=folder.skills_dir / "kickoff-ticket", path="SKILL.md", body=b"# Kickoff ticket\n")
+    _put(folder=folder.memory_dir, path="rules.md", body=b"# Rules\n")
+    folder.vault_dir.mkdir()
+    monkeypatch.setenv("COWORK_MANAGED_DIR", str(folder.root))
+    get_app_settings.cache_clear()
+    return folder
+
+
+@pytest.mark.parametrize("picked", [
+    pytest.param("ops/managed", id="the-managed-folder"),
+    pytest.param("ops/managed/skills", id="its-skills-which-every-factory-agent-takes-first"),
+    pytest.param("ops/managed/skills/kickoff-ticket", id="one-managed-skills-folder"),
+    pytest.param("ops/managed/memory", id="its-rules"),
+    pytest.param("ops", id="a-folder-that-holds-it"),
+])
+def test_a_save_refuses_the_operators_managed_folder_and_lists_nothing(
+    folder_api, factory_home, factory_work_item_project, user, monkeypatch, picked,
+):
+    """A Factory launch bundles the managed skill of each of its names above the person's, the team's and the built-in
+    (``skill_layers``), so a page Cowork wrote in a managed skill's folder would ride into every agent's skill, and a
+    page edit would rewrite the operator's skill or rule."""
+    _managed_folder(user=user, monkeypatch=monkeypatch)
+
+    _refused_and_listed_nothing(
+        folder_api, db_uri=factory_home.db_uri, project_id=factory_work_item_project, picked=user / picked,
+        refusal=AGENT_CONFIG_REFUSAL,
+    )
+
+
+def test_a_notes_folder_beside_the_managed_folder_saves(
+    folder_api, factory_home, factory_work_item_project, user, monkeypatch,
+):
+    _managed_folder(user=user, monkeypatch=monkeypatch)
+    _put(folder=user / "ops" / "notes", path="plan.md", body=b"# Plan\n")
+
+    response = _save(folder_api, project_id=factory_work_item_project, folder=user / "ops" / "notes")
+
+    assert (response.status_code, response.json()["listed"]) == (200, 1), response.text
+    assert _listed(db_uri=factory_home.db_uri, project_id=factory_work_item_project) == {"plan.md"}
+
+
+@pytest.mark.parametrize("picked", [
+    pytest.param("stores/coding/skill-library/snapshots", id="the-code-stores-skill-snapshots"),
+    pytest.param("stores/coding/skill-library/sources/team", id="a-team-skill-sources-clone"),
+    pytest.param("stores/skills/kickoff-ticket", id="one-of-the-persons-own-skills"),
+    pytest.param("stores", id="a-folder-that-holds-both-stores"),
+])
+def test_the_folders_a_factory_launch_writes_skills_into_are_cowork_data_wherever_a_setting_moves_them(
+    folder_api, factory_home, factory_work_item_project, user, monkeypatch, picked,
+):
+    """A Factory launch copies its skills into the Code store's ``skill-library/snapshots``, Apply moves a team
+    source's clone under ``skill-library/sources``, and the start updates a seeded built-in in the person's own Skills
+    library, each with no ask. ``COWORK_CODING_DIR`` and ``COWORK_SKILLS_DIR`` move the two stores out of the Cowork
+    home, and a Save still refuses them as Cowork's data."""
+    for path in ("coding/skill-library/snapshots", "coding/skill-library/sources/team", "skills/kickoff-ticket"):
+        _put(folder=user / "stores" / path, path="SKILL.md", body=b"# Kickoff ticket\n")
+    monkeypatch.setenv("COWORK_CODING_DIR", str(user / "stores" / "coding"))
+    monkeypatch.setenv("COWORK_SKILLS_DIR", str(user / "stores" / "skills"))
+    get_app_settings.cache_clear()
+
+    _refused_and_listed_nothing(
+        folder_api, db_uri=factory_home.db_uri, project_id=factory_work_item_project, picked=user / picked,
+        refusal=DATA_FOLDER_REFUSAL,
+    )

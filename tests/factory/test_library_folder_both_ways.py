@@ -38,6 +38,7 @@ from sqlmodel import Session
 
 from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.common import paths
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import library_folder, library_purge
@@ -52,6 +53,7 @@ from cowork.factory.contract import (
 from cowork.factory.library_contracts import TRASH_RETENTION, path_key
 from cowork.factory.library_folder import LibraryFolderRefused
 from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH, MemoryFolderRefusal
+from cowork.managed import ManagedFolder
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
 from cowork.services.project_repositories import ProjectRepositoryService
@@ -891,6 +893,31 @@ def _the_notes_beside_the_agents_config_folders(scene: Scene) -> Pick:
     return Pick(folder=notes, listed=("todo.md",))
 
 
+def _the_operators_managed_folder(scene: Scene) -> ManagedFolder:
+    """The operator's managed folder at ``~/ops/managed``, named by ``COWORK_MANAGED_DIR``, with a skill of a Factory
+    built-in's name, which every Factory agent takes above its other layers, and a rule every turn reads."""
+    folder = ManagedFolder.at(scene.user / "ops" / "managed")
+    _put(folder=folder.skills_dir / "kickoff-ticket", path="SKILL.md", body=b"# Kickoff ticket\n")
+    _put(folder=folder.memory_dir, path="rules.md", body=b"# Rules\n")
+    scene.monkeypatch.setenv("COWORK_MANAGED_DIR", str(folder.root))
+    get_app_settings.cache_clear()
+    return folder
+
+
+def _the_managed_skills_folder(scene: Scene) -> Pick:
+    return Pick(folder=_the_operators_managed_folder(scene).skills_dir)
+
+
+def _the_folder_that_holds_the_managed_folder(scene: Scene) -> Pick:
+    return Pick(folder=_the_operators_managed_folder(scene).root.parent)
+
+
+def _the_notes_beside_the_managed_folder(scene: Scene) -> Pick:
+    notes = _the_operators_managed_folder(scene).root.parent / "notes"
+    _put(folder=notes, path="runbook.md", body=b"# Runbook\n")
+    return Pick(folder=notes, listed=("runbook.md",))
+
+
 def _memory_pick(folder: Callable[[Scene], Path], *, own_project: bool = False) -> Callable[[Scene], Seen]:
     """Pick ``folder`` as Claude Code's memory folder in Settings › Standards and learning, or with ``own_project``
     in this project's Project settings, and answer what the pick ended in."""
@@ -1283,6 +1310,11 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _save_row(_the_dotfiles_that_hold_codex_home)), ()),
     (Row("the-notes-beside-the-agents-config-folders", "allow",
          _save_row(_the_notes_beside_the_agents_config_folders)), ()),
+    # The operator's managed folder, whose skills every Factory agent takes first, beside notes next to it.
+    (Row("the-managed-skills-folder", "library_folder_agent_config", _save_row(_the_managed_skills_folder)), ()),
+    (Row("the-folder-that-holds-the-managed-folder", "library_folder_agent_config",
+         _save_row(_the_folder_that_holds_the_managed_folder)), ()),
+    (Row("the-notes-beside-the-managed-folder", "allow", _save_row(_the_notes_beside_the_managed_folder)), ()),
     # A memory folder in another project's Library folder, or holding it, beside one next to it.
     (Row("memory-folder-in-another-projects-library-folder", "memory_folder_overlaps_library",
          _memory_pick(lambda scene: scene.team_notes / "claude-memory")), ()),
