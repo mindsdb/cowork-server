@@ -3,9 +3,9 @@
 import asyncio
 import logging
 from functools import partial
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel
 
@@ -17,8 +17,9 @@ from cowork.factory.ask_answers import AnswerItem, AskError, PermissionAnswer, Q
 from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, refuse_chat_answers
 from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
-from cowork.factory.contract import ASK_MORE_TIME_PATH
+from cowork.factory.contract import ASK_MORE_TIME_PATH, FACTORY_ANSWERS_PATH
 from cowork.factory.engine_plan_go import reconcile_writer_now
+from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.handoff_answers import (
     HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, answer_gate,
@@ -27,7 +28,9 @@ from cowork.factory.launch_routes import factory_route
 from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDiff, read_diff
 from cowork.factory.notifier import notifier_for
 from cowork.factory.rule_decisions import RuleAnswer, RuleChoice, RuleSource, source, undo
+from cowork.factory.schemas import AnswerHistory, AnswerHistoryQuery
 from cowork.factory.sign_off_line import continues, send_engine_sign_off_line_now
+from cowork.factory.snapshot import read_answer_history
 from cowork.factory.start_box import FactoryProposalNotNow, FactoryProposalStart
 from cowork.factory.start_routes import start_owner
 from cowork.streaming.answers import broker as anton_answers
@@ -51,6 +54,15 @@ class MoreTimeReceipt(BaseModel):
     ask_id: str
     #: The question's new deadline, the one Anton now waits until.
     expires_at: AwareDatetime
+
+
+@router.get(factory_route(FACTORY_ANSWERS_PATH), response_model=AnswerHistory)
+async def answer_history(query: Annotated[AnswerHistoryQuery, Query()]) -> AnswerHistory:
+    """The closed asks of one work item or one agent, a read like the snapshot's: the bearer token, no window
+    proof."""
+    return await asyncio.to_thread(
+        read_answer_history, db_uri=get_app_settings().database.uri, owner_user_id=factory_owner_user_id(), query=query,
+    )
 
 
 @router.get("/asks/{ask_id}/hunks", dependencies=[Depends(require(WindowProof))], response_model=QuestionHunks)
