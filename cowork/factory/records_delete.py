@@ -843,8 +843,7 @@ def apply_pending_records_delete_at_start(*, db_uri: str) -> None:
     remove the files ended engine agents still wait on.
 
     Each step runs on its own, and one that fails logs its error's class
-    while the start goes on to serve, as the Library's start purge does. A
-    marker whose delete or scrub fails stays for the next start. The
+    while the start goes on to serve. A marker whose delete or scrub fails stays for the next start. The
     checkpoint copies the WAL into the database and empties it, so nothing an
     earlier process deleted stays in the WAL file; one that fails is left for
     the next start's.

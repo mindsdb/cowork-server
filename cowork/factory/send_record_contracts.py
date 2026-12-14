@@ -16,13 +16,17 @@ from typing import Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cowork.factory.contract import TRAY_RECENT_PROMPTS, TRAY_TYPED_MAX_CHARS
+from cowork.factory.contract import ASK_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_TYPED_MAX_CHARS
 from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRow
 
-#: The box a text send came from: Chat or the coordinator's panel.
-SendBox = Literal["chat_view", "dock", "mail_delivery"]
+#: The box a text send came from: Chat or the coordinator's panel, a Deliver now or Continue click on held mail, or a
+#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``).
+SendBox = Literal["chat_view", "dock", "mail_delivery", "sign_off_delivery"]
 #: Mirrors the fixed manual delivery text in the desktop send queue.
 FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
+#: The fixed line a Sign off sends an agent whose own work goes on after its sign-off. Mirrored in cowork's
+#: src/shared/factory-send-queue.ts.
+SIGN_OFF_LINE = "Sign off is recorded. Read sign_off with work_item_get and go on."
 
 #: Where a text send stands. ``queued`` waits in desktop main's queue and
 #: keeps its text; ``written`` is typed and entered, and keeps only the
@@ -82,6 +86,9 @@ class SendRecordWrite(BaseModel):
     #: It must stay the record's box after the first write.
     box: SendBox
     mail_batch_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    #: The answered sign-off whose line a ``sign_off_delivery`` record types: required with a queued write of that
+    #: box, and refused otherwise.
+    ask_id: str | None = Field(default=None, min_length=1, max_length=ASK_ID_MAX_CHARS)
     #: The text to type, required with ``queued`` and refused otherwise.
     text: str | None = Field(default=None, min_length=1, max_length=SEND_RECORD_TEXT_MAX_CHARS)
     #: Why desktop main took the record out of its queue: required with
@@ -112,6 +119,10 @@ class SendRecordWrite(BaseModel):
             raise ValueError("text comes with a queued write, and only with it")
         if self.box == "mail_delivery" and self.state == "queued" and self.text != FACTORY_MAIL_DELIVERY_TEXT:
             raise ValueError("manual mail delivery requires its fixed text")
+        if (self.ask_id is not None) != ((self.state, self.box) == ("queued", "sign_off_delivery")):
+            raise ValueError("a sign-off's ask comes with a queued sign-off delivery, and only with it")
+        if self.box == "sign_off_delivery" and self.state == "queued" and self.text != SIGN_OFF_LINE:
+            raise ValueError("a sign-off delivery requires its fixed line")
         if (self.state == "removed") != (self.reason is not None):
             raise ValueError("a reason comes with a removed write, and only with it")
         if self.reason is not None and self.reason not in _REMOVED_REASONS:
