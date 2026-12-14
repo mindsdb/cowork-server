@@ -131,8 +131,11 @@ deployment:
   # release gate replaces these scalars in values-<env>.yaml, since an extraEnvs
   # entry would render a second copy of the variable. Off in the base, so a PR
   # environment, which renders this file alone, stays off.
-  datasourceTurnsEnabled: "false"
-  datasourceCapabilities: ""
+  # TEST ENABLEMENT, integration branch only, never merged or cherry-picked:
+  # a pull request environment renders this file alone, so both are set here,
+  # to staging's values.
+  datasourceTurnsEnabled: "true"
+  datasourceCapabilities: '{"manifest_version": 1, "enabled": ["mysql:host-password", "postgres:host-port"]}'
   # Names each datasource connection for the agent (COWORK_TURN_DATASOURCE_LABELS_ENABLED).
   # On everywhere, but it acts only where datasourceTurnsEnabled is on. Its anton
   # must be in the scratchpad image before an environment turns grants on; an

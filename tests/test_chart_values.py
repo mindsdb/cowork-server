@@ -189,7 +189,9 @@ def test_push_settings_use_optional_secret_keys(base, name):
 
 
 def test_datasource_grants_are_off_in_the_base_and_on_only_where_the_gate_passed(base):
-    assert _deployment(BASE)["datasourceTurnsEnabled"] == "false"
+    # TEST ENABLEMENT, integration branch only: the base turns grants on for the
+    # pull request environment. Released, the base is "false".
+    assert _deployment(BASE)["datasourceTurnsEnabled"] == "true"
     assert _entry(base, FLAG).value == "{{ $.Values.datasourceTurnsEnabled }}"
     for env_values in ENVIRONMENTS:
         environment = env_values.stem.removeprefix("values-")
@@ -283,7 +285,9 @@ def test_websites_are_off_in_the_code_and_the_base_and_on_only_where_listed(base
 def test_datasource_methods_are_offered_exactly_where_the_gate_passed(base):
     """The list of methods a deployment may run, empty until a gate says
     otherwise, and set only where grants are on."""
-    assert _deployment(BASE)["datasourceCapabilities"] == ""
+    # TEST ENABLEMENT, integration branch only: staging's methods for the pull
+    # request environment. Released, the base is "".
+    assert _deployment(BASE)["datasourceCapabilities"] == '{"manifest_version": 1, "enabled": ["mysql:host-password", "postgres:host-port"]}'
     assert _entry(base, CAPABILITIES).value == "{{ $.Values.datasourceCapabilities }}"
     assert set(OFFERED_METHODS) == ENABLED_ENVIRONMENTS
     for env_values in ENVIRONMENTS:
