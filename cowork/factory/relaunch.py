@@ -520,6 +520,7 @@ def _relaunch_in_transaction(
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
+            replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
     launched = append_in_transaction(session=session, event=event)

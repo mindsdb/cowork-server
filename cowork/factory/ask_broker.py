@@ -19,7 +19,9 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import and_, case, or_
 from sqlmodel import Session, col, select
 
-from cowork.factory.ask_answers import AskError, WindowAnswer, invalid_answer, prepare_opening, validate_answer
+from cowork.factory.ask_answers import (
+    AskError, WindowAnswer, claude_dialog, hook_plan, invalid_answer, prepare_opening, validate_answer,
+)
 from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
     Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
@@ -190,6 +192,15 @@ def refuse_chat_answers(*, db_uri: str, ask_id: str) -> None:
         row = session.get(AskRow, ask_id)
     if row is not None and answers_in_chat(row=row):
         raise _in_chat()
+
+
+def hook_plan_ask(*, db_uri: str, ask_id: str) -> bool:
+    """Whether the ask is a Claude Code agent's own plan, which its hook raised (``hook_plan``). The answer route
+    sends such an ask's ``send_back``, its Keep planning, to the broker. ``send_back`` also names a hand-off's
+    answer, so on every other ask it goes to the hand-off gate with the other hand-off decisions."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+    return row is not None and hook_plan(row=row)
 
 
 TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
@@ -446,7 +457,7 @@ def pending_start_draft(*, row: AskRow) -> bool:
 def withdrawable(*, row: AskRow) -> bool:
     """Whether an agent's end, relaunch or interruption withdraws this open ask. A rule card,
     a next-agent ask, a work item change and a Library page's question outlive the agent."""
-    return row.kind not in ("next_agent", "rule_proposal", "work_item_change") and not _from_page(row=row)
+    return row.kind not in ("next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart") and not _from_page(row=row)
 
 
 def open_session_asks(
@@ -599,7 +610,7 @@ def record_opening_in_transaction(
         return ask_from_row(row=existing), False
     sidecar_owned = (
         source in ("window", "sidecar") and ask.handoff is not None
-        or source == "sidecar" and (_from_page(row=ask) or ask.kind in {"next_agent", "rule_proposal"})
+        or source == "sidecar" and (_from_page(row=ask) or ask.kind in {"next_agent", "rule_proposal", "coordinator_replace", "coordinator_restart"})
     )
     if ask.session_id is not None and not sidecar_owned and not _current_opening(
         db=db, ask=ask, user_id=user_id, project_id=project_id, launch_seq=launch_seq, turn_seq=turn_seq,
@@ -726,7 +737,7 @@ class AskBroker:
             return _Reservation(ask_from_row(row=row), refusal=deadline)
         if "inbox" not in row.answerable_in or row.secret:
             raise _lost()
-        validated = validate_answer(ask=ask_from_row(row=row), body=body)
+        validated = validate_answer(row=row, body=body)
         if row.session_id is not None and queues_inbox_answers(row=row):
             agent_asks = session.exec(select(AskRow).where(
                 AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
@@ -981,7 +992,7 @@ class AskBroker:
                 for row in rows:
                     if _from_page(row=row) or row.handoff is not None:
                         continue
-                    if row.harness == "claude_code" and row.source == "hook" and row.kind in ("permission", "question"):
+                    if claude_dialog(row=row):
                         if row.answerable_in == ["tab"] or row.sent_at is not None:
                             # Claude Code may have applied a sent answer already. Its transcript says which
                             # answer it applied, and the conversation's next hook reads it

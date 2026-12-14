@@ -92,7 +92,7 @@ COORDINATOR_TOOL_FIELDS = {
     "work_item_list": {"state", "limit"},
     "session_propose": {
         "flow_agent", "work_item_id", "start_line", "recommended_harness", "recommended_model", "recommended_effort",
-        "recommended_ultracode", "recommended_mode", "work_kind", "parts_requested", "part_label",
+        "recommended_ultracode", "recommended_mode", "work_kind", "parts_requested", "part_label", "replaces",
     },
 }
 
@@ -1344,9 +1344,10 @@ async def test_the_coordinators_tool_schemas(caller):
     assert tools["work_item_list"]["annotations"] == {"readOnlyHint": True}
     assert tools["session_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     propose = tools["session_propose"]["inputSchema"]
-    assert set(propose["required"]) == {"flow_agent", "work_item_id", "start_line"}
-    assert "coordinator" not in propose["properties"]["flow_agent"]["enum"]
-    assert not {"harness", "replaces"} & set(propose["properties"])
+    assert set(propose["required"]) == {"flow_agent"}
+    assert "Required for work-item proposals" in propose["properties"]["start_line"]["description"]
+    assert "coordinator" in propose["properties"]["flow_agent"]["enum"]
+    assert "harness" not in propose["properties"]
     # The coordinator reads each recommendation's rule in tools/list.
     effort = propose["properties"]["recommended_effort"]
     assert {value for option in effort["anyOf"] for value in option.get("enum", [])} == {
@@ -1586,6 +1587,30 @@ async def test_session_propose_opens_one_card_each_and_starts_nothing(caller, fa
     assert (await call(client, coordinator, "session_list"))["sessions"]
 
 
+async def test_only_the_current_coordinator_can_propose_its_replacement(caller, factory_work_item_project):
+    scope, _, client = caller
+    scope = replace(scope, project_id=factory_work_item_project, harness="claude_code",
+                    launch_mode="own_login", flow_agent="coordinator", work_item_id=None)
+    seq = launch(scope, "original", "coord-alpha").row.seq
+    token = capability_tokens.mint(purpose="mcp", session_id="original", scope=replace(scope, launch_seq=seq))
+
+    async def propose(predecessor, **options):
+        return await rpc(client, token, "tools/call", name="session_propose", arguments={
+            "flow_agent": "coordinator", "replaces": predecessor, **options,
+        })
+
+    refused = (await propose("build-12"))["result"]
+    assert refused == {"isError": True, "content": [{"type": "text", "text": "invalid_argument"}]}
+    assert read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks == []
+    opened = (await propose("coord-alpha"))["result"]
+    assert opened["isError"] is False
+    ask_id = json.loads(opened["content"][0]["text"])["proposal_ask_id"]
+    assert (await propose("original", start_line="Continue coordinating."))["result"] == opened
+    [card] = read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks
+    assert card.ask_id == ask_id and card.proposal.replaces == "original"
+    assert len(read_factory_state(db_uri=scope.db_uri).sessions) == 2
+
+
 async def test_session_propose_refuses_work_outside_the_project_and_the_coordinator_itself(
     caller, factory_work_item_project, add_factory_project,
 ):
@@ -1602,6 +1627,7 @@ async def test_session_propose_refuses_work_outside_the_project_and_the_coordina
     def propose(**arguments):
         return call(client, coordinator, "session_propose", **{"flow_agent": "build", "start_line": "Go.", **arguments})
 
+    assert await call(client, coordinator, "session_propose", flow_agent="build", work_item_id=inside.id) == "invalid_argument"
     for work_item_id in (outside.id, theirs.id, "wi_999", "not-an-id"):
         assert await propose(work_item_id=work_item_id) == "not_your_work_item"
     for arguments in (
