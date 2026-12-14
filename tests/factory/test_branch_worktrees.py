@@ -372,3 +372,55 @@ async def test_parent_and_two_build_parts_keep_independent_holds_on_one_reposito
         assert assignments and len(set(assignments)) == len(assignments)
         checked_out = [entry["branch"] for entry in worktree_list(repo)]
         assert sorted(checked_out) == sorted(f"refs/heads/{branch}" for branch in ("main", "work-parts", "work-parts-a", "work-parts-b"))
+
+
+async def test_reopen_allows_a_detached_reader_then_review_on_the_published_branch(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    from tests.factory.test_handoff_answers import _answer, _launch_writer, _release
+    from tests.factory.test_start_box import START
+    from tests.factory.test_work_item_branch import Repository
+
+    repo = Repository(tmp_path, "parser")
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser",
+        local_path=str(repo.checkout), default_branch="staging",
+    ))
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        branch = "feature-restart"
+        assert (await _branch_start(client, card, pick=PICK, name=branch)).status_code == 200
+        build = await _launch_writer(client, card)
+        folder, = (Path(r["worktree"]) for r in worktree_list(repo.checkout)
+                   if r.get("branch") == f"refs/heads/{branch}")
+        git(folder, "commit", "--allow-empty", "-m", "published result")
+        tip = git(folder, "rev-parse", "HEAD")
+        git(folder, "push", "origin", f"HEAD:{branch}")
+        await _release(client, build)
+        url = f"/api/v1/factory/work-items/{item_id}"
+        preview = await client.post(url + "/done", headers=START, json={})
+        assert preview.status_code == 200 and preview.json()["needs_confirm"], preview.text
+        done = await client.post(url + "/done", headers=START, json={
+            "confirm": True, "confirmation_token": preview.json()["confirmation_token"],
+        })
+        assert done.status_code == 200 and done.json()["closed"], done.text
+        assert not git(repo.checkout, "branch", "--list", branch)
+        assert (await client.post(url + "/reopen", headers=START, json={})).status_code == 200
+
+        reader = await client.post(ROUTE, headers=WINDOW, json={
+            "session_id": "reopened-reader", "work_item_id": item_id, "flow_agent": "answer", "env": {},
+        })
+        assert reader.status_code == 200, reader.text
+        assert reader.json()["worktrees"][0]["commit"] == tip
+        await _gate(client, item_id, "sign_off")
+        assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
+        await _gate(client, item_id)
+        review = _only_card(factory_home)
+        assert review.proposal.flow_agent == "review"
+        approved = await _answer(client, review, "start", pick=PICK)
+        assert approved.status_code == 200, approved.text
+        await _launch_writer(client, review)
+        assert git(repo.checkout, "rev-parse", branch) == tip
+        assert git(repo.remote, "rev-parse", branch) == tip

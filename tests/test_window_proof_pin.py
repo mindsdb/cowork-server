@@ -224,6 +224,19 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
     ("/api/v1/factory/work-items/{work_item_id}/gate", ("POST",)): "open the hand-off or sign-off for the current agent",
     ("/api/v1/factory/work-items", ("POST",)): "create a work item and authorize its first agent",
+    ("/api/v1/factory/work-items/{work_item_id}/done", ("POST",)): (
+        "close the person's work item, withdraw its held asks and discard its approved local work"
+    ),
+    ("/api/v1/factory/work-items/{work_item_id}/drop", ("POST",)): (
+        "drop the person's work item, withdraw its next-agent proposals and discard its approved local work"
+    ),
+    ("/api/v1/factory/work-items/{work_item_id}/reopen", ("POST",)): (
+        "reopen work the person finished or dropped and restore its pending local checkout"
+    ),
+    ("/api/v1/factory/work-items/bulk", ("POST",)): (
+        "close or drop a selection of the person's work items and authorize cleanup across their repositories"
+    ),
+    ("/api/v1/factory/work-items/bulk/undo", ("POST",)): "restore the group of work items the person dropped",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item and change which repositories and base branches its agents use"
@@ -1030,8 +1043,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # that a box took back a closed record's words, which drops them.
     # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
     # Adapting a Factory skill, keeping the person's version and resetting it add three.
+    # Close, Drop and Reopen affect one item. A bulk transition and its grouped Undo affect the selection.
     # Turning the coordinator for new work on or off adds one.
-    assert len(proof_routes) <= 229, (
+    assert len(proof_routes) <= 234, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
