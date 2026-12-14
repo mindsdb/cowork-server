@@ -190,15 +190,9 @@ RESUME_BELOW_FULL = (
     "Below full watch the base returned an Interrupted or Failed row's send as no_input_state. The head reads the "
     "wait for Resume before the watch level, so the send waits queued as stopped, Send now or not."
 )
-STOP_TAKES_TEXT = (
-    "The user's Stop leaves Claude Code at its prompt, so the head answers a Stopped row as idle and types the "
-    "send. The base read Stopped as a wait for Resume and returned it. This change settles that a Stopped writer "
-    "takes text."
-)
-STOP_AFTER_RESTART = (
-    "After a sidecar restart with the screen reading idle, the head reads a Stopped row as idle, as it reads an "
-    "Idle one, and types the send. The base read Stopped as a wait for Resume, outside its restart rule, and "
-    "returned the send as no_input_state."
+STOP_WAITS_FOR_RESUME = (
+    "The user stopped the writer. The send stays queued until a confirmed resume starts its next turn. "
+    "Send now and an idle-looking screen both keep that hold, including after a sidecar restart."
 )
 UNKNOWN_QUEUED = (
     "The writer's row can't vouch that it takes input. The base returned the send to the tray, and the head keeps "
@@ -244,9 +238,8 @@ EXPLAINED: dict[Change, str] = {
     **_either_way("open ask", "return (tab_gone)", "queue (needs_you)", ASK_BEFORE_ENDED),
     **_either_way("exit Resume can continue", "return (stopped)", "queue (stopped)", RESUME_QUEUED),
     **_either_way("exit Resume can continue", "return (no_input_state)", "queue (stopped)", RESUME_BELOW_FULL),
-    **_either_way("user's Stop", "return (stopped)", "type (idle)", STOP_TAKES_TEXT),
-    **_either_way("user's Stop", "return (no_input_state)", "type (idle)", STOP_AFTER_RESTART),
-    **_unknown("user's Stop"),
+    **_either_way("user's Stop", "return (stopped)", "queue (stopped)", STOP_WAITS_FOR_RESUME),
+    **_either_way("user's Stop", "return (no_input_state)", "queue (stopped)", STOP_WAITS_FOR_RESUME),
     **_unknown("ended"),
     **_unknown("other"),
     **_either_way("trust_prompt", "return (no_input_state)", "queue (needs_you)", DIALOG_BELOW_FULL),
