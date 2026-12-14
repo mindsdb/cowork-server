@@ -164,7 +164,8 @@ def _projection(session: Session, session_id: str) -> SessionProjection | None:
     return SessionProjection.model_validate(row.projection) if row is not None else None
 
 
-def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBranchWorktree], incoming: str | None) -> Holder:
+def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBranchWorktree],
+            incoming: str | None, continues: str | None = None) -> Holder:
     """Who holds these trees besides ``incoming``. Without ``db_uri`` only the names are right: an engine's
     running operation can't be seen, so ``holder_busy`` is only what the projection says."""
     ids = sorted({t.holder_session_id for t in trees if t.holder_session_id and t.holder_session_id != incoming})
@@ -178,7 +179,9 @@ def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBran
         col(FactoryBranchLease.worktree_id).in_([tree.worktree_id for tree in trees]),
     ).limit(1)).first()
     busy = preparing is not None or len(ids) > 1 or len(known) < len(ids) or any(
-        projection.state not in _TRANSFERABLE
+        (projection.state not in _TRANSFERABLE and not (
+            projection.session_id == continues and projection.state == "done" and projection.line_code == "transcript_missing"
+        ))
         or (db_uri is not None and projection.harness == "codex_engine"
             and engine_branch_busy(db_uri=db_uri, session_id=projection.session_id))
         for projection in known
@@ -223,8 +226,8 @@ def _handover(*, db_uri: str, holder: Holder, expected: str | None) -> Iterator[
 
 
 def _stop_and_transfer(*, session: Session, db_uri: str, trees: Sequence[FactoryBranchWorktree], incoming: str,
-                       expected: str | None) -> None:
-    holder = _holder(session=session, db_uri=db_uri, trees=trees, incoming=incoming)
+                       expected: str | None, continues: str | None = None) -> None:
+    holder = _holder(session=session, db_uri=db_uri, trees=trees, incoming=incoming, continues=continues)
     if holder.holder_busy or expected != holder.holder_session_id:
         # Repeated prepare of the same session retains the original hand-off.
         if all(tree.holder_session_id == incoming for tree in trees) and trees:
@@ -340,13 +343,15 @@ def confirm(*, session: Session, session_id: str, owner: str, project_id: str, w
 
 
 def _opening(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ask_id: str, opened_seq: int,
-             preparing: bool, part_label: str | None, session_id: str | None = None) -> None:
+             preparing: bool, part_label: str | None, session_id: str | None = None) -> str | None:
+    """Validate the opening and return the predecessor only for a reviewed-note continuation."""
     ask = session.get(AskRow, ask_id)
     if (ask is None or ask.user_id != item.owner_user_id or ask.project_id != item.project_id or ask.work_item_id != item.id
             or ask.opened_seq != opened_seq or ask.kind != "next_agent" or not ask.proposal
             or item.state not in {"draft", "in_progress"}):
         raise WorktreeHeld("opening_changed")
     proposal = Proposal.model_validate(ask.proposal)
+    continues = (ask.note_continuation or {}).get("target_session_id")
     if proposal.flow_agent != flow_agent or proposal.part_label != part_label:
         raise WorktreeHeld("opening_changed")
     if preparing:
@@ -356,6 +361,9 @@ def _opening(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ask_id:
                     or (ask.go_used_at is None and current_flow_session(session=session, item=item) != ask.session_id)):
                 raise WorktreeHeld("opening_changed")
         record = session.get(FactorySessionRecordRow, session_id)
+        if continues and (ask.launch_session_id != session_id or record is None or record.continues != continues
+                          or not proposal_matches_checkouts(proposal, item)):
+            raise WorktreeHeld("opening_changed")
         if (session.get(FactoryLaunchCancellation, session_id) is not None or
                 (record and (ask.launch_session_id != session_id or record.user_id != item.owner_user_id
                              or record.project_id != item.project_id or record.work_item_id != item.id
@@ -366,6 +374,7 @@ def _opening(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ask_id:
             raise WorktreeHeld("opening_changed")
     elif ask.state not in {"open", "answered"} or (ask.state == "answered" and ask.decision != "start"):
         raise WorktreeHeld("opening_changed")
+    return continues
 
 
 def _selection(*, item: WorkItem, flow_agent: FlowAgent, part_label: str | None) -> tuple[str | None, list[WorkItemRepository]]:
@@ -481,7 +490,7 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
     save new port numbers, and runs Git outside every transaction."""
     with read_transaction(db_uri=db_uri) as session:
         item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
-        _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+        continues = _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
                  preparing=False, part_label=part_label)
         branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
         pairs = _trees(session=session, item=item, branch=branch, repos=repos)
@@ -494,7 +503,8 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
                     FactoryBranchWorktree.holder_session_id == FactoryBranchLease.session_id,
                     col(FactoryBranchLease.confirmed).is_(False)).limit(1)
         ).first()
-        holder = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=own_reservation)
+        holder = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=own_reservation,
+                         continues=continues)
         code = wt._project(session, project_id=item.project_id).code
         ports = saved_preview_ports(session=session, code=code, ask_id=ask_id, opened_seq=opened_seq, part_label=part_label)
         folders = [(repo.repo, pairs[repo.resource_id][1]) for repo in repos
@@ -610,7 +620,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
         with branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
             with read_transaction(db_uri=db_uri) as session:
                 item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
-                _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                continues = _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
                          preparing=True, part_label=part_label, session_id=session_id)
                 branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
                 project = wt._project(session, project_id=item.project_id)
@@ -631,7 +641,8 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     for entry, repo in zip(leases, repos, strict=True)
                 )):
                     raise wt.WorktreeRefused("checkout_failed", "The session's workspace selection has changed")
-                held = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=session_id)
+                held = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()],
+                               incoming=session_id, continues=continues)
                 if leases and any(entry.lease.confirmed and entry.tree.holder_session_id != session_id for entry in leases):
                     raise _held(held, "worktree_not_acquired")
                 if held.holder_busy or (held.holder_session_id != expected and not leases):
@@ -662,13 +673,14 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     ordered.append(checkout)
                 with _handover(db_uri=db_uri, holder=held, expected=expected), write_transaction(db_uri=db_uri) as session:
                     item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
-                    _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
+                    continues = _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
                              preparing=True, part_label=part_label, session_id=session_id)
                     if _selection(item=item, flow_agent=flow_agent, part_label=part_label) != (branch, repos):
                         raise WorktreeHeld("opening_changed")
                     pairs = _trees(session=session, item=item, branch=branch, repos=repos)
                     trees = [tree for tree, _ in pairs.values()]
-                    _stop_and_transfer(session=session, db_uri=db_uri, trees=trees, incoming=session_id, expected=expected)
+                    _stop_and_transfer(session=session, db_uri=db_uri, trees=trees, incoming=session_id,
+                                       expected=expected, continues=continues)
                     ports = acquire_ports(session=session, code=code, session_id=session_id, ask_id=ask_id,
                                           opened_seq=opened_seq, part_label=part_label)
                     if part_label is not None:

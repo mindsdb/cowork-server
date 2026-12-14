@@ -33,7 +33,7 @@ from typing import Literal, NamedTuple
 from sqlmodel import Session, col, select
 
 from cowork.common.paths import cowork_home
-from cowork.factory.ask_broker import finish_in_transaction, reopen_launch_ask, withdraw_in_transaction
+from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal, proposal_of
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
@@ -412,7 +412,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
-    auto_memory_directory: str | None = None,
+    auto_memory_directory: str | None = None, db_uri: str | None = None, released_asks: list[str] | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
@@ -466,6 +466,20 @@ def use_go_in_transaction(
             reopen_launch_ask(session=session, row=row, reason="mindshub_cost_records_pending")
         return "mindshub_cost_records_pending"
 
+    continues = None
+    if row.note_continuation is not None:
+        from cowork.factory.library import LibraryError
+        from cowork.factory.note_continuation import consume_continuation
+        from cowork.factory.session_resume import ResumeError
+
+        if db_uri is None or released_asks is None or request.trust_step:
+            raise GoRefused(status_code=409, detail="go_changed")
+        try:
+            continues, attempt, released = consume_continuation(session=session, db_uri=db_uri, row=row, pick=pick)
+            released_asks.extend(released)
+        except (ResumeError, WorkItemNotFound, LibraryError):
+            raise GoRefused(status_code=409, detail="go_changed") from None
+
     # The PTY still needs setup and a process. Reserve this exact click first,
     # leaving the predecessor in charge until the desktop confirms the spawn.
     # The coordinator joins no work item.
@@ -494,12 +508,17 @@ def use_go_in_transaction(
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
                            by_auto=row.go_by == "auto"),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
-        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, trust_step=request.trust_step,
+        harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, trust_step=request.trust_step,
     )
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
     ))
+    if continues is not None:
+        from cowork.factory.session_resume import mark_resume_confirmed_in_transaction
+
+        mark_resume_confirmed_in_transaction(session=session, owner=row.user_id, session_id=request.session_id,
+                                             turn_seq=0, expected_input=row.go_start_line)
     if pick.harness == "claude_code":
         # The engine reads its frame when its runtime opens. A Codex tab receives the memory slots on SessionStart.
         memory_md = with_frame(agent_frame(
@@ -575,15 +594,18 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
         go_memory_folder(db_uri=db_uri, ask_id=request.ask_id) if request.harness == "claude_code" else None
     )
     extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
+    released_asks: list[str] = []
     with writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
             answer = use_go_in_transaction(
                 session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
-                auto_memory_directory=auto_memory_directory,
+                auto_memory_directory=auto_memory_directory, db_uri=db_uri, released_asks=released_asks,
             )
             # Raised inside the write, so it rolls back.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                 raise GoRefused(status_code=503, detail="go_check_late")
+    if released_asks:
+        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released_asks)
     notifier_for(db_uri=db_uri).publish()
     if not isinstance(answer, GoCheckAnswer):
         raise GoRefused(status_code=409, detail=answer)
@@ -653,7 +675,7 @@ def fail_launch(
         if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
                 and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)):
             proposal = proposal_of(row=go)
-            if proposal is not None and proposal.flow_agent == "coordinator":
+            if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
                 reopen_launch_ask(session=db, row=go, reason=reason)

@@ -358,6 +358,14 @@ COORDINATOR_RUNNING = "coordinator_running"
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_CHECK_PATH = "/api/v1/factory/sessions/{session_id}/close-check"
 
+#: The desktop window's preview, confirmation, launch signal and delivery receipt.
+SESSION_RESUME_PATH = "/api/v1/factory/sessions/{session_id}/resume"
+SESSION_RESUME_CONTINUATION_PATH = SESSION_RESUME_PATH + "/continuation"
+SESSION_RESUME_CONFIRM_PATH = SESSION_RESUME_PATH + "/confirm"
+SESSION_RESUME_MISSING_TRANSCRIPT_PATH = SESSION_RESUME_PATH + "/missing-transcript"
+SESSION_RESUME_SIGNAL_PATH = SESSION_RESUME_PATH + "/signal"
+SESSION_RESUME_RECEIPT_PATH = SESSION_RESUME_PATH + "/receipt"
+
 #: The user's Cancel on an agent's own request to end: the agent keeps running.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
@@ -1241,6 +1249,13 @@ class RestorableTab(BaseModel):
     project_label: str | None
     #: The agent's state when its process ended with Cowork, from its row.
     state: SessionState
+    #: A turn was still open at quit or crash and the window can offer to continue it.
+    interrupted_step: bool
+    #: The stopped agent is listed only for a missing transcript check. It stays closed.
+    inspect_only: bool = False
+    project_id: str
+    launch_mode: LaunchMode | None
+    conversation_empty: bool
     tab_open: bool
     #: The process the row last recorded; a crash leaves it set.
     pid: int | None

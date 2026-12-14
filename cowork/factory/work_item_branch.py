@@ -469,7 +469,10 @@ def _start_answers(
     that proposes ``flow_agent`` for this work item."""
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
-        if row is not None and row.handoff is not None:
+        if row is not None and (row.handoff is not None or row.note_continuation is not None):
+            if row.note_continuation is not None and (approval is not None or row.go_used_at is not None
+                                                      or row.launch_session_id is not None):
+                return False
             if approval is None:
                 if resume_opened_seq is None:
                     return False

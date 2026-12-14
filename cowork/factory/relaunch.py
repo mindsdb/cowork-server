@@ -95,7 +95,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
 from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.records import (
-    latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
+    has_recorded_conversation_in_transaction, latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
 )
 from cowork.factory.session_launches import (
     LaunchSequenceError,
@@ -316,7 +316,7 @@ def _model_picked_since_turn(
     return model if turn_since is None else None
 
 
-def restorable_tabs(*, db_uri: str, owner: str) -> RestorableTabs:
+def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -> RestorableTabs:
     """The owner's hosted agents, on Claude Code or Codex, that a restore relaunches, oldest launch first.
 
     A restore needs an open newest launch, so one query narrows the owner's
@@ -338,10 +338,17 @@ def restorable_tabs(*, db_uri: str, owner: str) -> RestorableTabs:
                     extra={"event": "restorable_agent_unreadable", "session_id": launch.session_id, "seq": launch.seq},
                 )
                 continue
-            if _refusal(intent="restore", newest=newest) is not None:
-                continue
             tab, projection = newest.tab, newest.projection
-            assert tab is not None and projection is not None
+            if tab is None or projection is None:
+                continue
+            inspect_only = include_stopped and launch.harness == "claude_code" and projection.state == "stopped"
+            if _refusal(intent="resume" if inspect_only else "restore", newest=newest) is not None:
+                continue
+            empty = not has_recorded_conversation_in_transaction(
+                session=db, session_id=tab.tab_id, conversation=tab.harness_session_id,
+            )
+            if inspect_only and (empty or tab.launch_seq != launch.seq):
+                continue
             flow_agent = newest.data.flow_agent
             item = _work_item(session=db, owner=owner, work_item_id=launch.work_item_id)
             listed.append(RestorableTab(
@@ -351,7 +358,9 @@ def restorable_tabs(*, db_uri: str, owner: str) -> RestorableTabs:
                 project_label=(
                     _project_label(session=db, project_id=launch.project_id) if flow_agent == "coordinator" else None
                 ),
-                state=projection.state, tab_open=tab.tab_open, pid=tab.pid,
+                state=projection.state, interrupted_step=projection.interrupted_on_restore, tab_open=tab.tab_open, pid=tab.pid,
+                project_id=launch.project_id, launch_mode=tab.launch_mode if launch.harness == "claude_code" else None,
+                conversation_empty=empty, inspect_only=inspect_only,
                 harness_session_id=tab.harness_session_id, harness=launch.harness,
             ))
     return RestorableTabs(tabs=listed)

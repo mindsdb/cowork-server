@@ -77,7 +77,7 @@ ASK_INTERVENTIONS: dict[AskKind, InterventionKind] = {
 _RECORD_KINDS = frozenset({
     "session.launching", "session.started", "conversation.started", "conversation.ended", "session.ended",
     "turn.started", "turn.ended", "stopped", "interrupted", "failed", "ask.answered", "memory.proposed", "model.changed",
-    "effort.changed",
+    "effort.changed", "resumed",
 })
 
 
@@ -257,9 +257,9 @@ def update_session_records(*, session: Session, event: FactoryEvent, row: Factor
     """Update the records ``event`` touches, in the event's transaction."""
     if event.session_id is None or event.kind not in _RECORD_KINDS:
         return
-    if event.kind == "stopped":
-        # The stop acknowledgement owns this intervention. Retrying a committed
-        # acknowledgement cannot repair a missing record.
+    if event.kind in {"stopped", "resumed"}:
+        # Acknowledgement and intervention commit together. Retrying an
+        # acknowledged delivery cannot repair a missing record.
         _apply(session=session, event=event, row=row)
         return
     # The caller's own pending writes flush here, so an error in them is never
@@ -540,9 +540,10 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
                     session=session, record=record, kind="interrupt", actor="user", at=at, source=event.source,
                     turn_index=event.data.turn_index,
                 )
-        case "stopped":
+        case "stopped" | "resumed":
             _add_intervention(
-                session=session, record=record, kind="stop", actor="user", at=at, source=event.source,
+                session=session, record=record, kind="resume" if event.kind == "resumed" else "stop",
+                actor="user", at=at, source=event.source,
                 turn_index=event.data.turn_index,
             )
         case "interrupted" | "failed":
@@ -731,6 +732,20 @@ def kept_conversation_in_transaction(*, session: Session, session_id: str) -> Ke
     if latest is None or (latest.turns == 0 and latest.opened_by in _EMPTY_OPENERS):
         return None
     return KeptConversation(harness_session_id=latest.harness_session_id)
+
+
+def has_recorded_conversation_in_transaction(*, session: Session, session_id: str, conversation: str | None) -> bool:
+    """Positive evidence that this hosted conversation has history, including before a records deletion."""
+    if not conversation:
+        return False
+    kept = kept_conversation_in_transaction(session=session, session_id=session_id)
+    if kept is not None:
+        return kept.harness_session_id == conversation
+    # A turn can survive a missing record from an older build. An empty record by itself proves no history.
+    return session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.harness_session_id == conversation,
+        FactoryEventRow.kind == "turn.started", col(FactoryEventRow.source).in_(("hook", "agent_view")),
+    ).limit(1)).first() is not None
 
 
 def latest_conversation_reseeded_in_transaction(*, session: Session, session_id: str) -> bool:

@@ -177,6 +177,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         await exited(client=client, agent=agent, quitting=True)
         (listed,) = await restorable(client=client)
         assert listed["launch_seq"] == agent.launch_seq
+        assert not listed["interrupted_step"] and not listed["conversation_empty"]
+        assert (listed["launch_mode"], listed["project_id"]) == ("own_login", store.project_id)
 
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
         assert response.status_code == 200, response.text
@@ -360,7 +362,7 @@ async def test_a_restore_after_a_crash_relaunches_the_agent_whose_process_left_n
     assert len(launches_of(store)) == 2
 
 
-async def test_a_crash_mid_turn_comes_back_idle(store):
+async def test_a_crash_mid_turn_offers_resume_until_the_user_starts_a_turn(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)
         append_event(db_uri=store.db_uri, event=ev.TurnStarted(
@@ -368,10 +370,17 @@ async def test_a_crash_mid_turn_comes_back_idle(store):
             data=ev.TurnStartedData(turn_index=2, opened_by="user"),
         ))
         assert state_of(store=store, session_id=agent.session_id) == "working"
+        (listed,) = await restorable(client=client)
+        assert listed["interrupted_step"]
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
         await spawned(client=client, agent=agent, seq=response.json()["launch_seq"])
         started(store=store, agent=agent, work_item_id=store.work_item_id)
-    assert state_of(store=store, session_id=agent.session_id) == "idle"
+    assert state_of(store=store, session_id=agent.session_id) == "interrupted"
+    append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+        **hook_scope(store=store, agent=agent, work_item_id=store.work_item_id),
+        data=ev.TurnStartedData(turn_index=3, opened_by="user"),
+    ))
+    assert state_of(store=store, session_id=agent.session_id) == "working"
 
 
 async def test_after_end_agent_only_a_reopen_relaunches_the_agent(store):
