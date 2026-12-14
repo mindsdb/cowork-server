@@ -100,7 +100,7 @@ logger = logging.getLogger(__name__)
 #: no repository of a Project that has some is refused; any other kind, or none,
 #: gets an empty private folder.
 CODE_WORK_KINDS: frozenset[WorkKind] = frozenset({
-    "feature", "small_fix", "debug", "pr_review", "refactor", "tests", "dependency_update", "security",
+    "feature", "small_fix", "debug", "pr_review", "pr_fix", "refactor", "tests", "dependency_update", "security",
 })
 #: The timeout ``ProjectCommandRunner._run_one`` gives each command. A command
 #: that ran this long and failed with no exit code was stopped by it.

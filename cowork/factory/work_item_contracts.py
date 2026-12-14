@@ -24,9 +24,20 @@ WRITERS: frozenset[FlowAgent] = frozenset({"build", "debug", "review"})
 #: CODE_FIRST_FLOW_AGENTS (src/shared/factory-contract.ts) holds the same two.
 CODE_FIRST_AGENTS: frozenset[FlowAgent] = frozenset({"build", "debug"})
 WorkKind = Literal[
-    "feature", "small_fix", "debug", "pr_review", "refactor", "tests", "docs",
+    "feature", "small_fix", "debug", "pr_review", "pr_fix", "refactor", "tests", "docs",
     "dependency_update", "security", "ops", "architecture", "general",
 ]
+#: The kind whose one agent, Review, works on the head branch of a PR the user opened. Its Review
+#: takes that branch at its first start, as Build and Debug make theirs.
+PR_FIX: WorkKind = "pr_fix"
+
+
+def makes_branch(*, flow_agent: FlowAgent, work_kind: WorkKind | None) -> bool:
+    """Whether this agent's first start takes the work item's branch: Build's and Debug's new one, or the PR's
+    head for a Fix my PR Review. cowork's makesBranch (src/shared/factory-branch.ts) answers the same."""
+    return flow_agent in CODE_FIRST_AGENTS or (flow_agent == "review" and work_kind == PR_FIX)
+
+
 WorkItemState = Literal["draft", "in_progress", "done", "dropped", "combined"]
 #: The states a finished work item ends in: every state but the two open ones.
 CLOSED_WORK_ITEM_STATES: frozenset[WorkItemState] = frozenset(get_args(WorkItemState)) - {"draft", "in_progress"}
@@ -56,6 +67,10 @@ class SourceLink(WorkItemFields):
     provider: Literal["linear", "github"]
     ref: NonemptyText
     url: NonemptyText
+    #: GitHub numbers issues and pull requests from one sequence, so ``ref`` alone can't tell them apart. Left out
+    #: when it is ``issue``, so a source stores and sends as it did before pull requests counted.
+    #: Mirrored in cowork's SourceLink (src/shared/factory-contract.ts).
+    kind: Literal["issue", "pull_request"] = Field(default="issue", exclude_if=lambda value: value == "issue")
 
 
 class Origin(WorkItemFields):

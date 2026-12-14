@@ -108,7 +108,7 @@ from cowork.factory.start_box import (
     notify_proposer_in_transaction,
 )
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, FlowAgent, WorkItem, WorkKind, short_work_item_id
+from cowork.factory.work_item_contracts import FlowAgent, WorkItem, WorkKind, makes_branch, short_work_item_id
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, local_project_in_transaction
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
@@ -333,9 +333,8 @@ def relaunch_plugin_skills(
     ), resolved_afresh=True)
 
 
-def reinstall_mcp_shim_if_missing() -> None:
-    """Repair ``<cowork home>/bin/cowork-mcp`` when absent or unusable. The session's
-    ``mcp.json`` starts it, and this sidecar owns its interpreter."""
+def reinstall_mcp_shim_if_missing(*, helper: str | None = None) -> None:
+    """Install or repair the MCP bridge and mail-wait shims with this sidecar's interpreter."""
     if sys.platform == "win32":
         # The engine starts the installed Python module directly on Windows.
         from cowork.factory.windows_mcp import check_listener
@@ -343,7 +342,7 @@ def reinstall_mcp_shim_if_missing() -> None:
         check_listener()
         return
     home = cowork_home()
-    install_mcp_shim(home=home)
+    install_mcp_shim(home=home, helper=helper)
 
 
 def _launch_names(*, flow_agent: FlowAgent, work_item_id: str) -> list[str]:
@@ -481,7 +480,7 @@ class PermissionChanged(GoRefused):
 
 
 def _checkouts_ready(proposal: Proposal, item: WorkItem) -> bool:
-    branch_ready = proposal.flow_agent not in CODE_FIRST_AGENTS or (
+    branch_ready = not makes_branch(flow_agent=proposal.flow_agent, work_kind=item.work_kind) or (
         item.branch and item.repositories and all(repo.branch_created_at for repo in item.repositories)
     )
     return bool(branch_ready) and proposal_matches_checkouts(proposal, item)
@@ -766,7 +765,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
         raise GoRefused(status_code=409, detail="go_unsupported")
     started = time.monotonic()
     try:
-        reinstall_mcp_shim_if_missing()
+        reinstall_mcp_shim_if_missing(helper="cowork-mcp" if request.harness == "codex_tab" else None)
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)

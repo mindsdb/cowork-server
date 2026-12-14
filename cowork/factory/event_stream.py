@@ -172,6 +172,12 @@ def _append(*, session: Session, event: FactoryEvent, records: RecordWrites | No
     if records is not None:
         records(session, row)
     effects = project_session_event(session=session, row=row)
+    if effects.entered is not None or row.kind in {"mail.sent", "mail.read", "session.launching", "session.ended"}:
+        from cowork.factory.mail_wake import refresh_mail
+
+        recipient = row.data["to_session_id"] if row.kind == "mail.sent" else row.session_id
+        refresh_mail(session=session, session_id=recipient, user_id=row.user_id, project_id=row.project_id,
+                     retire=effects.entered in INACTIVE_SESSION_STATES)
     if row.session_id is not None and not _settles_nothing(row=row) and (
         row.kind in _READ_EVENT_KINDS or effects.entered in INACTIVE_SESSION_STATES
     ):

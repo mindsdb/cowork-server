@@ -1,4 +1,4 @@
-"""Read which answer Claude Code applied to a permission dialog from its session transcript.
+"""Read permission outcomes and native task-notification origins from Claude Code's session transcript.
 
 Claude Code settles a dialog once: the first of its terminal and the PermissionRequest hooks
 wins, and the loser's answer is dropped. Only a winning hook decision writes a
@@ -16,16 +16,19 @@ import os
 import stat
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Literal, TypeVar
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, StrictBool, ValidationError
 
-from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, open_fd, read_bounded
+from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, dir_open, open_fd, opened_subdir_nofollow, read_bounded
+from cowork.factory.project_extra_folders import CLAUDE_CONFIG_NAME, CLAUDE_CONFIG_VARIABLE
 
 #: The decision lands with the tool's result, near the end of the file. A longer tail only
 #: costs time inside the hook's transaction.
 TAIL_BYTES = 16 * 1024 * 1024
+# Claude has just appended the notification when it submits its prompt.
+_MAIL_TAIL_BYTES = 256 * 1024
 _ABSENT = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
 
 
@@ -92,6 +95,41 @@ class _ResultLine(_Line):
     message: _ResultMessage
 
 
+class _TaskOrigin(BaseModel):
+    kind: Literal["task-notification"]
+    producer: Literal["session-task"]
+
+
+class _PromptMessage(BaseModel):
+    role: Literal["user"]
+    content: str
+
+
+class _PromptRecord(BaseModel):
+    type: Literal["user"]
+    isSidechain: StrictBool
+    sessionId: str
+    promptId: str
+    message: _PromptMessage
+
+
+class _TaskNotification(_PromptRecord):
+    promptSource: Literal["system"]
+    turnOrigin: Literal["task_notification"]
+    origin: _TaskOrigin
+
+
+class _HumanOrigin(BaseModel):
+    kind: Literal["human"]
+    producer: None = None
+
+
+class _HumanPrompt(_PromptRecord):
+    promptSource: Literal["typed"]
+    turnOrigin: Literal["human"]
+    origin: _HumanOrigin
+
+
 class _ToolUse(BaseModel):
     model_config = ConfigDict(extra="ignore")
     type: Literal["tool_use"]
@@ -154,6 +192,54 @@ def transcript_conversation(path: str | None) -> str | None:
     if not pure.is_absolute() or pure.suffix != ".jsonl" or len(pure.parts) < 3 or pure.parent.parent.name != "projects":
         return None
     return pure.stem or None
+
+
+def mail_prompt_origin(
+    *, path: str | None, conversation: str, prompt_id: str | None, prompt: str, config_dir: str | None = None,
+) -> Literal["native", "human", "unknown"]:
+    """Classify an issued mail notice only when the corresponding primary transcript entry proves its source."""
+    if not prompt.startswith("<task-notification>") or not path or not conversation or not prompt_id or not O_NOFOLLOW:
+        return "unknown"
+    if transcript_conversation(path) != conversation:
+        return "unknown"
+    transcript = Path(path)
+    project_folder = transcript.parent.name
+    if project_folder == "..":
+        return "unknown"
+    try:
+        # Only desktop main supplies a launch directory. Older records fall back to the sidecar's own configuration.
+        config = (Path(config_dir) if config_dir is not None else
+                  Path(os.environ.get(CLAUDE_CONFIG_VARIABLE) or Path.home() / CLAUDE_CONFIG_NAME).expanduser())
+        if not config.is_absolute():
+            return "unknown"
+        trusted = config.resolve()
+        if transcript.parent.parent not in (config / "projects", trusted / "projects"):
+            return "unknown"
+        with opened_subdir_nofollow(trusted, "projects", project_folder) as folder:
+            fd = dir_open(folder, transcript.name, os.O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                    return "unknown"
+                start = max(0, info.st_size - _MAIL_TAIL_BYTES)
+                # Include one byte before the window to recognize a record starting exactly at its edge.
+                offset = max(0, start - 1)
+                os.lseek(fd, offset, os.SEEK_SET)
+                data = b"".join(read_bounded(fd, info.st_size - offset))
+            finally:
+                os.close(fd)
+    except (OSError, RuntimeError, ValueError):
+        return "unknown"
+    # Skip an incomplete first line when the window begins within a record.
+    lines = data.split(b"\n")
+    for line in reversed(lines[1:] if start else lines):
+        if b'"promptSource"' not in line:
+            continue
+        record = _validate(_TaskNotification, line) or _validate(_HumanPrompt, line)
+        if (record is not None and not record.isSidechain and record.sessionId == conversation
+                and record.promptId == prompt_id and record.message.content == prompt):
+            return "native" if isinstance(record, _TaskNotification) else "human"
+    return "unknown"
 
 
 def read_transcript_calls(path: str) -> TranscriptCalls | None:

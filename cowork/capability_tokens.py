@@ -6,7 +6,8 @@ import hashlib
 import secrets
 import threading
 import time
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -51,6 +52,8 @@ class CapabilityRecord:
     runtime_owned: bool = field(default=False, repr=False, compare=False)
     # Keyword-only, so a positional record of the fields above never fills it.
     anthropic_tab: AnthropicTab | None = field(default=None, kw_only=True)
+    # Restoring an identical hash after revocation creates a distinct grant.
+    registration_id: str = field(default_factory=lambda: secrets.token_hex(16), repr=False, compare=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,7 @@ class _HostedLaunch:
 
 _lock = threading.Lock()
 _records: dict[bytes, CapabilityRecord] = {}
+_mail_waits: dict[bytes, set[Callable[[], None]]] = {}
 # Once this process has seen a Factory tab, only a fresh mint can replace its digest.
 # A delayed registration after revoke must never bring the closed token back.
 _known_anthropic_sessions: set[str] = set()
@@ -73,6 +77,42 @@ _hosted_launches: dict[tuple[str, str], _HostedLaunch] = {}
 
 def token_digest(*, token: str) -> bytes:
     return hashlib.sha256(token.encode("utf-8")).digest()
+
+
+def live_mail_registration(*, digest: bytes, scope: SessionScope, session_id: str) -> CapabilityRecord | None:
+    with _lock:
+        record = _records.get(digest)
+        if (record is None or record.expires_at is not None or record.purpose != "mcp"
+                or record.scope != scope or record.session_id != session_id):
+            return None
+        return record
+
+
+@contextmanager
+def watch_mail_registration(
+    *, token: str, record: CapabilityRecord, retired: Callable[[], None],
+) -> Iterator[bool]:
+    """Stop a long-running wait as soon as this exact MCP registration is retired."""
+    digest = token_digest(token=token)
+    with _lock:
+        live = record.purpose == "mcp" and record.expires_at is None and _records.get(digest) is record
+        if live:
+            _mail_waits.setdefault(digest, set()).add(retired)
+    try:
+        yield live
+    finally:
+        with _lock:
+            callbacks = _mail_waits.get(digest)
+            if callbacks is not None:
+                callbacks.discard(retired)
+                if not callbacks:
+                    del _mail_waits[digest]
+
+
+def _retire_mail_waits(digest: bytes) -> None:
+    # Under the registry lock. Callbacks only mark the wait and signal its loop.
+    for retired in _mail_waits.pop(digest, ()):
+        retired()
 
 
 def mint(
@@ -159,6 +199,7 @@ def register_hashes(
         for key, row in list(_records.items()):
             if row.expires_at is not None and row.expires_at <= now:
                 del _records[key]
+                _retire_mail_waits(key)
             elif row.scope is not None and row.scope.db_uri == scope.db_uri and row.session_id == session_id:
                 superseded = (
                     launch is not None and row.scope.harness in HOSTED_HARNESSES
@@ -166,6 +207,7 @@ def register_hashes(
                 )
                 if superseded or (row.purpose in hashes and key != hashes[row.purpose]):
                     del _records[key]
+                    _retire_mail_waits(key)
         if launch is not None:
             _hosted_launches[launch_key] = launch
         expires_at = launch.expires_at if launch else None
@@ -189,6 +231,7 @@ def lookup(*, token: str | None, db_uri: str | None) -> CapabilityRecord | None:
             return None
         if row.expires_at is not None and row.expires_at <= time.monotonic():
             del _records[digest]
+            _retire_mail_waits(digest)
             return None
         return row
 
@@ -212,6 +255,7 @@ def revoke(*, token: str) -> bool:
 
 def _revoke_digest(*, digest: bytes) -> bool:
     with _lock:
+        _retire_mail_waits(digest)
         return _records.pop(digest, None) is not None
 
 
@@ -248,6 +292,7 @@ def revoke_session(
             elif row.scope.db_uri == active_store and (include_hosted or row.scope.harness == "codex_engine"):
                 owned.append((digest, row))
         for digest, row in owned:
+            _retire_mail_waits(digest)
             if row.scope and row.scope.harness in HOSTED_HARNESSES:
                 if row.expires_at is None:
                     _records[digest] = replace(row, expires_at=deadline)

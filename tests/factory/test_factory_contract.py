@@ -326,7 +326,7 @@ def test_the_queue_s_tray_bodies():
 def test_the_send_record_literals_and_bodies():
     """The send record's literals and bodies desktop main writes and reads under these names."""
     records = send_record_contracts
-    assert get_args(records.SendBox) == ("chat_view", "dock")
+    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery")
     assert get_args(records.SendRecordState) == ("queued", "written", "tab_gone", "removed")
     assert get_args(records.SendRecordReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
@@ -338,7 +338,7 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "box", "entered_at", "reason", "screen", "send_now", "session_id", "state", "text",
+        "box", "entered_at", "mail_batch_id", "reason", "screen", "send_now", "session_id", "state", "text",
     ]
     assert sorted(records.SendRecordRow.model_fields) == [
         "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "taken_at", "text",
@@ -667,7 +667,7 @@ def test_the_launch_bodies():
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
-        "cowork_tools", "codex_home", "trust_step",
+        "bypass_available", "claude_config_dir", "cowork_tools", "codex_home", "trust_step",
     ]
     # A Codex tab names the Codex home its process runs with; a Claude Code tab names none.
     assert contract.CODEX_HOME_MAX_CHARS == 4096
@@ -923,7 +923,7 @@ def test_the_startable_agents():
     from cowork.factory.first_start import first_agent
     from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 
-    assert contract.FIRST_AGENTS == {"start_work", "pr_review"}
+    assert contract.FIRST_AGENTS == {"start_work", "pr_review", "review"}
     assert {first_agent(kind) for kind in get_args(WorkKind)} == contract.FIRST_AGENTS
     assert start_box._STARTABLE_AGENTS == contract.FIRST_AGENTS | {"coordinator"}
     # A coordinator proposes any agent but itself.

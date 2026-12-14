@@ -423,6 +423,20 @@ class DeveloperIntegrationService:
             url=url,
         ).status(include_details=github_origin is None)
 
+    def github_login(self, project: CodeProject, connection_name: str, *, github_origin: str) -> str:
+        """The login of the account a Project's GitHub connection signs in as."""
+        _, fields = self._connection(project, "github", connection_name, exact=True)
+        self._check_github_origin(fields=fields, origin=github_origin)
+        api, token, _ = self._github_credentials(fields)
+        payload = self._request(
+            "GET", f"{api}/user", headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            allow_redirects=False,
+        ).json()
+        login = payload.get("login") if isinstance(payload, dict) else None
+        if not isinstance(login, str) or not login:
+            raise WorkspaceError("GitHub did not name the connection's account")
+        return login
+
     def pull_request_action(
         self,
         project: CodeProject,
