@@ -1017,7 +1017,7 @@ def _write_project_page(
         if page_id is not None and page_id != page.page_id:
             raise LibraryError("not_your_page")
         if entry is not None:
-            _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+            _keep_outside_edit_before_save(session=session, page=page, at=at)
             base = page.head_version
             body = _body_bytes(markdown=_with_log_entry(
                 body=_markdown(body=_head_body(session=session, page=page)), entry=entry, day=at.astimezone().date(),
@@ -1030,7 +1030,7 @@ def _write_project_page(
             base = page.head_version if base_version is None else base_version
             if not 1 <= base <= page.head_version:
                 raise LibraryError("invalid_argument")
-            _keep_outside_edit_before_save(session=session, db_uri=db_uri, page=page, at=at)
+            _keep_outside_edit_before_save(session=session, page=page, at=at)
             if base < page.head_version:
                 raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
         saved = _save_version(
@@ -1050,6 +1050,9 @@ def _write_project_page(
         answer_sends_with_version(session=session, page=page, session_id=session_id, version=saved.version)
         result = PageWriteResult(page_id=page.page_id, version=saved.version, concurrent_with=None)
     notifier_for(db_uri=db_uri).publish()
+    if saved.moved:
+        # An ask kept at its item's new line, or an answer written back, changes the read model without an event.
+        notifier_for(db_uri=db_uri).publish_state_change()
     # The saved page may be one this write made, which then publishes once, with the save's body.
     publish_new_pages(db_uri=db_uri, page_ids=created)
     publish_pending_page(db_uri=db_uri, page_id=result.page_id)
