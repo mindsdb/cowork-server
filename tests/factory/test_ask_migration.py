@@ -72,7 +72,7 @@ def test_work_item_parent_keeps_existing_records_and_installs_asks(factory_home)
         assert factory_home.rows(sql="SELECT * FROM factory_work_item_counters") == [("owner", 7)]
         run_factory_migrations(db_uri=factory_home.db_uri)
         run_factory_migrations(db_uri=factory_home.db_uri)
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(factory_script().get_current_head(),)]
+        assert sorted(factory_home.rows(sql="SELECT version_num FROM alembic_version_factory")) == [(head,) for head in sorted(factory_script().get_heads())]
         # Work items are keyed by UUID at head, so no counter numbers them.
         assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'factory_work_item_counters'") == []
         assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
@@ -118,7 +118,7 @@ def test_ask_parent_backfills_lossy_ids_in_order_and_scrubs_historical_displays(
         before = factory_home.rows(sql="SELECT seq, data FROM factory_events ORDER BY seq")
         run_factory_migrations(db_uri=factory_home.db_uri)
         run_factory_migrations(db_uri=factory_home.db_uri)
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(factory_script().get_current_head(),)]
+        assert sorted(factory_home.rows(sql="SELECT version_num FROM alembic_version_factory")) == [(head,) for head in sorted(factory_script().get_heads())]
         assert factory_home.rows(sql="SELECT seq, data FROM factory_events ORDER BY seq") == before
         assert factory_home.rows(sql="SELECT ask_id, opened_seq FROM asks ORDER BY opened_seq") == [
             (first_id, 1), (second_id, 2), (redacted_id, 3), ("tool", 4), ("empty", 5), ("question", 6), ("blank", 7),

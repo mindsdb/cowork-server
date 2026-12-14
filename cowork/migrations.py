@@ -51,7 +51,7 @@ from cowork.db.scoped import LOCAL_SCOPE
 from cowork.models.setting import Setting
 from cowork.models.skill import META_CREATED_AT, META_DISPLAY_NAME, Skill, SkillLegacy
 from cowork.services.settings import SettingService
-from cowork.services.skills import BUILTIN_SKILLS_VERSION, SkillService
+from cowork.services.skills import SeededBuiltins, SkillService, builtin_seeding_due
 
 logger = logging.getLogger(__name__)
 
@@ -346,45 +346,60 @@ def backfill_minds_url(session: Session) -> bool:
 #: Desktop-mode version marker: a DB sentinel row, since the store there is
 #: unkeyed (one shared install, not per-org). See
 #: ``SkillService.ensure_builtin_skills`` for the org-mode counterpart, which
-#: shares ``BUILTIN_SKILLS_VERSION`` but keys its marker per org.
+#: shares ``BUILTIN_SKILLS_VERSION`` but keys its marker per org. It holds only
+#: the number: an older build reads it with ``isdigit``.
 BUILTIN_SKILLS_SENTINEL = "_builtin_skills_set"
+#: Desktop-mode record of the last seeding (``SeededBuiltins`` as JSON), a
+#: second raw row beside the sentinel.
+BUILTIN_SKILLS_RECORD = "_builtin_skills_seeded"
+
+
+def _put_raw_setting(session: Session, *, row: Setting | None, key: str, value: str) -> None:
+    """Write ``value`` to the raw Setting row ``key`` (``row`` as fetched, or None).
+    These keys aren't UserSettings fields, so they bypass SettingService
+    validation (same pattern as the other migrations)."""
+    if row is None:
+        row = Setting(key=key, value=value)
+    else:
+        row.value = value
+    session.add(row)
 
 
 def seed_builtin_skills(session: Session) -> bool:
     """Copy packaged builtin skills into the canonical (unkeyed) skills store.
 
-    Desktop path. Runs only when the stored set version is below
-    ``BUILTIN_SKILLS_VERSION``. Org deployments use
-    ``SkillService.ensure_builtin_skills``, which keys the store per org.
-    Returns True if seeding ran (version advanced), False if skipped.
+    Desktop path. Runs when ``builtin_seeding_due`` says so: the stored set
+    version is below ``BUILTIN_SKILLS_VERSION``, or equal to it with a record of
+    the last seeding that differs from the packaged builtins. Org deployments
+    use ``SkillService.ensure_builtin_skills``, which keys the store per org.
+    Returns True if seeding ran, False if skipped.
     """
     svc = SettingService(session)
     row = svc._fetch_row(BUILTIN_SKILLS_SENTINEL)
+    record_row = svc._fetch_row(BUILTIN_SKILLS_RECORD)
     current = int(row.value) if row is not None and row.value.isdigit() else 0
-    if current >= BUILTIN_SKILLS_VERSION:
-        return False
+    seeded = SeededBuiltins.parse(record_row.value if record_row is not None else None)
 
     # The base store, named explicitly: a deployment that trusts identity
     # headers refuses a store with no scope.
     store = SkillService(LOCAL_SCOPE)
     try:
-        copied = store._copy_builtin_skills(current)
+        packaged = store.packaged_builtins_record()
+        if not builtin_seeding_due(stored=current, seeded=seeded, packaged=packaged):
+            return False
+        copied = store._copy_builtin_skills(current, seeded=seeded)
     except OSError as exc:
-        # The store itself can't be read or created. Boot carries on without
-        # builtins and tries again next start; the version is not advanced.
+        # The package or the store can't be read, or the store can't be
+        # created. Boot carries on without builtins and tries again next start;
+        # neither the version nor the record is advanced.
         logger.warning("Could not seed builtin skills: %s", type(exc).__name__)
         return False
 
     if copied:
         logger.info("Seeded %d builtin skill(s) into %s", copied, store.root)
 
-    # Raw Setting row: the sentinel key isn't a UserSettings field, so it must
-    # bypass SettingService validation (same pattern as the other migrations).
-    if row is None:
-        row = Setting(key=BUILTIN_SKILLS_SENTINEL, value=str(BUILTIN_SKILLS_VERSION))
-    else:
-        row.value = str(BUILTIN_SKILLS_VERSION)
-    session.add(row)
+    _put_raw_setting(session, row=row, key=BUILTIN_SKILLS_SENTINEL, value=str(packaged.version))
+    _put_raw_setting(session, row=record_row, key=BUILTIN_SKILLS_RECORD, value=packaged.model_dump_json())
     session.commit()
     return True
 

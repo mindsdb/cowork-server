@@ -1436,12 +1436,17 @@ def _one_revision_behind(*, store: FactoryHome, lineage: str) -> None:
         with engine.begin() as connection:
             config.attributes["connection"] = connection
             script = ScriptDirectory.from_config(config)
-            (head,) = script.get_heads()
+            # The factory lineage can hold sibling revisions: take back the
+            # newest-sorted head and leave the others where they stand.
+            heads = sorted(script.get_heads())
+            head = heads[-1]
             joined = script.get_revision(head).down_revision
             if isinstance(joined, tuple):
-                command.stamp(config, list(joined), purge=True)
-            else:
+                command.stamp(config, [*heads[:-1], *joined], purge=True)
+            elif len(heads) == 1:
                 command.downgrade(config, "-1")
+            else:
+                command.downgrade(config, f"{head}-1")
     finally:
         engine.dispose()
 
