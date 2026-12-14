@@ -31,6 +31,10 @@ class BindingNotFoundError(Exception):
     """Binding id does not exist (→ 404)."""
 
 
+class BindingForbiddenError(Exception):
+    """Caller can see the binding but may not change it (→ 403)."""
+
+
 class BindingConflictError(Exception):
     """A binding for the same channel/group/thread already exists (→ 409)."""
 
@@ -80,10 +84,11 @@ class ChannelBindingService:
         self.session.refresh(binding)
         return self._dto(binding)
 
-    def update(self, binding_id: UUID, req: BindingUpdateRequest) -> BindingResponse:
+    def update(self, binding_id: UUID, req: BindingUpdateRequest, *, org_admin: bool = False) -> BindingResponse:
         binding = self.session.get(ChannelBinding, binding_id)
         if binding is None or not self._binding_readable(binding):
             raise BindingNotFoundError(str(binding_id))
+        self._require_writable(binding, org_admin=org_admin)
 
         provided = req.model_fields_set
         eff_rule = (
@@ -192,10 +197,13 @@ class ChannelBindingService:
             .values(anton_conversation_id=None)
         )
 
-    def delete(self, binding_id: UUID) -> bool:
+    def delete(self, binding_id: UUID, *, org_admin: bool = False) -> bool:
+        """False when the binding doesn't exist or isn't visible to the caller;
+        raises BindingForbiddenError when it is visible but not theirs to remove."""
         binding = self.session.get(ChannelBinding, binding_id)
         if binding is None or not self._binding_readable(binding):
             return False
+        self._require_writable(binding, org_admin=org_admin)
 
         self._drop_sessions(binding_id)
         # No relationship() orders these, so one flush would delete the binding
@@ -268,6 +276,17 @@ class ChannelBindingService:
             return True
         conversation = self.session.get(Conversation, binding.anton_conversation_id)
         return conversation is None or self._conversation_readable(conversation)
+
+    def _require_writable(self, binding: ChannelBinding, *, org_admin: bool) -> None:
+        # Every org member can see an unpinned binding, but only its creator or
+        # an org admin may change it. Rows with no recorded creator (made by
+        # the channel runtime, or before creators were stamped) are admin-only.
+        # Pinned bindings are already gated by their conversation's visibility.
+        scope = self.session.scope
+        if not scope.org_mode or binding.anton_conversation_id is not None or org_admin:
+            return
+        if binding.created_by is None or binding.created_by != scope.user_id:
+            raise BindingForbiddenError("only the binding's creator or an org admin can change it")
 
     @staticmethod
     def _dto(binding: ChannelBinding) -> BindingResponse:
