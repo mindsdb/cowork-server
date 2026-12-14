@@ -315,6 +315,7 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.ConversationStarted(**SESSION, source="hook", data=ev.ConversationStartedData(
         opened_by="clear", previous_harness_session_id="h-0")),
     ev.SessionEnded(**SESSION, source="launcher", data=ev.ReasonData(reason="end_agent")),
+    ev.Resumed(**SESSION, data=ev.ResumedData(launch_seq=1, turn_seq=3, turn_index=0)),
     ev.TurnStarted(**SESSION, source="hook", data=ev.TurnStartedData(
         turn_index=1, opened_by="user", prompt="go", spans=[ev.PromptSpan(start=0, end=2, origin="typed")])),
     ev.TurnEnded(**SESSION, source="hook", data=ev.TurnEndedData(
@@ -359,6 +360,9 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.LibraryWatcherStopped(user_id="user-1", project_id="proj-1", data=ev.LibraryWatcherStoppedData(
         project_id="proj-1", entries=10_001, largest_folder="findings")),
     ev.MailSent(**SESSION, source="mcp", data=ev.MailSentData(mail_id="mail_1", to_session_id="s-2")),
+    ev.MailWakeObserved(**SESSION, source="hook", prompt_id="native-wake", data=ev.MailWakeObservedData(turn_index=1)),
+    ev.MailWakeBlocked(**SESSION, source="sidecar", data=ev.MailWakeBlockedData(
+        mail_id="mail_1", to_session_id="s-2", reason="permission_class")),
     ev.MailRead(**SESSION, source="mcp", data=ev.MailReadData(mail_id="mail_1")),
     ev.MemoryProposed(**SESSION, source="mcp", data=ev.MemoryProposedData(
         result="pending", quote_passed=True, slot="rules", scope="project", quote_turn_id="t-1", ask_id="rule-1")),

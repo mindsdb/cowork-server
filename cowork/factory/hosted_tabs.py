@@ -83,6 +83,8 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
             spawned.harness_session_id is None or not re.fullmatch(SESSION_ID_PATTERN, spawned.harness_session_id)
         ):
             raise SessionIdMissing(session_id)
+        if launch.harness != "claude_code":
+            tab_fields["claude_config_dir"] = None
         if ended_by_user_in_transaction(session=db, launch=launch):
             raise LaunchEnded(session_id)
         receipt = db.get(FactoryHostedExit, session_id)
@@ -174,6 +176,9 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 proposed = db.get(AskRow, go.go_proposal_ask_id) if go is not None and go.go_proposal_ask_id else go
                 if proposed is not None:
                     notify_proposer_in_transaction(session=db, row=proposed, started=picks.name)
+        from cowork.factory.mail_wake import notify_mail_permission_change
+
+        notify_mail_permission_change(db, session_id=session_id)
         if spawned.cowork_tools == "none":
             published_start = append_in_transaction(session=db, event=AdapterDegraded(
                 user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
@@ -329,7 +334,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             AskRow.session_id == launch.session_id, AskRow.state == "open",
             col(AskRow.kind).in_(("permission", "question", "plan_review")),
         ).limit(1)).first()
-        if not (open_ask or open_turn):
+        if (row is not None and row.state == "limit_reached") or not (open_ask or open_turn):
             # The writer's input and queue still go with its process.
             return_sends_at_quit(session=db, launch=launch, at=receipt.at)
             return []

@@ -60,7 +60,7 @@ def test_each_kind_reaches_its_last_agent(kind):
     from cowork.factory.handoffs import flow_agents, following_agent
 
     expected = {
-        "pr_review": ("pr_review",), "general": ("start_work", "answer"), "debug": ("start_work", "debug", "review"),
+        "pr_review": ("pr_review",), "pr_fix": ("review",), "general": ("start_work", "answer"), "debug": ("start_work", "debug", "review"),
     }.get(kind, ("start_work", "build", "review"))
     assert flow_agents(kind) == expected
     assert [following_agent(work_kind=kind, flow_agent=agent) for agent in expected] == [*expected[1:], None]

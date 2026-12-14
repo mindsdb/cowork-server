@@ -7,17 +7,20 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
-from cowork.factory.credentials import MCP_PATH
+from cowork.factory.credentials import MAIL_WAIT_PATH, MCP_PATH, MCP_TOKEN_HEADER
+from cowork.factory.mail_wake import MailWaitAnswer, confirm_wake_receipt, wait_for_idle_mail
 from cowork.factory.mcp_bridge import (
-    MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
+    MAIL_RECEIPT_HEADER, MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
     initialize_result,
 )
 from cowork.factory.draft_prs import draft_pr_calls
 from cowork.factory.mcp_questions import QuestionRequest, question_calls
 from cowork.factory.mcp_tools import ASK_USER, MEMORY_PROPOSE, PR_CREATE_DRAFT, TOOLS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.streaming.disconnect import DisconnectWatch
 
 router = APIRouter()
 
@@ -60,6 +63,24 @@ def _question_request(request: Request, request_id: object) -> QuestionRequest |
     if started_at is not None and (not math.isfinite(started_at) or started_at <= 0):
         return None
     return QuestionRequest(client=client, request_id=request_id, retry=retry is not None, started_at=started_at)
+
+
+@router.post(MAIL_WAIT_PATH, response_model_exclude_none=True)
+async def receive_mail_wait(request: Request) -> MailWaitAnswer:
+    # The socket middleware bound the caller to its own session before dispatch.
+    if (receipt := request.headers.get(MAIL_RECEIPT_HEADER)) is not None:
+        if not re.fullmatch("[0-9a-f]{32}", receipt):
+            raise HTTPException(status_code=422, detail="Invalid mail receipt")
+        await asyncio.to_thread(confirm_wake_receipt, capability=request.state.capability,
+                                token=request.headers[MCP_TOKEN_HEADER], receipt=receipt)
+        return MailWaitAnswer()
+    watch = DisconnectWatch(request.receive)
+    try:
+        return await watch.prepare(wait_for_idle_mail(capability=request.state.capability, token=request.headers[MCP_TOKEN_HEADER]))
+    except (ClientDisconnect, asyncio.CancelledError):
+        return MailWaitAnswer()
+    finally:
+        await watch.close()
 
 
 @router.post(MCP_PATH)

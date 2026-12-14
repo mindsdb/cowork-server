@@ -26,6 +26,7 @@ from cowork.factory.library_routes import PageSave
 from cowork.factory.mcp_tools import LibraryWriteInput
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import launch_pick
+from cowork.factory.watched_files import NamedFileSnapshot
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import write_transaction
@@ -222,15 +223,15 @@ def test_a_restore_refuses_a_file_it_cannot_keep_and_leaves_it(factory_home, clo
     def unreadable(**_):
         raise OSError("the disk failed")
 
-    monkeypatch.setattr(library, "_read_page_file", unreadable)
+    monkeypatch.setattr(library, "_page_snapshot", unreadable)
     refused = _restore(library_api=library_api, page_id=clock_test, version=2, base_version=4)
     assert refused.status_code == 409
     assert refused.json()["detail"] == {"error": "page_file_unreadable"}
-    monkeypatch.setattr(library, "_read_page_file", lambda **_: "too_large")
+    monkeypatch.setattr(library, "_page_snapshot", lambda **_: NamedFileSnapshot("too_large"))
     refused = _restore(library_api=library_api, page_id=clock_test, version=2, base_version=4)
     assert refused.status_code == 409
     assert refused.json()["detail"]["error"] == "page_file_too_large"
-    monkeypatch.setattr(library, "_read_page_file", lambda **_: "link")
+    monkeypatch.setattr(library, "_page_snapshot", lambda **_: NamedFileSnapshot("link"))
     refused = _restore(library_api=library_api, page_id=clock_test, version=2, base_version=4)
     assert refused.status_code == 409
     assert refused.json()["detail"] == {"error": "page_file_link"}
@@ -620,7 +621,7 @@ def test_a_save_refuses_a_file_it_cannot_keep_with_409_and_leaves_it(
         raise OSError("the disk failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(library, "_read_page_file", unreadable)
+        patch.setattr(library, "_page_snapshot", unreadable)
         refused = _save(library_api=library_api, page_id=page.page_id, base_version=1, body=SECOND)
     assert (refused.status_code, refused.json()["detail"]) == (409, {"error": "page_file_unreadable"})
     assert _version_count(factory_home=factory_home, page_id=page.page_id) == 1

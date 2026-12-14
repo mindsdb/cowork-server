@@ -291,6 +291,9 @@ def test_legacy_restore_accepts_the_first_real_start_for_the_new_pid(process, ho
         send(process, "UserPromptSubmit", conversation=original, prompt="still queued")
         assert events_after(db_uri=uri, after=cursor) == []
         received = send(process, "SessionStart", **startup)
+    with read_transaction(db_uri=uri) as db:
+        restored_row = db.get(FactorySessionRow, session_id).projection
+        assert restored_row["state"] == ("interrupted" if resume else "idle")
     send(process, "UserPromptSubmit", conversation=replacement, prompt="new work", prompt_id="new")
     send(process, "Stop", conversation=replacement, prompt_id="new")
     rows = events_after(db_uri=uri, after=cursor)
