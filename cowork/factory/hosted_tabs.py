@@ -334,7 +334,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             AskRow.session_id == launch.session_id, AskRow.state == "open",
             col(AskRow.kind).in_(("permission", "question", "plan_review")),
         ).limit(1)).first()
-        if not (open_ask or open_turn):
+        if (row is not None and row.state == "limit_reached") or not (open_ask or open_turn):
             # The writer's input and queue still go with its process.
             return_sends_at_quit(session=db, launch=launch, at=receipt.at)
             return []
