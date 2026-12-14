@@ -189,6 +189,16 @@ def test_a_label_with_no_value_never_takes_the_next_lines_text(text: str) -> Non
     {"cmd": 'echo "password=sk-1\\" done'},
     # Each whitespace the value ends at, which JSON escapes.
     *({"stdout": f"password=sk-1{space}next", "stderr": ""} for space in "\n\r\t\f\v\x1c\x1d\x1e\x1f"),
+    # A URL's password, curl's user option, a .netrc entry, a login option and an XML element.
+    {"stdout": "postgres://app:sk-1@db/x\nmail me@example.test"},
+    {"stdout": "curl -u user:sk-1 https://x\nnext: y"},
+    {"stdout": "curl -u sk-1\nHost: y"},
+    {"stdout": 'curl -u "CORP\\jdoe:sk-1" https://x'},
+    {"stdout": "machine h\n  login u\n  password sk-1\nmachine h2 login u2 password sk-2"},
+    {"stdout": "docker login -u ci -p sk-1 registry.example.test\nLogin Succeeded"},
+    {"stdout": "<password>sk-1</password>\n<id>x</id>"},
+    # Numbers a longer label keeps, each before an escaped line break.
+    {"stdout": "TOKEN_TTL=3600\nPASSWORD_MIN_LENGTH=12\n"},
 ])
 def test_a_second_redaction_of_an_outputs_stored_json_text_changes_nothing(output: dict[str, str]) -> None:
     # The hook mapping stores a tool's sanitized output as JSON text, and the stream sanitizes that text again.
@@ -220,3 +230,158 @@ def test_a_long_run_of_redacted_lines_comes_back_unchanged() -> None:
 
     assert redact_text(text) == text
     assert sanitize({"prompt": text})["prompt"] == text[:8_192]
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("https://user:p4ss@host/path", "https://user:[redacted]@host/path"),
+    ("postgres://app:p4ss@db:5432/x", "postgres://app:[redacted]@db:5432/x"),
+    ("redis://:p4ss@localhost:6379/0", "redis://:[redacted]@localhost:6379/0"),
+    ("https://__token__:p4ss@pypi.example.test/simple", "https://__token__:[redacted]@pypi.example.test/simple"),
+    ("(postgresql://app:p4ss@db/app)", "(postgresql://app:[redacted]@db/app)"),
+    # The host follows the last @ before it, as a URL parser reads the URL.
+    ("postgres://app:p@ss@db/x", "postgres://app:[redacted]@db/x"),
+    # A backslash counts as a slash, and JSON text may escape a slash.
+    ("https:\\\\u:p4ss@host/x", "https:\\\\u:[redacted]@host/x"),
+    ('{"url": "https:\\/\\/u:p4ss@host\\/x"}', '{"url": "https:\\/\\/u:[redacted]@host\\/x"}'),
+])
+def test_a_urls_password_is_redacted_and_its_scheme_user_and_host_are_kept(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("curl -u user:p4ss https://x", "curl -u user:[redacted] https://x"),
+    ("curl --user user:p4ss https://x", "curl --user user:[redacted] https://x"),
+    ("curl --user=user:p4ss https://x", "curl --user=user:[redacted] https://x"),
+    ("curl -u 'user:p4ss' https://x", "curl -u 'user:[redacted]' https://x"),
+    ("curl --ntlm -u 'CORP\\jdoe:p4ss' https://x", "curl --ntlm -u 'CORP\\jdoe:[redacted]' https://x"),
+    # With no password, curl asks for one, and the user may be the credential itself.
+    ("curl -u sk_test_123: https://x", "curl -u [redacted]: https://x"),
+    ("curl -u ghp_x https://x", "curl -u [redacted] https://x"),
+    # A backslash before a line break carries the command on to the next line.
+    ("curl https://x \\\n  -u user:p4ss", "curl https://x \\\n  -u user:[redacted]"),
+])
+def test_curls_user_option_has_its_password_redacted_or_else_its_user(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("machine host login me password p4ss", "machine host login me password [redacted]"),
+    ("machine api.example.test\n  login dev\n  password p4ss\n",
+     "machine api.example.test\n  login dev\n  password [redacted]\n"),
+    ("docker login -u ci -p p4ss registry.example.test", "docker login -u ci -p [redacted] registry.example.test"),
+    ("docker login --password p4ss registry.example.test", "docker login --password [redacted] registry.example.test"),
+])
+def test_a_netrc_password_and_a_login_commands_password_option_are_redacted(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("<password>p4ss</password>", "<password>[redacted]</password>"),
+    ("<apiKey>x</apiKey>", "<apiKey>[redacted]</apiKey>"),
+    ('<db:password type="plain">p4ss</db:password>', '<db:password type="plain">[redacted]</db:password>'),
+    ("<server>\n  <username>deploy</username>\n  <password>p4ss</password>\n</server>",
+     "<server>\n  <username>deploy</username>\n  <password>[redacted]</password>\n</server>"),
+])
+def test_an_xml_elements_text_is_redacted_when_its_name_holds_a_sensitive_word(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("Authorization: token ghp_x", "Authorization: token [redacted]"),
+    ("//npm.pkg.example.test/:_auth=ZGV2OmFiYw==", "//npm.pkg.example.test/:_auth=[redacted]"),
+    ("//registry.npmjs.org/:_authToken=npm_abc", "//registry.npmjs.org/:_authToken=[redacted]"),
+    ("PRIVATE_KEY_PASSPHRASE=x", "PRIVATE_KEY_PASSPHRASE=[redacted]"),
+    ("DB_PASSWORD_FILE=/run/secrets/db", "DB_PASSWORD_FILE=[redacted]"),
+    ("  .dockerconfigjson: eyJhdXRocyI6e319", "  .dockerconfigjson: [redacted]"),
+    ('{"auths": {"registry.example.test": {"auth": "Y2k6YWJj"}}}',
+     '{"auths": {"registry.example.test": {"auth": "[redacted]"}}}'),
+    ("client-key-data: LS0t", "client-key-data: [redacted]"),
+    ("  tls.key: LS0t", "  tls.key: [redacted]"),
+    ("sendemail.smtppass=p4ss", "sendemail.smtppass=[redacted]"),
+])
+def test_githubs_token_scheme_and_more_credential_labels_are_redacted(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
+@pytest.mark.parametrize("label", [
+    "authorization", "api_key", "apikey", "access_token", "token", "password", "secret_key", "secret_access_key",
+    "secret", "private_key", "cookie", "dockerconfigjson", "dockercfg", "client-key-data", "tls.key", "smtppass",
+    "_auth",
+])
+def test_every_label_word_is_read_in_either_case(label: str) -> None:
+    """The label scan skips any position whose letter starts no label word,
+    so each word's first letter must stay in that set."""
+    for text in (f"{label}=v4lue", f"{label.upper()}: v4lue"):
+        assert redact_text(text) == text.replace("v4lue", "[redacted]")
+
+
+def test_docker_and_npm_auth_keys_are_redacted_by_name() -> None:
+    from cowork.coding.redaction import sanitize
+
+    payload = {"auths": {"registry.example.test": {"auth": "Y2k6YWJj"}}, "//r.example.test/:_auth": "ZGV2",
+               ".dockerconfigjson": "eyJhdXRocyI6e319", "author": "Dev", "oauth_provider": "github"}
+
+    assert sanitize(payload) == {"auths": {"registry.example.test": {"auth": "[redacted]"}},
+                                 "//r.example.test/:_auth": "[redacted]", ".dockerconfigjson": "[redacted]",
+                                 "author": "Dev", "oauth_provider": "github"}
+
+
+@pytest.mark.parametrize("text", [
+    # A URL with a user and no password, and user@host in an email or an ssh target.
+    "https://user@example.test/path",
+    "ssh://git@github.com:22/acme/app.git",
+    "http://host.example.test:8080/path?email=me@example.test",
+    "Mail dev@example.test, or run ssh dev@host.example.test -p 2222.",
+    "git clone git@github.com:acme/app.git",
+    # curl's -u in prose, and -u or -p outside curl and login commands.
+    "Pass `curl -u` a user and a password.",
+    "With curl -u, curl sends Basic auth.",
+    "curl -s https://example.test | sort -u",
+    "curl -s https://example.test && git push -u origin main",
+    "git push -u origin main",
+    "docker run -u 1000:1000 -p 8080:80 app",
+    "WARNING! Using --password via the CLI is insecure. Use --password-stdin.",
+    # XML elements that hold a count, a sentence, a placeholder or nothing.
+    "<token-count>1200</token-count>",
+    "<inputTokens>812</inputTokens>",
+    "<title>Reset your password</title>",
+    "Enter <password> when asked.",
+    "<password></password>",
+    # The word password in a sentence, numbers after a longer label, and names that only start with a label word.
+    "The password is stored in Vault.",
+    "Use machine learning to flag a weak password.",
+    "TOKEN_TTL=3600\nPASSWORD_MIN_LENGTH=12\nSECRET_ROTATION_DAYS=90\n",
+    "token_count: 812",
+    "tokens: 1200",
+    "tokenizer: cl100k_base",
+    "__author__ = 'Dev'",
+    '{"author": "Dev", "auth": {"type": "basic"}}',
+])
+def test_text_near_the_credential_shapes_with_no_secret_comes_back_unchanged(text: str) -> None:
+    assert redact_text(text) == text
+
+
+def _fill(unit: str, head: str = "") -> str:
+    from cowork.coding.redaction import MAX_REDACTION_INPUT_CHARS
+
+    return (head + unit * (MAX_REDACTION_INPUT_CHARS // len(unit) + 1))[:MAX_REDACTION_INPUT_CHARS]
+
+
+@pytest.mark.parametrize("text", [
+    _fill("token_"),
+    _fill("curl -u "),
+    _fill("login -p "),
+    _fill(" login y", head="machine x"),
+    _fill("a", head="<password "),
+    _fill("_auth", head='"'),
+    _fill("a:", head="://"),
+], ids=["joined-label-words", "curl-user-options", "login-password-options", "netrc-logins", "xml-attributes",
+        "json-auth-key", "url-colons"])
+def test_runs_that_could_backtrack_are_read_in_linear_time(text: str) -> None:
+    """Each takes tens of milliseconds. With no bound on the words joined to a
+    label, the run of joined words took about three minutes."""
+    import time
+
+    started = time.perf_counter()
+    redact_text(text)
+    assert time.perf_counter() - started < 1.0

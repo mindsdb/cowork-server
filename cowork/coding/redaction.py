@@ -11,8 +11,14 @@ MAX_SANITIZED_CHARS = 128 * 1024
 MAX_SANITIZED_ITEMS = 100
 MAX_SANITIZED_STRING_CHARS = 8_192
 MAX_REDACTION_INPUT_CHARS = 256 * 1024
-_SENSITIVE_KEY_WORDS = r"(?:authorization|api.?key|private.?key|token|password|secret|credential|cookie)"
-_SENSITIVE_KEY = re.compile(_SENSITIVE_KEY_WORDS, re.IGNORECASE)
+_SENSITIVE_KEY_WORDS = (
+    r"(?:authorization|api.?key|private.?key|token|password|secret|credential|cookie"
+    r"|dockerconfigjson|dockercfg|client.?key.?data|tls\.key|smtppass)"
+)
+#: Docker's ``config.json`` and ``.npmrc`` keep a base64 ``user:password``
+#: under a key named ``auth`` or ending in ``_auth``, which no sensitive word
+#: names. ``_SENSITIVE_JSON_TEXT`` reads the same keys in JSON text.
+_SENSITIVE_KEY = re.compile(rf"{_SENSITIVE_KEY_WORDS}|(?:^|[:_])auth$", re.IGNORECASE)
 #: Each closer that may end the text around a credential, such as the quote
 #: that ends a JSON string or the backtick and full stop after inline code,
 #: with the opener that must stand before the credential's label on its line
@@ -36,19 +42,78 @@ _ESCAPED_SPACE = r"(?-i:\\(?:[nrtf]|u00(?:0b|1[c-f])))"
 #: so a key with no value never takes the next key's line.
 _VALUE_GAP = r"[ \t]*(?:[\r\n]\s*(?![\w.-]+:(?:\s|\Z)|[\w.-]+=[^\s=]))?"
 _SENSITIVE_TEXT = re.compile(
-    r"(?i)((?:authorization|api[_-]?key|(?:access[_-]?)?token|password|secret[_-]?(?:access[_-]?)?key|secret"
-    rf"|private[_-]?key|cookie)\s*[:=]{_VALUE_GAP}(?:(?:bearer|basic)\s+)?)"
+    # Every label starts with one of these letters, so the scan passes any
+    # other position without trying each word. A new word's first letter
+    # goes here too.
+    r"(?i)(?=[acdpst_])"
+    r"(?P<label>(?P<name>(?:authorization|api[_-]?key|(?:access[_-]?)?token|password"
+    r"|secret[_-]?(?:access[_-]?)?key|secret|private[_-]?key|cookie|dockerconfigjson|dockercfg"
+    r"|client[_-]key[_-]data|tls\.key|smtppass)"
+    # More words may follow the sensitive one, each after a ``_`` or ``-``, as
+    # in ``PRIVATE_KEY_PASSPHRASE``. The bound, with no backtracking into the
+    # words, keeps a long run such as ``token_token_...`` from being read
+    # again in full from each sensitive word in it.
+    r"(?P<suffix>(?:[_-][a-z0-9]++){0,8}+)"
+    # ``.npmrc`` keeps a base64 ``user:password`` under ``_auth``.
+    r"|_auth)"
+    rf"\s*[:=]{_VALUE_GAP}(?:(?:bearer|basic|token)\s+)?)"
     # A marker this redactor wrote ends, with its closers, before escaped
-    # whitespace, so the scan reads the text after it on its own.
-    rf"((?-i:{re.escape(REDACTED)}){_KEPT_TAIL}(?={_ESCAPED_SPACE})|[^\s,;&]+)"
+    # whitespace, so the scan reads the text after it on its own. So does a
+    # number, which ``_redact_value`` may keep.
+    rf"(?P<value>(?-i:{re.escape(REDACTED)}){_KEPT_TAIL}(?={_ESCAPED_SPACE})|\d+(?={_ESCAPED_SPACE})|[^\s,;&]+)"
 )
-# Usage reports count tokens (inputTokens, total_tokens, token_count). A count
-# is a number, never a credential, so it is kept even though "token" matches.
-_TOKEN_COUNT_KEY = re.compile(r"(?:tokens|token_?count)$", re.IGNORECASE)
+# Usage reports count tokens (inputTokens, total_tokens, token_count or
+# token-count). A count is a number, never a credential, so it is kept even
+# though "token" matches.
+_TOKEN_COUNT_KEY = re.compile(r"(?:tokens|token[_-]?count)$", re.IGNORECASE)
 _SENSITIVE_JSON_TEXT = re.compile(
-    rf'("[^"\\]*{_SENSITIVE_KEY_WORDS}[^"\\]*"\s*:\s*")(?:[^"\\]|\\.)*(")',
+    rf'("(?:[^"\\]*{_SENSITIVE_KEY_WORDS}[^"\\]*|(?:[^"\\]*[:_])?auth)"\s*:\s*")(?:[^"\\]|\\.)*(")',
     re.IGNORECASE,
 )
+#: The password in a URL's user info, as in ``postgres://app:p4ss@db/x``: the
+#: text after the user's colon, up to the last ``@`` before the host. The
+#: host's end (a slash, a backslash, ``?`` or ``#``), whitespace, a quote, a
+#: backtick or an angle bracket ends the URL. Backslashes count as slashes
+#: after the scheme, as a browser reads them.
+_URL_PASSWORD = re.compile(r"""(:[/\\]{2,}[^\s/\\?#:"'`<>]*:)[^\s/\\?#"'`<>]+(?=@)""")
+#: A character of an unquoted shell word: anything but whitespace, a quote or
+#: a backtick. A backslash takes the character after it, so ``CORP\jdoe`` is
+#: one word, unless that is a quote, which JSON text escapes with a backslash.
+_WORD_CHAR = r"""(?:[^\s"'`\\]|\\[^\s"'`])"""
+#: What separates an option from its value, with the quote that may open it.
+_OPTION_GAP = r"""(?:\s+|=)\\?["']?"""
+#: curl's ``-u`` or ``--user`` option and its ``user:password`` value. The
+#: user is a shell word up to its first colon.
+_CURL_USER = re.compile(
+    rf"""(\s(?:-u|--user){_OPTION_GAP})((?:[^\s"'`\\:]|\\[^\s"'`])+)(?::({_WORD_CHAR}*))?"""
+)
+#: A login command's ``-p`` or ``--password`` option, as ``docker login`` takes it.
+_LOGIN_PASSWORD = re.compile(rf"(\s(?:-p|--password){_OPTION_GAP}){_WORD_CHAR}+")
+#: A ``.netrc`` entry's password: ``machine`` and its host, any ``login`` or
+#: ``account`` pairs, then ``password`` and its value, on one line or several.
+#: The value ends at whitespace, a quote, a backtick or a backslash, which
+#: starts an escaped line break in JSON text.
+_NETRC_PASSWORD = re.compile(
+    r"""(\bmachine\s+\S+(?:\s+(?:login|account)\s+\S+)*\s+password\s+\\?["']?)[^\s"'`\\]+"""
+)
+#: An XML element that holds text and no other element, such as
+#: ``<password>p4ss</password>``. ``_SENSITIVE_KEY`` reads its name.
+_XML_ELEMENT = re.compile(r"(<([A-Za-z_][\w.:-]*)(?:\s[^<>]*)?>)([^<]+)(</\2\s*>)")
+
+
+def _command(word: str) -> re.Pattern[str]:
+    """``word`` as a command, with the rest of its line. A backslash before a
+    line break carries the command on to the next line, and a JSON-escaped
+    line break (a backslash and ``n`` or ``r``) ends it as a real one does. A
+    ``|``, ``;`` or ``&`` before whitespace ends it too, since the next
+    command starts there, as in ``curl -s x | sort -u``."""
+    return re.compile(rf"\b{word}\b(?:[^\\\r\n|;&]|[|;&](?!\s)|\\(?:\r\n|[^nr]))*")
+
+
+# ``-u`` and ``-p`` name other things in other commands (``git push -u``,
+# ``docker run -p``), so each is read only inside the command that takes it.
+_CURL_COMMAND = _command("curl")
+_LOGIN_COMMAND = _command("login")
 
 
 def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
@@ -56,8 +121,36 @@ def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
     for secret in secrets:
         safe = safe.replace(secret, REDACTED)
     safe = _SENSITIVE_JSON_TEXT.sub(lambda match: match.group(1) + REDACTED + match.group(2), safe)
+    safe = _XML_ELEMENT.sub(_redact_xml_element, safe)
+    safe = _URL_PASSWORD.sub(rf"\g<1>{REDACTED}", safe)
+    safe = _NETRC_PASSWORD.sub(rf"\g<1>{REDACTED}", safe)
+    safe = _CURL_COMMAND.sub(lambda command: _CURL_USER.sub(_redact_curl_user, command.group()), safe)
+    safe = _LOGIN_COMMAND.sub(lambda command: _LOGIN_PASSWORD.sub(rf"\g<1>{REDACTED}", command.group()), safe)
     openers = _LineOpeners(text=safe)
     return _SENSITIVE_TEXT.sub(lambda match: _redact_value(match=match, openers=openers), safe)
+
+
+def _redact_xml_element(match: re.Match[str]) -> str:
+    """``_XML_ELEMENT`` with its text redacted when its name holds a sensitive
+    word. A token count, such as ``<token-count>1200</token-count>``, is kept
+    as ``sanitize`` keeps one, and so is an element that holds only
+    whitespace."""
+    open_tag, name, text, close_tag = match.group(1, 2, 3, 4)
+    body = text.strip()
+    count = _TOKEN_COUNT_KEY.search(name) is not None and body.isdigit()
+    if not body or count or not _SENSITIVE_KEY.search(name):
+        return match.group()
+    return open_tag + REDACTED + close_tag
+
+
+def _redact_curl_user(match: re.Match[str]) -> str:
+    """``_CURL_USER`` with its password redacted. With no password, curl asks
+    for one, and the user may be the credential itself, such as an API key
+    sent as ``-u sk_test_123:``, so the user is redacted instead."""
+    option, user, password = match.group(1, 2, 3)
+    if password:
+        return f"{option}{user}:{REDACTED}"
+    return option + REDACTED + ("" if password is None else ":")
 
 
 class _LineOpeners:
@@ -115,8 +208,14 @@ def _redact_value(*, match: re.Match[str], openers: _LineOpeners) -> str:
     as, so a marker this redactor wrote keeps the closers after it, and the
     scan reads the text after the escaped whitespace that follows, such as
     an escaped line break, on its own. Any other text after the marker is
-    redacted whole with it."""
-    label, value = match.group(1), match.group(2)
+    redacted whole with it.
+
+    A number after a label with more words than its sensitive one, such as
+    ``TOKEN_TTL=3600`` or ``token_count: 812``, is a setting or a count and
+    is kept."""
+    label, value = match.group("label", "value")
+    if match.group("suffix") and value.isdigit():
+        return match.group()
     if value.startswith(REDACTED):
         rest = value[len(REDACTED):]
         return label + REDACTED + (rest if _KEPT_TAIL_ONLY.fullmatch(rest) else "")
