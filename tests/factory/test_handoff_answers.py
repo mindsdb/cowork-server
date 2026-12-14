@@ -821,6 +821,15 @@ async def test_checkout_edits_invalidate_the_opening_and_pending_spawn_keeps_its
         assert _only_card(factory_home).handoff.kind == "next"
         current = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item)
         assert (current.flow_step, current.session_ids) == ("start_work", [first])
+        # Setup recorded this launch against the verified hand-off before spawn could join it.
+        dropped = (await client.post(url + "/drop", headers=START, json={})).json()
+        if dropped["needs_confirm"]:
+            dropped = (await client.post(url + "/drop", headers=START, json={
+                "confirm": True, "confirmation_token": dropped["confirmation_token"],
+            })).json()
+        assert dropped["dropped"] and read_session_record(db_uri=factory_home.db_uri, session_id=sid).outcome == "abandoned"
+        assert (await client.post(url + "/reopen", headers=START)).status_code == 200
+        assert read_session_record(db_uri=factory_home.db_uri, session_id=sid).outcome == "open"
 
 
 def _set_state(home, session_id, state, *, background_tasks=0):

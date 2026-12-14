@@ -105,6 +105,7 @@ items = sa.Table(
     sa.Column("outcome", sa.String),
     sa.Column("finished_at", UTCDateTime),
     sa.Column("started_at", UTCDateTime, nullable=False),
+    _count("awaiting_first_session", sa.Boolean),
     *_time_columns("working", "waiting_on_person"),
     *_price_columns(),
     sa.Column("first_estimate", sa.JSON(none_as_null=True)),

@@ -13,7 +13,7 @@ from cowork.factory.work_item_contracts import WorkItem
 #: it relies on any other factory route. cowork's
 #: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
 #: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 86
+FACTORY_API_VERSION = 88
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -54,9 +54,9 @@ INBOX_CHANGE_KINDS = frozenset({
     "limit.resume_needed", "failed", "interrupted", "pr.state", "ask.answered",
 })
 
-#: The work item fields only the user changes: a ``work_item.changed`` event
-#: that names one of them is the user's last action on the item.
-INBOX_USER_FIELDS = ("title", "priority", "due", "work_kind", "repositories", "state", "mode")
+#: Fields whose changes update an Inbox entry. The pending reason also advances the
+#: generation used to distinguish a new Close prompt from one another window resolved.
+INBOX_USER_FIELDS = ("title", "priority", "due", "work_kind", "repositories", "state", "mode", "pending_close")
 
 
 class SnapshotWorkItem(WorkItem):
