@@ -19,7 +19,9 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, m
 from cowork import app_secret
 from cowork.coding.control_errors import EngineRecordsDeleted
 from cowork.coding.workspace import WorkspaceError
-from cowork.factory.anton_launch import AntonTooOld, refuse_an_old_anton_opening
+from cowork.factory.anton_launch import (
+    AntonReopenReason, AntonTooOld, refuse_an_old_anton_opening, reopen_refused_anton_go,
+)
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory import branch_worktrees
 from cowork.factory.contract import ERROR_CODE_HEADER
@@ -182,7 +184,8 @@ _REACQUIRE_REFUSALS = {**_REFUSALS, 409: {"model": Held, "description": (
 
 #: Prepare also answers the go check's 409 ``anton_too_old`` (``cowork.factory.anton_launch.AntonTooOld``), before
 #: it makes anything, for an opening whose recorded go picked Anton when this sidecar's Anton can't run a Factory
-#: agent.
+#: agent. That refusal, and the 422 ``anton_git_source_unwritable`` and ``anton_port_name_not_supported``, reopen
+#: the opening's ask for a new pick (``cowork.factory.anton_launch.reopen_refused_anton_go``).
 _PREPARE_REFUSALS = {**_REFUSALS, 409: {"model": Held, "description": (
     "Another agent holds the branch's folder or the opening moved on. For an opening whose recorded go picked "
     'Anton, the body holds only "detail", anton_too_old, with the go check\'s X-Cowork-Anton headers.'
@@ -259,17 +262,30 @@ async def prepare(body: PrepareRequest, db_uri: RegistrationStore) -> PreparedFo
             expected_holder_session_id=body.expected_holder_session_id,
         ))
     except AntonTooOld as refusal:
+        await _reopen_refused_anton_go(body=body, owner=owner, db_uri=db_uri, reason="anton_too_old")
         return JSONResponse(status_code=refusal.status_code, content={"detail": refusal.detail}, headers=refusal.headers())
     except WorkItemNotFound:
         return _missing("work_item_not_found")
     except SessionNotFound:
         return _missing("session_not_found")
     except WorktreeRefused as error:
+        if error.code == "anton_git_source_unwritable" or error.code == "anton_port_name_not_supported":
+            await _reopen_refused_anton_go(body=body, owner=owner, db_uri=db_uri, reason=error.code)
         return _refusal(error)
     except (WorkspaceError, OSError) as error:
         return _refusal(WorktreeRefused("checkout_failed", str(error)))
     except branch_worktrees.WorktreeHeld as error:
         return _held(error)
+
+
+async def _reopen_refused_anton_go(*, body: PrepareRequest, owner: str, db_uri: str, reason: AntonReopenReason) -> None:
+    """Reopen the ask of the opening the prepare names, when its unused go picked Anton
+    (``reopen_refused_anton_go``)."""
+    if body.ask_id is not None:
+        await off_the_shared_threads(partial(
+            reopen_refused_anton_go, db_uri=db_uri, owner=owner, ask_id=body.ask_id, opened_seq=body.opened_seq,
+            reason=reason,
+        ))
 
 
 @router.post("/worktrees/restore", response_model=PreparedFolders, responses=_REFUSALS)

@@ -364,10 +364,11 @@ SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/k
 
 #: A file in one of an agent's working folders, read as ``/projects/{name}/files-raw/{path}`` reads a Project file,
 #: for the agent tab, which shows an image an Anton agent saved in its checkout. The ``path`` query parameter is the
-#: file's absolute path. It takes the window proof, and answers the file when the path, with its links resolved and
-#: no ``..`` part, lies in a folder the signed-in account's session was given that Cowork hasn't removed: the
-#: session's own folders and each branch folder it leased, after the agent ends or another agent takes the branch
-#: folder too. Any other path gets 404 ``WORKTREE_FILE_NOT_FOUND``. Mirrored in cowork's src/shared/factory-contract.ts.
+#: file's absolute path. It takes the window proof, and answers the file when the path, with no ``..`` part, lies
+#: below a folder the signed-in account's session was given that Cowork hasn't removed, both as spelled (against the
+#: folder as recorded or with its links resolved) and with its own links resolved: the session's own folders and each
+#: branch folder it leased, after the agent ends or another agent takes the branch folder too. Any other path gets
+#: 404 ``WORKTREE_FILE_NOT_FOUND``. Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_WORKTREE_FILE_PATH = "/api/v1/factory/sessions/{session_id}/worktree-file"
 #: The ``detail`` of ``SESSION_WORKTREE_FILE_PATH``'s 404. Mirrored in cowork's src/shared/factory-contract.ts.
 WORKTREE_FILE_NOT_FOUND = "worktree_file_not_found"

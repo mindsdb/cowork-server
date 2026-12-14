@@ -30,7 +30,7 @@ from cowork.factory.branch_worktrees import (
 from cowork.factory.contract import GoCheckAnswer, GoCheckRequest, GoRefusal
 from cowork.factory.engine_branch_use import branch_workspace_use, engine_branch_busy
 from cowork.factory.environment import factory_owner_user_id
-from cowork.factory.go_records import GoPick
+from cowork.factory.go_records import GO_DECISION, GoPick
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launches import ApprovedLaunch, GoRefused, approved_launch, fail_launch, use_go_in_transaction
 from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
@@ -43,8 +43,8 @@ from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem
 from cowork.factory.work_items import get_work_item_in_transaction, restore_failed_handoff
 from cowork.factory.worktree_ports import AntonPortNameUnsupported, session_ports, validate_anton_ports
 from cowork.factory.worktrees import (
-    ReaderMoved, WorktreeRefused, engine_workspaces, git_deadline, reader_left_revision, release_worktrees,
-    session_worktree_lock,
+    ReaderMoved, WorktreeRefused, checkout_gone, engine_workspaces, git_deadline, reader_left_revision,
+    release_worktrees, session_worktree_lock,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.conversation import Conversation
@@ -68,6 +68,11 @@ ANTON_PROBLEM_HEADER = "X-Cowork-Anton-Problem"
 #: ``ANTON_REQUIRED_VERSION``, or a version at or above it that lacks the worktree support. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 AntonProblem = Literal["not_installed", "too_old", "missing_support"]
+#: The refusals of an Anton go that the same go meets again until the person updates Anton or changes the Project. The
+#: worktree prepare and the go check that refuse one reopen the go's ask with it as the ask's ``launch_failure_reason``
+#: (``reopen_refused_anton_go``), so the person can start the agent on another harness. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+AntonReopenReason = Literal["anton_too_old", "anton_git_source_unwritable", "anton_port_name_not_supported"]
 #: The ``detail`` of the go check's 503 once an Anton go committed and a later step failed with an error that isn't
 #: a refusal, so the sidecar can't say whether the first turn started. Retry reads the same opening. Mirrored in
 #: cowork's src/shared/factory-contract.ts.
@@ -78,6 +83,7 @@ _ANTON_GO_REFUSALS: dict[str, GoRefusal] = {"work_item_not_found": "go_work_item
 #: What a send to a Factory Anton agent answers once its checkout can't take another turn.
 CHECKOUT_MOVED = "This agent's checkout moved off its revision. End the agent and start a new one."
 BRANCH_LOST = "This agent no longer holds its branch. End the agent and start a new one."
+CHECKOUT_GONE = "This agent's checkout is gone. End the agent and start a new one."
 
 
 class AntonPortRefused(GoRefused):
@@ -146,6 +152,24 @@ def refuse_an_old_anton_opening(*, db_uri: str, owner: str, ask_id: str, opened_
         installed_anton_version()
 
 
+def reopen_refused_anton_go(*, db_uri: str, owner: str | None, ask_id: str, opened_seq: int | None,
+                            reason: AntonReopenReason) -> None:
+    """Give an unused Anton go that this sidecar refused with ``reason`` a fresh card, so the person's next click can
+    pick another harness, as ``launches.reopen_changed_permission`` does for a changed permission mode. The same go
+    would meet the same refusal until the person updates Anton or changes the Project. A go of another opening than
+    ``opened_seq`` names, a go that was used, and a go whose work item is gone or closed stay as they are."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if (row is None or row.user_id != owner or (opened_seq is not None and row.opened_seq != opened_seq)
+                or row.state != "answered" or row.decision != GO_DECISION or row.go_pick is None
+                or GoPick.model_validate(row.go_pick).harness != "anton"
+                or row.go_used_at is not None or row.launch_session_id is not None
+                or go_item_closed(session=db, row=row)):
+            return
+        reopen_launch_ask(session=db, row=row, reason=reason)
+    notifier_for(db_uri=db_uri).publish()
+
+
 @dataclass(frozen=True)
 class AntonTurnWorkspace:
     folders: tuple[Path, ...]
@@ -161,29 +185,29 @@ class AntonWorkspaceUnavailable(ValueError):
     """This Factory chat cannot use its former checkout or revert to the Project."""
 
 
-#: What a Factory Anton turn writes to a Project's ``.anton/.gitignore``: Git then ignores the whole folder, which
-#: Anton fills with its memory, artifacts and scratchpad environments, so the Project's ``git status`` stays clean.
+#: What a Factory Anton turn writes to the ``.anton/.gitignore`` of the Project and of each of the agent's working
+#: folders: Git then ignores the whole folder, which Anton fills with its memory, artifacts, output and scratchpad
+#: environments, so ``git status`` stays clean and the agent's ``git add -A`` commits none of it.
 ANTON_FOLDER_IGNORE = "*\n"
 
 
-def ignore_anton_folder(*, project: Path) -> None:
-    """Write ``<project>/.anton/.gitignore`` holding ``*`` when no such file exists. An existing file stays as it is,
-    and the repository's ``.git/info/exclude`` is never touched. A folder that can't be written only logs, so the
-    turn still runs.
+def ignore_anton_folder(*, root: Path) -> None:
+    """Write ``<root>/.anton/.gitignore`` holding ``*`` when no such file exists, where ``root`` is the Project or one
+    of the agent's working folders. An existing file stays as it is, and the repository's ``.git/info/exclude`` is
+    never touched. A folder that can't be written only logs, so the turn still runs.
 
     The folder is made and opened without following a link (``opened_subdir_nofollow``, as the harness makes its
     own ``.anton`` folders under the code sandbox), and the file is created only where nothing stands. Git reads no
-    ignore file through a linked folder, so a write through one would only land outside the Project."""
+    ignore file through a linked folder, so a write through one would only land outside ``root``."""
     try:
-        with opened_subdir_nofollow(project, ".anton", create=True) as folder:
+        with opened_subdir_nofollow(root, ".anton", create=True) as folder:
             descriptor = dir_open(folder, ".gitignore", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
             with os.fdopen(descriptor, "wb") as ignore:
                 ignore.write(ANTON_FOLDER_IGNORE.encode())
     except FileExistsError:
         return
     except OSError:
-        logger.warning("Factory couldn't write the Project's .anton/.gitignore", extra={"project_path": str(project)},
-                       exc_info=True)
+        logger.warning("Factory couldn't write .anton/.gitignore", extra={"folder_path": str(root)}, exc_info=True)
 
 
 def _workspace(*, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
@@ -200,7 +224,8 @@ def _workspace(*, session: Session, owner: str, session_id: str, item: WorkItem,
 
 def requires_anton_turn(*, session: Session, conversation_id: str, project_id: str | None) -> bool:
     """Recognize Factory-owned chats, and refuse a send before routing or saving its turn to an agent that has
-    closed, to a writer that no longer holds its branch, and to a reader whose checkout moved off its revision."""
+    closed, to a writer that no longer holds its branch, to a reader whose checkout moved off its revision, and to an
+    agent whose checkout is gone from disk."""
     row = session.get(FactorySessionRow, conversation_id)
     if row is None:
         return False
@@ -218,6 +243,8 @@ def requires_anton_turn(*, session: Session, conversation_id: str, project_id: s
             raise AntonWorkspaceUnavailable(BRANCH_LOST)
     elif reader_left_revision(session=session, owner=row.user_id, session_id=conversation_id):
         raise AntonWorkspaceUnavailable(CHECKOUT_MOVED)
+    if checkout_gone(session=session, owner=row.user_id, session_id=conversation_id):
+        raise AntonWorkspaceUnavailable(CHECKOUT_GONE)
     return True
 
 

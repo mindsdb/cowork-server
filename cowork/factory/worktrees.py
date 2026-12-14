@@ -860,7 +860,7 @@ def _at_revision(*, row: FactoryWorktree, path: Path) -> bool:
 
 def reader_left_revision(*, session: Session, owner: str, session_id: str) -> bool:
     """Whether one of a reader's detached checkouts now holds another revision or a branch. A checkout Git can't
-    read here, such as a removed folder, is left to the turn's own check."""
+    read here is left to ``checkout_gone`` when its folder is gone, and to the turn's own check otherwise."""
     for row in _session_rows(session, owner_user_id=owner, session_id=session_id):
         if row.kind != "worktree" or row.removed_at is not None or row.resource_id is None:
             continue
@@ -871,6 +871,17 @@ def reader_left_revision(*, session: Session, owner: str, session_id: str) -> bo
         except (WorktreeRefused, WorkspaceError, OSError):
             continue
     return False
+
+
+def checkout_gone(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether a folder Cowork made for the session's agent is no longer a folder on disk, as when the person deleted
+    it: a branch folder the agent leases, or else one of its own folders, the ones ``engine_workspaces`` hands its
+    turn. The Project's own folders are the person's, and the turn's own check reads them."""
+    from cowork.factory.branch_worktrees import branch_leases
+
+    rows = ([entry.folder for entry in branch_leases(session=session, session_id=session_id)]
+            or _session_rows(session, owner_user_id=owner, session_id=session_id))
+    return any(row.kind != "project_folder" and row.removed_at is None and not Path(row.path).is_dir() for row in rows)
 
 
 def engine_workspaces(

@@ -1,6 +1,7 @@
 """The agent tab reads a file in an agent's working folders, and nothing else, for the signed-in account."""
 
 import json
+import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +21,9 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryWorktree
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
-from cowork.factory.worktree_file_routes import SessionWorkingFolders
+from cowork.factory.worktree_file_routes import (
+    SessionWorkingFolders, WorktreeFile, WorktreeFileNotFound, session_worktree_file,
+)
 from cowork.factory.write_path import write_transaction
 from cowork.harnesses.anton_harness.agent_files import AgentFiles
 from cowork.harnesses.anton_harness.stream_formatter import TurnContext, format_responses_stream, generated_images
@@ -156,6 +159,64 @@ def test_a_file_outside_the_sessions_folders_is_refused(api, factory_home, facto
         f"{folder}/sub/../chart.png", "chart.png", removed / "chart.png", folder / "missing.png", folder / "sub",
     ):
         assert _refused(_read(api, session_id, path)), path
+
+
+def test_a_path_outside_every_folder_is_refused_before_anything_on_disk_is_asked_about_it(
+    factory_home, factory_work_item_project, item_id, tmp_path, monkeypatch,
+):
+    """The route and the stream formatter both ask ``session_worktree_file``, which reads the path's spelling against
+    the session's folders before any call on disk names it."""
+    session_id = _agent(factory_home, project_id=factory_work_item_project, item_id=item_id)
+    folder, _ = _folder(factory_home, tmp_path, session_id=session_id, item_id=item_id)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.png").write_bytes(PNG)
+    (folder / "escape.png").symlink_to(outside / "secret.png")
+    asked: list[str] = []
+    for name in ("stat", "lstat"):
+        original = getattr(os, name)
+
+        def recording(path, *args, original=original, **kwargs):
+            if isinstance(path, (str, os.PathLike)):
+                asked.append(os.fspath(path))
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, recording)
+
+    def read(path: Path):
+        return session_worktree_file(db_uri=factory_home.db_uri, owner=OWNER, session_id=session_id, path=str(path))
+
+    for path in (outside / "secret.png", outside / "missing.png", Path(f"{folder}-sibling") / "chart.png"):
+        with pytest.raises(WorktreeFileNotFound):
+            read(path)
+        assert not [seen for seen in asked if seen.startswith((str(outside), f"{folder}-sibling"))], path
+    # A link inside the folder is resolved, and refused where it leads out of every folder.
+    with pytest.raises(WorktreeFileNotFound):
+        read(folder / "escape.png")
+    assert read(folder / "chart.png") == WorktreeFile(target=folder / "chart.png", folder=folder)
+
+
+def test_a_folder_is_served_by_its_recorded_and_its_resolved_spelling(
+    api, factory_home, factory_work_item_project, item_id, tmp_path,
+):
+    """A folder recorded through a linked parent, as ``/var`` is on macOS, serves a path spelled as recorded or with
+    the links resolved, as the stream formatter names it. A spelling through a link that neither one holds is refused,
+    since the spelling is checked before anything on disk is asked about the path."""
+    resolved_parent = tmp_path / "private"
+    resolved_parent.mkdir()
+    linked_parent = tmp_path / "var"
+    linked_parent.symlink_to(resolved_parent, target_is_directory=True)
+    through_link = _agent(factory_home, project_id=factory_work_item_project, item_id=item_id)
+    resolved = _agent(factory_home, project_id=factory_work_item_project, item_id=item_id)
+    _folder(factory_home, linked_parent, session_id=through_link, item_id=item_id)
+    _folder(factory_home, resolved_parent, session_id=resolved, item_id=item_id)
+
+    for session_id, parents in ((through_link, (linked_parent, resolved_parent)), (resolved, (resolved_parent,))):
+        for parent in parents:
+            response = _read(api, session_id, parent / session_id / "chart.png")
+            assert response.status_code == 200, (parent, response.text)
+            assert response.content == PNG
+    assert _refused(_read(api, resolved, linked_parent / resolved / "chart.png"))
 
 
 def test_an_ended_agents_folder_is_served_until_it_is_removed_and_another_accounts_agent_is_refused(

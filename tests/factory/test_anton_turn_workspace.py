@@ -99,7 +99,8 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_and_ports(
             (project, folders), (project, ()),
         ]
         assert saved.model_dump() == before
-        assert all(not (folder / ".anton").exists() for folder in folders)
+        # Anton's own state stays in the Project: a checkout's .anton holds only the ignore file the turn writes.
+        assert all([path.name for path in (folder / ".anton").iterdir()] == [".gitignore"] for folder in folders)
     finally:
         for turn in built:
             # The temporary Factory home owns the scratch folders for both turns.

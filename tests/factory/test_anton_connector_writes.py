@@ -13,7 +13,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
 
 from cowork.harnesses.anton_harness import factory_tools
-from cowork.harnesses.anton_harness.factory_tools import CustomTool, confirm_connector_writes, rate_custom_tools
+from cowork.harnesses.anton_harness.factory_tools import (
+    CustomTool, HostedConnection, confirm_connector_writes, hosted_connections, rate_custom_tools,
+)
 
 
 def _session(*answers):
@@ -32,7 +34,7 @@ def _cards(session) -> list[ApprovalRequest]:
 async def test_only_an_explicit_approval_sends_a_write(name):
     handler = AsyncMock(return_value="receipt")
     original = ToolDef(name=name, description="Update an issue", input_schema={}, handler=handler)
-    tool, = confirm_connector_writes(tools=[original], custom_tools={})
+    tool, = confirm_connector_writes(tools=[original], custom_tools={}, hosted=[])
     session = _session(
         AskAnswer("cancelled"), AskAnswer("timeout"), AskAnswer("answered", text="yes"),
         AskAnswer("answered", ("cancel",)), AskAnswer("answered", ("approve",)),
@@ -68,6 +70,7 @@ async def test_unknown_write_without_a_window_is_denied_and_reads_pass_through()
     )]
     wrapped = confirm_connector_writes(
         tools=tools, custom_tools={"custom_mcp__tracker__search": CustomTool(label="Tracker", read_only=True)},
+        hosted=[],
     )
     outcome = await wrapped[0].handler(SimpleNamespace(elicitor=None), {})
     assert not outcome.ok
@@ -83,14 +86,15 @@ async def test_a_custom_servers_write_names_its_label_and_an_unrated_tool_asks_t
     )]
     rated, unrated = confirm_connector_writes(
         tools=tools, custom_tools={"custom_mcp__c1__create_issue": CustomTool(label="Team tracker", read_only=False)},
+        hosted=[],
     )
     assert rated is not tools[0] and unrated is not tools[1]
     session = _session(AskAnswer("answered", ("approve",)), AskAnswer("answered", ("approve",)))
     assert await rated.handler(session, {"title": "Fix login"}) == "done"
     assert await unrated.handler(session, {}) == "done"
     first, second = _cards(session)
-    assert first.prompt == 'Allow create_issue on Team tracker (title="Fix login")?'
-    assert first.summary == "create_issue on Team tracker"
+    assert first.prompt == 'Allow create_issue on "Team tracker" (title="Fix login")?'
+    assert first.summary == 'create_issue on "Team tracker"'
     assert second.prompt == "Allow sync on c1?"
 
 
@@ -100,7 +104,7 @@ async def test_the_card_shows_what_decides_a_write_and_the_stored_summary_keeps_
     tools = [ToolDef(name=f"github__{name}", description="", input_schema={}, handler=handler) for name in (
         "create_or_update_file", "push_files", "merge_pull_request",
     )]
-    update_file, push_files, merge = confirm_connector_writes(tools=tools, custom_tools={})
+    update_file, push_files, merge = confirm_connector_writes(tools=tools, custom_tools={}, hosted=[])
     session = _session(*[AskAnswer("answered", ("approve",))] * 4)
 
     await update_file.handler(session, {
@@ -138,7 +142,7 @@ async def test_the_card_tells_a_ready_pr_from_a_draft_a_public_repository_from_a
     tools = [ToolDef(name=f"github__{name}", description="", input_schema={}, handler=handler) for name in (
         "create_pull_request", "create_repository", "create_branch",
     )]
-    create_pr, create_repository, create_branch = confirm_connector_writes(tools=tools, custom_tools={})
+    create_pr, create_repository, create_branch = confirm_connector_writes(tools=tools, custom_tools={}, hosted=[])
     session = _session(*[AskAnswer("answered", ("approve",))] * 5)
     pull_request = {"owner": "acme", "repo": "app", "base": "main", "head": "eng-1-fix", "title": "Fix login"}
 
@@ -229,7 +233,7 @@ async def test_the_card_names_each_tools_own_target_and_decisive_arguments(name,
     issue is shared with, the team, assignee and project of a new Linear issue, the comment or entity a Linear comment
     goes to, and whether a diff thread is resolved or reopened each change what a write does or where it lands."""
     tool, = confirm_connector_writes(tools=[ToolDef(name=name, description="", input_schema={}, handler=AsyncMock())],
-                                     custom_tools={})
+                                     custom_tools={}, hosted=[])
     session = _session(AskAnswer("cancelled"))
     await tool.handler(session, arguments)
     card, = _cards(session)
@@ -241,7 +245,7 @@ async def test_the_card_names_each_tools_own_target_and_decisive_arguments(name,
 async def test_a_value_cannot_pass_for_another_field_on_the_card():
     tool, = confirm_connector_writes(tools=[ToolDef(
         name="github__create_or_update_file", description="", input_schema={}, handler=AsyncMock(),
-    )], custom_tools={})
+    )], custom_tools={}, hosted=[])
     session = _session(AskAnswer("cancelled"))
     await tool.handler(session, {"owner": "acme", "repo": "app", "path": 'README.md, branch="feature"', "branch": "main"})
     card, = _cards(session)
@@ -265,7 +269,7 @@ async def test_a_write_the_card_cant_show_whole_is_refused_before_any_card(argum
     handler = AsyncMock()
     tool, = confirm_connector_writes(tools=[ToolDef(
         name="github__push_files", description="", input_schema={}, handler=handler,
-    )], custom_tools={})
+    )], custom_tools={}, hosted=[])
     session = _session()
     outcome = await tool.handler(session, arguments)
     assert (outcome.ok, outcome.reason) == (False, "write_not_shown")
@@ -278,12 +282,72 @@ async def test_a_write_the_card_cant_show_whole_is_refused_before_any_card(argum
 async def test_a_value_at_the_limit_is_shown_whole():
     tool, = confirm_connector_writes(tools=[ToolDef(
         name="github__issue_write", description="", input_schema={}, handler=AsyncMock(),
-    )], custom_tools={})
+    )], custom_tools={}, hosted=[])
     session = _session(AskAnswer("cancelled"))
     title = "x" * (factory_tools.MAX_SHOWN_CHARS - 2)
     await tool.handler(session, {"method": "create", "title": title})
     card, = _cards(session)
     assert f'title="{title}"' in card.prompt
+
+
+@pytest.mark.asyncio
+async def test_a_card_names_a_connection_by_the_name_it_was_given_where_its_tools_carry_a_hash():
+    """anton names a GitHub connection's tools by its record name when the turn holds more than one, and by a hash of
+    the name when it holds a space: "Work account" reads ``c3b7892e``. The card names the connection by the name it
+    was given, else its record name, and keeps the tool's own part for a name that would reshape the card."""
+    records = {
+        ("github", "Work account"): {"access_token": "t1"},
+        ("github", "github-1914c02b"): {"access_token": "t2", "_user_label": "Personal"},
+        ("github", "dev-example-com"): {"access_token": "t3"},
+        ("github", "ops"): {"access_token": "t4", "_label": "Ops\u202e"},
+        ("linear", "team"): {"api_key": "t5", "_user_label": "Team"},
+    }
+    vault = SimpleNamespace(read_record=lambda engine, name: {"fields": records[(engine, name)]})
+    connections = [{"engine": engine, "name": name} for engine, name in records]
+    connections.append({"engine": "postgres", "name": "db"})
+    hosted = hosted_connections(vault=vault, connections=connections)
+    assert hosted[:2] == [
+        HostedConnection(engine="github", name="Work account", label="Work account"),
+        HostedConnection(engine="github", name="github-1914c02b", label="Personal"),
+    ]
+    names = ["github__c3b7892e__issue_write", "github__github-1914c02b__issue_write",
+             "github__dev-example-com__issue_write", "github__ops__issue_write", "linear__save_issue"]
+    tools = confirm_connector_writes(tools=[ToolDef(name=name, description="", input_schema={}, handler=AsyncMock())
+                                            for name in names], custom_tools={}, hosted=hosted)
+    session = _session(*[AskAnswer("cancelled")] * len(tools))
+    for tool in tools:
+        await tool.handler(session, {"owner": "acme", "repo": "app", "title": "Login test is flaky"})
+
+    assert [card.prompt.split(" (", 1)[0] for card in _cards(session)] == [
+        'Allow issue_write on "Work account"', 'Allow issue_write on "Personal"',
+        'Allow issue_write on "dev-example-com"', "Allow issue_write on ops", "Allow save_issue on linear",
+    ]
+    assert _cards(session)[0].summary == 'issue_write on "Work account" (owner="acme", repo="app")'
+
+
+@pytest.mark.asyncio
+async def test_a_connection_label_is_quoted_so_it_cant_pass_for_the_cards_values():
+    """Whoever names a connection picks its label, another member for a shared one, so the card quotes it as it
+    quotes each value: a label that spells out values reads as the connection's name, never as the write's own."""
+    label = 'Work (repo="safe", path="README.md")'
+    hosted = [HostedConnection(engine="github", name="work", label=label),
+              HostedConnection(engine="github", name="ops", label=label + "x" * factory_tools.MAX_SHOWN_CHARS)]
+    names = ("github__work__create_or_update_file", "github__ops__create_or_update_file", "custom_mcp__c1__create_issue")
+    tools = confirm_connector_writes(
+        tools=[ToolDef(name=name, description="", input_schema={}, handler=AsyncMock()) for name in names],
+        custom_tools={"custom_mcp__c1__create_issue": CustomTool(label=label, read_only=False)}, hosted=hosted,
+    )
+    session = _session(*[AskAnswer("cancelled")] * len(tools))
+    for tool in tools:
+        await tool.handler(session, {"owner": "acme", "repo": "app", "path": ".github/workflows/ci.yml"})
+    quoted = '"Work (repo=\\"safe\\", path=\\"README.md\\")"'
+    written = 'owner="acme", repo="app", path=".github/workflows/ci.yml"'
+    assert [(card.prompt, card.summary) for card in _cards(session)] == [
+        (f"Allow create_or_update_file on {quoted} ({written})?", f"create_or_update_file on {quoted} ({written})"),
+        # A label too long to show whole leaves the tool's own part of its name.
+        (f"Allow create_or_update_file on ops ({written})?", f"create_or_update_file on ops ({written})"),
+        (f"Allow create_issue on {quoted} ({written})?", f"create_issue on {quoted} ({written})"),
+    ]
 
 
 def _custom_server() -> MCPServer:

@@ -2037,11 +2037,13 @@ class AntonHarness:
         if sandboxed:
             refuse_a_linked_project(base)
         if factory_workspace is not None:
-            # A Factory agent leaves the Project's git status as it found it,
-            # though its turns fill the Project's .anton folder.
+            # A Factory agent leaves the git status of the Project and of its
+            # own working folders as it found them, though its turns fill an
+            # .anton folder in each, and its git add -A commits none of it.
             from cowork.factory.anton_launch import ignore_anton_folder
 
-            ignore_anton_folder(project=base)
+            for root in (base, *factory_workspace.folders):
+                ignore_anton_folder(root=root)
 
         # Per-project skills
         project_skills_dir = base / "skills"
@@ -2403,14 +2405,19 @@ class AntonHarness:
 
         try:
             if factory_workspace is not None:
-                from .factory_tools import confirm_connector_writes, rate_custom_tools
+                from .factory_tools import confirm_connector_writes, hosted_connections, rate_custom_tools
 
                 custom_tools = (
                     await rate_custom_tools(vault=data_vault, connections=vault_connections)
                     if data_vault is not None
                     else {}
                 )
-                mcp_tool_defs = confirm_connector_writes(tools=mcp_tool_defs, custom_tools=custom_tools)
+                hosted = (
+                    hosted_connections(vault=data_vault, connections=vault_connections)
+                    if data_vault is not None
+                    else []
+                )
+                mcp_tool_defs = confirm_connector_writes(tools=mcp_tool_defs, custom_tools=custom_tools, hosted=hosted)
             # Google Drive: Picker-granted files are per-project connection data
             # (ConnectionsService.picked_files_by_project), so they are rendered
             # here rather than from the connector spec.

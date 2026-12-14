@@ -1,6 +1,7 @@
 """An Anton go binds a real conversation and its prepared checkout before the first send."""
 
 import asyncio
+import shutil
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -573,7 +574,8 @@ async def test_confined_writers_require_git_storage_in_the_project(
     api, body, starts, factory_home, repository, tmp_path, monkeypatch, kind, roles,
 ):
     """Every agent that writes code commits in the source clone's Git storage, so a confined one refuses at
-    prepare and at the go while that storage sits outside the Project."""
+    prepare and at the go while that storage sits outside the Project. Each refusal reopens the go's card, whose
+    next click starts the agent once the Project holds that storage."""
     from cowork.factory import branch_worktrees
 
     db_uri = factory_home.db_uri
@@ -602,11 +604,22 @@ async def test_confined_writers_require_git_storage_in_the_project(
             agent = str(uuid4())
             card = _only_card(factory_home)
             assert card.proposal.flow_agent == role
-            if role != "review":
-                approved = await _branch_start(client, card, pick=starts)
-            else:
-                approved = await _answer(client, card, "start", pick=starts)
-            assert approved.status_code == 200, approved.text
+
+            async def approve(card):
+                if role != "review":
+                    approved = await _branch_start(client, card, pick=starts)
+                else:
+                    approved = await _answer(client, card, "start", pick=starts)
+                assert approved.status_code == 200, approved.text
+
+            def reopened(card):
+                again = _only_card(factory_home)
+                assert (again.ask_id, again.launch_failure_reason, again.proposal.harness) == (
+                    card.ask_id, "anton_git_source_unwritable", "anton")
+                assert again.opened_seq > card.opened_seq
+                return again
+
+            await approve(card)
             set_project(separate)
             refused = await prepare(client, card, agent, holder)
             assert refused.status_code == 422, refused.text
@@ -615,16 +628,29 @@ async def test_confined_writers_require_git_storage_in_the_project(
                 assert not session_ports(session=db, session_id=agent)
                 if holder:
                     assert session_ports(session=db, session_id=holder)
+            card = reopened(card)
+            await approve(card)
             set_project(original)
             prepared = await prepare(client, card, agent, holder)
             assert prepared.status_code == 200, prepared.text
             go = _go({"proposal_ask_id": card.ask_id}, agent)
             set_project(separate)
-            refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+            refused = await client.post(GO_CHECK_PATH, headers=DESKTOP,
+                                        json={**go, "expected_opened_seq": card.opened_seq})
             assert (refused.status_code, refused.json()["detail"]) == (409, "anton_git_source_unwritable")
             with read_transaction(db_uri=db_uri) as db:
                 assert db.get(Conversation, UUID(agent)) is None
+            # Desktop releases the refused session's folders, which leaves them with no holder, so the reopened
+            # card's next go takes them.
+            assert (await client.post("/api/v1/factory/worktrees/release", headers=WINDOW,
+                                      json={"session_id": agent})).status_code == 200
+            card = reopened(card)
+            await approve(card)
             set_project(original)
+            agent = str(uuid4())
+            prepared = await prepare(client, card, agent)
+            assert prepared.status_code == 200, prepared.text
+            go = _go({"proposal_ask_id": card.ask_id}, agent)
             launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
             assert launched.status_code == 200, launched.text
             assert len(sent) == roles.index(role) + 1
@@ -679,6 +705,55 @@ async def test_start_work_keeps_its_detached_revision_after_build_creates_the_br
             ):
                 pytest.fail("Reader resumed at a different revision")
             assert await _refused_send(db_uri=factory_home.db_uri, conversation_id=reader) == anton_launch.CHECKOUT_MOVED
+
+
+@pytest.mark.parametrize("role", ["start_work", "build"])
+async def test_a_send_to_an_agent_whose_checkout_is_gone_is_refused_before_it_is_saved(
+    api, body, starts, factory_home, repository, monkeypatch, role,
+):
+    """The person deleted the agent's checkout on disk. The send route answers 409 with the sentence the tab shows,
+    and saves nothing, as it does for the agent's other refusals."""
+    from cowork.db import session as db_session
+
+    async def send(*, turn, ui_locale):
+        pass
+
+    db_uri = factory_home.db_uri
+    # The send route reads and saves the chat in the app's store, which on the desktop holds the Factory too.
+    monkeypatch.setattr(db_session.settings.database, "uri", db_uri)
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    agent = str(uuid4())
+    async with api as client:
+        if role == "start_work":
+            receipt = await _opening(client, {**body, "work_kind": "feature"}, starts)
+            checkout = (await _prepare(client=client, receipt=receipt, session_id=agent))[0]
+            go = _go(receipt, agent)
+        else:
+            item, _ = await _start_item(client, body, "feature")
+            await _gate(client, item)
+            card = _only_card(factory_home)
+            assert (await _branch_start(client, card, pick=starts)).status_code == 200
+            prepared = await prepare(client, card, agent)
+            assert prepared.status_code == 200, prepared.text
+            checkout = Path(prepared.json()["worktrees"][0]["path"])
+            go = _go({"proposal_ask_id": card.ask_id}, agent)
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert launched.status_code == 200, launched.text
+        _set_state(factory_home, agent, "idle")
+        shutil.rmtree(checkout)
+        monkeypatch.setattr(anton_events, "registered_anton_store", lambda: db_uri)
+
+        sent = await asyncio.wait_for(client.post("/api/v1/responses/", headers=WINDOW, json={
+            "conversation": agent, "input": "Next step", "harness": "anton", "stream": True,
+        }), 60)
+
+        assert (sent.status_code, sent.json().get("detail")) == (409, anton_launch.CHECKOUT_GONE), sent.text
+        with read_transaction(db_uri=db_uri) as db:
+            assert db.exec(select(Message.id).where(Message.conversation_id == UUID(agent))).all() == []
+        with pytest.raises(AntonWorkspaceUnavailable, match=anton_launch.CHECKOUT_GONE), anton_turn_workspace(
+            db_uri=db_uri, conversation_id=agent, project_id=body["project_id"],
+        ):
+            pytest.fail("A turn started without its checkout")
 
 
 async def test_each_turn_carries_the_standards_its_agents_role_takes(
@@ -777,6 +852,8 @@ async def test_writer_rechecks_without_blocking_other_writes_and_delete_releases
 async def test_anton_refuses_an_undeliverable_port_before_claiming_the_checkout(
     api, body, starts, factory_home, repository, port,
 ):
+    """Prepare refuses the port name before it claims the checkout. The same go would meet that refusal again, so
+    its card reopens for a new pick."""
     agent = str(uuid4())
     async with api as client:
         item, _ = await _start_item(client, body, "feature")
@@ -790,6 +867,42 @@ async def test_anton_refuses_an_undeliverable_port_before_claiming_the_checkout(
         assert refused.json() == {"error": "anton_port_name_not_supported", "git": port}
         with read_transaction(db_uri=factory_home.db_uri) as db:
             assert not session_ports(session=db, session_id=agent)
+        reopened = _only_card(factory_home)
+        assert (reopened.ask_id, reopened.state, reopened.launch_failure_reason, reopened.proposal.harness) == (
+            card.ask_id, "open", "anton_port_name_not_supported", "anton")
+        assert reopened.opened_seq > card.opened_seq
+
+
+async def test_the_go_check_reopens_an_anton_go_whose_port_name_it_cant_deliver(
+    api, body, starts, factory_home, repository, monkeypatch,
+):
+    """The go check reads the session's ports again before it writes the go. A port name Anton can't pass to its
+    cells refuses the go there too, with the name in a header, and reopens its card for a new pick."""
+    from cowork.factory.worktree_ports import AntonPortNameUnsupported
+
+    def undeliverable(names):
+        raise AntonPortNameUnsupported("web-ui")
+
+    agent = str(uuid4())
+    async with api as client:
+        item, _ = await _start_item(client, body, "feature")
+        await _gate(client, item)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=starts)).status_code == 200
+        prepared = await prepare(client, card, agent)
+        assert prepared.status_code == 200, prepared.text
+        monkeypatch.setattr(anton_launch, "validate_anton_ports", undeliverable)
+        refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={
+            **_go({"proposal_ask_id": card.ask_id}, agent), "expected_opened_seq": card.opened_seq,
+        })
+        assert (refused.status_code, refused.json()["detail"]) == (409, "anton_port_name_not_supported"), refused.text
+        assert refused.headers["X-Cowork-Port-Name"] == "web-ui"
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert db.get(Conversation, UUID(agent)) is None
+        reopened = _only_card(factory_home)
+        assert (reopened.ask_id, reopened.state, reopened.launch_failure_reason, reopened.proposal.harness) == (
+            card.ask_id, "open", "anton_port_name_not_supported", "anton")
+        assert reopened.opened_seq > card.opened_seq
 
 
 async def test_restart_releases_abandoned_readers_independently(
@@ -956,6 +1069,62 @@ async def test_prepare_refuses_an_anton_opening_before_it_makes_anything(
         other = await _prepare_opening(client, receipt=claude_receipt, session_id=claude,
                                        opened_seq=_opened_seq(factory_home, claude_receipt["proposal_ask_id"]))
         assert other.status_code == 200, other.text
+
+
+@pytest.mark.parametrize("step", ["prepare", "go_check"])
+async def test_an_old_anton_reopens_the_unused_go_so_the_next_click_can_pick_claude_code(
+    api, body, starts, factory_home, monkeypatch, step,
+):
+    """Prepare and the go check refuse an Anton go the same way until the person updates Anton, so each refusal
+    reopens the go's ask with the go's Anton pick and the refusal as its reason. The reopened card's next click
+    starts the agent on Claude Code. A Claude Code opening, and another Anton opening, stay answered."""
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    session_id, claude = str(uuid4()), str(uuid4())
+
+    def unusable():
+        raise AntonTooOld(problem="too_old", installed="2.26.12.10.1rc4")
+
+    def state(ask_id):
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            return row.state, row.opened_seq, row.launch_failure_reason
+
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        ask_id = receipt["proposal_ask_id"]
+        other = await _opening(client, {**body, "request_id": str(uuid4())}, starts)
+        claude_receipt = await _opening(client, {**body, "request_id": str(uuid4())},
+                                        {**PICK, "harness": "claude_code"})
+        opened_seq = _opened_seq(factory_home, ask_id)
+        if step == "go_check":
+            await _prepare(client=client, receipt=receipt, session_id=session_id)
+        monkeypatch.setattr(anton_launch, "installed_anton_version", unusable)
+        if step == "prepare":
+            refused = await _prepare_opening(client, receipt=receipt, session_id=session_id, opened_seq=opened_seq)
+        else:
+            refused = await client.post(GO_CHECK_PATH, headers=DESKTOP,
+                                        json={**_go(receipt, session_id), "expected_opened_seq": opened_seq})
+        assert (refused.status_code, refused.json()["detail"]) == (409, "anton_too_old"), refused.text
+        reopened_state, reopened_seq, reason = state(ask_id)
+        assert (reopened_state, reason) == ("open", "anton_too_old")
+        assert reopened_seq > opened_seq
+        reopened = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+        assert (reopened["state"], reopened["opened_seq"], reopened["pick"]["harness"]) == (
+            "open", reopened_seq, "anton")
+        assert reopened["launch_failure_reason"] == "anton_too_old"
+        assert state(other["proposal_ask_id"])[0] == "answered"
+        claude_seq = _opened_seq(factory_home, claude_receipt["proposal_ask_id"])
+        claude_prepared = await _prepare_opening(client, receipt=claude_receipt, session_id=claude,
+                                                 opened_seq=claude_seq)
+        assert claude_prepared.status_code == 200, claude_prepared.text
+        assert state(claude_receipt["proposal_ask_id"])[0] == "answered"
+        clicked = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START, json={
+            "decision": "start", "opened_seq": reopened_seq, "pick": {**PICK, "harness": "claude_code"},
+            "memory_level": None,
+        })
+        assert clicked.status_code == 200, clicked.text
+        started = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=reopened_seq)
+        assert started.status_code == 200, started.text
 
 
 async def test_a_failure_after_the_go_commits_answers_that_the_start_is_unconfirmed(

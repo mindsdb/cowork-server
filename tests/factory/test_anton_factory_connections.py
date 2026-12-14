@@ -263,11 +263,12 @@ async def test_a_factory_turns_github_and_linear_writes_ask_and_no_token_reaches
         github_read = {"owner": "acme", "repo": "app"}
         for server, write, write_arguments, read, read_arguments, connection in (
             ("github", "github__classic__issue_write", github_write, "github__classic__list_issues", github_read,
-             "classic"),
-            ("github", "github__oauth__issue_write", github_write, "github__oauth__list_issues", github_read, "oauth"),
+             '"classic"'),
+            ("github", "github__oauth__issue_write", github_write, "github__oauth__list_issues", github_read,
+             '"oauth"'),
             ("linear", "linear__save_issue", {"title": "Fix login"}, "linear__list_issues", {}, "linear"),
             ("custom", "custom_mcp__c1__issue_write", github_write, "custom_mcp__c1__list_issues", github_read,
-             "GitHub by URL"),
+             '"GitHub by URL"'),
         ):
             servers.calls.clear()
             session = asking(DENY, APPROVE)
@@ -284,6 +285,33 @@ async def test_a_factory_turns_github_and_linear_writes_ask_and_no_token_reaches
             assert (await tools[read].handler(reading, read_arguments)).ok
             assert servers.calls == [(server, read.rsplit("__", 1)[-1])]
             reading.elicitor.begin.assert_not_awaited()
+    finally:
+        await close(built)
+
+
+@needs_paired_anton
+async def test_a_factory_turns_card_names_a_connection_by_the_name_it_was_given(
+    turn_vault, servers, factory_home, factory_work_item_project,
+):
+    """A connection saved with a space in its name, and one titled by its label, as the connect flow saves them. anton
+    names the first one's tools by a hash of its name; each card names the connection the person knows."""
+    work = persist_connection("github", "fine-grained-pat", "Work account", {"access_token": CLASSIC_PAT},
+                              vault=turn_vault.vault)
+    personal = persist_connection("github", "classic-pat", "", {"access_token": OAUTH_TOKEN}, user_label="Personal",
+                                  vault=turn_vault.vault)
+    built = await build_turn(factory_home=factory_home, project_id=factory_work_item_project, factory=True)
+    try:
+        tools = {tool.name: tool for tool in built.session.tools}
+        session = asking(DENY, DENY)
+        for connection in ("c3b7892e", personal):
+            await tools[f"github__{connection}__issue_write"].handler(
+                session, {"method": "create", "owner": "acme", "repo": "app", "title": "Fix login"},
+            )
+        assert work == "Work account" and servers.calls == []
+        assert [card.prompt for card in cards(session)] == [
+            'Allow issue_write on "Work account" (owner="acme", repo="app", method="create", title="Fix login")?',
+            'Allow issue_write on "Personal" (owner="acme", repo="app", method="create", title="Fix login")?',
+        ]
     finally:
         await close(built)
 

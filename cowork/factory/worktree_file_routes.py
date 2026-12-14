@@ -12,8 +12,9 @@ checkout, which that agent's sandbox keeps from it.
 """
 
 import mimetypes
+import os
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Annotated, NamedTuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -63,27 +64,45 @@ def _given_folders(*, session: Session, owner: str, session_id: str) -> list[Pat
     return [Path(path) for path in (*own, *leased)]
 
 
+def _spelling(path: str | Path) -> str:
+    """``path`` as the folder check compares it: normalized, with the platform's case rule."""
+    return os.path.normpath(os.path.normcase(path))
+
+
 def session_worktree_file(*, db_uri: str, owner: str, session_id: str, path: str) -> WorktreeFile:
     """The file at the absolute ``path`` when it lies, with its links resolved, in one of the working folders the
-    owner's session ``session_id`` was given (``_given_folders``). A path with a ``..`` part is refused before
-    anything resolves it. Raises ``WorktreeFileNotFound`` otherwise."""
-    requested = Path(path)
-    if not requested.is_absolute() or ".." in requested.parts:
+    owner's session ``session_id`` was given (``_given_folders``). Raises ``WorktreeFileNotFound`` otherwise.
+
+    The path's spelling is checked before anything on disk is asked about it: it has no ``..`` part, and once
+    normalized it lies below one of the folders as recorded or with the folder's links resolved, since ``/var`` and
+    ``/private/var`` name one folder on macOS. Only then is it resolved, and the file it names must lie in a folder
+    with that folder's links resolved."""
+    if ".." in PurePath(path).parts:
+        raise WorktreeFileNotFound
+    literal = _spelling(path)
+    if not os.path.isabs(literal):
         raise WorktreeFileNotFound
     with read_transaction(db_uri=db_uri) as db:
         folders = _given_folders(session=db, owner=owner, session_id=session_id)
-    try:
-        target = requested.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        raise WorktreeFileNotFound from None
-    if not target.is_file():
-        raise WorktreeFileNotFound
+    roots: list[Path] = []
+    prefixes: list[str] = []
     for folder in folders:
         # An ended agent's folder can be gone from disk before Cowork marks it removed; the others still serve.
         try:
             root = folder.resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             continue
+        roots.append(root)
+        prefixes += [os.path.join(_spelling(folder), ""), os.path.join(_spelling(root), "")]
+    if not literal.startswith(tuple(prefixes)):
+        raise WorktreeFileNotFound
+    try:
+        target = Path(literal).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise WorktreeFileNotFound from None
+    if not target.is_file():
+        raise WorktreeFileNotFound
+    for root in roots:
         if target.is_relative_to(root):
             return WorktreeFile(target=target, folder=root)
     raise WorktreeFileNotFound

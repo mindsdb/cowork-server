@@ -63,8 +63,8 @@ from cowork.factory.stop_commands import (
     StopRequest, WrapUpUnsupported, observe_stop, request_stops,
 )
 from cowork.factory.anton_launch import (
-    ANTON_START_UNCONFIRMED, AntonPortRefused, AntonTooOld, anton_package_version, installed_anton_version,
-    launch_anton,
+    ANTON_START_UNCONFIRMED, AntonPortRefused, AntonReopenReason, AntonTooOld, anton_package_version,
+    installed_anton_version, launch_anton, reopen_refused_anton_go,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
@@ -184,7 +184,8 @@ async def _warm_anton_before(request: Request, deadline: float) -> None:
     )},
 })
 def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) -> GoCheckAnswer:
-    """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
+    """Claim the user's click for this launch. A hosted hand-off advances at spawn. An unused Anton go refused for the
+    sidecar's Anton or the Project reopens its ask, so the next click can pick another harness."""
     try:
         if body.harness == "anton":
             from cowork.harnesses.base import available_harness_ids
@@ -207,9 +208,11 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) 
             return launch_engine(db_uri=db_uri, request=body, create_task=engine_task_creator(db_uri=db_uri), deadline=deadline)
         return use_go(db_uri=db_uri, request=body)
     except AntonPortRefused as refusal:
+        _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_port_name_not_supported")
         headers = {"X-Cowork-Port-Name": quote(refusal.port_name, safe="")} if len(refusal.port_name) <= 128 else {}
         raise HTTPException(status_code=409, detail=refusal.detail, headers=headers) from None
     except AntonTooOld as refusal:
+        _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_too_old")
         raise HTTPException(status_code=409, detail=refusal.detail, headers=refusal.headers()) from None
     except CheckoutChanged as refusal:
         refresh_changed_checkout(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
@@ -218,9 +221,18 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request) 
         reopen_changed_permission(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
     except GoRefused as refusal:
+        if refusal.detail == "anton_git_source_unwritable":
+            _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_git_source_unwritable")
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
     except ExtraFolderUnavailable as unavailable:
         raise _extra_folder_unavailable(unavailable) from None
+
+
+def _reopen_refused_anton_go(*, body: GoCheckRequest, db_uri: str, reason: AntonReopenReason) -> None:
+    """Reopen the ask of the opening an Anton go check names, when its go is unused (``reopen_refused_anton_go``)."""
+    if body.harness == "anton":
+        reopen_refused_anton_go(db_uri=db_uri, owner=factory_owner_user_id(), ask_id=body.ask_id,
+                                opened_seq=body.expected_opened_seq, reason=reason)
 
 
 def _extra_folder_unavailable(unavailable: ExtraFolderUnavailable) -> HTTPException:
