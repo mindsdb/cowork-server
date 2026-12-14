@@ -403,12 +403,14 @@ class _Walker:
         self.managed = managed
         self.found = FolderWalk()
 
-    def _is_managed(self, *, entry: os.DirEntry[str]) -> bool:
-        """Whether the folder ``entry`` names is the operator's managed folder
-        on disk, by any path."""
+    def _is_managed(self, *, pinned: PinnedDir, name: str) -> bool:
+        """Whether the folder ``name`` in ``pinned`` is the operator's managed
+        folder on disk, by any path. The ids come from an lstat of the name,
+        not from the scanned entry: on Windows, an entry's stat comes from
+        the folder's listing, which reports ``st_dev`` and ``st_ino`` as 0."""
         if self.managed is None:
             return False
-        info = entry.stat(follow_symlinks=False)
+        info = dir_lstat(pinned, name)
         return _FolderId(device=info.st_dev, inode=info.st_ino) == self.managed
 
     def walk(self, *, pinned: PinnedDir, parts: tuple[str, ...]) -> None:
@@ -417,7 +419,7 @@ class _Walker:
             with dir_scandir(pinned) as scan:
                 for entry in scan:
                     try:
-                        go_on = self._visit(entry=entry, parts=parts, folders=folders)
+                        go_on = self._visit(pinned=pinned, entry=entry, parts=parts, folders=folders)
                     except OSError:
                         # An entry gone since the scan listed it.
                         continue
@@ -444,7 +446,9 @@ class _Walker:
             if self.found.over_limit is not None:
                 return
 
-    def _visit(self, *, entry: os.DirEntry[str], parts: tuple[str, ...], folders: list[str]) -> bool:
+    def _visit(
+        self, *, pinned: PinnedDir, entry: os.DirEntry[str], parts: tuple[str, ...], folders: list[str],
+    ) -> bool:
         """Count one entry, and keep a folder to enter or a Markdown file to
         list. False once the walk is over a limit."""
         found = self.found
@@ -456,7 +460,7 @@ class _Walker:
             return True
         if entry.is_dir(follow_symlinks=False):
             # A file below this folder needs one part more.
-            if (not walk_skips_folder(name=name) and not self._is_managed(entry=entry)
+            if (not walk_skips_folder(name=name) and not self._is_managed(pinned=pinned, name=name)
                     and len(parts) + 2 <= MAX_PATH_PARTS and _listable_name(name=name)):
                 folders.append(name)
             return True

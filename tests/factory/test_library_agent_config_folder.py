@@ -24,11 +24,16 @@ Cowork's data, which a Save refuses as ``library_folder_data_folder`` wherever a
 setting moves them.
 """
 
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+from cowork.common.paths import PinnedDir
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory import library_folder
 from cowork.factory.library_folder import list_library_folders_at_start
 from cowork.managed import ManagedFolder
 from tests.factory.test_library_folder import (  # noqa: F401  (folder_api is a fixture)
@@ -237,18 +242,56 @@ def test_a_save_refuses_the_operators_managed_folder_and_lists_nothing(
     )
 
 
+class _ListingStat:
+    """A scanned entry's stat as Windows gives it: CPython builds it from the folder's listing, which carries no
+    volume serial number or file index, so ``st_dev`` and ``st_ino`` read 0 (``os.DirEntry.stat``)."""
+
+    def __init__(self, result: os.stat_result) -> None:
+        self._result = result
+
+    def __getattr__(self, name: str):
+        return 0 if name in ("st_dev", "st_ino") else getattr(self._result, name)
+
+
+class _WindowsEntry:
+    """A scanned entry as ``os.scandir`` gives it on Windows, whose ``stat`` is a ``_ListingStat``."""
+
+    def __init__(self, entry: os.DirEntry[str]) -> None:
+        self._entry = entry
+
+    def __getattr__(self, name: str):
+        return getattr(self._entry, name)
+
+    def stat(self, *, follow_symlinks: bool = True) -> _ListingStat:
+        return _ListingStat(self._entry.stat(follow_symlinks=follow_symlinks))
+
+
+@pytest.mark.parametrize("entries", [
+    pytest.param("own", id="entries-as-this-platform-scans-them"),
+    pytest.param("windows", id="entries-as-windows-scans-them"),
+])
 @pytest.mark.parametrize("named", [
     pytest.param("notes/ops/managed", id="by-its-path"),
     pytest.param("notes-link/ops/managed", id="through-a-link-to-the-saved-folder", marks=POSIX_ONLY),
 ])
 def test_a_managed_folder_named_inside_a_saved_library_folder_never_lists(
-    folder_api, factory_home, factory_work_item_project, user, monkeypatch, named,
+    folder_api, factory_home, factory_work_item_project, user, monkeypatch, named, entries,
 ):
     """The Save refuses a folder that holds the operator's managed folder, but ``COWORK_MANAGED_DIR`` can name a
     folder inside a saved Library folder later, as after a restart with a hand-edited ``.env``. Every walk of the
     Library folder leaves the managed folder out wherever it is, as it leaves out a store's ``_cowork-factory``
     folder, so the start's listing and Look for new files never list the operator's rules and skills as pages that
-    a page edit would rewrite. The person's own new file still lists."""
+    a page edit would rewrite. The person's own new file still lists. The walk tells the managed folder apart on
+    Windows too, where each scanned entry's stat reports ``st_dev`` and ``st_ino`` as 0."""
+    if entries == "windows":
+        scan = library_folder.dir_scandir
+
+        @contextmanager
+        def scan_as_windows(pinned: PinnedDir) -> Iterator[Iterator[_WindowsEntry]]:
+            with scan(pinned) as found:
+                yield (_WindowsEntry(entry) for entry in found)
+
+        monkeypatch.setattr(library_folder, "dir_scandir", scan_as_windows)
     db_uri, project = factory_home.db_uri, factory_work_item_project
     _put(folder=user / "notes", path="plan.md", body=b"# Plan\n")
     saved = _save(folder_api, project_id=project, folder=user / "notes")
