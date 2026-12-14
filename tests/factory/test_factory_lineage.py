@@ -65,6 +65,22 @@ def _factory_revisions() -> list[str]:
     return sorted(revision.revision for revision in lineage.factory_script().walk_revisions())
 
 
+def _heads_without_branch(*, revision: str) -> tuple[str, ...]:
+    """The heads a store keeps after a downgrade along ``revision``'s branch to its parent, sorted: the heads of the
+    lineage once ``revision`` and every revision that descends from it are gone. A sibling revision on another branch
+    stays a head."""
+    script = lineage.factory_script()
+    dropped: set[str] = set()
+    todo = [revision]
+    while todo:
+        current = todo.pop()
+        if current not in dropped:
+            dropped.add(current)
+            todo.extend(script.get_revision(current).nextrev)
+    kept = {entry.revision for entry in script.walk_revisions()} - dropped
+    return tuple(sorted(name for name in kept if not set(script.get_revision(name).nextrev) & kept))
+
+
 def _parents(*, script: ScriptDirectory, revision: str) -> tuple[str, ...]:
     """The revisions ``revision``'s file names as its ``down_revision``."""
     down_revision = script.get_revision(revision).down_revision
@@ -1759,9 +1775,12 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             # The facts' revision is a sibling on the standards' revision, and the join e97b69664e07 names it and the
-            # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both.
+            # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both,
+            # and every join that descends from them. Sibling revisions on other branches stay applied.
             command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
-            assert lineage.factory_heads(connection=connection) == ("a6e9c78b1510",)
+            heads = lineage.factory_heads(connection=connection)
+            assert heads == _heads_without_branch(revision="9137e8a10e7d")
+            assert "a6e9c78b1510" in heads
             assert "factory_memory_sources" not in inspect(connection).get_table_names()
             assert connection.exec_driver_sql(
                 "SELECT project_key, slot FROM factory_memory_slot_versions",
