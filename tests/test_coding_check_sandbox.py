@@ -808,6 +808,21 @@ def test_filtered_git_reads_use_read_only_sandbox_and_can_export_patch(tmp_path:
     assert len(reads) == 2
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
+def test_an_output_option_after_end_of_options_writes_no_file(tmp_path: Path) -> None:
+    """After ``--end-of-options`` Git reads ``--output=…`` as a revision, so a
+    sandboxed diff must not open it as the patch file."""
+    repo = repository(tmp_path / "repo")
+    git(repo, "config", "filter.normalize.clean", "tr a-z A-Z")
+    (repo / ".gitattributes").write_text("README.md filter=normalize\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "manager")
+
+    result = manager.git.run(repo, "diff", "--end-of-options", "--output=written-by-a-revision.patch", check=False)
+
+    assert result.returncode != 0
+    assert not (repo / "written-by-a-revision.patch").exists()
+
+
 def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from cowork.coding import check_sandbox
 

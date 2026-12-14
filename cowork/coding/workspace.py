@@ -251,6 +251,20 @@ class GitReadOptions:
     timeout: int = 120
 
 
+def _without_command_config(environment: dict[str, str] | None) -> dict[str, str] | None:
+    """``environment`` without the settings Git takes for one command, such as a
+    fetch's auth header in ``GIT_CONFIG_KEY_0``. A run's own local reads leave
+    them to the command, so no read gets a credential."""
+    if environment is None:
+        return None
+    return {
+        name: value
+        for name, value in environment.items()
+        if name not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+        and not name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+
+
 class GitRunner:
     """Shell-free Git boundary shared by macOS and Windows."""
 
@@ -389,7 +403,7 @@ class GitRunner:
         try:
             child_environment = self._child_environment(environment=environment, unset=unset)
             # Git's own reads for this run see the repository and settings it will.
-            reads = GitReadOptions(environment=environment, unset=unset, timeout=timeout)
+            reads = GitReadOptions(environment=_without_command_config(environment), unset=unset, timeout=timeout)
             drivers, active_filters = (), False
             if args and args[0] not in _NO_FILTER_COMMANDS:
                 drivers, active_filters = self._filter_settings(working_directory, reads)
@@ -428,7 +442,10 @@ class GitRunner:
                     child_environment = check_sandbox.sandbox_environment(child_environment, policy)
                     # Stream snapshot patches to the caller's output file. Git
                     # and its filters need no write access to the recovery folder.
-                    options = args[:args.index("--")] if "--" in args else args
+                    # Options end at the first ``--`` or ``--end-of-options``;
+                    # after it, ``--output=…`` is a revision or a path.
+                    ends = [index for index, arg in enumerate(args) if arg in {"--", "--end-of-options"}]
+                    options = args[:ends[0]] if ends else args
                     for option in options:
                         if args[0] == "diff" and option.startswith("--output="):
                             patch_path = working_directory / option.removeprefix("--output=")
