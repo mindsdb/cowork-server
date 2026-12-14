@@ -6,6 +6,12 @@ folder from ``COWORK_SESSION_FOLDER``, which a hosted tab's environment sets
 and Claude Code passes to the MCP servers it starts. Without that variable,
 as in a ``claude`` that Cowork didn't start loading the repository's shared
 ``cowork`` entry, it serves no tools and never reaches the sidecar.
+
+``cowork-mcp hooks`` is the MCP server a Codex tab's PermissionRequest hook
+calls. With ``COWORK_SESSION_FOLDER`` it relays the hook's
+``permission_request`` calls with the same token and socket
+(``HookMessage``); without it, it decides nothing and never reaches the
+sidecar (``hooks_main``).
 """
 
 from __future__ import annotations
@@ -40,6 +46,13 @@ SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
 USAGE = "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 CONNECT_SECONDS = 30.0
 MAX_IN_FLIGHT = 8
+# The private hook app's routes for the session bridge and ``cowork-mcp hooks``; a test pins them to the
+# credentials module's.
+MCP_PATH = "/mcp"
+MCP_HOOKS_PATH = "/mcp/hooks"
+#: How long ``cowork-mcp hooks`` waits, in one connection attempt, for the sidecar's socket. A call that can't
+#: reach it at once decides nothing, so Codex asks in its tab without waiting.
+HOOKS_CONNECT_SECONDS = 1.0
 QUESTION_RECEIPTS_SUPPORTED = "X-Cowork-MCP-Question-Receipts"
 QUESTION_RECEIPT_HEADER = "X-Cowork-MCP-Receipt"
 QUESTION_DELIVERED = "notifications/cowork/question-delivered"
@@ -133,7 +146,9 @@ class HttpRefusal(RelayError):
         self.status = status
 
 
-def _connect(*, factory: Path, deadline: float) -> socket.socket:
+def _connect(*, factory: Path, deadline: float, retry: bool = True) -> socket.socket:
+    """Connect to the sidecar's socket and check its owner. With ``retry``, a missing or refusing socket, as
+    while the sidecar restarts, is tried again until ``deadline``."""
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -151,7 +166,7 @@ def _connect(*, factory: Path, deadline: float) -> socket.socket:
         except OSError as error:
             peer.close()
             remaining = deadline - time.monotonic()
-            if error.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET} or remaining <= 0:
+            if not retry or error.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET} or remaining <= 0:
                 raise
             time.sleep(min(0.1, remaining))
         except BaseException:
@@ -168,8 +183,15 @@ def _unix_transport(folder: Path, expected_digest: str | None, deadline: float):
     return token, _connect(factory=folder.parent.parent, deadline=deadline)
 
 
+def _hooks_transport(folder: Path, expected_digest: str | None, deadline: float):
+    """``_unix_transport`` with one connection attempt, for ``cowork-mcp hooks``."""
+    token = _token(folder=folder, expected_digest=expected_digest)
+    return token, _connect(factory=folder.parent.parent, deadline=deadline, retry=False)
+
+
 def _relay(*, folder: Path, body: bytes, expected_digest: str | None, deadline: float, transport,
-           client_id: str, started_at: str | None = None, retry: bool = False) -> tuple[bytes, str | None]:
+           client_id: str, started_at: str | None = None, retry: bool = False,
+           path: str = MCP_PATH) -> tuple[bytes, str | None]:
     # Connect before sending. A lost response to a dispatched tool call is ambiguous:
     # replaying the call could perform the operation twice.
     token, stream = transport(folder, expected_digest, deadline)
@@ -186,7 +208,7 @@ def _relay(*, folder: Path, body: bytes, expected_digest: str | None, deadline: 
             headers["X-Cowork-MCP-Started-At"] = started_at
         if retry:
             headers["X-Cowork-MCP-Retry"] = "1"
-        connection.request("POST", "/mcp", body=body, headers=headers)
+        connection.request("POST", path, body=body, headers=headers)
         response = connection.getresponse()
         if not 200 <= response.status < 300:
             raise HttpRefusal(status=response.status)
@@ -225,14 +247,16 @@ def _stdio_bodies(source: BinaryIO) -> Iterator[bytes | None]:
 
 
 def _stdio_messages[Parsed](
-    *, source: BinaryIO, write: Callable[[bytes], None], parse: Callable[[bytes], Parsed],
+    *, source: BinaryIO, write: Callable[[bytes], None], parse: Callable[[bytes], Parsed], skip_blank: bool = False,
 ) -> Iterator[Parsed]:
     """Each stdio message from ``_stdio_bodies``, as ``parse`` reads it, until stdin closes. A message over
     ``MAX_MESSAGE_BYTES`` is answered ``MCP message is too large``, and one ``parse`` refuses is answered
-    ``Invalid JSON``; neither is yielded."""
+    ``Invalid JSON``; neither is yielded. With ``skip_blank``, a blank line gets no answer, as in ``hooks_main``."""
     for body in _stdio_bodies(source):
         if body is None:
             write(_TOO_LARGE_REPLY)
+            continue
+        if skip_blank and not body.strip():
             continue
         try:
             message = parse(body)
@@ -286,9 +310,14 @@ def serve_without_session(*, source: BinaryIO, output: BinaryIO) -> None:
 class Message:
     """A stdio message and the fields needed to route its reply."""
 
+    #: The tool whose call waits on the user. Its call keeps its request id until it ends, so a cancellation can
+    #: reach it, and the bridge confirms its result's receipt once the result is written.
+    HELD_TOOL = "ask_user"
+
     def __init__(self, *, body: bytes) -> None:
         data = json.loads(body)
         fields = data if isinstance(data, dict) else {}
+        self.data = data
         self.receipt: str | None = None
         self.body = body
         self.method = fields.get("method")
@@ -297,7 +326,7 @@ class Message:
         self.request_id = request_id if type(request_id) in (int, str) else None
         params = fields.get("params")
         self.question = (self.method == "tools/call" and self.request_id is not None
-                         and isinstance(params, dict) and params.get("name") == "ask_user")
+                         and isinstance(params, dict) and params.get("name") == self.HELD_TOOL)
         # The client's tool timeout includes queuing, dispatch and any reconnect.
         self.started_at = f"{time.time():.6f}" if self.question else None
         target = params.get("requestId") if isinstance(params, dict) else None
@@ -352,7 +381,12 @@ class Message:
 
 
 def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: str | None = None,
-         transport=_unix_transport) -> None:
+         transport=_unix_transport, hooks: bool = False) -> None:
+    """Relay stdio to the sidecar's ``MCP_PATH``. With ``hooks``, serve ``cowork-mcp hooks`` instead: only a
+    ``permission_request`` call and its cancellation reach the sidecar, at ``MCP_HOOKS_PATH`` (``HookMessage``)."""
+    path = MCP_HOOKS_PATH if hooks else MCP_PATH
+    connect_seconds = HOOKS_CONNECT_SECONDS if hooks else CONNECT_SECONDS
+    kind = HookMessage if hooks else Message
     slots = threading.BoundedSemaphore(MAX_IN_FLIGHT)
     output_lock = threading.Lock()
     handshake: threading.Event | None = None
@@ -368,11 +402,11 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
 
     def notify(method: str, request_id: int | str, **extra: str) -> None:
         body = json.dumps({"jsonrpc": "2.0", "method": method, "params": {"requestId": request_id, **extra}}).encode()
-        deadline = time.monotonic() + CONNECT_SECONDS
+        deadline = time.monotonic() + connect_seconds
         while True:
             try:
                 _relay(folder=folder, body=body, expected_digest=expected_digest, deadline=deadline, transport=transport,
-                       client_id=client_id)
+                       client_id=client_id, path=path)
                 return
             except (OSError, ValueError, http.client.HTTPException, RelayError) as failure:
                 if isinstance(failure, HttpRefusal) and failure.status not in {401, 500, 503}:
@@ -418,8 +452,12 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
 
     # Cancellations must reach the sidecar even when every ordinary slot holds a question.
     with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT) as workers, ThreadPoolExecutor(max_workers=1) as control:
-        for message in _stdio_messages(source=source, write=write, parse=lambda body: Message(body=body)):
-            deadline = time.monotonic() + CONNECT_SECONDS
+        for message in _stdio_messages(source=source, write=write, parse=lambda body: kind(body=body), skip_blank=hooks):
+            if hooks and not message.question and message.cancel_id is None:
+                # Codex's handshake and tool list never wait on the sidecar.
+                write(_hooks_reply(request=message.data))
+                continue
+            deadline = time.monotonic() + connect_seconds
             if message.cancel_id is not None:
                 with pending_lock:
                     target = pending.get(message.cancel_id)
@@ -463,6 +501,8 @@ HOOKS_PERMISSION_TOOL = {
 }
 #: The protocol version ``cowork-mcp hooks`` answers when the client names none.
 HOOKS_PROTOCOL_VERSION = "2025-06-18"
+#: The ``permission_request`` result that decides nothing, so Codex asks in its own tab.
+NO_DECISION = {"content": [{"type": "text", "text": ""}], "isError": False}
 
 
 def _hooks_reply(*, request: object) -> bytes:
@@ -488,11 +528,38 @@ def _hooks_reply(*, request: object) -> bytes:
     elif method == "tools/call":
         if params.get("name") != HOOKS_PERMISSION_TOOL["name"]:
             return _error(request_id=request_id, code=-32602, message="Unknown tool")
-        # An empty result decides nothing, so Codex asks in its own tab.
-        result = {"content": [{"type": "text", "text": ""}], "isError": False}
+        result = NO_DECISION
     else:
         return _error(request_id=request_id, code=-32601, message="Method not found")
     return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
+
+
+class HookMessage(Message):
+    """A message to ``cowork-mcp hooks`` with a session folder. Only a ``permission_request`` call, and a
+    cancellation of one, reach the sidecar; ``main`` answers every other message with ``_hooks_reply``.
+
+    The call connects once (``_hooks_transport``) and never retries. Any failure, a full pool included, answers
+    ``NO_DECISION``, never an error, so Codex asks in its tab and shows no failed hook."""
+
+    HELD_TOOL = HOOKS_PERMISSION_TOOL["name"]
+
+    def transport_error(self, message: str) -> bytes:
+        if self.notification:
+            return b""
+        return json.dumps({"jsonrpc": "2.0", "id": self.request_id, "result": NO_DECISION}).encode()
+
+    def exchange(self, *, folder: Path, expected_digest: str | None, deadline: float, client_id: str,
+                 cancelled: threading.Event | None = None, transport=_hooks_transport) -> bytes:
+        try:
+            result, receipt = _relay(folder=folder, transport=transport, body=self.body, expected_digest=expected_digest,
+                                     client_id=client_id, deadline=deadline, path=MCP_HOOKS_PATH)
+            parsed = json.loads(result)
+            if not isinstance(parsed, dict) or parsed.get("id") != self.request_id or not isinstance(parsed.get("result"), dict):
+                raise RelayError("Cowork MCP permission response did not match its request")
+            self.receipt = receipt
+            return json.dumps(parsed, separators=(",", ":")).encode()
+        except (OSError, ValueError, http.client.HTTPException, RelayError, RecursionError):
+            return self.transport_error("Cowork MCP transport unavailable")
 
 
 def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
@@ -515,10 +582,28 @@ def hooks_main(*, source: BinaryIO, output: BinaryIO) -> None:
             output.flush()
 
 
+def _absolute_normalized(path: str) -> bool:
+    return os.path.isabs(path) and os.path.normpath(path) == path
+
+
+def hooks_run(*, named: str | None, source: BinaryIO, output: BinaryIO) -> None:
+    """``cowork-mcp hooks``. ``named``, the value of ``SESSION_FOLDER_ENV``, relays a Codex tab's
+    ``permission_request`` calls once it is an absolute, normalized path. With no value, or another, the bridge
+    serves ``hooks_main``, which decides nothing and reaches no sidecar, so Codex can load and trust the hooks
+    before Cowork starts its agent."""
+    if not named or not _absolute_normalized(named):
+        hooks_main(source=source, output=output)
+        return
+    main(folder=Path(named), source=source, output=output, transport=_hooks_transport, hooks=True)
+
+
 def run(*, argv: list[str], named: str | None, source: BinaryIO, output: BinaryIO) -> None:
-    """The command line: a folder argument relays as before. With none, ``named``, the value of
-    ``SESSION_FOLDER_ENV``, relays the same way once it is an absolute, normalized path, and an unset or empty
-    variable serves no tools."""
+    """The command line: ``hooks`` serves ``hooks_run``, and a folder argument relays as before. With neither,
+    ``named``, the value of ``SESSION_FOLDER_ENV``, relays the same way once it is an absolute, normalized path,
+    and an unset or empty variable serves no tools."""
+    if argv[1:] == ["hooks"]:
+        hooks_run(named=named, source=source, output=output)
+        return
     if len(argv) > 3:
         sys.exit(USAGE)
     if len(argv) > 1:
@@ -528,13 +613,10 @@ def run(*, argv: list[str], named: str | None, source: BinaryIO, output: BinaryI
         serve_without_session(source=source, output=output)
         return
     # The value never reaches stderr: it names a folder on the user's computer.
-    if not os.path.isabs(named) or os.path.normpath(named) != named:
+    if not _absolute_normalized(named):
         sys.exit(f"cowork-mcp: {SESSION_FOLDER_ENV} must be an absolute, normalized path")
     main(folder=Path(named), source=source, output=output)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["hooks"]:
-        hooks_main(source=sys.stdin.buffer, output=sys.stdout.buffer)
-    else:
-        run(argv=sys.argv, named=os.environ.get(SESSION_FOLDER_ENV), source=sys.stdin.buffer, output=sys.stdout.buffer)
+    run(argv=sys.argv, named=os.environ.get(SESSION_FOLDER_ENV), source=sys.stdin.buffer, output=sys.stdout.buffer)

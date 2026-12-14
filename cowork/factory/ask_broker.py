@@ -248,13 +248,14 @@ def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
     session.add(row)
 
 
-def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime) -> None:
-    """Send a Claude Code ask back to its Terminal, which still shows the prompt after the window's sent allow,
-    in the caller's write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended."""
+def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime,
+                                 source: EventSource = "agent_view") -> None:
+    """Send an ask back to its tab, which still shows the prompt after the window's sent answer, in the caller's
+    write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended."""
     tab_only_in_transaction(session=session, row=row)
     tool = HookMatch.model_validate(row.hook_match).tool if row.hook_match is not None else None
     append_in_transaction(session=session, event=AskReturned(
-        **_scope(row=row), source="agent_view", at=at,
+        **_scope(row=row), source=source, at=at,
         data=AskReturnedData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, tool_name=tool),
     ))
 
@@ -263,7 +264,10 @@ def _lose_hold(*, session: Session, row: AskRow) -> None:
     # A tab keeps its own prompt, and a Codex engine keeps its own card in the
     # agent's Chat, which the engine's next record closes.
     tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not (row.source == "mcp" and row.kind == "question")
-    if tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
+    if row.harness == "codex_tab" and row.source == "hook" and row.sent_at is not None:
+        # The bridge never wrote the sent answer to Codex, which shows its own prompt, so the agent waits again.
+        return_to_tab_in_transaction(session=session, row=row, at=datetime.now(UTC), source="sidecar")
+    elif tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
         tab_only_in_transaction(session=session, row=row)
     else:
         finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=HOLD_LOST)
@@ -285,11 +289,14 @@ def queues_inbox_answers(*, row: AskRow) -> bool:
     answer behind such an ask, and the snapshot marks the asks behind it
     ``queue_blocked``.
     """
-    if row.sent_at is not None and (row.harness, row.source) in (("codex_engine", "engine"), ("claude_code", "hook")):
+    if row.sent_at is not None and (row.harness, row.source) in (
+        ("codex_engine", "engine"), ("claude_code", "hook"), ("codex_tab", "hook"),
+    ):
         # ``AskBroker.answer`` keeps ``sent_at`` past the writer lock only once
         # the harness took the answer, so the agent's later asks no longer wait
-        # on it. The engine's own record, or Claude Code's transcript
-        # (cowork.factory.claude_permission_asks._settle), then closes it.
+        # on it. The engine's own record, Claude Code's transcript
+        # (cowork.factory.claude_permission_asks._settle), or the receipt of the
+        # Codex tab's bridge (cowork.factory.codex_permission_asks) then closes it.
         return False
     return row.kind in WAITING_ASK_KINDS and "inbox" in row.answerable_in and not row.secret and not _from_page(row=row)
 
@@ -947,7 +954,8 @@ class AskBroker:
         quit's own marker. Only an engine ask the replay leaves open closes
         here as "Cowork restarted", as after a crash. An Anton agent's
         question waited in the previous process's memory, so it closes here
-        the same way.
+        the same way. A Codex tab's hook ask, a sent one included, turns
+        tab-only, since its call ended with the previous process.
         """
         from cowork.factory.engine_events import drain_engine_events
 
@@ -978,6 +986,13 @@ class AskBroker:
                             # (cowork.factory.claude_permission_asks._settle).
                             continue
                         tab_only_in_transaction(session=db, row=row)
+                        tab_only = True
+                    elif row.harness == "codex_tab" and row.source == "hook" and row.kind in ("permission", "question"):
+                        if row.answerable_in == ["tab"] and row.sent_at is None:
+                            continue
+                        # The previous process's call ended with it, so Codex shows its own prompt. A sent answer
+                        # may never have reached Codex, and only the tab can answer now.
+                        _lose_hold(session=db, row=row)
                         tab_only = True
                     elif (row.source == "mcp" and row.kind == "question") or (
                         row.harness == "codex_engine" and withdrawable(row=row)

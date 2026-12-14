@@ -23,6 +23,7 @@ from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
 from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, source_event_id
 from cowork.factory.mcp import router as mcp_router
+from cowork.factory.mcp_hooks import router as mcp_hooks_router
 from cowork.streaming.disconnect import DisconnectWatch
 
 MAX_HOOK_BYTES = 4 * 1024 * 1024
@@ -255,6 +256,7 @@ def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, accoun
     app.state.hook_receiver = hook_receiver
     app.add_middleware(SocketCapabilityMiddleware, db_uri=db_uri)
     app.include_router(mcp_router)
+    app.include_router(mcp_hooks_router)
 
     @app.post(HOOKS_PATH, response_model=None)
     async def receive_hook(request: Request) -> dict[str, JsonValue]:

@@ -442,7 +442,7 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         row = row.model_copy(update={"blocking_asks": outstanding, "idle_under_ask": between_turns})
         return _transition(row, "needs_you", "needs_you", event.at)
     if event.kind == "ask.returned":
-        # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
+        # The tab never applied the sent answer, so it still asks and the agent waits again.
         opened_seq = data.get("opened_seq")
         if not isinstance(opened_seq, int) or opened_seq in outstanding:
             return row
@@ -834,6 +834,9 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
                 if changed.state in _STARTING:
                     return _transition(changed, "working", "working", event.at)
                 return _activity(changed, event)
+        if codex_tab and source == "hook" and kind == "ask.opened" and changed is not row:
+            # Only Codex's hooks open a tab's hook ask, its PermissionRequest hook's call included.
+            return changed.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True})
         if changed is not row and fallback and not row.seen_hook:
             return changed.model_copy(update={"watch_level": "agent_list"})
         return changed

@@ -403,7 +403,8 @@ class AskSentData(EventData):
 
 
 class AskReturnedData(EventData):
-    """A sent allow that Claude Code never applied: its Terminal still shows the prompt, so the agent waits again."""
+    """A sent answer the agent never applied, such as a Claude Code allow, or a Codex tab answer whose hold the sidecar
+    lost: its Terminal still shows the prompt, so the agent waits again."""
 
     ask_id: str
     opened_seq: int | None = Field(default=None, gt=0)

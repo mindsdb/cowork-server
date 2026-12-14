@@ -937,6 +937,18 @@ GO_CHECK_TIMEOUT_SECONDS = 15
 #: launch below it. Mirrored in cowork's src/shared/factory-contract.ts.
 CLAUDE_CODE_INBOX_ANSWERS_VERSION = "2.1.337"
 
+#: The oldest Codex release whose permission asks the Inbox answers. On it, a
+#: ``permission_request`` reply's allow or deny decides the ask, an empty reply
+#: leaves Codex's own prompt, and a reply after the tab's answer changes
+#: nothing. Below it, a Codex tab's permission ask is answered in the tab only.
+CODEX_TAB_INBOX_ANSWERS_VERSION = "0.173.0"
+
+#: How long a Codex tab's ``permission_request`` call waits for the Inbox's
+#: answer before it returns no decision and Codex shows its own prompt. It
+#: stays below Codex's MCP tool timeout (``tool_timeout_sec``, 300 by default),
+#: so the tab never shows a failed hook.
+CODEX_PERMISSION_HOLD_SECONDS = 30
+
 
 #: Whether the launch writes Cowork's telemetry block into the session's
 #: settings.json (``cowork``) or leaves it out because the user already

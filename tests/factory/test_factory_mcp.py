@@ -209,6 +209,17 @@ async def test_handshake_and_typed_tool(caller):
     assert malformed.json()["error"]["code"] == -32700
 
 
+async def test_the_session_server_never_offers_the_hooks_permission_tool(caller):
+    """Only ``cowork-mcp hooks`` serves ``permission_request``, at its own route: a session's ``/mcp`` neither
+    lists nor calls it, for a Codex tab either."""
+    scope, token, client = caller
+    for agent in (token, agent_token(scope, "codex-tab", harness="codex_tab", launch_mode=None)):
+        tools = {tool["name"] for tool in (await rpc(client, agent, "tools/list"))["result"]["tools"]}
+        assert "ask_user" in tools and "permission_request" not in tools
+        refused = await rpc(client, agent, "tools/call", name="permission_request", arguments={})
+        assert refused["error"] == {"code": -32602, "message": "Unknown tool"}
+
+
 async def test_client_requesting_the_batch_revision_is_offered_a_supported_version(caller):
     _, token, client = caller
     hello = (await rpc(client, token, "initialize", protocolVersion="2025-03-26"))["result"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, TypeAdapter, field_validator
@@ -32,6 +33,15 @@ class Prompt(CodexHookInput):
 class Tool(CodexHookInput):
     tool_name: str
     tool_use_id: str = Field(min_length=1, max_length=512)
+    tool_input: dict[str, JsonValue]
+
+    @field_validator("tool_input", mode="before")
+    @classmethod
+    def _object_input(cls, value: JsonValue) -> JsonValue:
+        """Codex's schema lets a tool's input be any JSON value. Every recorded
+        0.173.0 tool sent an object; any other value is kept under ``input``,
+        so an unexpected shape never costs the hook its event."""
+        return value if isinstance(value, dict) else {"input": value}
 
 
 class BeforeTool(Tool):
@@ -42,16 +52,7 @@ class BeforeTool(Tool):
 
 class AfterTool(Tool):
     hook_event_name: Literal["PostToolUse"]
-    tool_input: dict[str, JsonValue]
     tool_response: JsonValue = None
-
-    @field_validator("tool_input", mode="before")
-    @classmethod
-    def _object_input(cls, value: JsonValue) -> JsonValue:
-        """Codex's schema lets a tool's input be any JSON value. Every recorded
-        0.173.0 tool sent an object; any other value is kept under ``input``,
-        so an unexpected shape never costs the hook its event."""
-        return value if isinstance(value, dict) else {"input": value}
 
 
 class ModelRequest(CodexHookInput):
@@ -108,6 +109,26 @@ CodexHook = Annotated[
 CODEX_HOOK_INPUT = TypeAdapter(CodexHook)
 
 
+def _key(identity: Sequence[str | bool | None]) -> str:
+    return "codex:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def permission_match_key(tool_name: str, tool_input: Mapping[str, object]) -> str:
+    """The digest that binds a Codex tab's permission ask to the PostToolUse of the call it asked about, kept as the
+    ask's ``HookMatch.input``. Codex 0.173.0's PermissionRequest for a shell call adds the model's ``description``,
+    which the call's PostToolUse lacks, so ``Bash`` keys on its command alone. Every other tool, an MCP tool
+    included, sends both hooks the same input, so it keys on the whole input."""
+    fields = tool_input.get("command") if tool_name == "Bash" else dict(tool_input)
+    canonical = json.dumps([tool_name, fields], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def question_ask_id(*, payload: Tool, launch_seq: int) -> str:
+    """The id of the ask a ``request_user_input`` call opens. The call's PreToolUse and its PostToolUse carry the same
+    ``tool_use_id``, so either hook, and a retry of either, names the same ask."""
+    return _key([str(launch_seq), payload.session_id, "request_user_input", payload.tool_use_id])
+
+
 def hook_key(*, payload: CodexHook, launch_seq: int) -> str:
     """Stable across HTTP retries. Only protocol identifiers participate, never the prompt or an answer."""
     identity = [str(launch_seq), payload.session_id, payload.hook_event_name, payload.turn_id, payload.agent_id]
@@ -133,4 +154,4 @@ def hook_key(*, payload: CodexHook, launch_seq: int) -> str:
                 identity.append(payload.trigger)
             case SessionEnd():
                 identity.append(payload.reason)
-    return "codex:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return _key(identity)

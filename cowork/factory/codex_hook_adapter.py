@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,12 +15,18 @@ from cowork.coding.redaction import redact_text
 from cowork.common.paths import read_bounded
 from cowork.factory import codex_hook_inputs as inputs
 from cowork.factory import events
+from cowork.factory.ask_broker import (
+    finish_in_transaction, get_ask_broker, open_session_asks, record_opening_in_transaction,
+)
+from cowork.factory.ask_records import Ask, HookMatch
 from cowork.factory.claude_hook_mapping import HookEnvelope, tool_used_data
 from cowork.factory.codex_rollout import reset_time
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.handoffs import withdraw_hosted_plan_on_conversation_change
 from cowork.factory.measurement_boundaries import last_turn_index
-from cowork.factory.models import FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactorySessionRow
+from cowork.factory.models import (
+    AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactorySessionRow,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import after_launch, last_launch_state_in_transaction, runs_the_trust_step
 from cowork.factory.session_state import SessionProjection
@@ -394,6 +401,73 @@ def _model_change(*, db: Session, launch: FactoryEventRow, projection: SessionPr
     ))
 
 
+def _open_question(*, db: Session, launch: FactoryEventRow, payload: inputs.BeforeTool, at: datetime) -> None:
+    """Open the card of a Plan mode question, which Codex shows in its tab and only the tab answers. The card names
+    the tool, never the model's question or its options."""
+    ask = Ask(
+        ask_id=inputs.question_ask_id(payload=payload, launch_seq=launch.seq), kind="question",
+        summary=payload.tool_name, session_id=launch.session_id, work_item_id=launch.work_item_id,
+        harness="codex_tab", answerable_in=["tab"], opened_at=at,
+    )
+    mark = HookMatch(launch=launch.seq, origin=payload.hook_event_name, tool=payload.tool_name)
+    record_opening_in_transaction(
+        db=db, ask=ask, user_id=launch.user_id, project_id=launch.project_id, source="hook",
+        tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, launch_seq=launch.seq,
+        hook_match=mark.model_dump(mode="json"),
+    )
+
+
+def _waits_from_before(*, row: AskRow, began: datetime) -> bool:
+    """Whether the tab still answers ``row`` and it opened before the hook began. A sent answer waits for the bridge's
+    receipt of its delivery instead. A sandboxed first try's PostToolUse fires before Codex asks to run the same
+    command outside the sandbox, and it can land after that ask opened."""
+    return row.sent_at is None and row.opened_at < began
+
+
+def _close_tab_asks(*, db: Session, launch: FactoryEventRow, hook: ReceivedHook,
+                    observations: list[events.FactoryEvent]) -> list[str]:
+    """Close as answered in the tab the asks of the launch's hooks and ``permission_request`` calls that this hook
+    shows the agent moved past, and name them.
+
+    A PostToolUse closes its own Plan question with the answer's length, or else the oldest permission ask for the
+    same call (``inputs.permission_match_key``). A turn's end, a Stop or the Interrupt of an Esc, closes all the
+    rest."""
+    payload = hook.payload
+    if not isinstance(payload, (inputs.AfterTool, inputs.Stop, inputs.Interrupt)):
+        return []
+    # A relaunch withdraws the open asks of the launch before it (``ask_broker.withdraw_for_session_event``).
+    rows = [row for row in open_session_asks(
+        session=db, user_id=launch.user_id, project_id=launch.project_id, session_id=launch.session_id,
+        harness="codex_tab",
+    ) if row.source == "hook"]
+    # When the hook's shim started, which reads the sidecar's own clock.
+    began = hook.relay_started_at() or hook.received_at
+    answer_chars = None
+    if isinstance(payload, inputs.AfterTool) and payload.tool_name == "request_user_input":
+        ask_id = inputs.question_ask_id(payload=payload, launch_seq=launch.seq)
+        closing = [row for row in rows if row.ask_id == ask_id]
+        # The lengths the call's own tool.used keeps as JSON (tool_used_data), never the answer's text.
+        used, = [event.data for event in observations if isinstance(event, events.ToolUsed)]
+        assert used.output is not None
+        lengths = json.loads(used.output)["answer_chars"]
+        answer_chars = sum(lengths) if lengths else None
+    elif isinstance(payload, inputs.AfterTool):
+        key = inputs.permission_match_key(payload.tool_name, payload.tool_input)
+        closing = [row for row in rows if _waits_from_before(row=row, began=began)
+                   and HookMatch.model_validate(row.hook_match).input == key][:1]
+    else:
+        closing = [row for row in rows if _waits_from_before(row=row, began=began)]
+    for row in closing:
+        if isinstance(payload, inputs.Interrupt):
+            # The user's Esc stopped the turn, so no key in the tab answered it (``tray_turns.asked_since_prompt``).
+            row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(
+                update={"interrupted": True},
+            ).model_dump(mode="json")
+        finish_in_transaction(session=db, row=row, state="answered_in_tab", source="hook", at=hook.received_at,
+                              answer_chars_in_tab=answer_chars)
+    return [row.ask_id for row in closing]
+
+
 def store_hook(*, hook: ReceivedHook) -> bool:
     payload = hook.payload
     capability = hook.capability
@@ -451,6 +525,16 @@ def store_hook(*, hook: ReceivedHook) -> bool:
         state.last_accepted_at = hook.received_at
         for observation in observations:
             append_in_transaction(session=db, event=observation)
+        closed: list[str] = []
+        if seen is None:
+            # After the hook's own events: a question's tool.requested comes before its card, and a call's tool.used
+            # or a turn's end before the close it brings.
+            if isinstance(payload, inputs.BeforeTool):
+                _open_question(db=db, launch=launch, payload=payload, at=hook.received_at)
+            closed = _close_tab_asks(db=db, launch=launch, hook=hook, observations=observations)
+    if closed:
+        # A held permission_request call of a closed ask returns with no decision, so no Allow outlives its wait.
+        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=closed)
     if observations:
         notifier_for(db_uri=db_uri).publish()
     return seen is None
