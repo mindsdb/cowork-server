@@ -344,6 +344,11 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
 FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 
+#: Whether the Start box starts the project's coordinator before new work: GET
+#: reads the user's setting and PUT stores it. Mirrored in cowork
+#: src/shared/factory-contract.ts.
+FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
+
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session.
@@ -392,8 +397,9 @@ FirstAgent = Literal["start_work", "pr_review", "review"]
 FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 
 #: The 409 ``reason`` of a coordinator start, and the go check's ``detail``,
-#: while the user's coordinator for the project is open. Mirrored in cowork's
-#: src/shared/factory-contract.ts.
+#: while the user's coordinator for the project is open. A coordinator start
+#: also answers it while the project's coordinator exited with an error and
+#: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
 
 #: What the user's answer did with one row of a coordinator's change card: the
