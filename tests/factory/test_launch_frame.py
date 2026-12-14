@@ -6,6 +6,7 @@ from typing import get_args
 
 import pytest
 
+from cowork.factory import launch_frame
 from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
     AFTER_DRAFT_PR_SIGN_OFF_TEXT,
@@ -96,6 +97,42 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
     assert frame.count(ITEM_ID) == 1
     assert frame.splitlines()[1].startswith(
         f"Read the work item, its description and its gates with `work_item_get` for {ITEM_ID} first.")
+
+
+#: The line that has Review and PR review list their findings before the repository's facts can steer them.
+FINDINGS_BEFORE_FACTS = (
+    "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
+    "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
+)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_review_agents_list_their_findings_before_they_read_repository_facts(flow_agent, kind, harness):
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness).splitlines()
+
+    if flow_agent in ("review", "pr_review"):
+        assert lines[1].startswith("Read the work item, its description and its gates")
+        assert lines[2] == FINDINGS_BEFORE_FACTS
+    else:
+        assert FINDINGS_BEFORE_FACTS not in lines
+        assert "provisional findings" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_build_part_gets_no_findings_order(harness):
+    frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
+
+    assert "provisional findings" not in frame
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("review", "feature"), ("pr_review", "pr_review")])
+def test_the_findings_order_needs_memory_read_served(flow_agent, kind, harness, monkeypatch):
+    without_memory_read = frozenset({"work_item_get", "step_done", "mail_send"})
+    monkeypatch.setattr(launch_frame, "served_tools", lambda **_: without_memory_read)
+
+    assert "provisional findings" not in agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
 
 SIGN_OFF = ("Your sign-off", "sign_off")

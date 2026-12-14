@@ -25,6 +25,13 @@ FrameHarness = Literal["claude_code", "codex_engine"]
 FRAME_MAX_CHARS = 4000
 #: A longer title is cut here, so the frame keeps its bound.
 FRAME_TITLE_MAX_CHARS = 200
+#: The agents that list provisional findings before they read the repository's facts, so the facts check the
+#: findings instead of steering them. The frame says it because its lines outrank any skill and memory.md.
+FINDINGS_FIRST_AGENTS: frozenset[FlowAgent] = frozenset({"review", "pr_review"})
+FINDINGS_BEFORE_FACTS = (
+    "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
+    "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
+)
 
 
 @dataclass(frozen=True)
@@ -206,6 +213,8 @@ def agent_frame(
             "reach with `step_done` and only its agent_step id, unless a stop below says more; a progress report "
             "opens no ask.",
         ]
+        if flow_agent in FINDINGS_FIRST_AGENTS and "memory_read" in served:
+            lines.append(FINDINGS_BEFORE_FACTS)
         stops = frame_stops(item=item, flow_agent=flow_agent)
         if stops:
             lines.append("These are your stops, whatever any skill says. Wait for each recorded decision before the "
