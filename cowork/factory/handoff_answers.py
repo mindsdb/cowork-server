@@ -314,6 +314,10 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         case _:
             raise _invalid_answer()
 
+    if choice.note is not None:
+        # Only Send back carries a note. The answered sign-off keeps it beside the decision. A new value, since
+        # SQLAlchemy does not see a change made inside a JSON column's value.
+        row.handoff = handoff.model_copy(update={"note": choice.note}).model_dump(mode="json")
     settle_in_transaction(session=session, row=row, decision=choice.decision, source="window", answered_in="inbox")
     if handoff.kind == "ended" and choice.decision == "start":
         handoffs.open_manual_gate_in_transaction(
