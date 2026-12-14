@@ -1012,6 +1012,8 @@ class ResponsesHandler:
     ui_locale: str | None = None
     schedule_id: str | None = None
     schedule_timezone: str | None = None
+    wrap_up_attempt_id: str | None = None
+    adopt_missing_conversation: bool = True
 
     def __init__(
         self,
@@ -1022,6 +1024,8 @@ class ResponsesHandler:
         ui_locale: str | None = None,
         schedule_id: str | None = None,
         schedule_timezone: str | None = None,
+        wrap_up_attempt_id: str | None = None,
+        adopt_missing_conversation: bool = True,
     ) -> None:
         self.principal = principal
         # The app's language, normalized from X-Cowork-UI-Locale
@@ -1056,6 +1060,18 @@ class ResponsesHandler:
         # The run's schedule's time zone, so the turn is told the task's
         # local date and time. Set by the scheduler only, like schedule_id.
         self.schedule_timezone = schedule_timezone
+        # The Factory Stop wrap-up whose turn this is. Set by the sidecar's
+        # own wrap-up start only (cowork.factory.anton_wrap_up), never read
+        # from the request: the turn's observers mark the turn the wrap-up's
+        # from it (TurnLifecycle.wrap_up_attempt_id), and it goes straight
+        # to the agent, whose tools write the note.
+        self.wrap_up_attempt_id = wrap_up_attempt_id
+        # Whether a request that names a conversation id no conversation has
+        # creates the conversation under that id (_read_turn_start), as the
+        # composer's first send needs. The sidecar's wrap-up start
+        # (cowork.factory.anton_wrap_up) turns it off, so a chat the person
+        # deleted refuses the start with 404 and doesn't come back.
+        self.adopt_missing_conversation = adopt_missing_conversation
         # The instant first take, started beside the gate by
         # _route_request and handed to the turn's producer if it delegates.
         self.first_take: FirstTake | None = None
@@ -1204,6 +1220,7 @@ class ResponsesHandler:
                     has_files=has_files,
                     is_comparison_side=start.comparison_pin is not None,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+                    is_wrap_up=self.wrap_up_attempt_id is not None,
                     trace_metadata=trace_metadata,
                     first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
@@ -1343,6 +1360,7 @@ class ResponsesHandler:
                     harness=self.harness_name,
                     picks=start.picks,
                     zdr=self.turn_zdr,
+                    wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
 
                 def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
@@ -1492,7 +1510,9 @@ class ResponsesHandler:
             if conv_id is not None:
                 try:
                     conversation = conversation_service.get_conversation(conv_id)
-                except ValueError:
+                except ValueError as missing:
+                    if not self.adopt_missing_conversation:
+                        raise HTTPException(status_code=404, detail="Conversation not found") from missing
                     # Unknown UUID — the composer allocates a conversation id
                     # up front so attachments can be uploaded against it before
                     # the first stream. Adopt it, otherwise those uploads strand
@@ -1590,6 +1610,7 @@ class ResponsesHandler:
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=comparison_pin is not None,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+            is_wrap_up=self.wrap_up_attempt_id is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
         ) is None
         attached_files = False
@@ -1748,6 +1769,7 @@ class ResponsesHandler:
         has_files: bool = False,
         is_comparison_side: bool = False,
         is_pinned_schedule: bool = False,
+        is_wrap_up: bool = False,
         trace_metadata: dict[str, str] | None = None,
         first_take: bool = False,
         has_doc: bool = False,
@@ -1780,6 +1802,7 @@ class ResponsesHandler:
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=is_comparison_side,
             is_pinned_schedule=is_pinned_schedule,
+            is_wrap_up=is_wrap_up,
             has_doc=has_doc,
         )
         if reason:
@@ -2234,7 +2257,7 @@ class ResponsesHandler:
         # turn_id comes from handle(): same numbering as the delegated path.
         lifecycle = TurnLifecycle(
             identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
-            harness=self.harness_name, picks=picks, zdr=self.turn_zdr,
+            harness=self.harness_name, picks=picks, zdr=self.turn_zdr, wrap_up_attempt_id=self.wrap_up_attempt_id,
         )
         handle = await registry.start(
             conversation_id=str(conversation_id),

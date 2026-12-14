@@ -612,7 +612,8 @@ STOP_SESSION_ID_MAX_CHARS = 255
 #: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
 #: src/shared/factory-contract.ts.
 StopHow = Literal["now", "wrap_up"]
-#: The fixed text Stop types into an agent once its running turn ends, and queues for a Code mode engine agent.
+#: The fixed text Stop types into an agent once its running turn ends, queues for a Code mode engine agent, and sends
+#: as an Anton agent's next turn.
 #: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
 #: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
 WRAP_UP_TEXT = "Write your resume card, then stop."
@@ -759,7 +760,10 @@ COWORK_MCP_SERVER = "cowork"
 #: each one and allow every other Cowork tool, and an engine session's Codex
 #: config approves every Cowork tool, so a test fails when a tool in
 #: ``mcp_tools.TOOLS`` can write outside Cowork, or destroy, and is missing
-#: here. Mirrored in cowork's src/shared/factory-contract.ts.
+#: here. An Anton agent gets each tool its scope allows through
+#: ``cowork.factory.anton_bridge``, with no ask of its own and no MCP request,
+#: so, as for an engine session, the tool's own ask is the only control.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
 COWORK_WRITE_TOOLS = ("pr_create_draft", "linear_issue_create")
 
 #: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and
