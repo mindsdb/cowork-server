@@ -1062,6 +1062,20 @@ class CIState(_Envelope):
     data: CIStateData
 
 
+class PartStateData(EventData):
+    #: The part's label on its work item, such as ``b``.
+    label: str = Field(min_length=1)
+    state: Literal["proposed", "running", "done", "failed", "merged", "dropped"]
+
+
+class PartState(_Envelope):
+    """A part of a split work item changed state; the event names the part's work item."""
+    kind: Literal["part.state"] = "part.state"
+    source: Literal["sidecar"] = "sidecar"
+    work_item_id: str = Field(min_length=1)
+    data: PartStateData
+
+
 class UsageRequest(_Envelope):
     kind: Literal["usage.request"] = "usage.request"
     data: RequestRecord
@@ -1126,6 +1140,7 @@ FactoryEvent = Annotated[
     | AdapterDegraded
     | PRState
     | CIState
+    | PartState
     | UsageRequest,
     Field(discriminator="kind"),
 ]

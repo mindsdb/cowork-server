@@ -12,6 +12,7 @@ from cowork.coding.redaction import REDACTED, sanitize_reporting_cuts
 from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.contract import HostedHarness
+from cowork.factory.inbox_view import in_view
 from cowork.factory.measurement_contracts import TurnOpener
 from cowork.factory.resume_effort import stop_effort_level
 
@@ -217,7 +218,10 @@ def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpene
                 **envelope, data=events.LimitResumeNeededData(notification_type=payload.notification_type),
             ))
         case hook_inputs.Notification(notification_type="idle_prompt"):
-            return HookObservation(events.WaitingUser(**envelope))
+            # A wait marks the work item New only while the agent's page is out of view.
+            return HookObservation(events.WaitingUser(
+                **envelope, data=events.WaitingUserData(marked_new=not in_view(session_id=envelope["session_id"])),
+            ))
         case hook_inputs.SubagentStart():
             return HookObservation(events.SubagentStarted(
                 **envelope, data=events.SubagentStartedData(agent_id=payload.agent_id, agent_type=payload.agent_type),

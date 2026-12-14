@@ -182,6 +182,73 @@ def one_line_summary(*, text: str | None) -> str | None:
     return " ".join(strip_hidden_characters(text=text).split()) or None
 
 
+_LINE_MARKERS = re.compile(r"^(?:>\s*)*(?:[-*+]\s+|\d+[.)]\s+)?(?:\[[ xX]\]\s+)?")
+#: An ATX heading: one to six hashes, then a space or the line's end, so "#812 fixes the retry" is text.
+_HEADING = re.compile(r"#{1,6}(\s|$)")
+_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+#: A code span, whose text stays as written.
+_CODE_SPAN = re.compile(r"(?<!`)(`+)([^`]+)\1(?!`)")
+#: Where a code span's text waits while the marks around it come off. ``strip_hidden_characters`` takes every NUL
+#: out of the line first, so only a held span reads as one.
+_HELD_CODE = re.compile(r"\x00(\d+)\x00")
+#: A strong, emphasis or strikethrough pair around text that starts and ends with no space. An underscore pair
+#: opens and closes only at a word's edge, so ``snake_case`` keeps its underscores.
+_PAIRED_MARKS = re.compile(
+    r"\*\*(?=\S)([^*]+)(?<=\S)\*\*"
+    r"|(?<!\w)__(?=\S)([^_]+)(?<=\S)__(?!\w)"
+    r"|~~(?=\S)([^~]+)(?<=\S)~~"
+    r"|\*(?=\S)([^*]+)(?<=\S)\*"
+    r"|(?<!\w)_(?=\S)([^_]+)(?<=\S)_(?!\w)"
+)
+#: The most of one line the summary line reads. It keeps only ``PAGE_SUMMARY_MAX_CHARS`` of it, and the bound keeps
+#: the marks' passes over a long line, up to ``LIBRARY_MAX_BODY_BYTES``, short.
+_SUMMARY_SCAN_CHARS = 4 * PAGE_SUMMARY_MAX_CHARS
+
+
+def _unmarked(*, text: str) -> str:
+    """``text`` with each link and each paired Markdown mark taken off, and the text they mark kept. A code span's
+    text stays as written, and a lone ``*``, ``_`` or backtick stays."""
+    codes: list[str] = []
+
+    def hold(match: re.Match[str]) -> str:
+        codes.append(match[2])
+        return f"\x00{len(codes) - 1}\x00"
+
+    def inner(match: re.Match[str]) -> str:
+        return next(part for part in match.groups() if part is not None)
+
+    text = _LINK.sub(r"\1", _CODE_SPAN.sub(hold, strip_hidden_characters(text=text)))
+    # Each pass takes off the pairs it finds, so a pair inside another, as in ``***x***``, comes off on a later pass.
+    while (unmarked := _PAIRED_MARKS.sub(inner, text)) != text:
+        text = unmarked
+    return _HELD_CODE.sub(lambda match: codes[int(match[1])], text)
+
+
+def _capped(text: str) -> str:
+    """``text`` within ``PAGE_SUMMARY_MAX_CHARS`` code points, ending in an ellipsis where it is cut."""
+    return text if len(text) <= PAGE_SUMMARY_MAX_CHARS else text[:PAGE_SUMMARY_MAX_CHARS - 1] + "…"
+
+
+def summary_line(*, markdown: str, title: str) -> str:
+    """A page's summary line: the first non-blank line of its body that is not a
+    heading, with its paired Markdown marks taken off, or its title when it has
+    no such line, within ``PAGE_SUMMARY_MAX_CHARS``.
+
+    The Inbox's "New finding" line and an agent's ``last_finding`` both read it.
+    """
+    fenced = False
+    for raw in markdown.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced or not line or _HEADING.match(line) or set(line) <= set("-=*_ |:"):
+            continue
+        if text := one_line_summary(text=_unmarked(text=_LINE_MARKERS.sub("", line[:_SUMMARY_SCAN_CHARS]))):
+            return _capped(text)
+    return _capped(one_line_summary(text=title) or title)
+
+
 def _folded_summary(value: object) -> object:
     return one_line_summary(text=value) if isinstance(value, str) else value
 

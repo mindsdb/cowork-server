@@ -7,7 +7,7 @@ import os
 import shutil
 import sqlite3
 import stat
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, date, datetime
 from functools import partial
@@ -50,6 +50,7 @@ from cowork.factory.library_contracts import (
     PageWriteResult,
     description_markdown,
     initial_path,
+    summary_line,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_section import read_needs_your_word, with_answer
@@ -286,6 +287,29 @@ def _with_log_entry(*, body: str, entry: str, day: date) -> str:
 
 #: The largest integer SQLite stores, so no stored version number is larger.
 _MAX_STORED_VERSION = 2**63 - 1
+
+
+def page_summary_lines(*, session: Session, page_ids: Collection[str]) -> dict[str, str]:
+    """Each page's summary line from its head version (``summary_line``), by page ID, in one read; a page that is
+    gone has no entry."""
+    rows = session.exec(
+        select(LibraryPageRow.page_id, LibraryPageRow.title, PageBlobRow.body)
+        .outerjoin(PageVersionRow, and_(
+            col(PageVersionRow.page_id) == col(LibraryPageRow.page_id),
+            col(PageVersionRow.version) == col(LibraryPageRow.head_version),
+        ))
+        .outerjoin(PageBlobRow, col(PageBlobRow.sha256) == col(PageVersionRow.sha256))
+        .where(col(LibraryPageRow.page_id).in_(page_ids))
+    ).all()
+    return {
+        page_id: summary_line(markdown=_markdown(body=body) if body is not None else "", title=title)
+        for page_id, title, body in rows
+    }
+
+
+def page_summary_line(*, session: Session, page_id: str) -> str | None:
+    """The page's summary line from its head version (``summary_line``), or None when the page is gone."""
+    return page_summary_lines(session=session, page_ids=[page_id]).get(page_id)
 
 
 def _is_version_number(*, version: int) -> bool:

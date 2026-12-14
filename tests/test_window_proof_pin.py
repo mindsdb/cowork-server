@@ -262,6 +262,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "close or drop a selection of the person's work items and authorize cleanup across their repositories"
     ),
     ("/api/v1/factory/work-items/bulk/undo", ("POST",)): "restore the group of work items the person dropped",
+    ("/api/v1/factory/work-items/{work_item_id}/read", ("POST",)): "mark the person's Inbox entry seen",
+    ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
+    ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
     ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
