@@ -478,7 +478,8 @@ def test_the_answer_history_route_and_body():
 
 def test_the_library_folder_routes_and_bodies():
     """A project's own Library folder, as cowork's src/shared/factory-contract.ts mirrors it: the
-    routes the setting row calls, their bodies, a refusal's detail, and the page summary's file origin."""
+    routes the setting row calls, their bodies, a refusal's detail, and the page summary's file origin.
+    The project-library-folder contract marker stands for all of them."""
     from fastapi.routing import APIRoute
 
     from cowork.factory.library_contracts import LibraryPage
@@ -488,8 +489,10 @@ def test_the_library_folder_routes_and_bodies():
         ProjectLibraryFolderListing,
         ProjectLibraryFolderSave,
     )
+    from cowork.factory.schemas import factory_api_markers
     from cowork.server import create_app
 
+    assert "project-library-folder" in factory_api_markers()
     served = {
         (route.path, method)
         for route in create_app().routes if isinstance(route, APIRoute)
