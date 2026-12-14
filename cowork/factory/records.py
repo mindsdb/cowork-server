@@ -119,6 +119,7 @@ class _SessionRecordFields(BaseModel):
     interventions: dict[InterventionKind, int]
     outcome: Literal["merged", "accepted", "abandoned", "open"]
     outcome_source: Literal["pr", "work_item", "none"]
+    finished_at: AwareDatetime | None = None
     findings: FindingCounts | None
     started_at: AwareDatetime
     ended_at: AwareDatetime | None
@@ -464,7 +465,7 @@ def read_session_record(*, db_uri: str, session_id: str) -> SessionRecord | None
 
 def session_record(*, row: FactorySessionRecordRow) -> SessionRecord:
     """A stored record, read as the arm its ``started_by`` names."""
-    return _SESSION_RECORD.validate_python(row.model_dump())
+    return _SESSION_RECORD.validate_python(row.model_dump(exclude={"verified_launch_item"}))
 
 
 def read_conversations(*, db_uri: str, session_id: str) -> list[ConversationRecord]:
@@ -595,18 +596,23 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
         )
         return
     work_kind = flow_step = source_ref = repo = branch = None
-    outcome, outcome_source = "open", "none"
+    outcome, outcome_source, finished_at = "open", "none", None
     item = _joined_work_item(session=session, session_id=event.session_id, work_item_id=event.work_item_id)
-    if item is None and event.work_item_id and data.started_by in ("flow_step", "library_update"):
+    reserved = False
+    if item is None and event.work_item_id and event.source == "launcher" and data.started_by in ("flow_step", "library_update"):
         # Hosted setup has reserved a hand-off's click, such as a run again of
         # an update agent. Its process joins the item only after spawn, but its
         # attempt already has the approved launch context.
         claim = session.exec(select(AskRow.ask_id).where(
             AskRow.launch_session_id == event.session_id, AskRow.work_item_id == event.work_item_id,
-            AskRow.user_id == event.user_id, AskRow.project_id == event.project_id, col(AskRow.handoff).is_not(None),
+            AskRow.user_id == event.user_id, AskRow.project_id == event.project_id, AskRow.kind == "next_agent",
+            AskRow.state == "answered", AskRow.decision == "start", col(AskRow.handoff).is_not(None),
+            col(AskRow.go_pick)["harness"].as_string() == event.harness,
+            col(AskRow.go_pick)["flow_agent"].as_string() == data.flow_agent,
         )).first()
         if claim:
             item = session.get(FactoryWorkItemRow, event.work_item_id)
+            reserved = item is not None and (item.owner_user_id, item.project_id) == (event.user_id, event.project_id)
     if item is not None and (item.owner_user_id, item.project_id) == (event.user_id, event.project_id):
         work_kind = item.work_kind
         flow_step = data.flow_agent if data.started_by == "flow_step" else item.flow_step
@@ -619,14 +625,14 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
             .limit(1)
         ).first()
         branch = None if data.flow_agent in NO_CODE_AGENTS else item.branch
-        if item.prs:
-            from cowork.factory import measurement_rollup_tables as totals
+        from cowork.factory import measurement_rollup_tables as totals
 
-            inherited = session.scalar(select(totals.items.c.outcome).where(
-                totals.items.c.work_item_id == event.work_item_id
-            ))
-            if inherited in {"open", "merged", "abandoned"}:
-                outcome, outcome_source = inherited, "pr"
+        inherited = session.execute(select(totals.items.c.outcome, totals.items.c.finished_at).where(
+            totals.items.c.work_item_id == item.id
+        )).first()
+        if inherited and inherited.outcome in {"open", "accepted", "merged", "abandoned"}:
+            outcome, finished_at = inherited
+            outcome_source = "pr" if item.prs else "work_item"
     values: dict[str, Any] = dict(
         session_id=event.session_id, schema_version=SCHEMA_VERSION, record_version=1, started_by=data.started_by,
         update_page_id=data.update_page_id, user_id=event.user_id, project_id=event.project_id, work_item_id=event.work_item_id,
@@ -634,12 +640,12 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
         source_ref=source_ref, repo=repo, branch=branch, confirmed_worktrees=[], prs=[], attempt=data.attempt, redo_of=data.redo_of,
         continues=data.continues, launch=data.launch.model_dump(mode="json"), agent=event.harness,
         harness_version=data.harness_version, models=[], working_seconds=0.0, elapsed_seconds=0.0, usd_list=0,
-        usd_unpriced_requests=0, interventions={}, outcome=outcome, outcome_source=outcome_source, findings=None,
+        usd_unpriced_requests=0, interventions={}, outcome=outcome, outcome_source=outcome_source, finished_at=finished_at, findings=None,
         started_at=at, ended_at=None, last_activity_at=at,
     )
     # A value no read could parse fails here, inside the savepoint, and never commits.
     _SESSION_RECORD.validate_python(values)
-    session.add(FactorySessionRecordRow(**values))
+    session.add(FactorySessionRecordRow(**values, verified_launch_item=reserved))
 
 
 def _relaunch(*, session: Session, record: FactorySessionRecordRow, data: SessionLaunchingData, at: datetime) -> None:

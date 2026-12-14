@@ -1,0 +1,608 @@
+"""Close inspects and removes only this work item's real local Git branches and folders."""
+
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from sqlmodel import select
+
+from cowork.coding.project_models import RepositoryResource
+from cowork.coding.workspace import WorkspaceError
+from cowork.factory import work_item_cleanup as cleanup, worktrees
+from cowork.factory.branch_ownership import branch_generation
+from cowork.factory.models import FactoryBranchWorktree, FactoryWorkItemRepositoryRow, FactoryWorktree
+from cowork.factory.work_item_branch import checkout_identity
+from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_items import create_work_item, record_branch
+from cowork.factory.worktree_roots import legacy_root, prepare_managed_root
+from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory.test_work_item_branch import Repository, api, git  # noqa: F401 (shared endpoint fixture)
+
+
+@pytest.fixture
+def make_item(tmp_path, factory_home, factory_work_item_project, add_work_item_project_resources, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def make(*names):
+        repos = {name: Repository(tmp_path, name) for name in names}
+        for name, repo in repos.items():
+            add_work_item_project_resources(RepositoryResource(
+                id=name, name=name, source_url=f"https://github.com/example/{name}", local_path=str(repo.checkout),
+                default_branch="staging",
+            ))
+        item = create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project,
+                                item=WorkItemCreate(title="Close with checks"))
+        for repo in repos.values():
+            git(repo.checkout, "branch", "--no-track", "factory-test", "staging")
+        record_branch(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id, branch="factory-test",
+                      created={name: datetime.now(UTC) for name in repos},
+                      generations={name: branch_generation(repo.checkout / ".git", "factory-test") for name, repo in repos.items()},
+                      checkout_receipts={name: checkout_identity(repo.checkout / ".git") for name, repo in repos.items()})
+        args = {"db_uri": factory_home.db_uri, "owner": "owner", "work_item_id": item.id}
+        return args, repos
+
+    return make
+
+
+def make_folder(args, repo, *, branch="factory-test", holder=None):
+    root = legacy_root()
+    prepare_managed_root(root)
+    key = "bw_" + uuid4().hex + uuid4().hex
+    folder = root / "workspaces" / key / repo.name
+    worktrees._private_folders(root, "workspaces", key)
+    git(repo.checkout, "worktree", "add", "--", str(folder), branch)
+    worktrees._private_folders(root, "workspaces", key, repo.name)
+    with write_transaction(db_uri=args["db_uri"]) as db:
+        row = FactoryWorktree(
+            public_id="wt_" + uuid4().hex, owner_user_id=args["owner"], session_id=key,
+            work_item_id=args["work_item_id"], position=0, kind="worktree", resource_id=repo.name,
+            source_path=str(repo.checkout), path=str(folder), root_path=str(root),
+            commit=git(folder, "rev-parse", "HEAD"), base_branch="staging", created_at=datetime.now(UTC),
+        )
+        db.add(row)
+        db.flush()
+        db.add(FactoryBranchWorktree(worktree_id=row.id, resource_id=repo.name, branch=branch,
+                                     work_item_id=args["work_item_id"], holder_session_id=holder,
+                                     branch_generation=branch_generation(repo.checkout / ".git", branch)))
+        return row.id, folder
+
+
+def test_same_path_and_staged_bytes_and_moves_require_fresh_consent(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    _, folder = make_folder(args, repo)
+    scratch = folder / "scratch file"
+    scratch.write_bytes(b"one")
+    first = cleanup.inspect_item(**args)
+    assert first.files == [{"repo": "example/api", "branch": "factory-test", "path": scratch.name}]
+    scratch.write_bytes(b"two")
+    assert cleanup.apply_item(**args, confirmed=first).status == "changed"
+    assert scratch.read_bytes() == b"two"
+
+    git(folder, "add", "--", scratch.name)
+    scratch.write_bytes(b"three")
+    staged = cleanup.inspect_item(**args)
+    scratch.write_bytes(b"different staged bytes")
+    git(folder, "add", "--", scratch.name)
+    scratch.write_bytes(b"three")
+    assert cleanup.apply_item(**args, confirmed=staged).status == "changed"
+    assert folder.exists()
+    fresh = cleanup.inspect_item(**args)
+    assert cleanup.apply_item(**args, confirmed=fresh).status == "complete"
+    assert not folder.exists()
+    assert (repo.checkout / "notes.txt").read_text() == "the user's own edit\n"
+
+
+def test_new_unpushed_tip_after_holder_release_needs_consent_and_remote_survives(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    row_id, folder = make_folder(args, repo, holder="build")
+    before = cleanup.inspect_item(**args)
+    assert before.unavailable == [] and before.branches == []
+    assert cleanup.apply_item(**args, confirmed=before).status == "held"
+    git(folder, "commit", "--allow-empty", "-m", "local only")
+    assert not git(folder, "for-each-ref", "--format=%(upstream)", "refs/heads/factory-test")
+    with write_transaction(db_uri=args["db_uri"]) as db:
+        db.get(FactoryBranchWorktree, row_id).holder_session_id = None
+    changed = cleanup.apply_item(**args, confirmed=before)
+    assert changed.status == "changed" and changed.remaining == before
+    assert cleanup.inspect_item(**args).branches == [{"repo": "example/api", "branch": "factory-test"}]
+
+    git(folder, "push", "-q", "origin", "HEAD:refs/heads/factory-test")
+    published = git(repo.remote, "rev-parse", "refs/heads/factory-test")
+    saved = cleanup.inspect_item(**args)
+    assert saved.branches == []
+    assert cleanup.apply_item(**args, confirmed=saved).status == "complete"
+    assert git(repo.remote, "rev-parse", "refs/heads/factory-test") == published
+    assert not git(repo.checkout, "branch", "--list", "factory-test")
+    # A later close and a redelivered cleanup must both leave the user's reuse of this name alone.
+    git(repo.checkout, "branch", "factory-test", "main")
+    assert cleanup.inspect_item(**args).targets == []
+    assert cleanup.apply_item(**args, confirmed=saved).status == "complete"
+    assert git(repo.checkout, "rev-parse", "factory-test") == git(repo.checkout, "rev-parse", "main")
+
+
+def test_partial_multi_repo_cleanup_rechecks_tip_after_interrupt(make_item, monkeypatch):
+    args, repos = make_item("api", "web")
+    for repo in repos.values():
+        make_folder(args, repo)
+    confirmed = cleanup.inspect_item(**args)
+    remove = cleanup._retire_folder
+    calls = []
+    def interrupt(**kwargs):
+        calls.append(kwargs["location"].key)
+        if len(calls) == 2:
+            raise WorkspaceError("Simulated unavailable volume")
+        return remove(**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(cleanup, "_retire_folder", interrupt)
+        partial = cleanup.apply_item(**args, confirmed=confirmed)
+    assert partial.status == "unavailable"
+    assert [t.resource_id for t in partial.remaining.targets] == ["web"]
+    assert not git(repos["api"].checkout, "branch", "--list", "factory-test")
+    assert git(repos["web"].checkout, "branch", "--list", "factory-test")
+
+    # Simulate sidecar restart from the saved grant. A new edit in the second folder is not covered.
+    resumed = cleanup.CleanupInventory.model_validate_json(partial.remaining.model_dump_json())
+    remaining = resumed.targets[0]
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        row = db.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == remaining.worktree_id)).one()
+        folder = Path(row.path)
+    (folder / "after restart").write_text("keep me")
+    assert cleanup.apply_item(**args, confirmed=resumed).status == "changed"
+    assert (folder / "after restart").read_text() == "keep me"
+    assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+
+
+def test_foreign_checkout_and_unavailable_remote_do_not_qualify_as_clean(make_item, tmp_path):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    saved = cleanup.inspect_item(**args)
+    foreign = tmp_path / "my working folder"
+    git(repo.checkout, "worktree", "add", "--", str(foreign), "factory-test")
+    assert cleanup.inspect_item(**args).unavailable
+    assert cleanup.apply_item(**args, confirmed=saved).status == "unavailable"
+    assert git(foreign, "branch", "--show-current") == "factory-test"
+    git(foreign, "switch", "--detach")
+    git(repo.checkout, "remote", "set-url", "origin", str(tmp_path / "absent"))
+    assert cleanup.inspect_item(**args).unavailable
+    assert cleanup.apply_item(**args, confirmed=saved).status == "unavailable"
+    assert git(repo.checkout, "branch", "--list", "factory-test")
+
+
+def test_cleanup_includes_only_proven_part_branches(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    git(repo.checkout, "branch", "factory-test-a", "factory-test")
+    make_folder(args, repo, branch="factory-test-a")
+    git(repo.checkout, "branch", "factory-test-b", "factory-test")
+    inventory = cleanup.inspect_item(**args)
+    assert {target.branch for target in inventory.targets} == {"factory-test", "factory-test-a"}
+    assert cleanup.apply_item(**args, confirmed=inventory).status == "complete"
+    assert not git(repo.checkout, "branch", "--list", "factory-test-a")
+    assert git(repo.checkout, "branch", "--list", "factory-test-b")
+
+
+def test_edit_at_actual_move_boundary_is_restored_for_fresh_consent(make_item, monkeypatch):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    scratch = folder / "scratch"
+    scratch.write_bytes(b"confirmed")
+    consent = cleanup.inspect_item(**args)
+    move = cleanup.dir_rename_exclusively
+
+    def edit_before_move(source, name, dest, new_name):
+        if source.path / name == folder:
+            scratch.write_bytes(b"written during removal")
+        return move(source, name, dest, new_name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cleanup, "dir_rename_exclusively", edit_before_move)
+        assert cleanup.apply_item(**args, confirmed=consent).status == "changed"
+    assert scratch.read_bytes() == b"written during removal"
+    assert git(folder, "branch", "--show-current") == "factory-test"
+    assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+
+
+def test_replacement_at_move_boundary_is_preserved(make_item, monkeypatch):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    saved = cleanup.inspect_item(**args)
+    moved = folder.with_name("old-folder")
+    rename = cleanup.dir_rename_exclusively
+
+    def replace_before_move(source, name, dest, new_name):
+        if source.path / name == folder:
+            folder.rename(moved)
+            folder.mkdir(mode=0o700)
+            (folder / "personal").write_text("leave this alone")
+        return rename(source, name, dest, new_name)
+
+    monkeypatch.setattr(cleanup, "dir_rename_exclusively", replace_before_move)
+    assert cleanup.apply_item(**args, confirmed=saved).status == "unavailable"
+    assert (folder / "personal").read_text() == "leave this alone"
+    assert (moved / ".git").is_file()
+
+
+def test_git_ignored_contents_survive_a_clean_close_and_folder_record_crash(make_item, monkeypatch):
+    args, repos = make_item("api")
+    expected_id, folder = make_folder(args, repos["api"])
+    git(folder, "config", "core.excludesFile", str(folder.parent / "ignore"))
+    (folder.parent / "ignore").write_text("cache/\n*.secret\n")
+    cached = folder / "cache" / "nested"
+    cached.mkdir(parents=True)
+    (cached / "payload").write_bytes(b"keep cache")
+    tracked_parent = folder / "deep"
+    tracked_parent.mkdir()
+    (tracked_parent / "local.secret").write_text("private setting")
+    (tracked_parent / "tracked").touch()
+    git(folder, "add", "deep/tracked")
+    git(folder, "commit", "-m", "tracked neighbor")
+    git(folder, "push", "origin", "HEAD:factory-test")
+    authorized = cleanup.inspect_item(**args)
+    assert authorized.files == [] and authorized.branches == [] and not authorized.unavailable
+
+    def crash(*, db_uri, row_id, owner_user_id, work_item_id):
+        assert (db_uri, row_id, owner_user_id, work_item_id) == (args["db_uri"], expected_id, args["owner"], args["work_item_id"])
+        raise WorkspaceError("interrupted before SQLite recorded folder removal")
+    with monkeypatch.context() as patch:
+        patch.setattr(worktrees, "_mark_removed", crash)
+        first = cleanup.apply_item(**args, confirmed=authorized)
+    assert first.status == "unavailable" and not folder.exists()
+    retained = legacy_root() / "retained-worktrees" / args["work_item_id"]
+    assert next(retained.glob("*/*/files/cache/nested/payload")).read_bytes() == b"keep cache"
+    assert next(retained.glob("*/*/files/deep/local.secret")).read_text() == "private setting"
+    fresh = cleanup.inspect_item(**args)
+    assert not fresh.unavailable and fresh.files == []
+    assert cleanup.apply_item(**args, confirmed=fresh).status == "complete"
+    assert not git(repos["api"].checkout, "branch", "--list", "factory-test")
+
+
+def test_reopened_start_rechecks_freed_name_and_keeps_user_replacement(api):
+    repo = api.repository("api")
+    item_id = api.work_item()
+    started = api.create(item_id)
+    assert started.status_code == 200, started.text
+    name = started.json()["branch"]
+    args = {"db_uri": api.db_uri, "owner": "owner", "work_item_id": item_id}
+    assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+    assert api.check(item_id).json()["repositories"][0]["state"] == "free"
+    git(repo.checkout, "branch", "--no-track", name, "staging")
+    assert api.check(item_id).json()["repositories"][0]["state"] == "taken"
+    assert api.create(item_id).status_code == 409
+    git(repo.checkout, "branch", "-d", name)
+    old = api.item(item_id).repositories[0].branch_created_at
+    restarted = api.create(item_id)
+    assert restarted.status_code == 200, restarted.text
+    assert api.item(item_id).repositories[0].branch_created_at == old
+    assert cleanup.inspect_item(**args).targets[0].branch == name
+
+def test_branch_only_receipt_refuses_another_clone_even_at_the_same_path(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    authorized = cleanup.inspect_item(**args)
+    saved = repo.checkout.with_name("original")
+    repo.checkout.rename(saved)
+    git(saved.parent, "clone", "-q", str(repo.remote), str(repo.checkout))
+    git(repo.checkout, "branch", "--no-track", "factory-test", "origin/staging")
+    assert cleanup.inspect_item(**args).unavailable
+    assert cleanup.apply_item(**args, confirmed=authorized).status == "unavailable"
+    assert git(repo.checkout, "branch", "--list", "factory-test")
+    assert git(saved, "branch", "--list", "factory-test")
+
+
+def test_upgrade_branch_only_without_saved_checkout_keeps_ambiguous_local_ref(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    with write_transaction(db_uri=args["db_uri"]) as db:
+        db.exec(select(FactoryWorkItemRepositoryRow).where(
+            FactoryWorkItemRepositoryRow.work_item_id == args["work_item_id"],
+        )).one().branch_checkout = None
+    inventory = cleanup.inspect_item(**args)
+    assert inventory.targets[0].preserve_ref and not inventory.unavailable
+    assert cleanup.apply_item(**args, confirmed=inventory).status == "complete"
+    assert git(repo.checkout, "branch", "--list", "factory-test")
+    assert cleanup.inspect_item(**args).targets == []
+
+
+def test_remote_rewind_requires_consent_even_if_branch_and_first_warning_look_identical(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    base = git(repo.checkout, "rev-parse", "factory-test")
+    tree = git(repo.checkout, "rev-parse", "factory-test^{tree}")
+    middle = git(repo.checkout, "commit-tree", tree, "-p", base, "-m", "first")
+    tip = git(repo.checkout, "commit-tree", tree, "-p", middle, "-m", "second")
+    git(repo.checkout, "update-ref", "refs/heads/factory-test", tip, base)
+    git(repo.checkout, "push", "origin", middle + ":refs/heads/factory-test")
+    authorized = cleanup.inspect_item(**args)
+    git(repo.checkout, "push", "--force", "origin", base + ":refs/heads/factory-test")
+    current = cleanup.inspect_item(**args)
+    assert current.branches == authorized.branches != []
+    assert current.targets[0].tip == authorized.targets[0].tip
+    assert cleanup.apply_item(**args, confirmed=authorized).status == "changed"
+    assert git(repo.checkout, "rev-parse", "factory-test") == tip
+
+def test_dirty_paths_in_main_and_part_are_distinguished(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    git(repo.checkout, "branch", "factory-test-a", "factory-test")
+    for branch in ("factory-test", "factory-test-a"):
+        _, folder = make_folder(args, repo, branch=branch)
+        (folder / "README.md").write_text(branch)
+    assert cleanup.inspect_item(**args).files == [
+        {"repo": "example/api", "branch": branch, "path": "README.md"} for branch in ("factory-test", "factory-test-a")
+    ]
+
+
+@pytest.mark.parametrize("recreated", [True, False])
+def test_reopen_recovers_staging_after_process_exit_and_never_overwrites_a_new_folder(make_item, monkeypatch, recreated):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    _, folder = make_folder(args, repo)
+    (folder / "unfinished").write_text("original")
+    consent = cleanup.inspect_item(**args)
+
+    write = cleanup.dir_atomic_write
+    def killed(parent, name, **kwargs):
+        if name != "retired":
+            return write(parent, name, **kwargs)
+        raise SystemExit("interrupted after Git registration moved")
+    with monkeypatch.context() as patch:
+        patch.setattr(cleanup, "dir_atomic_write", killed)
+        with pytest.raises(SystemExit):
+            cleanup.apply_item(**args, confirmed=consent)
+    assert not folder.exists()
+    if recreated:
+        folder.mkdir(mode=0o700)
+        (folder / "replacement").write_text("keep this too")
+        with pytest.raises(cleanup.RestoreRefused, match="both folders were kept"):
+            cleanup.restore_item(**args, confirmed=consent)
+        assert (folder / "replacement").read_text() == "keep this too"
+        folder.rename(folder.with_name("recreated"))
+    cleanup.restore_item(**args, confirmed=consent)
+    assert (folder / "unfinished").read_text() == "original"
+    assert git(folder, "branch", "--show-current") == "factory-test"
+    assert cleanup.inspect_item(**args) == consent
+
+def test_an_untracked_nested_repository_with_its_own_history_is_left_in_place(make_item):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    nested = folder / "local-lib"
+    git(folder, "init", "-q", "-b", "main", str(nested))
+    git(nested, "commit", "--allow-empty", "-m", "only copy")
+    tip = git(nested, "rev-parse", "HEAD")
+    inventory = cleanup.inspect_item(**args)
+    assert inventory.unavailable and "nested repository" in inventory.unavailable[0]
+    assert cleanup.apply_item(**args, confirmed=inventory).status == "unavailable"
+    assert git(nested, "rev-parse", "HEAD") == tip
+
+def test_failed_final_check_restores_ignored_files_with_their_checkout(make_item, monkeypatch):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    git(folder, "config", "core.excludesFile", str(folder.parent / "ignore"))
+    (folder.parent / "ignore").write_text("cache/\n")
+    cache = folder / "cache"
+    cache.mkdir()
+    (cache / "saved").write_text("preserve")
+    edited = folder / "unfinished"
+    edited.write_text("confirmed")
+    consent = cleanup.inspect_item(**args)
+    write = cleanup.dir_atomic_write
+    with edited.open("r+b", buffering=0) as writer:
+        def change_while_staged(parent, name, **kwargs):
+            write(parent, name, **kwargs)
+            if name == "retired":
+                writer.write(b"written through the existing handle")
+        with monkeypatch.context() as patch:
+            patch.setattr(cleanup, "dir_atomic_write", change_while_staged)
+            assert cleanup.apply_item(**args, confirmed=consent).status == "changed"
+    assert edited.read_text() == "written through the existing handle"
+    assert (cache / "saved").read_text() == "preserve"
+    assert git(folder, "branch", "--show-current") == "factory-test"
+    assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+
+
+def test_removal_timestamp_is_scoped_to_the_owner_and_item(make_item):
+    args, repos = make_item("api")
+    row_id, _ = make_folder(args, repos["api"])
+    scope = dict(db_uri=args["db_uri"], row_id=row_id, owner_user_id=args["owner"], work_item_id=args["work_item_id"])
+    for different in ({"owner_user_id": "someone else"}, {"work_item_id": None}, {"work_item_id": str(uuid4())}):
+        worktrees._mark_removed(**(scope | different))
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        assert db.get(FactoryWorktree, row_id).removed_at is None
+    worktrees._mark_removed(**scope)
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        first = db.get(FactoryWorktree, row_id).removed_at
+    worktrees._mark_removed(**scope)
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        assert first is not None and db.get(FactoryWorktree, row_id).removed_at == first
+
+
+def test_nonempty_uninitialized_submodule_is_protected(make_item):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    git(folder, "update-index", "--add", "--cacheinfo", f"160000,{git(folder, 'rev-parse', 'HEAD')},vendor/dep")
+    git(folder, "commit", "-m", "record submodule")
+    git(folder, "push", "origin", "HEAD:factory-test")
+    module = folder / "vendor" / "dep"
+    module.mkdir(parents=True)
+    empty = cleanup.inspect_item(**args)
+    assert not empty.unavailable and not empty.files
+    local = module / "notes"
+    local.write_text("only copy")
+    assert git(folder, "status", "--porcelain=v2", "--untracked-files=all") == ""
+    assert cleanup.inspect_item(**args).unavailable
+    assert cleanup.apply_item(**args, confirmed=empty).status == "unavailable"
+    assert local.read_text() == "only copy"
+
+
+def test_recovery_preserves_mixed_ignored_files_and_writes_after_final_check(make_item, monkeypatch):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    git(folder, "config", "core.excludesFile", str(folder.parent / "ignore"))
+    (folder.parent / "ignore").write_text("*.secret\n")
+    mixed = folder / "local"
+    mixed.mkdir()
+    (mixed / "config.secret").write_text("credentials")
+    scratch = mixed / "review.txt"
+    scratch.write_text("approved")
+    grant = cleanup.inspect_item(**args)
+    assert [f["path"] for f in grant.files] == ["local/review.txt"]
+    move = cleanup.dir_rename_exclusively
+    with scratch.open("r+b", buffering=0) as writer:
+        def write_after_scan(parent, name, dest, new_name):
+            if name == "checkout" and "retained-worktrees" in dest.path.parts:
+                writer.write(b"after final scan")
+                (parent.path / name / "local" / "late.secret").write_text("late")
+            move(parent, name, dest, new_name)
+        monkeypatch.setattr(cleanup, "dir_rename_exclusively", write_after_scan)
+        assert cleanup.apply_item(**args, confirmed=grant).status == "complete"
+    recovery, = (legacy_root() / "retained-worktrees" / args["work_item_id"]).glob("*/*/files/local")
+    assert (recovery / "config.secret").read_text() == "credentials"
+    assert (recovery / "late.secret").read_text() == "late"
+    assert (recovery / "review.txt").read_text() == "after final scan"
+    assert not folder.exists()
+
+
+def test_incomplete_git_status_preserves_original_checkout(make_item):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    grant = cleanup.inspect_item(**args)
+    unreadable = folder / "locked"
+    unreadable.mkdir()
+    note = unreadable / "notes"
+    note.write_text("local saved work")
+    unreadable.chmod(0)
+    try:
+        if os.access(unreadable, os.R_OK):
+            pytest.skip("the test account can read mode-000 directories")
+        assert cleanup.inspect_item(**args).unavailable
+        assert cleanup.apply_item(**args, confirmed=grant).status == "unavailable"
+        assert folder.exists()
+    finally:
+        unreadable.chmod(0o700)
+    assert note.read_text() == "local saved work"
+
+
+def test_replacement_before_first_close_never_inherits_branch_ownership(make_item):
+    args, repos = make_item("api")
+    source = repos["api"].checkout
+    git(source, "branch", "-m", "factory-test", "kept-original")
+    git(source, "branch", "factory-test", "staging")
+    grant = cleanup.inspect_item(**args)
+    assert grant.targets[0].preserve_ref and not grant.unavailable
+    assert cleanup.apply_item(**args, confirmed=grant).status == "complete"
+    assert git(source, "rev-parse", "refs/heads/factory-test") == git(source, "rev-parse", "kept-original")
+
+
+def test_untracked_remote_branch_name_counts_as_published(make_item):
+    args, repos = make_item("api")
+    source = repos["api"].checkout
+    base = git(source, "rev-parse", "factory-test")
+    tip = git(source, "commit-tree", "factory-test^{tree}", "-p", base, "-m", "published elsewhere")
+    git(source, "update-ref", "refs/heads/factory-test", tip, base)
+    assert cleanup.inspect_item(**args).branches
+    git(source, "push", "origin", "factory-test:reviews/feature")
+    grant = cleanup.inspect_item(**args)
+    assert not grant.branches and not grant.unavailable
+    assert cleanup.apply_item(**args, confirmed=grant).status == "complete"
+    assert git(repos["api"].remote, "rev-parse", "refs/heads/reviews/feature") == tip
+
+
+def test_rebase_in_users_checkout_keeps_its_branch(make_item):
+    import subprocess
+
+    args, repos = make_item("api")
+    source = repos["api"].checkout
+    git(source, "switch", "factory-test")
+    (source / "README.md").write_text("work item\n")
+    git(source, "commit", "-am", "work item")
+    git(source, "push", "origin", "factory-test")
+    git(source, "switch", "main")
+    (source / "README.md").write_text("new main\n")
+    git(source, "commit", "-am", "new main")
+    grant = cleanup.inspect_item(**args)
+    assert not grant.branches and not grant.unavailable
+    git(source, "switch", "factory-test")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(source, "rebase", "main")
+    assert not git(source, "branch", "--show-current")
+    assert cleanup.apply_item(**args, confirmed=grant).status == "unavailable"
+    assert git(source, "rev-parse", "factory-test") == git(source, "rev-parse", "origin/factory-test")
+
+
+@pytest.mark.parametrize("existing_branch", ["published", "missing"])
+def test_drop_reopen_and_restart_factory_branch(api, existing_branch):
+    repo = api.repository("api")
+    item_id = api.work_item()
+    response = api.create(item_id)
+    assert response.status_code == 200, response.text
+    branch = response.json()["branch"]
+    tip = git(repo.checkout, "rev-parse", branch)
+    if existing_branch == "published":
+        git(repo.checkout, "push", "origin", branch)
+    else:
+        git(repo.checkout, "branch", "-m", branch, "saved-by-user")
+    path = f"/api/v1/factory/work-items/{item_id}"
+    from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+
+    signed_in = {FACTORY_SIGNED_IN_HEADER: "1"}
+    dropped = api.http.post(path + "/drop", headers=signed_in, json={})
+    assert dropped.status_code == 200 and dropped.json()["dropped"], dropped.text
+    assert not git(repo.checkout, "branch", "--list", branch)
+    reopened = api.http.post(path + "/reopen", headers=signed_in, json={})
+    assert reopened.status_code == 200, reopened.text
+    started = api.create(item_id)
+    assert started.status_code == 200, started.text
+    assert git(repo.checkout, "rev-parse", branch) == tip
+    if existing_branch == "published":
+        assert git(repo.remote, "rev-parse", branch) == tip
+    else:
+        assert git(repo.checkout, "rev-parse", "saved-by-user") == tip
+
+
+def test_reftable_can_finish_by_relinquishing_the_unverified_ref(make_item):
+    import subprocess
+
+    args, repos = make_item("api")
+    source = repos["api"].checkout
+    tip = git(source, "rev-parse", "factory-test")
+    try:
+        git(source, "refs", "migrate", "--ref-format=reftable")
+    except subprocess.CalledProcessError as exc:
+        pytest.skip(f"installed Git does not support reftable migration: {exc.stderr.strip()}")
+    grant = cleanup.inspect_item(**args)
+    assert not grant.unavailable and grant.targets[0].preserve_ref
+    assert cleanup.apply_item(**args, confirmed=grant).status == "complete"
+    assert git(source, "rev-parse", "factory-test") == tip
+
+
+def test_another_checkout_cannot_claim_the_ref_during_retirement(make_item, tmp_path, monkeypatch):
+    import subprocess
+    from contextlib import contextmanager
+
+    args, repos = make_item("api")
+    source = repos["api"].checkout
+    user_tree = tmp_path / "user-checkout"
+    git(source, "worktree", "add", "--detach", str(user_tree), "main")
+    grant = cleanup.inspect_item(**args)
+    checked = []
+    hold = cleanup._hold_head
+
+    @contextmanager
+    def competing_checkout(*call, **kwargs):
+        if not checked:
+            with pytest.raises(subprocess.CalledProcessError):
+                git(user_tree, "switch", "factory-test")
+            checked.append(True)
+        with hold(*call, **kwargs):
+            yield
+
+    monkeypatch.setattr(cleanup, "_hold_head", competing_checkout)
+    assert cleanup.apply_item(**args, confirmed=grant).status == "complete"
+    assert checked and git(user_tree, "rev-parse", "HEAD") == git(source, "rev-parse", "main")

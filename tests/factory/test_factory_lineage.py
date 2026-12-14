@@ -132,6 +132,8 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("b4e7d2a91c06", set()),
     ("38b1a02451e9", set()),
     ("3c7a9e1d5b20", set()),
+    ("6b35af0c1ed8", set()),
+    ("ca86e8fbff19", {"9ab608e54f31"}),
     ("59b0e7267f2f", set()),
 ]
 
@@ -369,11 +371,14 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             config.attributes["connection"] = connection
             # Seed through the application at the head published before the notifier.
             command.upgrade(config, "b7f2c8104d96")
-            # The current models read update_page_id on asks and session records,
-            # which this schema lacks, so the column stands in on both tables for
-            # the seed alone, and the next block drops it again.
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN update_page_id VARCHAR")
+            # Only the seed uses current ORM mappings. Restore the original schema before testing
+            # the upgrade and rollback with the rows that the published head could actually store.
+            seed_columns = (("asks", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "finished_at", "DATETIME"),
+                            ("factory_session_records", "verified_launch_item", "BOOLEAN NOT NULL DEFAULT 0"))
+            for table, column, type_ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
         # The historical ask schema cannot serve the current broker's relaunch query.
         # Seed the launch and its session record before adding the historical ask rows below.
         with write_transaction(db_uri=factory_home.db_uri) as session:
@@ -387,8 +392,8 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             ))
         with engine.begin() as connection:
             config.attributes["connection"] = connection
-            for table in ("asks", "factory_session_records"):
-                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN update_page_id")
+            for table, column, _ in seed_columns:
+                connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
             connection.exec_driver_sql(
                 "INSERT INTO factory_pending_claude_observations "
                 "(session_id, launch_seq, digest, prompt_id, at, observation) "
@@ -516,7 +521,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_send_records", "factory_memory_folders"} | {"factory_work_item_counters"})
+                head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -783,7 +788,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
-        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports",
+        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports", "factory_lifecycle_operations",
         "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
         "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
         "factory_hosted_tabs", "factory_launch_cancellations", "factory_hosted_exits",
@@ -1251,7 +1256,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
-                "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders",
+                "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1302,7 +1307,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_project_worktree_folders", "factory_memory_folders"} - tray_tables
+                head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1374,7 +1379,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders",
+                "factory_memory_folders", "factory_lifecycle_operations",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:

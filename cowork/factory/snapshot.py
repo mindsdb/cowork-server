@@ -415,12 +415,12 @@ def _open_asks(
     return result
 
 
-def _changed_seqs(*, session: Session, owner_user_id: str) -> dict[str, int]:
+def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
     """Each work item's last seq that changes its Inbox entry, by the item's ID."""
     user_change = or_(*(
         func.json_type(FactoryEventRow.data, f"$.{field}").is_not(None) for field in INBOX_USER_FIELDS
     ))
-    rows = session.exec(
+    query = (
         select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))
         .select_from(FactoryEventRow)
         .outerjoin(FactoryWorkItemMember, col(FactoryWorkItemMember.session_id) == col(FactoryEventRow.session_id))
@@ -435,8 +435,11 @@ def _changed_seqs(*, session: Session, owner_user_id: str) -> dict[str, int]:
         )
         .group_by(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id)
     )
+    if work_item_id is not None:
+        query = query.where(or_(FactoryEventRow.work_item_id == work_item_id,
+                                col(FactoryEventRow.work_item_id).is_(None) & (FactoryWorkItemMember.work_item_id == work_item_id)))
     changed: dict[str, int] = {}
-    for event_item_id, member_item_id, seq in rows:
+    for event_item_id, member_item_id, seq in session.exec(query):
         # An event that names its work item counts for that item; otherwise
         # it counts for the item its session joined.
         item_id = event_item_id if event_item_id is not None else member_item_id

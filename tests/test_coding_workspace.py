@@ -515,6 +515,8 @@ def test_git_runner_refuses_before_spawning_in_org_mode(monkeypatch, tmp_path: P
         GitRunner().run(tmp_path, "status")
     with pytest.raises(WorkspaceError, match="not available"):
         GitRunner().run(tmp_path, "status", started=lambda _process: None)
+    with pytest.raises(WorkspaceError, match="not available"):
+        GitRunner().open_ref_transaction(tmp_path, git_dir=tmp_path, unset=())
 
     get_app_settings.cache_clear()
 

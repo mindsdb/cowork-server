@@ -24,7 +24,7 @@ Each Factory work item saves a cost line once its outcome is set, and `uv run py
 
 Start work leaves one draft in the Inbox until the person signs off or sends it back. Signing off opens the next agent’s prompt. Sending it back offers a new Start work attempt with the saved draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
 
-On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md). Each agent's launch text opens with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
+On the `factory-m0` branch, work-item agents load their kind, role and shared skills from the [built-in catalog](cowork/skills_builtin/README.md), unless a higher layer holds the same name: the operator's managed skills, the user's own skills, or a team's Git skill source switched on for the work item's Project, in that order. A skill replaces a built-in only from a folder of its name whose `cowork.builtin` names it. A server that serves no single user reads only the managed layer, where it has a managed folder, and the built-ins, and org tenancy refuses a managed folder at start. A skill that holds the name but can't go in, as one over the 8 MB limit per skill, refuses the go with 409 `skill_unavailable`, whose headers name the skill, its layer and a team skill's source. A catalog of team sources that can't be read refuses it with 409 `team_sources_unreadable`. Each agent's launch text opens with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches.
 
 Factory agents report progress and hand off in separate `step_done` calls. If an agent combines them, the MCP error explains the two calls. When the step requires Your sign-off, the hint tells the agent how to open the approval before handing off.
 
@@ -47,6 +47,16 @@ The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_
 `GET /api/v1/factory/answers` with `work_item_id` or `session_id` lists the user's closed asks for that work item or agent, newest close first, 100 to a page. Pass the page's `next_before` back as `before` for the next page. A typed answer keeps only its length. A work item's list includes its agents' asks that name no work item. A Send back keeps its note on the answered sign-off.
 
 Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. After sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
+
+## Factory work item outcomes
+
+The Factory desktop can close, drop, or reopen a work item. With no PR, Close records an accepted outcome and a finish time on the work item and its session records. Drop records an abandoned outcome. Undo restores the previous state and leaves a stopped agent stopped. An open or draft PR keeps the outcome open.
+
+When a confirmed Close or Drop includes Stop, desktop main releases the writer’s checkout after its selected launch stops and the writer is parked. The release commits first. The signed-in store’s background worker then rechecks the saved confirmation before removing local files or branches. A changed file requires a fresh confirmation. If the store closes, cleanup resumes when its owner opens it again.
+
+Cleanup preserves Git-ignored files under the selected worktree root in `retained-ignored/<worktree id>/<recovery id>/`, using their original relative paths. If a Project points to a replacement clone, restore the original checkout and retry. For an older branch with no recorded checkout, rename the local branch to keep it and retry the close.
+
+When the last qualifying PR merges, the server records the merged outcome. The work item goes to Done once its close checks pass. If an ask needs attention, an agent is still running, or local work might be lost, the desktop shows the findings before the item moves to Done.
 
 ## Factory Library
 

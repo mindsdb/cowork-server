@@ -56,9 +56,9 @@ INBOX_CHANGE_KINDS = frozenset({
     "limit.resume_needed", "failed", "interrupted", "pr.state", "ask.answered",
 })
 
-#: The work item fields only the user changes: a ``work_item.changed`` event
-#: that names one of them is the user's last action on the item.
-INBOX_USER_FIELDS = ("title", "priority", "due", "work_kind", "repositories", "state", "mode")
+#: Fields whose changes update an Inbox entry. The pending reason also advances the
+#: generation used to distinguish a new Close prompt from one another window resolved.
+INBOX_USER_FIELDS = ("title", "priority", "due", "work_kind", "repositories", "state", "mode", "pending_close")
 
 
 class SnapshotWorkItem(WorkItem):

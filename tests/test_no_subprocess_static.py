@@ -228,6 +228,12 @@ ALLOWLIST = (
     ),
     (
         "coding/workspace.py",
+        "GitRunner.open_ref_transaction",
+        "subprocess.Popen(git)",
+        "fixed shell-free update-ref protocol for a local Factory checkout, refused before spawn by _org_mode()",
+    ),
+    (
+        "coding/workspace.py",
         "GitRunner.run",
         "subprocess.CompletedProcess",
         "the result record of the Popen(git) run above; it starts no process",
