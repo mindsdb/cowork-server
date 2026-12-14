@@ -42,6 +42,7 @@ from cowork.factory.events import (
     ENVELOPE_FIELDS, FactoryEvent, Stopped, ToolUsed, TurnEnded, TurnStarted, UsageRequest, WorkItemChanged,
     WorkItemCreated,
 )
+from cowork.factory.inbox_new import mark_new
 from cowork.factory.input_contracts import MAX_INPUT_SPANS
 from cowork.factory.models import STREAM_ROW_ID, FactoryEventRow, FactoryStreamState
 from cowork.factory.notifier import notifier_for
@@ -172,6 +173,8 @@ def _append(*, session: Session, event: FactoryEvent, records: RecordWrites | No
     if records is not None:
         records(session, row)
     effects = project_session_event(session=session, row=row)
+    # The New rule reads the session's row as this event left it, in this same write.
+    mark_new(session=session, row=row)
     if effects.entered is not None or row.kind in {"mail.sent", "mail.read", "session.launching", "session.ended"}:
         from cowork.factory.mail_wake import refresh_mail
 

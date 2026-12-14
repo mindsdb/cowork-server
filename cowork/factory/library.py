@@ -45,6 +45,7 @@ from cowork.factory.library_contracts import (
     PageWriteResult,
     description_markdown,
     initial_path,
+    summary_line,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_section import read_needs_your_word, with_answer
@@ -206,6 +207,15 @@ def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: st
 
 #: The largest integer SQLite stores, so no stored version number is larger.
 _MAX_STORED_VERSION = 2**63 - 1
+
+
+def page_summary_line(*, session: Session, page_id: str) -> str | None:
+    """The page's summary line from its head version (``summary_line``), or None when the page is gone."""
+    page = session.get(LibraryPageRow, page_id)
+    if page is None:
+        return None
+    body = _version_body(session=session, page_id=page.page_id, version=page.head_version)
+    return summary_line(markdown=_markdown(body=body) if body is not None else "", title=page.title)
 
 
 def _is_version_number(*, version: int) -> bool:

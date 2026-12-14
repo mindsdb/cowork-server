@@ -292,6 +292,7 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         repo="sample/app", number=1, branch="work", linked_by="branch", state="draft", ci="pending")),
     ev.CIState(**SESSION, work_item_id="wi_1", data=ev.CIStateData(
         repo="sample/app", number=1, state="failing", failing_checks=["test"])),
+    ev.PartState(**SESSION, work_item_id="wi_1", data=ev.PartStateData(label="parser", state="done")),
     ev.UsageRequest(**SESSION, source="otel", data=ev.RequestRecord(
         session_id="s-1", conversation_index=1, turn_index=0, request_id="req-1", maker="session",
         model="opus", began_at=datetime(2026, 12, 1, tzinfo=UTC), working_seconds=1, status="ok",

@@ -10,6 +10,7 @@ from cowork.factory.claude_hook_mapping import map_observation
 from cowork.factory.event_stream import bounded_data
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
+from cowork.factory.inbox_view import report_in_view
 
 
 def observation(kind, *, login="own_login", **fields):
@@ -81,7 +82,7 @@ def test_an_interrupt_keeps_its_relay_start_and_never_one_after_its_receipt():
 @pytest.mark.parametrize(("kind", "fields", "event_kind", "data"), [
     ("SubagentStart", {"agent_id": "a", "agent_type": "Explore"}, "subagent.started", {"agent_id": "a", "agent_type": "Explore"}),
     ("PreCompact", {"trigger": "manual", "custom_instructions": "private"}, "compacted", {"trigger": "manual"}),
-    ("Notification", {"notification_type": "idle_prompt", "message": "private"}, "waiting.user", {"marked_new": False}),
+    ("Notification", {"notification_type": "idle_prompt", "message": "private"}, "waiting.user", {"marked_new": True}),
     ("Notification", {"notification_type": "quota_auto_resume_fired", "message": "private"}, "limit.resumed", {}),
     ("Notification", {"notification_type": "quota_auto_resume_stale", "message": ""}, "limit.resume_needed", {"notification_type": "quota_auto_resume_stale"}),
     ("Notification", {"notification_type": "quota_auto_resume_disabled", "message": ""}, "limit.resume_needed", {"notification_type": "quota_auto_resume_disabled"}),
@@ -89,6 +90,16 @@ def test_an_interrupt_keeps_its_relay_start_and_never_one_after_its_receipt():
 def test_observation_kinds(kind, fields, event_kind, data):
     event = map_observation(observation(kind, **fields), turn_index=1)
     assert (event.kind, event.data.model_dump()) == (event_kind, data)
+
+
+def test_an_idle_prompt_marks_nothing_new_while_the_agents_page_is_in_view():
+    """The person already sees the agent wait, so the Inbox entry stays as it was."""
+    hook = observation("Notification", notification_type="idle_prompt", message="private")
+    report_in_view(session_ids=["cowork-session"])
+    try:
+        assert map_observation(hook, turn_index=1).data.marked_new is False
+    finally:
+        report_in_view(session_ids=[])
 
 
 @pytest.mark.parametrize(("source", "mapped"), [

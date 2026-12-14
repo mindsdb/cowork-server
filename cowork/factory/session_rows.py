@@ -205,9 +205,25 @@ def _public_row(*, session: Session, stored: FactorySessionRow) -> SessionRow:
 
 
 def read_session_rows(*, session: Session) -> list[SessionRow]:
-    """Read the agents at the caller's snapshot cursor, including ended agents."""
-    rows = session.exec(select(FactorySessionRow).order_by(FactorySessionRow.session_id))
-    return [_public_row(session=session, stored=row) for row in rows]
+    """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding."""
+    from cowork.factory.library import page_summary_line
+    from cowork.factory.session_launches import latest_findings_page_ids_in_transaction
+
+    stored = list(session.exec(select(FactorySessionRow).order_by(FactorySessionRow.session_id)))
+    by_project: dict[tuple[str, str], list[str]] = {}
+    for row in stored:
+        by_project.setdefault((row.user_id, row.project_id), []).append(row.session_id)
+    pages: dict[str, str] = {}
+    for (user_id, project_id), session_ids in by_project.items():
+        pages.update(latest_findings_page_ids_in_transaction(
+            session=session, user_id=user_id, project_id=project_id, session_ids=session_ids,
+        ))
+    rows = [_public_row(session=session, stored=row) for row in stored]
+    return [
+        row.model_copy(update={"last_finding": page_summary_line(session=session, page_id=pages[row.session_id])})
+        if row.session_id in pages else row
+        for row in rows
+    ]
 
 
 def read_project_sessions_in_transaction(*, session: Session, user_id: str, project_id: str) -> list[SessionProjection]:

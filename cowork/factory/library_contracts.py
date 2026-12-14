@@ -146,6 +146,31 @@ def one_line_summary(*, text: str | None) -> str | None:
     return " ".join(strip_hidden_characters(text=text).split()) or None
 
 
+_LINE_MARKERS = re.compile(r"^(?:>\s*)*(?:[-*+]\s+|\d+[.)]\s+)?(?:\[[ xX]\]\s+)?")
+_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_EMPHASIS = re.compile(r"(\*\*|__|\*|_|~~|`)")
+
+
+def summary_line(*, markdown: str, title: str) -> str:
+    """A page's summary line: the first non-blank line of its body that is not a
+    heading, with Markdown marks stripped, or its title when it has no such line.
+
+    The Inbox's "New finding" line and an agent's ``last_finding`` both read it.
+    """
+    fenced = False
+    for raw in markdown.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced or not line or line.startswith("#") or set(line) <= set("-=*_ |:"):
+            continue
+        text = _EMPHASIS.sub("", _LINK.sub(r"\1", _LINE_MARKERS.sub("", line)))
+        if text := one_line_summary(text=text):
+            return text
+    return one_line_summary(text=title) or title
+
+
 def _folded_summary(value: object) -> object:
     return one_line_summary(text=value) if isinstance(value, str) else value
 

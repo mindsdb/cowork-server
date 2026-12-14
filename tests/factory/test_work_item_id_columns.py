@@ -25,6 +25,11 @@ ITEM_KEYS = {
     ("factory_worktrees", "work_item_id"),
     ("factory_branch_worktrees", "work_item_id"),
 }
+#: Foreign keys to a work item that revisions after the rekey add. They hold UUIDs from their first row, and a
+#: store seeded before the rekey leaves them empty.
+LATER_KEYS = {
+    ("factory_inbox_read_state", "entry_key"),
+}
 #: Text columns that copy a work item's ID, with the rows whose value is one.
 TEXT_COPIES = {
     ("factory_events", "work_item_id"): "1",
@@ -72,7 +77,7 @@ def test_every_column_that_holds_a_work_item_id_is_walked():
         (table.name, column.name) for table in FACTORY_METADATA.tables.values() for column in table.columns
         if _names_an_item_id(table, column)
     }
-    listed = ITEM_KEYS | set(TEXT_COPIES) | set(NOT_ITEM_IDS)
+    listed = ITEM_KEYS | LATER_KEYS | set(TEXT_COPIES) | set(NOT_ITEM_IDS)
     assert in_metadata - listed == set()
     # No list names a column the schema no longer has.
     for table, column, *_ in [*listed, *JSON_COPIES]:
@@ -93,7 +98,7 @@ def test_the_migrated_store_has_no_work_item_id_column_the_walk_misses(factory_h
         }
     finally:
         connection.close()
-    assert migrated - ITEM_KEYS - set(TEXT_COPIES) - set(NOT_ITEM_IDS) == set()
+    assert migrated - ITEM_KEYS - LATER_KEYS - set(TEXT_COPIES) - set(NOT_ITEM_IDS) == set()
 
 
 def _values(value: Any, path: tuple[str, ...]) -> list[Any]:

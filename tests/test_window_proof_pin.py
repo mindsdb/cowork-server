@@ -237,6 +237,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "close or drop a selection of the person's work items and authorize cleanup across their repositories"
     ),
     ("/api/v1/factory/work-items/bulk/undo", ("POST",)): "restore the group of work items the person dropped",
+    ("/api/v1/factory/work-items/{work_item_id}/read", ("POST",)): "mark the person's Inbox entry seen",
+    ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
+    ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item and change which repositories and base branches its agents use"
@@ -1041,7 +1044,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Saving and clearing a standard, and setting and clearing Claude Code's memory folder, add four.
     # Adapting a Factory skill, keeping the person's version and resetting it add three.
     # Close, Drop and Reopen affect one item. A bulk transition and its grouped Undo affect the selection.
-    assert len(proof_routes) <= 233, (
+    # Opening an Inbox entry, reporting the agent pages in view and Remind me later add three.
+    assert len(proof_routes) <= 236, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

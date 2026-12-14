@@ -189,7 +189,7 @@ async def test_notifications_subagents_model_changes_and_failures_over_the_priva
         "quota_auto_resume_fired": ("limit.resumed", {}),
         "quota_auto_resume_disabled": ("limit.resume_needed", {"notification_type": "quota_auto_resume_disabled"}),
         "quota_auto_resume_stale": ("limit.resume_needed", {"notification_type": "quota_auto_resume_stale"}),
-        "idle_prompt": ("waiting.user", {"marked_new": False}),
+        "idle_prompt": ("waiting.user", {"marked_new": True}),
         "permission_prompt": None,
     }
     cases = [(payload("Notification", notification_type=name, message="private detail"), expected)
