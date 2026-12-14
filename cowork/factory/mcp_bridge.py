@@ -55,6 +55,7 @@ MCP_HOOKS_PATH = "/mcp/hooks"
 HOOKS_CONNECT_SECONDS = 1.0
 QUESTION_RECEIPTS_SUPPORTED = "X-Cowork-MCP-Question-Receipts"
 QUESTION_RECEIPT_HEADER = "X-Cowork-MCP-Receipt"
+MAIL_RECEIPT_HEADER = "X-Cowork-Mail-Receipt"
 QUESTION_DELIVERED = "notifications/cowork/question-delivered"
 QUESTION_DISCONNECTED = "notifications/cowork/question-disconnected"
 # Mirrored by the desktop hook helper. Darwin's sockaddr_un reserves a byte for NUL.
@@ -176,6 +177,58 @@ def _connect(*, factory: Path, deadline: float, retry: bool = True) -> socket.so
 
 def _token(*, folder: Path, expected_digest: str | None) -> str:
     return scoped_token(json.loads(read_token_bytes(folder)), expected_digest)
+
+
+def mail_wait(argv: list[str]) -> int:
+    """The standalone cowork-mail shim. One Stop waits on the sidecar that owns this launch."""
+    if len(argv) != 2 or argv[0] != "wait" or not os.path.isabs(argv[1]):
+        return 0
+    folder = Path(argv[1])
+    connection = http.client.HTTPConnection("localhost")
+    connection.auto_open = False
+    try:
+        token = _token(folder=folder, expected_digest=None)
+        connection.sock = _connect(factory=folder.parent.parent, deadline=time.monotonic() + CONNECT_SECONDS, retry=False)
+        connection.sock.settimeout(86400)
+        connection.request("POST", "/mcp/mail-wait", body=b"{}", headers={
+            "Content-Type": "application/json", "X-Cowork-MCP-Token": token,
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            return 0
+        raw = response.read(4097)
+        if len(raw) > 4096 or response.length:
+            return 0
+        answer = json.loads(raw)
+        if not isinstance(answer, dict) or type(answer.get("exit_code")) is not int or answer["exit_code"] != 2:
+            return 0
+        line = answer.get("line")
+        if not isinstance(line, str) or not line or not line.isprintable():
+            return 0
+        receipt = answer.get("receipt")
+        if receipt is not None and (not isinstance(receipt, str) or len(receipt) != 32
+                                    or any(ch not in "0123456789abcdef" for ch in receipt)):
+            return 0
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+        if receipt:
+            # The authorized line is already written. A lost acknowledgement cannot suppress this wake.
+            # If the receipt never reaches the listener, Claude's native observation can settle it.
+            connection.close()
+            try:
+                connection.sock = _connect(factory=folder.parent.parent, deadline=time.monotonic() + 1, retry=False)
+                connection.sock.settimeout(1)
+                connection.request("POST", "/mcp/mail-wait", body=b"{}", headers={
+                    "Content-Type": "application/json", "X-Cowork-MCP-Token": token, MAIL_RECEIPT_HEADER: receipt,
+                })
+                connection.getresponse().read(4096)
+            except (OSError, http.client.HTTPException):
+                pass
+        return 2
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        return 0
+    finally:
+        connection.close()
 
 
 def _unix_transport(folder: Path, expected_digest: str | None, deadline: float):

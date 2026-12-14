@@ -932,6 +932,8 @@ async def test_tcp_refuses_private_credential_with_and_without_bearer_auth(calle
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as tcp:
             assert (await tcp.post(MCP_PATH, headers={MCP_TOKEN_HEADER: token})).status_code == 401
             assert (await tcp.post(MCP_PATH)).status_code == 404
+            assert (await tcp.post(MCP_PATH + "/mail-wait", headers={MCP_TOKEN_HEADER: token})).status_code == 401
+            assert (await tcp.post(MCP_PATH + "/mail-wait")).status_code == 404
             assert (await tcp.post(HOOKS_PATH)).status_code == 404
 
 

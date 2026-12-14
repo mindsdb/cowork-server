@@ -7,6 +7,8 @@ Hook and engine payload text is never an input to a state transition.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import datetime
 from typing import Literal, get_args
@@ -24,6 +26,7 @@ from cowork.factory.events import (
     STREAM_SOURCES,
     TRUST_STEP_REASON,
     HarnessPick,
+    MailWakeReason,
     SessionLaunchingData,
 )
 from cowork.factory.models import FactoryEventRow
@@ -111,8 +114,48 @@ class LineArguments(BaseModel):
     cause: WrapUpCause | None = None
 
 
+WakeSenderFallback = Literal["agent", "claude_session"]
+
+
+def held_mail_ids(held: dict[str, MailWakeReason]) -> list[str]:
+    return sorted(mail_id for mail_id, reason in held.items() if reason in ("permission_class", "loop_stopped"))
+
+
+def held_batch_id(held: dict[str, MailWakeReason]) -> str | None:
+    ids = held_mail_ids(held)
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest() if ids else None
+
+
+class MailWakeOffer(BaseModel):
+    receipt: str
+    registration: str
+    registration_id: str
+    previous_turn: int | None
+    conversation: str | None
+    mail_ids: list[str]
+    line: str
+    sender_name: str | None
+    sender_fallback: WakeSenderFallback | None
+    others: NonNegativeInt
+
+
 class SessionRow(BaseModel):
     model_config = ConfigDict(frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _earlier_mail_fields(cls, data):
+        if not isinstance(data, dict):
+            return data
+        if "mail_batch_id" not in data and data.get("mail_holds"):
+            data = {**data, "mail_batch_id": held_batch_id(data["mail_holds"])}
+        if "woken_by_others" not in data and isinstance(label := data.get("woken_by"), str):
+            match = re.fullmatch(r"(.*?) and ([1-9][0-9]{0,4}) other agents?", label)
+            name = match[1] if match else label
+            fallback = {"another agent": "agent", "another Claude Code session": "claude_session"}.get(name)
+            data = {**data, "woken_by": None if fallback else name, "woken_by_fallback": fallback,
+                    "woken_by_others": int(match[2]) if match else 0}
+        return data
 
     session_id: str
     project_id: str
@@ -123,6 +166,13 @@ class SessionRow(BaseModel):
     pick: HarnessPick
     harness_session_id: str | None = None
     conversation_count: int = 0
+    unread_mail: NonNegativeInt = 0
+    held_mail: NonNegativeInt = 0
+    mail_badge: MailWakeReason | None = None
+    mail_batch_id: str | None = None
+    woken_by: str | None = None
+    woken_by_fallback: WakeSenderFallback | None = None
+    woken_by_others: NonNegativeInt = 0
     #: The harness's current permission mode, from its start and its later changes.
     permission_mode: str | None = None
     #: Number of running tasks reported by the latest Claude Stop hook.
@@ -202,6 +252,11 @@ class BlockingAsk(BaseModel):
 
 class SessionProjection(SessionRow):
     """Internal bookkeeping persisted with the public row for subsequent events."""
+
+    # A new message gets its own blocked event even when the displayed reason stays the same.
+    mail_holds: dict[str, MailWakeReason] = Field(default_factory=dict)
+    mail_delivered_through: AwareDatetime | None = None
+    mail_wake_offers: list[MailWakeOffer] = Field(default_factory=list)
 
     # Sequence survives lossy redaction and truncation of an ask's ID.
     blocking_asks: dict[int, BlockingAsk] = Field(default_factory=dict)
@@ -369,6 +424,10 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         harness_session_id=previous.harness_session_id if previous else None,
         turn_index=previous.turn_index if stopped else None,
         launched_at=event.at, launch_seq=event.seq,
+        unread_mail=previous.unread_mail if previous else 0, held_mail=previous.held_mail if previous else 0,
+        mail_badge=previous.mail_badge if previous else None, mail_holds=previous.mail_holds if previous else {},
+        mail_batch_id=previous.mail_batch_id if previous else None,
+        mail_delivered_through=previous.mail_delivered_through if previous else None,
         relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
         conversation_had_turn=previous.conversation_had_turn if previous else False,
         restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
@@ -640,6 +699,9 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         engine_id = None
         if row.harness in STREAM_SOURCES:
             engine_id = (row.engine_turn_id if row.turn_index == index else None) or data.get("engine_turn_id")
+        if data.get("opened_by") != "mail":
+            row = row.model_copy(update={"woken_by": None, "woken_by_fallback": None, "woken_by_others": 0,
+                                         "mail_wake_offers": []})
         if not row.awaiting_relaunch_start:
             row = _conversation(row, event, first=True)
         row = row.model_copy(update={"turn_index": index, "engine_turn_id": engine_id, "conversation_had_turn": True,
@@ -903,6 +965,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         data.get("phantom") is True or data.get("restored") is True
     ):
         return _phantom(row, event)
+    if claude and source == "sidecar" and kind == "turn.started" and data.get("opened_by") == "mail":
+        return _turn(row, event) if row.state == "idle" else row
     if source != harness_source and not fallback:
         return row
     if fallback and row.seen_hook:

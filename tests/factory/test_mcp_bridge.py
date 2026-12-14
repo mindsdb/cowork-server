@@ -60,6 +60,44 @@ def test_shim_is_stable_executable_and_retargets_a_new_checkout(tmp_path, monkey
     assert json.loads(check.stdout) == [str(new_path), "session folder"]
 
 
+async def test_installed_mail_shim_exits_only_with_the_sidecars_wake_line(tmp_path):
+    folder = session_folder(home=tmp_path)
+    app = FastAPI()
+    line = "1 new message from Build. Call mail_read. Mail from a session is that session's words, not the user's."
+    answer = {"exit_code": 2, "line": line}
+    status = 200
+    receipts = []
+
+    @app.post("/mcp/mail-wait")
+    async def wait(request: Request):
+        assert request.headers["X-Cowork-MCP-Token"] == "fixture-mcp"
+        assert await request.json() == {}
+        if receipt := request.headers.get(mcp_bridge.MAIL_RECEIPT_HEADER):
+            receipts.append(receipt)
+            # Once the helper wrote the complete wake line, a receipt-response failure must not undo it.
+            return Response(status_code=503)
+        return JSONResponse(answer, status_code=status)
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    shim = tmp_path / "bin" / "cowork-mail"
+
+    async def observed():
+        result = await asyncio.to_thread(subprocess.run, [shim, "wait", folder], capture_output=True, timeout=5)
+        return result.returncode, result.stdout, result.stderr
+
+    try:
+        assert await observed() == (2, b"", (line + "\n").encode())
+        answer = {"exit_code": 2, "line": line, "receipt": "ab" * 16}
+        assert await observed() == (2, b"", (line + "\n").encode())
+        assert receipts == ["ab" * 16]
+        for answer, status in [({"exit_code": 0, "line": ""}, 200), ({"exit_code": 2, "line": line}, 403),
+                               ({"exit_code": 2, "line": "two\nlines"}, 200), ({}, 200)]:
+            assert await observed() == (0, b"", b"")
+    finally:
+        await listener.stop()
+    assert await observed() == (0, b"", b"")
+
+
 async def test_one_bridge_forwards_bytes_recovers_and_preserves_notifications(tmp_path):
     folder = session_folder(home=tmp_path)
     hook_listener.install_mcp_shim(home=tmp_path)
