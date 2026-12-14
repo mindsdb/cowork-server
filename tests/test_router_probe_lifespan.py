@@ -115,7 +115,7 @@ async def test_factory_hook_listener_and_configured_price_refresh_lifespan(boot,
 
     monkeypatch.setattr("cowork.factory.price_refresh.refresh_prices_daily", refresh)
     async with server.lifespan(app):
-        start_listener.assert_awaited_once_with(app)
+        start_listener.assert_awaited_once_with(app, factory_store=None)
         listener.stop.assert_not_awaited()
         if tenancy == "local" and enabled:
             await asyncio.wait_for(started.wait(), 1)

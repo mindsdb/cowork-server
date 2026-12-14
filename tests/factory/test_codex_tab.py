@@ -444,6 +444,18 @@ async def test_only_a_relaunch_with_a_start_line_or_the_trust_step_waits_on_a_qu
     assert kinds_after(store, seq).count("session.trust_pending") == int(waits)
 
 
+async def test_codex_launch_and_restore_require_only_the_mcp_helper(store):
+    from cowork.factory.contract import REPAIR_MCP_SHIM_PATH
+
+    async with _client() as client:
+        assert (await client.post(REPAIR_MCP_SHIM_PATH, headers=DESKTOP, params={"helper": "cowork-mcp"})).status_code == 204
+        (store.home / "bin" / "cowork-mail").mkdir()
+        session_id, seq = await codex_launched(client, store)
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
+        answer = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+        assert answer.status_code == 200, answer.text
+
+
 async def test_a_restored_codex_tab_reads_idle_at_its_conversations_telemetry_start(store):
     """The D6 live checks q3-b and q3-c, replayed: after Cowork quit with an Idle Codex tab, the restore runs
     ``codex resume <id>``, which sends ``codex.conversation_starts`` at once and runs no hook until the user's

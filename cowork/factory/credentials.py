@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 HOOKS_PATH = "/api/v1/factory/hooks"
 MCP_PATH = "/mcp"
+MAIL_WAIT_PATH = MCP_PATH + "/mail-wait"
 HOOK_TOKEN_HEADER = "X-Cowork-Hook-Token"
 MCP_TOKEN_HEADER = "X-Cowork-MCP-Token"
 _OTLP_PREFIX = OTLP_PATH + "/"
@@ -106,7 +107,7 @@ class SocketCapabilityMiddleware:
             refusal = await _authorize(
                 request, token=request.headers.get(HOOK_TOKEN_HEADER), purpose="hooks", db_uri=self.db_uri,
             )
-        elif path == MCP_PATH:
+        elif path in (MCP_PATH, MAIL_WAIT_PATH):
             refusal = await _authorize(
                 request, token=request.headers.get(MCP_TOKEN_HEADER), purpose="mcp", db_uri=self.db_uri,
             )
@@ -165,8 +166,8 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
                         "event": "operation_failed", "operation": "record_window_refusal",
                     })
             return response
-        if path.rstrip("/") in (HOOKS_PATH, MCP_PATH):
-            if path.rstrip("/") == MCP_PATH and MCP_TOKEN_HEADER in request.headers:
+        if path.rstrip("/") in (HOOKS_PATH, MCP_PATH, MAIL_WAIT_PATH):
+            if path.rstrip("/") in (MCP_PATH, MAIL_WAIT_PATH) and MCP_TOKEN_HEADER in request.headers:
                 return _unauthorized()
             return JSONResponse({"detail": "Not Found"}, status_code=404)
 
