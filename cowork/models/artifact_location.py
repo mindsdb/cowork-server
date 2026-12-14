@@ -22,11 +22,15 @@ class ArtifactLocation(BaseSQLModel, table=True):
     scan is cheap.
 
     `conflicted` marks an id the server has seen held by two folders of the
-    row's project. A lookup never serves such a row: it lists the project's
-    roots and answers 409 when two of the id's folders are in the roots that
-    decide the lookup (the caller's own, or every member's when the caller's
-    own hold none), as before rows existed. The mark clears once a strict
-    count of every root finds the row's folder alone.
+    row's project when the row named neither of them (two folders before any
+    row, or a row whose folder no longer held the id). A folder holding the
+    id of a row whose folder still holds it is a duplicate, only logged, and
+    leaves the row unmarked. A lookup never serves a conflicted row: it
+    lists the project's roots and answers 409 when two of the id's folders
+    are in the roots that decide the lookup (the caller's own, or every
+    member's when the caller's own hold none), as before rows existed. The
+    mark clears once a strict count of every root finds the row's folder
+    alone.
 
     One row per id means an id held in two projects of one organization
     names one of them, and each lookup from the other project lists that
