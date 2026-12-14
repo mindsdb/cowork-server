@@ -833,6 +833,31 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     assert home.is_dir()
 
 
+def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.coding import check_sandbox
+
+    # Codex gives its Windows sandbox setup marker to the account in USERNAME.
+    # Without it the person cannot read the marker, and setup repeats.
+    repo = repository(tmp_path / "repo")
+    git(repo, "config", "filter.normalize.clean", "cat")
+    manager = WorkspaceManager(tmp_path / "coding")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
+    monkeypatch.setenv("USERNAME", "person")
+    real_run = subprocess.run
+    accounts = []
+
+    def record(argv, **kwargs):
+        if argv[:2] == ["codex", "sandbox"]:
+            accounts.append(kwargs["env"].get("USERNAME"))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    manager.git.run(repo, "status")
+    assert accounts == ["person"]
+
+
 def stateful_filter_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A repository whose installed filter stores content in the Git directory, as Git LFS does."""
     # A computer with Git LFS installed configures filter.lfs.process, which

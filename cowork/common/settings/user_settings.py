@@ -1143,8 +1143,8 @@ class UserSettings(Settings):
         # On by default, deliberately. It was drafted as off because publishing a
         # fullstack artifact resolved datasource secrets from a process-global
         # vault, so one org's artifact could ship another's credentials. That is
-        # closed: the vault is org-keyed now (`vault_for_scope` ->
-        # `scoped_storage_root(..., store="data-vault")`), and a missing scope
+        # closed: the vault is scoped now (`vault_for_scope` -> `own_vault_root`,
+        # per member in org mode), and a missing scope
         # RAISES on an org deployment rather than falling back to the shared root,
         # so the leak cannot reappear silently.
         #

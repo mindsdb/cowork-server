@@ -109,7 +109,7 @@ def test_remote_producer_records_artifacts_on_every_other_exit():
     src = _norm(r.ResponsesHandler._run_remote_turn)
     assert (
         "try: await record_artifacts(completed_cleanly=False) "
-        "finally: saved = await persist(clean=False) return saved"
+        "finally: note_not_saved() saved = await persist(clean=False) return saved"
     ) in src
     assert "await record_artifacts(completed_cleanly=False) return" in src
 
@@ -143,3 +143,15 @@ def test_cards_exclude_self_heal_publishes():
     # phase-2 self-heal publishes, and carding those would attach unrelated old
     # artifacts to this turn's answer.
     assert "republished &" in src
+
+
+def test_in_process_turn_syncs_link_titles_last_with_the_agents_list():
+    """The sync runs once the cards, skill drafts and turn history are out,
+    and takes the session's own list of touched artifacts: a rename rewrites
+    only metadata.json, which the turn's diff never sees."""
+    src = _norm(h.AntonHarness.stream_response)
+    sync_at = src.index("await sync_turn_link_titles(")
+    assert src.rindex("yield ArtifactCreated(") < sync_at
+    assert src.rindex("yield turn_history") < sync_at
+    assert 'tracked=set(getattr(session, "artifacts_touched", None) or ())' in src[sync_at:]
+    assert "turn_scope or _units_scope()" in src[sync_at:]

@@ -191,6 +191,25 @@ def _creator_in_project(conversation: Conversation | None, project_id) -> str | 
     return conversation.created_by or None
 
 
+def recorded_owner(session, *, project_id, conversation_id, slug: str) -> str | None:
+    """The owner recorded for one folder, by its location row's fields: the
+    attribution row of a project-root folder, or the creator of a legacy
+    root's conversation. None outside org mode or when none is recorded."""
+    if _org_scope(session) is None:
+        return None
+    if conversation_id is not None:
+        return conversation_creator(session, conversation_id, project_id=project_id)
+    row = session.exec(
+        session.select(SharedResourceAttribution).where(
+            SharedResourceAttribution.resource_kind == ARTIFACT,
+            SharedResourceAttribution.resource_key == artifact_resource_key(project_id, slug),
+        )
+    ).first()
+    if row is None or not row.created_by_id or row.pending_claim_token:
+        return None
+    return row.created_by_id
+
+
 def _report_unknown(project_id, slug: str) -> None:
     key = (str(project_id), slug)
     if key in _REPORTED_UNKNOWN:
@@ -317,17 +336,18 @@ def resolve_artifact_owner(session, source, slug: str) -> OwnerResolution:
     return resolve_artifact_owners(session, source, [slug])[slug]
 
 
-def record_artifact_owner(
+def claim_artifact_owner(
     session, project_id, slug: str, owner_user_id: str | None, *, action: str
-) -> str | None:
+) -> tuple[str | None, bool]:
     """Claim ``slug`` for ``owner_user_id``; the first writer wins.
 
-    Returns the owner actually recorded, which differs from the argument when
-    another writer got there first. None outside org mode or without an owner.
+    Returns the owner actually recorded and whether this call created the
+    row, so a caller that then fails to place the artifact removes only a row
+    it wrote. ``(None, False)`` outside org mode or without an owner.
     """
     if _org_scope(session) is None or not owner_user_id or not project_id:
-        return None
-    row, _created = SharedResourceAccess(session).claim_as(
+        return None, False
+    row, created = SharedResourceAccess(session).claim_as(
         ARTIFACT,
         artifact_resource_key(project_id, slug),
         creator_id=str(owner_user_id),
@@ -339,7 +359,18 @@ def record_artifact_owner(
             "artifact_owner conflict project=%s slug=%s kept=%s rejected=%s",
             project_id, slug, winner, owner_user_id,
         )
-    return winner
+    return winner, created
+
+
+def record_artifact_owner(
+    session, project_id, slug: str, owner_user_id: str | None, *, action: str
+) -> str | None:
+    """Claim ``slug`` for ``owner_user_id``; the first writer wins.
+
+    Returns the owner actually recorded, which differs from the argument when
+    another writer got there first. None outside org mode or without an owner.
+    """
+    return claim_artifact_owner(session, project_id, slug, owner_user_id, action=action)[0]
 
 
 def rekey_artifact_owner(
