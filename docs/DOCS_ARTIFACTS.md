@@ -61,6 +61,7 @@ Each block's `v` is the rev that last changed it, and `by` who changed it.
 | `insert`, `replace`, `update`, `edit_text`, `delete`, `move` | Blocks |
 | `update_cell`, `add_rows`, `delete_rows`, `add_column`, `update_column`, `delete_column`, `sort_rows` | Tables |
 | `add_tab`, `rename_tab`, `delete_tab`, `move_tab`, `rename_doc` | Tabs and the doc |
+| `set_theme` | The doc's appearance (`{theme}`, or `null` for the default look). The person's alone: an agent call is refused as an unknown op, and the agent's tool schema and refusals never name it |
 
 Positions are `start`, `end`, `{after}`, `{before}` and `{end_of_section: heading id}`.
 
