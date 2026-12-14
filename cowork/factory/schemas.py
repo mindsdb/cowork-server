@@ -5,6 +5,7 @@ from typing import Literal, Self
 from pydantic import AwareDatetime, BaseModel, Field, NonNegativeInt, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk
+from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
@@ -13,7 +14,7 @@ from cowork.factory.work_item_contracts import WorkItem
 #: it relies on any other factory route. cowork's
 #: src/renderer/cowork/factory/factoryVersion.js mirrors the route's path and
 #: the ``factory_api_version`` field.
-FACTORY_API_VERSION = 88
+FACTORY_API_VERSION = 104
 
 #: The longest branch name ``FactoryVersion`` carries, in code points as
 #: Python's ``len()`` counts them; ``cowork.factory.checkout`` answers no branch
@@ -69,9 +70,16 @@ class SnapshotWorkItem(WorkItem):
     changed_seq: NonNegativeInt
 
 
+class LatestPage(BaseModel):
+    """The Library page an agent most recently saved."""
+
+    page_id: PageId
+    title: str
+
+
 class SnapshotSessionRow(SessionRow):
     """An Agents row as the snapshot carries it, with whether its newest launch still owes the agent its go's
-    start line."""
+    start line, and the Library page the agent most recently saved."""
 
     #: The newest launch, the one ``launch_seq`` names, owes the agent its go's
     #: start line (``session_launches.owes_start_line``): it opened a Codex
@@ -92,6 +100,13 @@ class SnapshotSessionRow(SessionRow):
     #: no end, so the row keeps its state and the next start's restore
     #: relaunches it.
     owes_start_line: bool
+    #: The page of an analysis kind (``library_contracts.ANALYSIS_KINDS``) the
+    #: agent most recently saved with ``library_write`` in its project, outside
+    #: the Trash: its own page, or else a page it saved through an update grant
+    #: (``session_launches.latest_page_ids_in_transaction``). A resume card is
+    #: no such page. None when the agent saved none, and on every row of a
+    #: snapshot read with no owner. cowork shows it on an Anton agent's row.
+    latest_page: LatestPage | None
 
 
 class SessionCost(BaseModel):

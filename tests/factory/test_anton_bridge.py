@@ -1,4 +1,5 @@
-"""An Anton agent reaches Cowork's Factory tools as built-in Anton tools (cowork.factory.anton_bridge).
+"""An Anton agent reaches Cowork's Factory tools as built-in Anton tools (cowork.factory.anton_bridge),
+and its Agents row names the Library page it saved last.
 
 The agent's chat is the caller: the bridge reads its launch at each call, and
 the registry's own validation, handlers and refusals answer it, so a call
@@ -21,11 +22,14 @@ from pydantic import Field
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import anton_bridge, anton_events, mcp_tools
 from cowork.factory.anton_bridge import LEFT_OUT, LIBRARY_REPORT_LINE, agent_prompt, agent_scope, agent_tools
+from cowork.factory.library import trash_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import Tool, ToolInput
+from cowork.factory.schemas import LatestPage
 from cowork.factory.session_end import end_session
+from cowork.factory.snapshot import read_factory_state
 from cowork.harnesses.anton_harness import harness
-from tests.factory.test_anton_events import launch_anton
+from tests.factory.test_anton_events import USER, launch_anton
 
 
 @pytest.fixture
@@ -233,3 +237,43 @@ def test_the_harness_adds_the_bridged_tools_and_the_prompt_line_to_each_turn():
     assert "agent_prompt(factory_scope)" in source
     assert "_factory_agent_scope(str(conversation.id)) if interactive else None" in source
     assert anton_bridge.agent_tools is agent_tools
+
+
+def _row(store, session_id: str, *, owner=USER):
+    row, = (row for row in read_factory_state(db_uri=store.db_uri, owner_user_id=owner).sessions
+            if row.session_id == session_id)
+    return row
+
+
+def test_an_agents_row_names_the_page_it_saved_last(store, factory_work_item_project):
+    session_id = launch_anton(store=store, project=factory_work_item_project)
+    tools = _tools(store, session_id)
+    assert _row(store, session_id).latest_page is None
+
+    first = json.loads(_call(tools, "library_write", _findings(title="Retry limits")).content)
+    second = json.loads(_call(tools, "library_write", {"kind": "plan", "title": "Retry plan", "markdown": "# Plan"}).content)
+
+    assert _row(store, session_id).latest_page == LatestPage(page_id=second["page_id"], title="Retry plan")
+    assert _row(store, session_id, owner=None).latest_page is None
+    # A page moved to the Trash no longer counts, and the one saved before it shows again.
+    trash_page(db_uri=store.db_uri, owner_user_id=USER, page_id=second["page_id"])
+    assert _row(store, session_id).latest_page == LatestPage(page_id=first["page_id"], title="Retry limits")
+
+
+def test_a_resume_card_is_not_the_page_an_agent_wrote(store, factory_work_item_project):
+    session_id = launch_anton(store=store, project=factory_work_item_project)
+    tools = _tools(store, session_id)
+
+    card = _call(tools, "resume_card_write", {"markdown": "# Where I stopped"})
+
+    assert card.ok
+    assert _row(store, session_id).latest_page is None
+
+
+def test_each_agents_row_names_its_own_page(store, factory_work_item_project):
+    first_id = launch_anton(store=store, project=factory_work_item_project)
+    second_id = launch_anton(store=store, project=factory_work_item_project)
+    page = json.loads(_call(_tools(store, first_id), "library_write", _findings()).content)
+
+    assert _row(store, first_id).latest_page == LatestPage(page_id=page["page_id"], title="Retry limits")
+    assert _row(store, second_id).latest_page is None

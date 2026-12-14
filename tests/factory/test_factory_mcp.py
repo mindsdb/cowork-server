@@ -1453,8 +1453,8 @@ async def test_session_list_keeps_every_open_agent_and_the_newest_ended_ones(cal
         reads.append(arguments["session_ids"])
         return latest_findings(**arguments)
 
-    latest_findings = session_rows.latest_findings_page_ids_in_transaction
-    monkeypatch.setattr(session_rows, "latest_findings_page_ids_in_transaction", counted)
+    latest_findings = session_rows.latest_page_ids_in_transaction
+    monkeypatch.setattr(session_rows, "latest_page_ids_in_transaction", counted)
 
     listed = (await call(client, token, "session_list"))["sessions"]
 

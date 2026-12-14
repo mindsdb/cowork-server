@@ -343,11 +343,11 @@ def active_agent_launch_in_transaction(
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
 
 
-def latest_findings_page_ids_in_transaction(
-    *, session: Session, user_id: str, project_id: str, session_ids: Collection[str],
+def latest_page_ids_in_transaction(
+    *, session: Session, user_id: str, project_id: str, session_ids: Collection[str], kinds: Collection[str],
 ) -> dict[str, str]:
-    """The findings page each session most recently saved in this project, among the pages outside the Trash, by
-    session ID, in the caller's transaction: a writer's own newest findings page, or else the findings page an
+    """The page of one of ``kinds`` each session most recently saved in this project, among the pages outside the
+    Trash, by session ID, in the caller's transaction: a writer's own newest such page, or else the such page an
     update agent saved its newest version of (``cowork.factory.library_update``). A session that saved none has
     no entry."""
     ranked = select(
@@ -360,7 +360,7 @@ def latest_findings_page_ids_in_transaction(
         LibraryPageRow.owner_user_id == user_id,
         LibraryPageRow.project_id == project_id,
         col(LibraryPageRow.writer_session_id).in_(session_ids),
-        LibraryPageRow.kind == "findings",
+        col(LibraryPageRow.kind).in_(kinds),
         listed(),
     ).subquery()
     found = dict(session.exec(select(ranked.c.writer_session_id, ranked.c.page_id).where(ranked.c.newest == 1)).all())
@@ -378,7 +378,7 @@ def latest_findings_page_ids_in_transaction(
     ).join(LibraryPageRow, col(LibraryPageRow.page_id) == col(PageVersionRow.page_id)).where(
         LibraryPageRow.owner_user_id == user_id,
         LibraryPageRow.project_id == project_id,
-        LibraryPageRow.kind == "findings",
+        col(LibraryPageRow.kind).in_(kinds),
         listed(),
         col(PageVersionRow.actor)["kind"].as_string() == "session",
         actor_id.in_(rest),
@@ -391,8 +391,8 @@ def latest_findings_page_id(*, db_uri: str, user_id: str, project_id: str, sessi
     """Return the findings page this writer most recently saved in this
     project, among the pages outside the Trash."""
     with read_transaction(db_uri=db_uri) as db:
-        return latest_findings_page_ids_in_transaction(
-            session=db, user_id=user_id, project_id=project_id, session_ids=[session_id],
+        return latest_page_ids_in_transaction(
+            session=db, user_id=user_id, project_id=project_id, session_ids=[session_id], kinds=("findings",),
         ).get(session_id)
 
 
