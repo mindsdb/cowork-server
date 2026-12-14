@@ -19,6 +19,7 @@ from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import publish_pending_page, save_start_draft
 from cowork.factory.library_update import update_page_of
+from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.mindshub_reads import mark_read_due
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow, LibraryPageRow,
@@ -528,9 +529,37 @@ def _plan_submission(
     return PlanSubmission(ask_id=opened.ask_id, opened=True, is_open=True)
 
 
+def _notify_handoff(
+    *, session: Session, item: WorkItem, launch_name: str, kind: Literal["next", "final", "sign_off"],
+    next_agent: FlowAgent | None,
+) -> None:
+    """Tell the project's newest coordinator session, in the caller's write, that the agent ``launch_name`` handed
+    off its step on ``item``. The notice names only the agent's launch name, the work item's ids, the step's label
+    and its stop: the next agent's label, ``final`` or ``sign-off``. It never carries the agent's summary or the
+    work item's title."""
+    assert item.flow_step is not None
+    step = FLOW_AGENT_LABELS[item.flow_step]
+    if kind == "next":
+        assert next_agent is not None
+        stop = f"next: {FLOW_AGENT_LABELS[next_agent]}"
+    elif kind == "final":
+        stop = "final"
+    else:
+        stop = "sign-off"
+    short_id = short_work_item_id(work_item_id=item.id)
+    notify_coordinator_in_transaction(
+        session=session, user_id=item.owner_user_id, project_id=item.project_id,
+        subject=f"{launch_name} handed off {step}",
+        body=f"{launch_name} handed off {step} on work item {short_id} ({item.id}). Stop: {stop}.",
+    )
+
+
 def _submit(
-    *, session: Session, item: WorkItem, session_id: str, scope: SessionScope, args: StepDoneInput,
+    *, session: Session, item: WorkItem, session_id: str, launch_name: str, scope: SessionScope, args: StepDoneInput,
 ) -> tuple[dict, Literal["event", "refresh"] | None]:
+    """Take the agent's report. Only a hand-off tells the coordinator (``_notify_handoff``): the report that opens a
+    new Next, Final or Sign-off ask, or that fills the one the user opened from the window. ``launch_name`` is the
+    name of the agent's current launch."""
     existing = _outstanding(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
         raise HandoffError("invalid_argument")
@@ -626,6 +655,7 @@ def _submit(
             )}
             if sign_off_digest:
                 existing.handoff = {**existing.handoff, "report_digest": sign_off_digest}
+            _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
             return {"gate_ask_id": existing.ask_id}, "refresh"
         if kind == "sign_off" and item.flow_step == "start_work" and existing.summary != args.summary:
             raise HandoffError("gate_open", hint="The person is still deciding on the earlier draft shown for sign-off.")
@@ -643,6 +673,7 @@ def _submit(
         report_agent_step(session=session, item=item, agent_step="sign_off")
     opened = _open(session=session, item=item, subject_session_id=session_id, kind=kind, next_agent=target,
                    summary=args.summary, report_digest=sign_off_digest)
+    _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
     return {"gate_ask_id": opened.ask_id}, "event"
 
 
@@ -662,7 +693,8 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
         if (not launch or launch.seq != scope.launch_seq or item.flow_step != scope.flow_agent
                 or session_id != current_flow_session(session=db, item=item)):
             raise HandoffError("wrong_agent")
-        result, notification = _submit(session=db, item=item, session_id=session_id, scope=scope, args=args)
+        result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
+                                       scope=scope, args=args)
         saved_page = None
         if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
             ask = db.get(AskRow, result["gate_ask_id"])

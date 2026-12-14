@@ -367,6 +367,18 @@ def active_agent_launch_in_transaction(
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
 
 
+def newest_coordinator_session_id_in_transaction(*, session: Session, user_id: str, project_id: str) -> str | None:
+    """The session of the user's newest coordinator launch in the project, open or ended, read in the caller's
+    transaction: the newest launcher ``session.launching`` of the coordinator, which works on no work item. None
+    when the project never had a coordinator."""
+    return session.exec(select(FactoryEventRow.session_id).where(
+        FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
+        FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
+        col(FactoryEventRow.work_item_id).is_(None),
+        col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator",
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
 def latest_findings_page_ids_in_transaction(
     *, session: Session, user_id: str, project_id: str, session_ids: Collection[str],
 ) -> dict[str, str]:
