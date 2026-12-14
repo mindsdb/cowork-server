@@ -1,0 +1,3007 @@
+{
+  "commit": "c0ede578c5206d74c42a1b81f830ab377b1b8091",
+  "runs": [
+    {
+      "cell": {
+        "situation": {
+          "state": "draft",
+          "agent": null,
+          "wait": "first_go_pending"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "draft",
+          "agent": null,
+          "wait": "first_go_pending"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "draft",
+          "agent": null,
+          "wait": "first_go_pending"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "draft",
+          "agent": null,
+          "wait": "first_go_pending"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "running"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now_ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now_ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now_ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now_ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now_ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "not_now_ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "next_open"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "next_open"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "next_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "next_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "next_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "next_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "sign_off_open"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "sign_off_open"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "sign_off_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "sign_off_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "sign_off_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "sign_off_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "ended_card"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "start_work",
+          "wait": "go_pending"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "running"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "running"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "running"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "running"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "running"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "running"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now_ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now_ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now_ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now_ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now_ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "not_now_ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "next_open"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "next_open"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "next_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "next_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "next_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "next_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "sign_off_open"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "sign_off_open"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "sign_off_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "sign_off_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "sign_off_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "sign_off_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "ended_card"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "ended_card"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "ended_card"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "ended_card"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "ended_card"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "ended_card"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "plan_open"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "plan_open"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "plan_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "plan_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "plan_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "plan_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "go_pending"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "go_pending"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "go_pending"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "go_pending"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "go_pending"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "build",
+          "wait": "go_pending"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "running"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "running"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "running"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 201,
+      "answer": "opened sign_off",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [
+        "sign_off"
+      ],
+      "wanted_open": true,
+      "wrote": true
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "running"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "next_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "next_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "next_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "next_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "sign_off_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "sign_off_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "sign_off_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "sign_off_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "ended_card"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "ended_card"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "ended_card"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "ended_card"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "plan_open"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "plan_open"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "plan_open"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "plan_open"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "go_pending"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "go_pending"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "go_pending"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "gate_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "in_progress",
+          "agent": "review",
+          "wait": "go_pending"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "done",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "dropped",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 0,
+      "most_on_one_session": 0,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "start_work",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "start_next",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "build",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": true
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "run_again",
+        "proof": false
+      },
+      "status": 404,
+      "answer": "Not Found",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": true,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": true
+      },
+      "status": 409,
+      "answer": "not_open",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    },
+    {
+      "cell": {
+        "situation": {
+          "state": "combined",
+          "agent": "review",
+          "wait": "ended"
+        },
+        "action": "sign_off",
+        "proof": false
+      },
+      "status": 403,
+      "answer": "window_proof_required",
+      "open_handoffs": 1,
+      "most_on_one_session": 1,
+      "opened": [],
+      "wanted_open": false,
+      "wrote": false
+    }
+  ]
+}

@@ -66,9 +66,9 @@ def _factory_revisions() -> list[str]:
 
 
 def _heads_without_branch(*, revision: str) -> tuple[str, ...]:
-    """The heads a store keeps after a downgrade along ``revision``'s branch to its parent, sorted: the heads of the
-    lineage once ``revision`` and every revision that descends from it are gone. A sibling revision on another branch
-    stays a head."""
+    """The heads a fully upgraded store keeps after a downgrade along ``revision``'s branch, sorted: ``revision`` and
+    every revision that descends from it are gone, and every other revision stays applied, so a revision whose only
+    children were dropped, such as a sibling a dropped join merged, becomes a head."""
     script = lineage.factory_script()
     dropped: set[str] = set()
     todo = [revision]
