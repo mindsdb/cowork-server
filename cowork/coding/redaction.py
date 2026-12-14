@@ -56,11 +56,14 @@ _SENSITIVE_TEXT = re.compile(
     r"(?P<suffix>(?:[_-][a-z0-9]++){0,8}+)"
     # ``.npmrc`` keeps a base64 ``user:password`` under ``_auth``.
     r"|_auth)"
-    rf"\s*[:=]{_VALUE_GAP}(?:(?:bearer|basic|token)\s+)?)"
+    rf"\s*[:=]{_VALUE_GAP}(?:(?P<scheme>bearer|basic|token)\s+)?)"
     # A marker this redactor wrote ends, with its closers, before escaped
     # whitespace, so the scan reads the text after it on its own. So does a
-    # number, which ``_redact_value`` may keep.
-    rf"(?P<value>(?-i:{re.escape(REDACTED)}){_KEPT_TAIL}(?={_ESCAPED_SPACE})|\d+(?={_ESCAPED_SPACE})|[^\s,;&]+)"
+    # number, which ``_redact_value`` may keep. A scheme's token (RFC 6750's
+    # b64token, or base64) holds no backslash, so it ends at one, as before
+    # a shell string's ``\n``; any other value may hold one, as a password can.
+    rf"(?P<value>(?-i:{re.escape(REDACTED)}){_KEPT_TAIL}(?={_ESCAPED_SPACE})|\d+(?={_ESCAPED_SPACE})"
+    r"|(?(scheme)[^\s,;&\\]+|[^\s,;&]+))"
 )
 # Usage reports count tokens (inputTokens, total_tokens, token_count or
 # token-count). A count is a number, never a credential, so it is kept even

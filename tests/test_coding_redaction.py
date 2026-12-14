@@ -385,3 +385,16 @@ def test_runs_that_could_backtrack_are_read_in_linear_time(text: str) -> None:
     started = time.perf_counter()
     redact_text(text)
     assert time.perf_counter() - started < 1.0
+
+
+def test_a_schemes_token_ends_at_a_backslash_while_another_value_keeps_it() -> None:
+    # A bearer, basic or token scheme's token (RFC 6750's b64token, or
+    # base64) holds no backslash, so a shell string's ``\n`` after it stays.
+    assert redact_text("printf 'line one\\nAuthorization: Bearer sk-test-123\\nline three\\n'") == (
+        "printf 'line one\\nAuthorization: Bearer [redacted]\\nline three\\n'"
+    )
+    assert redact_text("Authorization: Basic dXNlcjpwYXNz\\tnext") == "Authorization: Basic [redacted]\\tnext"
+    assert redact_text("Authorization: token ghp_abc\\nnext") == "Authorization: token [redacted]\\nnext"
+    # A password may hold a backslash, so it is redacted whole.
+    assert redact_text("password=ab\\cd") == "password=[redacted]"
+    assert redact_text("DB_PASSWORD=p\\nq") == "DB_PASSWORD=[redacted]"
