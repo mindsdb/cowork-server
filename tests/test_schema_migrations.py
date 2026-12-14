@@ -1865,7 +1865,8 @@ def test_doc_theme_upgrade_and_downgrade(tmp_path, monkeypatch):
                 with connection.begin_nested():
                     connection.execute(theme, duplicate)
 
-    _downgrade_to(engine, uri, "3d7e9f1a2b4c")
+    down = ScriptDirectory.from_config(_alembic_config(uri)).get_revision("b4e7d1a9c3f2").down_revision
+    _downgrade_to(engine, uri, down)
     assert not _has_table(db_path, "doc_theme")
     _upgrade_to(engine, uri, "head")
     assert _has_table(db_path, "doc_theme")
