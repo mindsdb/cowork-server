@@ -2,6 +2,8 @@
 session, at its go and at its relaunch, with Memory on and off, through the routes desktop calls
 (both_ways_standards.py). The base launches come from the fixture below, which the same module captured in an export
 of bde243d45. That commit has no standards, and its Review launches include the approval for GitHub thread actions.
+Review's and PR review's sign-off stop in the fixture carries the words that say Cowork's Sign off line starts their
+next turn, refreshed in place when that stop's text changed.
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte. With all three
 saved, each agent gets exactly the standards it takes, with Memory on and off alike: after the rest of a hosted tab's

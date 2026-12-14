@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.logger import log_context
@@ -47,7 +47,8 @@ class AnswerReceipt(BaseModel):
     sent_at: AwareDatetime | None = None
     #: True when the answer signed off an agent whose own work goes on after its sign-off (``Handoff.continue_line``):
     #: the window then types ``SIGN_OFF_LINE`` into a hosted tab, and the sidecar starts a Codex engine agent's turn.
-    continue_line: bool = False
+    #: Left out when false, so every other answer's receipt reads as before.
+    continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class MoreTimeReceipt(BaseModel):

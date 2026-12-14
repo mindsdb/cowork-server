@@ -113,7 +113,7 @@ async def test_a_writers_sign_off_and_a_reviews_send_back_send_no_line(
         writer_id = await _launch_writer(client, writer_gate)
         await _gate(client, item_id, "sign_off")
         signed = await _answer(client, _only_card(factory_home), "sign_off")
-        assert (signed.status_code, signed.json()["continue_line"]) == (200, False)
+        assert (signed.status_code, "continue_line" in signed.json()) == (200, False)
         await _gate(client, item_id)
         review_gate = _only_card(factory_home)
         assert review_gate.proposal.flow_agent == "review"
@@ -122,7 +122,7 @@ async def test_a_writers_sign_off_and_a_reviews_send_back_send_no_line(
         await _launch_writer(client, review_gate)
         await _gate(client, item_id, "sign_off")
         sent_back = await _answer(client, _only_card(factory_home), "send_back", note="Retry three times.")
-        assert (sent_back.status_code, sent_back.json()["continue_line"]) == (200, False)
+        assert (sent_back.status_code, "continue_line" in sent_back.json()) == (200, False)
         assert _only_card(factory_home).proposal.flow_agent == role
 
 

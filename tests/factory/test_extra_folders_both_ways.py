@@ -2,6 +2,8 @@
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
 Its hand-off lines also name `resume_card_write`, and its Review launches include the approval for GitHub thread actions.
+Review's sign-off stop carries the words that say Cowork's Sign off line starts its next turn, refreshed in place
+when that stop's text changed.
 
 A Project that lists no extra folders launches every agent as the base did, and its configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
