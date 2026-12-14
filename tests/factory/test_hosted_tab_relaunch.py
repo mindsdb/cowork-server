@@ -62,8 +62,9 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory.test_factory_mcp import kept_versions, library_call
 from tests.factory.test_launch_go import (  # noqa: F401
-    DESKTOP, HARNESS_VERSION, OWNER, PICK, START_HEADERS, WINDOW, Store, _client, _start_request, _your_start_work,
-    check, launches_of, plant_memory, recorded_go, refused_skill, start_work_frame, store,
+    DESKTOP, HARNESS_VERSION, OWNER, PICK, REPOSITORY_FACTS_LINE, START_HEADERS, WINDOW, Store, _client, _start_request,
+    _your_start_work, check, launches_of, plant_memory, plant_repository_facts, recorded_go, refused_skill,
+    start_work_frame, store,
 )
 
 PID = 4242
@@ -260,6 +261,17 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         assert state_of(store=store, session_id=agent.session_id) == "idle"
         (listed,) = await restorable(client=client)
         assert listed["launch_seq"] == second.seq
+
+
+async def test_a_relaunch_names_the_work_items_repositories_and_their_fact_counts(store,
+                                                                                add_work_item_project_resources):
+    plant_repository_facts(store, add_resources=add_work_item_project_resources)
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        await exited(client=client, agent=agent, quitting=True)
+        response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert response.status_code == 200, response.text
+    assert response.json()["memory_md"] == f"{start_work_frame(store)}\n\n{REPOSITORY_FACTS_LINE}"
 
 
 @pytest.mark.parametrize(("quitting", "recovery_intent"), [(False, "restore"), (True, "restore"), (True, "resume")],

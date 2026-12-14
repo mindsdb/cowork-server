@@ -36,7 +36,7 @@ from cowork.factory.lineage import run_factory_migrations
 from tests.factory import dialog_asks_grid
 from tests.factory.dialog_asks_grid import DIALOG_TOOLS, INPUTS, NOTE, PARSER, PARTS, TYPED, Cell, Ending, Outcome, Tool
 
-FIXTURE = Path(__file__).parent / "fixtures" / "dialog_asks_base_4ce9ed78f.json"
+FIXTURE = Path(__file__).parent / "fixtures" / "dialog_asks_base_c0ede578c.json"
 #: Each tool's cells the module fixture ``head`` replays, once on each worker that runs one of that tool's tests.
 TOOLS = sorted({cell.tool for cell in dialog_asks_grid.cells()})
 

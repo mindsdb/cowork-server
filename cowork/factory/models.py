@@ -683,6 +683,8 @@ class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     retired_remote: str | None = None
     branch_ownership_intervals: dict[str, list[list[str | None]]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     branch_retired_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: The facts tier the repository named when the work item selected it (``WorkItemRepository.tier_key``).
+    tier_key: str | None = None
 
 
 class FactoryPullRequestRow(FactoryModel, table=True):
@@ -1437,7 +1439,8 @@ class FactorySendRecordRow(FactoryModel, table=True):
 
 class MemorySlotVersion(FactoryModel, table=True):
     """The bytes of one version of a memory slot or a standard. ``project_key`` names its tier: the global tier
-    (empty), a project (its id), the operator's (``MANAGED_PROJECT_KEY``) or the standards (``STANDARDS_KEY``)."""
+    (empty), a project (its id), the operator's (``MANAGED_PROJECT_KEY``), the standards (``STANDARDS_KEY``) or a
+    repository's (``REPOSITORY_KEY_PREFIX`` and its host and path)."""
 
     __tablename__ = "factory_memory_slot_versions"
 
@@ -1473,6 +1476,39 @@ class MemoryRuleQuote(FactoryModel, table=True):
     turn_id: str | None
     session_id: str | None
     updated_at: datetime = Field(sa_type=UTCDateTime)
+
+
+#: ``card``: the user saved it from a rule card. ``automatically``: Autopilot saved it with no card.
+FactSavedBy = Literal["card", "automatically"]
+
+
+class MemorySource(FactoryModel, table=True):
+    """Where each repository fact and each project lesson Cowork saved came from, on a card or by Autopilot, keyed
+    by its tier (the repository's key or the project's id) and the hash of its normalized text.
+
+    It copies a fact's command and its ``tool.used`` event's data without the
+    output, so a delete of the agent's events leaves the source intact. A card
+    keeps the command and the agent's row keeps its name, so a delete before the
+    Save loses none of what Memories shows, only ``tool_use_id`` and
+    ``evidence``, which the event alone held.
+    """
+
+    __tablename__ = "factory_memory_sources"
+
+    project_key: str = Field(primary_key=True)
+    text_hash: str = Field(primary_key=True)
+    saved_by: FactSavedBy = Field(sa_type=sa.String)  # type: ignore[call-overload]
+    #: The agent's launch name, when its session row has one.
+    agent: str | None = None
+    work_item_id: str | None = None
+    session_id: str | None = None
+    #: When it was saved; a duplicate proposal moves it forward.
+    at: datetime = Field(sa_type=UTCDateTime)
+    command: str | None = None
+    tool_use_id: str | None = None
+    #: The evidence event's source: ``hook`` for Claude Code, ``engine`` for Codex.
+    source: str | None = None
+    evidence: dict | None = Field(default=None, sa_type=sa.JSON)
 
 
 class FactoryRequestRecordRow(FactoryModel, table=True):
