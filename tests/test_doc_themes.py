@@ -1,0 +1,153 @@
+"""A person's saved doc themes: each person's own in every mode, one name each whatever its case, at most 50."""
+from __future__ import annotations
+
+from uuid import UUID
+
+import pytest
+from sqlalchemy import delete
+
+from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
+from cowork.db.session import get_open_session
+from cowork.models.doc_theme import DocTheme
+from cowork.models.skill_user_setting import LOCAL_PERSON_ID
+from cowork.principal import personal_partition_id
+from cowork.services.doc_themes import DocThemeRefusal, DocThemeService, theme_owner_id
+
+ORG = "0e5a1c3d-7b2f-4e8a-9c1d-3f5a7b9c1d2e"
+OTHER_ORG = "1f6b2d4e-8c3a-4f9b-8d2e-4a6b8c0d2e3f"
+DEPLOYMENT = "5f0c7d2e-8b1a-4c3e-9d4f-2a6b8c0e1f3a"
+ALICE = "11111111-1111-4111-8111-111111111111"
+BOB = "22222222-2222-4222-8222-222222222222"
+SETTINGS_SHARED = ALL_PERSONAL_RESOURCES - {PersonalResource.SETTINGS}
+
+
+def _org(user: str | None, org: str = ORG) -> TenantScope:
+    return TenantScope(org_mode=True, org_id=org, user_id=user)
+
+
+def _personal(user: str | None, *, sub: str = ALICE, resources=ALL_PERSONAL_RESOURCES) -> TenantScope:
+    return TenantScope(personal=True, org_id=personal_partition_id(DEPLOYMENT, sub), user_id=user,
+                       personal_resources=resources)
+
+
+def _theme(name: str, **overrides) -> dict:
+    return {"name": name, "font": "inter", "text": "#e6e6e6", "background": "#1e1f22", "pageWidth": 760,
+            "tabs": "left", **overrides}
+
+
+@pytest.fixture
+def service():
+    """One service per scope, each on its own session, as each request has
+    one: a raw session refuses a second partition once it carries one."""
+    sessions: dict[TenantScope, ScopedSession] = {}
+
+    def for_scope(scope: TenantScope) -> DocThemeService:
+        if scope not in sessions:
+            sessions[scope] = ScopedSession(get_open_session(), scope)
+        return DocThemeService(sessions[scope])
+
+    try:
+        yield for_scope
+    finally:
+        for session in sessions.values():
+            session.close()
+        with get_open_session() as raw:
+            raw.exec(delete(DocTheme))
+            raw.commit()
+
+
+def _names(service: DocThemeService) -> list[str]:
+    return [row.name for row in service.list_themes()]
+
+
+def _refused(call, code: str, status: int) -> None:
+    with pytest.raises(DocThemeRefusal) as err:
+        call()
+    assert (err.value.code, err.value.status) == (code, status)
+
+
+def test_the_owner_is_the_scopes_person_else_the_desktops_one_person():
+    assert theme_owner_id(None) == LOCAL_PERSON_ID
+    assert theme_owner_id(LOCAL_SCOPE) == LOCAL_PERSON_ID
+    assert theme_owner_id(_org(ALICE)) == UUID(ALICE)
+    assert theme_owner_id(_personal(ALICE)) == UUID(ALICE)
+    assert theme_owner_id(_personal(ALICE, resources=SETTINGS_SHARED)) == UUID(ALICE)
+
+
+def test_a_partitioned_scope_with_no_person_has_no_themes_and_can_save_none(service):
+    for scope in (_org(None), _personal(None)):
+        assert theme_owner_id(scope) is None
+        assert service(scope).list_themes() == []
+        _refused(lambda: service(scope).create(_theme("Ocean")), "no_person", 403)
+        _refused(lambda: service(scope).delete(str(UUID(int=5))), "no_person", 403)
+
+
+def test_the_desktop_keeps_its_themes_as_its_one_person_with_no_org(service):
+    desktop = service(LOCAL_SCOPE)
+    first = desktop.create(_theme("Ocean", text="#E6E6E6", extra="x"))
+    desktop.create(_theme("Paper", text="#1f2328", background="#ffffff", tabs="top"))
+    assert (first.user_id, first.org_id, first.text, first.page_width) == (LOCAL_PERSON_ID, None, "#e6e6e6", 760)
+    assert _names(desktop) == ["Ocean", "Paper"]
+    desktop.delete(str(first.id))
+    assert _names(desktop) == ["Paper"]
+
+
+def test_in_org_mode_each_person_sees_and_deletes_only_their_own(service):
+    alice, bob = service(_org(ALICE)), service(_org(BOB))
+    mine = alice.create(_theme("Ocean"))
+    bob.create(_theme("Ocean"))  # the same name is another person's own
+    assert mine.org_id == UUID(ORG)
+    assert _names(alice) == ["Ocean"] and _names(bob) == ["Ocean"]
+    assert service(_org(ALICE, OTHER_ORG)).list_themes() == []
+    _refused(lambda: bob.delete(str(mine.id)), "not_found", 404)
+    assert _names(alice) == ["Ocean"]
+
+
+@pytest.mark.parametrize("resources, org_id", [
+    (SETTINGS_SHARED, None),
+    (ALL_PERSONAL_RESOURCES, UUID(personal_partition_id(DEPLOYMENT, ALICE))),
+])
+def test_on_a_trusted_identity_deployment_each_person_sees_only_their_own(service, resources, org_id):
+    alice = service(_personal(ALICE, resources=resources))
+    bob = service(_personal(BOB, sub=BOB, resources=resources))
+    mine = alice.create(_theme("Ocean"))
+    bob.create(_theme("Ocean"))
+    assert mine.org_id == org_id
+    assert _names(alice) == ["Ocean"] and _names(bob) == ["Ocean"]
+    _refused(lambda: bob.delete(str(mine.id)), "not_found", 404)
+
+
+@pytest.mark.parametrize("first, second", [("Ocean", " ocean "), ("Été", "ÉTÉ"), ("Straße", "STRASSE")])
+def test_a_name_the_person_already_uses_in_any_case_is_taken(service, first, second):
+    desktop = service(LOCAL_SCOPE)
+    desktop.create(_theme(first))
+    _refused(lambda: desktop.create(_theme(second)), "name_taken", 409)
+    assert _names(desktop) == [first]
+
+
+@pytest.mark.parametrize("name", ["Default", "light", " DARK "])
+def test_a_built_in_themes_name_is_reserved(service, name):
+    _refused(lambda: service(LOCAL_SCOPE).create(_theme(name)), "name_reserved", 409)
+
+
+def test_a_person_keeps_at_most_fifty_themes(service):
+    desktop = service(LOCAL_SCOPE)
+    for n in range(50):
+        desktop.create(_theme(f"Theme {n}"))
+    _refused(lambda: desktop.create(_theme("One more")), "limit_reached", 409)
+    assert len(desktop.list_themes()) == 50
+
+
+def test_an_invalid_theme_is_refused_and_saves_nothing(service):
+    desktop = service(LOCAL_SCOPE)
+    with pytest.raises(DocThemeRefusal) as err:
+        desktop.create(_theme("Ocean", background=None))
+    assert (err.value.code, err.value.status) == ("invalid_theme", 422)
+    assert "both" in err.value.message
+    assert desktop.list_themes() == []
+
+
+@pytest.mark.parametrize("theme_id", ["not-a-uuid", str(UUID(int=7))])
+def test_an_unknown_id_is_not_found(service, theme_id):
+    _refused(lambda: service(LOCAL_SCOPE).delete(theme_id), "not_found", 404)
