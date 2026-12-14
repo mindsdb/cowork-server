@@ -648,8 +648,8 @@ def _observe_hook(
                 summary = ask_summary(draft=draft_pr)
             if _still_asks(db=db, session_id=session_id, tool=tool):
                 terminal_reason = "still_asks"
-            actionable = (draft_pr is not None and bool(payload.prompt_id) and terminal_reason is None
-                          and inbox_answers(launch.data.get("harness_version")))
+            # Input the card can't show leaves draft_pr None, and prepare_opening keeps that ask in the tab.
+            actionable = bool(payload.prompt_id) and terminal_reason is None and inbox_answers(launch.data.get("harness_version"))
         else:
             grant = permission_grant(payload)
             if tool is not None and _still_asks(db=db, session_id=session_id, tool=tool):
