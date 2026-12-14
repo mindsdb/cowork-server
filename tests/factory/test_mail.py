@@ -388,11 +388,14 @@ async def test_one_wake_with_several_chains_continues_the_one_with_most_passes(m
                 created_at=START + timedelta(seconds=seconds), read_at=START + timedelta(seconds=seconds),
             ))
 
-    # chain-busy has passed through start-13 twice before; chain-new once, and newer.
+    # One chain has two distinct visits. The other has more messages in a single visit.
     stored("mail_a", "chain-busy", seconds=1)
     stored("mail_b", "chain-busy", seconds=2)
     stored("mail_c", "chain-new", seconds=3)
-    mailroom.announce("mail_b", "mail_c", at=START + timedelta(seconds=4))
+    stored("mail_e", "chain-new", seconds=3)
+    stored("mail_f", "chain-new", seconds=3)
+    mailroom.announce("mail_a", at=START + timedelta(seconds=1))
+    mailroom.announce("mail_b", "mail_c", "mail_e", "mail_f", at=START + timedelta(seconds=4))
     mailroom.turn("start-13", opened_by="mail", source="sidecar")
     mailroom.clock.advance(10)
     _, sent = await mailroom.send("start-13", "start-15", "answer")
@@ -405,6 +408,15 @@ async def test_one_wake_with_several_chains_continues_the_one_with_most_passes(m
     mailroom.clock.advance(10)
     _, sent = await mailroom.send("start-13", "start-15", "second answer")
     assert mailroom.row(sent["id"]).chain_id == "chain-new"
+
+    # A later native peer handoff carries no chain. Its reply cannot borrow the preceding wake's.
+    with write_transaction(db_uri=mailroom.home.db_uri) as session:
+        session.add(MailMessage(id="peer", user_id="owner", project_id="auth", to_session="session-start-13",
+                                subject="peer", body="peer", kind="peer_message", created_at=START + timedelta(seconds=15),
+                                announced_at=START + timedelta(seconds=16)))
+    mailroom.turn("start-13", opened_by="mail", source="sidecar")
+    _, sent = await mailroom.send("start-13", "start-15", "answer peer")
+    assert mailroom.row(sent["id"]).chain_id not in (None, "chain-busy", "chain-new")
 
 
 async def test_a_mail_turn_from_an_earlier_launch_continues_no_chain(mailroom):
