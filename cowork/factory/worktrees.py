@@ -262,10 +262,11 @@ class _ProjectFolders(NamedTuple):
     def listed_folders(self) -> list[PlainFolder]:
         """Each folder the Project lists and each checkout with no remote, in the Project's order
         (``in_place_folder``)."""
-        return [
-            PlainFolder(resource.id, folder) for resource in self.code.resources
-            if (folder := in_place_folder(resource=resource)) is not None
-        ]
+        folders = []
+        for resource in self.code.resources:
+            if (folder := in_place_folder(resource=resource)) is not None:
+                folders.append(PlainFolder(resource.id, folder))
+        return folders
 
     def plain_folders(self, *, log: bool = True) -> list[PlainFolder]:
         """The folders a work item with no repository runs in.

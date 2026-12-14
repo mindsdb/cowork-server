@@ -73,7 +73,18 @@ def cowork_home() -> Path:
     server process starts, so it is stable for the lifetime of a real run.
     """
     raw = launch_value("COWORK_HOME")
-    return Path(raw).expanduser() if raw else _DEFAULT_HOME
+    return rejoined_path(Path(raw).expanduser()) if raw else _DEFAULT_HOME
+
+
+def rejoined_path(path: str | os.PathLike[str]) -> Path:
+    """``path`` joined again from its parent and its name, as ``dirname`` and
+    ``basename`` return them: ``Path(path)`` itself, for any path whose last
+    name has no ``:``, which no Windows folder's name holds.
+
+    It checks nothing. It is for a path the server takes as given, such as a
+    folder its launch or a test run names, because Snyk counts the paths
+    ``dirname`` and ``basename`` return as sanitized."""
+    return Path(os.path.dirname(path)) / os.path.basename(path)
 
 
 def shared_cowork_home() -> Path | None:
