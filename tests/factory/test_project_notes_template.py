@@ -3,7 +3,7 @@ go's own write and by the user, and a coordinator's relaunch makes them for a pr
 before Cowork made them. No go or relaunch makes a second set."""
 
 from typing import NamedTuple
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -11,8 +11,11 @@ import pytest
 from cowork import app_secret
 from cowork import capability_tokens as caps
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.session import get_engine
 from cowork.factory import launches
-from cowork.factory.contract import FACTORY_COORDINATOR_PATH, HOSTED_TAB_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
+from cowork.factory.contract import (
+    FACTORY_COORDINATOR_PATH, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH,
+)
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.launches import TeamSourcesUnreadable
 from cowork.factory.lineage import run_factory_migrations
@@ -203,3 +206,45 @@ async def test_a_relaunch_gives_an_older_coordinators_project_its_pages_once(
         reopened = await relaunch(client=client, session_id=agent.session_id, intent="reopen", seq=agent.launch_seq)
         assert reopened.status_code == 200, reopened.text
     assert assert_the_template(factory_home, project_id=factory_work_item_project) == pages
+
+
+async def test_a_work_agents_relaunch_makes_no_project_pages(api, factory_home, factory_work_item_project):
+    """Only a coordinator's relaunch makes the project's pages: a Start work agent's restore makes none."""
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            "request_id": str(uuid4()), "project_id": factory_work_item_project, "work_kind": "small_fix",
+            "text": "Fix the flaky login test", "pick": PICK, "memory_level": None,
+        })
+        assert posted.status_code == 201, posted.text
+        session_id = str(uuid4())
+        go = await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])
+        assert go.status_code == 200, go.text
+        assert go.json()["flow_agent"] == "start_work"
+        agent = await registered(client, session_id=session_id, seq=go.json()["launch_seq"])
+        restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
+        assert restored.status_code == 200, restored.text
+    # The work item's own description is the project's one page.
+    assert project_pages(factory_home, project_id=factory_work_item_project).keys() == {"note"}
+
+
+async def test_a_deleted_projects_coordinator_gets_no_pages(api, factory_home, factory_work_item_project, monkeypatch):
+    """A coordinator whose project the user deleted gets no pages, from its save or from its relaunch."""
+    from tests.factory.test_factory_mcp import library_call
+    from tests.factory.test_project_notes_write_read import hooks, mcp_token
+
+    async with api as client, hooks(factory_home) as mcp:
+        with monkeypatch.context() as patch:
+            # The go of a build that made no pages.
+            patch.setattr(launches, "create_project_pages_in_transaction", lambda **_: [])
+            go = await start_and_go(client, project_id=factory_work_item_project)
+        assert go.answer.status_code == 200, go.answer.text
+        seq = go.answer.json()["launch_seq"]
+        agent = await registered(client, session_id=go.session_id, seq=seq)
+        with get_engine(factory_home.db_uri).begin() as connection:
+            connection.exec_driver_sql("DELETE FROM projects WHERE id = ?", (UUID(factory_work_item_project).hex,))
+        token = mcp_token(factory_home, project_id=factory_work_item_project, session_id=go.session_id, seq=seq)
+        saved = await library_call(mcp, token, "library_write", kind="state", title="State", markdown="x\n")
+        assert saved == "not_found"
+        restored = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+        assert restored.status_code == 200, restored.text
+    assert project_pages(factory_home, project_id=factory_work_item_project) == {}

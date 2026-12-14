@@ -463,7 +463,6 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
         page = get_project_page(
             db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
             session_id=caller.session_id, kind=address.removeprefix(PROJECT_PAGE_ADDRESS_PREFIX),
-            coordinator=coordinator,
         )
     else:
         page = get_agent_page(

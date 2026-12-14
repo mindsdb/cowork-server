@@ -398,9 +398,15 @@ async def test_the_newest_open_coordinator_saves_and_every_coordinator_lands_on_
         for attempt in ({**write, "markdown": "stale\n", "base_version": 3}, {"kind": "log", "title": "Log", "markdown": "stale"}):
             assert await library_call(mcp, second.token, "library_write", **attempt) == "not_your_page"
         assert as_they_stand(factory_home, page_ids(factory_home, project_id=project_id)) == before
-        # Nor does it read them any more, by address or by page id, while the reopened one does.
-        for address in ("project:state", state_id):
+        # An empty Log entry gets the same refusal, since who writes is checked first.
+        assert await library_call(mcp, second.token, "library_write", kind="log", title="Log", markdown="  \n") == (
+            "not_your_page"
+        )
+        # Nor does it read them any more, by address or by page id, while the reopened one does. A kind that
+        # isn't a project page is not_found for it too, as for any caller but the current coordinator.
+        for address in ("project:state", state_id, "project:bogus"):
             assert await library_call(mcp, second.token, "library_read", address=address) == "not_found"
+        for address in ("project:state", state_id):
             assert (await library_call(mcp, first.token, "library_read", address=address))["page_id"] == state_id
         reopened = await library_call(mcp, first.token, "library_write", **write, markdown="reopened\n", base_version=3)
         assert reopened == {"page_id": state_id, "version": 4, "concurrent_with": None}
@@ -410,7 +416,7 @@ async def test_the_newest_open_coordinator_saves_and_every_coordinator_lands_on_
         (4, 3, "session", first.session_id),
     ]
     assert _page_file(factory_home, state_id).read_text() == "reopened\n"
-    assert denials(factory_home, second.session_id) == [REFUSED_WRITE] * 2
+    assert denials(factory_home, second.session_id) == [REFUSED_WRITE] * 3
     assert page_ids(factory_home, project_id=project_id).keys() == TEMPLATE.keys()
 
 

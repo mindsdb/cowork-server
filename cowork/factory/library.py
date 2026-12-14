@@ -990,15 +990,16 @@ def _write_project_page(
     ``base_version`` is never needed, and one it gets changes nothing.
     """
     entry = markdown.strip() if kind == "log" else None
-    if entry is not None:
-        if not entry:
-            raise LibraryError("invalid_argument")
-        _encoded(markdown=entry)
     with write_transaction(db_uri=db_uri) as session:
+        # Who writes comes first, so any other session gets not_your_page whatever it sent.
         if not _is_current_coordinator(
             session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
         ):
             raise LibraryError("not_your_page")
+        if entry is not None:
+            if not entry:
+                raise LibraryError("invalid_argument")
+            _encoded(markdown=entry)
         at = datetime.now(UTC)
         created: list[str] = []
         page = _project_page(session=session, owner_user_id=owner_user_id, project_id=project_id, kind=kind)
@@ -1429,22 +1430,21 @@ def get_agent_page(
 
 
 def get_project_page(
-    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, kind: str, coordinator: bool,
+    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, kind: str,
 ) -> PageDetail:
     """The project's page of ``kind`` for its current coordinator's
     ``library_read`` of ``project:<kind>``. Any other caller, another
-    coordinator included, gets ``not_found``, as for a page it can't read,
-    and so does a project with no page of that kind. A kind other than the
-    project's four pages is ``invalid_argument``."""
-    if not coordinator:
-        raise LibraryError("not_found")
-    if kind not in PROJECT_NOTE_KINDS:
-        raise LibraryError("invalid_argument", kinds=list(PROJECT_NOTE_KINDS))
+    coordinator included, gets ``not_found`` whatever kind it names, as for a
+    page it can't read, and so does a project with no page of that kind. The
+    current coordinator gets ``invalid_argument`` for a kind other than the
+    project's four pages."""
     with read_transaction(db_uri=db_uri) as session:
         if not _is_current_coordinator(
             session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
         ):
             raise LibraryError("not_found")
+        if kind not in PROJECT_NOTE_KINDS:
+            raise LibraryError("invalid_argument", kinds=list(PROJECT_NOTE_KINDS))
         page = _project_page(session=session, owner_user_id=owner_user_id, project_id=project_id, kind=kind)
         if page is None:
             raise LibraryError("not_found")
