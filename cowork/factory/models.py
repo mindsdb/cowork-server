@@ -1206,7 +1206,7 @@ class LibraryPageRow(FactoryModel, table=True):
     docs_artifact_id: str | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
     updated_at: datetime = Field(sa_type=UTCDateTime)
-    #: When the user moved the page to the Trash; None while it is listed.
+    #: When the user archived the page; None while it is listed.
     trashed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
