@@ -160,8 +160,9 @@ class LibraryFolderRefused(BaseModel):
     #: ``LIBRARY_FOLDER_FILE_LIMIT`` for ``library_folder_too_large``, and
     #: ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` for ``library_folder_too_many_entries``.
     limit: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: The relative path of the file in the way, for ``library_folder_file_exists``,
-    #: and of the page whose file can't be kept, for ``library_folder_page_file_unkept``.
+    #: The relative path of the file in the way, for ``library_folder_file_exists`` and
+    #: ``library_folder_image_exists``, and of the page whose file can't be kept, for
+    #: ``library_folder_page_file_unkept``.
     path: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -883,8 +884,12 @@ def save_library_folder(
     ``library_folder_agent_config``, ``library_folder_unreadable`` again
     for its walk,
     ``library_folder_too_many_entries``, ``library_folder_too_large``,
-    ``library_folder_unwritable``, ``library_folder_page_file_unkept`` and
-    ``library_folder_file_exists``. The walk runs before the write, with no
+    ``library_folder_unwritable``, ``library_folder_page_file_unkept``,
+    ``library_folder_file_exists``, and for the images pasted into the
+    project's pages, ``library_folder_images_link``,
+    ``library_folder_images_not_a_folder``, ``library_folder_image_exists``
+    and ``library_folder_images_read_only``, in the order the copy meets
+    them. The walk runs before the write, with no
     lock held; the write checks the setting, the overlaps and the folder's
     own path again under the writer lock, checks that Cowork may add a file
     to the folder and learns how its volume compares names
@@ -942,6 +947,14 @@ def save_library_folder(
                     raise LibraryFolderError(code="library_folder_file_exists", path=path) from error
                 if error.code == "library_folder_page_file_unkept":
                     raise LibraryFolderError(code="library_folder_page_file_unkept", path=path) from error
+                if error.code == "library_folder_image_exists":
+                    raise LibraryFolderError(code="library_folder_image_exists", path=path) from error
+                if error.code == "library_folder_images_read_only":
+                    raise LibraryFolderError(code="library_folder_images_read_only") from error
+                if error.code == "library_folder_images_link":
+                    raise LibraryFolderError(code="library_folder_images_link") from error
+                if error.code == "library_folder_images_not_a_folder":
+                    raise LibraryFolderError(code="library_folder_images_not_a_folder") from error
                 raise
             except OSError as error:
                 refusal = _folder_refusal(error=error, writing=True)

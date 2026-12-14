@@ -1516,8 +1516,8 @@ def test_a_save_refuses_another_entry_at_a_pasted_images_name_and_changes_nothin
     folder_api, factory_home, factory_work_item_project, notes, tmp_path, held,
 ):
     """Any other entry under a pasted image's name in the folder's ``images/`` refuses the Save with
-    ``library_folder_file_exists`` and the path ``images/<name>``, as a different file or a part-written one at a
-    page's path does: the person's own edit of the image, a copy cut short in place on a volume with no exclusive
+    ``library_folder_image_exists`` and the path ``images/<name>``, as a different file or a part-written one at a
+    page's path refuses: the person's own edit of the image, a copy cut short in place on a volume with no exclusive
     publish, a folder or a link. Nothing on disk tells a part-written copy from the person's file, so the Save
     replaces neither, and the setting and the folder stay as they were."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
@@ -1538,7 +1538,7 @@ def test_a_save_refuses_another_entry_at_a_pasted_images_name_and_changes_nothin
     response = _save(folder_api, project_id=project, folder=notes)
 
     assert (response.status_code, response.json()) == (
-        409, {"detail": {"error": "library_folder_file_exists", "path": diagram["path"]}},
+        409, {"detail": {"error": "library_folder_image_exists", "path": diagram["path"]}},
     )
     assert _tree(folder=notes) == before
     assert not (notes / shot["path"]).exists()
@@ -1608,29 +1608,50 @@ def test_a_save_killed_while_it_copies_an_image_leaves_no_part_of_it_and_the_nex
 @pytest.mark.parametrize("held", [
     pytest.param("file", id="file"),
     pytest.param("link", id="link", marks=POSIX_ONLY),
+    pytest.param("read-only", id="read-only", marks=PERMISSION_BITS),
 ])
-def test_a_save_refuses_a_file_or_a_link_where_its_pasted_images_go_and_changes_nothing(
+def test_a_save_refuses_an_images_folder_it_cant_copy_pasted_images_into_by_what_is_wrong_with_it(
     folder_api, factory_home, factory_work_item_project, notes, tmp_path, held,
 ):
-    """The Save copies pasted images to ``images/`` in the folder, following no link, so a file or a link that has
-    that name refuses the Save with ``library_folder_file_exists`` and the path ``images``, as one on the way to a
-    page's file does. The setting stays, and so does the folder as the Save found it, the pages' files included."""
+    """The Save copies pasted images to ``images/`` in the folder, following no link. So a file or a link that has
+    that name, or an ``images/`` the sidecar may not write in, refuses the Save with a refusal of its own that names
+    what is wrong with ``images/``: ``library_folder_images_not_a_folder``, ``library_folder_images_link`` or
+    ``library_folder_images_read_only``. The window then words exactly that, and never blames an earlier page or the
+    whole folder, whose pages could be saved. The setting stays, and so does the folder as the Save found it, the
+    pages' files included. The same folder saves for a project with no paste."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     page_id = _store_page(db_uri=db_uri, project_id=project)
     _paste(folder_api, page_id=page_id, data=SHOT)
-    if held == "file":
-        _put(folder=notes, path="images", body=b"A file named images.")
-    else:
-        (notes / "images").symlink_to(tmp_path)
+    other = _add_project(db_uri=db_uri, name="beta", path=factory_home.home / "projects" / "beta")
+    _store_page(db_uri=db_uri, project_id=other)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for folder in (notes, plain):
+        if held == "file":
+            _put(folder=folder, path="images", body=b"A file named images.")
+        elif held == "link":
+            (folder / "images").symlink_to(tmp_path)
+        else:
+            _put(folder=folder, path="images/team-logo.png", body=b"The person's own image.")
+            (folder / "images").chmod(0o555)
     before = _tree(folder=notes)
 
-    response = _save(folder_api, project_id=project, folder=notes)
+    try:
+        response = _save(folder_api, project_id=project, folder=notes)
+        no_paste = _save(folder_api, project_id=other, folder=plain)
+    finally:
+        for folder in (notes, plain):
+            if held == "read-only":
+                (folder / "images").chmod(0o755)
 
-    assert (response.status_code, response.json()) == (
-        409, {"detail": {"error": "library_folder_file_exists", "path": "images"}},
-    )
+    refusal = {
+        "file": "library_folder_images_not_a_folder", "link": "library_folder_images_link",
+        "read-only": "library_folder_images_read_only",
+    }[held]
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": refusal}})
     assert _tree(folder=notes) == before
     assert folder_api.get(_path(project_id=project)).json()["folder"] is None
+    assert no_paste.status_code == 200, no_paste.text
 
 
 def test_a_save_whose_write_fails_after_the_copy_removes_the_images_it_copied(

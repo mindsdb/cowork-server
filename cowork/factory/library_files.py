@@ -28,6 +28,7 @@ from pydantic import BaseModel
 from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_fsync, dir_open, dir_unlink
 from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from cowork.factory.library import (
+    CANNOT_WRITE_IMAGES_FOLDER,
     _NEW_FOLDER_FILE_MODE,
     PASTED_IMAGES_DIRNAME,
     LibraryError,
@@ -45,12 +46,6 @@ from cowork.services.artifact_files import (
 )
 from cowork.services.comment_images import _EXTENSIONS as IMAGE_EXTENSIONS
 from cowork.services.comment_images import IMAGE_RESPONSE_HEADERS, sniff_image_type
-
-#: The errors a paste's walk or write fails with when the sidecar may not
-#: change a folder on the way to ``images/``: a mode that refuses the write
-#: (EACCES), a lock flag such as Finder's Locked (EPERM), and a read-only
-#: volume (EROFS).
-_CANNOT_WRITE_FOLDER = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 
 #: The headers a page image answers with. A page's image can change in place
 #: under the same path, so no copy is kept.
@@ -365,7 +360,7 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         if error.errno == errno.ENOENT and images.picked:
             raise LibraryError("images_folder_missing") from None
         # The sidecar may not create a folder or a file on the way.
-        if error.errno in _CANNOT_WRITE_FOLDER:
+        if error.errno in CANNOT_WRITE_IMAGES_FOLDER:
             raise LibraryError("images_folder_read_only") from None
         raise
     return PastedImage(path=path, link=link, size=len(data), media_type=media_type)

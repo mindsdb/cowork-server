@@ -75,7 +75,7 @@ from tests.factory.test_library_folder import (
     _the_persons_home,
     folder_api,  # noqa: F401  (a fixture)
 )
-from tests.factory.test_library_project_folder import _put, _row
+from tests.factory.test_library_project_folder import _put, _row, _save as _save_page
 from tests.factory.test_library_watcher import _configured
 
 #: What a row may end in: a Library folder refusal's code, a worktrees folder pick refusal's code, a memory folder
@@ -662,6 +662,51 @@ def _a_different_file_at_that_path_in_another_case(scene: Scene) -> Pick:
     _, path = _source_page(scene, project_id=scene.project_id, title="Vendor call", markdown="# Vendor call\n")
     _put(folder=scene.notes, path=path.replace("source/", "Source/", 1), body=b"# Vendor call\n\nMine.\n")
     return Pick(folder=scene.notes, path=path)
+
+
+#: A screenshot a person pastes into a page, a PNG by its first bytes.
+SCREENSHOT = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4
+
+
+def _a_pasted_screenshot(scene: Scene) -> str:
+    """Paste a screenshot into a source page through the window's route, and save the page with its link, as the
+    window does. Answer the image's path, ``images/<name>``."""
+    page_id, _ = _source_page(scene, project_id=scene.project_id, title="Login flow", markdown="# Login flow\n")
+    response = scene.api.post(
+        f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/images", files={"file": ("shot.png", SCREENSHOT, "image/png")},
+    )
+    assert response.status_code == 201, response.text
+    pasted = response.json()
+    _save_page(db_uri=scene.store.db_uri, page_id=page_id, body=f"# Login flow\n\n![Login]({pasted['link']})\n".encode())
+    return pasted["path"]
+
+
+def _images_held(scene: Scene, *, held: Literal["file", "link", "read-only"], pasted: bool) -> Pick:
+    """The notes repository with ``images`` in it as a file, as a link, or as a folder the sidecar may not write in
+    that holds the person's own image, picked for the project with a pasted screenshot or with none."""
+    if pasted:
+        _a_pasted_screenshot(scene)
+    images = scene.notes / "images"
+    if held == "file":
+        _put(folder=scene.notes, path="images", body=b"A file named images.")
+    elif held == "link":
+        images.symlink_to(scene.user / DROPBOX)
+    else:
+        _put(folder=scene.notes, path="images/team-logo.png", body=b"The team's logo.")
+        _lock(scene, images, 0o555)
+    return Pick(folder=scene.notes, listed=tuple(NOTES))
+
+
+def _another_file_at_a_pasted_images_name(scene: Scene) -> Pick:
+    path = _a_pasted_screenshot(scene)
+    _put(folder=scene.notes, path=path, body=b"The person's own edit of the screenshot.")
+    return Pick(folder=scene.notes, path=path)
+
+
+def _the_same_image_at_its_name(scene: Scene) -> Pick:
+    path = _a_pasted_screenshot(scene)
+    _put(folder=scene.notes, path=path, body=SCREENSHOT)
+    return Pick(folder=scene.notes, listed=tuple(NOTES))
 
 
 def _handbook_docs(scene: Scene) -> Path:
@@ -1275,6 +1320,23 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("a-different-file-at-that-path-in-another-case", "library_folder_file_exists",
          _save_row(_a_different_file_at_that_path_in_another_case)), ()),
     (Row("the-same-name-at-another-path", "allow", _save_row(_the_same_name_at_another_path)), ()),
+    # An images folder the Save can't copy a pasted screenshot into beside the same folder for a project with no
+    # paste, and another file at the screenshot's name beside the same screenshot there.
+    (Row("a-file-named-images-with-a-pasted-screenshot", "library_folder_images_not_a_folder",
+         _save_row(lambda scene: _images_held(scene, held="file", pasted=True))), ()),
+    (Row("a-file-named-images-with-no-paste", "allow",
+         _save_row(lambda scene: _images_held(scene, held="file", pasted=False))), ()),
+    (Row("a-link-named-images-with-a-pasted-screenshot", "library_folder_images_link",
+         _save_row(lambda scene: _images_held(scene, held="link", pasted=True))), (POSIX_ONLY,)),
+    (Row("a-link-named-images-with-no-paste", "allow",
+         _save_row(lambda scene: _images_held(scene, held="link", pasted=False))), (POSIX_ONLY,)),
+    (Row("a-read-only-images-folder-with-a-pasted-screenshot", "library_folder_images_read_only",
+         _save_row(lambda scene: _images_held(scene, held="read-only", pasted=True))), (PERMISSION_BITS,)),
+    (Row("a-read-only-images-folder-with-no-paste", "allow",
+         _save_row(lambda scene: _images_held(scene, held="read-only", pasted=False))), (PERMISSION_BITS,)),
+    (Row("another-file-at-a-pasted-screenshots-name", "library_folder_image_exists",
+         _save_row(_another_file_at_a_pasted_images_name)), ()),
+    (Row("the-same-screenshot-at-its-name", "allow", _save_row(_the_same_image_at_its_name)), ()),
     # A project that has a folder beside the same folder saved again and a second project.
     (Row("a-second-folder-for-a-project-that-has-one", "library_folder_already_set",
          _save_row(_a_second_folder_for_a_project_that_has_one)), ()),

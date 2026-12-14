@@ -2379,6 +2379,13 @@ def _remove_made_folder(*, folder: LibraryFolder) -> None:
 #: pastes (``store_pasted_image`` in ``cowork/factory/library_files.py``).
 PASTED_IMAGES_DIRNAME = "images"
 
+#: The errors a walk or a write fails with when the sidecar may not change a
+#: folder on the way to ``images/`` or ``images/`` itself, at a paste or at a
+#: Save's copy of the pasted images: a mode that refuses the write (EACCES),
+#: a lock flag such as Finder's Locked (EPERM), and a read-only volume
+#: (EROFS).
+CANNOT_WRITE_IMAGES_FOLDER = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
 
 class _ImageCopy(NamedTuple):
     """A pasted image a copy made in a new Library folder."""
@@ -2419,16 +2426,22 @@ def _holds_the_image(*, target: LibraryFolder, name: str, image: bytes) -> bool:
     """Whether ``name`` in ``target`` holds ``image``: False for a name no
     entry has, True for a regular file of the very same bytes, as an earlier
     Save's copy leaves it. Any other entry refuses with
-    ``LibraryError("library_folder_file_exists", path="images/<name>")``: a
+    ``LibraryError("library_folder_image_exists", path="images/<name>")``: a
     different image, a part-written copy, as a crash inside an in-place
-    write leaves it, a link or a folder. Nothing on disk tells a
-    part-written copy from a person's file, so neither is replaced."""
-    held = _image_file(folder=target, name=name)
+    write leaves it, a link, a folder, or a file the sidecar may not read.
+    Nothing on disk tells a part-written copy from a person's file, so
+    neither is replaced."""
+    try:
+        held = _image_file(folder=target, name=name)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EPERM):
+            raise
+        held = "not_regular"
     if held == "missing":
         return False
     if held == image:
         return True
-    raise LibraryError("library_folder_file_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}")
+    raise LibraryError("library_folder_image_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}")
 
 
 def _copy_pasted_image(
@@ -2447,7 +2460,7 @@ def _copy_pasted_image(
     none of which a paste makes, and for a name in ``target`` that already
     holds the very same bytes (``_holds_the_image``). Any other entry at the
     name, there before the copy or made while it runs, refuses with
-    ``LibraryError("library_folder_file_exists", path="images/<name>")``."""
+    ``LibraryError("library_folder_image_exists", path="images/<name>")``."""
     image = _image_file(folder=source, name=name)
     if not isinstance(image, bytes) or _holds_the_image(target=target, name=name, image=image):
         return None
@@ -2456,7 +2469,7 @@ def _copy_pasted_image(
     except FileExistsError:
         if _holds_the_image(target=target, name=name, image=image):
             return None
-        raise LibraryError("library_folder_file_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}") from None
+        raise LibraryError("library_folder_image_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}") from None
     return file_identity(dir_lstat(pinned, name))
 
 
@@ -2474,18 +2487,22 @@ def _copy_pasted_images(
     regular file there that holds the very same bytes counts as copied, as
     an earlier Save's copy or one from before a rollback does, and any other
     entry at the name refuses with
-    ``LibraryError("library_folder_file_exists", path="images/<name>")``, as
-    a different file or a part-written one at a page's path does. The
+    ``LibraryError("library_folder_image_exists", path="images/<name>")``,
+    as a different file or a part-written one at a page's path refuses. The
     images stay in the store's Library folder, as the pages' files do.
 
     Each image the copy makes joins ``images`` once it is made, and
     ``images/`` joins ``folders`` before the copy makes it, so a refused
-    Save removes them (``FolderCopy.put_back``). A file or a link where
-    ``images/`` belongs in the new folder refuses with
-    ``LibraryError("library_folder_file_exists", path="images")``, as one on
-    the way to a page's file does. The store's ``images/`` that isn't there,
-    or is a link or a file, holds no paste, since a paste never writes
-    through one."""
+    Save removes them (``FolderCopy.put_back``). Each refusal of ``images/``
+    in the new folder names what is wrong with it, so the window never
+    blames a page or the whole folder for it:
+    ``LibraryError("library_folder_images_link")`` for a link there,
+    ``LibraryError("library_folder_images_not_a_folder")`` for a file, a
+    FIFO or a socket, and ``LibraryError("library_folder_images_read_only")``
+    for an ``images/`` the sidecar may not write in
+    (``CANNOT_WRITE_IMAGES_FOLDER``). The store's ``images/`` that isn't
+    there, or is a link or a file, holds no paste, since a paste never
+    writes through one."""
     source = _store_folder(store=store, project_id=project_id).below(PASTED_IMAGES_DIRNAME)
     try:
         with _page_folder(folder=source, create=False) as pinned, dir_scandir(pinned) as entries:
@@ -2505,8 +2522,12 @@ def _copy_pasted_images(
                 if made is not None:
                     images.append(_ImageCopy(folder=target, name=name, identity=made))
     except OSError as error:
-        if error.errno in (errno.ENOTDIR, errno.ELOOP):
-            raise LibraryError("library_folder_file_exists", path=PASTED_IMAGES_DIRNAME) from error
+        if error.errno == errno.ELOOP:
+            raise LibraryError("library_folder_images_link") from error
+        if error.errno == errno.ENOTDIR:
+            raise LibraryError("library_folder_images_not_a_folder") from error
+        if error.errno in CANNOT_WRITE_IMAGES_FOLDER:
+            raise LibraryError("library_folder_images_read_only") from error
         raise
 
 

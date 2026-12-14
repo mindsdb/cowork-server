@@ -260,6 +260,18 @@ LibraryFolderRefusal = Literal[
     # skills, and a listing would add their Markdown files as pages. Claude Code's config folder answers
     # ``library_folder_memory_folder``, which comes first.
     "library_folder_agent_config",
+    # The Save copies the images pasted into the project's pages to ``images/`` in the picked folder, and
+    # Cowork may not write there: ``images/`` is read-only, or locked. The pages themselves could be saved.
+    "library_folder_images_read_only",
+    # ``images`` in the picked folder, where the Save copies the project's pasted images, is a link.
+    "library_folder_images_link",
+    # ``images`` in the picked folder, where the Save copies the project's pasted images, is a file, a FIFO or a
+    # socket rather than a folder.
+    "library_folder_images_not_a_folder",
+    # A pasted image's name in the picked folder's ``images/`` holds something other than that very image:
+    # another image, a part-written copy, a link or a folder. The refusal names that path, ``images/<name>``, as
+    # ``path``.
+    "library_folder_image_exists",
 ]
 
 #: Why a picked worktrees folder was not saved, for the default in Settings ›
