@@ -991,13 +991,17 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if kind == "waiting.outside" and claude and source == "mcp" and row.state == "working":
         args = LineArguments(reason=data.get("reason"), until=data.get("until"))
         return _transition(row, "waiting_outside", "waiting_outside", event.at, args=args)
-    if kind in {"model.changed", "effort.changed"} and source in {harness_source, "window"}:
+    # The sidecar moves a Claude Code agent's effort pick to the level a Stop reported once the user's /effort
+    # cleared a composer pick (``resume_effort.observe_stop_effort``).
+    if kind in {"model.changed", "effort.changed"} and (
+        source in {harness_source, "window"} or (claude and kind == "effort.changed" and source == "sidecar")
+    ):
         field = "model" if kind == "model.changed" else "effort"
         value = data.get("to_" + field)
         # None restores the harness's own pick: the default effort, or Anton's Model Router.
         if isinstance(value, str) or ("to_" + field in data and value is None):
             changes = {field: value}
-            # A composer's effort pick carries its Ultracode beside the effort (``EffortChangedData.ultracode``).
+            # A Claude Code effort pick carries its Ultracode beside the effort (``EffortChangedData.ultracode``).
             if kind == "effort.changed" and isinstance(data.get("ultracode"), bool):
                 changes["ultracode"] = data["ultracode"]
             try:

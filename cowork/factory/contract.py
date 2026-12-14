@@ -4,7 +4,7 @@ The suffixes, ``FACTORY_NEWER_REFUSAL``, ``RestoreMarker``, the redirect
 route's path and its two bodies, the Library size limits, both
 Library creation paths, End agent's close check and keep paths, the session
 events route's path, page limits and kinds, the session picks route's path
-and its lock refusal, the tray's routes and limits, the
+and its two refusals, the tray's routes and limits, the
 records routes with their refusals' statuses, their cleanup failure's detail
 and their marker, the store layout's folder names, the quarantine bucket's
 prefix and the variable that names the process's own bucket are mirrored,
@@ -466,22 +466,34 @@ SESSION_EVENT_KINDS = ("turn.started", "turn.ended", "tool.used", "compacted", "
 #: Where a hosted Claude Code agent's composer saves its model and effort
 #: picks, as ``cowork.factory.schemas.SessionPicksWrite``, for the agent
 #: to take at its next resume as ``--model`` and ``--effort``, with Ultracode
-#: beside the effort. A ``PUT`` answers the saved picks
+#: beside the effort. The composer sends its whole pick: a null ``model``
+#: keeps the agent's model, and a null ``effort`` picks Default effort, which
+#: passes no ``--effort``. A ``PUT`` answers the saved picks
 #: (``cowork.factory.schemas.SessionPicks``). It answers 401
 #: ``signed_in_account_required`` without a signed-in account, 403
 #: ``WindowProof.REFUSAL`` without the window proof, 404 ``session_not_found``
-#: for a session that isn't one of the signed-in account's agents, and 409
-#: ``SESSION_PICKS_LOCKED`` for an agent whose picks the window can't change.
+#: for a session that isn't one of the signed-in account's agents, 409
+#: ``SESSION_PICKS_LOCKED`` for an agent whose picks the window can't change,
+#: 422 ``SESSION_PICKS_EFFORT_REQUIRED`` for Ultracode with no level to ride
+#: on, and the standard 422 for a body the model refuses.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_PICKS_PATH = "/api/v1/factory/sessions/{session_id}/picks"
 
 #: The 409 ``detail`` of ``SESSION_PICKS_PATH`` for a Codex tab, a Codex
 #: engine agent or an Anton agent, whose picks keep their own paths, for a Done
-#: agent, whose row takes no event, and for a Claude Code agent whose newest
+#: agent, whose row takes no event, for a Claude Code agent whose newest
 #: launch's process hasn't registered, whose spawn would replace the saved
-#: effort with the launch's own.
+#: effort with the launch's own, and for a coordinator whose newest launch is
+#: open, whose picks stay as they are while it runs.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_PICKS_LOCKED = "picks_locked"
+
+#: The 422 ``detail`` of ``SESSION_PICKS_PATH`` for a write that turns on or
+#: keeps Ultracode while the resume would pass no ``--effort``: desktop main
+#: passes Ultracode only beside ``--effort``, so the pick would show an
+#: Ultracode the agent never gets. The window asks the user to pick an effort.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_PICKS_EFFORT_REQUIRED = "effort_required"
 
 #: More time on an Anton question's card: Anton waits five more minutes, and
 #: the ask's ``expires_at`` moves with it. Answers the new deadline, or 409

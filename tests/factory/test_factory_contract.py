@@ -42,6 +42,7 @@ def test_the_mirrored_values():
     assert contract.SESSION_RECORDS_PATH == "/api/v1/factory/sessions/{session_id}/records"
     assert contract.SESSION_PICKS_PATH == "/api/v1/factory/sessions/{session_id}/picks"
     assert contract.SESSION_PICKS_LOCKED == "picks_locked"
+    assert contract.SESSION_PICKS_EFFORT_REQUIRED == "effort_required"
     assert list(schemas.SessionPicksWrite.model_fields) == ["model", "effort", "ultracode"]
     assert list(schemas.SessionPicks.model_fields) == ["model", "effort", "ultracode"]
     assert contract.FACTORY_RECORDS_PATH == "/api/v1/factory/records"

@@ -10,6 +10,7 @@ factory path.
 """
 
 import asyncio
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -30,6 +31,7 @@ from cowork.factory.contract import (
     SESSION_EVENTS_DEFAULT_LIMIT,
     SESSION_EVENTS_MAX_LIMIT,
     SESSION_EVENTS_PATH,
+    SESSION_PICKS_EFFORT_REQUIRED,
     SESSION_PICKS_LOCKED,
     SESSION_PICKS_PATH,
     ExtraFolders,
@@ -77,7 +79,7 @@ from cowork.factory.redirects import router as redirect_router
 from cowork.factory.repository_memory_routes import router as repository_memory_router
 from cowork.factory.schemas import FactoryState, FactoryVersion, SessionPicks, SessionPicksWrite, StreamRefusal
 from cowork.factory.session_end_routes import router as session_end_router
-from cowork.factory.session_picks import EffortNotOffered, PicksLocked, save_session_picks
+from cowork.factory.session_picks import EffortRequired, PicksLocked, save_session_picks
 from cowork.factory.session_resume_routes import router as session_resume_router
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.standards_routes import router as standards_router
@@ -337,17 +339,25 @@ async def get_session_events(
         403: {"description": f"{WindowProof.REFUSAL}: the caller didn't prove it is the window"},
         404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
         409: {"description": f"{SESSION_PICKS_LOCKED}: the window can't change this agent's picks"},
+        422: {"description": (
+            f"{SESSION_PICKS_EFFORT_REQUIRED}: Ultracode has no effort to ride on; a body the model refuses gets the "
+            "standard validation error"
+        )},
     },
 )
-async def put_session_picks(*, session_id: SessionIdText, write: SessionPicksWrite, request: Request) -> SessionPicks:
+async def put_session_picks(
+    *, session_id: SessionIdText, write: SessionPicksWrite, owner: Annotated[str, Depends(start_owner)],
+) -> SessionPicks:
     """Save a hosted Claude Code agent's model and effort picks from its
     composer, for its next resume to pass as ``--model`` and ``--effort``
     (``cowork.factory.session_picks``). Answers the agent's picks after the
-    save. A Codex tab, a Codex engine agent, an Anton agent, a Done agent and
-    an agent whose newest launch's process hasn't registered get 409
-    ``SESSION_PICKS_LOCKED``, and an effort Claude Code doesn't take gets 422.
+    save. A Codex tab, a Codex engine agent, an Anton agent, a Done agent, an
+    agent whose newest launch's process hasn't registered and a coordinator
+    whose newest launch is open get 409 ``SESSION_PICKS_LOCKED``. Ultracode
+    with no level for the resume to pass it beside gets 422
+    ``SESSION_PICKS_EFFORT_REQUIRED``, and an effort Claude Code doesn't take
+    gets the standard 422.
     """
-    owner = start_owner(request=request)
     try:
         return await asyncio.to_thread(
             save_session_picks, db_uri=_db_uri(), owner=owner, session_id=session_id, write=write,
@@ -356,5 +366,5 @@ async def put_session_picks(*, session_id: SessionIdText, write: SessionPicksWri
         raise HTTPException(status_code=404, detail="session_not_found") from None
     except PicksLocked:
         raise HTTPException(status_code=409, detail=SESSION_PICKS_LOCKED) from None
-    except EffortNotOffered:
-        raise HTTPException(status_code=422, detail="Claude Code does not offer this effort") from None
+    except EffortRequired:
+        raise HTTPException(status_code=422, detail=SESSION_PICKS_EFFORT_REQUIRED) from None

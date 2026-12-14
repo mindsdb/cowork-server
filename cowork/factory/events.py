@@ -502,11 +502,7 @@ class ModelChangedData(EventData):
 
 
 class EffortChangedData(EventData):
-    #: The effort before the change. A Claude Code agent's composer pick
-    #: (``cowork.factory.session_picks``) names the level the agent's process
-    #: runs at (``resume_effort.running_level``), which its Stops go on
-    #: reporting until the agent resumes at the pick, or None when no record
-    #: says.
+    #: The pick before the change.
     from_effort: Effort | None = None
     #: None restores the model's own default.
     to_effort: Effort | None
@@ -514,6 +510,11 @@ class EffortChangedData(EventData):
     #: effort. None, as every other producer leaves it, keeps the agent's
     #: Ultracode as it is.
     ultracode: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Claude Code's composer pick only (``cowork.factory.session_picks``):
+    #: the level the agent's process runs at (``resume_effort.running_level``),
+    #: which its Stops go on reporting until the agent resumes at the pick.
+    #: None when no record says that level, and on every other producer's event.
+    running_effort: Effort | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PermissionModeChangedData(EventData):

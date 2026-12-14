@@ -11,7 +11,7 @@ from typing import Literal, Self
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StrictBool, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk
-from cowork.factory.contract import ModelId
+from cowork.factory.contract import ClaudeStartEffort, ModelId
 from cowork.factory.go_records import GoPick
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
@@ -348,16 +348,16 @@ class StreamRefusal(BaseModel):
 class SessionPicksWrite(BaseModel):
     """A hosted Claude Code agent's composer picks for its next resume, which
     ``PUT /api/v1/factory/sessions/{session_id}/picks``
-    (``cowork.factory.contract.SESSION_PICKS_PATH``) takes. cowork's
-    src/shared/factory-contract.ts mirrors its fields; change both sides
-    together."""
+    (``cowork.factory.contract.SESSION_PICKS_PATH``) takes. The composer sends
+    its whole pick. cowork's src/shared/factory-contract.ts mirrors its
+    fields; change both sides together."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     #: None keeps the agent's model.
     model: ModelId | None
-    #: None keeps the agent's effort. Claude Code takes ``ClaudeStartEffort``.
-    effort: Effort | None
+    #: None picks Default effort: the resume passes no ``--effort``.
+    effort: ClaudeStartEffort | None
     ultracode: StrictBool
 
 
