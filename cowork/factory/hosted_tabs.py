@@ -185,8 +185,10 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                 ultracode=picks.ultracode, opened_at=launch.at, spawned_at=datetime.now(UTC), state=state,
                 approved_plan_seq=row.approved_plan_seq if row and picks.relaunch in ("restore", "resume") else None,
                 tab_open=row.tab_open if row else True,
-                # A relaunch's new process keeps the mode the last hook reported until its own hooks report one.
+                # A relaunch's new process keeps the mode the last hook reported until its own hooks report one,
+                # and the mode the agent started in, which Approve plan reads (claude_permission_asks.go_mode).
                 closed_at=None, exit_code=None, permission_mode=row.permission_mode if row else None,
+                start_permission_mode=row.start_permission_mode if row else None,
                 **tab_fields,
             ))
             if receipt is not None and not legacy_restore:
