@@ -1,4 +1,4 @@
-"""Serve the image files a Library page's Markdown names, read-only.
+"""Serve the image files a Library page's Markdown names, and store the images the user pastes into a page.
 
 A page names an image by a path relative to its project's Library folder,
 ``<library dir>/<project id>/``, the same coordinates as the page row's own
@@ -6,20 +6,29 @@ A page names an image by a path relative to its project's Library folder,
 starts no outside-change check and writes nothing. The file is read through
 the pinned no-follow walk the artifact drafts use, and it is served only as
 the image type its own bytes say it is.
+
+A pasted image is stored in the project's Library folder under ``images/``,
+by the same folder lookup the read uses, so a page links it by a path
+relative to its own folder. The sidecar names the file: a uuid4 hex plus the
+extension of the type its bytes show, as a comment image is named.
 """
 
 import errno
 import os
+import posixpath
 import re
+import uuid
 from typing import Literal
 
 from pydantic import BaseModel
 
+from cowork.common.paths import dir_atomic_write
 from cowork.factory.library import (
     LibraryError,
     _library_directory,
     _page_file,
     _project_folder,
+    _refuse_without_room,
     owned_page,
 )
 from cowork.factory.write_path import read_transaction
@@ -29,12 +38,15 @@ from cowork.services.artifact_files import (
     read_artifact_file_entry,
     split_relative_path,
 )
-from cowork.services.comment_images import IMAGE_RESPONSE_HEADERS, sniff_image_type
+from cowork.services.comment_images import IMAGE_EXTENSIONS, IMAGE_RESPONSE_HEADERS, sniff_image_type
 
 #: The largest image file a page may name. This limit lives here and not in
 #: ``contract.py``, whose Library limits the desktop mirrors: the desktop never
 #: reads this one and acts only on the 413 answer.
 LIBRARY_MAX_FILE_BYTES = 10 * 1024 * 1024
+
+#: The folder of a project's Library folder that holds the images the user pastes.
+PASTED_IMAGES_DIRNAME = "images"
 
 #: The headers a page image answers with. A page's image can change in place
 #: under the same path, so no copy is kept.
@@ -237,3 +249,57 @@ def read_page_image(
     if media_type is None:
         raise LibraryError("not_found")
     return PageImage(data=data, media_type=media_type)
+
+
+class PastedImage(BaseModel):
+    """A pasted image as stored: its path in the project's Library folder,
+    the link the page writes, relative to the page's own folder, its size and
+    the type its bytes show."""
+
+    path: str
+    link: str
+    size: int
+    media_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+
+def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: bytes) -> PastedImage:
+    """Store *data* under ``images/`` in the project Library folder of the owner's listed page.
+
+    The file's name comes from the sidecar alone, never from the request, so
+    every write lands in ``images/`` and no name overwrites another. Raises
+    ``LibraryError("too_large", max_bytes=...)`` past
+    ``LIBRARY_MAX_FILE_BYTES``, ``LibraryError("unsupported_image")`` for
+    bytes that are no PNG, JPEG, GIF or WebP, ``LibraryError("not_found")``
+    for an unknown, trashed or another owner's page,
+    ``LibraryError("images_folder_link")`` when a link stands in the way of
+    the folder, and ``LibraryError("disk_full")`` when the disk has no room.
+    Each refusal writes nothing. The image is not a page version: the page's
+    next save keeps the link the window inserts.
+    """
+    if len(data) > LIBRARY_MAX_FILE_BYTES:
+        raise LibraryError("too_large", max_bytes=LIBRARY_MAX_FILE_BYTES)
+    media_type = sniff_image_type(data)
+    if media_type is None:
+        raise LibraryError("unsupported_image")
+    with read_transaction(db_uri=db_uri) as session:
+        page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        project_id = _page_file(page=page).project_id
+        page_path = page.path
+    name = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[media_type]}"
+    directory = _library_directory(db_uri=db_uri)
+    try:
+        with _project_folder(
+            directory=directory, project_id=project_id, create=True, names=(PASTED_IMAGES_DIRNAME,)
+        ) as folder:
+            _refuse_without_room(folder=directory, needed=len(data))
+            dir_atomic_write(folder, name, content=data, create_only=True)
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            raise LibraryError("disk_full") from error
+        # The walk opens each folder without following a link.
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise LibraryError("images_folder_link") from None
+        raise
+    path = f"{PASTED_IMAGES_DIRNAME}/{name}"
+    link = posixpath.relpath(path, start=posixpath.dirname(page_path) or ".")
+    return PastedImage(path=path, link=link, size=len(data), media_type=media_type)

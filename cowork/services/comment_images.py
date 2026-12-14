@@ -34,13 +34,14 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 #: The most images one quick edit sends.
 MAX_REQUEST_IMAGES = 4
 
-_EXTENSIONS = {
+#: The file extension each stored image type takes.
+IMAGE_EXTENSIONS = {
     "image/png": "png",
     "image/jpeg": "jpg",
     "image/gif": "gif",
     "image/webp": "webp",
 }
-_MEDIA_TYPES = {ext: media for media, ext in _EXTENSIONS.items()}
+_MEDIA_TYPES = {ext: media for media, ext in IMAGE_EXTENSIONS.items()}
 
 #: An image's id: what the store names it, and what a comment's marker carries.
 IMAGE_ID = re.compile(r"^[0-9a-f]{32}\.(png|jpg|gif|webp)$")
@@ -105,7 +106,7 @@ def save_comment_image(folder: Path, data: bytes) -> dict:
     """Store ``data`` in the artifact at ``folder``; returns its ``id``,
     ``mediaType`` and ``size``. Raises ImageRefused."""
     media_type = checked_image(data)
-    image_id = f"{uuid.uuid4().hex}.{_EXTENSIONS[media_type]}"
+    image_id = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[media_type]}"
     write_journal_file(folder, COMMENT_IMAGES_DIRNAME, image_id, content=data)
     return {"id": image_id, "mediaType": media_type, "size": len(data)}
 

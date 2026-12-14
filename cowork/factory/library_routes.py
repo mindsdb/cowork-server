@@ -43,7 +43,13 @@ from cowork.factory.library_contracts import (
     PageWriteResult,
     SourcePageCreate,
 )
-from cowork.factory.library_files import PAGE_IMAGE_HEADERS, read_page_image
+from cowork.factory.library_files import (
+    LIBRARY_MAX_FILE_BYTES,
+    PAGE_IMAGE_HEADERS,
+    PastedImage,
+    read_page_image,
+    store_pasted_image,
+)
 from cowork.factory.library_intake import attachment_available, create_attachment_page, create_source_page
 from cowork.factory.library_watcher import WatcherStopStatus, watcher_status
 from cowork.services.content_safety import MAX_FILE_BYTES, ContentSafetySettings, check_file_bytes
@@ -368,6 +374,34 @@ async def add_attachment(
             project_id=project_id, work_item_id=work_item_id, title=title, request_id=request_id,
             name=file.filename or "", source=source,
         )))
+
+
+#: The status of each refusal a pasted image's store answers with its code and details.
+_PASTED_IMAGE_REFUSALS = {"too_large": 413, "unsupported_image": 415, "images_folder_link": 409, "disk_full": 507}
+
+
+@router.post("/{page_id}/images", status_code=201, dependencies=[Depends(require(WindowProof))])
+async def add_pasted_image(request: Request, page_id: str, file: Annotated[UploadFile, File()]) -> PastedImage:
+    """Store an image the user pasted into the page's editor, under ``images/``
+    in the page's project Library folder. The sidecar names the file, and the
+    upload's own file name is never read."""
+    # Stores the user's paste, which the page's next version links as the
+    # user's, so only Cowork's window may.
+    refuse_without_handoff(request)
+    owner = library_owner()
+    # One byte past the limit is enough to refuse it; the rest is never read.
+    data = await file.read(LIBRARY_MAX_FILE_BYTES + 1)
+    try:
+        with _page_or_404():
+            return await run_to_completion(run_in_threadpool(partial(
+                store_pasted_image, db_uri=get_app_settings().database.uri, owner_user_id=owner,
+                page_id=page_key(page_id), data=data,
+            )))
+    except LibraryError as error:
+        status = _PASTED_IMAGE_REFUSALS.get(error.code)
+        if status is None:
+            raise
+        raise HTTPException(status_code=status, detail={"error": error.code, **error.details}) from None
 
 
 @router.get("/{page_id}/files/{path:path}")
