@@ -44,7 +44,7 @@
   },
   "coordinator": {
     "current": "15afd15092beff8b9f1711463038bdf98803a842e0d7fc019c266783d9f8910b",
-    "introduced": 25,
+    "introduced": 11,
     "shipped": [
       "15afd15092beff8b9f1711463038bdf98803a842e0d7fc019c266783d9f8910b",
       "64ecc03cb177f80a4c44881c591787dd4848b3b5db5336a68ae6eeab9309c598"
