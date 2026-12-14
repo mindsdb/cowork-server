@@ -66,6 +66,19 @@ def skills_instruction(work_kind: WorkKind | None, flow_agent: FlowAgent, *, har
     return f"load your Factory skills {plain} (in Claude Code, {prefixed}) and follow them"
 
 
+#: When a Review agent reads the repository's facts, in the words of the review-own-pr and pr-review skills.
+REVIEW_FACTS_TIMING = ("After you list your provisional findings, and only then, read the repository's facts with "
+                       'memory_read (scope "repository") and check each finding against them.')
+
+
+def review_facts_instruction(flow_agent: FlowAgent, *, harness: "Harness") -> str:
+    """The start line's sentence that gives a Review or PR review agent its skill's time to read the repository's
+    facts on a harness its skill doesn't reach, so the saved facts can't anchor its findings there either."""
+    if factory_skills_reach(harness) or flow_agent not in ("review", "pr_review"):
+        return ""
+    return " " + REVIEW_FACTS_TIMING
+
+
 def approval_instruction(flow_agent: FlowAgent, *, harness: "Harness") -> str:
     """How Start work submits the saved draft on a harness, including those without the role skill."""
     if flow_agent != "start_work":

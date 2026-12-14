@@ -15,6 +15,7 @@ from cowork.factory.codex_hook_adapter import store_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.contract import GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, SESSION_END_PATH
 from cowork.factory.event_stream import events_after
+from cowork.factory.first_start import _first_start_line
 from cowork.factory.go_records import CODEX_START_LINE_SHELL, CodexStartLineShell, codex_shell_line, record_go
 from cowork.factory.handoffs import (
     CONVERSATION_CHANGED, PLAN_STEPS, HandoffError, StepDoneInput, _proposal, read_gate_decisions, start_line_for_harness,
@@ -24,6 +25,7 @@ from cowork.factory.hooks import ReceivedHook
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.starter_skills import REVIEW_FACTS_TIMING
 from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -167,6 +169,27 @@ def test_a_hand_offs_proposal_carries_its_opening_words_on_each_harness_its_card
         "claude_code": claude_line, "codex_engine": claude_line, "codex_tab": codex_line,
     }
     assert proposal.start_line == claude_line + "\nCheck the release notes first."
+
+
+def test_a_review_line_on_a_codex_tab_says_when_to_read_the_repositorys_facts(store):
+    """No Factory skill reaches a Codex tab, so its Review and PR review lines carry the skills' time to read the
+    facts: only after the provisional findings."""
+    item = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                            item=WorkItemCreate(title="Add the export", work_kind="feature"))
+    opening = StartPrefill.model_validate({"prefill_source": "harness_default", "prefill": {
+        "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None, "mode": "manual",
+    }})
+    heads = _proposal(item=item, next_agent="review", note=None, opening=opening, update_page_id=None).start_line_heads
+    assert heads["codex_tab"].endswith(f"Read it with work_item_get for {item.id}. {REVIEW_FACTS_TIMING}")
+    assert all(REVIEW_FACTS_TIMING not in heads[harness] for harness in ("claude_code", "codex_engine"))
+    build = _proposal(item=item, next_agent="build", note=None, opening=opening, update_page_id=None)
+    assert REVIEW_FACTS_TIMING not in build.start_line_heads["codex_tab"]
+    review = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                              item=WorkItemCreate(title="Review the patch", work_kind="pr_review"))
+    lines = {harness: _first_start_line(item=review, agent="pr_review", harness=harness, update_page_id=None)
+             for harness in ("claude_code", "codex_engine", "codex_tab")}
+    assert lines["codex_tab"].endswith(f"save your findings with library_write. {REVIEW_FACTS_TIMING}")
+    assert all(REVIEW_FACTS_TIMING not in lines[harness] for harness in ("claude_code", "codex_engine"))
 
 
 @pytest.mark.parametrize("picked", ["codex_tab", "claude_code"])

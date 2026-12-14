@@ -9,7 +9,7 @@ from sqlmodel import Session, col, select
 from cowork.factory import measurement_intervals as intervals
 from cowork.factory import measurement_rollups as rollups
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS
-from cowork.factory.events import FactoryEvent, ToolUsed, TurnStarted
+from cowork.factory.events import FactoryEvent, ToolUsed, TurnStarted, ran_late
 from cowork.factory.measurement_boundaries import boundary_event, latest_observation, observations
 from cowork.factory.measurement_contracts import TurnRecord
 from cowork.factory.models import (
@@ -260,9 +260,7 @@ def observe_event(*, session: Session, event: FactoryEvent, at: datetime, close_
         if clock is not None and clock.ended_at is None:
             intervals.advance(session, clock, at)
         return event.data.turn_index
-    if event.kind == "tool.used" and event.source == "hook" and (
-        event.data.after_process_exit or event.data.after_conversation_end or event.data.after_turn_end
-    ):
+    if event.kind == "tool.used" and event.source == "hook" and ran_late(event.data):
         return _historical_tool_turn(session, event)
     if event.kind in {"turn.started", "turn.ended"} or (event.kind == "stopped" and event.data.turn_index is not None):
         index = _turn_boundary(session, event, at, close_turn, add_background)

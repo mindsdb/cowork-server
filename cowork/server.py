@@ -882,7 +882,6 @@ async def lifespan(app: FastAPI):
     watchdog = None
     request_settlement = None
     codex_trust_watch = None
-    library_purge = None
     library_reminders = None
     mindshub_reads = None
     library_watch = None
@@ -907,14 +906,12 @@ async def lifespan(app: FastAPI):
 
             from cowork.factory.measurement_writer import settle_pending_requests
             from cowork.factory.mindshub_reads import read_due_totals
-            from cowork.factory.library_purge import purge_trash_hourly
             from cowork.factory.library_reminders import watch_library_reminders
             from cowork.factory.library_watcher import watch_library
             from cowork.factory.pr_worker import follow_work_item_prs
             from cowork.factory.work_item_lifecycle import follow_pending_cleanup
 
             request_settlement = asyncio.create_task(settle_pending_requests(db_uri=factory_store))
-            library_purge = asyncio.create_task(purge_trash_hourly(db_uri=factory_store))
             library_reminders = asyncio.create_task(watch_library_reminders(db_uri=factory_store))
             library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
             if factory_owner_user_id():
@@ -965,7 +962,6 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(pr_worker)
         await _cancel_and_wait(request_settlement)
         await _cancel_and_wait(codex_trust_watch)
-        await _cancel_and_wait(library_purge)
         await _cancel_and_wait(library_reminders)
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)

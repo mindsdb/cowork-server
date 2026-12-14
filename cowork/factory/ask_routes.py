@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.logger import log_context
@@ -29,6 +29,7 @@ from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDi
 from cowork.factory.notifier import notifier_for
 from cowork.factory.rule_decisions import RuleAnswer, RuleChoice, RuleSource, source, undo
 from cowork.factory.schemas import AnswerHistory, AnswerHistoryQuery
+from cowork.factory.sign_off_line import continues, send_engine_sign_off_line_now
 from cowork.factory.snapshot import read_answer_history
 from cowork.factory.start_box import FactoryProposalNotNow, FactoryProposalStart
 from cowork.factory.start_routes import start_owner
@@ -44,6 +45,10 @@ class AnswerReceipt(BaseModel):
     ask_id: str
     state: Literal["open", "answered"]
     sent_at: AwareDatetime | None = None
+    #: True when the answer signed off an agent whose own work goes on after its sign-off (``Handoff.continue_line``):
+    #: the window then types ``SIGN_OFF_LINE`` into a hosted tab, and the sidecar starts a Codex engine agent's turn.
+    #: Left out when false, so every other answer's receipt reads as before.
+    continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class MoreTimeReceipt(BaseModel):
@@ -168,12 +173,16 @@ async def answer_ask(
             if ask.kind == "plan_review" and ask.harness == "codex_engine" and ask.session_id:
                 # After the response: the go is recorded, and starting the turn closes and reopens the engine.
                 background.add_task(reconcile_writer_now, db_uri=db_uri, session_id=ask.session_id)
+            continue_line = await asyncio.to_thread(continues, db_uri=db_uri, ask_id=ask.ask_id)
+            if continue_line and ask.harness == "codex_engine":
+                background.add_task(send_engine_sign_off_line_now, db_uri=db_uri, ask_id=ask.ask_id)
         else:
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))
+            continue_line = False
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
-    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at)
+    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continue_line)
 
 
 @router.post(factory_route(ASK_MORE_TIME_PATH), dependencies=[Depends(require(WindowProof))],

@@ -47,6 +47,18 @@ SaveRefusal = Literal[
     "too_large", "store_busy", "disk_full",
 ]
 
+#: The code of each refusal that storing an image pasted into a page answers
+#: with a status of its own: an image over ``LIBRARY_MAX_FILE_BYTES`` (413),
+#: bytes that are no PNG, JPEG, GIF or WebP (415), a link, a file in place of
+#: a folder, or a folder the sidecar may not write on the way to the
+#: project's ``images/`` (409), and a disk without room (507).
+#: Mirrored in cowork's src/renderer/cowork/factory/library/pages.ts
+#: (``uploadPageImage``) and PageEditor.tsx (``IMAGES_FOLDER_REFUSALS``).
+PastedImageRefusal = Literal[
+    "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
+    "disk_full",
+]
+
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
 #: that no one answered: the engine's own closes, a Stop, a quit, a lost
 #: hold, and the session events that end the agent's wait. The desktop
@@ -141,6 +153,12 @@ class NotifierCursor(BaseModel):
 #: refuses a longer body, and the window's intake refuses a text file over it.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
+
+#: The most bytes of one image file a Library page names. The page file route
+#: answers 413 for a larger file, the paste route refuses to store one, and the
+#: window refuses a larger paste before it uploads anything.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_MAX_FILE_BYTES = 10 * 1024 * 1024
 
 #: The most UTF-8 bytes of one guidance document an agent gets: each of the
 #: user's standards (``cowork.factory.standards``), whose save over it is
@@ -746,7 +764,7 @@ GoRefusal = Literal[
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 StartRefusal = Literal[
     # A missing page, another owner's or Project's page, a page outside the
-    # nine analysis kinds, or a page in the Trash.
+    # nine analysis kinds, or an archived page.
     "update_page_not_found",
     # The Start's text no longer holds the page's ``library:`` address.
     "update_page_not_in_text",

@@ -2,12 +2,14 @@
 name: find-and-fix
 description: Reproduce a Factory bug, identify its cause, implement the approved fix and hand it to Review.
 metadata:
-  version: "7"
+  version: "8"
   cowork.builtin: "find-and-fix"
   cowork.requires: "findings-format"
 ---
 
 # Debug
+
+Before you run a repository's checks, read its facts with `memory_read` (scope `repository`).
 
 Report each named step you reach with `step_done(agent_step)`. Pass only the lowercase identifier shown beside the step. A progress report opens no ask and keeps the current agent on the work item. When you hand off with `step_done(summary, next)`, omit `agent_step`.
 

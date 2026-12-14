@@ -1,9 +1,11 @@
 """An image the user pastes into a Library page's editor: stored under ``images/`` in the page's project
 Library folder, named by the sidecar alone, and refused whole for every other case."""
 
+import errno
 import os
 import re
 import shutil
+import stat
 import sys
 import uuid
 from collections import namedtuple
@@ -11,13 +13,17 @@ from collections import namedtuple
 import pytest
 
 from cowork import app_secret
-from cowork.factory import library
-from cowork.factory.library_files import LIBRARY_MAX_FILE_BYTES
+from cowork.common import paths
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory import library, library_files
+from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from tests._launch_handoff import PROOF
 
 PAGES = "/api/v1/factory/library/pages"
 WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF}
-POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links on POSIX")
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links, FIFOs and folder modes on POSIX")
+#: A folder's mode stops every account but root.
+NOT_ROOT = pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root writes any folder")
 
 #: A 300 KB PNG: the signature, then bytes no sniff reads.
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 1200
@@ -53,7 +59,7 @@ def _files(*, factory_home):
     """Every file under the store's Library folder, by its path there."""
     root = _library(factory_home=factory_home)
     return {
-        os.path.relpath(os.path.join(folder, name), root)
+        os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/")
         for folder, _, names in os.walk(root)
         for name in names
     }
@@ -211,43 +217,200 @@ def test_a_paste_without_the_window_proof_is_403_and_writes_nothing(factory_home
 
 
 @pytest.mark.usefixtures("handoff_held")
-def test_a_paste_into_a_page_the_owner_lacks_or_moved_to_the_trash_is_404_and_writes_nothing(
+def test_a_paste_into_a_page_the_owner_lacks_or_archived_is_404_and_writes_nothing(
     factory_home, write_report, library_api,
 ):
     others = write_report(owner="someone-else", title="Not yours", project="beta").page_id
-    trashed = write_report(title="Trashed").page_id
-    library.trash_page(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=trashed)
+    archived = write_report(title="Archived").page_id
+    library.trash_page(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=archived)
     before = _files(factory_home=factory_home)
 
-    for page_id in (others, trashed, "pg_" + "0" * 32, "..", "pg_x%2F..%2F.."):
+    # httpx leaves an encoded ``..`` as it is, so the route takes it as the page id.
+    for page_id in (others, archived, "pg_" + "0" * 32, "%2E%2E"):
         response = _paste(library_api=library_api, page_id=page_id, data=PNG)
-        assert response.status_code == 404, page_id
+        assert (response.status_code, response.json()) == (404, {"detail": "not_found"}), page_id
 
     assert _files(factory_home=factory_home) == before
 
 
 @POSIX_ONLY
 @pytest.mark.usefixtures("handoff_held")
-@pytest.mark.parametrize("link", ["images", "project"])
+@pytest.mark.parametrize("link", ["images", "project", "library"])
 def test_a_link_in_place_of_a_folder_is_refused_and_nothing_is_written_through_it(
-    factory_home, library_api, page, tmp_path, link,
+    factory_home, library_api, page, tmp_path, monkeypatch, link,
 ):
+    """The volume the link leads to has no room, so a room check that followed the link would answer 507
+    before the walk refused it."""
     outside = tmp_path / "outside"
     outside.mkdir()
-    project = _library(factory_home=factory_home) / "alpha"
+    moved = tmp_path / "moved"
+    library_folder = _library(factory_home=factory_home)
+    project = library_folder / "alpha"
     if link == "images":
         (project / "images").symlink_to(outside, target_is_directory=True)
     else:
-        moved = tmp_path / "moved-alpha"
-        shutil.move(project, moved)
-        project.symlink_to(moved, target_is_directory=True)
+        linked = project if link == "project" else library_folder
+        shutil.move(linked, moved)
+        linked.symlink_to(moved, target_is_directory=True)
+    full = [os.path.realpath(outside), os.path.realpath(moved)]
+    disk_usage = library.shutil.disk_usage
+
+    def full_past_the_link(folder):
+        real = os.path.realpath(folder)
+        if any(os.path.commonpath([real, root]) == root for root in full):
+            return DiskUsage(total=1, used=1, free=0)
+        return disk_usage(folder)
+
+    monkeypatch.setattr(library.shutil, "disk_usage", full_past_the_link)
 
     response = _paste(library_api=library_api, page_id=page, data=PNG)
 
     assert (response.status_code, response.json()) == (409, {"detail": {"error": "images_folder_link"}})
     assert list(outside.iterdir()) == []
     if link == "project":
-        assert not (tmp_path / "moved-alpha" / "images").exists()
+        assert not (tmp_path / "moved" / "images").exists()
+    if link == "library":
+        assert not (tmp_path / "moved" / "alpha" / "images").exists()
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize(
+    "standing",
+    [
+        pytest.param("file-at-images", id="file-at-images"),
+        pytest.param("file-at-project", id="file-at-project"),
+        pytest.param("fifo-at-images", id="fifo-at-images", marks=POSIX_ONLY),
+    ],
+)
+def test_a_file_in_place_of_a_folder_is_refused_as_not_a_folder_and_stays(
+    factory_home, library_api, page, tmp_path, standing,
+):
+    project = _library(factory_home=factory_home) / "alpha"
+    if standing == "file-at-project":
+        shutil.move(project, tmp_path / "moved-alpha")
+        project.write_bytes(b"not a folder")
+        planted = project
+    elif standing == "file-at-images":
+        planted = project / "images"
+        planted.write_bytes(b"not a folder")
+    else:
+        planted = project / "images"
+        os.mkfifo(planted)
+    before = _files(factory_home=factory_home)
+
+    response = _paste(library_api=library_api, page_id=page, data=PNG)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "images_folder_not_a_folder"}})
+    assert _files(factory_home=factory_home) == before
+    if standing == "fifo-at-images":
+        assert stat.S_ISFIFO(planted.lstat().st_mode)
+    else:
+        assert planted.read_bytes() == b"not a folder"
+
+
+@POSIX_ONLY
+@NOT_ROOT
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("read_only", ["images", "project-without-images"])
+def test_a_folder_the_sidecar_may_not_write_is_refused_as_read_only_and_writes_nothing(
+    factory_home, library_api, page, read_only,
+):
+    project = _library(factory_home=factory_home) / "alpha"
+    images = _images(factory_home=factory_home)
+    if read_only == "images":
+        images.mkdir()
+        locked = images
+    else:
+        locked = project
+    before = _files(factory_home=factory_home)
+    locked.chmod(0o555)
+    try:
+        response = _paste(library_api=library_api, page_id=page, data=PNG)
+    finally:
+        locked.chmod(0o755)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "images_folder_read_only"}})
+    assert _files(factory_home=factory_home) == before
+    if read_only == "images":
+        assert list(images.iterdir()) == []
+    else:
+        assert not images.exists()
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM, errno.EROFS], ids=["EACCES", "EPERM", "EROFS"])
+def test_a_write_that_the_folder_or_volume_refuses_is_read_only(factory_home, library_api, page, monkeypatch, code):
+    """A mode that refuses the write, a locked folder and a read-only volume, as the write's own errors."""
+
+    def refuse(*_, **__):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(library_files, "dir_open", refuse)
+    before = _files(factory_home=factory_home)
+
+    response = _paste(library_api=library_api, page_id=page, data=PNG)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "images_folder_read_only"}})
+    assert _files(factory_home=factory_home) == before
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_volume_without_hard_links_still_takes_the_paste(factory_home, library_api, page, monkeypatch):
+    """exFAT and FAT32 refuse both a hard link and an exclusive rename with ENOTSUP, so the paste uses
+    neither: it creates the file exclusively at its name."""
+
+    def unsupported(*_):
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+    monkeypatch.setattr(paths, "dir_link", unsupported)
+    monkeypatch.setattr(paths, "dir_rename_exclusively", unsupported)
+
+    response = _paste(library_api=library_api, page_id=page, data=PNG)
+
+    assert response.status_code == 201, response.text
+    name = response.json()["path"].removeprefix("images/")
+    assert os.listdir(_images(factory_home=factory_home)) == [name]
+    assert (_images(factory_home=factory_home) / name).read_bytes() == PNG
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_home_relative_library_folder_stores_under_the_expanded_folder(
+    factory_home, library_api, write_report, monkeypatch, tmp_path,
+):
+    user_home = tmp_path / "user"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+    get_app_settings.cache_clear()
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", "~/Factory Library")
+    get_app_settings.cache_clear()
+    page_id = write_report().page_id
+    project = user_home / "Factory Library" / "alpha"
+    checked = []
+    disk_usage = library.shutil.disk_usage
+    monkeypatch.setattr(library.shutil, "disk_usage", lambda folder: checked.append(folder) or disk_usage(folder))
+
+    response = _paste(library_api=library_api, page_id=page_id, data=PNG)
+
+    assert response.status_code == 201, response.text
+    name = response.json()["path"].removeprefix("images/")
+    assert (project / "images" / name).read_bytes() == PNG
+    # The room check reads the expanded project folder, the nearest one that exists before the walk.
+    assert checked == [project]
+    assert not (factory_home.home / "library").exists()
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_write_that_fails_partway_removes_its_file(factory_home, library_api, page, monkeypatch):
+    def full_on_sync(_fd):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(library_files.os, "fsync", full_on_sync)
+
+    response = _paste(library_api=library_api, page_id=page, data=PNG)
+
+    assert (response.status_code, response.json()) == (507, {"detail": {"error": "disk_full"}})
+    assert os.listdir(_images(factory_home=factory_home)) == []
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -257,7 +420,7 @@ def test_a_paste_on_a_full_disk_is_507_and_writes_nothing(factory_home, library_
     response = _paste(library_api=library_api, page_id=page, data=PNG)
 
     assert (response.status_code, response.json()) == (507, {"detail": {"error": "disk_full"}})
-    assert not any(_images(factory_home=factory_home).iterdir())
+    assert not _images(factory_home=factory_home).exists()
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -281,8 +444,6 @@ def test_the_next_save_keeps_the_link_in_one_new_version_and_the_image_adds_no_v
 
 
 def test_a_name_already_in_images_is_never_overwritten(factory_home, page, monkeypatch):
-    from cowork.factory import library_files
-
     fixed = uuid.UUID("3f9c2a7d-0e4b-4c1f-a6d8-5b2e9c71a0d4")
     monkeypatch.setattr(library_files.uuid, "uuid4", lambda: fixed)
     first = library_files.store_pasted_image(
@@ -297,3 +458,19 @@ def test_a_name_already_in_images_is_never_overwritten(factory_home, page, monke
     assert first.path == f"images/{fixed.hex}.png"
     assert (_images(factory_home=factory_home) / f"{fixed.hex}.png").read_bytes() == PNG
     assert os.listdir(_images(factory_home=factory_home)) == [f"{fixed.hex}.png"]
+
+
+def test_the_link_never_reads_the_working_folder(factory_home, page, monkeypatch):
+    """A dev sidecar whose checkout was deleted under it has no working folder, and the link still comes out."""
+
+    def no_working_folder():
+        raise FileNotFoundError(errno.ENOENT, "the working folder is gone")
+
+    monkeypatch.setattr(os, "getcwd", no_working_folder)
+
+    stored = library_files.store_pasted_image(
+        db_uri=factory_home.db_uri, owner_user_id="owner", page_id=page, data=PNG,
+    )
+
+    assert stored.link == f"../{stored.path}"
+    assert (_images(factory_home=factory_home) / stored.path.removeprefix("images/")).read_bytes() == PNG

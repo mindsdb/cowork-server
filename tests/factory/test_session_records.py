@@ -966,7 +966,7 @@ def test_confirmed_stop_opens_pending_rule_card(store, claude_stop_events, monke
     from cowork.factory import rule_proposals
     from cowork.factory.session_launches import active_launch
 
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: True)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(store.home / "memory"))
     launch = active_launch(db_uri=store.db_uri, session_id="tab")
     scope = SessionScope(db_uri=store.db_uri, launch_seq=launch.seq, harness=launch.harness, user_id=launch.user_id,

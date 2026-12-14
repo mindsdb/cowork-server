@@ -1,5 +1,7 @@
 """Check edits against the canonical global and project memory slot histories."""
 
+import errno
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -10,11 +12,13 @@ from sqlalchemy import update
 from sqlmodel import SQLModel, Session, select
 
 from cowork.db import session as app_db
+from cowork.factory import repository_memory
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.memory_watch import (
     capture_outside_slots, check_memory_slot, memory_tier_exists, memory_watch_targets, track_memory_projects,
 )
 from cowork.factory.models import FactorySessionRow, MemorySlotVersion, PageBlobRow
+from cowork.factory.repository_memory import repository_tier_keys
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.harnesses.memory.layout import MemoryLayout
 from cowork.models.project import Project
@@ -112,6 +116,46 @@ def test_unreadable_link_keeps_previous_slot_version(slots, tmp_path, link):
     check_memory_slot(db_uri=uri, project_key=key, slot="rules")
     capture_outside_slots(db_uri=uri)
     assert _history(uri=uri) == saved
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a folder whatever its mode")
+def test_an_unreadable_repository_folder_hides_only_itself(slots, caplog):
+    uri, project, tier, global_tier = slots
+    facts = global_tier / "repositories" / "github.com" / "mindsdb" / "cowork-server" / "lessons.md"
+    facts.parent.mkdir(parents=True)
+    facts.write_text("- Run uv sync --locked before pytest.\n")
+    # A folder another account made, such as one a sudo command left, which this account can't list.
+    locked = global_tier / "repositories" / "gitlab.com"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING):
+            assert repository_tier_keys() == ["repo:github.com/mindsdb/cowork-server"]
+            assert memory_watch_targets(db_uri=uri)[facts] == ("repo:github.com/mindsdb/cowork-server", "lessons")
+            # The sidecar's start still recovers the readable tier's outside edit.
+            capture_outside_slots(db_uri=uri)
+    finally:
+        locked.chmod(0o700)
+    assert [v[:3] for v in _history(uri=uri) if v[0].startswith("repo:")] == [
+        ("repo:github.com/mindsdb/cowork-server", "lessons", 1)]
+    warned = [record for record in caplog.records
+              if record.name == "cowork.factory.repository_memory" and record.levelno == logging.WARNING]
+    assert warned and {(record.getMessage(), record.folder) for record in warned} == {
+        ("Skipping an unreadable repository memory folder", "gitlab.com")}
+
+
+def test_a_repository_folder_that_fails_to_open_for_another_reason_still_raises(slots, monkeypatch):
+    uri, project, tier, global_tier = slots
+    (global_tier / "repositories" / "github.com").mkdir(parents=True)
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    # Only a folder that isn't there or can't be read holds no tier; a failed read is never an empty one.
+    monkeypatch.setattr(repository_memory, "opened_subdir_nofollow", failing)
+    with pytest.raises(OSError) as raised:
+        repository_tier_keys()
+    assert raised.value.errno == errno.EIO
 
 
 def test_project_only_names_the_single_working_agent_of_the_current_owner(slots, monkeypatch):
