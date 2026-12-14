@@ -723,7 +723,8 @@ def test_the_relaunch_routes_and_values():
 def test_the_relaunch_bodies():
     assert list(contract.RestorableTab.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
-        "state", "tab_open", "pid", "harness_session_id", "harness",
+        "state", "interrupted_step", "inspect_only", "project_id", "launch_mode", "conversation_empty",
+        "tab_open", "pid", "harness_session_id", "harness",
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
