@@ -178,6 +178,20 @@ def test_diff_labels_line_endings_in_a_hunk_with_added_lines():
     assert "+c\n\\" not in diff
 
 
+def test_a_change_without_its_scope_names_no_tier():
+    from pydantic import ValidationError
+
+    from cowork.factory.memory_change_asks import change_slot_key
+    from cowork.factory.models import AskRow
+
+    change = {"slot": "lessons", "repo": "github.com/mindsdb/cowork-server", "external_version_id": "2", "diff": ""}
+    row = AskRow(ask_id="memory-change-1", kind="memory_change", project_id="project", memory_change=change)
+    with pytest.raises(ValidationError):
+        change_slot_key(row=row)
+    row.memory_change = {**change, "scope": "repository"}
+    assert change_slot_key(row=row) == "repo:github.com/mindsdb/cowork-server"
+
+
 async def test_diff_shows_separated_edits_without_marking_unchanged_rules(api, factory_home, factory_work_item_project):
     uri, project = factory_home.db_uri, factory_work_item_project
     path = slot_file(uri, project)

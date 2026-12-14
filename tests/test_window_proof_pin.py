@@ -225,6 +225,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
+    ("/api/v1/factory/memory/repositories", ("GET",)): (
+        "read every repository fact and each project lesson Cowork saved, with the agent, work item and command "
+        "each came from"),
+    ("/api/v1/factory/memory/repositories/remove", ("POST",)): (
+        "remove a repository fact or a project lesson that later agents read, as a new version of its file"),
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"

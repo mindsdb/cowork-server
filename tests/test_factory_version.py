@@ -77,12 +77,15 @@ def test_the_version_answers_with_the_token(auth_on, checkout):
         "factory_api_version": DIGEST,
         "factory_api_markers": MARKERS,
         "rule_cards": True,
+        "autopilot_saves": True,
         "branch": "factory-m0",
         "commit": COMMIT,
     }
     assert FactoryVersion.model_validate(response.json()) == FactoryVersion(
         factory_api_version=DIGEST, factory_api_markers=MARKERS, branch="factory-m0", commit=COMMIT
     )
+    assert "repository-facts" in response.json()["factory_api_markers"]
+    assert "autopilot-saves" in response.json()["factory_api_markers"]
 
 
 def test_the_version_answers_null_branch_and_commit_outside_a_checkout(auth_on, monkeypatch):
@@ -96,9 +99,18 @@ def test_the_version_answers_null_branch_and_commit_outside_a_checkout(auth_on, 
         "factory_api_version": DIGEST,
         "factory_api_markers": MARKERS,
         "rule_cards": True,
+        "autopilot_saves": True,
         "branch": None,
         "commit": None,
     }
+
+
+def test_the_version_says_autopilot_saves_with_no_card():
+    """cowork's desktop says that Autopilot saves lessons and repository facts with no card only when the sidecar
+    sends this field. A sidecar from before those saves sends none."""
+    assert FactoryVersion().autopilot_saves is True
+    with pytest.raises(ValidationError):
+        FactoryVersion(autopilot_saves=False)
 
 
 def test_the_version_refuses_a_caller_without_the_token(auth_on):

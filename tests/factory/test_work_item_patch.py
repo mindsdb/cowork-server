@@ -53,7 +53,10 @@ def test_patch_updates_and_clears_only_requested_fields(work_item_api, add_work_
     response = client.patch(path, headers=proof, json={**changes, "repositories": [selection]})
     assert response.status_code == 200
     assert {field: response.json()[field] for field in changes} == changes
-    assert response.json()["repositories"] == [{**selection, "repo": "example/repository", "branch_created_at": None}]
+    assert response.json()["repositories"] == [{
+        **selection, "repo": "example/repository", "branch_created_at": None,
+        "tier_key": "github.com/example/repository",
+    }]
     cleared = client.patch(path, headers=proof, json={"due": None})
     assert cleared.status_code == 200
     assert (cleared.json()["due"], cleared.json()["title"]) == (None, changes["title"])
