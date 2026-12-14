@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 
 from pydantic import BaseModel
 
+from cowork.factory.ask_answers import AskError
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.mcp_bridge import QUESTION_RECEIPTS_SUPPORTED
 from cowork.factory.models import FactoryWorkItemRow
@@ -158,11 +159,17 @@ async def _terminal_allow_only(world, monkeypatch) -> list[str]:
 
 
 async def _tab_window_allow(world, monkeypatch) -> list[str]:
-    """Allow once on the card a Claude Code tab's hook opened, then the call the hook let through."""
+    """Allow once on the card a Claude Code tab's hook opened, then the call the hook let through. A window the ask
+    doesn't take is a result of its own, and the user then answers in the tab, which lets the hook go."""
     scope = launch(world, "build-1", harness="claude_code")
     _, wait = permission_request(world, scope, "build-1", 3)
     row, = asks(world)
-    await answer(world, row, _window(row, "allow"))
+    try:
+        await answer(world, row, _window(row, "allow"))
+    except AskError as refused:
+        if wait is not None:
+            await wait.disconnect()
+        return [f"window refused: {refused.body['reason']}", await _called(world, token(scope, "build-1"), decide="allow")]
     if wait is not None:
         await wait.wait()
     return [await _called(world, token(scope, "build-1"), decide="allow")]
