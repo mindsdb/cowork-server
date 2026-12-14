@@ -142,7 +142,7 @@ def _answer_schema() -> dict:
             },
             "factory_plan": {"value": {"decision": "approve_review_edits", "opened_seq": 3}},
             "permission": {"value": {"decision": "allow_once"}},
-            "draft_pr": {"summary": "Allow a draft PR ask's push once", "value": {"decision": "allow_once", "note": None}},
+            "draft_pr": {"summary": "Allow a draft PR ask's push once", "value": {"decision": "allow_once"}},
             "question": {"value": {"answers": [{"index": 0, "values": ["Continue"]}]}},
             "not_now": {"value": {"decision": "not_now", "opened_seq": 12}},
         }},

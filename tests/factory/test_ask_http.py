@@ -160,7 +160,7 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     # A draft PR ask takes Allow once or Deny, with no note, though the body names the other decision its kind has.
     assert draft_pr["required"] == ["decision"] and set(draft_pr["properties"]) == {"decision", "note"}
     assert draft_pr["properties"]["decision"]["enum"] == ["allow_once", "deny", "send_back"]
-    assert content["examples"]["draft_pr"]["value"] == {"decision": "allow_once", "note": None}
+    assert content["examples"]["draft_pr"]["value"] == {"decision": "allow_once"}
     assert memory["required"] == ["decision", "external_version_id"]
     assert memory["properties"]["decision"]["enum"] == ["keep", "revert"]
     assert first["required"] == ["decision", "opened_seq", "pick", "memory_level"]
