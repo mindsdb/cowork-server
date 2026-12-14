@@ -50,7 +50,14 @@ except ImportError:  # TODO(ENG-1585): import it above once uv.lock pins an anto
             self.status_code = status_code
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from cowork.coding.context import BUDGET_MODEL_PATTERN, BUDGET_PERIOD_ADJECTIVES, BUDGET_SCOPE_PATTERN
+from cowork.coding.context import (
+    BALANCE_USE_CODES,
+    BALANCE_USE_OFF,
+    BUDGET_MODEL_PATTERN,
+    BUDGET_PERIOD_ADJECTIVES,
+    BUDGET_SCOPE_PATTERN,
+    balance_off_message,
+)
 from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.settings.app_settings import default_minds_url
 from cowork.db.units import busy_retry_seconds
@@ -170,8 +177,8 @@ ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
 # Curated copy + wire code for a spent subscription window (gateway 429
 # `window_allowance_exhausted`, ENG-4186). A Plus or Pro plan covers the model,
 # one of its rolling windows (5 hours or 7 days) is used up, and the wallet
-# cannot pay. Adding credits lifts it at once, since the wallet pays for any
-# model past the allowance, and otherwise it holds until the window frees up.
+# cannot pay. Credits (with balance use on) lift it, else it holds until the
+# window frees up; `balance_use: "off"` makes the copy name that setting.
 # The gate names that instant on `X-MindsHub-Reset-At`, which rides the failure
 # frame as `reset_at`, and which window is spent in the body's `window`, which
 # rides it as `window`. The copy names neither: this string is the fallback
@@ -187,7 +194,8 @@ WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
 # `model_not_in_tier`, ENG-4186), when the wallet cannot pay for it either.
 # Not an admin's rule, so it never shares the model_restricted card: upgrading
 # to the tier the body's `required_tier` names, or adding credits, lifts it.
-# `required_tier` rides the failure frame beside the code.
+# `required_tier` rides the failure frame beside the code. With balance use
+# beyond the plan off, `balance_use: "off"` rides it too and the copy names that setting.
 MODEL_NOT_IN_TIER_CODE = "model_not_in_tier"
 MODEL_NOT_IN_TIER_USER_MESSAGE = (
     "Your plan doesn't include this model. "
@@ -352,6 +360,14 @@ MODEL_RESTRICTED_USER_MESSAGE = (
     "Choose another model in Settings."
 )
 
+# The org's zero data retention rules the model out (deny detail `zdr_restricted`).
+# Like the admin rule, credits can't lift it, so the card offers another model.
+ZDR_RESTRICTED_CODE = "zdr_restricted"
+ZDR_RESTRICTED_USER_MESSAGE = (
+    "Zero data retention is on for your organization, so this model isn't available. "
+    "Choose another model in Settings."
+)
+
 # Every code that means "the turn died on the MODEL, and picking another one is
 # the remedy": the two legacy 403s, the live 404, and the admin model rule. They
 # share a renderer card; only its copy differs.
@@ -365,6 +381,7 @@ MODEL_UNAVAILABLE_CODES = frozenset(
         MODEL_DISABLED_CODE,
         MODEL_NOT_FOUND_CODE,
         MODEL_RESTRICTED_CODE,
+        ZDR_RESTRICTED_CODE,
     }
 )
 
@@ -408,6 +425,7 @@ _REASON_RATE_LIMITED = "rate_limited"
 # rides the `X-MindsHub-Deny-Detail` header and the body's `error.deny_detail`,
 # so a client that reads only the reason still sees the same 403 as before.
 _DENY_DETAIL_MODEL_RESTRICTED = "model_restricted"
+_DENY_DETAIL_ZDR_RESTRICTED = "zdr_restricted"
 
 # Wire-level code for a transient provider incident that didn't clear within
 # anton's retry budget (ENG-673) — the model provider (or an upstream it depends
@@ -1308,7 +1326,7 @@ def _deny_detail(*, exc: BaseException) -> _DenyDetail | None:
     return None
 
 
-def _is_model_restricted(*, exc: BaseException) -> bool:
+def _is_model_restricted(*, exc: BaseException, detail: str = _DENY_DETAIL_MODEL_RESTRICTED) -> bool:
     """Whether the MindsHub gateway refused this turn over an admin model rule.
 
     Needs a 403 carrying the ``model_restricted`` deny detail, trusted by the
@@ -1321,7 +1339,7 @@ def _is_model_restricted(*, exc: BaseException) -> bool:
     found = _deny_detail(exc=exc)
     if found is None or found.status != 403:
         return False
-    if found.detail != _DENY_DETAIL_MODEL_RESTRICTED:
+    if found.detail != detail:
         return False
     if found.from_header:
         return not _origin_is_known_third_party(found.host)
@@ -1431,6 +1449,9 @@ def friendly_turn_error(
         return BUDGET_EXCEEDED_CODE, budget_exceeded_message(
             gate_budget_scope(exc), gate_budget_period(exc), gate_budget_model(exc)
         )
+    if friendly is not None and friendly[0] in BALANCE_USE_CODES and gate_balance_use(exc) == BALANCE_USE_OFF:
+        # Balance use beyond the plan is off: point at that setting, not at credits.
+        return friendly[0], balance_off_message(friendly[0], gate_window(exc), gate_reset_at(exc))
     return friendly
 
 
@@ -1531,6 +1552,14 @@ def _classify_turn_error(
         if model_info is not None and model_info[0] == MODEL_RESTRICTED_CODE and str(exc):
             return MODEL_RESTRICTED_CODE, str(exc)
         return MODEL_RESTRICTED_CODE, MODEL_RESTRICTED_USER_MESSAGE
+
+    # Zero data retention rules the model out: same origin rules, same card.
+    if _is_model_restricted(exc=exc, detail=_DENY_DETAIL_ZDR_RESTRICTED):
+        if model_info is _UNSET:
+            model_info = model_unavailable_info(exc)
+        if model_info is not None and model_info[0] == ZDR_RESTRICTED_CODE and str(exc):
+            return ZDR_RESTRICTED_CODE, str(exc)
+        return ZDR_RESTRICTED_CODE, ZDR_RESTRICTED_USER_MESSAGE
 
     # Anton exhausted its rate-limit wait budget and re-raised with the code;
     # keep that verdict.
@@ -1717,6 +1746,11 @@ _REMOTE_TYPE_MAPPINGS: dict[str, _RemoteTypeMapping] = {
     # name is matched exactly, so the parent's row above never catches it.
     "ModelRestrictedError": _RemoteTypeMapping(
         MODEL_RESTRICTED_CODE, MODEL_RESTRICTED_USER_MESSAGE,
+        passes_message_through=True,
+    ),
+    # Zero data retention rules the model out; anton names the model in its message.
+    "ZdrRestrictedError": _RemoteTypeMapping(
+        ZDR_RESTRICTED_CODE, ZDR_RESTRICTED_USER_MESSAGE,
         passes_message_through=True,
     ),
     PROVIDER_AUTH_ERROR_TYPE_NAME: _RemoteTypeMapping(AUTH_ERROR_CODE, AUTH_ERROR_USER_MESSAGE),
@@ -1963,6 +1997,16 @@ def gate_required_tier(exc: BaseException) -> str | None:
     return _gate_body_field(exc, "required_tier", clean_required_tier)
 
 
+def clean_balance_use(value: object) -> str | None:
+    """``"off"`` when ``value`` says balance use beyond the plan is off, else None."""
+    return BALANCE_USE_OFF if value == BALANCE_USE_OFF else None
+
+
+def gate_balance_use(exc: BaseException) -> str | None:
+    """``"off"`` when a plan stop names balance use beyond the plan as off, from anywhere in the cause chain."""
+    return _gate_body_field(exc, "balance_use", clean_balance_use)
+
+
 def gate_budget_scope(exc: BaseException) -> str | None:
     """Whose budget a budget_exceeded denial names, from anywhere in the cause chain."""
     return _gate_budget_field(exc, "scope", clean_budget_scope)
@@ -1993,6 +2037,7 @@ def response_failed_payload(
     budget_model: str | None = None,
     window: str | None = None,
     required_tier: str | None = None,
+    balance_use: str | None = None,
     request_id: str | None = None,
     assistant_message_id: str | None = None,
 ) -> dict:
@@ -2006,7 +2051,8 @@ def response_failed_payload(
     ``budget_period`` and ``budget_model`` only for ``budget_exceeded``, naming whose budget is spent, its
     period and its model; ``window`` only for ``window_allowance_exhausted``
     (which plan window is spent) and ``required_tier`` only for
-    ``model_not_in_tier`` — omitted otherwise to keep the shape unchanged for every other failure. All additive: an older
+    ``model_not_in_tier`` — omitted otherwise to keep the shape unchanged for every other failure. ``balance_use``
+    (``"off"``) only on those two codes when balance use beyond the plan is off. All additive: an older
     client ignores fields it doesn't read.
 
     ``request_id`` is the producing turn's own correlation id — present on
@@ -2045,6 +2091,8 @@ def response_failed_payload(
         payload["window"] = window
     if required_tier is not None:
         payload["required_tier"] = required_tier
+    if balance_use is not None:
+        payload["balance_use"] = balance_use
     if request_id is not None:
         payload["request_id"] = request_id
     if assistant_message_id is not None:
@@ -2067,6 +2115,7 @@ def response_failed_sse(
     budget_model: str | None = None,
     window: str | None = None,
     required_tier: str | None = None,
+    balance_use: str | None = None,
     request_id: str | None = None,
     assistant_message_id: str | None = None,
 ) -> str:
@@ -2086,6 +2135,7 @@ def response_failed_sse(
         budget_model=budget_model,
         window=window,
         required_tier=required_tier,
+        balance_use=balance_use,
         request_id=request_id,
         assistant_message_id=assistant_message_id,
     )

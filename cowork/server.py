@@ -42,6 +42,7 @@ from cowork.auth_middleware import (
     sync_auth_token,
 )
 from cowork.code_sandbox import check_startup as check_code_sandbox_startup
+from cowork.desktop_sandbox import check_startup as check_desktop_sandbox_startup
 from cowork.coding.inference_proxy import INFERENCE_PATHS
 from cowork.db.personal_resources import PersonalResource, check_personal_resource_dependencies
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession
@@ -761,6 +762,14 @@ async def lifespan(app: FastAPI):
             post_reaped_run_notices(recovery_session, [run.id for run in executed])
         finally:
             recovery_session.close()
+        from cowork.services.connectors.teams.delivery import forget_interrupted_deliveries, resume_owed_deliveries
+
+        if interrupted := forget_interrupted_deliveries():
+            logger.warning("Teams deliveries a stop interrupted are unknown",
+                           extra={"event": "teams_deliveries_unknown", "count": interrupted})
+        if owed := resume_owed_deliveries():
+            logger.info("Posting Teams deliveries a stop left unstarted",
+                        extra={"event": "teams_deliveries_resumed", "count": owed})
     except Exception:
         logger.exception("scheduled-run boot recovery failed (non-fatal)")
     clock.begin("model_map_warm")
@@ -853,6 +862,7 @@ async def lifespan(app: FastAPI):
         from cowork.coding.inference_proxy import close_inference_client
         from cowork.handlers.jev_route import close_client as close_jev_client
         from cowork.services.artifacts import shutdown_launched_backends
+        from cowork.services.memory_compaction import cancel_compactions
         from cowork.services.scratchpad_runtime import close_all as close_scratchpads
         from cowork.coding.service import get_coding_service
 
@@ -877,6 +887,7 @@ async def lifespan(app: FastAPI):
 
         await app.state.channel_ingress.stop_all()
         await drain_background_tasks()
+        await cancel_compactions()
         # After the turn drains above, whose endings may each have started a
         # push, and the scheduled runs, which push when they finish.
         await drain_push_notifications()
@@ -898,6 +909,9 @@ async def lifespan(app: FastAPI):
             # As before the gather: a failed wait for the closes ends the teardown.
             raise closes
         await app.state.channel_adapters.shutdown()
+        teams_bot = getattr(app.state, "teams_bot", None)
+        if teams_bot is not None:
+            await teams_bot.aclose()
         get_coding_service().close_all()
         shutdown_launched_backends()
         await close_scratchpads()
@@ -1314,6 +1328,8 @@ def create_app() -> FastAPI:
     # Identity headers need the code sandbox, and the sandbox needs a kernel
     # and an anton that hold it (cowork.code_sandbox.check_startup).
     check_code_sandbox_startup(settings, remote_turns=TurnQueueSettings().is_remote)
+    # And COWORK_DESKTOP_SANDBOX=on needs an anton that carries Seatbelt.
+    check_desktop_sandbox_startup()
     # The edge's access check and stopped page for each live-app slot carry
     # only the visitor's viewer sign-in cookie, and a slot's stop report
     # carries nothing; each route checks its caller itself
@@ -1486,6 +1502,12 @@ def create_app() -> FastAPI:
     app.include_router(v1_router)
 
     _install_channels(app, channel_webhook_paths)
+
+    # The Teams connector's internal routes, called only by the recording proxy and signed by it, so
+    # they join the paths the bearer and identity layers skip.
+    from cowork.api.v1.endpoints.connectors.teams import install_teams_routes
+
+    install_teams_routes(app, channel_webhook_paths)
 
     # ENG-2094: every route must declare a Permission (require(...)) so a
     # walker can tell "open on purpose" from "someone forgot the line" — see

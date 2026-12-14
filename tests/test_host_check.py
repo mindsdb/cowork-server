@@ -38,6 +38,11 @@ SENSITIVE_REQUESTS = [
 ]
 
 
+AUTH_OFF = {"COWORK_REQUIRE_AUTH": "false"}
+# A pre-token desktop build: loopback host, no owner, auth never set.
+LEGACY_DESKTOP = {"COWORK_REQUIRE_AUTH": None, "COWORK_SERVER_HOST": "127.0.0.1", "COWORK_SERVER_OWNER": None}
+
+
 def _app(monkeypatch, tmp_path, **env):
     monkeypatch.setenv("COWORK_HOME", str(tmp_path))
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
@@ -61,21 +66,26 @@ def _fresh_settings():
 
 @pytest.fixture
 def auth_off(monkeypatch, tmp_path):
-    return _app(monkeypatch, tmp_path, COWORK_REQUIRE_AUTH="false")
+    return _app(monkeypatch, tmp_path, **AUTH_OFF)
 
 
-@pytest.fixture
-def legacy_desktop(monkeypatch, tmp_path):
-    # A pre-token desktop build: loopback host, no owner, auth never set.
-    app = _app(
-        monkeypatch,
-        tmp_path,
-        COWORK_REQUIRE_AUTH=None,
-        COWORK_SERVER_HOST="127.0.0.1",
-        COWORK_SERVER_OWNER=None,
-    )
-    assert get_app_settings().require_auth is False
-    return app
+@pytest.fixture(scope="module")
+def refusing_apps(tmp_path_factory):
+    """One app per configuration, shared by the cases whose request the host check refuses.
+
+    RebindingHostMiddleware is the outermost layer and answers a foreign Host
+    with its own 403 before any other middleware or handler runs, so those
+    requests change nothing a later case could see. Each app is built under its
+    own environment, which is restored once it exists.
+    """
+    apps = {}
+    for name, env in (("auth_off", AUTH_OFF), ("legacy_desktop", LEGACY_DESKTOP)):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            apps[name] = _app(monkeypatch, tmp_path_factory.mktemp(name), **env)
+            if name == "legacy_desktop":
+                assert get_app_settings().require_auth is False
+        get_app_settings.cache_clear()
+    return apps
 
 
 def _send(client, method, path, body, **headers):
@@ -85,8 +95,8 @@ def _send(client, method, path, body, **headers):
 @pytest.mark.parametrize("app_fixture", ["auth_off", "legacy_desktop"])
 @pytest.mark.parametrize("origin", [None, ATTACKER_ORIGIN])
 @pytest.mark.parametrize(("method", "path", "body"), SENSITIVE_REQUESTS)
-def test_foreign_host_is_refused_on_every_sensitive_route(request, app_fixture, origin, method, path, body):
-    client = TestClient(request.getfixturevalue(app_fixture), client=("127.0.0.1", 50000))
+def test_foreign_host_is_refused_on_every_sensitive_route(refusing_apps, app_fixture, origin, method, path, body):
+    client = TestClient(refusing_apps[app_fixture], client=("127.0.0.1", 50000))
     headers = {"host": FOREIGN_HOST}
     if origin:
         headers["origin"] = origin
@@ -111,7 +121,7 @@ def test_foreign_host_never_reaches_the_agent(auth_off):
         assert handler.call_count == 1
 
 
-def test_foreign_host_changes_no_setting(auth_off):
+def test_foreign_host_changes_no_setting(auth_off, isolated_settings_database):
     # The settings list masks keys, so it can't show an overwrite; watch the write itself.
     from cowork.api.v1.endpoints import settings as settings_endpoints
 

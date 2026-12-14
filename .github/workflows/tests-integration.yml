@@ -22,6 +22,9 @@ defaults:
 jobs:
   integration-tests:
     runs-on: ubuntu-latest
+    # Bounds a stalled suite for every caller. A turn stream that keeps sending
+    # keep-alives resets each request's read timeout, so no request timeout ends it.
+    timeout-minutes: 30
     environment:
       name: ${{ inputs.deploy-env }}
     steps:

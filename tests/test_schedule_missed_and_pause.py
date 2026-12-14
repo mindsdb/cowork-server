@@ -842,7 +842,9 @@ async def test_resuming_a_one_off_whose_time_passed_answers_409(made, turns):
 # --- State reporting --------------------------------------------------------
 
 
-@pytest.mark.parametrize("state", list(ScheduleState))
+# A disabled task needs a deployment that runs tasks as their owner; see
+# test_schedule_run_failures.py.
+@pytest.mark.parametrize("state", [state for state in ScheduleState if state != ScheduleState.disabled])
 async def test_api_and_chat_report_the_same_schedule_state(made, state):
     from cowork.harnesses.anton_harness.schedule_tools import _summary
     from cowork.schemas.schedules import ScheduleResponse

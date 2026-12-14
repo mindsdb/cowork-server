@@ -8,24 +8,35 @@ folders run on their own threads (cowork/db/units.py, run_efs).
 Only a writer that checked every root of a project (a lookup's scan, the
 backfill's walk) writes a row, with record_checked_folders, since a writer
 that saw fewer roots could miss another folder holding the id. A row moves
-with a task's folders and is deleted with its folder. An id the server sees
-held by two folders of one project is marked conflicted: its lookups list
-the project's roots and answer 409 when two of its folders are in the roots
-that decide the lookup (the caller's own, or every member's when the
-caller's own hold none), as before rows existed. The mark clears once a
-strict count of every root finds the folder the row names alone: a
-lookup's, at most once per id every 15 minutes on each replica
+with a task's folders and is deleted with its folder.
+
+The folder a row names keeps the id while it holds it. Another folder of the
+project holding the same id, such as one whose metadata a member rewrote, is
+a duplicate: it is logged, the row stays as it was, and a lookup that finds
+both answers with the row's folder. Every lookup opens the row's folder
+first, so a row whose folder no longer holds the id is found there, and the
+lookup's scan moves or drops it. An id is marked conflicted only when no row
+names one of the folders found holding it: two folders found before any row
+exists, or by a count that found the row's folder no longer holding the id.
+Its lookups then list the project's roots and answer 409 when two of its
+folders are in the roots that decide the lookup (the caller's own, or every
+member's when the caller's own hold none), as before rows existed. The mark
+clears once a strict count of every root finds the folder the row names
+alone: a lookup's, at most once per id every 15 minutes on each replica
 (cowork.api.v1.artifact_scope._open_or_scan), or the backfill's walk while
-its pass runs. A turn end sees only the folders it made, so it writes no
-row; it marks an id conflicted when the id's row names another folder of
-the project (record_made_folder). A full listing of the project's shared
-root (a turn end with no list of the folders its tools touched, the
-scheduled self-heal) marks an id the same way for every folder it lists
-(record_listed_folders), so a copy no turn end claims is caught too,
-except that a row naming a folder of that shared root which the listing
-read and found gone or holding another id (a rename) is stale, not a
-second folder, and is left for the id's next lookup to move. A listing that
-could not read a folder, or the root itself, asks for the project's
+its pass runs.
+
+A turn end sees only the folders it made, so it writes no row; it logs a
+folder holding an id whose row names another folder of the project
+(record_made_folder). A full listing of the project's shared root (a turn
+end with no list of the folders its tools touched, the scheduled self-heal)
+logs each listed folder the same way (record_listed_folders), so a copy no
+turn end claims is logged too, except that a row naming a folder of that
+shared root which the listing read and found gone or holding another id (a
+rename) is stale, not a second folder, and is left for the id's next lookup
+to move. Neither marks a row conflicted: a mark only changes a lookup while
+the row's folder holds the id, and then the row's folder answers. A listing
+that could not read a folder, or the root itself, asks for the project's
 location check, which lists it again
 (artifact_autopublish.request_self_heal_for_unread_folders). A folder
 whose name is not valid UTF-8 counts toward a conflict, but no row names
@@ -77,8 +88,9 @@ class RecordOutcome(Enum):
     CONFLICTED = "conflicted"
     #: The row is gone: its folder no longer holds the id, and no folder does.
     DROPPED = "dropped"
-    #: The row names a folder the writer did not find, which may still hold
-    #: the id, so it stays as it was.
+    #: The row stays as it was: it names a folder the writer did not find,
+    #: which may still hold the id, or one of two or more folders holding the
+    #: id, the others logged as duplicates.
     KEPT = "kept"
 
 
@@ -101,6 +113,17 @@ def _log_conflicted(location: Location) -> None:
     logger.warning(
         "an artifact id is held by two folders of one project; its lookups list the project's roots",
         extra=log_context(project_id=location.project_id, artifact_slug=location.slug),
+    )
+
+
+def _log_duplicate(location: Location, *, duplicate: str) -> None:
+    logger.warning(
+        "an artifact id is also held by a folder its location row does not name; the row's folder keeps the id",
+        extra=log_context(
+            project_id=location.project_id,
+            conversation_id=location.conversation_id,
+            artifact_slugs=(location.slug, duplicate),
+        ),
     )
 
 
@@ -152,35 +175,34 @@ def record_made_folder(session: ScopedSession, *, artifact_id: str, location: Lo
     A turn sees only the folders it made, and an older folder without a row
     may hold the same id, so it writes no row: the id's first lookup lists
     every root of the project and records what it finds. When the id's row
-    already names another folder of `location`'s project, two folders hold
-    the id, so the row is marked conflicted.
+    names another folder of `location`'s project, `location` is logged as a
+    duplicate and the row stays as it was.
     """
     if not keeps_locations(session.scope):
         return
     row = _row(session, artifact_id)
     if row is not None:
-        _mark_if_held_elsewhere(session, row, location=location)
+        _log_if_held_elsewhere(row, location=location)
 
 
 def record_listed_folders(session: ScopedSession, *, project_id: UUID, listing: ListedIds) -> None:
     """Note what a full listing of `project_id`'s shared artifacts root found:
     each folder named in `listing.ids`, holding the id it maps to. As for a
     folder a turn made (record_made_folder), a listed folder whose id has a
-    row naming another folder of the project marks the id conflicted, and no
-    row is written. So a copy no turn end claims, such as one a shell `cp -r`
-    makes, still makes the id's lookups answer 409. One query reads every
-    id's row.
+    row naming another folder of the project is logged as a duplicate, and
+    no row is written or marked. So a copy no turn end claims, such as one a
+    shell `cp -r` makes, is logged too. One query reads every id's row.
 
-    A row naming a folder of this shared root is left unmarked only when the
-    listing read that folder and shows it gone or holding another id. After
-    a rename, such as a shell `mv brief brief-renamed`, the row is stale
+    A row naming a folder of this shared root is not logged when the listing
+    read that folder and shows it gone or holding another id. After a
+    rename, such as a shell `mv brief brief-renamed`, the row is stale
     rather than one of two folders, and the id's next lookup moves it. A
     folder the listing could not stat or read (`listing.unreadable`) may
-    still hold the id, so its row is marked as before, and so is a row
-    naming a legacy conversation root, which this listing cannot see. The
-    caller asks for the project's location check when the listing could not
-    read a folder (artifact_autopublish.request_self_heal_for_unread_folders),
-    since an unread copy marks nothing here.
+    still hold the id, so its copy is logged, and so is one whose row names
+    a legacy conversation root, which this listing cannot see. The caller
+    asks for the project's location check when the listing could not read a
+    folder (artifact_autopublish.request_self_heal_for_unread_folders),
+    since an unread copy is not logged here.
     """
     if not keeps_locations(session.scope) or not listing.ids:
         return
@@ -199,17 +221,18 @@ def record_listed_folders(session: ScopedSession, *, project_id: UUID, listing: 
             and listing.ids.get(row.slug) != artifact_id
         ):
             continue
-        _mark_if_held_elsewhere(session, row, location=Location(project_id, None, slug))
+        _log_if_held_elsewhere(row, location=Location(project_id, None, slug))
 
 
-def _mark_if_held_elsewhere(session: ScopedSession, row: ArtifactLocation, *, location: Location) -> None:
-    """Mark `row`'s id conflicted when `location`, a folder holding the id,
-    is another folder of the project the row names."""
+def _log_if_held_elsewhere(row: ArtifactLocation, *, location: Location) -> None:
+    """Log `location`, a folder holding `row`'s id, as a duplicate when it is
+    another folder of the project the row names. A conflicted id is already
+    known to be held twice."""
     if row.conflicted:
         return
     current = _location(row)
     if current != location and current.project_id == location.project_id:
-        _write(session, row, location=current, conflicted=True)
+        _log_duplicate(current, duplicate=location.slug)
 
 
 def record_checked_folders(
@@ -226,11 +249,13 @@ def record_checked_folders(
     two or more. An existing row keeps the folder it names unless the writer
     has just found that folder no longer holds the id and says so in
     `replaces`: then the row moves to what the writer found, or is dropped
-    when it found nothing. Two folders found also mark a row conflicted when
-    it names a folder of the same project. Otherwise the row stays as it was,
-    since the folder it names may still hold the id: one in another project,
-    or one the writer could not read. A conflicted row whose folder is the
-    one folder found is no longer conflicted, so a writer passes a lone
+    when it found nothing. Two folders found keep a row that is not
+    conflicted and names one of them, and the others are logged as
+    duplicates; they mark any other row conflicted when it names a folder of
+    the same project. Otherwise the row stays as it was, since the folder it
+    names may still hold the id: one in another project, or one the writer
+    could not read. A conflicted row whose folder is the one folder found is
+    no longer conflicted, so a writer passes a lone
     folder that may change a row only from a count that read every root and
     folder past every cache (the lookup's _strictly_held, the backfill's
     walk): a folder whose read failed is never taken for one holding no id.
@@ -261,6 +286,11 @@ def record_checked_folders(
         session.commit()
         return RecordOutcome.DROPPED
     if len(folders) > 1:
+        if not stale and not row.conflicted and current in folders:
+            for folder in folders:
+                if folder != current:
+                    _log_duplicate(current, duplicate=folder.slug)
+            return RecordOutcome.KEPT
         if stale:
             _write(session, row, location=storable[0], conflicted=True)
         elif current.project_id == storable[0].project_id:

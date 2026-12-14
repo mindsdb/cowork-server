@@ -149,8 +149,9 @@ deployment:
   customApiTurnsEnabled: "false"
   # Gives a member's org-mode turns the switched-on tools of the custom MCP
   # servers they added, and opens the web routes that add them
-  # (COWORK_TURN_CUSTOM_MCP_ENABLED). Off in the base and in every environment;
-  # it is the last of the three custom MCP switches, after auth's and the gateway's.
+  # (COWORK_TURN_CUSTOM_MCP_ENABLED). Off in the base, so a PR environment stays
+  # off; an environment turns it on in its own file, last of the three custom
+  # MCP switches, after auth's and the gateway's.
   customMcpTurnsEnabled: "false"
 
   # The draft-preview host name and the one page allowed to frame a draft. The

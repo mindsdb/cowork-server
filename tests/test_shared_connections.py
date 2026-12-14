@@ -43,7 +43,7 @@ from cowork.code_sandbox import PlantedLinkError
 from cowork.api.v1.endpoints.connectors import submissions as submissions_ep
 from cowork.common.record_files import MAX_RECORD_BYTES
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import use_settings_scope
+from cowork.common.settings.user_settings import UserSettings, use_settings_scope
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope, scope_from_principal, service_principal_for
 from cowork.db.session import get_open_session
@@ -383,6 +383,9 @@ def accepting_probe(monkeypatch):
             yield "verdict", ProbeOutcome(status="success", summary="Connection works.")
 
     monkeypatch.setattr(probe_handler, "CredentialProbe", AcceptingProbe)
+    # This probe uses a fake client. A different test may have saved provider
+    # settings under a different test key in the worker's shared database.
+    monkeypatch.setattr(probe_handler, "_read_probe_settings", lambda _session: UserSettings())
     monkeypatch.setattr(ProbeHandler, "_build_llm_client", staticmethod(lambda settings=None: object()))
     monkeypatch.setattr("anton.workspace.Workspace", lambda path: SimpleNamespace(path=path))
 

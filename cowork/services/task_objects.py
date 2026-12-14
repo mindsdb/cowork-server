@@ -533,7 +533,7 @@ def record_new_artifacts(
     `listed_ids` is what reading the id of every folder of the project
     found, when the diff listed them all (ArtifactChanges.listed_ids); in
     org mode each folder whose id's row names another folder of the project
-    marks the id conflicted, except when the listing read the row's folder
+    is logged as a duplicate, except when the listing read the row's folder
     and found it gone or holding another id (a rename): that row is stale,
     and the id's next lookup moves it (record_listed_folders). That check
     runs last, and when it fails it raises ListedLocationsUnchecked, once
@@ -643,7 +643,7 @@ def record_new_artifacts(
 
         # A turn creates its folders in the project's shared root and sees
         # only those, so it writes no location row; a folder whose id has a
-        # row naming another folder of the project marks the id conflicted.
+        # row naming another folder of the project is logged as a duplicate.
         for slug in slugs:
             if slug not in artifact_ids:
                 continue
@@ -706,7 +706,7 @@ class ArtifactChanges:
     # listed the whole folder because the turn named none (a pod that sends
     # no list): the id each folder holds, the folders it could not stat or
     # read, and whether it could not list the folder at all. Recording the
-    # turn then marks an id conflicted for a copy no turn end claims
+    # turn then logs a copy no turn end claims as a duplicate
     # (record_new_artifacts), and a folder it could not read asks for the
     # project's location check (request_self_heal_for_unread_folders). Empty
     # when the diff opened only named folders.

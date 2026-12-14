@@ -603,9 +603,13 @@ class TestTimeBudget:
     def test_a_mint_that_lands_after_the_budget_is_revoked(self, http, monkeypatch):
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.1)
         landed = MagicMock(is_success=True)
-        http.post.side_effect = lambda *a, **k: time.sleep(0.3) or landed
+        # Held until the caller has given up, so the mint lands late however
+        # slowly the runner schedules either thread.
+        released = threading.Event()
+        http.post.side_effect = lambda *a, **k: released.wait(5) and landed
 
         inference_key.refresh_inference_key("jwt", ORG_A)
+        released.set()
         instance_id = http.post.call_args.kwargs["json"]["instance_id"]
         deadline = time.monotonic() + 2
         while not http.delete.called and time.monotonic() < deadline:
@@ -621,9 +625,11 @@ class TestTimeBudget:
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.1)
         landed = MagicMock(is_success=False, is_server_error=status >= 500, status_code=status)
         posted = threading.Event()
-        http.post.side_effect = lambda *a, **k: time.sleep(0.3) or posted.set() or landed
+        released = threading.Event()
+        http.post.side_effect = lambda *a, **k: released.wait(5) and (posted.set() or landed)
 
         inference_key.refresh_inference_key("jwt", ORG_A)
+        released.set()
         instance_id = http.post.call_args.kwargs["json"]["instance_id"]
         assert posted.wait(2)
         deadline = time.monotonic() + (2 if revoked else 0.3)

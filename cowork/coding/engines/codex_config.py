@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cowork.coding.contracts import PermissionMode, TerminalShellPreference
+from cowork.coding.contracts import PermissionMode, TerminalShellPreference, effective_permission_mode
 from cowork.coding.engines.base import EngineInputReference, EngineSessionConfig
 from cowork.coding.private_state import deny_other_children, private_filesystem, private_roots
 from cowork.coding.shells import resolve_shell, shell_environment
@@ -29,12 +29,13 @@ INFERENCE_KEY_ENV = "MINDSHUB_CODEX_API_KEY"
 #: process.
 INTEGRATION_MCP_ENVIRONMENT = ("COWORK_HOME", "COWORK_VAULT_DIR", "CONNECTOR_VAULT_DIR", "COWORK_MANAGED_DIR")
 
-# Codex's local estimate can substantially under-count context forwarded
-# through the MindsHub Responses proxy (notably cached input and large tool
-# results). A conservative threshold makes compaction happen while the provider
-# still has ample room for the compaction request and the next turn. This is a
-# runtime safety limit, not the model's advertised context-window size.
-DEFAULT_AUTO_COMPACT_TOKEN_LIMIT = 36_000
+# Codex compacts at 90% of the context window the model catalog gives each
+# served model, so those need no limit from us. This one applies only when the
+# catalog didn't load and Codex runs on its bundled fallback metadata, whose
+# window can overstate a MindsHub model's. It has to sit well above the
+# instructions and tool schemas every request carries (about 35k tokens with
+# Linear and GitHub attached), or Codex compacts after every tool call.
+FALLBACK_AUTO_COMPACT_TOKEN_LIMIT = 100_000
 AUTO_COMPACT_TOKEN_LIMIT_ENV = "MINDSHUB_CODE_AUTO_COMPACT_TOKEN_LIMIT"
 
 
@@ -96,6 +97,9 @@ def client_environment(
     environment.update({
         "CODEX_HOME": str(codex_home),
         INFERENCE_KEY_ENV: inference_api_key,
+        # Blank (Codex reads empty as unset): an inherited Codex login would turn on its analytics.
+        "CODEX_API_KEY": "",
+        "CODEX_ACCESS_TOKEN": "",
     })
     return environment
 
@@ -314,22 +318,21 @@ def responses_base_url(raw_url: str) -> str:
     return base if base.endswith("/v1") else f"{base}/v1"
 
 
-def auto_compact_token_limit() -> int:
-    """Return the preventive Codex compaction threshold.
+def auto_compact_token_limit(*, has_catalog: bool) -> int | None:
+    """Return the Codex compaction threshold to pass, or None to leave it to the catalog.
 
     The environment override exists for deterministic runtime verification
     and emergency tuning without shipping a desktop update. Invalid values
-    fail safe to the supported default instead of preventing Code Mode from
-    launching.
+    are ignored instead of preventing Code Mode from launching.
     """
     raw_value = launch_value(AUTO_COMPACT_TOKEN_LIMIT_ENV)
-    if raw_value is None:
-        return DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
     try:
-        value = int(raw_value)
+        value = int(raw_value) if raw_value is not None else 0
     except ValueError:
-        return DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
-    return value if value > 0 else DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
+        value = 0
+    if value > 0:
+        return value
+    return None if has_catalog else FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
 
 
 _TOML_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
@@ -358,15 +361,9 @@ def prepare_launch(
     config: EngineSessionConfig, workspace: Path, endpoint: str, *, platform: str | None = None,
 ) -> CodexLaunchConfig:
     """Translate Cowork runtime controls into one consistent Codex launch policy."""
-    permission = PermissionMode.read_only if config.task_mode == "plan" else config.permission_mode
+    permission = effective_permission_mode(config.permission_mode, config.task_mode, config.writes_allowed)
     resolved_approval = "never" if config.task_mode == "plan" else approval_policy(permission)
     resolved_reviewer = approvals_reviewer(permission)
-    if not config.writes_allowed and permission != PermissionMode.full_access:
-        # Like Codex on a folder it does not track: the sandbox reads only, and
-        # each write still asks the person. The automatic reviewer would grant
-        # those writes on its own, which is what holding them back prevents.
-        permission = PermissionMode.read_only
-        resolved_reviewer = "user"
     resolved_sandbox = sandbox_mode(permission)
     resolved_policy: dict[str, Any] | None = sandbox_policy(
         permission,
@@ -388,10 +385,15 @@ def prepare_launch(
         'model_providers.mindshub.wire_api="responses"',
         f"model_providers.mindshub.request_max_retries={REQUEST_MAX_RETRIES}",
         f"model_providers.mindshub.stream_max_retries={STREAM_MAX_RETRIES}",
-        f"model_auto_compact_token_limit={auto_compact_token_limit()}",
         f"approval_policy={toml_string(resolved_approval)}",
         *(profile or [f"sandbox_mode={toml_string(resolved_sandbox)}"]),
         f"web_search={toml_string('live' if config.web_search else 'disabled')}",
+        # Nothing leaves outside the MindsHub proxy: no analytics, feedback or telemetry.
+        "analytics.enabled=false",
+        "feedback.enabled=false",
+        'otel.exporter="none"',
+        'otel.trace_exporter="none"',
+        'otel.metrics_exporter="none"',
         # The app-server reads the inference credential from its own
         # environment, and every command it starts (the agent's shell calls
         # and the terminals) inherits that environment. Codex 0.147 applies no

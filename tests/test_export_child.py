@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import logging
@@ -395,6 +396,11 @@ async def test_liveness_answers_at_once_while_a_hostile_export_converts(
     transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         assert (await client.get(LIVE)).status_code == 200
+        # A full collection of the test process's heap takes ~0.5 s on a CI
+        # runner and lands wherever the allocation count says. Frozen objects
+        # are skipped, so only the export, not the heap, can stall the loop.
+        gc.collect()
+        gc.freeze()
         beat = asyncio.create_task(_heartbeat(ticks))
         # The loop's own tick rate on this machine, with nothing else running.
         await asyncio.sleep(1.0)
@@ -407,16 +413,21 @@ async def test_liveness_answers_at_once_while_a_hostile_export_converts(
             )
         )
         try:
-            # Each probe is due every 0.1 s and timed from when it was due, so
-            # a loop that wakes late counts against it, not only a slow answer.
+            # Each probe is due 0.1 s after the last and timed from when it was
+            # due, so a loop that wakes late counts against it, not only a slow
+            # answer. After a stall the next probe is due at once, not on the old
+            # schedule, so one stall counts once rather than against every probe
+            # that fell due during it.
+            due = started
             while not export.done():
-                due = started + 0.1 * len(latencies)
                 await asyncio.sleep(max(0.0, due - loop.time()))
                 response = await client.get(LIVE)
                 latencies.append(loop.time() - due)
                 assert response.status_code == 200
+                due = max(due + 0.1, loop.time())
             answered = await export
         finally:
+            gc.unfreeze()
             beat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await beat

@@ -13,6 +13,8 @@ import json
 import os
 import subprocess
 import sys
+import sysconfig
+import venv
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -77,6 +79,35 @@ def test_the_scrub_moves_only_its_prefixes(monkeypatch):
         "COWORK_HOME": "/srv/cowork",
         "MINDSHUB_CODEX_API_KEY": "fake0000",
     }
+
+
+@pytest.mark.parametrize("desktop_handoff", [False, True])
+def test_connector_secrets_remain_available_to_settings_but_not_desktop_children(monkeypatch, desktop_handoff):
+    from cowork.common.settings.app_settings import OAuthSettings
+
+    # Derive the names independently of the scrub list so a new connector
+    # secret must be covered before the settings change can pass this test.
+    fields = [name for name in OAuthSettings.model_fields if name.endswith("_client_secret")]
+    fields.append("google_picker_api_key")
+    # Let monkeypatch restore every name the real scrub may remove. Check
+    # case-insensitive settings names as well as the packaged spelling.
+    for name in list(os.environ):
+        if name.startswith(launch_environment.SCRUBBED_PREFIXES) or name.lower() in fields:
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(launch_environment, "_captured", MappingProxyType({}))
+    for index, field in enumerate(fields):
+        monkeypatch.setenv(field if index % 2 else field.upper(), f"fixture-{index}")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid")
+    scrub_launch_environment(desktop_handoff=desktop_handoff)
+    settings = OAuthSettings(_env_file=None)
+    for index, field in enumerate(fields):
+        assert getattr(settings, field) == f"fixture-{index}"
+
+    # Inspect only the presence of the synthetic keys in a real child.
+    check = "import json, os, sys; print(json.dumps(sorted(set(map(str.lower, os.environ)) & set(sys.argv[1:]))))"
+    inherited = json.loads(subprocess.check_output([sys.executable, "-c", check, *fields], text=True))
+    assert sorted(inherited) == ([] if desktop_handoff else sorted(fields))
+    assert os.environ["HTTPS_PROXY"] == "http://proxy.invalid"
 
 
 class TestRuntimeReaders:
@@ -191,7 +222,7 @@ class TestRuntimeReaders:
         from cowork.coding.engines import codex_config
 
         scrubbed(MINDSHUB_CODE_AUTO_COMPACT_TOKEN_LIMIT="48000")
-        assert codex_config.auto_compact_token_limit() == 48000
+        assert codex_config.auto_compact_token_limit(has_catalog=True) == 48000
 
     def test_the_connector_test_allowlist(self, scrubbed):
         from cowork.services.connectors import connector_test_run
@@ -280,6 +311,18 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     ),
     _RawRead("cowork/common/settings/app_settings.py", "get_export_pdf_settings", _WHOLE_ENVIRONMENT): (
         "reads the two PDF variables once: lru_cache holds the result, and cli.main calls it before the scrub"
+    ),
+    _RawRead("cowork/coding/project_workspaces.py", "ProjectCommandRunner.run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "GitRunner.run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "WorkspaceManager._run_sandboxed_git_step", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "WorkspaceManager._status_lines", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
     ),
     _RawRead("cowork/coding/runtime_worker.py", "main", "COWORK_RUNTIME_SERVER"): (
         "the cowork-code-runtime command's own process, which never scrubs"
@@ -557,7 +600,7 @@ import cowork
 from cowork import cli
 cli.main()
 from cowork.common.paths import cowork_home
-from cowork.common.settings.app_settings import CodingSettings
+from cowork.common.settings.app_settings import CodingSettings, OAuthSettings
 child = subprocess.run(
     [sys.executable, "-c", "import json, os; print(json.dumps(sorted(os.environ)))"],
     capture_output=True, text=True, check=True,
@@ -568,6 +611,8 @@ print("RESULT" + json.dumps({
     "child": [name for name in child_names if name.startswith(("COWORK_", "MINDSHUB_"))],
     "anton_own": os.environ.get("ANTON_PROBE_MARKER"),
     "anton_child": "ANTON_PROBE_MARKER" in child_names,
+    "connector_child": "GITHUB_CLIENT_SECRET" in child_names,
+    "connector_works": OAuthSettings().github_client_secret == "fixture-connector",
     "home": str(cowork_home()),
     "coding_dir": CodingSettings().root_dir,
     "package": cowork.__file__,
@@ -575,7 +620,8 @@ print("RESULT" + json.dumps({
 """
 
 
-def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tmp_path):
+@pytest.mark.parametrize("desktop_handoff", [False, True])
+def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tmp_path, desktop_handoff):
     """cowork.cli.main with uvicorn stubbed out: the server's own environment,
     and a process it starts afterwards, hold none of its variables, anton's
     stay, and the server still reads the values it started with."""
@@ -589,10 +635,15 @@ def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tm
         "COWORK_CODING_DIR": str(tmp_path / "org" / "coding"),
         "MINDSHUB_PROBE_MARKER": "fake-mindshub",
         "ANTON_PROBE_MARKER": "fake-anton",
+        "GITHUB_CLIENT_SECRET": "fixture-connector",
     })
+    from tests._launch_handoff import GOOD
+
     env.pop("COWORK_APP_SECRET_STDIN", None)
+    if desktop_handoff:
+        env.update(COWORK_APP_SECRET_STDIN="2", COWORK_REQUIRE_AUTH="true", COWORK_TENANCY_MODE="local")
     result = subprocess.run(
-        [sys.executable, "-c", _LAUNCH],
+        [sys.executable, "-c", _LAUNCH], input=json.dumps(GOOD) + "\n" if desktop_handoff else None,
         capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -603,6 +654,98 @@ def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tm
     assert seen["own"] == []
     assert seen["child"] == []
     assert seen["anton_own"] == "fake-anton"
+    assert seen["connector_child"] is (not desktop_handoff)
+    assert seen["connector_works"] is True
     assert seen["anton_child"] is True
     assert seen["home"] == str(tmp_path / "home")
     assert seen["coding_dir"] == str(tmp_path / "org" / "coding")
+
+
+_PYTHON_ENVIRONMENT_LAUNCH = """
+import subprocess
+import sys
+
+from cowork import cli
+
+def serve(server):
+    subprocess.run(
+        [sys.executable, "-c", '''
+import json
+import os
+
+names = ("VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH", "PATH", "UV_PROBE_MARKER")
+print("RESULT" + json.dumps({name: os.environ.get(name) for name in names}), flush=True)
+'''],
+        check=True, timeout=15,
+    )
+    server.started = True
+
+cli.uvicorn.Server.run = serve
+cli.main(argv=[])
+"""
+
+
+@pytest.fixture(scope="module")
+def python_launch(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str, str]:
+    if sys.prefix != sys.base_prefix:
+        return sys.executable, sys.prefix, sysconfig.get_path("scripts")
+
+    # The CLI needs a real virtual environment even when pytest was installed globally.
+    prefix = tmp_path_factory.mktemp("server-python")
+    venv.create(prefix, system_site_packages=True)
+    scripts = prefix / ("Scripts" if os.name == "nt" else "bin")
+    python = scripts / ("python.exe" if os.name == "nt" else "python")
+    return str(python), str(prefix), str(scripts)
+
+
+@pytest.mark.parametrize(
+    "launch",
+    ["server-venv", "server-venv-without-path", "server-venv-only-scripts", "other-venv", "packaged"],
+)
+def test_local_launch_passes_user_python_environment_to_children(
+    *, launch: str, tmp_path: Path, python_launch: tuple[str, str, str]
+) -> None:
+    python, prefix, scripts = python_launch
+    user_paths = [str(tmp_path / "user-bin"), "", str(tmp_path / "tools")]
+    dev_path = os.pathsep.join([scripts, *user_paths, os.path.join(scripts, ".")])
+    env = dict(os.environ)
+    for name in ("VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH", "COWORK_APP_SECRET_STDIN"):
+        env.pop(name, None)
+    env.update(
+        PYTHONPATH=str(_ROOT),
+        COWORK_HOME=str(tmp_path / "home"),
+        PATH=dev_path,
+        UV_PROBE_MARKER="kept",
+    )
+    expected_path = dev_path
+    expected_virtual_env = None
+    if launch.startswith("server-venv"):
+        env["VIRTUAL_ENV"] = prefix
+        expected_path = os.pathsep.join(user_paths)
+        if launch == "server-venv-without-path":
+            del env["PATH"]
+            expected_path = None
+        elif launch == "server-venv-only-scripts":
+            env["PATH"] = scripts
+            expected_path = None
+    elif launch == "other-venv":
+        expected_virtual_env = str(tmp_path / "other-venv")
+        env["VIRTUAL_ENV"] = expected_virtual_env
+    else:
+        expected_path = env["PATH"] = os.pathsep.join(user_paths)
+    if launch != "packaged":
+        env.update(UV_NO_SYNC="1", UV_RUN_RECURSION_DEPTH="1")
+
+    result = subprocess.run(
+        [python, "-c", _PYTHON_ENVIRONMENT_LAUNCH],
+        capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT"))
+    assert json.loads(line[len("RESULT"):]) == {
+        "VIRTUAL_ENV": expected_virtual_env,
+        "UV_NO_SYNC": None,
+        "UV_RUN_RECURSION_DEPTH": None,
+        "PATH": expected_path,
+        "UV_PROBE_MARKER": "kept",
+    }

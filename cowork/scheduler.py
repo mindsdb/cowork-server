@@ -27,10 +27,11 @@ from cowork.db.scoped import (
 from cowork.db.units import FilesystemBusy, run_db
 from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schedule_lifecycle import ScheduleEvent, apply
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, ScheduleConflict, ScheduleEvent, account_missing, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
 from cowork.schemas.schedules import AttemptOutcome, Cadence, RunStatus, RunTrigger, resolve_schedule_model
 from cowork.services.schedules import (
+    settle_answered_run,
     AbandonedTurn,
     ScheduleBusy,
     ScheduleGone,
@@ -497,6 +498,11 @@ def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
         limit_error = _LIMIT_ERRORS.get(evidence.stopped_by or "")
         if limit_error:
             return _AttemptEnd(outcome=AttemptOutcome.stopped_at_limit, error=limit_error)
+        if evidence.stopped_by == "question_unanswered":
+            return _AttemptEnd(
+                outcome=AttemptOutcome.waiting_for_user,
+                error="Open the run’s conversation to reply and continue the task.",
+            )
         return _AttemptEnd(outcome=AttemptOutcome.completed)
     if reason == "cancelled":
         return _AttemptEnd(outcome=AttemptOutcome.cancelled)
@@ -589,21 +595,18 @@ async def _renew_lease(run_id: UUID, *, schedule_id: UUID, lost: asyncio.Event |
 
 def _read_schedule(session: ScopedSession, *, schedule_id: UUID) -> _ScheduledTurn:
     schedule = ScheduleService(session).get_schedule(schedule_id)
-    # A scheduled run has no request, so it derives its tenant identity from
-    # the schedule row (see _principal_for_schedule). None in local mode.
-    try:
-        principal = _principal_for_schedule(schedule)
-    except MissingTenantScopeError:
-        # A corrupt row (NULL org in org mode) can never resolve an
-        # identity, so it can never run. Disable it, else the unadvanced
-        # next_run_at keeps the slot due and every poll re-fires the same
-        # failure. The re-raise records the run as failed.
+    if account_missing(schedule):
+        # It can never run. Switch it off, else the unadvanced next_run_at
+        # keeps the slot due and every poll re-fires the same failure. The
+        # raise records the run as failed, with the reason.
         schedule.enabled = False
         session.add(schedule)
         session.commit()
-        raise
+        raise ScheduleConflict(ACCOUNT_MISSING)
     return _ScheduledTurn(
-        principal=principal,
+        # A scheduled run has no request, so it derives its tenant identity
+        # from the schedule row. None in local mode.
+        principal=_principal_for_schedule(schedule),
         title=schedule.title,
         prompt=schedule.prompt,
         model=schedule.model,
@@ -729,7 +732,9 @@ def _record_turn_outcome(
             _advance_next_run_at(schedule, session)
             if (
                 outcome.status == RunStatus.failed
-                and end.outcome != AttemptOutcome.uncertain
+                # A run waiting on its owner says nothing about whether the
+                # task works: they are told each time and can answer.
+                and end.outcome not in {AttemptOutcome.uncertain, AttemptOutcome.waiting_for_user}
                 and not shutdown_interrupted
             ):
                 count_settled_slot(session, schedule_id, failed=True)
@@ -753,6 +758,10 @@ def _record_turn_outcome(
     run_service.finish_run(
         run_id, conversation_id=conversation_id, error=outcome.error,
         outcome=end.outcome, unavailable_model=unavailable_model, commit=False,
+        teams_delivery=(
+            None if trial or end.outcome == AttemptOutcome.cancelled
+            else _teams_delivery_owed(bool(schedule.deliver_to_teams))
+        ),
     )
     try:
         session.commit()
@@ -772,10 +781,12 @@ def _record_turn_outcome(
 def _record_schedule_error(
     session: ScopedSession, *, schedule_id: UUID, error: str, consume_slot: bool, counts_toward_streak: bool = True,
     run_id: UUID, outcome: AttemptOutcome | None = None, unavailable_model: str | None = None,
+    teams_owed: bool = False,
 ) -> bool:
     """Record a run's error on its schedule. Returns whether it consumed the
     cron slot. ``counts_toward_streak`` False (an uncertain ending) uses the
-    slot up without extending the failure streak."""
+    slot up without extending the failure streak. ``teams_owed``: its owner
+    is told in Teams, when the schedule asks."""
     service = ScheduleRunService(session)
     if service.lock_running_run(run_id) is None:
         raise _LeaseLost()
@@ -794,6 +805,7 @@ def _record_schedule_error(
             count_settled_slot(session, schedule_id, failed=True)
     service.finish_run(
         run_id, error=error, outcome=outcome, release_slot=not consumed, unavailable_model=unavailable_model, commit=False,
+        teams_delivery=_teams_delivery_owed(bool(schedule.deliver_to_teams)) if teams_owed else None,
     )
     return consumed
 
@@ -876,6 +888,7 @@ async def _execute_schedule(
     trial = trigger == RunTrigger.trial
     from cowork.handlers.responses import ResponsesHandler
     from cowork.schemas.responses import ResponsesRequest
+    from cowork.services.model_list_refresh import refresh_saved_model_list_if_stale
     from cowork.services.product_permissions import (
         ProductPermissionUnavailable,
         report_permission_unavailable,
@@ -952,6 +965,8 @@ async def _execute_schedule(
         scheduled = await run_db(partial(_read_schedule, schedule_id=schedule_id), scope=SYSTEM_SCOPE)
 
         await require_product_permission(scope_from_principal(scheduled.principal), "product.execute")
+        # Nobody picked this run's model: resolve it against a fresh model list (zero data retention, rules).
+        await refresh_saved_model_list_if_stale(scope_from_principal(scheduled.principal))
 
         conversation_id = await run_db(
             partial(_link_conversation, run_id=run_id, scheduled=scheduled, conversation_id=conversation_id),
@@ -1170,6 +1185,8 @@ async def _execute_schedule(
         }.get(outcome, _UNCERTAIN_ERROR)
         if end is not None and end.error:
             error = end.error
+        elif isinstance(exc, ScheduleConflict):
+            error = str(exc)
         # A run that raised consumes its cron slot like one that failed inside
         # its turn. Left due, the next poll starts it again, and a failure that
         # repeats (a timeout, a revoked permission) re-fires every poll. A busy
@@ -1191,6 +1208,8 @@ async def _execute_schedule(
                 partial(
                     _record_schedule_error, schedule_id=schedule_id, run_id=run_id, outcome=outcome, error=error,
                     unavailable_model=unavailable_model,
+                    # As push_succeeded below: a blip that leaves a cron slot due tells nobody yet.
+                    teams_owed=trigger != RunTrigger.trial and not (transient and not is_manual),
                     consume_slot=not is_manual and not transient,
                     counts_toward_streak=(
                         outcome in {
@@ -1247,8 +1266,38 @@ async def _execute_schedule(
             if not lease_lost.is_set() and trigger != RunTrigger.trial:
                 if push_succeeded is not None:
                     _push_run_ending(scheduled, conversation_id=conversation_id, succeeded=push_succeeded)
+                    await _post_result_to_teams(
+                        scheduled, run_id=run_id, conversation_id=conversation_id, succeeded=push_succeeded,
+                    )
                 if push_succeeded is not None or shutdown_failed:
                     await _post_run_notice(run_id, schedule_id=schedule_id)
+
+
+def turn_ended(handle) -> None:
+    """Called once when a turn's task is done (RunRegistry.start). A turn a
+    person started may be their answer to a run that ended waiting on them."""
+    lifecycle = handle.lifecycle
+    if not lifecycle.interactive or lifecycle.discarded or lifecycle.shutting_down:
+        return
+    from cowork.services.push.dispatch import spawn
+
+    spawn(_settle_answered_run(handle))
+
+
+async def _settle_answered_run(handle) -> None:
+    """Never raises: the reply's own turn is already saved."""
+    try:
+        from cowork.services.push.hooks import _terminal_reason
+
+        if await _terminal_reason(handle) != "completed":
+            return
+        unit = partial(settle_answered_run, conversation_id=UUID(handle.conversation_id))
+        await run_db(unit, scope=SYSTEM_SCOPE)
+    except Exception:
+        logger.warning(
+            "Could not settle a scheduled run after its reply", exc_info=True,
+            extra=log_context(conversation_id=handle.conversation_id),
+        )
 
 
 def _push_run_ending(
@@ -1273,9 +1322,57 @@ def _push_run_ending(
         scheduled_run_ended(
             org_id=principal.org_id, user_id=principal.user_id, schedule_name=scheduled.title,
             conversation_id=str(conversation_id) if conversation_id else None, succeeded=succeeded,
+            zdr=_turn_zdr(conversation_id),
         )
     except Exception:
         logger.warning("Could not push a scheduled run's ending", exc_info=True, extra={"event": "push_schedule_failed"})
+
+
+def _turn_zdr(conversation_id: UUID | None):
+    """The ZDR state the run's turn read at its start (TurnLifecycle.zdr); None without one."""
+    handle = registry.get(str(conversation_id)) if conversation_id else None
+    return getattr(getattr(handle, "lifecycle", None), "zdr", None)
+
+
+def _teams_delivery_owed(deliver_to_teams: bool) -> str | None:
+    """``pending`` when a finished run's result is owed to Teams: the schedule asks and this install
+    has a Teams bot."""
+    if not deliver_to_teams:
+        return None
+    from cowork.services.connectors.teams.bot import running_bot
+    from cowork.services.connectors.teams.delivery import PENDING
+
+    return PENDING if running_bot() is not None else None
+
+
+async def _post_result_to_teams(
+    scheduled: _ScheduledTurn | None, *, run_id: UUID, conversation_id: UUID | None, succeeded: bool,
+) -> None:
+    """Post a finished run's result to its owner's Teams chat, or a short notice when it failed, when
+    the run finished owing it. Fire and forget, like push: posting never holds up or fails a run; the
+    run records how it went."""
+    if scheduled is None:
+        return
+    from cowork.services.connectors.teams.bot import running_bot
+
+    if running_bot() is None:
+        # No Teams bot on this install (desktop, cloud): nothing to post with, nothing to record.
+        return
+    try:
+        from cowork.services.connectors.teams.delivery import deliver_run_result, owed
+        from cowork.services.push.dispatch import spawn
+
+        # The write that finished the run read the schedule's current setting; the one this run
+        # started with may have changed since.
+        if not await asyncio.to_thread(owed, run_id):
+            return
+        spawn(deliver_run_result(
+            run_id=run_id, user_id=scheduled.principal.user_id if scheduled.principal else None,
+            conversation_id=conversation_id, title=scheduled.title, succeeded=succeeded,
+        ))
+    except Exception:
+        logger.warning("Could not start posting a scheduled run's result to Teams", exc_info=True,
+                       extra={"event": "teams_delivery_failed"})
 
 
 def _push_reaped_run(push: ReapedRunPush) -> None:

@@ -53,9 +53,10 @@ from cowork.db.scoped import (
     TenantScope,
     unsafe_unscoped_session,
 )
+from cowork.models.message import Message
 from cowork.models.skill import META_CREATED_BY, Skill
 from cowork.models.skill_access import SkillAccess
-from cowork.principal import ORG_MANAGE_ROLE, Principal
+from cowork.principal import ORG_MANAGE_ROLE, Principal, caller_bearer
 from cowork.models.skill_user_setting import LOCAL_PERSON_ID, SkillUserSetting
 from cowork.schemas.skills import (
     SkillCreateRequest,
@@ -1579,7 +1580,10 @@ def _refuse_to_parse(*_args, **_kwargs):
     raise AssertionError("must not parse a SKILL.md")
 
 
-def _turn_start(org, user: str, viewer: SkillViewer, question: str, *, session: ScopedSession | None = None):
+def _turn_start(
+    org, user: str, viewer: SkillViewer, question: str, *,
+    session: ScopedSession | None = None, conversation: str | None = None, read_history: bool = True,
+):
     """The request's first unit, and the always-on read after it, as handle()
     runs them for ``user``, with the viewer handle() resolved before them."""
     from cowork.handlers.responses import ResponsesHandler
@@ -1589,19 +1593,21 @@ def _turn_start(org, user: str, viewer: SkillViewer, question: str, *, session: 
     handler.harness_name = "anton"
     handler._skill_viewer = viewer
     start = handler._read_turn_start(
-        session or org.as_(user), request=ResponsesRequest(input=question), has_disabled_connections=False,
+        session or org.as_(user),
+        request=ResponsesRequest(input=question, conversation=conversation),
+        has_disabled_connections=False,
     )
     if start.always_on_unread:
         # handle()'s next step: the SKILL.md read, in a unit of its own.
-        start = asyncio.run(handler._settle_always_on(start))
+        start = asyncio.run(handler._settle_always_on(start, read_history=read_history))
     return handler, start
 
 
 def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_caller(org, monkeypatch):
     """The routing gate answers some plain questions itself, without the
     agent, and its answer would not follow an always-on skill. So a turn an
-    always-on skill reaches goes to the agent with no gate call, and skips
-    the gate's history read; a caller it does not reach still meets the gate."""
+    always-on skill reaches goes to the agent with no gate call, though its
+    history is still read; a caller it does not reach still meets the gate."""
     import cowork.handlers.responses as responses
     from cowork.handlers.response_routing import DELEGATED_AGENTIC, RouteDecision
 
@@ -1631,11 +1637,23 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
             has_always_on_skills=start.always_on_skills,
         )
 
-    handler, start = _turn_start(org, BOB, _viewer(BOB, teams=(TEAM_ENG,)), "What is 12 times 7?")
+    bob = _viewer(BOB, teams=(TEAM_ENG,))
+    _handler, earlier = _turn_start(org, BOB, bob, "Summarize last week")
+    session = org.as_(BOB)
+    session.add(Message(conversation_id=earlier.conversation_id, role="user", content="Summarize last week", seq=1))
+    session.add(Message(conversation_id=earlier.conversation_id, role="assistant", content="Sales rose 4%.", seq=2))
+    session.commit()
+    handler, start = _turn_start(org, BOB, bob, "What is 12 times 7?", conversation=str(earlier.conversation_id))
     decision, turn_llm = asyncio.run(route(handler, start))
-    assert (start.always_on_skills, start.gate_rows) == (True, [])
+    assert start.always_on_skills is True
+    assert [row.content for row in start.gate_rows] == ["Summarize last week", "Sales rose 4%."]
     assert (decision.route, decision.reason, turn_llm) == (DELEGATED_AGENTIC, "always_on_skills", None)
     assert gate_calls == []
+    # A turn that shows no first take has no use for the history.
+    _handler, unread = _turn_start(
+        org, BOB, bob, "What is 12 times 7?", conversation=str(earlier.conversation_id), read_history=False,
+    )
+    assert (unread.always_on_skills, unread.gate_rows) == (True, [])
 
     # Only the team skill is always on now; Carol is in no team, so it doesn't reach her.
     _share(org, ALICE, "house-style", _viewer(ALICE, share_org=True), always_on=False)
@@ -1646,12 +1664,12 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
     assert len(gate_calls) == 1
 
 
-def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_take(org, monkeypatch):
+def test_handle_sends_a_plain_question_to_the_agent_without_the_gate(org, monkeypatch):
     """The request's own path: handle() reads the caller's teams from
     MindsHub, its first unit finds the team's always-on skill in the
     conversation's project, and the plain question goes to the agent with no
-    gate call, no gate key minted and no first take. Scoped to another
-    project, the skill doesn't reach the turn, and the gate answers it."""
+    gate call, after the key is minted and the first take started. Scoped to
+    another project, the skill doesn't reach the turn, and the gate answers it."""
     import cowork.handlers.responses as responses
     from cowork.handlers.response_routing import DELEGATED_AGENTIC, DIRECT_CONTEXT, RouteDecision
     from cowork.handlers.responses import ResponsesHandler
@@ -1690,7 +1708,15 @@ def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_
     monkeypatch.setattr(responses, "_start_first_take", first_take)
     # The LLM gate, whatever the org's provider: this test is about the skill,
     # not which gate decides.
-    monkeypatch.setattr(ResponsesHandler, "_jev_gate", lambda _self, _turn_llm: None)
+    async def llm_gate(_self, _turn_llm):
+        return None, None
+
+    monkeypatch.setattr(ResponsesHandler, "_turn_gate", llm_gate)
+
+    async def zdr_off(_self, *_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(ResponsesHandler, "zdr_on", zdr_off)
 
     def ask() -> None:
         handler = ResponsesHandler(principal=_principal(BOB), mindshub_bearer=MEMBER_BEARER)
@@ -1720,7 +1746,8 @@ def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_
 
     ask()
     assert routes == [(DELEGATED_AGENTIC, "always_on_skills")]
-    assert calls == []
+    assert calls == ["mint", "first_take"]
+    calls.clear()
 
     SkillService(org.as_(ALICE).scope).update_skill("team-rules", projects=["other"])
     ask()
@@ -3072,7 +3099,7 @@ def _check(access, *, principal=None, stored=None, scope=None, reads=None):
         raise HTTPException(status_code=400, detail=access_refusal(exc.errors(include_url=False))) from exc
     caller = principal or _principal(ALICE)
     return asyncio.run(aw._checked_team_audience(
-        parsed, request=member_request(caller), scope=scope or _ORG_SCOPE, principal=caller, stored_rule=stored_rule,
+        parsed, bearer_token=caller_bearer(member_request(caller)), scope=scope or _ORG_SCOPE, principal=caller, stored_rule=stored_rule,
     )).access.publisher_access()
 
 

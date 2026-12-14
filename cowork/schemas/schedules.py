@@ -126,6 +126,7 @@ class AttemptOutcome(str, Enum):
     # The turn ended on its own, but at one of its limits (steps, tokens or
     # automatic continuations) with nobody there to say "keep going".
     stopped_at_limit = "stopped_at_limit"
+    waiting_for_user = "waiting_for_user"
     # The turn ended on its own, but a change it asked approval for was
     # refused: nobody approved it while the run waited, so it wasn't made.
     writes_refused = "writes_refused"
@@ -165,6 +166,8 @@ class ScheduleCreateRequest(CamelRequest):
     timezone: str = "UTC"
     project_id: UUID | None = None
     enabled: bool = True
+    # Post each completed run's result to the owner's personal chat with the Teams bot.
+    deliver_to_teams: bool = False
     # Connections the task's runs leave out; none means every connection.
     disabled_connections: list[DisabledConnection] | None = None
 
@@ -187,6 +190,7 @@ class ScheduleUpdateRequest(CamelRequest):
     timezone: str | None = None
     project_id: UUID | None = None
     enabled: bool | None = None
+    deliver_to_teams: bool | None = None
     # Replaces the list; [] gives the task every connection again.
     disabled_connections: list[DisabledConnection] | None = None
 
@@ -212,10 +216,15 @@ class ScheduleResponse(CamelResponse):
     last_result_conversation_id: UUID | None
     last_error: str | None
     missed_runs: int
+    deliver_to_teams: bool = False
     consecutive_failures: int = 0
     auto_paused_at: datetime | None = None
     paused_at: datetime | None = None
     missed_at: datetime | None = None
+    # Read for `state` only: a row with no owner on a deployment that runs
+    # tasks as their owner can't run.
+    org_id: str | None = Field(default=None, exclude=True)
+    created_by: str | None = Field(default=None, exclude=True)
     # Not a Schedule column — endpoints fill it from ScheduleRunService so the
     # UI can show an in-flight run (manual or cron).
     running: bool = False
@@ -259,6 +268,9 @@ class ScheduleRunResponse(CamelResponse):
     outcome: AttemptOutcome | None = None
     # The pinned model that could not be served before using the account default.
     unavailable_model: str | None = None
+    # Posting the result to the owner's Teams chat: sending, delivered, failed or unknown (the server
+    # stopped while sending, so it isn't sent again); None when the schedule doesn't post to Teams.
+    teams_delivery: str | None = None
     # The cron slot the run was for; a run that started well after it was
     # missed or delayed (the app closed, the computer asleep). None on a
     # manual run.

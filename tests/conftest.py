@@ -163,6 +163,16 @@ def app_settings_rebuilt_after_a_test_replaced_them():
 
 
 @pytest.fixture(autouse=True)
+def forget_org_zdr_answers():
+    """Read ZDR answers stand in for failed reads, so one test's answer must not reach the next."""
+    from cowork.services.mindshub_teams import _org_zdr_seen
+
+    _org_zdr_seen.clear()
+    yield
+    _org_zdr_seen.clear()
+
+
+@pytest.fixture(autouse=True)
 def close_coding_services():
     yield
     from tests.support.coding.service_fakes import close_services
@@ -311,10 +321,10 @@ def launch_environment_restored(monkeypatch):
     every COWORK_* and MINDSHUB_* variable out of os.environ into
     cowork.common.launch_environment; afterwards this puts the variables and
     the captured values back, so later tests in this worker see the
-    environment conftest built. The ignored .env lines and dropped names the
-    launch records (cowork.launch_switches) are put back too. cowork.cli.main
-    parses sys.argv, which holds pytest's own arguments, so this sets it to a
-    bare cowork-server, as the desktop runs it."""
+    environment conftest built. Restore the worker's uv and Python environment
+    too, along with the ignored .env lines and dropped names the launch records
+    (cowork.launch_switches). cowork.cli.main parses sys.argv, which holds
+    pytest's own arguments, so this sets it to a bare cowork-server."""
     from cowork import launch_switches
     from cowork.common import launch_environment
 
@@ -322,14 +332,16 @@ def launch_environment_restored(monkeypatch):
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
     monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
+    python_launch_names = ("PATH", "VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH")
     saved = {
         name: value
         for name, value in os.environ.items()
-        if name.startswith(launch_environment.SCRUBBED_PREFIXES)
+        if name in python_launch_names or name.startswith(launch_environment.SCRUBBED_PREFIXES)
     }
     yield
-    for name in [name for name in os.environ if name.startswith(launch_environment.SCRUBBED_PREFIXES)]:
-        del os.environ[name]
+    for name in tuple(os.environ):
+        if name in python_launch_names or name.startswith(launch_environment.SCRUBBED_PREFIXES):
+            del os.environ[name]
     os.environ.update(saved)
 
 
@@ -685,6 +697,22 @@ def anton_responses_ready(monkeypatch):
 
 
 @pytest.fixture
+def isolated_settings_database(monkeypatch, tmp_path):
+    """Give mounted settings routes a fresh database for their global and tenant rows."""
+    import cowork.db.session as db_session
+    from cowork.common.settings.user_settings import invalidate_user_settings_cache
+
+    engine = db_session._create_engine(db_uri=f"sqlite:///{tmp_path / 'settings.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setitem(db_session._engines, db_session.settings.database.uri, engine)
+    invalidate_user_settings_cache()
+    yield
+    invalidate_user_settings_cache()
+    db_session._session_factories.pop(id(engine), None)
+    engine.dispose()
+
+
+@pytest.fixture
 def one_connection_pool(monkeypatch):
     """Point the app at a pool of one connection, and make POOL_TIMEOUT 2 s.
 
@@ -728,6 +756,23 @@ class OwnedLog:
         if isinstance(self.handler, logging.FileHandler):
             return Path(self.handler.baseFilename).read_text()
         return self.stream.getvalue()
+
+
+@pytest.fixture
+def duplicates(caplog):
+    """The duplicate artifact folders cowork.services.artifact_locations
+    logged, each as the name of the folder the id's location row names and
+    the name of the other folder holding the id."""
+    name = "cowork.services.artifact_locations"
+    caplog.set_level(logging.WARNING, logger=name)
+
+    def logged() -> list[tuple[str, ...]]:
+        return [
+            tuple(record.artifact_slugs) for record in caplog.records
+            if record.name == name and hasattr(record, "artifact_slugs")
+        ]
+
+    return logged
 
 
 @pytest.fixture

@@ -289,6 +289,9 @@ class CodexEngineSession:
                 )
                 self._approvals_reviewer = "user"
                 self._reviewer_notice_pending = True
+            compact_limit = codex_config.auto_compact_token_limit(has_catalog=bool(catalog_path))
+            if compact_limit:
+                client_config.config_overrides += (f"model_auto_compact_token_limit={compact_limit}",)
             thread_params = {**launch.thread_params, "approvalsReviewer": self._approvals_reviewer}
             self._client.start()
             self._client.initialize()

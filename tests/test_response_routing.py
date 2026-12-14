@@ -273,7 +273,10 @@ def _routing_handler(monkeypatch):
     handler.harness_name = "anton"  # handle() sets it from the turn's settings
     # The LLM gate, as on a provider other than MindsHub; tests of the Jev
     # gate replace this.
-    handler._jev_gate = lambda _turn_llm: None
+    async def llm_gate(_turn_llm):
+        return None, None
+
+    handler._turn_gate = llm_gate
     return handler
 
 
@@ -662,7 +665,10 @@ async def test_handle_keeps_answers_about_a_projects_files_off_the_web(
         answer_kwargs.update(kwargs)
         return None  # delegates, so the turn reaches the agent below
 
-    handler._jev_gate = lambda _turn_llm: ask
+    async def turn_gate(_turn_llm):
+        return ask, None
+
+    handler._turn_gate = turn_gate
     handler._answer_binding = answer_binding
     monkeypatch.setattr(handler, "_router_binding", no_binding)
     monkeypatch.setattr(routing, "_gate", no_gate)
@@ -1066,7 +1072,7 @@ async def test_router_binding_mints_per_turn_key_in_hosted_org_mode(monkeypatch)
         lambda **kwargs: real_client(**{**kwargs, "http_client": http_client, "max_retries": 0}),
     )
 
-    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None):
+    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None):
         minted["corr"] = correlation_id
         minted["workspace_id"] = workspace_id
         return producer.TurnLlm(block=block, turn_key_id=None, ttl_seconds=1200)
@@ -1130,7 +1136,7 @@ async def test_router_binding_omits_workspace_id_when_none_picked(monkeypatch):
     )
     minted = {}
 
-    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None):
+    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None):
         minted["workspace_id"] = workspace_id
         return producer.TurnLlm(
             block={"provider": "minds-cloud", "api_key": "mdb_test", "base_url": "http://gw/v1"},
@@ -1172,7 +1178,7 @@ async def test_router_binding_hands_the_key_prefix_to_the_turn_when_datasources_
     block = {"provider": "minds-cloud", "api_key": "mdb_gate.secret", "base_url": "http://gw/v1"}
     minted = {}
 
-    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None):
+    async def fake_mint(*, org_id, user_id, correlation_id, settings, workspace_id=None, coding_model=None):
         minted["workspace_id"] = workspace_id
         return producer.TurnLlm(block=block, turn_key_id="mdb_gate", ttl_seconds=6000)
 
@@ -2789,6 +2795,137 @@ async def test_streamed_gate_answer_naming_the_gate_tool_is_discarded_and_delega
     assert decision.text == ""
     assert decision.fallback is False
     assert decision.model == "gate-model"
+
+
+# --- a direct answer that asks the user something delegates ------------------
+
+# Shaped on gate answers to "build a page" requests: the gate asked for the data
+# instead of delegating, and the turn ended with no page.
+_QUESTION_ANSWERS = [
+    "I'd be happy to help you build a comparison page, but I need some information first:\n\n"
+    "1. **Data source**: Where should I get the data for the Base Plan and Demand Surge?\n"
+    "2. **Page preferences**: Would you like a table, cards, charts, or another layout?\n\n"
+    "Once you provide these details, I can build the comparison page for you.",
+    # One question inside a long answer still asks the user for the data.
+    "I don't have access to your data, projects, or shipment details.\n\nTo answer this, "
+    "I'd need you to:\n\n1. **Share the data** — the current timeline and costs\n"
+    "2. **Clarify the specifics** — which supplier, what's the current delay?\n\n"
+    "Once you share those details, I can help you compare the scenarios and lay out the "
+    "trade-offs between them.",
+    "Je serais ravi de vous aider à construire cette synthèse, mais j'ai besoin de quelques "
+    "précisions avant de commencer.\n\n1. **Données** : où se trouvent les données du plan de "
+    "base et du scénario de hausse de la demande ?\n2. **Format** : préférez-vous un tableau, "
+    "des cartes ou des graphiques ?\n\nDès que vous m'aurez transmis ces informations, je "
+    "pourrai préparer la page.",
+    "Con gusto te ayudo a construir el panel, pero antes necesito algunos datos.\n\n"
+    "1. **Origen de los datos**: ¿dónde están guardados los datos del plan base y del "
+    "escenario de demanda?\n2. **Formato**: prefieres una tabla, tarjetas o gráficos.\n\n"
+    "En cuanto me compartas esa información, podré preparar el panel con las métricas "
+    "que necesitas.",
+    # Fewer than 300 characters but over 300 columns: CJK is measured by width.
+    # The text also runs on after the full-width mark with no space.
+    "ダッシュボードを作成するには、いくつか確認させてください。\n"
+    "1. 基本計画と需要増加シナリオのデータはどこに保存されていますか？保存場所を教えてください。\n"
+    "2. 表とグラフのどちらがよいですか？\n"
+    "3. 比較したい指標は、総コスト、納期、在庫水準、サービスレベルのうちどれですか。\n"
+    "対象期間と地域が決まっていれば、それも併せてお知らせください。"
+    "いただいた情報をもとに、比較用のページを作成します。",
+    # A question right after a link still counts.
+    "I can build that page, but I couldn't find the planning data in this conversation, and I "
+    "don't want to guess at the numbers for the base plan or the demand surge scenario. If the "
+    "export lives in the shared drive, is it the file at https://example.com/plans/base.csv? "
+    "Once you confirm, I'll pull it in and build the comparison.",
+    # One line, no list: width decides, not layout.
+    "I can build that dashboard for you, but I don't have access to your planning data from "
+    "here, so I can't see the base plan or the demand surge scenario yet. Where is the data "
+    "stored, and which metrics matter most to you: total cost, lead time, inventory level or "
+    "service level? Once you tell me, I'll put the comparison together.",
+]
+
+
+@pytest.mark.parametrize("answer", _QUESTION_ANSWERS)
+def test_question_matcher_catches_answers_that_ask_the_user(answer):
+    from cowork.handlers.response_routing import asks_user_question
+
+    assert asks_user_question(answer) is not None
+
+
+_LONG = (
+    " It was chosen as a compromise between Sydney and Melbourne, the two largest cities, "
+    "and the site was selected in 1908. Parliament first sat there in 1927, and the city "
+    "was designed by Walter Burley Griffin and Marion Mahony Griffin, who won an "
+    "international competition with a plan built around a central lake."
+)
+
+
+@pytest.mark.parametrize("benign", [
+    "Hi there, how can I help?",
+    "¡Hola! ¿En qué puedo ayudarte?",
+    # The haiku gate's usual greetings, 140-170 columns.
+    "Hi! 👋 I'm Cowork, your AI assistant. I can help you analyze data, connect to your "
+    "services, run code, and build things.\n\nWhat would you like to do today?",
+    "こんにちは！👋 AIアシスタントのCoworkです。データの分析、サービスへの接続、コードの実行、"
+    "ものづくりをお手伝いします。\n\n今日は何をしましょうか？",
+    "안녕하세요! 👋 저는 AI 어시스턴트 Cowork입니다. 데이터 분석, 서비스 연결, 코드 실행을 "
+    "도와드릴 수 있어요.\n\n오늘은 무엇을 도와드릴까요?",
+    # Long, but no question in the prose.
+    "The capital of Australia is Canberra, not Sydney." + _LONG,
+    "The official guide is at https://docs.python.org/3/search.html?q=asyncio&area=default "
+    "and it covers the event loop." + _LONG,
+    "A non-capturing group is written `(?:...)`, and a lazy quantifier as `.*?`." + _LONG,
+    "In Kotlin, a nullable type is marked with a question mark:\n\n```kotlin\n"
+    "val name: String? = null\nval size = name?.length ?: 0\n```\n" + _LONG,
+    "",
+])
+def test_question_matcher_lets_short_replies_and_plain_answers_through(benign):
+    """A greeting that offers help still ships, even over two lines and in
+    CJK, as does a long answer whose only `?` is in a link or code."""
+    from cowork.handlers.response_routing import asks_user_question
+
+    assert asks_user_question(benign) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", _QUESTION_ANSWERS)
+async def test_streamed_gate_answer_asking_a_question_is_discarded_and_delegated(answer):
+    provider = _StreamProvider([_text(answer[:20]), _text(answer[20:]), _complete()])
+
+    decision = await decide_route(
+        history=[{"role": "user", "content": "compare the base plan with the demand surge scenario"}],
+        has_non_text_input=False,
+        has_attachments=False,
+        has_disabled_connections=False,
+        binding=_binding(provider),
+    )
+
+    from cowork.handlers.response_routing import imitates_approval
+
+    # The approval-imitation check runs first; an answer it catches ("Where
+    # should I get the data?") keeps that reason.
+    expected = (
+        "router_answer_imitated_approval" if imitates_approval(answer) else "router_answer_asked_question"
+    )
+    assert decision.route == DELEGATED_AGENTIC
+    assert decision.reason == expected
+    assert decision.text == ""
+    assert decision.fallback is False
+    assert decision.model == "gate-model"
+
+
+@pytest.mark.asyncio
+async def test_short_greeting_with_a_question_still_routes_direct():
+    provider = _StreamProvider([_text("Hello! How can I "), _text("help you today?"), _complete()])
+
+    decision = await decide_route(
+        history=[{"role": "user", "content": "hi"}],
+        has_non_text_input=False,
+        has_attachments=False,
+        has_disabled_connections=False,
+        binding=_binding(provider),
+    )
+
+    assert decision.route == DIRECT_CONTEXT
+    assert decision.text == "Hello! How can I help you today?"
 
 
 # --- a follow-up to tool work delegates without a gate call (S2) -------------

@@ -22,6 +22,7 @@ from cowork.code_sandbox import refuse_a_missing_policy
 
 if TYPE_CHECKING:
     from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.seatbelt import SeatbeltSandbox
 
 
 MAX_PADS = int(os.environ.get("ANTON_SERVER_MAX_PADS", "5"))
@@ -52,6 +53,8 @@ class _CachedPad(NamedTuple):
 
     runtime: object  # LocalScratchpadRuntime
     cell_sandbox: CellSandbox | None
+    # The desktop's Seatbelt sandbox (cowork.desktop_sandbox), bound the same way.
+    seatbelt_sandbox: SeatbeltSandbox | None = None
 
 
 def _touch_activity() -> None:
@@ -190,6 +193,7 @@ def _make_runtime(
     coding_base_url: str,
     cell_sandbox: CellSandbox | None = None,
     image_model: str = "",
+    seatbelt_sandbox: SeatbeltSandbox | None = None,
 ):
     refuse_a_missing_policy(cell_sandbox, site="a backend pool's scratchpad")
     from anton.core.backends.local import LocalScratchpadRuntime
@@ -205,6 +209,7 @@ def _make_runtime(
         # the call is today's.
         **_image_model_kwargs(LocalScratchpadRuntime, image_model),
         **({} if cell_sandbox is None else {"cell_sandbox": cell_sandbox}),
+        **({} if seatbelt_sandbox is None else {"seatbelt_sandbox": seatbelt_sandbox}),
     )
 
 
@@ -224,6 +229,7 @@ def get_or_create(
     coding_base_url: str = "",
     cell_sandbox: CellSandbox | None = None,
     pad_settings: _PadSettings | None = None,
+    seatbelt_sandbox: SeatbeltSandbox | None = None,
 ):
     """The named pad, built on first use. ``pad_settings`` (resolved off the
     loop by the caller) replaces the settings reads for a new pad."""
@@ -233,7 +239,7 @@ def get_or_create(
     pads = _pads.setdefault(workspace, {})
     cached = pads.get(name)
     if cached is not None:
-        if cached.cell_sandbox != cell_sandbox:
+        if cached.cell_sandbox != cell_sandbox or cached.seatbelt_sandbox != seatbelt_sandbox:
             raise RuntimeError(
                 f"Scratchpad {name!r} in {workspace} runs under another code-sandbox "
                 "policy than this caller's; close it before starting it under this one."
@@ -264,8 +270,9 @@ def get_or_create(
         coding_base_url=base_url,
         cell_sandbox=cell_sandbox,
         image_model=pad_settings.image_model,
+        seatbelt_sandbox=seatbelt_sandbox,
     )
-    pads[name] = _CachedPad(pad, cell_sandbox)
+    pads[name] = _CachedPad(pad, cell_sandbox, seatbelt_sandbox)
     return pad
 
 
@@ -322,9 +329,17 @@ class WorkspaceScopedPool:
     when it is set.
     """
 
-    def __init__(self, workspace_path: str, *, cell_sandbox: CellSandbox | None = None):
+    def __init__(
+        self,
+        workspace_path: str,
+        *,
+        cell_sandbox: CellSandbox | None = None,
+        seatbelt_sandbox: SeatbeltSandbox | None = None,
+    ):
         self._workspace_path = workspace_path
         self.cell_sandbox = cell_sandbox
+        # anton's launcher reads this off the pool and starts the backend under it.
+        self.seatbelt_sandbox = seatbelt_sandbox
 
     async def venv_python(self, name: str) -> Optional[str]:
         pad = await self._pad(name)
@@ -347,4 +362,5 @@ class WorkspaceScopedPool:
             workspace_path=self._workspace_path,
             cell_sandbox=self.cell_sandbox,
             pad_settings=pad_settings,
+            seatbelt_sandbox=self.seatbelt_sandbox,
         )

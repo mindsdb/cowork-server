@@ -151,6 +151,7 @@ class Inventory:
         self.deselected: list[str] = []
         self.collection_reports: list[dict[str, Any]] = []
         self.phases: list[dict[str, Any]] = []
+        self.failed_subtests: set[str] = set()
         self.workers: dict[str, dict[str, Any]] = {}
         self.payloads: list[dict[str, Any]] = []
         self.problems: list[str] = []
@@ -189,13 +190,23 @@ class Inventory:
             self.collection_reports.append({"nodeid": report.nodeid, "outcome": report.outcome, "reason": _skip_reason(report)})
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        """Keep controller/serial phase events, preserving repeated reports as evidence."""
+        """Keep controller/serial phase events, preserving repeated reports as evidence.
+
+        A subtest report folds into its case's call phase, as pytest's JUnit XML folds it into
+        the case's row. Pytest reports that call as passed even when a subtest failed, so a
+        failed subtest records the call as failed here.
+        """
         if self.worker:
             return
+        if isinstance(report, pytest.SubtestReport):
+            if report.failed:
+                self.failed_subtests.add(report.nodeid)
+            return
+        failed_subtest = report.when == "call" and report.nodeid in self.failed_subtests
         self.phases.append({
             "nodeid": report.nodeid, "worker": getattr(report, "worker_id", "serial"),
-            "phase": report.when, "outcome": report.outcome, "duration": report.duration,
-            "xfail": hasattr(report, "wasxfail"), "reason": _skip_reason(report),
+            "phase": report.when, "outcome": "failed" if failed_subtest else report.outcome,
+            "duration": report.duration, "xfail": hasattr(report, "wasxfail"), "reason": _skip_reason(report),
         })
 
     @pytest.hookimpl(optionalhook=True)

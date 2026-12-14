@@ -24,6 +24,7 @@ from .model import (
     chart_source_table,
     find_tab,
     image_src_ok,
+    is_web_image,
     name_key,
     to_number,
 )
@@ -408,7 +409,7 @@ def inline_html(text: str) -> str:
     return "".join(out)
 
 
-def _chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+def chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
     """A chart's labels and series, from its own data or its source table."""
     src = b.get("source")
     if not src:
@@ -810,12 +811,17 @@ def _divider_html(tab: Tab, b: Block, rich: bool) -> str:
 _WEB_ADDRESS = re.compile(r"^https?://", re.I)
 
 
-def _image_html(tab: Tab, b: Block, rich: bool) -> str:
+def _image_html(tab: Tab, b: Block, rich: bool, images: str | None = None) -> str:
+    """``images`` is which images stay: "all" (the page, the default when
+    ``rich``), "local" (the Word and PDF inliner reads the doc's own folder and
+    never fetches, the default otherwise) or "web" (a paste elsewhere, where a
+    path beside the doc means nothing). An inline image always stays; one left
+    out gives its words instead."""
     cap = f"<figcaption>{html.escape(b['caption'])}</figcaption>" if b.get("caption") else ""
-    # The page shows any image a doc may hold. The Word and PDF inliner reads
-    # the doc's own folder and never fetches, so an export keeps an image beside
-    # the doc or inline, and gives a web image's words instead.
-    keep = image_src_ok(b["src"]) and (rich or not _WEB_ADDRESS.match(b["src"].strip()))
+    images = images or ("all" if rich else "local")
+    src = b["src"].strip()
+    kind = "web" if _WEB_ADDRESS.match(src) else "inline" if is_web_image(src) else "local"
+    keep = image_src_ok(src) and (images == "all" or kind in ("inline", images))
     if keep:
         return (f"<figure class='image'><img src='{html.escape(b['src'])}' alt='{html.escape(b.get('alt', ''))}'/>"
                 f"{cap}</figure>")
@@ -838,7 +844,7 @@ def _table_html(tab: Tab, b: Block, rich: bool) -> str:
 
 
 def _chart_html(tab: Tab, b: Block, rich: bool) -> str:
-    labels, series = _chart_rows(tab, b)
+    labels, series = chart_rows(tab, b)
     unit = f" ({html.escape(b['unit'])})" if b.get("unit") else ""
     title = f"<figcaption><strong>{html.escape(b.get('title', ''))}</strong>{unit}</figcaption>"
     body = _chart_svg(b, labels, series) if rich else _chart_table_html(labels, series)
@@ -873,8 +879,15 @@ _BLOCK_HTML: dict[str, Callable[[Tab, Block, bool], str]] = {
 
 
 def tab_html(tab: Tab, *, rich: bool = True, highlight: bool) -> str:
+    return blocks_html(tab, tab["blocks"], rich=rich, highlight=highlight)
+
+
+def blocks_html(
+    tab: Tab, blocks: list[Block], *, rich: bool = True, highlight: bool, images: str | None = None
+) -> str:
+    """``blocks`` as page markup; ``tab`` is where a chart finds its source table,
+    ``images`` which images stay (``_image_html``)."""
     out: list[str] = []
-    blocks = tab["blocks"]
     i = 0
     while i < len(blocks):
         if blocks[i]["type"] in LIST_TYPES:
@@ -887,6 +900,8 @@ def tab_html(tab: Tab, *, rich: bool = True, highlight: bool) -> str:
         if blocks[i]["type"] == "code":
             # Word gets no spans: each is a node in its converter's budget.
             markup = _code_html(blocks[i], highlight=highlight)
+        elif blocks[i]["type"] == "image":
+            markup = _image_html(tab, blocks[i], rich, images)
         else:
             markup = _BLOCK_HTML[blocks[i]["type"]](tab, blocks[i], rich)
         if markup:
