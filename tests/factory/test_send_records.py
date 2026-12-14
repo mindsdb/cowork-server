@@ -207,20 +207,21 @@ def test_a_queued_write_after_an_exit_before_any_hook_closes_the_record(*, store
     assert (answer["delivered"], answer["record"]["state"], answer["record"]["text"]) == (None, "tab_gone", TEXT)
 
 
-def test_a_written_write_keeps_only_the_texts_digest_and_answers_a_repeat_as_it_stands(
+def test_a_written_write_keeps_the_text_beside_its_digest_and_answers_a_repeat_as_it_stands(
     *, store, library_api, writer,
 ):
+    """The text stays for the user's Retry or Ask again until the record is answered or resolved."""
     _put(client=library_api, body=_queued())
     entered = datetime.now(UTC) - timedelta(seconds=1)
     response = _put(client=library_api, body=_written(entered_at=entered))
     assert response.status_code == 200, response.text
     record = response.json()["record"]
-    assert (record["state"], record["text"], record["reason"]) == ("written", None, None)
+    assert (record["state"], record["text"], record["reason"]) == ("written", TEXT, None)
     assert datetime.fromisoformat(record["written_at"]) == entered
     assert response.json()["delivered"] is None
     stored = _record(store=store)
     assert (stored.text, stored.text_sha256, stored.text_length, stored.writer_state) == (
-        None, _sha256(text=TEXT), len(TEXT), "idle",
+        TEXT, _sha256(text=TEXT), len(TEXT), "idle",
     )
     repeat = _put(client=library_api, body=_written(entered_at=entered + timedelta(seconds=3)))
     assert (repeat.status_code, repeat.json()["record"]) == (200, record)
@@ -423,7 +424,10 @@ def test_a_prompt_whose_hook_lands_before_the_written_write_still_marks_the_reco
     assert _spans(store=store, prompt_id="p-1") == [("typed", 0, len(TEXT))]
     _put(client=library_api, body=_written(entered_at=hooked - timedelta(milliseconds=50)))
     stored = _record(store=store)
-    assert (stored.state, stored.typed_at, stored.text_sha256) == ("written", hooked, _sha256(text=TEXT))
+    # The written write keeps the mark, and the marked prompt reads the record.
+    assert (stored.state, stored.typed_at, stored.read_at, stored.text_sha256) == (
+        "read", hooked, hooked, _sha256(text=TEXT),
+    )
 
 
 def test_a_held_queued_record_marks_no_prompt(*, store, library_api):
@@ -741,7 +745,7 @@ def test_the_start_read_takes_the_guards_of_a_write_and_a_refused_read_closes_no
 def test_the_start_read_closes_a_queued_record_a_prompt_took_as_typed_as_written(*, store, library_api):
     """The prompt's hook marked the record before desktop main's written
     write, which never landed: the words went to the writer, so they never
-    come back."""
+    come back to a box, and the prompt read the record."""
     capability = _typed_writer(store=store)
     assert _put(client=library_api, body=_queued()).json()["delivered"] == "to_type"
     hooked = datetime.now(UTC)
@@ -755,13 +759,13 @@ def test_the_start_read_closes_a_queued_record_a_prompt_took_as_typed_as_written
     assert [row["record_id"] for row in body["records"]] == [OTHER_RECORD]
     assert body["returned"] == []
     stored = _record(store=store)
-    assert (stored.state, stored.text, stored.written_at, stored.typed_at, stored.writer_state) == (
-        "written", None, hooked, hooked, "idle",
+    assert (stored.state, stored.text, stored.written_at, stored.typed_at, stored.read_at, stored.writer_state) == (
+        "read", TEXT, hooked, hooked, hooked, "idle",
     )
     assert (stored.text_sha256, stored.text_length) == (_sha256(text=TEXT), len(TEXT))
-    # Desktop main's late written write repeats the record's state, so it answers as it stands.
+    # Desktop main's late written write repeats Cowork's Enter, so it answers as it stands.
     late = _put(client=library_api, body=_written(entered_at=hooked))
-    assert (late.status_code, late.json()["record"]["state"]) == (200, "written")
+    assert (late.status_code, late.json()["record"]["state"]) == (200, "read")
 
 
 def _delete(*, store, operation: str, session_id: str = WRITER) -> None:

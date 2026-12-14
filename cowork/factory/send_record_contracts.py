@@ -114,8 +114,9 @@ class SendRecordWrite(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: A ``queued`` write on a record in ``SEND_RECORD_RETRY_STATES`` is the
-    #: user's Retry or Ask again, and must carry the record's text.
+    #: A ``queued`` write with ``retry`` on a record in
+    #: ``SEND_RECORD_RETRY_STATES`` is the user's Retry or Ask again, and must
+    #: carry the record's text.
     state: SendRecordWriteState
     #: The hosted tab the text goes to. It must stay the record's session
     #: after the first write.
@@ -136,6 +137,12 @@ class SendRecordWrite(BaseModel):
     #: When desktop main pressed Cowork's Enter on the text: required with
     #: ``written``, and refused otherwise.
     entered_at: AwareDatetime | None = None
+    #: The user's Retry or Ask again, only with ``queued``. Desktop main's
+    #: release check writes ``queued`` again each second for an item still in
+    #: its queue, so without it a ``queued`` write on a record in
+    #: ``SEND_RECORD_RETRY_STATES`` answers the record as it stands, and a
+    #: record the 10-minute check flagged stays flagged.
+    retry: bool = False
 
     @field_validator("text")
     @classmethod
@@ -156,6 +163,8 @@ class SendRecordWrite(BaseModel):
             raise ValueError("a screen read comes only with a queued write")
         if self.send_now and self.state not in ("queued", "written"):
             raise ValueError("send_now comes only with a queued or written write")
+        if self.retry and self.state != "queued":
+            raise ValueError("retry comes only with a queued write")
         if (self.state == "written") != (self.entered_at is not None):
             raise ValueError("Cowork's Enter comes with a written write, and only with it")
         return self

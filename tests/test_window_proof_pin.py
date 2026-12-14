@@ -185,6 +185,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "mark the person's returned text from Chat or the coordinator's panel taken back into a box, which drops "
         "the only stored copy of the words"
     ),
+    ("/api/v1/factory/send-records/{record_id}/resolve", ("POST",)): (
+        "close the person's stalled text from Chat or the coordinator's panel, which drops the only stored copy of "
+        "the words its Retry would type again"
+    ),
     ("/api/v1/factory/queued-sends", ("GET",)): (
         "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel, "
         "and close as written each text a prompt already took as typed, which drops its words"
@@ -1045,7 +1049,8 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     # Adapting a Factory skill, keeping the person's version and resetting it add three.
     # Close, Drop and Reopen affect one item. A bulk transition and its grouped Undo affect the selection.
     # A tray send's Retry or Ask again types its notes again as the person's own input.
-    assert len(proof_routes) <= 234, (
+    # A text send's Resolve closes it and drops the words its Retry would type again.
+    assert len(proof_routes) <= 235, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

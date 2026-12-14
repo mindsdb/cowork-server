@@ -512,9 +512,10 @@ class TraySendChangedData(EventData):
 
 
 class SendRecordChangedData(EventData):
-    # A text send's record, its box, its state and its reason, written when
-    # the sidecar moves it after its typing or the user resolves it. The
-    # event's envelope names the session the text went to.
+    # A text send's record, its box, its state and its reason, written at
+    # each move of a record that exists: desktop main's writes (source
+    # ``window``), the sidecar's checks and joins, and the user's Resolve.
+    # The event's envelope names the session the text went to.
     record_id: str
     box: SendBox
     state: SendRecordState
@@ -895,8 +896,8 @@ class TraySendChanged(_Envelope):
 
 
 class SendRecordChanged(_Envelope):
-    """A text send's record moved after its typing. ``session_id`` names the
-    session the text went to."""
+    """A text send's record moved. ``session_id`` names the session the text
+    went to."""
 
     kind: Literal["send_record.changed"] = "send_record.changed"
     data: SendRecordChangedData

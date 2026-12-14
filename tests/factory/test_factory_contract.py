@@ -348,8 +348,12 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "box", "entered_at", "reason", "screen", "send_now", "session_id", "state", "text",
+        "box", "entered_at", "reason", "retry", "screen", "send_now", "session_id", "state", "text",
     ]
+    with pytest.raises(ValidationError):
+        records.SendRecordWrite.model_validate({
+            "state": "written", "session_id": "s", "box": "dock", "entered_at": "2026-12-14T03:00:00Z", "retry": True,
+        })
     assert sorted(records.SendRecordRow.model_fields) == [
         "agent_name", "answered_at", "box", "created_at", "read_at", "reason", "record_id", "resolved_at",
         "session_id", "state", "taken_at", "text", "updated_at", "written_at",

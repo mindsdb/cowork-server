@@ -7,8 +7,9 @@ tray). Desktop main alone makes a send, reports its delivery, releases a
 queued send, edits a queued send's notes and types a stalled send again
 (Retry or Ask again), so those take the launch's app secret as well as the
 window's proof. It also writes each text send's record, marks the words of
-a closed one taken back into a box, and reads every queued send and the
-words owed back at the first sidecar ready of an app run for each store.
+a closed one taken back into a box, resolves a stalled one, and reads every
+queued send and the words owed back at the first sidecar ready of an app run
+for each store. The window lists a session's text sends after their typing.
 That start read closes each record a prompt already took as typed, so it
 takes the app secret and the guards of a write too. The release, the notes
 edit, the Retry and the send-record routes rebuild the path's send or record id from
@@ -40,7 +41,9 @@ from cowork.factory.contract import (
     ERROR_CODE_HEADER,
     FACTORY_QUEUED_SENDS_PATH,
     FACTORY_SEND_RECORD_PATH,
+    FACTORY_SEND_RECORD_RESOLVE_PATH,
     FACTORY_SEND_RECORD_TAKEN_PATH,
+    FACTORY_SEND_RECORDS_PATH,
     FACTORY_TRAY_DELIVERY_PATH,
     FACTORY_TRAY_NOTE_PATH,
     FACTORY_TRAY_NOTES_PATH,
@@ -57,14 +60,17 @@ from cowork.factory.library_routes import library_owner, refuse_without_handoff,
 from cowork.factory.send_record_contracts import (
     QueuedSends,
     SendRecordAnswer,
+    SendRecordList,
     SendRecordRefusal,
     SendRecordRow,
     SendRecordWrite,
 )
 from cowork.factory.send_records import (
     SendRecordError,
+    list_send_records,
     queued_sends,
     record_key,
+    resolve_send_record,
     take_send_record,
     write_send_record,
 )
@@ -147,6 +153,7 @@ SEND_RECORD_REFUSAL_STATUS: dict[SendRecordRefusal, int] = {
     "not_found": 404,
     "send_record_closed": 409,
     "send_record_queued": 409,
+    "send_record_not_open": 409,
     "invalid_argument": 422,
     "harness_not_supported": 422,
 }
@@ -322,6 +329,23 @@ def take_text_send_record(
     """A box took back the words of a text send that closed unsent (``take_send_record``)."""
     with _send_record_errors():
         return take_send_record(db_uri=_db_uri(), owner_user_id=owner, record_id=_record_key(record_id=record_id))
+
+
+@router.post(_route(path=FACTORY_SEND_RECORD_RESOLVE_PATH), dependencies=_WINDOW)
+def resolve_text_send_record(
+    *, record_id: str, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
+) -> SendRecordRow:
+    """The user's Resolve of a stalled text send (``resolve_send_record``)."""
+    with _send_record_errors():
+        return resolve_send_record(db_uri=_db_uri(), owner_user_id=owner, record_id=_record_key(record_id=record_id))
+
+
+@router.get(_route(path=FACTORY_SEND_RECORDS_PATH))
+def read_text_send_records(*, session_id: str, owner: Owner) -> SendRecordList:
+    """The owner's text sends to ``session_id`` after their typing, with
+    their text, which Chat and the coordinator's panel show
+    (``list_send_records``)."""
+    return list_send_records(db_uri=_db_uri(), owner_user_id=owner, session_id=session_id)
 
 
 @router.get(_route(path=FACTORY_QUEUED_SENDS_PATH), dependencies=_WINDOW)

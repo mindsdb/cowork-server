@@ -1,13 +1,16 @@
-"""The tray sends' timed checks, which move a stalled send to Needs attention.
+"""The timed checks of the tray's sends and of the text sends' records, which
+move a stalled send to Needs attention.
 
-A ``typed`` send, or a ``next_step`` one whose turn ended, that no prompt
-held by its check (``TRAY_SUBMIT_CHECK_SECONDS``) moves to
+A ``typed`` tray send, or a ``next_step`` one whose turn ended, that no
+prompt held by its check (``TRAY_SUBMIT_CHECK_SECONDS``) moves to
 ``needs_attention`` with ``typed_not_sent``, and a ``queued`` one that waited
 in desktop main's queue past its check (``TRAY_QUEUED_CHECK_SECONDS``) with
-``queued_too_long``. The delivery reports and the turn-end joins set each
-send's ``check_due_at`` (``tray``, ``tray_joins``); a background worker
-settles the sends that fall due every ``TRAY_CHECK_INTERVAL_SECONDS``, and once
-at the sidecar's start.
+``queued_too_long``. A text send's record does the same from ``written`` and
+``queued`` (``send_records.settle_due_records``). The delivery reports, the
+record writes and the turn-end joins set each check (``tray``,
+``send_records``, ``tray_joins``); a background worker settles the sends and
+records that fall due every ``TRAY_CHECK_INTERVAL_SECONDS``, and once at the
+sidecar's start.
 """
 
 import asyncio
@@ -19,8 +22,9 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.models import LibraryTraySendRow
+from cowork.factory.models import FactorySendRecordRow, LibraryTraySendRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.send_records import due_records, settle_due_records
 from cowork.factory.tray_joins import attend, send_changed
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -62,21 +66,23 @@ def _settle(*, session: Session, now: datetime) -> int:
 
 
 def settle_due_sends(*, db_uri: str, now: datetime | None = None) -> int:
-    """Move each tray send whose check fell due by ``now``, the clock by
-    default, to ``needs_attention``; how many moved. A store with no due
-    send takes no writer lock."""
+    """Move each tray send and each text send's record whose check fell due
+    by ``now``, the clock by default, to ``needs_attention``; how many
+    moved. A store with no due send or record takes no writer lock."""
     now = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as session:
-        if session.exec(select(LibraryTraySendRow.send_id).where(*_due(now=now)).limit(1)).first() is None:
+        send = session.exec(select(LibraryTraySendRow.send_id).where(*_due(now=now)).limit(1)).first()
+        record = session.exec(select(FactorySendRecordRow.record_id).where(*due_records(now=now)).limit(1)).first()
+        if send is None and record is None:
             return 0
     with write_transaction(db_uri=db_uri) as session:
-        moved = _settle(session=session, now=now)
+        moved = _settle(session=session, now=now) + settle_due_records(session=session, now=now)
     if moved:
         notifier_for(db_uri=db_uri).publish()
     return moved
 
 
-async def watch_tray_checks(*, db_uri: str) -> None:
+async def watch_send_checks(*, db_uri: str) -> None:
     """Settle the due checks at once, for the ones that fell due while no
     sidecar ran, and then every ``TRAY_CHECK_INTERVAL_SECONDS``. The clock is
     read after each wait, so an OS sleep or a clock change strands no check.
@@ -87,6 +93,6 @@ async def watch_tray_checks(*, db_uri: str) -> None:
             await asyncio.to_thread(settle_due_sends, db_uri=db_uri)
         except Exception:
             logger.exception(
-                "Could not settle the tray sends' due checks", extra={"event": "factory_tray_checks_failed"},
+                "Could not settle the sends' due checks", extra={"event": "factory_send_checks_failed"},
             )
         await asyncio.sleep(TRAY_CHECK_INTERVAL_SECONDS)
