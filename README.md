@@ -8,7 +8,7 @@ This repo is the **Python backend**. The **frontend** (Electron shell + React SP
 
 The local Factory sidecar saves outside edits to Library pages and memory slots as versions. After the first snapshot, a changed memory slot opens one review card. An observed empty file counts as that first snapshot. A second edit updates the same card in the project where it opened. Removing the file counts as an edit: Revert writes the compared version back, and Keep leaves the file removed. Deleting the project withdraws its card. Keep and Revert require the desktop window’s proof for the displayed revision. Managed slots are watched read-only, and Keep writes only to Cowork’s history. [Library watcher and file limits](FACTORY.md#factory-library)
 
-Factory records which sign-in a Claude Code agent uses. A new or restored **Claude · MindsHub** launch currently returns `409 mindshub_cost_records_pending` until Factory can record the model that served each request. Code mode's saved Claude tasks use one local proxy token per terminal. The sidecar forwards the current organization turn key or the user's saved MindsHub key and revokes the terminal's access on identity changes. [Claude Code proxy](FACTORY.md#saved-claude-code-tasks-on-mindshub)
+Factory records which sign-in a Claude Code agent uses. For a **Claude · MindsHub** tab, Factory matches each reported request to the model in the proxy reply and prices it from the MindsHub catalog. A request with no matching reply stays unpriced. Code mode's saved Claude tasks use one local proxy token per terminal. The sidecar forwards the current organization turn key or the user's saved MindsHub key and revokes the terminal's access on identity changes. [Claude Code proxy](FACTORY.md#saved-claude-code-tasks-on-mindshub)
 
 When the agent list shows a Claude Code agent working without its expected hooks, Factory checks the managed settings in effect for that launch. If the organization blocks Cowork’s hooks, the agent’s permission prompts open in its terminal. Turns during the gap are marked incomplete. Requests reported through telemetry still count toward cost. A valid hook restores full watch.
 
@@ -51,6 +51,10 @@ The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_
 Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. After sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
 
 The desktop window previews a stopped agent’s latest resume note with `GET /api/v1/factory/sessions/{session_id}/resume` and confirms it with `POST /api/v1/factory/sessions/{session_id}/resume/confirm`. Confirmation binds the displayed note version and session state. The sidecar records a resumed intervention when it receives evidence of the submitted turn. Starting a new agent from a reviewed note keeps the predecessor’s attempt number and records its session ID in `continues`.
+
+## Project coordinators
+
+Each user has one coordinator per Factory project. The sidecar offers a replacement every four hours from the first session start, on compaction, or when a second Start encounters the running coordinator. The window can cancel the offer or ask the coordinator to write its resume note. Starting the successor from the reviewed note preserves the attempt and redirects mail, including unread peer mail and replies to the old coordinator. Restart resumes the stopped coordinator on its existing conversation.
 
 ## Factory work item outcomes
 

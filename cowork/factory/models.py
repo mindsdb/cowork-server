@@ -258,14 +258,26 @@ class EngineAdapterCursor(FactoryModel, table=True):
     cancel_requested: bool = False
 
 
+# Shared with the timer query so SQLite can use its partial index on each tick.
+COORDINATOR_REMINDER_CANDIDATE = sa.text(
+    "json_extract(projection, '$.flow_agent') = 'coordinator' AND "
+    "json_extract(projection, '$.state') IN ('working', 'idle', 'needs_you', 'waiting_outside', 'limit_reached', 'stopped')"
+)
+
+
 class FactorySessionRow(FactoryModel, table=True):
     """The agent's current state, reduced from stored events in stream order."""
 
     __tablename__ = "factory_session_rows"
+    __table_args__ = (
+        sa.Index("ix_factory_coordinator_reminders", "coordinator_first_started_at", sqlite_where=COORDINATOR_REMINDER_CANDIDATE),
+    )
 
     session_id: str = Field(primary_key=True, max_length=255)
     user_id: str = Field(max_length=255)
     project_id: str = Field(max_length=255)
+    # A live coordinator keeps its original four-hour clock when the user deletes its journal.
+    coordinator_first_started_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: A SessionProjection, including the reducer's inputs for the next event.
     projection: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
 
@@ -475,6 +487,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     claude_config_dir: str | None = None
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
+    #: The first permission mode a hook event reported, the mode the agent started in when the go passed no flag.
+    start_permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
     permission_pick: str | None = None
     #: Opening of the hosted Codex writer plan approved in the Inbox.
@@ -1073,6 +1087,15 @@ class FactoryMindshubRead(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_mindshub_reads_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),)
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    #: The first authenticated Claude Messages request through the local proxy pins its billing identity.
+    claude_proxy_launch_seq: int | None = None
+    claude_proxy_account: str | None = None
+    claude_proxy_org: str | None = None
+    claude_proxy_origin: str | None = None
+    #: Saved keys may bill a different organization than the sign-in. Turn keys rotate, so keep no digest for them.
+    claude_proxy_key_digest: str | None = None
+    #: Gateway session for the active payer. A records deletion reserves a fresh ID for the next call.
+    claude_usage_id: str | None = None
     #: When the next read may run; NULL while no read waits.
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     #: Grows with each mark, so a read that a later mark overtook stores nothing
@@ -1086,6 +1109,26 @@ class FactoryMindshubRead(FactoryModel, table=True):
     #: The session record's ``last_activity_at`` as the last completed read saw
     #: it; NULL before the first, and after a failed read runs out of tries.
     read_activity_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class FactoryClaudeUsagePeriod(FactoryModel, table=True):
+    """Usage for one payer within the lifetime of the retained records."""
+
+    __tablename__ = "factory_claude_usage_periods"
+    gateway_id: str = Field(primary_key=True)
+    session_id: str = Field(index=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    account: str
+    org: str
+    origin: str
+    key_digest: str | None = None
+    legacy_digest: bool = False
+    #: Both flags false marks an unmeasurable pre-upgrade lifetime that crosses a records delete.
+    needs_read: bool = True
+    covered: bool = False
+    exhausted_seq: int | None = None
+    usd_micros: int | None = None
+    unpriced_requests: int | None = None
+    truncated: bool | None = None
 
 
 class UnclaimedWork(FactoryModel, table=True):
@@ -1643,6 +1686,8 @@ class MailMessage(FactoryModel, table=True):
         sa.Index("ix_factory_mail_chain", "chain_id", "to_session"),
         sa.Index("ix_factory_mail_history_incoming", "user_id", "project_id", "to_session", "created_at", "id",
                  sqlite_where=sa.text(PEER_HISTORY_FILTER)),
+        sa.Index("ix_factory_mail_history_original", "user_id", "project_id", "original_to_session", "created_at", "id",
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER + " AND original_to_session IS NOT NULL")),
         sa.Index("ix_factory_mail_history_outgoing", "user_id", "project_id", "from_session", "created_at", "id",
                  sqlite_where=sa.text(PEER_HISTORY_FILTER)),
     )
@@ -1655,6 +1700,10 @@ class MailMessage(FactoryModel, table=True):
     from_session: str | None = Field(default=None, max_length=255)
     #: A session ID, or ``user`` for a message to the user.
     to_session: str = Field(max_length=255)
+    #: Immutable first recipient once an unread peer message follows a coordinator replacement.
+    original_to_session: str | None = Field(default=None, max_length=255)
+    #: A wake that happened before forwarding belongs to the session it actually woke.
+    prior_wake_session: str | None = Field(default=None, max_length=255)
     subject: str
     body: str
     in_reply_to: str | None = Field(default=None, max_length=64)

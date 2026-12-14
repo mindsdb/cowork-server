@@ -18,20 +18,23 @@ from cowork.factory import coordinator, start_box
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import (
-    FACTORY_COORDINATOR_PATH, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_PATH, LAUNCH_FAILED_PATH, SESSION_CLOSE_CHECK_PATH,
-    SESSION_END_PATH,
+    FACTORY_COORDINATOR_PATH, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, HOSTED_TABS_RESTORABLE_PATH,
+    LAUNCH_FAILED_PATH, SESSION_CLOSE_CHECK_PATH, HOSTED_TAB_RELAUNCH_PATH, LAUNCH_SEQ_HEADER, SESSION_END_PATH,
+    STOP_NOW_PATH,
 )
 from cowork.factory.coordinator import coordinator_name
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
-from cowork.factory.events import ReasonData, SessionEnded
+from cowork.factory.events import (
+    ReasonData, SessionEnded, SessionStarted, SessionStartedData, TurnEnded, TurnEndedData, TurnStarted, TurnStartedData,
+)
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.kind_of_work import seed_kind_of_work
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mail import read_mail, send_mail, wait_for_mail
-from cowork.factory.models import AskRow, FactoryWorkItemRow
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation, FactoryWorkItemRow
 from cowork.factory.records import ProposalSessionRecord, StartBoxSessionRecord, read_interventions, read_session_record
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import AgentProposal, propose_agent
@@ -39,7 +42,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
-from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, OWNER, WINDOW, check
+from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, HARNESS_VERSION, OWNER, WINDOW, check
 from tests.factory.test_start_box import PICK, START
 
 
@@ -60,6 +63,12 @@ def _start(project_id: str, **fields) -> dict:
 
 def _kinds(factory_home) -> list[str]:
     return [event.kind for event in events_after(db_uri=factory_home.db_uri, after=0)]
+
+
+def _launch_seq(factory_home, *, session_id: str) -> int:
+    """The seq of the session's newest launch."""
+    return [row.seq for row in events_after(db_uri=factory_home.db_uri, after=0)
+            if row.session_id == session_id and row.kind == "session.launching"][-1]
 
 
 def _end(factory_home, *, project_id: str, session_id: str) -> None:
@@ -97,7 +106,7 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
                                  headers=BEARER)
         assert empty.json() == {
             "project_id": factory_work_item_project, "name": "coord-alpha", "coordinator": None, "replies": [],
-            "started": [],
+            "started": [], "lifecycle": None,
         }
         posted, replay = await asyncio.gather(*[
             client.post(FACTORY_COORDINATOR_PATH, headers=START, json=body) for _ in range(2)
@@ -128,6 +137,9 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
                                   headers=BEARER)).json()
         assert panel["coordinator"]["session_id"] == session_id
         assert (panel["coordinator"]["name"], panel["coordinator"]["state"]) == ("coord-alpha", "starting")
+        assert (panel["coordinator"]["launch_seq"], panel["coordinator"]["harness"]) == (
+            _launch_seq(factory_home, session_id=session_id), "claude_code",
+        )
         assert panel["coordinator"]["launched_at"]
         assert panel["replies"] == []
         # The coordinator's own start is no proposal of a coordinator.
@@ -148,7 +160,12 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
         before = _kinds(factory_home)
         second = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
         assert (second.status_code, second.json()) == (409, {"reason": "coordinator_running"})
-        assert _kinds(factory_home) == before
+        assert _kinds(factory_home) == [*before, "ask.opened", "ask.opened", "ask.withdrawn"]
+        stale_card = (await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": factory_work_item_project},
+                                       headers=BEARER)).json()["lifecycle"]
+        assert (stale_card["kind"], stale_card["stage"], stale_card["session_id"]) == (
+            "coordinator_replace", "offer", session_id,
+        )
 
         _end(factory_home, project_id=factory_work_item_project, session_id=session_id)
         assert (await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": factory_work_item_project},
@@ -161,7 +178,8 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
     assert factory_home.rows(sql="SELECT count(*) FROM factory_work_items") == [(0,)]
 
 
-async def test_repeated_metering_holds_leave_no_open_coordinator_ask(api, factory_home, factory_work_item_project):
+@pytest.mark.parametrize("payer", ["mindshub", "own_login"])
+async def test_start_replaces_a_legacy_metering_held_coordinator_ask(api, factory_home, factory_work_item_project, payer):
     async with api as client:
         request = _start(factory_work_item_project, pick={**PICK, "launch_mode": "mindshub"})
         legacy = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=request)
@@ -169,18 +187,18 @@ async def test_repeated_metering_holds_leave_no_open_coordinator_ask(api, factor
         # Seed the open ask an older sidecar retained on its first metering refusal.
         with write_transaction(db_uri=factory_home.db_uri) as db:
             reopen_launch_ask(session=db, row=db.get(AskRow, old_id), reason="mindshub_cost_records_pending")
-        for payer in ("mindshub", "mindshub", "own_login"):
-            request = _start(factory_work_item_project, pick={**PICK, "launch_mode": payer})
-            start = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=request)
-            assert start.status_code == 201, start.text
-            ask_id = start.json()["proposal_ask_id"]
-            go = await check(client, session_id=str(uuid4()), ask_id=ask_id)
-            if payer == "mindshub":
-                assert (go.status_code, go.json(), _row(ask_id).state) == (
-                    409, {"detail": "mindshub_cost_records_pending"}, "withdrawn",
-                )
-            else:
-                assert (go.status_code, go.json()["launch_mode"]) == (200, "own_login")
+        start = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(
+            factory_work_item_project, pick={**PICK, "launch_mode": payer},
+        ))
+        assert start.status_code == 201, start.text
+        ask_id = start.json()["proposal_ask_id"]
+        assert ask_id != old_id
+        go = await check(client, session_id=str(uuid4()), ask_id=ask_id)
+        assert go.status_code == 200, go.text
+        assert (go.json()["launch_mode"], go.json()["flow_agent"]) == (payer, "coordinator")
+        params = {"project_id": factory_work_item_project}
+        panel = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()
+        assert panel["coordinator"]["launch_mode"] == payer
     assert _row(old_id).state == "withdrawn"
     assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
 
@@ -227,9 +245,13 @@ async def test_a_second_go_recorded_before_the_first_launch_is_refused(api, fact
             (await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))).json()
             for _ in range(2)
         ]
-        assert (await check(client, session_id=str(uuid4()), ask_id=first["proposal_ask_id"])).status_code == 200
+        incumbent = str(uuid4())
+        assert (await check(client, session_id=incumbent, ask_id=first["proposal_ask_id"])).status_code == 200
         refused = await check(client, session_id=str(uuid4()), ask_id=second["proposal_ask_id"])
         assert (refused.status_code, refused.json()["detail"]) == (409, "coordinator_running")
+        panel = await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": factory_work_item_project}, headers=BEARER)
+        card = panel.json()["lifecycle"]
+        assert (card["kind"], card["session_id"], card["stage"]) == ("coordinator_replace", incumbent, "offer")
     assert _kinds(factory_home).count("session.launching") == 1
 
 
@@ -418,6 +440,180 @@ async def test_end_agent_ends_the_coordinator_on_no_work_item(api, factory_home,
     # The Agents list's cost reads the coordinator's run rollup as it reads any agent's.
     (cost,) = state.session_costs
     assert (cost.session_id, cost.usd_priced, cost.unpriced_requests, cost.working_seconds) == (session_id, 0, 0, 0)
+
+
+async def _stopped_coordinator(client, factory_home, project_id: str, *, payer: str = "own_login") -> str:
+    """A coordinator that started, ran a turn and took the user's Stop, its process still registered."""
+    session_id = str(uuid4())
+    posted = await client.post(FACTORY_COORDINATOR_PATH, headers=START,
+                               json=_start(project_id, pick={**PICK, "launch_mode": payer}))
+    launch = await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])
+    assert launch.status_code == 200, launch.text
+    spawned = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=DESKTOP, json=_spawned(session_id))
+    assert spawned.status_code == 204
+    scope = dict(user_id=OWNER, project_id=project_id, session_id=session_id, harness="claude_code", source="hook")
+    for event in (TurnStarted(**scope, data=TurnStartedData(turn_index=1, opened_by="user")),
+                  TurnEnded(**scope, data=TurnEndedData(turn_index=1, reason="stop"))):
+        append_event(db_uri=factory_home.db_uri, event=event)
+    stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id})
+    assert stopped.status_code == 200, stopped.text
+    return session_id
+
+
+async def _exited(client, *, session_id: str, seq: int, quitting: bool, exit_code: int | None) -> None:
+    posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=session_id),
+                               headers={**DESKTOP, LAUNCH_SEQ_HEADER: str(seq)},
+                               json={"quitting": quitting, "exit_code": exit_code, "pid": 4242})
+    assert posted.status_code == 204, posted.text
+
+
+async def _resumed(client, *, session_id: str, seq: int) -> httpx.Response:
+    return await client.post(
+        HOSTED_TAB_RELAUNCH_PATH.format(session_id=session_id), headers={**DESKTOP, LAUNCH_SEQ_HEADER: str(seq)},
+        json={"intent": "resume", "harness_version": HARNESS_VERSION, "telemetry": "cowork"},
+    )
+
+
+@pytest.mark.parametrize("payer", ["own_login", "mindshub"])
+async def test_a_resume_brings_a_stopped_coordinator_back_out_of_stopped_and_a_quit_then_restores_it(
+    api, factory_home, factory_work_item_project, payer,
+):
+    """Stop keeps the coordinator's launch open, so the panel still reads it, Stopped, with the seq and harness
+    that a relaunch with intent ``resume`` takes to bring it back on its own conversation. The Resume is the
+    user's go, so the coordinator leaves Stopped and waits at its prompt, and a quit then leaves it for the next
+    start's restore."""
+    params = {"project_id": factory_work_item_project}
+    async with api as client:
+        session_id = await _stopped_coordinator(client, factory_home, factory_work_item_project, payer=payer)
+
+        coordinator = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()["coordinator"]
+        assert {key: value for key, value in coordinator.items() if key != "launched_at"} == {
+            "session_id": session_id, "name": "coord-alpha", "state": "stopped",
+            "launch_seq": _launch_seq(factory_home, session_id=session_id), "harness": "claude_code",
+            "launch_mode": payer,
+        }
+        resumed = await _resumed(client, session_id=session_id, seq=coordinator["launch_seq"])
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["launch_mode"] == payer
+        again = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()["coordinator"]
+        assert resumed.json()["launch_seq"] == again["launch_seq"] > coordinator["launch_seq"]
+        assert (again["session_id"], again["state"], again["harness"]) == (session_id, "starting", "claude_code")
+
+        seq = again["launch_seq"]
+        respawned = await client.put(HOSTED_TAB_PATH.format(session_id=session_id),
+                                     headers={**DESKTOP, LAUNCH_SEQ_HEADER: str(seq)}, json=_spawned(session_id))
+        assert respawned.status_code == 204, respawned.text
+        append_event(db_uri=factory_home.db_uri, event=SessionStarted(
+            user_id=OWNER, project_id=factory_work_item_project, session_id=session_id, harness="claude_code",
+            source="hook", harness_session_id=session_id, data=SessionStartedData(cwd="/work/wt"),
+        ))
+        back = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()["coordinator"]
+        assert (back["state"], back["launch_seq"]) == ("idle", seq)
+
+        await _exited(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
+        listed = await client.get(HOSTED_TABS_RESTORABLE_PATH, headers=DESKTOP)
+    assert listed.status_code == 200, listed.text
+    assert [(tab["session_id"], tab["launch_seq"], tab["state"]) for tab in listed.json()["tabs"]] == [
+        (session_id, seq, "idle"),
+    ]
+
+
+async def test_coordinator_payer_changes_only_when_the_target_process_registers(
+    api, factory_home, factory_work_item_project,
+):
+    project_id = factory_work_item_project
+    async with api as client:
+        async def coordinator():
+            panel = await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": project_id}, headers=BEARER)
+            return panel.json()["coordinator"]
+
+        session_id = await _stopped_coordinator(client, factory_home, project_id, payer="mindshub")
+        seq = (await coordinator())["launch_seq"]
+        switched = await client.post(
+            HOSTED_TAB_RELAUNCH_PATH.format(session_id=session_id),
+            headers={**DESKTOP, **WINDOW, LAUNCH_SEQ_HEADER: str(seq)},
+            json={"intent": "resume", "harness_version": HARNESS_VERSION, "telemetry": "cowork", "launch_mode": "own_login"},
+        )
+        assert switched.status_code == 200, switched.text
+        next_seq = switched.json()["launch_seq"]
+        assert switched.json()["launch_mode"] == "own_login" and next_seq > seq
+        pending = await coordinator()
+        assert (pending["session_id"], pending["launch_seq"], pending["launch_mode"]) == (session_id, next_seq, "mindshub")
+        assert (await _resumed(client, session_id=session_id, seq=seq)).status_code == 412
+        spawned = await client.put(HOSTED_TAB_PATH.format(session_id=session_id),
+                                   headers={**DESKTOP, LAUNCH_SEQ_HEADER: str(next_seq)}, json=_spawned(session_id))
+        assert spawned.status_code == 204, spawned.text
+        assert (await coordinator())["launch_mode"] == "own_login"
+
+
+async def test_a_coordinator_launched_before_payer_tracking_defaults_to_personal(api, factory_home, factory_work_item_project):
+    async with api as client:
+        start = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
+        launch = await check(client, session_id=str(uuid4()), ask_id=start.json()["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            old = db.get(FactoryEventRow, launch.json()["launch_seq"])
+            old.data = {key: value for key, value in old.data.items() if key != "launch_mode"}
+        panel = await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": factory_work_item_project}, headers=BEARER)
+        assert panel.json()["coordinator"]["launch_mode"] == "own_login"
+
+
+@pytest.mark.parametrize("payer", ["own_login", "mindshub"])
+async def test_a_coordinator_whose_process_failed_while_cowork_ran_is_still_the_projects_one(
+    api, factory_home, factory_work_item_project, payer,
+):
+    """A Stopped coordinator whose process exits with an error while Cowork runs closes its launch, but its row
+    still offers Resume, so the read answers it, Failed, with the launch a resume names, and the start route
+    refuses a second coordinator beside it."""
+    params = {"project_id": factory_work_item_project}
+    async with api as client:
+        session_id = await _stopped_coordinator(client, factory_home, factory_work_item_project, payer=payer)
+        seq = _launch_seq(factory_home, session_id=session_id)
+        await _exited(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+
+        coordinator = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()["coordinator"]
+        assert (coordinator["session_id"], coordinator["state"], coordinator["launch_seq"]) == (session_id, "failed", seq)
+        assert coordinator["launch_mode"] == payer
+        second = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
+        assert (second.status_code, second.json()) == (409, {"reason": "coordinator_running"})
+        resumed = await _resumed(client, session_id=session_id, seq=seq)
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["launch_mode"] == payer
+
+
+async def test_a_coordinator_that_exited_cleanly_leaves_the_project_without_one(
+    api, factory_home, factory_work_item_project,
+):
+    """A clean exit is the coordinator's end and offers no Resume, so the read answers no coordinator, and the
+    start route starts a new one."""
+    params = {"project_id": factory_work_item_project}
+    async with api as client:
+        session_id = await _stopped_coordinator(client, factory_home, factory_work_item_project)
+        await _exited(client, session_id=session_id, seq=_launch_seq(factory_home, session_id=session_id),
+                      quitting=False, exit_code=0)
+        read = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()
+        second = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
+    assert read["coordinator"] is None
+    assert second.status_code == 201, second.text
+
+
+async def test_a_failed_coordinator_whose_launch_was_cancelled_is_not_the_projects_one(
+    api, factory_home, factory_work_item_project,
+):
+    """A cancelled launch is never relaunched, so a failed coordinator whose launch was cancelled has no Resume
+    to offer: the read answers no coordinator, as ``coordinator_lifecycle.current_launch`` skips that launch too,
+    and the start route starts a new one."""
+    params = {"project_id": factory_work_item_project}
+    async with api as client:
+        session_id = await _stopped_coordinator(client, factory_home, factory_work_item_project)
+        await _exited(client, session_id=session_id, seq=_launch_seq(factory_home, session_id=session_id),
+                      quitting=False, exit_code=1)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(FactoryLaunchCancellation(session_id=session_id, ask_id="cancelled-go"))
+        read = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()
+        second = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
+    assert read["coordinator"] is None
+    assert second.status_code == 201, second.text
 
 
 async def test_start_on_a_first_agent_proposal_launches_it_as_proposed(api, factory_home, factory_work_item_project):

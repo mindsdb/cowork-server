@@ -80,7 +80,6 @@ from cowork.factory.contract import (
     RestorableTab,
     RestorableTabs,
     SessionIdText,
-    waiting_for_served_model_records,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -105,6 +104,7 @@ from cowork.factory.records import (
 from cowork.factory.session_launches import (
     LaunchSequenceError,
     ended_by_user_in_transaction,
+    hosted_launch_mode,
     last_launch_state_in_transaction,
     launch_for_sequence,
     launch_name_held_in_transaction,
@@ -466,13 +466,11 @@ def _relaunch_in_transaction(
     started = newest.data
     # Only a registered process completed the switch. A failed transcript import
     # leaves that conversation in its previous configuration and on its original payer.
-    launch_mode = None if codex else (tab.launch_mode or started.launch_mode or "own_login")
+    launch_mode = hosted_launch_mode(launch=launch, tab=tab)
     if request.launch_mode is not None:
         if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
-    if waiting_for_served_model_records(mode=launch_mode):
-        raise RelaunchRefused(status_code=409, detail="mindshub_cost_records_pending")
     # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
     # keeps a Codex tab's flags.
     go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first() if codex else None
@@ -523,6 +521,7 @@ def _relaunch_in_transaction(
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
+            replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
     launched = append_in_transaction(session=session, event=event)
