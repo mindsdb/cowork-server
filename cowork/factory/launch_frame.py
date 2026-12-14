@@ -146,13 +146,14 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
 def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness, served: frozenset[str]) -> str:
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
-    if item.work_kind is None:
-        # Only Start work runs on a work item with no kind, and its sign-off carries the kind it picks.
+    if item.work_kind is None and flow_agent == "start_work":
+        # Start work on a work item with no kind picks the kind with its sign-off, and that kind names the next
+        # agent. A hand-off to any other agent needs a kind (``handoffs._start_line_head``).
         return (f"To hand off: {card}read the work item again with `work_item_get`. If it has a kind of work now, "
-                "submit the sign-off summary. If it still has none, pick one kind other than pr_review and send it "
-                "as work_kind with the sign-off summary. End your turn. On Sign off, Cowork offers the kind's next "
-                f"agent. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent "
-                "yourself.")
+                "submit the sign-off summary. If it still has none, pick one kind other than pr_review or pr_fix and "
+                "send it as work_kind with the sign-off summary. End your turn. On Sign off, Cowork offers the kind's "
+                f"next agent. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next "
+                "agent yourself.")
     following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
     target = f"next set to \"{following}\"" if following else "next set to null"
     successor = sign_off_successor(item=item, flow_agent=flow_agent, harness=harness)

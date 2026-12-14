@@ -1,0 +1,333 @@
+"""Both ways for the gates a work item's kind of work decides: the hand-off, the go check and the kind PATCH, cell
+by cell through the routes desktop calls and the MCP tool an agent calls (both_ways_kind_gates.py). The base column
+comes from the fixture below, which the same module captured in an export of 73dd01a8174d, the merge base of the
+change that lets a work item start with no kind.
+
+Each gate's head column runs live and is diffed with the base. The cells that change must be exactly ``EXPECTED``,
+each with its reason, and no cell may newly refuse a work item that holds a kind in a state the base's routes reach.
+Every other cell, every flow of a work item with a kind from its Start among them, behaves as at the base.
+
+To capture the base again, export 73dd01a8174d with `git archive`, copy both_ways_kind_gates.py into its
+tests/factory, and run that file there as a test file with KIND_GATES_BOTH_WAYS_CAPTURE naming this fixture's path
+and KIND_GATES_BOTH_WAYS_COMMIT the full commit. The capture prints and checks that it imported the export's own
+cowork package.
+"""
+
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+import pytest
+from pydantic import BaseModel, ConfigDict
+
+from cowork.factory.work_item_contracts import PR_FIX, WorkKind
+from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api are the run's fixtures
+    CELLS,
+    GATES,
+    GO_CHANGES,
+    KINDS,
+    PICKABLE,
+    REACHED,
+    STEP_DONE_SHAPES,
+    WORK_ITEM_AGENTS,
+    Bench,
+    KindGatesColumn,
+    api,
+    caller,
+    cell_id,
+    changes,
+    holds_a_kind,
+    other_kind,
+    reach,
+    run_gate,
+)
+
+BASE_COMMIT = "73dd01a8174d0f428babcd51ee730dac275b5c55"
+FIXTURE = Path(__file__).parent / "fixtures" / "kind_gates_73dd01a81.json"
+BASE = KindGatesColumn.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
+#: The base's outcome for each cell, by the cell's id.
+BASE_OUTCOMES = BASE.by_cell()
+
+#: The agents with a sign-off step, and the agents whose hand-off cells also run on Codex · MindsHub.
+SIGNS_OFF = ("start_work", "build", "review", "debug", "pr_review")
+ON_ENGINE = ("start_work", "build", "debug")
+KINDED = tuple((kind, agent) for kind, agent in REACHED if kind is not None)
+KINDED_SIGNS_OFF = tuple((kind, agent) for kind, agent in KINDED if agent in SIGNS_OFF)
+NO_KIND = ((None, "start_work"),)
+OTHER = other_kind
+
+
+class ExpectedChange(BaseModel):
+    """Cells whose outcome differs from the base's, for one reason."""
+
+    model_config = ConfigDict(frozen=True)
+
+    reason: str
+    cells: list[str]
+
+
+def _hand_off(scenario: str, pairs: Iterable[tuple[WorkKind | None, str]],
+              values: Callable[[WorkKind | None], str | None] = lambda kind: None) -> list[str]:
+    """The hand-off cells of ``scenario`` for ``pairs`` of kind and agent, on every harness each runs on: a
+    ``step_done`` of an agent in ``ON_ENGINE`` that the routes reach runs on Codex · MindsHub too."""
+    engine = scenario in STEP_DONE_SHAPES
+    return [
+        f"hand_off:{scenario}:{harness}:{agent}:{kind or 'none'}:{values(kind) or '-'}"
+        for kind, agent in pairs
+        for harness in (("claude_code", "codex_engine") if engine and agent in ON_ENGINE and (kind, agent) in REACHED
+                        else ("claude_code",))
+    ]
+
+
+def _patch(state: str, kinds: Iterable[WorkKind | None], values: Callable[[WorkKind | None], Iterable[str]]) -> list[str]:
+    return [f"kind_patch:{state}:claude_code:-:{kind or 'none'}:{value}" for kind in kinds for value in values(kind)]
+
+
+def _go(scenario: str, pairs: Iterable[tuple[WorkKind | None, str | None]], harness: str = "claude_code") -> list[str]:
+    return [f"go:{scenario}:{harness}:-:{kind or 'none'}:{value or '-'}" for kind, value in pairs]
+
+
+GROUPS: list[ExpectedChange] = [
+    # The hand-off on a work item with a kind, which the routes reach at both commits.
+    ExpectedChange(
+        reason="New allow: the head takes work_kind on a sign-off and ignores it on a work item with a kind, PR "
+               "review and Fix my PR too, also once the work item is closed and reopened; the base refused it as an "
+               "unknown field.",
+        cells=[*_hand_off("sign_off_kind", KINDED_SIGNS_OFF, OTHER),
+               *_hand_off("sign_off_same_kind",
+                          [pair for pair in KINDED_SIGNS_OFF if pair[0] not in ("pr_review", PR_FIX)],
+                          lambda kind: kind),
+               *_hand_off("sign_off_pr_review", KINDED_SIGNS_OFF, lambda kind: "pr_review"),
+               *_hand_off("sign_off_pr_fix", KINDED_SIGNS_OFF, lambda kind: PR_FIX),
+               *_hand_off("reopened_sign_off_kind", KINDED_SIGNS_OFF, OTHER)],
+    ),
+    ExpectedChange(
+        reason="Hint only: both refuse work_kind on a hand-off, for every agent and kind or none; the head adds 'Send "
+               "work_kind only with your sign-off.' No agent's pick on a hand-off sets the kind (N1).",
+        cells=_hand_off("next_kind", [(kind, agent) for kind in (None, *KINDS) for agent in WORK_ITEM_AGENTS], OTHER),
+    ),
+    ExpectedChange(
+        reason="Hint only: both refuse work_kind on a progress step; the head adds 'Send work_kind only with your "
+               "sign-off.'",
+        cells=_hand_off("progress_kind", REACHED, OTHER),
+    ),
+    ExpectedChange(
+        reason="Hint only: both refuse a sign-off that also sends next; the base refused work_kind as an unknown field "
+               "with no hint, and the head says to omit next, and on a work item with no kind to pick one (N1).",
+        cells=_hand_off("sign_off_next_kind", [pair for pair in REACHED if pair[1] in SIGNS_OFF], OTHER),
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the head refuses a sign-off once the work item is closed (not_open) before it reads "
+               "work_kind, which the base refused first as an unknown field.",
+        cells=[cell for kind, agent in REACHED for pick in (PICKABLE if kind is None else (OTHER(kind),))
+               for cell in _hand_off("closed_sign_off_kind", [(kind, agent)], lambda _, pick=pick: pick)],
+    ),
+    # Start work on a work item with no kind, which only the head's routes reach.
+    ExpectedChange(
+        reason="Caught earlier: the base opened a sign-off with no kind that the person could not sign off "
+               "(not_open); the head refuses the sign-off at once and says to pick a kind, also after a reopen.",
+        cells=[*_hand_off("sign_off", NO_KIND), *_hand_off("reopened_sign_off", NO_KIND)],
+    ),
+    ExpectedChange(
+        reason="New allow: Start work's pick sets the kind, and the person's sign-off opens that kind's next agent, "
+               "also after a reopen.",
+        cells=[cell for kind in PICKABLE for scenario in ("sign_off_kind", "reopened_sign_off_kind")
+               for cell in _hand_off(scenario, NO_KIND, lambda _, kind=kind: kind)],
+    ),
+    ExpectedChange(
+        reason="Hint only: both refuse PR review or Fix my PR as Start work's pick; the head names the eleven kinds "
+               "it may pick.",
+        cells=[*_hand_off("sign_off_pr_review", NO_KIND, lambda kind: "pr_review"),
+               *_hand_off("sign_off_pr_fix", NO_KIND, lambda kind: PR_FIX)],
+    ),
+    ExpectedChange(
+        reason="Hint only (N1 fixed): the base's hint says to omit next; the head's says to omit next and to pick a "
+               "kind.",
+        cells=_hand_off("sign_off_next", NO_KIND),
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the base wanted a signed-off draft first (sign_off_required); the head wants a kind "
+               "first, also after a reopen.",
+        cells=[*_hand_off("next", NO_KIND), *_hand_off("reopened_next", NO_KIND)],
+    ),
+    ExpectedChange(
+        reason="New allow: Start work fills the window's sign-off with its pick, and the person's sign-off opens the "
+               "next agent.",
+        cells=_hand_off("window_sign_off", NO_KIND, lambda kind: "small_fix"),
+    ),
+    ExpectedChange(
+        reason="New allow: an ended Start work on a work item with no kind runs again.",
+        cells=_hand_off("ended_rerun", NO_KIND),
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the base refused any answer on a work item with no kind (not_open, 409); the head "
+               "refuses only Start of a next agent, which needs the kind (invalid answer, 422).",
+        cells=_hand_off("ended_start", NO_KIND),
+    ),
+    # Agents past Start work on a work item with no kind: no route reaches them at either commit.
+    ExpectedChange(
+        reason="Caught earlier, where no route reaches: the base let Build or Review sign off with no kind and "
+               "refused the person's sign-off (not_open); the head refuses the agent's sign-off.",
+        cells=_hand_off("sign_off", [(None, "build"), (None, "review")]),
+    ),
+    ExpectedChange(
+        reason="Hint only, where no route reaches: with no kind the head's flow is Start work alone, so Build or "
+               "Review gets no omit-next hint.",
+        cells=_hand_off("sign_off_next", [(None, "build"), (None, "review")]),
+    ),
+    ExpectedChange(
+        reason="Hint only, where no route reaches: both refuse the hand-off, and the head names the missing kind.",
+        cells=_hand_off("next", [(None, "build"), (None, "debug"), (None, "answer"), (None, "pr_review")]),
+    ),
+    ExpectedChange(
+        reason="New refusal, where no route reaches: the base ran a work item with no kind as a feature, so Review's "
+               "final hand-off passed; the head wants a kind first.",
+        cells=_hand_off("next", [(None, "review")]),
+    ),
+    ExpectedChange(
+        reason="New refusal, where no route reaches: with no kind the head's flow is Start work alone, so Build's and "
+               "Review's steps are not theirs.",
+        cells=_hand_off("progress", [(None, "build"), (None, "review")]),
+    ),
+    # The kind PATCH.
+    ExpectedChange(
+        reason="New allow: the base refused a Start request with no kind; at the head the draft exists and takes the "
+               "PATCH, also once dropped, which Reopen returns to a Draft, and once dropped and reopened.",
+        cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
+               for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title"))],
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the base refused the Start request with no kind; the head refuses the null kind, as "
+               "on every draft (request_invalid).",
+        cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
+               for cell in _patch(state, [None], lambda kind: ("null",))],
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the base refused the Start request with no kind; the head refuses the Change to Fix my "
+               "PR, which only its own Start makes (work_kind_fixed), on the draft, dropped or reopened.",
+        cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
+               for cell in _patch(state, [None], lambda kind: (PR_FIX,))],
+    ),
+    ExpectedChange(
+        reason="State: the user's Change on a started work item is fixed at once, also after a reopen.",
+        cells=[*_patch("start_work_no_kind", [None], lambda kind: ("general",)),
+               *_patch("pick_signed_off", PICKABLE, lambda kind: (OTHER(kind),)),
+               *_patch("reopened_pick", PICKABLE, lambda kind: (OTHER(kind),))],
+    ),
+    ExpectedChange(
+        reason="New catch: a started work item can't become PR review, whose flow has no Start work.",
+        cells=_patch("start_work_no_kind", [None], lambda kind: ("pr_review",)),
+    ),
+    ExpectedChange(
+        reason="New refusal on a pick only the head stores: a started work item can't become PR review.",
+        cells=[cell for state in ("pick_signed_off", "pick_next_waiting", "reopened_pick")
+               for cell in _patch(state, PICKABLE, lambda kind: ("pr_review",))],
+    ),
+    ExpectedChange(
+        reason="State: the Change reopens the waiting card for the new kind's next agent and fixes the kind; the base "
+               "kept the card on the old kind.",
+        cells=_patch("pick_next_waiting", PICKABLE, lambda kind: (OTHER(kind),)),
+    ),
+    ExpectedChange(
+        reason="New refusal on a pick only the head stores: the head fixes the pick when the agent after Start work "
+               "starts, so a later Change is refused; the base's launch left it open.",
+        cells=[*_patch("pick_next_started", PICKABLE, lambda kind: (OTHER(kind), "pr_review")),
+               *_patch("pick_answer_started", ["general"], lambda kind: (OTHER(kind), "pr_review"))],
+    ),
+    ExpectedChange(
+        reason="State: the head fixed the pick when the agent after Start work started; a PATCH that changes no kind, "
+               "or a Change to Fix my PR that both refuse, keeps it fixed.",
+        cells=[*_patch("pick_next_started", PICKABLE, lambda kind: (kind, PR_FIX, "null", "title")),
+               *_patch("pick_answer_started", ["general"], lambda kind: (kind, PR_FIX, "null", "title"))],
+    ),
+    ExpectedChange(
+        reason="New refusal on a state only the head reaches: the head refuses a kind change on a closed started "
+               "work item whose kind isn't fixed (work_kind_fixed); only a dropped Draft takes one, as a Draft does.",
+        cells=[*_patch("closed_pick", PICKABLE, lambda kind: (OTHER(kind), "pr_review")),
+               *_patch("closed_no_kind", [None], lambda kind: (OTHER(kind), "pr_review"))],
+    ),
+    # The go check.
+    ExpectedChange(
+        reason="New allow: a Start with no kind starts Start work, on each harness.",
+        cells=[cell for harness in ("claude_code", "codex_tab", "codex_engine")
+               for cell in _go("first_start", [(None, None)], harness)],
+    ),
+    ExpectedChange(
+        reason="New allow: the whole flow with no kind: Start work picks the kind at its sign-off, after a send back "
+               "or a run again too, and the kind's next agent's card opens.",
+        cells=[*_go("flow", [(None, "general"), (None, "small_fix")]), *_go("flow_send_back", [(None, "small_fix")]),
+               *_go("flow_rerun", [(None, "small_fix")])],
+    ),
+    ExpectedChange(
+        reason="New allow: a Start with no kind starts after the draft is dropped and reopened, and Start work's run "
+               "again starts after the work item is closed and reopened.",
+        cells=[*_go("reopened_first_start", [(None, None)]), *_go("rerun_reopened", [(None, None)])],
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the base refused the Start request with no kind; the head refuses the go once the work "
+               "item is dropped or closed (go_work_item_closed).",
+        cells=[*_go("dropped_first_start", [(None, None)]), *_go("rerun_closed", [(None, None)])],
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the base refused the Start request with no kind; at the head the Change reopens the "
+               "first start on the new kind, so the old go is gone (go_not_found), as for a draft with a kind, also "
+               "after a Drop and a Reopen.",
+        cells=[*_go("draft_change", [(None, "small_fix"), (None, "pr_review")]),
+               *_go("reopened_draft_change", [(None, "small_fix"), (None, "pr_review")])],
+    ),
+    ExpectedChange(
+        reason="Refusal moved: the base refused the Start request with no kind; at the head the dropped draft takes "
+               "the Change as a Draft does, and after the Reopen the go refuses go_changed and reopens the first "
+               "start on the new kind, as the base does for a draft with a kind.",
+        cells=_go("dropped_draft_change", [(None, "small_fix"), (None, "pr_review")]),
+    ),
+    ExpectedChange(
+        reason="Reopen: the Change reopens the waiting card for the new kind's agent and fixes the kind; the base kept "
+               "the card on the old kind, whose go refused go_changed or which still waits.",
+        cells=_go("sign_off_change", [pair for pair in GO_CHANGES["sign_off_change"] if pair[1] != PR_FIX]),
+    ),
+    ExpectedChange(
+        reason="S1 fixed: the Change reopens the waiting Run again or Send back card on the new kind, a Send back with "
+               "the person's note, so its go starts; the base kept the card on the old kind, and its go refused "
+               "go_changed.",
+        cells=[*_go("rerun_change", GO_CHANGES["rerun_change"]), *_go("send_back_change", GO_CHANGES["send_back_change"])],
+    ),
+    ExpectedChange(
+        reason="S1 fixed: the base refused Run again with no kind (not_open); the head runs it again, the Change "
+               "reopens the rerun card on the new kind, and its go starts.",
+        cells=_go("rerun_no_kind_change", GO_CHANGES["rerun_no_kind_change"]),
+    ),
+]
+#: Each cell whose outcome differs from the base's, with the reason.
+EXPECTED: dict[str, str] = {cell: group.reason for group in GROUPS for cell in group.cells}
+
+
+def test_the_expected_table_names_each_cell_once():
+    listed = [cell for group in GROUPS for cell in group.cells]
+    assert len(listed) == len(set(listed))
+    assert set(listed) <= {cell_id(cell) for cell in CELLS}
+
+
+def test_the_fixture_holds_every_cell_at_the_base():
+    assert BASE.commit == BASE_COMMIT
+    ids = [cell_id(cell) for cell in CELLS]
+    assert (len(BASE_OUTCOMES), set(BASE_OUTCOMES)) == (len(ids), set(ids))
+
+
+def test_the_fixture_is_as_the_capture_wrote_it():
+    assert BASE.dump() == FIXTURE.read_text(encoding="utf-8")
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("gate", GATES)
+async def test_the_head_changes_only_the_expected_cells(
+    caller, api, factory_work_item_project, factory_home, gate,  # noqa: F811 - the fixtures imported above
+):
+    async with api as web:
+        bench = Bench(caller=caller, project=factory_work_item_project, web=web, db_uri=factory_home.db_uri)
+        found = changes(BASE_OUTCOMES, await run_gate(bench, gate))
+    changed = {cell_id(change.cell) for change in found}
+    expected = {cell for cell in EXPECTED if cell.startswith(f"{gate}:")}
+    assert (sorted(changed - expected), sorted(expected - changed)) == ([], [])
+    # The bar: no new refusal on a work item that holds a kind, where the base's routes reach the cell.
+    assert [cell_id(change.cell) for change in found if change.change == "new_refusal" and holds_a_kind(change.cell)
+            and reach(change.cell) == "both"] == []

@@ -33,6 +33,7 @@ from cowork.coding.guidance_items import is_factory_guidance
 from cowork.common.paths import (
     O_NOFOLLOW,
     O_NONBLOCK,
+    PinnedDir,
     dir_atomic_write,
     dir_open,
     dir_rename,
@@ -156,7 +157,7 @@ SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 23
+BUILTIN_SKILLS_VERSION = 26
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -178,10 +179,14 @@ BUILTIN_SKILL_SLUGS = frozenset(
 BUILTIN_SKILLS_MARKER = ".builtins_seeded"
 
 #: Every version of each packaged builtin we have shipped, as fingerprints, and
-#: the BUILTIN_SKILLS_VERSION each one first shipped in. Regenerated from git
-#: history by ``scripts/builtin_skills_shipped.py``; a test fails when a packaged
-#: skill's current content is missing from it.
+#: the BUILTIN_SKILLS_VERSION each one first shipped in. For a Factory
+#: built-in it also lists each version's ``shipped_skill_fingerprint`` under
+#: ``SHIPPED_SKILLS_KEY``. Regenerated from git history by
+#: ``scripts/builtin_skills_shipped.py``; a test fails when a packaged skill's
+#: current content is missing from it.
 BUILTIN_SKILLS_SHIPPED = BUILTIN_SKILLS_DIR / "shipped.json"
+#: The manifest's list of a Factory built-in's ``shipped_skill_fingerprint``s.
+SHIPPED_SKILLS_KEY = "shipped_skills"
 
 #: Written into a skill's folder at run time (anton's usage counters), so it is
 #: left out of a fingerprint and carried over when a builtin is updated.
@@ -220,6 +225,55 @@ def _is_skill_write_temp(name: str) -> bool:
     return name.startswith(f".{SKILL_FILE}.") and name.endswith((".tmp", ".restore"))
 
 
+#: The metadata keys the store's own writes stamp into a skill (``create_skill``, ``update_skill``, ``_write``):
+#: what a switch, a Projects pick or a save writes, which changes nothing the skill tells an agent.
+STORE_BOOKKEEPING_KEYS = frozenset({META_UPDATED_AT, META_CREATED_AT, META_ENABLED, META_PROJECTS, META_DISPLAY_NAME})
+
+
+def _read_skill_document(*, slug: str, document: bytes) -> Skill | None:
+    """The skill of ``slug`` that a ``SKILL.md`` ``document`` holds, as the store reads it, or None when it isn't
+    UTF-8 or holds no skill."""
+    try:
+        text = document.decode("utf-8")
+    except UnicodeError:
+        return None
+    return _skill_from_dir(Path(slug), text=text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def shipped_skill_fingerprint(*, slug: str, document: bytes) -> str | None:
+    """One fingerprint for the skill a Factory built-in ``slug``'s ``SKILL.md`` ``document`` holds, as the store
+    reads it, with the store's own bookkeeping (``STORE_BOOKKEEPING_KEYS``) left out. A copy that a switch or a
+    Projects pick rewrote, which no longer holds the bytes it was seeded with, keeps the fingerprint of the version
+    it was seeded from. None when the document isn't UTF-8 or holds no skill."""
+    skill = _read_skill_document(slug=slug, document=document)
+    if skill is None:
+        return None
+    fields = dict(skill)
+    fields["metadata"] = {key: value for key, value in skill.metadata.items() if key not in STORE_BOOKKEEPING_KEYS}
+    canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _seeded_copy_document(*, folder: PinnedDir) -> bytes | None:
+    """The ``SKILL.md`` of the skill folder open at ``folder`` when it holds nothing a person added: no link, and
+    beside ``SKILL.md`` only regular files that are the usage sidecar or a dot-file, such as a write temp or the
+    ``.DS_Store`` Finder leaves on a visit. None when it holds anything else or no ``SKILL.md``. Raises
+    ``OSError`` when the folder or the file can't be read."""
+    found = False
+    with dir_scandir(folder) as entries:
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                return None
+            if entry.name not in (SKILL_FILE, BUILTIN_RUNTIME_SIDECAR) and not entry.name.startswith("."):
+                return None
+            found = found or entry.name == SKILL_FILE
+    if not found:
+        return None
+    fd = dir_open(folder, SKILL_FILE, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    with os.fdopen(fd, "rb") as document:
+        return document.read() if stat.S_ISREG(os.fstat(fd).st_mode) else None
+
+
 @lru_cache(maxsize=1)
 def _builtin_skills_shipped() -> dict:
     try:
@@ -231,6 +285,26 @@ def _builtin_skills_shipped() -> dict:
 
 def shipped_builtin_fingerprints(slug: str) -> frozenset[str]:
     return frozenset(_builtin_skills_shipped().get(slug, {}).get("shipped", ()))
+
+
+def shipped_skill_fingerprints(*, slug: str) -> frozenset[str]:
+    """The ``shipped_skill_fingerprint`` of every version of the Factory built-in ``slug`` that the manifest lists."""
+    return frozenset(_builtin_skills_shipped().get(slug, {}).get(SHIPPED_SKILLS_KEY, ()))
+
+
+def _with_copy_bookkeeping(*, slug: str, current: bytes, packaged: bytes) -> bytes | None:
+    """The packaged ``SKILL.md`` of the Factory built-in ``slug`` with the store's bookkeeping that ``current``, a
+    copy the store rewrote from a shipped version, carries, so its switch, Projects pick, name and dates survive the
+    update. None when ``current`` is no such copy."""
+    fingerprint = shipped_skill_fingerprint(slug=slug, document=current)
+    if fingerprint is None or fingerprint not in shipped_skill_fingerprints(slug=slug):
+        return None
+    copy = _read_skill_document(slug=slug, document=current)
+    package = _read_skill_document(slug=slug, document=packaged)
+    if copy is None or package is None:
+        return None
+    bookkeeping = {key: value for key, value in copy.metadata.items() if key in STORE_BOOKKEEPING_KEYS}
+    return dump_skill(package.model_copy(update={"metadata": {**package.metadata, **bookkeeping}})).encode("utf-8")
 
 
 def builtin_introduced_in(slug: str) -> int:
@@ -407,6 +481,12 @@ def _used_in(skill: Skill, *, project_name: str | None) -> bool:
     ``metadata.projects`` empty or naming this project."""
     if not skill.enabled or is_factory_skill(skill.metadata):
         return False
+    return reaches_project(skill, project_name=project_name)
+
+
+def reaches_project(skill: Skill, *, project_name: str | None) -> bool:
+    """Whether a skill's ``metadata.projects`` is empty or names the project
+    ``project_name``; with no project, only an empty list reaches it."""
     if not skill.projects or project_name is None:
         return not skill.projects
     if project_name in skill.projects:
@@ -1041,6 +1121,38 @@ class SkillService:
             return False
         except ValueError:
             return False
+
+    def is_shipped_copy(self, *, slug: str) -> bool:
+        """Whether the store's copy of the Factory built-in ``slug`` still says what Cowork shipped, so a Factory
+        agent runs the packaged built-in in its place. ``is_packaged_skill`` keeps its narrower sharing rule.
+
+        The copy's folder holds nothing a person added (``_seeded_copy_document``), and its ``SKILL.md`` is a
+        shipped version's exact bytes, or a shipped version's skill, the current package's included, once the
+        store's own bookkeeping (``STORE_BOOKKEEPING_KEYS``) is left out (``shipped_skill_fingerprint``), since a
+        switch or a Projects pick rewrites the whole file. False for a copy that is missing or a link. Raises
+        ``OSError`` when the copy or the package can't be read."""
+        if slug not in FACTORY_SKILL_SLUGS:
+            return False
+        try:
+            with opened_subdir_nofollow(self.root, self._skill_entry(slug).name) as folder:
+                document = _seeded_copy_document(folder=folder)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return False
+            raise
+        if document is None:
+            return False
+        if fingerprint_skill_files({SKILL_FILE: document}) in shipped_builtin_fingerprints(slug):
+            return True
+        fingerprint = shipped_skill_fingerprint(slug=slug, document=document)
+        if fingerprint is None:
+            return False
+        content, _ = _packaged_factory_skill(BUILTIN_SKILLS_DIR / slug)
+        return fingerprint in shipped_skill_fingerprints(slug=slug) or fingerprint == shipped_skill_fingerprint(
+            slug=slug, document=content,
+        )
 
     def has_stored_factory_identity(self, slug: str) -> bool:
         """A pre-existing org resource keeps its sharing rule even at a newly reserved slug."""
@@ -2570,7 +2682,7 @@ class SkillService:
             raise
 
     # ── builtin seeding ──────────────────────────────────────────────────────
-    def _refresh_builtin_skill(self, src: Path) -> bool:
+    def _refresh_builtin_skill(self, *, src: Path) -> bool:
         """Replace a store's copy of a packaged builtin with the packaged one,
         only when that copy is exactly a version we shipped.
 
@@ -2579,8 +2691,13 @@ class SkillService:
         renamed over it, and the skill is never missing or half written. The
         folder is opened without following links and the rename replaces the
         name itself, so a link anywhere in the copy is never written through.
-        A copy someone edited, one holding anything but SKILL.md and the usage
-        sidecar, and one holding a link are all left alone.
+        The copy's folder follows the rule ``is_shipped_copy`` reads, so a
+        ``.DS_Store`` or a write temp beside SKILL.md stays and the update
+        still lands. A copy of a Factory built-in that the store rewrote with
+        its own bookkeeping, as a switch or a Projects pick does, is updated
+        too when it is otherwise a shipped version, and the update keeps that
+        bookkeeping (``_with_copy_bookkeeping``). A copy someone edited, one
+        holding anything else, and one holding a link are all left alone.
         """
         slug = src.name
         shipped = shipped_builtin_fingerprints(slug)
@@ -2592,23 +2709,17 @@ class SkillService:
             return False
         new_body = packaged[0].read_bytes()
         with opened_subdir_nofollow(self.root, entry.name) as skill_dir:
-            names = set()
-            for child in dir_scandir(skill_dir):
-                if _is_skill_write_temp(child.name):
-                    continue  # left by an interrupted write; not part of the skill
-                if child.is_symlink() or not child.is_file(follow_symlinks=False):
-                    return False
-                names.add(child.name)
-            if names - {BUILTIN_RUNTIME_SIDECAR} != {SKILL_FILE}:
+            current = _seeded_copy_document(folder=skill_dir)
+            if current is None:
                 return False
-            fd = dir_open(skill_dir, SKILL_FILE, os.O_RDONLY | O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as handle:
-                current = handle.read()
-            current_print = fingerprint_skill_files({SKILL_FILE: current})
-            if current_print not in shipped or current == new_body:
+            if fingerprint_skill_files({SKILL_FILE: current}) in shipped:
+                updated = new_body
+            else:
+                updated = _with_copy_bookkeeping(slug=slug, current=current, packaged=new_body)
+            if updated is None or current == updated:
                 return False
             dir_atomic_write(
-                skill_dir, SKILL_FILE, content=new_body,
+                skill_dir, SKILL_FILE, content=updated,
                 mode=stat.S_IMODE(packaged[0].stat().st_mode),
             )
         return True
@@ -2651,7 +2762,7 @@ class SkillService:
             slug = src.name
             try:
                 if os.path.lexists(self._skill_entry(slug)):
-                    if not self._refresh_builtin_skill(src):
+                    if not self._refresh_builtin_skill(src=src):
                         continue  # current already, or edited: leave it
                 elif seeded_version and builtin_introduced_in(slug) <= seeded_version:
                     continue  # it was seeded before and has been deleted since

@@ -52,6 +52,7 @@ from cowork.factory.project_extra_folders import (
     refusal_headers,
     save_extra_folders,
 )
+from cowork.factory.lifecycle_routes import router as lifecycle_router
 from cowork.factory.prompt_origins import router as prompt_router
 from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
@@ -64,7 +65,9 @@ from cowork.factory.token_routes import router as token_router
 from cowork.factory.tray_routes import router as tray_router
 from cowork.factory.work_item_contracts import WorkItem, WorkItemPatch
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
-from cowork.factory.work_items import RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item
+from cowork.factory.work_items import (
+    PrFixNeedsStart, RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item,
+)
 from cowork.factory.worktree_folder_routes import router as worktree_folder_router
 from cowork.factory.worktree_routes import router as worktree_router
 from cowork.services.projects import ProjectNotFoundError
@@ -72,6 +75,7 @@ from cowork.services.projects import ProjectNotFoundError
 router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
 router.include_router(ask_router)
 router.include_router(start_router)
+router.include_router(lifecycle_router)
 router.include_router(kind_of_work_router)
 router.include_router(standards_router)
 router.include_router(library_router)
@@ -195,7 +199,8 @@ def edit_work_item(
         raise HTTPException(status_code=404, detail="work_item_not_found") from None
     except WorkItemRepositoryError as error:
         raise HTTPException(status_code=422, detail=refusal_detail(error=error)) from None
-    except WorkKindFixed:
+    except (WorkKindFixed, PrFixNeedsStart):
+        # Fix my PR's kind is set at its Start alone, so no edit makes it or changes it.
         return JSONResponse(status_code=409, content={"error": "work_kind_fixed"})
     except RepositoriesFixed:
         return JSONResponse(status_code=409, content={"error": "repositories_fixed"})

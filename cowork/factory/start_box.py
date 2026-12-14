@@ -49,8 +49,9 @@ from cowork.factory.mail import write_notice_in_transaction
 from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction
+from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.work_item_contracts import (
-    FLOW_AGENT_LABELS, FlowAgent, SourceLink, WorkItem, WorkItemCreate, WorkKind,
+    FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem, WorkItemCreate, WorkKind,
 )
 from cowork.factory.work_item_repositories import check_coordinator_repositories
 from cowork.factory.work_items import (
@@ -240,7 +241,9 @@ class ProposalRefused(ValueError):
 
 _URL = re.compile(r"""(?<![\w/:])https?://[^\s<>"']+""", re.IGNORECASE)
 _LINEAR_ISSUE = re.compile(r"/[A-Za-z0-9_-]+/issue/([A-Za-z][A-Za-z0-9]*-[0-9]+)(?:/[^/]+)?/?")
-_GITHUB_ISSUE = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)/?")
+_GITHUB_ITEM = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)(?:/([a-z]+))?/?")
+#: A PR's tabs, which a link copied from one of them names after the PR's number.
+_PR_TABS = frozenset({"files", "commits", "checks", "changes"})
 
 
 def _source(*, url: str) -> SourceLink | None:
@@ -254,13 +257,16 @@ def _source(*, url: str) -> SourceLink | None:
         return None
     if parsed.hostname == "linear.app" and (match := _LINEAR_ISSUE.fullmatch(parsed.path)):
         return SourceLink(provider="linear", ref=match[1].upper(), url=url)
-    if parsed.hostname == "github.com" and (match := _GITHUB_ISSUE.fullmatch(parsed.path)):
-        if match[2] not in {".", ".."}:
-            return SourceLink(provider="github", ref=f"{match[1]}/{match[2]}#{match[3]}", url=url)
+    if parsed.hostname == "github.com" and (match := _GITHUB_ITEM.fullmatch(parsed.path)):
+        if match[2] not in {".", ".."} and (match[5] is None or (match[3] == "pull" and match[5] in _PR_TABS)):
+            return SourceLink(
+                provider="github", ref=f"{match[1]}/{match[2]}#{match[4]}", url=url,
+                kind="pull_request" if match[3] == "pull" else "issue",
+            )
     return None
 
 
-def _draft(*, text: str, kind: WorkKind) -> WorkItemCreate:
+def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -> WorkItemCreate:
     sources = {}
     kept_lines = []
     removed_link = False
@@ -283,7 +289,11 @@ def _draft(*, text: str, kind: WorkKind) -> WorkItemCreate:
             title = sentence
         elif len(sources) == 1:
             title = next(iter(sources.values())).ref
-    return WorkItemCreate(title=title, text=text, work_kind=kind, sources=list(sources.values()))
+    # Fix my PR works in the PR's repository alone, from the PR's own base.
+    repositories = [RepositorySelection(resource_id=pr.resource_id, base_branch=pr.base)] if pr else None
+    return WorkItemCreate(
+        title=title, text=text, work_kind=kind, sources=list(sources.values()), repositories=repositories,
+    )
 
 
 def _open_proposal(*, session: Session, ask_id: str, owner: str, project_id: str, proposal: Proposal) -> AskRow:
@@ -374,8 +384,10 @@ def _record_click(
     # The Start box's first agent runs on Claude Code or Codex in a hosted tab,
     # or as a Codex engine session. The coordinator runs in a hosted tab on the
     # harness its start card picked, and a coordinator's proposals run on
-    # Claude Code. None of these agents writes code, so no Code Project mode
-    # binds the go.
+    # Claude Code. Only Fix my PR's Review writes code, on the branch its first
+    # start takes (work_item_branch.create_branch). On the Codex engine its go
+    # binds the Code Project mode, as every writer's does
+    # (go_records.binds_project_mode).
     coordinator = proposal.flow_agent == "coordinator"
     by_coordinator = proposal.proposed_by_session_id is not None
     if (proposal.flow_agent not in _STARTABLE_AGENTS or proposal.harness not in get_args(StartHarness)
@@ -414,16 +426,33 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
     # Keep an original Claude request's digest stable across the harness addition.
     omit_default = {"pick": {"harness"}} if request.pick.harness == "claude_code" else None
     digest = hashlib.sha256(request.model_dump_json(exclude=omit_default).encode()).hexdigest()
+    pr = None
+    if request.work_kind == PR_FIX:
+        with read_transaction(db_uri=db_uri) as session:
+            replay = session.get(AskRow, ask_id) is not None
+        if not replay:
+            # GitHub answers outside the write transaction; a refusal creates nothing.
+            try:
+                pr = check_own_pr(
+                    db_uri=db_uri, project_id=str(request.project_id),
+                    sources=_draft(text=request.text, kind=request.work_kind).sources,
+                )
+            except PrFixRefused as refused:
+                raise AskError(status_code=409, body={"reason": refused.reason}) from None
     with write_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
         if row is None:
+            if request.work_kind == PR_FIX and pr is None:
+                # A replay found a row that has gone again: check the PR as a first click does.
+                raise AskError(status_code=409, body={"reason": "start_request_conflict"})
             check_update_page(
                 session=session, owner_user_id=owner, project_id=str(request.project_id),
                 page_id=request.update_page_id, text=request.text,
             )
             item = create_work_item_in_transaction(
                 session=session, owner_user_id=owner, project_id=str(request.project_id),
-                item=_draft(text=request.text, kind=request.work_kind), require_checkout=True,
+                item=_draft(text=request.text, kind=request.work_kind, pr=pr), require_checkout=True,
+                branch=pr.head if pr else None,
             )
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             _record_click(
@@ -477,6 +506,7 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
         row = first_start_row(session=session, owner=owner, work_item_id=work_item_id)
         if row is None or row.state not in ("open", "answered") or row.proposal is None:
             raise AskError(status_code=404, body={"detail": "first_start_not_found"})
+        proposal = Proposal.model_validate(row.proposal)
         if row.state == "open":
             state = "open"
             fields = row.proposal
@@ -488,7 +518,7 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
         return FactoryFirstStart(
             work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
             original_opening=is_original_opening(session=session, row=row),
-            work_kind=row.proposal.get("work_kind"), flow_agent=fields["flow_agent"],
+            work_kind=proposal.work_kind, flow_agent=fields["flow_agent"],
             state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=row.launch_session_id,
             launch_failure_reason=row.launch_failure_reason,
         )
@@ -609,6 +639,9 @@ def propose_agent(
             raise ProposalRefused("the work item is closed")
         if item.work_kind is not None and proposal.work_kind not in (None, item.work_kind):
             raise ProposalRefused("the work item has another kind of work")
+        if proposal.work_kind == PR_FIX and item.work_kind != PR_FIX:
+            # Only the Start box makes Fix my PR, after it checks the PR.
+            raise ProposalRefused("Fix my PR starts from the Start box")
         already = open_proposal_from(
             session=session, owner=owner, project_id=project_id, work_item_id=item.id,
             proposed_by_session_id=proposed_by_session_id, flow_agent=proposal.flow_agent,
@@ -641,10 +674,11 @@ def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: st
         row = session.exec(query.order_by(col(AskRow.go_recorded_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
         if row is None or row.go_pick is None or not row.proposal or row.go_start_line is None:
             raise AskError(status_code=404, body={"detail": "launch_opening_not_found"})
+        proposal = Proposal.model_validate(row.proposal)
         return FactoryLaunchOpening(
             work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
             original_opening=row.start_request_digest is not None and is_original_opening(session=session, row=row),
-            work_kind=row.proposal.get("work_kind"), flow_agent=row.go_pick["flow_agent"],
+            work_kind=proposal.work_kind, flow_agent=row.go_pick["flow_agent"],
             state="used" if row.go_used_at is not None else "approved", pick=displayed_pick(row.go_pick),
             opening=row.start_opening, session_id=row.launch_session_id, start_line=row.go_start_line,
         )

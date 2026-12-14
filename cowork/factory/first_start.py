@@ -16,7 +16,9 @@ from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.starter_skills import approval_instruction, skills_instruction
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, WorkKind, short_work_item_id
+from cowork.factory.work_item_contracts import (
+    FLOW_AGENT_LABELS, PR_FIX, FlowAgent, WorkItem, WorkKind, short_work_item_id,
+)
 
 FIRST_AGENT_LABELS: dict[FirstAgent, str] = {agent: FLOW_AGENT_LABELS[agent] for agent in get_args(FirstAgent)}
 
@@ -113,7 +115,9 @@ def is_original_opening(*, session: Session, row: AskRow) -> bool:
 
 
 def first_agent(kind: WorkKind | None) -> FirstAgent:
-    return "pr_review" if kind == "pr_review" else "start_work"
+    if kind == "pr_review":
+        return "pr_review"
+    return "review" if kind == PR_FIX else "start_work"
 
 
 #: What a start line adds for Start work on a work item with no kind of work. ``handoffs.StepDoneInput.work_kind``
@@ -152,7 +156,7 @@ def first_proposal(*, item: WorkItem, pick: FactoryStartPick, update_page_id: st
              for harness in get_args(StartHarness)}
     return Proposal(
         work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent, start_line=lines[pick.harness],
-        start_line_heads=lines, launch_mode=pick.launch_mode, repositories=item.repositories,
+        start_line_heads=lines, launch_mode=pick.launch_mode, repositories=item.repositories, branch=item.branch,
         working_folder="", **pick.model_dump(exclude={"launch_mode"}),
     )
 

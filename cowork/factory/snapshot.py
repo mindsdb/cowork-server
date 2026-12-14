@@ -42,7 +42,7 @@ from cowork.factory.schemas import (
 )
 from cowork.factory.session_launches import start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_item_contracts import PR_FIX, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
@@ -253,7 +253,9 @@ def _shows_permission_line(
     except a coordinator's proposal of a later agent, which can start only through that agent's open hand-off."""
     if row.kind != "next_agent" or row.work_item_id is None:
         return False
-    if proposal.proposed_by_session_id is None or handoff is not None or proposal.flow_agent in FIRST_AGENTS:
+    # Review is a first agent on Fix my PR alone; on every other kind it starts from its hand-off.
+    first = proposal.flow_agent in FIRST_AGENTS and (proposal.flow_agent != "review" or proposal.work_kind == PR_FIX)
+    if proposal.proposed_by_session_id is None or handoff is not None or first:
         return True
     return (row.project_id, row.work_item_id, proposal.flow_agent) in open_handoffs
 
@@ -341,12 +343,12 @@ def _open_asks(
     return result
 
 
-def _changed_seqs(*, session: Session, owner_user_id: str) -> dict[str, int]:
+def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
     """Each work item's last seq that changes its Inbox entry, by the item's ID."""
     user_change = or_(*(
         func.json_type(FactoryEventRow.data, f"$.{field}").is_not(None) for field in INBOX_USER_FIELDS
     ))
-    rows = session.exec(
+    query = (
         select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))
         .select_from(FactoryEventRow)
         .outerjoin(FactoryWorkItemMember, col(FactoryWorkItemMember.session_id) == col(FactoryEventRow.session_id))
@@ -361,8 +363,11 @@ def _changed_seqs(*, session: Session, owner_user_id: str) -> dict[str, int]:
         )
         .group_by(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id)
     )
+    if work_item_id is not None:
+        query = query.where(or_(FactoryEventRow.work_item_id == work_item_id,
+                                col(FactoryEventRow.work_item_id).is_(None) & (FactoryWorkItemMember.work_item_id == work_item_id)))
     changed: dict[str, int] = {}
-    for event_item_id, member_item_id, seq in rows:
+    for event_item_id, member_item_id, seq in session.exec(query):
         # An event that names its work item counts for that item; otherwise
         # it counts for the item its session joined.
         item_id = event_item_id if event_item_id is not None else member_item_id

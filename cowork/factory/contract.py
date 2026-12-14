@@ -15,13 +15,14 @@ cowork's ``src/main/update-logic.ts``), so the other lines here reach the dev
 without a mirror.
 """
 
+import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePath
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent
@@ -341,8 +342,8 @@ ClaudeStartEffort = Literal["low", "medium", "high", "xhigh", "max"]
 CodexEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 
 #: The agent a work item's first Start launches, by its kind of work: PR
-#: review for ``pr_review``, and Start work for every other kind.
-FirstAgent = Literal["start_work", "pr_review"]
+#: review for ``pr_review``, Review for ``pr_fix``, and Start work for every other kind.
+FirstAgent = Literal["start_work", "pr_review", "review"]
 
 #: The agents a work item's first Start launches. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
@@ -714,6 +715,15 @@ GoRefusal = Literal[
     # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
     "extra_folder_unavailable",
     "mindshub_cost_records_pending",
+    # 409: a skill above the built-in that holds one of the agent's names
+    # can't go in the bundle: it is over the 8 MB limit per skill or can't be read.
+    # ``ERROR_SKILL_HEADER``, ``ERROR_SKILL_LAYER_HEADER`` and, for a team
+    # skill, ``ERROR_SKILL_SOURCE_HEADER`` name it.
+    "skill_unavailable",
+    # 409: the catalog of team Git skill sources that Code's Skills Library
+    # keeps can't be read, so the team layer of a Project that switches one on
+    # can't be resolved.
+    "team_sources_unreadable",
 ]
 
 #: The ``detail`` of a Start's 422 refusals for the Library page it names as
@@ -756,6 +766,16 @@ EXTRA_FOLDER_MAX_CHARS = 1024
 #: (``cowork.api.v1.endpoints.coding``) name it by its literal value.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 ERROR_FOLDER_HEADER = "X-MindsHub-Error-Folder"
+
+#: The response headers that name the skill a go check's or a relaunch's 409
+#: ``skill_unavailable`` refuses: the agent's skill name, its layer
+#: (``managed``, ``yours`` or ``team``) and, for a team skill only, its team
+#: source's display name. Each value is percent-encoded as
+#: ``ERROR_FOLDER_HEADER``'s is, so a source name outside Latin-1 survives.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+ERROR_SKILL_HEADER = "X-MindsHub-Error-Skill"
+ERROR_SKILL_LAYER_HEADER = "X-MindsHub-Error-Skill-Layer"
+ERROR_SKILL_SOURCE_HEADER = "X-MindsHub-Error-Skill-Source"
 
 #: The code the go check, the relaunch and a launch's failure give when one of
 #: the Project's extra folders is missing, can't be read, or now fails a check
@@ -964,15 +984,80 @@ PluginSkillName = Annotated[str, StringConstraints(pattern=PLUGIN_SKILL_NAME_PAT
 #: src/shared/factory-contract.ts.
 PLUGIN_SKILLS_MAX = 32
 
+#: The most files one plugin skill carries beside its ``SKILL.md``. Desktop
+#: main refuses an answer with more. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+PLUGIN_SKILL_FILES_MAX = 256
+
+#: The longest path of one plugin skill file, in code points, as ``len()``
+#: counts them. Mirrored in cowork's src/shared/factory-contract.ts.
+PLUGIN_SKILL_FILE_PATH_MAX = 512
+
+
+def plugin_skill_file_path_key(*, path: str) -> str:
+    """The key under which two plugin skill file paths of one skill count as
+    one file, so no writer meets a second path that a case-insensitive disk
+    takes for the first: lower case, then upper, then lower. The fold is at
+    least as wide as APFS's case folding (``ß`` and ``ẞ`` to ``ss``, the long
+    ``s`` to ``s``, the Kelvin sign to ``k``), plus the dotless ``ı`` to
+    ``i``, which ``str.casefold`` leaves, and applies no Unicode
+    normalization. ``PluginSkillFile`` refuses a path that holds a code point
+    this server's Unicode tables leave unassigned, so desktop main's newer
+    tables fold every path the server sends as these do. Mirrored by cowork's
+    ``pluginSkillFilePathKey`` in src/shared/factory-contract.ts."""
+    return path.lower().upper().lower()
+
+
+class PluginSkillFile(BaseModel):
+    """One file of a plugin skill's folder other than its ``SKILL.md``:
+    desktop main writes ``text`` to ``plugin/skills/<name>/<path>``. Mirrored
+    in cowork's src/shared/factory-contract.ts, whose desktop main refuses the
+    same paths again before it writes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: A relative POSIX path inside the skill's folder.
+    path: str = Field(min_length=1, max_length=PLUGIN_SKILL_FILE_PATH_MAX)
+    text: str
+    #: Whether the snapshot's file has an executable bit (``st_mode & 0o111``), so a script the skill runs by its
+    #: path runs on Claude Code as it does on Codex, whose snapshot keeps the mode. Desktop main writes such a file
+    #: at 0o700 in the plugin and at 0o755 in the worktree copy, and reads it as false when an older server leaves it
+    #: out.
+    executable: bool = Field(default=False, strict=True)
+
+    @field_validator("path")
+    @classmethod
+    def _relative_path_inside_the_folder(cls, path: str) -> str:
+        if path.startswith("/") or "\\" in path or "\0" in path:
+            raise ValueError("a plugin skill file's path is relative, with forward slashes and no NUL")
+        if any(segment in ("", ".", "..") for segment in path.split("/")):
+            raise ValueError("a plugin skill file's path has no empty, '.' or '..' segment")
+        # A newer Unicode may give such a code point a case pair, which desktop main's fold would then join with
+        # another path's (``plugin_skill_file_path_key``).
+        if any(unicodedata.category(character) == "Cn" for character in path):
+            raise ValueError("a plugin skill file's path holds a code point this server's Unicode leaves unassigned")
+        if plugin_skill_file_path_key(path=path) == "skill.md":
+            raise ValueError("a plugin skill's SKILL.md travels as its markdown")
+        return path
+
 
 class PluginSkill(BaseModel):
     """One skill the sidecar packages for every hosted session's ``plugin/``:
-    desktop main writes ``markdown`` to ``plugin/skills/<name>/SKILL.md``."""
+    desktop main writes ``markdown`` to ``plugin/skills/<name>/SKILL.md`` and
+    each of ``files`` beside it."""
 
     model_config = ConfigDict(frozen=True)
 
     name: PluginSkillName
     markdown: str
+    files: list[PluginSkillFile] = Field(default_factory=list, max_length=PLUGIN_SKILL_FILES_MAX)
+
+    @model_validator(mode="after")
+    def _one_file_per_path(self) -> Self:
+        paths = [plugin_skill_file_path_key(path=file.path) for file in self.files]
+        if len(set(paths)) != len(paths):
+            raise ValueError("two plugin skill files share a path, ignoring case")
+        return self
 
 
 class GoCheckAnswer(BaseModel):
@@ -1021,7 +1106,11 @@ class GoCheckAnswer(BaseModel):
     #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
     #: runtime reads the list itself when it opens.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
-    #: The skills the session's ``plugin/`` holds, from the Factory built-ins.
+    #: The skills the session's ``plugin/`` holds: for each of the agent's
+    #: skill names, the winner of its layers, with each version it replaced
+    #: beside it as ``replaced/built-in.md``, or as ``replaced/team.md`` with
+    #: the team skill's other files under ``replaced/team/``
+    #: (``cowork.coding.skill_layers``).
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     #: True when the last managed settings the user received whole turn on
     #: Claude Code's ``disableSideloadFlags``, which makes it exit on
@@ -1220,6 +1309,13 @@ RelaunchRefusal = Literal[
     # now fails a check its Save runs. ``ERROR_FOLDER_HEADER`` names it.
     "extra_folder_unavailable",
     "mindshub_cost_records_pending",
+    # 409: the session's snapshot holds no bundle it can read back, and a
+    # skill above the built-in that holds one of the agent's names can't go in
+    # the one the relaunch resolves: it is over the 8 MB limit per skill or
+    # can't be read. The go check's headers name it.
+    "skill_unavailable",
+    # 409: as the go check's, for a relaunch that resolves the agent's skills.
+    "team_sources_unreadable",
 ]
 
 

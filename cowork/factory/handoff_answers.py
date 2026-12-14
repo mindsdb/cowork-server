@@ -25,7 +25,7 @@ from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
 )
-from cowork.factory.work_item_contracts import CODE_FIRST_AGENTS, WRITERS, FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem, makes_branch
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, proposal_matches_checkouts
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -273,7 +273,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     if handoff.kind == "next" and isinstance(body, dict) and body.get("decision") == "start":
         answer = HandoffStart.model_validate(body)
         proposal = _start_proposal(session=session, row=row, item=item, answer=answer)
-        if proposal.flow_agent in CODE_FIRST_AGENTS:
+        if makes_branch(flow_agent=proposal.flow_agent, work_kind=item.work_kind):
             raise AskError(status_code=409, body={"reason": "branch_required"})
         routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
         return _record_start(session=session, row=row, item=item, proposal=proposal, answer=answer, routed=routed)
@@ -292,15 +292,12 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         case "sign_off", "sign_off":
             if handoff.flow_agent == "start_work" and not row.summary:
                 raise AskError(status_code=409, body={"reason": "draft_required"})
-            if item.work_kind is None:
-                # The sign-off carries Start work's pick, so a draft signed off with no kind has no next agent.
-                raise _invalid_answer()
             next_agent = handoffs.sign_off_successor(item=item, flow_agent=handoff.flow_agent, harness=row.harness)
         case "sign_off", "send_back" if handoff.flow_agent == "start_work":
             next_agent = "start_work"
             redo_of = row.session_id
         case "sign_off", "send_back" if handoff.flow_agent in WRITERS:
-            next_agent = "debug" if item.work_kind == "debug" else "build"
+            next_agent = handoffs.first_writer(item.work_kind)
             redo_of = _redo_predecessor(session=session, item=item, role=next_agent)
         case "ended", "rerun":
             next_agent = handoff.flow_agent
@@ -312,8 +309,6 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
                 session_id=row.session_id,
             )
         case "ended", "start":
-            if item.work_kind is None:
-                raise _invalid_answer()
             next_agent = handoffs.following_agent(work_kind=item.work_kind, flow_agent=handoff.flow_agent)
             if next_agent is None:
                 raise _invalid_answer()
