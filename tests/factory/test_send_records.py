@@ -550,6 +550,22 @@ def test_a_prompt_whose_hook_lands_before_the_written_write_still_marks_the_reco
     )
 
 
+def test_a_mail_delivery_whose_prompt_lands_before_its_written_write_never_reads(*, store, library_api):
+    capability = _typed_writer(store=store)
+    nudge = "Read your new messages with mail_read."
+    batch = _held_message(db_uri=store.db_uri, mail_id="early")
+    body = _queued(text=nudge, box="mail_delivery", mail_batch_id=batch)
+    assert _put(client=library_api, body=body).json()["delivered"] == "to_type"
+    hooked = datetime.now(UTC)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=nudge, prompt_id="p-1", received_at=hooked)
+    _put(client=library_api, body=_written(box="mail_delivery", entered_at=hooked - timedelta(milliseconds=50)))
+    hook(capability=capability, kind="Stop", last_assistant_message="", prompt_id="p-1")
+    stored = _record(store=store)
+    assert (stored.state, stored.read_at) == ("written", None)
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "send_record.changed")).all() == []
+
+
 def test_a_held_queued_record_marks_no_prompt(*, store, library_api):
     """A record the writer's state holds typed nothing, so a prompt with its words is the user's own."""
     capability = _typed_writer(store=store)

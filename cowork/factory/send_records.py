@@ -356,7 +356,8 @@ def write_send_record(
         # A mail delivery is shown nowhere after its typing, so its moves write no event.
         if before is not None and record.state != before and record.box != "mail_delivery":
             changes.append(record_changed(record=record, source="window"))
-        if not repeat and record.state == "written" and record.typed_at is not None:
+        # A mail delivery's prompt marks it, and it never reads.
+        if not repeat and record.state == "written" and record.typed_at is not None and record.box != "mail_delivery":
             _read(record=record, at=record.typed_at)
             changes.append(record_changed(record=record, source="window"))
         session.add(record)
@@ -753,7 +754,9 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
     outcome = end_outcome(end=end)
     if outcome is None:
         return
-    reading = writer_records(matching=and_(record.state == "read", col(record.reading_turn_index).is_not(None)))
+    reading = writer_records(matching=and_(
+        record.state == "read", record.box != "mail_delivery", col(record.reading_turn_index).is_not(None),
+    ))
     launch = launch_of(session=session, session_id=end.session_id, seq=UNSTORED_SEQ) if reading else None
     if launch is None:
         return
