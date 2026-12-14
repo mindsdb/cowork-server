@@ -516,7 +516,7 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     second = await library_call(client, writer, "library_write", **report, base_version=1)
     assert second == {**first, "version": 2}
     missing_base = await library_call(client, writer, "library_write", **report)
-    assert missing_base == {"error": "base_version_required", "head_version": 2}
+    assert missing_base == {"error": "base_version_required", "head_version": 2, "page_id": page_id}
     head_report = {**report, "markdown": report["markdown"] + "\r\n## Risks"}
     raced = await library_call(client, writer, "library_write", **head_report, page_id=page_id, base_version=1)
     assert raced == {**first, "version": 3, "concurrent_with": 2}
@@ -1090,7 +1090,7 @@ async def test_an_update_keeps_the_pages_base_version_rules(caller, factory_home
     page_id = await written_page(client, writer)
     updater = started_token(scope, "updater", started_by="library_update", update_page_id=page_id)
     missing = await library_call(client, updater, "library_write", **CLOCK_TEST, markdown="update\n", page_id=page_id)
-    assert missing == {"error": "base_version_required", "head_version": 1}
+    assert missing == {"error": "base_version_required", "head_version": 1, "page_id": page_id}
     for base_version in (0, 2):
         out_of_range = await library_call(
             client, updater, "library_write", **CLOCK_TEST, markdown="update\n", page_id=page_id, base_version=base_version,

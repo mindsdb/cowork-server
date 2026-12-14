@@ -129,6 +129,13 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
         assert answer["start_line"].startswith('You are the coordinator for the Cowork project "alpha".')
         for tool in ("session_list", "work_item_list", "work_item_get", "session_propose"):
             assert tool in answer["start_line"]
+        # A Codex tab coordinator loads no skill, so its start line carries the project pages' rules.
+        for words in ("library_read as project:state, project:log and project:context",
+                      "Add one Log entry with library_write and kind log for each close, drop, reopen or hand-off",
+                      "check work_item_list's done and dropped work items against the Log",
+                      "Keep Context's Repositories section equal to work_item_list's project.repositories",
+                      "never write the README"):
+            assert words in answer["start_line"]
         # The coordinator has no kind of work, so its plugin holds only its own skill.
         assert [skill["name"] for skill in answer["plugin_skills"]] == ["coordinator"]
         assert answer["plugin_skills"][0]["markdown"].startswith("---\nname: coordinator\n")
