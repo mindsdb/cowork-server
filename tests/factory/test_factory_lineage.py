@@ -1760,9 +1760,10 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             # The facts' revision is a sibling on the standards' revision, and the join e97b69664e07 names it and the
-            # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both.
+            # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both,
+            # and the later join with them. The Inbox read state's revision on the base's head stays.
             command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
-            assert lineage.factory_heads(connection=connection) == ("a6e9c78b1510",)
+            assert lineage.factory_heads(connection=connection) == ("b4e1d7c2a9f0",)
             assert "factory_memory_sources" not in inspect(connection).get_table_names()
             assert connection.exec_driver_sql(
                 "SELECT project_key, slot FROM factory_memory_slot_versions",
