@@ -377,7 +377,7 @@ def open_proposal_from(
     ).limit(1)).first()
 
 
-def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: Proposal | None = None) -> None:
+def reopen_launch_ask(*, session: Session, row: AskRow, reason: str | None, proposal: Proposal | None = None) -> None:
     """Publish the actionable card again. A retry requires a new Start click. A hand-off's go that a
     coordinator proposal's card recorded reopens that card too, with the user's harness, payer, model, effort
     and Ultracode, unless the coordinator has proposed the agent again since. Each card keeps its own
@@ -387,7 +387,7 @@ def reopen_launch_ask(*, session: Session, row: AskRow, reason: str, proposal: P
     picked = {key: value for key, value in (row.go_pick or {}).items()
               if key in ("flow_agent", "harness", "launch_mode", "model", "effort", "ultracode")}
     if row.state == "open":
-        finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason)
+        finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason or "")
     row.state = "open"
     row.opened_at = datetime.now(UTC)
     row.sent_at = row.answered_at = row.answered_in = row.waited_seconds = row.decision = None

@@ -32,7 +32,7 @@ from cowork.factory.lineage import run_factory_migrations
 from tests.factory import dialog_asks_grid
 from tests.factory.dialog_asks_grid import DIALOG_TOOLS, INPUTS, NOTE, PARSER, PARTS, TYPED, Cell, Ending, Outcome, Tool
 
-FIXTURE = Path(__file__).parent / "fixtures" / "dialog_asks_base_8630ff7e6.json"
+FIXTURE = Path(__file__).parent / "fixtures" / "dialog_asks_base_09303061e.json"
 #: The module fixture ``head`` replays every cell of the grid, once on each worker that runs a test here, and on a CI
 #: runner under coverage that takes longer than the suite's 180 seconds.
 pytestmark = pytest.mark.timeout(600)

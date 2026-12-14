@@ -13849,6 +13849,6 @@
    "text_stored": false
   }
  },
- "commit": "8630ff7e66d8de9ea71a4d2a809d911922e4c825",
+ "commit": "09303061ef90ae9cb29ec1e294e7cf97ef4f2f24",
  "generated_by": "tests/factory/dialog_asks_grid.py run at this commit (make fixtures/dialog-asks-base DIALOG_ASKS_BASE=<checkout of this commit>)."
 }
