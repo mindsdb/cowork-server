@@ -193,17 +193,25 @@ def go_memory_folder(*, db_uri: str, ask_id: str) -> str | None:
 
 
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
-    """The layers above the built-in for an agent in the Cowork Project ``project_id``: the operator's managed
-    skills, less the ones the desktop user turned off for themselves, as chat leaves them out, and, where the server
-    serves one desktop user, that user's own skills in Cowork's Skills library, which a skill's ``projects`` limits
-    by the Project's name, as in chat, and the team's Git skill sources switched on for the Project
-    (``team_layer_sources``). Org mode reserves the packaged slugs, so no store of a user's joins there, and has no
-    one person whose switches apply. A Project this store doesn't hold has no name and no team sources, so a skill
-    limited to Projects stays out."""
+    """The layers above the built-in for an agent in the Cowork Project ``project_id`` (``project_skill_layers``). A
+    Project this store doesn't hold has no name and no team sources, so a skill limited to Projects stays out."""
     try:
         project: Project | None = local_project_in_transaction(session=session, project_id=project_id)
     except WorkItemProjectNotFound:
         project = None
+    return project_skill_layers(session=session, project=project)
+
+
+def project_skill_layers(
+    *, session: Session, project: Project | None, library: SkillLibraryService | None = None,
+) -> SkillLayers:
+    """The layers above the built-in for an agent in ``project``, or in a new Project when it is None: the
+    operator's managed skills, less the ones the desktop user turned off for themselves, as chat leaves them out,
+    and, where the server serves one desktop user, that user's own skills in Cowork's Skills library, which a
+    skill's ``projects`` limits by the Project's name, as in chat, and the team's Git skill sources switched on for
+    the Project (``team_layer_sources``, which reads them through ``library``). Org mode reserves the packaged
+    slugs, so no store of a user's joins there, and has no one person whose switches apply. With no Project, only
+    a skill that no ``projects`` limits joins, and no team source does."""
     local = not tenant_scope_required()
     folder = managed_folder()
     off = off_for_me(ScopedSession(session, LOCAL_SCOPE)) if local and folder is not None else frozenset()
@@ -211,23 +219,35 @@ def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
         managed=ManagedLayer.read(root=folder.skills_dir, off=off) if folder is not None else None,
         own=SkillService(LOCAL_SCOPE) if local else None,
         project_name=project.name if project is not None else None,
-        team=team_layer_sources(session=session, project=project) if local and project is not None else (),
+        team=team_layer_sources(session=session, project=project, library=library)
+        if local and project is not None else (),
     )
 
 
-def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayerSource, ...]:
+def desktop_skill_library() -> SkillLibraryService:
+    """Code's Skills Library in the desktop Code store, which holds the team's Git skill sources and the skill
+    snapshots. It is built on the store's folder rather than taken from ``get_coding_service``, which would start
+    Code mode's runtimes."""
+    root = desktop_coding_root()
+    return SkillLibraryService(root, CodeProjectStore(root))
+
+
+def team_layer_sources(
+    *, session: Session, project: Project, library: SkillLibraryService | None = None,
+) -> tuple[TeamLayerSource, ...]:
     """The team's Git skill sources switched on for ``project`` in the desktop Code store, each with the revision
-    its record applied. The clone's working tree holds whatever its HEAD names, which Apply moves before it records
-    the revision, so the team layer reads a source only while the two agree (``skill_layers``). A source whose
-    record or clone is gone is left out with a warning, so its skills fall to the built-in until the user
-    reconnects it. A catalog that can't be read or parsed, such as a truncated ``sources.json`` or one a newer
-    build wrote, raises ``TeamSourcesUnreadable``, logged as ``factory_team_sources_unreadable``, since leaving
-    every source out would answer no team skills for could-not-read. The server's own exhaustion stays its error."""
+    its record applied, read through ``library``, or through a new ``desktop_skill_library`` when it is None. A
+    read of many Projects passes one library for all of them. The clone's working tree holds whatever its HEAD
+    names, which Apply moves before it records the revision, so the team layer reads a source only while the two
+    agree (``skill_layers``). A source whose record or clone is gone is left out with a warning, so its skills fall
+    to the built-in until the user reconnects it. A catalog that can't be read or parsed, such as a truncated
+    ``sources.json`` or one a newer build wrote, raises ``TeamSourcesUnreadable``, logged as
+    ``factory_team_sources_unreadable``, since leaving every source out would answer no team skills for
+    could-not-read. The server's own exhaustion stays its error."""
     bindings = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_project_for(project).skill_sources
     if not bindings:
         return ()
-    root = desktop_coding_root()
-    library = SkillLibraryService(root, CodeProjectStore(root))
+    library = library or desktop_skill_library()
     sources: list[TeamLayerSource] = []
     for binding in bindings:
         try:
@@ -243,7 +263,7 @@ def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayer
             if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
                 raise
             logger.warning(
-                "The catalog of team skill sources can't be read, so the Factory launch is refused",
+                "The catalog of team skill sources can't be read, so the Project's team skills can't be resolved",
                 extra={"event": "factory_team_sources_unreadable", "project_id": str(project.id),
                        "error_class": type(error).__name__},
             )
@@ -256,11 +276,9 @@ def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayer
 
 
 def hosted_skill_runtime() -> SkillRuntimeResolver:
-    """The resolver over the desktop Code store's skill snapshots, where an engine agent's bundle goes too. It is
-    built on the store's folder rather than taken from ``get_coding_service``, which would start Code mode's
-    runtimes for a Claude Code launch."""
-    root = desktop_coding_root()
-    return SkillRuntimeResolver(SkillLibraryService(root, CodeProjectStore(root)))
+    """The resolver over the desktop Code store's skill snapshots (``desktop_skill_library``), where an engine
+    agent's bundle goes too."""
+    return SkillRuntimeResolver(desktop_skill_library())
 
 
 def resolve_plugin_skills(
