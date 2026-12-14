@@ -25,7 +25,7 @@ from tests.factory.test_hosted_tab_relaunch import exited, launched, relaunch
 from tests.factory.test_launch_go import (  # noqa: F401
     ASK, OWNER, PICK, Store, _client, _session, check, plant_memory, store, store_go_directly,
 )
-from tests.factory.test_standards import TEXTS, _expected, _headings, _save_all
+from tests.factory.test_standards import TEXTS, _expected, _fit_kind, _headings, _save_all
 from tests.factory.test_standards_memory_folder import below_a_link_loop, link_loops_raise, posix_paths
 from tests.factory.test_start_box import api, body  # noqa: F401
 from tests.factory.test_writer_relaunch import _build, _exit, _relaunch, repository  # noqa: F401
@@ -130,6 +130,7 @@ async def test_a_build_that_comes_back_after_cowork_quits_still_holds_its_coding
 async def test_the_engine_instructions_read_the_sessions_launch_once(store, monkeypatch):
     """The frame and the standards both follow the session's launch, and one read gives both."""
     _save_all(store.db_uri)
+    _fit_kind(store, "build")
     store_go_directly(store, pick=ENGINE_PICK, go_by="click")
     session_id = _session()
     _engine_go(store, session_id=session_id)
@@ -229,6 +230,7 @@ async def test_a_go_leaves_claude_code_its_own_folder_once_the_stored_one_fails_
 ])
 async def test_only_a_claude_code_go_answers_the_memory_folder(store, harness, folder):
     _choose_folders(store)
+    _fit_kind(store, "build")
     store_go_directly(store, pick=PICKS[harness].model_copy(update={"flow_agent": "build"}), go_by="click")
     if harness == "codex_engine":
         answer = _engine_go(store, session_id=_session()).model_dump(mode="json")

@@ -5,9 +5,9 @@ Desktop main makes each record's id and writes its state
 (``write_send_record``). A ``queued`` write creates the record, or updates a
 queued one at a later release check or an Edit with new text, and answers
 with a fresh read of the writer's state, by the rules the tray's release
-follows (``tray.queue_outcome``). ``written`` keeps only the SHA-256 and
-length of the text's comparison form, and drops the text. ``tab_gone`` and ``removed`` close the record
-unsent and keep the text until a box takes the words back
+follows (``tray.queue_outcome``). ``written`` keeps the SHA-256 and length
+of the text's comparison form beside the text. ``tab_gone`` and ``removed``
+close the record unsent and keep the text until a box takes the words back
 (``take_send_record``), so desktop main's start read at its next app run
 returns words that no box took (``queued_sends``). A records delete of the
 session deletes its records, a closed one whose words no box took included
@@ -20,23 +20,61 @@ in the join that labels a tray send's prompt spans (``typed_record_labels``),
 so the rule card's quote check counts the user's words from Chat and the
 panel as typed. A fixed line that desktop main supplies, a Deliver now's or a
 Sign off's, gets no span, since no person typed its words.
+
+After its typing a record follows the writer's turns as a tray send does
+(``tray_joins``), with the same checks and the same reasons. The prompt that
+carried its text reads it (``read``), and that prompt's turn is its reading
+turn. A ``written`` record no prompt carried by its submit check
+(``TRAY_SUBMIT_CHECK_SECONDS`` after Cowork's Enter) needs attention as
+``typed_not_sent``, and a prompt that carries it later still reads it. A
+``queued`` one that waits in desktop main's queue past its check
+(``TRAY_QUEUED_CHECK_SECONDS`` after the later of its queuing and the
+writer's last turn end) needs attention as ``queued_too_long``, unless it
+waits on the user's dialog (``needs_you``). The background worker settles
+both checks (``tray_checks``). A Stop that ends the reading turn answers a
+Chat record with its reply, and a coordinator-panel record when the writer
+sent the user a message in the turn (``mail_send`` to ``"user"``); a Stop
+without that answer leaves it ``finished_unanswered``. Every other end of
+the reading turn, the launch's end and an app quit move it to
+``needs_attention`` (``tray_joins.end_outcome``). A record keeps its text
+until it is ``answered`` or ``resolved``, so the user's Retry or Ask again,
+desktop main's ``queued`` write of the same text under the same id on a
+record in ``SEND_RECORD_RETRY_STATES``, can type it again. The user's
+Resolve closes a stalled record (``resolve_send_record``), and the box that
+sent a session's records lists them after their typing
+(``list_send_records``). Each move after the typing, and each move a write
+makes of a record it doesn't create, stores a ``send_record.changed``
+event.
 """
 
 import hashlib
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import sqlalchemy as sa
-from sqlalchemy import and_, or_
+from sqlalchemy import ColumnElement, and_, or_
 from sqlmodel import Session, col, select
 
-from cowork.factory.events import PromptSpan, TurnStarted
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import (
+    FactoryEvent,
+    MailSent,
+    PromptSpan,
+    SendRecordChanged,
+    SendRecordChangedData,
+    TurnEnded,
+    TurnStarted,
+)
 from cowork.factory.mail_wake import acknowledge_delivery, refresh_mail
+from cowork.factory.measurement_contracts import EventSource
+from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
 from cowork.factory.notifier import notifier_for
-from cowork.factory.models import FactorySendRecordRow, FactorySessionRow, MailMessage
 from cowork.factory.send_record_contracts import (
+    SEND_RECORD_AFTER_STATES,
+    SEND_RECORD_RETRY_STATES,
     QueuedSends,
     SendRecordAnswer,
+    SendRecordList,
     SendRecordReason,
     SendRecordRefusal,
     SendRecordRow,
@@ -53,9 +91,28 @@ from cowork.factory.tray import (
     queue_outcome,
     queued_tray_sends,
 )
+from cowork.factory.tray_contracts import TrayAttentionReason
+from cowork.factory.tray_joins import (
+    QUEUED_CHECK,
+    SUBMIT_CHECK,
+    attend,
+    end_outcome,
+    mailed_user,
+    queue_check,
+    stop_reply,
+    submit_check,
+)
 from cowork.factory.tray_message import submitted_positions, submitted_text
-from cowork.factory.tray_turns import NO_TYPING_READS, UNSTORED_SEQ, TypingReads, launch_of, typing_reads
-from cowork.factory.write_path import write_transaction
+from cowork.factory.tray_turns import (
+    NO_TYPING_READS,
+    UNSTORED_SEQ,
+    LaunchTurns,
+    Place,
+    TypingReads,
+    launch_of,
+    typing_reads,
+)
+from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
@@ -115,7 +172,21 @@ def _row(*, record: FactorySendRecordRow) -> SendRecordRow:
         record_id=record.record_id, session_id=record.session_id, agent_name=record.agent_name,
         box=record.box, state=record.state, reason=record.reason, text=record.text,
         created_at=record.created_at, updated_at=record.updated_at, written_at=record.written_at,
-        taken_at=record.taken_at,
+        taken_at=record.taken_at, read_at=record.read_at, answered_at=record.answered_at,
+        resolved_at=record.resolved_at,
+    )
+
+
+def record_changed(*, record: FactorySendRecordRow, source: EventSource) -> SendRecordChanged:
+    """The event that tells the window and desktop main a record's state
+    changed: ``sidecar`` for a move of the sidecar's own, ``window`` for one
+    a route made at desktop main's call."""
+    return SendRecordChanged(
+        user_id=record.owner_user_id, project_id=record.project_id, session_id=record.session_id,
+        harness=record.harness, source=source, at=record.updated_at,
+        data=SendRecordChangedData(
+            record_id=record.record_id, box=record.box, state=record.state, reason=record.reason,
+        ),
     )
 
 
@@ -166,25 +237,37 @@ def write_send_record(
     the typing reads, ``queued`` keeps the hold, ``needs_you``,
     ``no_input_state`` or ``stopped``, as the record's reason, and a writer
     whose terminal is gone moves the record to ``tab_gone``, with no
-    ``delivered``. ``written`` keeps the SHA-256 and length of the text's
-    comparison form (``_keep_digest``), drops the text, and keeps the
-    ``writer_state`` of the last answer and Cowork's Enter as
-    ``written_at``, a time from the future read as now; with ``send_now`` it
-    counts one ``redirect`` on the writer's latest turn, running or ended,
-    after the write commits (``tray.count_send_now``). ``tab_gone`` and
-    ``removed`` close the record unsent and keep the text until a box takes
-    it back (``take_send_record``).
+    ``delivered``. A record that stays ``queued`` gets its queue check
+    (``tray_joins.queue_check``). A ``queued`` write on a record in
+    ``SEND_RECORD_RETRY_STATES`` with ``retry`` is the user's Retry or Ask
+    again: it drops everything the record's last typing left
+    (``_clear_typing``) and goes on as a first ``queued`` write. Without
+    ``retry`` it is desktop main's release check of an item still in its
+    queue, which the record answers as it stands, with no ``delivered``. ``written`` keeps the SHA-256 and length
+    of the text's comparison form (``_keep_digest``) beside the text, the
+    ``writer_state`` of the last answer, and Cowork's Enter as
+    ``written_at``, a time from the future read as now, and sets the
+    record's submit check (``tray_joins.submit_check``); a record whose
+    prompt the hook already marked (``typed_record_labels``) is read at that
+    prompt. With ``send_now`` it counts one ``redirect`` on the writer's
+    latest turn, running or ended, after the write commits
+    (``tray.count_send_now``). ``tab_gone`` and ``removed`` close the record
+    unsent and keep the text until a box takes it back
+    (``take_send_record``).
 
     A record no longer ``queued`` answers as it stands to a write that
-    repeats its state, and refuses any other with ``send_record_closed``. A
-    record a records delete closed refuses every write with
-    ``send_record_closed``, so desktop main drops the item rather than
-    make the record again. A session that has no launch in the owner's
-    account, and a write other than ``queued`` on a record that doesn't
-    exist, are ``not_found``; a session whose harness types no text is
-    ``harness_not_supported``; and a write that names another session or
-    box than the record's is ``invalid_argument``."""
+    repeats its state, and to a ``written`` write once Cowork's Enter typed
+    it (``written_at``), whatever became of it after; it refuses any other
+    with ``send_record_closed``. A record a records delete closed refuses
+    every write with ``send_record_closed``, so desktop main drops the item
+    rather than make the record again. A session that has no launch in the
+    owner's account, and a write other than ``queued`` on a record that
+    doesn't exist, are ``not_found``; a session whose harness types no text
+    is ``harness_not_supported``; and a write that names another session or
+    box than the record's is ``invalid_argument``. A write that moves a
+    record it doesn't create stores a change event for each move."""
     redirect_at: datetime | None = None
+    changes: list[SendRecordChanged] = []
     with write_transaction(db_uri=db_uri) as session:
         record = session.get(FactorySendRecordRow, record_id)
         if record is not None and record.owner_user_id != owner_user_id:
@@ -199,6 +282,8 @@ def write_send_record(
         if harness is None or harness not in _TYPED_HARNESSES:
             raise SendRecordError(code="harness_not_supported")
         now = datetime.now(UTC)
+        before: str | None = None
+        repeat = False
         if record is None:
             if write.state != "queued":
                 raise SendRecordError(code="not_found")
@@ -220,14 +305,25 @@ def write_send_record(
             )
         elif (record.session_id, record.box) != (write.session_id, write.box):
             raise SendRecordError(code="invalid_argument")
-        elif record.state != "queued" and record.state != write.state:
-            raise SendRecordError(code="send_record_closed")
+        elif record.state != "queued":
+            if write.state == "queued" and record.state in SEND_RECORD_RETRY_STATES and write.retry:
+                before = record.state
+                _clear_typing(record=record)
+            elif write.state == "queued" and record.state in SEND_RECORD_RETRY_STATES:
+                return _answer(record=record)
+            elif record.state == write.state or (write.state == "written" and record.written_at is not None):
+                repeat = True
+            else:
+                raise SendRecordError(code="send_record_closed")
+        else:
+            before = record.state
         delivered: Literal["to_type", "queued"] | None = None
         reads = NO_TYPING_READS
-        if record.state == "queued":
+        if not repeat:
             record.updated_at = now
-        if record.state != "queued":
-            # Older clients may have recovered the typed record without advancing the mailbox.
+        if repeat:
+            # A repeat answers the record as it stands. Older clients may have
+            # recovered a typed mail delivery without advancing the mailbox.
             _acknowledge_written_mail(session=session, record=record)
         elif write.state == "queued":
             assert write.text is not None
@@ -235,6 +331,7 @@ def write_send_record(
             record.launch_seq = launch.seq
             answer = launch_writer_answer(session=session, launch=launch, active=active, screen=write.screen)
             outcome = queue_outcome(answer=answer, send_now=write.send_now)
+            record.state = "queued"
             if outcome.delivered == "to_type":
                 record.writer_state = outcome.writer_state
                 record.reason = None
@@ -246,20 +343,39 @@ def write_send_record(
                 delivered = "queued"
             else:
                 _close(record=record, state="tab_gone", reason=None)
+            if record.box not in _FIXED_LINE_BOXES:
+                queue_check(send=record, now=now)
         elif write.state == "written":
             assert write.entered_at is not None
-            _keep_digest(record=record)
-            record.written_at = min(write.entered_at.astimezone(UTC), now)
             record.launch_seq = launch.seq
-            _close(record=record, state="written", reason=None)
-            _acknowledge_written_mail(session=session, record=record)
+            if record.box == "mail_delivery":
+                _keep_digest(record=record)
+                record.written_at = min(write.entered_at.astimezone(UTC), now)
+                _close(record=record, state="written", reason=None)
+                _acknowledge_written_mail(session=session, record=record)
+            else:
+                _type(record=record, at=min(write.entered_at.astimezone(UTC), now))
+                if record.writer_state == "working" and _writer_works(session=session, record=record, at=now):
+                    # Typed at the next step of a running turn: its check starts at that turn's end.
+                    record.check_due_at = None
             if write.send_now:
                 redirect_at = record.written_at
         else:
             _close(record=record, state=write.state, reason=write.reason)
+        # A fixed line is shown nowhere after its typing, so its moves write no event.
+        if before is not None and record.state != before and record.box not in _FIXED_LINE_BOXES:
+            changes.append(record_changed(record=record, source="window"))
+        # A fixed line's prompt marks it, and it never reads.
+        if not repeat and record.state == "written" and record.typed_at is not None and record.box not in _FIXED_LINE_BOXES:
+            _read(record=record, at=record.typed_at)
+            changes.append(record_changed(record=record, source="window"))
         session.add(record)
         session.flush()
+        for change in changes:
+            append_in_transaction(session=session, event=change)
         answered = _answer(record=record, delivered=delivered, reads=reads)
+    if changes:
+        notifier_for(db_uri=db_uri).publish()
     if write.state == "written" and write.box == "mail_delivery":
         notifier_for(db_uri=db_uri).publish_state_change()
     if redirect_at is not None:
@@ -272,16 +388,17 @@ def take_send_record(*, db_uri: str, owner_user_id: str, record_id: str) -> Send
     key the route rebuilt (``record_key``), after the record closed unsent.
     The first take sets ``taken_at`` and drops the text, so no later start
     read returns the words again (``queued_sends``); a take of a record
-    already taken answers it as it stands. A record still ``queued`` is
-    refused with ``send_record_queued``, since desktop main may still type
-    it, and one the owner doesn't hold is ``not_found``."""
+    already taken answers it as it stands, and so does a take of a record
+    that Cowork typed, whose text stays for the user's Retry. A record still
+    ``queued`` is refused with ``send_record_queued``, since desktop main may
+    still type it, and one the owner doesn't hold is ``not_found``."""
     with write_transaction(db_uri=db_uri) as session:
         record = session.get(FactorySendRecordRow, record_id)
         if record is None or record.owner_user_id != owner_user_id:
             raise SendRecordError(code="not_found")
         if record.state == "queued":
             raise SendRecordError(code="send_record_queued")
-        if record.taken_at is None:
+        if record.taken_at is None and record.state in _UNSENT_STATES:
             record.taken_at = record.updated_at = datetime.now(UTC)
             record.text = None
             session.add(record)
@@ -289,36 +406,83 @@ def take_send_record(*, db_uri: str, owner_user_id: str, record_id: str) -> Send
         return _row(record=record)
 
 
+def resolve_send_record(*, db_uri: str, owner_user_id: str, record_id: str) -> SendRecordRow:
+    """The user's Resolve of the owner's text send ``record_id``, a key the
+    route rebuilt (``record_key``): a record in ``SEND_RECORD_RETRY_STATES``
+    moves to ``resolved``, keeps its reason and drops its text, which no
+    Retry needs anymore. A record already resolved answers as it stands, any
+    other is refused with ``send_record_not_open``, and one the owner
+    doesn't hold is ``not_found``."""
+    with write_transaction(db_uri=db_uri) as session:
+        record = session.get(FactorySendRecordRow, record_id)
+        if record is None or record.owner_user_id != owner_user_id:
+            raise SendRecordError(code="not_found")
+        if record.state == "resolved":
+            return _row(record=record)
+        if record.state not in SEND_RECORD_RETRY_STATES:
+            raise SendRecordError(code="send_record_not_open")
+        record.state = "resolved"
+        record.resolved_at = record.updated_at = datetime.now(UTC)
+        record.text = None
+        record.check_due_at = None
+        session.add(record)
+        session.flush()
+        append_in_transaction(session=session, event=record_changed(record=record, source="window"))
+        row = _row(record=record)
+    notifier_for(db_uri=db_uri).publish()
+    return row
+
+
+def list_send_records(*, db_uri: str, owner_user_id: str, session_id: str) -> SendRecordList:
+    """The owner's records to ``session_id`` in ``SEND_RECORD_AFTER_STATES``,
+    oldest first, each with its text, which the box that sent them shows."""
+    record = FactorySendRecordRow
+    with read_transaction(db_uri=db_uri) as session:
+        rows = session.exec(select(record).where(
+            record.owner_user_id == owner_user_id, record.session_id == session_id, col(record.box).not_in(_FIXED_LINE_BOXES),
+            col(record.state).in_(sorted(SEND_RECORD_AFTER_STATES)),
+        ).order_by(col(record.created_at), col(record.record_id))).all()
+        return SendRecordList(records=[_row(record=found) for found in rows])
+
+
 def close_send_records_at_records_delete(*, session: Session, session_id: str) -> int:
     """At a records delete of an agent whose launch stays open, close each of
     its ``queued`` send records for good: ``removed`` with no reason, with
     ``records_deleted_at`` set, and with the text, its digest, the writer's
-    answer and the typed mark dropped. Desktop main may still hold the item
-    in its queue, and its next write gets ``send_record_closed``, so it drops
-    the item rather than make the record again and type the text. No read
-    lists such a record, and no prompt marks it. The delete removes every
-    other record of the session, and every one once the launch is closed.
-    Runs in the delete's transaction; the number of records it closed."""
+    answer, the typed mark and the queue check dropped. Desktop main may
+    still hold the item in its queue, and its next write gets
+    ``send_record_closed``, so it drops the item rather than make the record
+    again and type the text. No read lists such a record, and no prompt
+    marks it. The delete removes every other record of the session, and
+    every one once the launch is closed. Runs in the delete's transaction;
+    the number of records it closed."""
     now = datetime.now(UTC)
     record = FactorySendRecordRow
     return session.execute(sa.update(record).where(
         col(record.session_id) == session_id, col(record.state) == "queued",
     ).values(
         state="removed", reason=None, text=None, text_sha256=None, text_length=None, writer_state=None,
-        typed_at=None, mail_ids=None, updated_at=now, records_deleted_at=now,
+        typed_at=None, reading_turn_index=None, check_due_at=None, mail_ids=None, updated_at=now,
+        records_deleted_at=now,
     )).rowcount
 
 
+#: The states of a record that closed unsent, whose text waits for a box to
+#: take the words back.
+_UNSENT_STATES = ("tab_gone", "removed")
+
+
 def _close(
-    *, record: FactorySendRecordRow, state: Literal["written", "tab_gone", "removed"],
-    reason: SendRecordReason | None,
+    *, record: FactorySendRecordRow, state: Literal["written", "tab_gone", "removed"], reason: SendRecordReason | None,
 ) -> None:
-    """Move the record to its final ``state`` with ``reason``. A written
-    record drops its text, which went into the writer's tab, and keeps the
-    ``writer_state`` it was typed at. A record that closed unsent keeps its
-    text until a box takes the words back (``take_send_record``)."""
+    """Close the record as ``state`` with ``reason``: a mail delivery at its
+    typing (``written``), which drops its fixed text, or any record unsent
+    (``tab_gone``, ``removed``), which keeps its text until a box takes the
+    words back (``take_send_record``). A mail delivery closed unsent drops
+    its text and releases its mail batch instead."""
     record.state = state
     record.reason = reason
+    record.check_due_at = None
     if state == "written":
         record.text = None
     else:
@@ -327,6 +491,56 @@ def _close(
             # A fixed line has no box to go back to.
             record.text = None
             record.mail_ids = None
+
+
+def _type(*, record: FactorySendRecordRow, at: datetime) -> None:
+    """Move the record to ``written`` at Cowork's Enter ``at``: it keeps its
+    text for a later Retry, the digest the typed mark matches a prompt's end
+    against, and the ``writer_state`` it was typed at, and waits for the
+    prompt that carries it until its submit check."""
+    _keep_digest(record=record)
+    record.written_at = at
+    record.state = "written"
+    record.reason = None
+    # A fixed line wants no answer, so nothing checks that a prompt carried it.
+    if record.box not in _FIXED_LINE_BOXES:
+        submit_check(send=record, since=at)
+
+
+def _writer_works(*, session: Session, record: FactorySendRecordRow, at: datetime) -> bool:
+    """Whether a turn of the record's writer, in its newest launch, ran at ``at``."""
+    launch = launch_of(session=session, session_id=record.session_id, seq=UNSTORED_SEQ)
+    return launch is not None and LaunchTurns(session=session, launch=launch).runs_at(place=Place(at=at, seq=UNSTORED_SEQ))
+
+
+def _read(*, record: FactorySendRecordRow, at: datetime) -> None:
+    """Move the record to ``read`` at ``at``, the prompt that carried its
+    text, whose turn the record keeps as its reading turn."""
+    record.state = "read"
+    record.reason = None
+    record.read_at = at
+    record.check_due_at = None
+
+
+def _clear_typing(*, record: FactorySendRecordRow) -> None:
+    """Drop what the record's last typing left: its Enter and digest, its
+    typed mark and reading turn, its read time and its check, so the user's
+    Retry or Ask again types it as a first send and its prompt marks it
+    again."""
+    record.reason = None
+    record.text_sha256 = record.text_length = None
+    record.written_at = record.typed_at = record.read_at = record.check_due_at = None
+    record.reading_turn_index = None
+
+
+def _answer_record(*, record: FactorySendRecordRow, at: datetime) -> None:
+    """Mark the record answered at ``at`` and drop its text, which no Retry needs anymore."""
+    record.state = "answered"
+    record.reason = None
+    record.updated_at = at
+    record.answered_at = record.answered_at or at
+    record.text = None
+    record.check_due_at = None
 
 
 def _answer(
@@ -348,46 +562,66 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
 
     A ``queued`` record whose text a prompt already took as typed
     (``typed_at``) was typed, though its ``written`` write never landed:
-    the read first closes it as ``written`` at that prompt, with the
-    digest of its text kept and the text dropped. The read then lists the
-    ``queued`` tray sends with their notes, the other ``queued`` records
-    with their text, and the records that closed ``tab_gone`` or
+    the read first moves it to ``written`` at that prompt, with its text and
+    the digest of its text kept, and reads it at that prompt. The read then
+    lists the ``queued`` tray sends with their notes, the other ``queued``
+    records with their text, and the records that closed ``tab_gone`` or
     ``removed`` with their text, whose words no box took back yet."""
     record = FactorySendRecordRow
     owned = record.owner_user_id == owner_user_id
+    changes: list[SendRecordChanged] = []
     recovered_mail = False
     with write_transaction(db_uri=db_uri) as session:
         now = datetime.now(UTC)
         for typed in session.exec(select(record).where(
             owned, record.state == "queued", col(record.typed_at).is_not(None),
         )).all():
-            _keep_digest(record=typed)
-            typed.written_at = typed.typed_at
+            assert typed.typed_at is not None
             typed.updated_at = now
-            _close(record=typed, state="written", reason=None)
-            _acknowledge_written_mail(session=session, record=typed)
-            recovered_mail |= typed.box == "mail_delivery"
+            if typed.box == "mail_delivery":
+                # A mail delivery's fixed text closes at its typing and advances the mailbox.
+                _keep_digest(record=typed)
+                typed.written_at = typed.typed_at
+                _close(record=typed, state="written", reason=None)
+                _acknowledge_written_mail(session=session, record=typed)
+                recovered_mail = True
+            else:
+                _type(record=typed, at=typed.typed_at)
+                _read(record=typed, at=typed.typed_at)
+                changes.append(record_changed(record=typed, source="window"))
             session.add(typed)
         session.flush()
+        for change in changes:
+            append_in_transaction(session=session, event=change)
         oldest_first = (col(record.created_at), col(record.record_id))
         queued = session.exec(select(record).where(
             owned, record.state == "queued", col(record.typed_at).is_(None),
         ).order_by(*oldest_first)).all()
         returned = session.exec(select(record).where(
-            owned, col(record.state).in_(("tab_gone", "removed")), col(record.text).is_not(None),
+            owned, col(record.state).in_(_UNSENT_STATES), col(record.text).is_not(None),
             col(record.taken_at).is_(None),
         ).order_by(*oldest_first)).all()
-        answer = QueuedSends(
+        read = QueuedSends(
             tray=queued_tray_sends(session=session, owner_user_id=owner_user_id),
             records=[_row(record=found) for found in queued],
             returned=[_row(record=found) for found in returned],
         )
+    if changes:
+        notifier_for(db_uri=db_uri).publish()
     if recovered_mail:
         notifier_for(db_uri=db_uri).publish_state_change()
-    return answer
+    return read
 
 
-def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime) -> list[PromptSpan]:
+class TypedMark(NamedTuple):
+    """The ``typed`` span a prompt carries over a text send's words, and the
+    change event of the record the prompt read."""
+
+    spans: list[PromptSpan]
+    changed: SendRecordChanged | None = None
+
+
+def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime) -> TypedMark:
     """The ``typed`` span of the text send the prompt ``started``, stamped
     ``at``, carries at its end, as typed alone or after the user's draft by
     Send anyway, and the record it marks; empty when it carries none. A
@@ -400,28 +634,42 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     of that end the comparison keeps to the last (``submitted_positions``).
     Each record marks one turn at most. The candidates are the unmarked
     records of the session's newest launch placed at or before ``at`` and
-    no more than ``TRAY_SENDING_TIMEOUT`` before it, and the longest text
-    that matches marks the prompt, so an older text that ends a newer one
-    never takes the newer one's mark. Among equals a written record goes
-    before a queued one, since Cowork's Enter is proof that it typed, and
-    then the oldest. A
-    written record is placed at Cowork's Enter (``written_at``). The
+    no more than ``TRAY_SENDING_TIMEOUT`` before it, where a record typed at
+    the next step of a running turn counts from that turn's end, when its
+    submit check starts, and counts while the turn runs; and the
+    ``needs_attention`` records no prompt carried by their submit check
+    (``typed_not_sent``), however long before: the user may submit the text
+    that waits in the input late. The longest text that matches marks the
+    prompt, so an older text that ends a newer one never takes the newer
+    one's mark. Among equals a record Cowork's Enter typed goes before a
+    queued one, since that Enter is proof that it typed, and then the
+    oldest. A typed record is placed at Cowork's Enter (``written_at``). The
     prompt's hook can land before desktop main's written write, so a
     ``queued`` record whose latest answer was ``to_type`` counts too, placed
-    at that answer, and its written write keeps the mark."""
+    at that answer, and its written write keeps the mark.
+
+    The mark keeps the prompt's turn as the record's reading turn, and
+    reads a typed record at ``at``; a ``queued`` one is read at its written
+    write (``write_send_record``)."""
     prompt = started.data.prompt
     if not prompt or started.session_id is None:
-        return []
+        return TypedMark(spans=[])
     launch = launch_of(session=session, session_id=started.session_id, seq=UNSTORED_SEQ)
     if launch is None:
-        return []
+        return TypedMark(spans=[])
     earliest = at - TRAY_SENDING_TIMEOUT
     record = FactorySendRecordRow
     candidates = session.exec(select(record).where(
         record.session_id == started.session_id, record.owner_user_id == started.user_id,
         record.project_id == started.project_id, record.launch_seq == launch.seq, col(record.typed_at).is_(None),
         or_(
-            and_(record.state == "written", col(record.written_at) <= at, col(record.written_at) >= earliest),
+            and_(record.state == "written", col(record.written_at) <= at, or_(
+                col(record.written_at) >= earliest,
+                and_(col(record.box).not_in(_FIXED_LINE_BOXES), or_(
+                    col(record.check_due_at).is_(None), col(record.check_due_at) >= earliest + SUBMIT_CHECK,
+                )),
+            )),
+            and_(record.state == "needs_attention", record.reason == "typed_not_sent", col(record.written_at) <= at),
             and_(
                 record.state == "queued", col(record.writer_state).is_not(None),
                 col(record.updated_at) <= at, col(record.updated_at) >= earliest,
@@ -429,7 +677,7 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
         ),
     )).all()
     if not candidates:
-        return []
+        return TypedMark(spans=[])
     # The prompt's comparison form, each character with the place in the prompt it comes from.
     visible, kept = submitted_positions(text=prompt)
     form = [(char, place) for char, place in zip(visible, kept, strict=True) if char != "\t"]
@@ -438,7 +686,7 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     compared = "".join(char for char, _ in form)
     matched: list[tuple[int, FactorySendRecordRow]] = []
     for found in candidates:
-        if found.state == "written":
+        if found.state != "queued":
             digest, length = found.text_sha256, found.text_length
         else:
             assert found.text is not None
@@ -450,15 +698,208 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
             continue
         matched.append((length, found))
     if not matched:
-        return []
-    # The longest text first, then a written record before a queued one, then the oldest record.
+        return TypedMark(spans=[])
+    # The longest text first, then a typed record before a queued one, then the oldest record.
     length, found = min(matched, key=lambda match: (
-        -match[0], match[1].state != "written", match[1].written_at or match[1].updated_at, match[1].record_id,
+        -match[0], match[1].written_at is None, match[1].written_at or match[1].updated_at, match[1].record_id,
     ))
     found.typed_at = at
+    found.reading_turn_index = started.data.turn_index
+    changed = None
+    # A fixed line, a mail delivery's nudge or a Sign off's line, wants no
+    # answer: its prompt marks it, and it never reads.
+    if found.state != "queued" and found.box not in _FIXED_LINE_BOXES:
+        _read(record=found, at=at)
+        found.updated_at = at
+        changed = record_changed(record=found, source="sidecar")
     session.add(found)
     if found.box in _FIXED_LINE_BOXES:
         # Cowork's fixed line is no person's words, so the rule card's quote check never counts it as typed. The mark
         # stays, so the start read still closes the record as written (queued_sends).
-        return []
-    return [PromptSpan(start=form[len(form) - length][1], end=form[-1][1] + 1, origin="typed")]
+        return TypedMark(spans=[], changed=changed)
+    return TypedMark(spans=[PromptSpan(start=form[len(form) - length][1], end=form[-1][1] + 1, origin="typed")],
+                     changed=changed)
+
+
+def _writer_records(
+    *, session: Session, session_id: str, user_id: str, project_id: str, matching: ColumnElement[bool],
+) -> list[FactorySendRecordRow]:
+    """The writer's records that match ``matching``, oldest first."""
+    record = FactorySendRecordRow
+    return list(session.exec(select(record).where(
+        record.session_id == session_id, record.owner_user_id == user_id, record.project_id == project_id,
+        matching,
+    ).order_by(col(record.created_at), col(record.record_id))).all())
+
+
+def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
+    """At the writer's turn end ``end``, stored as ``row``: move the queue
+    check of each ``queued`` record that has one on to count from the end
+    when that is later than its queuing, start the submit check of each
+    ``written`` record typed at the next step of the ended turn, and settle each ``read`` record
+    whose reading turn the end ended in the writer's newest launch, with the
+    tray's outcome of that end (``tray_joins.end_outcome``). A Stop answers a
+    Chat record when it ends the reading turn as its own with a reply, and
+    a coordinator-panel record when the writer sent the user a message in
+    the reading turn (``tray_joins.mailed_user``); a Stop without that
+    answer leaves the record ``finished_unanswered``, and every other end
+    moves it to ``needs_attention``. Runs in the transaction that stores
+    ``end``, after it is stored (``tray_joins.read_drained_sends``)."""
+    if end.session_id is None:
+        return
+    record = FactorySendRecordRow
+
+    def writer_records(*, matching: ColumnElement[bool]) -> list[FactorySendRecordRow]:
+        assert end.session_id is not None
+        return _writer_records(
+            session=session, session_id=end.session_id, user_id=end.user_id, project_id=end.project_id,
+            matching=matching,
+        )
+
+    for queued in writer_records(matching=and_(record.state == "queued", col(record.check_due_at).is_not(None))):
+        assert queued.check_due_at is not None
+        queued.check_due_at = max(queued.check_due_at, row.at + QUEUED_CHECK)
+        session.add(queued)
+    # A record typed at the next step of the turn this end ended, that no
+    # prompt carried yet, gets its submit check from the end.
+    for typed in writer_records(matching=and_(
+        record.state == "written", col(record.box).not_in(_FIXED_LINE_BOXES), col(record.check_due_at).is_(None),
+        col(record.written_at) <= row.at,
+    )):
+        submit_check(send=typed, since=row.at)
+        session.add(typed)
+    outcome = end_outcome(end=end)
+    if outcome is None:
+        return
+    reading = writer_records(matching=and_(
+        record.state == "read", col(record.box).not_in(_FIXED_LINE_BOXES), col(record.reading_turn_index).is_not(None),
+    ))
+    launch = launch_of(session=session, session_id=end.session_id, seq=UNSTORED_SEQ) if reading else None
+    if launch is None:
+        return
+    place = Place(at=row.at, seq=row.seq)
+    turns = LaunchTurns(session=session, launch=launch)
+    ending = turns.ended_at(place=place)
+    replied = turns.replied_at(place=place)
+    reply: str | None = None
+    if isinstance(end, TurnEnded):
+        closed = turns.list_closed(prompt_id=end.prompt_id)
+        ending |= closed
+        replied |= closed
+        reply = stop_reply(data=row.data)
+    for found in reading:
+        assert found.reading_turn_index is not None
+        if found.launch_seq != launch.seq or found.reading_turn_index not in ending:
+            continue
+        if outcome != "stop":
+            attend(send=found, reason=outcome, at=row.at)
+        else:
+            assert isinstance(end, TurnEnded)
+            if end.data.user_stop:
+                continue
+            mailed = None
+            if found.box == "dock":
+                read = Place(at=found.read_at or found.created_at, seq=0)
+                after = turns.drain(turn_index=found.reading_turn_index) or read
+                mailed = mailed_user(session=session, send=found, after=after, until=place)
+            if found.box == "chat_view" and reply is not None and found.reading_turn_index in replied:
+                _answer_record(record=found, at=row.at)
+            elif mailed is not None:
+                _answer_record(record=found, at=mailed)
+            else:
+                found.state = "finished_unanswered"
+                found.reason = None
+                found.updated_at = row.at
+        session.add(found)
+        append_in_transaction(session=session, event=record_changed(record=found, source="sidecar"))
+
+
+def answer_records_with_mail(*, session: Session, mail: MailSent, row: FactoryEventRow) -> None:
+    """Answer each ``read`` coordinator-panel record of the sender's whose
+    reading turn runs in its newest launch, out of Claude Code's queue, when
+    the sender sent the user a message, stored as ``row``. A Chat record
+    waits for its reply (``settle_records_at_turn_end``). Runs in the
+    transaction that stores ``mail``, after it is stored
+    (``tray_joins.answer_sends_with_mail``), which only calls it for a
+    message to the user."""
+    if mail.session_id is None:
+        return
+    record = FactorySendRecordRow
+    reading = _writer_records(
+        session=session, session_id=mail.session_id, user_id=mail.user_id, project_id=mail.project_id,
+        matching=and_(record.state == "read", record.box == "dock", col(record.reading_turn_index).is_not(None)),
+    )
+    launch = launch_of(session=session, session_id=mail.session_id, seq=UNSTORED_SEQ) if reading else None
+    if launch is None:
+        return
+    turns = LaunchTurns(session=session, launch=launch)
+    for found in reading:
+        assert found.reading_turn_index is not None
+        if found.launch_seq != launch.seq or not turns.is_open(turn_index=found.reading_turn_index):
+            continue
+        if turns.waits_in_queue(turn_index=found.reading_turn_index):
+            continue
+        _answer_record(record=found, at=row.at)
+        session.add(found)
+        append_in_transaction(session=session, event=record_changed(record=found, source="sidecar"))
+
+
+def attend_records_at_launch_end(
+    *, session: Session, session_id: str, user_id: str, project_id: str, before: int, at: datetime,
+    attention: TrayAttentionReason,
+) -> None:
+    """When the writer's launch stored before ``before`` ends at ``at``, a
+    newer launch starts or Cowork quits, move each record of an older launch
+    that a prompt read to ``needs_attention`` for ``attention``, as a read
+    tray send moves (``tray_joins.return_undrainable_sends``). A ``queued``
+    record that a prompt marked, whose written write never landed, is
+    typed and read at that prompt first. A ``written`` record no prompt
+    carried waits for its submit check."""
+    record = FactorySendRecordRow
+    for found in _writer_records(
+        session=session, session_id=session_id, user_id=user_id, project_id=project_id,
+        matching=and_(col(record.launch_seq) < before, col(record.box).not_in(_FIXED_LINE_BOXES), or_(
+            record.state == "read",
+            and_(record.state == "queued", col(record.reading_turn_index).is_not(None)),
+        )),
+    ):
+        if found.state == "queued":
+            assert found.typed_at is not None
+            _type(record=found, at=found.typed_at)
+            _read(record=found, at=found.typed_at)
+        attend(send=found, reason=attention, at=at)
+        session.add(found)
+        append_in_transaction(session=session, event=record_changed(record=found, source="sidecar"))
+
+
+def due_records(*, now: datetime) -> tuple[ColumnElement[bool], ...]:
+    """The records whose check fell due by ``now`` and that still wait on
+    it: a ``written`` one no prompt carried, and a ``queued`` one no prompt
+    marked that doesn't wait on the user's dialog (``needs_you``)."""
+    record = FactorySendRecordRow
+    return (
+        col(record.check_due_at).is_not(None), col(record.check_due_at) <= now,
+        or_(
+            record.state == "written",
+            and_(record.state == "queued", col(record.typed_at).is_(None),
+                 or_(col(record.reason).is_(None), record.reason != "needs_you")),
+        ),
+    )
+
+
+def settle_due_records(*, session: Session, now: datetime) -> int:
+    """Move each record whose check fell due by ``now`` to
+    ``needs_attention`` at ``now``, ``typed_not_sent`` or
+    ``queued_too_long``, with its change event; how many moved. Runs under
+    the writer lock (``tray_checks.settle_due_sends``)."""
+    record = FactorySendRecordRow
+    due = session.exec(select(record).where(*due_records(now=now)).order_by(
+        col(record.check_due_at), col(record.record_id),
+    )).all()
+    for found in due:
+        attend(send=found, reason="queued_too_long" if found.state == "queued" else "typed_not_sent", at=now)
+        session.add(found)
+    session.flush()
+    for found in due:
+        append_in_transaction(session=session, event=record_changed(record=found, source="sidecar"))
+    return len(due)
