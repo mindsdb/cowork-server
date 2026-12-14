@@ -12,11 +12,14 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
+from cowork.capability_tokens import SessionScope
 from cowork.factory.contract import LaunchMode
 from cowork.factory.coordinator_successors import visible_coordinator
-from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
+from cowork.factory.events import END_AGENT_REASON, Harness, SessionLaunchingData
 from cowork.factory.library_listing import listed
-from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow, PageVersionRow
+from cowork.factory.models import (
+    FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow,
+)
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
@@ -202,6 +205,18 @@ def last_launch_state_in_transaction(*, session: Session, session_id: str) -> tu
         return None
     row, active = result
     return row, active
+
+
+def launch_scope(*, db_uri: str, launch: FactoryEventRow) -> SessionScope:
+    """The scope a Factory capability of ``launch`` acts under. ``launch`` is a launcher's ``session.launching`` row
+    in the store at ``db_uri``, whose harness the caller has checked. The scope holds the launch's account, project,
+    work item, harness and seq, and the agent and sign-in its data names."""
+    data = SessionLaunchingData.model_validate(launch.data)
+    return SessionScope(
+        db_uri=db_uri, user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
+        harness=cast(Harness, launch.harness), flow_agent=data.flow_agent, launch_mode=data.launch_mode,
+        launch_seq=launch.seq,
+    )
 
 
 def last_launch_state(*, db_uri: str, session_id: str) -> tuple[FactoryEventRow, bool] | None:
@@ -439,56 +454,47 @@ def coordinator_launch_in_transaction(*, session: Session, user_id: str, project
     return newest if row.launch_seq == newest.seq and row.action_code == "resume" else None
 
 
-def latest_findings_page_ids_in_transaction(
-    *, session: Session, user_id: str, project_id: str, session_ids: Collection[str],
+def latest_page_ids_in_transaction(
+    *, session: Session, user_id: str, project_id: str, session_ids: Collection[str], kinds: Collection[str],
 ) -> dict[str, str]:
-    """The findings page each session most recently saved in this project, among the listed pages, by
-    session ID, in the caller's transaction: a writer's own newest findings page, or else the findings page an
-    update agent saved its newest version of (``cowork.factory.library_update``). A session that saved none has
-    no entry."""
+    """The page of one of ``kinds`` each session most recently saved with ``library_write`` in this project, among
+    the listed pages, by session ID, in the caller's transaction. A session that saved none has no entry.
+
+    Each ``library_write`` save appends ``report.written`` under the session that saved it, whether the page is
+    the session's own or one it updates through its grant (``cowork.factory.library_update``). The session's
+    newest such event on a listed page of ``kinds`` names the page, in the stream's order, so two saves in one
+    instant still rank. A save of the same page by the user, by another session or outside Cowork leaves the
+    session's page as it is. An archived page doesn't count, so the session's save before it names the page.
+    A resume card appends no ``report.written`` and never counts. One query reads every session."""
+    saved_page_id = col(FactoryEventRow.data)["page_id"].as_string()
+    # The page's owner and project scope the saves. A filter on the event's own user could lead SQLite to
+    # ux_factory_events_user_seq, which reads every event of the user.
     ranked = select(
-        LibraryPageRow.writer_session_id, LibraryPageRow.page_id,
+        FactoryEventRow.session_id, LibraryPageRow.page_id,
         func.row_number().over(
-            partition_by=LibraryPageRow.writer_session_id,
-            order_by=(col(LibraryPageRow.updated_at).desc(), col(LibraryPageRow.page_id)),
+            partition_by=FactoryEventRow.session_id,
+            # Ordered on an expression, which no index serves, so SQLite finds each session's few saves through
+            # ix_factory_event_turn_boundary (session_id, kind) and sorts those. Ordered on the column, it could
+            # walk all of the session's events through ix_factory_events_session_seq.
+            order_by=(col(FactoryEventRow.seq) + 0).desc(),
         ).label("newest"),
-    ).where(
+    ).join(LibraryPageRow, col(LibraryPageRow.page_id) == saved_page_id).where(
+        col(FactoryEventRow.session_id).in_(session_ids),
+        FactoryEventRow.kind == "report.written",
         LibraryPageRow.owner_user_id == user_id,
         LibraryPageRow.project_id == project_id,
-        col(LibraryPageRow.writer_session_id).in_(session_ids),
-        LibraryPageRow.kind == "findings",
+        col(LibraryPageRow.kind).in_(kinds),
         listed(),
     ).subquery()
-    found = dict(session.exec(select(ranked.c.writer_session_id, ranked.c.page_id).where(ranked.c.newest == 1)).all())
-    rest = [session_id for session_id in session_ids if session_id not in found]
-    if not rest:
-        return found
-    # A session saves a version of a page it didn't write only through its update grant.
-    actor_id = col(PageVersionRow.actor)["id"].as_string()
-    updated = select(
-        actor_id.label("session_id"), PageVersionRow.page_id,
-        func.row_number().over(
-            partition_by=actor_id,
-            order_by=(col(PageVersionRow.created_at).desc(), col(PageVersionRow.version).desc()),
-        ).label("newest"),
-    ).join(LibraryPageRow, col(LibraryPageRow.page_id) == col(PageVersionRow.page_id)).where(
-        LibraryPageRow.owner_user_id == user_id,
-        LibraryPageRow.project_id == project_id,
-        LibraryPageRow.kind == "findings",
-        listed(),
-        col(PageVersionRow.actor)["kind"].as_string() == "session",
-        actor_id.in_(rest),
-    ).subquery()
-    found.update(session.exec(select(updated.c.session_id, updated.c.page_id).where(updated.c.newest == 1)).all())
-    return found
+    return dict(session.exec(select(ranked.c.session_id, ranked.c.page_id).where(ranked.c.newest == 1)).all())
 
 
 def latest_findings_page_id(*, db_uri: str, user_id: str, project_id: str, session_id: str) -> str | None:
-    """Return the findings page this writer most recently saved in this
+    """Return the findings page this session most recently saved in this
     project, among the listed pages."""
     with read_transaction(db_uri=db_uri) as db:
-        return latest_findings_page_ids_in_transaction(
-            session=db, user_id=user_id, project_id=project_id, session_ids=[session_id],
+        return latest_page_ids_in_transaction(
+            session=db, user_id=user_id, project_id=project_id, session_ids=[session_id], kinds=("findings",),
         ).get(session_id)
 
 

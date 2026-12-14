@@ -14,7 +14,7 @@ from cowork.factory.events import STREAM_SOURCES, Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.session_launches import (
-    continued_predecessors, latest_findings_page_ids_in_transaction, open_session_ids_in_transaction,
+    continued_predecessors, latest_page_ids_in_transaction, open_session_ids_in_transaction,
 )
 from cowork.factory.session_state import SessionProjection, SessionRow, SessionState, reduce_session
 from cowork.factory.session_stops import confirmation, forget_stop, signal_attempt
@@ -254,8 +254,9 @@ def list_project_sessions(*, db_uri: str, user_id: str, project_id: str) -> list
         ended = [row.session_id for row in rows if row.session_id not in open_ids]
         dropped = set(ended[:max(len(ended) - SESSION_LIST_ENDED_LIMIT, 0)])
         listed = [row for row in rows if row.session_id not in dropped]
-        findings = latest_findings_page_ids_in_transaction(
+        findings = latest_page_ids_in_transaction(
             session=session, user_id=user_id, project_id=project_id, session_ids=[row.session_id for row in listed],
+            kinds=("findings",),
         )
     return [
         SessionSummary(

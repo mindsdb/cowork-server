@@ -128,6 +128,10 @@ class TurnContext(BaseModel):
     # The turn's model and effort (TurnLifecycle.picks); None when the code
     # that started the turn read none.
     picks: TurnPicks | None = None
+    # The Factory Stop wrap-up this turn was started for
+    # (TurnLifecycle.wrap_up_attempt_id). Only an in-process caller sets it,
+    # never an HTTP request.
+    wrap_up_attempt_id: str | None = None
 
 
 #: "shutdown" is the server's own shutdown or restart; "interrupted" covers the
