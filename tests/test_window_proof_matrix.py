@@ -87,7 +87,14 @@ ATTACHMENT_AVAILABILITY = Call("/api/v1/factory/library/pages/attachment/availab
 #: branch routes run Git with the caller's environment, Settings writes
 #: persist the signed-in user's kind rows and default picks for future starts,
 #: and a Project's extra folders widen what every agent of the Project can write.
+#: Resume reads private note and turn data, and can authorize another turn or a new agent.
 FAIL_CLOSED_WITHOUT_AUTHENTICATION = {
+    Call("/api/v1/factory/sessions/{session_id}/resume", "GET"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/confirm", "POST"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/signal", "GET"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/receipt", "POST"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/missing-transcript", "POST"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/continuation", "POST"),
     Call("/api/v1/factory/worktrees/preview", "POST"),
     Call("/api/v1/factory/worktrees/authority/{session_id}", "GET"),
     Call("/api/v1/factory/worktrees/reacquire", "POST"),
