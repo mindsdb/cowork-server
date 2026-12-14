@@ -533,7 +533,7 @@ async def test_a_stop_routes_reconcile_waits_for_the_turn_ends_refused_send_to_c
     service, engine = local_engine
     _parser_repository(tmp_path, add_work_item_project_resources)
     refused, route_reconciles, route_reconciled = threading.Event(), threading.Event(), threading.Event()
-    clear, reconcile = engine_plan_go._clear_claim, engine_plan_go.reconcile_writer
+    clear, reconcile = engine_plan_go.clear_claim, engine_plan_go.reconcile_writer
 
     def clear_once_the_route_reconciles(*, db_uri, claim):
         refused.set()
@@ -553,7 +553,7 @@ async def test_a_stop_routes_reconcile_waits_for_the_turn_ends_refused_send_to_c
         session_id, plan = await _running_plan_turn(client, factory_home, service, engine, body)
         assert (await approve_plan(client, plan)).status_code == 200
         # From here on, only the cancel route's reconcile and the turn end's clear go through these.
-        monkeypatch.setattr(engine_plan_go, "_clear_claim", clear_once_the_route_reconciles)
+        monkeypatch.setattr(engine_plan_go, "clear_claim", clear_once_the_route_reconciles)
         monkeypatch.setattr(engine_plan_go, "reconcile_writer", route_reconcile)
         running = await asyncio.to_thread(
             until, lambda: (turn := service._running.get(session_id)) and turn.turn_id and turn)
@@ -999,7 +999,7 @@ async def test_two_senders_that_read_the_same_due_go_start_one_build_turn(
         barrier.wait()
         return claim(**call)
 
-    monkeypatch.setattr(engine_plan_go, "_sender_lock", lambda session_id: nullcontext())
+    monkeypatch.setattr(engine_plan_go, "sender_lock", lambda session_id: nullcontext())
     monkeypatch.setattr(engine_plan_go, "_claim_go", claim_once_both_read)
     engine.block_until_release, engine.release_timeout = True, 30
     engine.release_events.clear()
