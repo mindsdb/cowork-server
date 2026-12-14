@@ -83,9 +83,9 @@ def validate_theme(raw: Any) -> dict[str, Any]:
     missing = [key for key in THEME_KEYS if key not in raw]
     if missing:
         raise ThemeError(f"theme needs {', '.join(missing)}.")
-    if not isinstance(raw["font"], str) or raw["font"] not in FONTS:
+    if raw["font"] not in FONTS:
         raise ThemeError(f"font is one of {', '.join(FONTS)}.")
-    if not isinstance(raw["tabs"], str) or raw["tabs"] not in TAB_POSITIONS:
+    if raw["tabs"] not in TAB_POSITIONS:
         raise ThemeError(f"tabs is one of {', '.join(TAB_POSITIONS)}.")
     text = _colour(raw["text"], "text")
     background = _colour(raw["background"], "background")

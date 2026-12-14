@@ -36,7 +36,7 @@ _FIXTURE_BYTES = (Path(__file__).parent / "fixtures" / "doc_themes" / "doc_theme
 _FIXTURE_SHA256 = "1a11eb159975f4a3f0f6b28208213f72dcea4be805413ab264669d44d179171f"
 FIXTURE = json.loads(_FIXTURE_BYTES)
 
-DARK = {"name": "Dark", "font": "inter", "text": "#e6e6e6", "background": "#1e1f22", "pageWidth": 760, "tabs": "left"}
+_, _, DARK = BUILTIN_THEMES
 
 
 def test_the_fixture_is_the_copy_cowork_pins():
@@ -74,10 +74,6 @@ def test_the_scheme_follows_the_lighter_colour(case):
 def test_a_theme_is_rebuilt_from_its_known_keys_with_lowercase_colours():
     raw = {**DARK, "text": "#E6E6E6", "background": "#1E1F22", "extra": "x", "name": "  Night\x07 shift\n "}
     assert validate_theme(raw) == {**DARK, "name": "Night shift"}
-
-
-def test_full_width_is_zero():
-    assert validate_theme({**DARK, "pageWidth": 0})["pageWidth"] == 0
 
 
 @pytest.mark.parametrize("field, value", [

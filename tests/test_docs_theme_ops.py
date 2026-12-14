@@ -10,9 +10,10 @@ from cowork.docs.ops import AGENT_OP_NAMES, apply_ops, build_new_doc
 from cowork.docs.prompt import EDIT_DOC_SCHEMA
 from cowork.docs.service import apply, create_doc
 from cowork.docs.store import load_doc
+from cowork.docs.theme import BUILTIN_THEMES
 from cowork.docs.undo import undo_ops
 
-DARK = {"name": "Dark", "font": "inter", "text": "#e6e6e6", "background": "#1e1f22", "pageWidth": 760, "tabs": "left"}
+_, _, DARK = BUILTIN_THEMES
 CUSTOM = {**DARK, "name": "Custom", "font": "mono", "pageWidth": 1000, "tabs": "right"}
 
 

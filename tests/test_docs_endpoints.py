@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.docs.hub import DOC_PUBLISHED
+from cowork.docs.theme import BUILTIN_THEMES
 from cowork.services.projects import GENERAL_PROJECT_ID
 
 
@@ -1466,7 +1467,7 @@ def test_clipboard_needs_a_block(client, doc):
 
 # ---------------------------------------------------------------- appearance
 
-DARK = {"name": "Dark", "font": "inter", "text": "#e6e6e6", "background": "#1e1f22", "pageWidth": 760, "tabs": "left"}
+_, _, DARK = BUILTIN_THEMES
 
 
 def test_the_read_says_this_server_takes_themes(client, doc):

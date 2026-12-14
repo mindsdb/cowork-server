@@ -24,20 +24,11 @@ from cowork.docs.theme import (
     validate_theme,
 )
 from cowork.models.doc_theme import DocTheme
-from cowork.models.skill_user_setting import LOCAL_PERSON_ID
+from cowork.services.skill_user_settings import personal_owner_id
 
 
 def theme_owner_id(scope: TenantScope | None) -> UUID | None:
-    """The person whose saved themes ``scope`` reads and writes: its person,
-    else the desktop's one person (LOCAL_PERSON_ID) where settings are not
-    partitioned, else None (a partitioned scope with nobody in it)."""
-    if scope is None:
-        return LOCAL_PERSON_ID
-    if scope.user_id:
-        return UUID(scope.user_id)
-    if scope.partitioned_for(PersonalResource.SETTINGS):
-        return None
-    return LOCAL_PERSON_ID
+    return personal_owner_id(scope, PersonalResource.SETTINGS)
 
 
 class DocThemeRefusal(Exception):
@@ -49,10 +40,6 @@ class DocThemeRefusal(Exception):
         self.status = status
         self.code = code
         self.message = message
-
-
-def _no_person() -> DocThemeRefusal:
-    return DocThemeRefusal(403, "no_person", "Saved themes need a signed-in person.")
 
 
 def _name_taken(name: str) -> DocThemeRefusal:
@@ -68,6 +55,11 @@ class DocThemeService:
         self.session = session
         self.owner = theme_owner_id(session.scope)
 
+    def _require_owner(self) -> UUID:
+        if self.owner is None:
+            raise DocThemeRefusal(403, "no_person", "Saved themes need a signed-in person.")
+        return self.owner
+
     def _mine(self):
         return self.session.select(DocTheme).where(DocTheme.user_id == self.owner)
 
@@ -79,8 +71,7 @@ class DocThemeService:
 
     def create(self, raw: Any) -> DocTheme:
         """Save ``raw`` as a new theme, or DocThemeRefusal."""
-        if self.owner is None:
-            raise _no_person()
+        owner = self._require_owner()
         try:
             theme = validate_theme(raw)
         except ThemeError as err:
@@ -96,7 +87,7 @@ class DocThemeService:
                 409, "limit_reached", f"You can keep {MAX_SAVED_THEMES} themes; delete one to save another."
             )
         row = DocTheme(
-            user_id=self.owner,
+            user_id=owner,
             name=theme["name"],
             name_key=key,
             font=theme["font"],
@@ -119,8 +110,7 @@ class DocThemeService:
         return row
 
     def delete(self, theme_id: str) -> None:
-        if self.owner is None:
-            raise _no_person()
+        self._require_owner()
         try:
             ident = UUID(theme_id)
         except ValueError:

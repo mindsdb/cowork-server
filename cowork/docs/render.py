@@ -956,18 +956,22 @@ PAGE_PALETTES: dict[str, dict[str, str]] = {
         "--press": "color-mix(in srgb,var(--ink) 12%,transparent)",
     },
 }
-# Where PAGE_CSS breaks its palette lines, so the generated text stays what it was.
-_PALETTE_LINE_ENDS = {
-    "light": frozenset({"--ink-2", "--accent-ink", "--green", "--purple", "--hover"}),
-    "dark": frozenset({"--ink", "--accent-ink", "--green", "--purple", "--hover"}),
-}
 
 
-def _palette_css(scheme: str) -> str:
-    ends = _PALETTE_LINE_ENDS[scheme]
-    items = list(PAGE_PALETTES[scheme].items())
-    return "".join(f"{name}:{value}" + ("" if n == len(items) - 1 else ";\n" if name in ends else ";")
-                   for n, (name, value) in enumerate(items))
+def _declarations(values: dict[str, str]) -> str:
+    return ";".join(f"{name}:{value}" for name, value in values.items())
+
+
+# The rail on the right: the nav stays first in the markup, so row-reverse moves it.
+_TABS_RIGHT_CSS = ("@media screen{body.tabbed.tabs-right{flex-direction:row-reverse}"
+                   ".tabs-right .doc-tabs{border-right:0;border-left:1px solid var(--line);transform-origin:right center}"
+                   ".tabs-hidden .tabs-right .doc-tabs{border-left-color:transparent;transform:translateX(12px) scale(.985)}"
+                   ".tabs-right .doc-tabs__show{left:auto;right:12px}}")
+# The strip above the page at every width. Tabs can't be hidden there, so the
+# folded state _TABS_EARLY_JS restores shows no "Show tabs" button.
+_TABS_TOP_CSS = ("@media screen{body.tabbed.tabs-top{display:block}"
+                 "body.tabs-top .doc-tabs,.js body.tabs-top .doc-tabs__show{display:none}"
+                 "body.tabs-top .doc-tabstrip{display:flex}}")
 
 
 # The page a doc opens as in a browser and is shared as: the editor's look,
@@ -975,8 +979,9 @@ def _palette_css(scheme: str) -> str:
 # and printable.
 # The editor (cowork, components/doc/doc.css) is the reference: the numbers
 # both share are pinned in tests/fixtures/docs_typography/rules.json.
-PAGE_CSS = (FONT_CSS + "\n:root{color-scheme:light dark;" + _palette_css("light") + ";--ease:cubic-bezier(.22,1,.36,1)}\n"
-            + "@media (prefers-color-scheme:dark){:root{" + _palette_css("dark") + "}}\n") + """*{box-sizing:border-box}
+PAGE_CSS = (FONT_CSS + "\n:root{color-scheme:light dark;" + _declarations(PAGE_PALETTES["light"])
+            + ";--ease:cubic-bezier(.22,1,.36,1)}\n"
+            + "@media (prefers-color-scheme:dark){:root{" + _declarations(PAGE_PALETTES["dark"]) + "}}\n") + """*{box-sizing:border-box}
 html{background:var(--bg)}
 body{margin:0;color:var(--ink-2);font:15px/1.65 """ + FONT_STACK + """;font-optical-sizing:auto;
 -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
@@ -1080,7 +1085,7 @@ body.tabbed{display:block}.doc-tabs,.js.tabs-hidden .doc-tabs__show{display:none
 .doc-tabs,.doc-tabstrip,.js.tabs-hidden .doc-tabs__show{display:none}
 .js section.tab:not(.is-active),.js .tab-title{display:block}
 .js section.tab+section.tab{margin-top:48px;padding-top:28px;border-top:1px solid var(--line)}}
-""" + code_css("light") + "@media (prefers-color-scheme:dark){" + code_css("dark") + "}"
+""" + code_css("light") + "@media (prefers-color-scheme:dark){" + code_css("dark") + "}" + _TABS_RIGHT_CSS + _TABS_TOP_CSS
 
 # The tabs as the editor shows them, one at a time. Without the script every
 # tab stays on the page and the links scroll to it. The rail's folded state is
@@ -1123,16 +1128,6 @@ _THEME_FONTS = {
     # JetBrains Mono is not embedded: a reader without it gets their system's monospace.
     "mono": '"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
 }
-# The rail on the right: the nav stays first in the markup, so row-reverse moves it.
-_TABS_RIGHT_CSS = ("@media screen{body.tabbed.tabs-right{flex-direction:row-reverse}"
-                   ".tabs-right .doc-tabs{border-right:0;border-left:1px solid var(--line);transform-origin:right center}"
-                   ".tabs-hidden .tabs-right .doc-tabs{border-left-color:transparent;transform:translateX(12px) scale(.985)}"
-                   ".tabs-right .doc-tabs__show{left:auto;right:12px}}")
-# The strip above the page at every width. Tabs can't be hidden there, so the
-# folded state _TABS_EARLY_JS restores shows no "Show tabs" button.
-_TABS_TOP_CSS = ("@media screen{body.tabbed.tabs-top{display:block}"
-                 "body.tabs-top .doc-tabs,.js body.tabs-top .doc-tabs__show{display:none}"
-                 "body.tabs-top .doc-tabstrip{display:flex}}")
 
 
 def _mix(text: str, background: str, share: int) -> str:
@@ -1155,13 +1150,12 @@ def theme_css(theme: dict[str, Any] | None) -> str:
     scheme = theme_scheme(theme)
     if scheme is not None:
         # Screen only: print keeps the light page PAGE_CSS gives it.
-        palette = ";".join(f"{name}:{value}" for name, value in PAGE_PALETTES[scheme].items())
-        tokens = ";".join(f"{name}:{_mix(theme['text'], theme['background'], share)}"
-                          for name, share in PAGE_TOKEN_MIX.items())
+        palette = _declarations(PAGE_PALETTES[scheme])
+        tokens = _declarations({name: _mix(theme["text"], theme["background"], share)
+                                for name, share in PAGE_TOKEN_MIX.items()})
         parts.append(f"@media screen{{:root{{color-scheme:{scheme};{palette};{tokens}}}{code_css(scheme)}}}")
     width = f"{theme['pageWidth']}px" if theme["pageWidth"] else "100%"
     parts.append(f"body{{font-family:{_THEME_FONTS[theme['font']]}}}.page{{max-width:{width}}}")
-    parts.append({"right": _TABS_RIGHT_CSS, "top": _TABS_TOP_CSS}.get(theme["tabs"], ""))
     return "".join(parts)
 
 
