@@ -67,7 +67,7 @@ class ComputerCapabilities(BaseModel):
     has_terminal: bool = True
     supports_local_folders: bool = True
     task_capabilities: list[TaskCapability] = Field(default_factory=list, max_length=32)
-    max_concurrent_runs: int = Field(default=4, ge=1, le=64)
+    max_concurrent_runs: int | None = Field(default=None, ge=1, le=64)
 
     @field_validator("protocol_versions", "agent_engines", "shells")
     @classmethod

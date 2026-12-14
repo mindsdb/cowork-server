@@ -10,6 +10,7 @@ without the image's shutdown bound.
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 import yaml
@@ -20,11 +21,40 @@ CHART_VALUES = REPO / "deployment" / "cowork-server" / "values.yaml"
 GRACEFUL_SHUTDOWN_FLAG = "--timeout-graceful-shutdown"
 
 
+def _final_stage() -> list[str]:
+    """The final stage's instructions, one per line: continuation lines joined
+    and comment lines dropped, as Docker reads them. Only the final stage
+    reaches the image."""
+    lines = [line for line in DOCKERFILE.read_text().splitlines() if not line.lstrip().startswith("#")]
+    instructions: list[str] = []
+    pending = ""
+    for line in lines:
+        if line.rstrip().endswith("\\"):
+            pending += line.rstrip()[:-1] + " "
+            continue
+        instructions.append(pending + line)
+        pending = ""
+    return instructions[max(i for i, line in enumerate(instructions) if line.startswith("FROM ")):]
+
+
+def image_env() -> dict[str, str]:
+    """The environment the image's final stage sets with ``ENV key=value``,
+    the later value winning, as Docker sets it."""
+    env: dict[str, str] = {}
+    for line in _final_stage():
+        if line.startswith("ENV "):
+            for pair in shlex.split(line.removeprefix("ENV ")):
+                key, sep, value = pair.partition("=")
+                assert sep, f"ENV {pair!r} is not in key=value form"
+                env[key] = value
+    return env
+
+
 def image_cmd() -> list[str]:
     """The exec-form CMD the image runs: the final stage's last one, as
     Docker takes it. An earlier stage's CMD never reaches the image."""
     lines = DOCKERFILE.read_text().splitlines()
-    final_stage = lines[max(i for i, line in enumerate(lines) if line.startswith("FROM ")):]
+    final_stage = _final_stage()
     # args alone would replace the CMD after an ENTRYPOINT; with none they
     # are the whole command, which hosted_command assumes.
     assert not [line for line in lines if line.startswith("ENTRYPOINT")], "the image gained an ENTRYPOINT"

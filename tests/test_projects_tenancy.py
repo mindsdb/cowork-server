@@ -508,7 +508,8 @@ def test_ensure_dir_never_creates_a_path_outside_the_sanitizer(db, tmp_path):
 def test_get_or_provision_by_name_provisions_general_before_first_list(db):
     """The bug: a send/task-create names `general` on an org whose default row has
     not been provisioned yet (no prior GET /projects/). A plain by-name lookup 404s;
-    get_or_provision_by_name must create it instead."""
+    get_or_provision_by_name must create it instead. In org mode a person's
+    `general` is their own private General (ENG-4943)."""
     a = _svc(db, _scope(ORG_A))
     # No GET /projects/ ran for this org, so the exact-match lookup still misses.
     with pytest.raises(ValueError, match="not found"):
@@ -516,9 +517,13 @@ def test_get_or_provision_by_name_provisions_general_before_first_list(db):
 
     general = a.get_or_provision_by_name(GENERAL_PROJECT)
 
-    assert general.name == GENERAL_PROJECT
-    assert general.org_id == ORG_A
+    assert general.id == a.own_default_or_none().id
+    assert general.display_name == "General"
+    assert general.org_id == ORG_A and general.created_by == "user-1"
     assert Path(general.path).is_dir()
+    # Background work with no person in scope still gets the org's General.
+    org_general = _svc(db, TenantScope(org_mode=True, org_id=ORG_A)).get_or_provision_by_name(GENERAL_PROJECT)
+    assert org_general.name == GENERAL_PROJECT
 
 
 def test_get_or_provision_by_name_still_404s_for_a_real_missing_project(db):
@@ -537,8 +542,10 @@ def test_conversation_project_by_name_provisions_general(db):
     svc = ConversationService(ScopedSession(Session(db), _scope(ORG_A)))
     project = svc.project_by_name(GENERAL_PROJECT)
 
+    # The person's own General in org mode (ENG-4943).
     assert project is not None
-    assert project.name == GENERAL_PROJECT and project.org_id == ORG_A
+    assert project.display_name == "General" and project.org_id == ORG_A
+    assert project.id == _svc(db, _scope(ORG_A)).own_default_or_none().id
 
 
 def test_delete_project_cascades_all_members_conversations(db):
@@ -551,11 +558,18 @@ def test_delete_project_cascades_all_members_conversations(db):
 
     alice = _svc(db, _scope(ORG_A, "alice"))
     proj = alice.create_project("shared-reports")
+    # Shared with everyone, so Bob can work in it (ENG-4943).
+    from cowork.services.project_access import stage_audience
 
-    a_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "alice"))).create_conversation(
-        topic="alice", project_id=proj.id)
-    b_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "bob"))).create_conversation(
-        topic="bob", project_id=proj.id)
+    stage_audience(alice.session, proj, owner_user_id="alice", org_allowed=True, team_ids=(), user_ids=())
+    alice.session.commit()
+
+    # Close each session: every session shares one StaticPool connection, so a
+    # leaked one that the GC collects mid-delete rolls back Alice's delete.
+    for user in ("alice", "bob"):
+        with Session(db) as raw:
+            ConversationService(ScopedSession(raw, _scope(ORG_A, user))).create_conversation(
+                topic=user, project_id=proj.id)
 
     # Bob's conversation lives in Alice's project; deleting the project (as any
     # org member) must remove BOTH, leaving no orphaned conversation rows.

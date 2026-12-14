@@ -165,3 +165,21 @@ def test_gives_up_when_pypi_never_lists_the_announced_final():
     with pytest.raises(RuntimeError, match="periodic run will retry"):
         lock.releases_listing("2.26.11.15.1", fetch=lambda: {"2.26.11.15.1": [{"yanked": True}]},
                               sleep=lambda _: None, attempts=3, interval=0)
+
+
+def test_releases_are_read_from_the_simple_index_files():
+    index = {"files": [
+        {"filename": "anton_agent-2.26.11.15.1-py3-none-any.whl", "yanked": False},
+        {"filename": "anton_agent-2.26.11.15.1.tar.gz", "yanked": False},
+        {"filename": "anton_agent-2.26.11.16.1rc1.tar.gz", "yanked": "bad build"},
+        {"filename": "anton-agent-latest.zip", "yanked": False},
+    ]}
+    releases = lock.releases_from_index(index)
+    assert sorted(releases) == ["2.26.11.15.1", "2.26.11.16.1rc1"]
+    assert len(releases["2.26.11.15.1"]) == 2
+    assert lock.installable(releases["2.26.11.15.1"])
+    assert not lock.installable(releases["2.26.11.16.1rc1"])
+
+
+def test_the_listing_comes_from_the_index_the_resolver_reads():
+    assert lock.INDEX == "https://pypi.org/simple/anton-agent/"

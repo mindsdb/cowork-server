@@ -1,10 +1,11 @@
 from datetime import datetime
 from pathlib import PurePath
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
-from cowork.schemas.base import CamelRequest
+from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ProjectCapabilities, ResourceAttribution
 
 
@@ -56,9 +57,83 @@ class ProjectResponse(BaseModel):
     # of the response and the whole feature disappears from the wire.
     display_name: str | None = None
     path: str
+    # In MindsHub mode the caller's own selection (ENG-4943), not an org-wide
+    # flag: picking a project changes nobody else's.
     is_active: bool
     org_id: str | None = None
     created_by: str | None = None
     shared: bool = False
     attribution: ResourceAttribution
     capabilities: ProjectCapabilities
+    # Who the project is shared with (ENG-4943). Snake_case like every other
+    # key of this payload.
+    access: "ProjectAccessView | None" = None
+    # What the person reads: the project's label. Who it is shared with is
+    # `access` (the app shows "Everyone at <org>" for an org-wide one).
+    display_label: str | None = None
+    # The caller's own General.
+    is_default: bool = False
+
+
+class ProjectAccessView(BaseModel):
+    """Who a project is shared with, as one caller reads it. The audience
+    lists and the migration's notice are filled for the owner only."""
+
+    mode: Literal["private", "org", "specific"]
+    owner_user_id: str | None = None
+    is_owner: bool = False
+    org_allowed: bool = False
+    allowed_team_ids: list[str] = Field(default_factory=list)
+    allowed_user_ids: list[str] = Field(default_factory=list)
+    shared_notice: bool = False
+
+
+class ProjectSharingRequest(CamelRequest):
+    """A save of a project's Share dialog: its whole audience. ``notify`` asks
+    to tell the people the save adds."""
+
+    org_allowed: bool = False
+    allowed_team_ids: list[str] = Field(default_factory=list)
+    allowed_user_ids: list[str] = Field(default_factory=list)
+    notify: bool = False
+
+
+class ProjectSharingCapabilities(CamelResponse):
+    can_share: bool = False
+
+
+class ProjectSharingResponse(BaseModel):
+    access: ProjectAccessView
+    capabilities: ProjectSharingCapabilities
+
+
+# What a project's owner does with other people's work in it (ENG-4943):
+# delete it, or give it back to its owner's own `personal-<project>`.
+OthersWorkAction = Literal["delete", "return"]
+
+
+class ProjectArtifactRemoveRequest(CamelRequest):
+    """What the project's owner does with an artifact someone else owns."""
+
+    action: OthersWorkAction
+
+
+class ProjectArtifactRemoveResponse(BaseModel):
+    action: OthersWorkAction
+    moved_to_project_id: UUID | None = None
+
+
+class ReturnedWork(BaseModel):
+    """What one person gets back when a project is deleted."""
+
+    user_id: str
+    conversations: int = 0
+    artifacts: int = 0
+    schedules: int = 0
+
+
+class ProjectDeleteImpact(BaseModel):
+    returned: list[ReturnedWork] = Field(default_factory=list)
+
+
+ProjectResponse.model_rebuild()

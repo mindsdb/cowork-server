@@ -995,6 +995,34 @@ async def test_two_peoples_same_slug_backends_keep_running(stack, monkeypatch, l
     assert len(artifacts._BACKEND_LAUNCH_LOCKS) == 2
 
 
+async def test_a_partitioned_preview_does_not_reuse_a_backend(stack, monkeypatch, launches_backends):
+    """Where projects are partitioned the proxy forwards only to a backend this
+    server launched for the caller, so the preview never takes over one it
+    did not start."""
+    from cowork.services import artifacts
+
+    app = _artifact(_general(ALICE), "app", title="A app")
+    seen: list[bool] = []
+
+    async def fake_launch(
+        *, slug, artifact_folder, scratchpad_pool, tracked_backends, ds_env, health_timeout,
+        reuse_running=False,
+    ):
+        seen.append(reuse_running)
+        tracked_backends[slug] = {"proc": None, "port": 4242, "pid": 1, "log_path": ""}
+        return {"port": 4242, "pid": 1, "reused": False}
+
+    monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
+    monkeypatch.setattr(artifacts, "_probe_port", lambda _port, **_kw: False)
+    monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
+    monkeypatch.setattr(artifacts, "_BACKEND_LAUNCH_LOCKS", {})
+
+    running = await artifacts._ensure_backend_running(app, 1, scope=ALICE)
+
+    assert running[:2] == (True, "launched")
+    assert seen == [False]
+
+
 class _FakePad:
     """anton's LocalScratchpadRuntime as the launcher reads it, recording its folder."""
 

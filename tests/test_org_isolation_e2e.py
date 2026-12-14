@@ -20,10 +20,12 @@ tests/test_*_tenancy.py files for conversations, files, schedules and settings.
 """
 from __future__ import annotations
 
+import json
 import os
 from uuid import UUID, uuid4
 
 import pytest
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.session import get_open_session
@@ -168,6 +170,7 @@ def test_projects_isolated(client):
     assert a_after == a_before  # row unchanged, not merely present
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 def test_shared_resource_authorization_and_contract_through_http(client):
     """Exercise same-org policy through middleware, DI, routes, and storage."""
     project_name = f"shared-{uuid4().hex[:8]}"
@@ -191,6 +194,8 @@ def test_shared_resource_authorization_and_contract_through_http(client):
         "canWriteFiles": True,
         # Org deployments never adopt a folder, so this is always False there.
         "directoryIsExternal": False,
+        # Its creator owns it and may share it (ENG-4943).
+        "canShare": True,
     }
 
     denied = client.patch(
@@ -209,14 +214,18 @@ def test_shared_resource_authorization_and_contract_through_http(client):
     assert selected.status_code == 200, selected.text
     assert selected.json()["name"] == project_name
 
-    renamed_name = f"{project_name}-admin"
-    renamed = client.patch(
+    # MindsHub mode (ENG-4943): an admin gets no extra rights over a project
+    # someone owns; its owner renames it.
+    admin_rename = client.patch(
         f"/api/v1/projects/{project_id}",
-        json={"name": renamed_name},
+        json={"name": f"{project_name}-admin"},
         headers=A_OTHER_ADMIN,
     )
+    assert admin_rename.status_code == 403, admin_rename.text
+    renamed_name = f"{project_name}-owner"
+    renamed = client.patch(f"/api/v1/projects/{project_id}", json={"name": renamed_name}, headers=A)
     assert renamed.status_code == 200, renamed.text
-    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A_ADMIN
+    assert renamed.json()["attribution"]["lastModifiedBy"]["userId"] == USER_A
 
     skill_label = f"http skill {uuid4().hex[:8]}"
     skill_created = client.post(
@@ -317,10 +326,11 @@ def test_shared_resource_authorization_and_contract_through_http(client):
         "canDelete": True,
     }
 
+    # The peer's own General (ENG-4943), which they select echoing `general`.
     general = next(
         row
         for row in client.get("/api/v1/projects/", headers=A_PEER).json()
-        if row["name"] == "general"
+        if row["is_default"]
     )
     general_selected = client.patch(
         f"/api/v1/projects/{general['id']}",
@@ -609,24 +619,57 @@ A_ADMIN = {**A, "X-User-Roles": "manage-organization"}
 B_ADMIN = {**B, "X-User-Roles": "manage-organization"}
 
 
-def test_settings_writes_are_org_isolated(client):
-    # org A's admin stores a provider credential
-    assert client.put("/api/v1/settings/openai_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200
+def test_settings_writes_are_org_isolated(client, isolated_settings_database):
+    # org A's admin stores an org credential (an own model provider's key is
+    # refused in org mode, so this uses the org's decision-model key)
+    assert client.put("/api/v1/settings/decision_model_api_key", json={"value": "sk-A"}, headers=A_ADMIN).status_code == 200
     # org B must NOT resolve it (reads fall back to global rows only, never A's org row)
-    assert _setting(client, B, "openai_api_key")["is_set"] is False
-    assert _setting(client, A, "openai_api_key")["is_set"] is True
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is False
+    assert _setting(client, A, "decision_model_api_key")["is_set"] is True
 
     # org B setting the same key writes its OWN row, doesn't touch A's
-    assert client.put("/api/v1/settings/openai_api_key", json={"value": "sk-B"}, headers=B_ADMIN).status_code == 200
-    assert _setting(client, A, "openai_api_key")["is_set"] is True
-    assert _setting(client, B, "openai_api_key")["is_set"] is True
+    assert client.put("/api/v1/settings/decision_model_api_key", json={"value": "sk-B"}, headers=B_ADMIN).status_code == 200
+    assert _setting(client, A, "decision_model_api_key")["is_set"] is True
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is True
 
     # logout is a no-op in org mode: one member signing out must not wipe the
     # keys the whole org runs on.
     res = client.post("/api/v1/settings/logout", headers=A)
     assert res.status_code == 200 and res.json()["deleted"] == []
-    assert _setting(client, A, "openai_api_key")["is_set"] is True
-    assert _setting(client, B, "openai_api_key")["is_set"] is True
+    assert _setting(client, A, "decision_model_api_key")["is_set"] is True
+    assert _setting(client, B, "decision_model_api_key")["is_set"] is True
+
+
+def test_org_refuses_an_own_model_provider_and_allows_moving_back_to_mindshub(client, isolated_settings_database):
+    put = lambda key, value: client.put(f"/api/v1/settings/{key}", json={"value": value}, headers=A_ADMIN)
+    refused = put("planning_provider", "openai_compatible")
+    assert refused.status_code == 400
+    assert "runs on MindsHub" in refused.json()["detail"]
+    assert put("openai_base_url", "https://api.openai.com/v1").status_code == 400
+    bulk = client.put(
+        "/api/v1/settings/",
+        json={"values": {"greeting": "hi", "coding_provider": "anthropic"}},
+        headers=A_ADMIN,
+    )
+    assert bulk.status_code == 400
+    assert _setting(client, A, "greeting")["value"] != "hi"  # all-or-nothing
+    # The way back stays open.
+    assert put("planning_provider", "minds_cloud").status_code == 200
+    assert put("openai_base_url", "").status_code == 200
+    # The Settings save that moves a stuck org back: roles on MindsHub, the
+    # override map naming only MindsHub, models cleared.
+    recovered = client.put(
+        "/api/v1/settings/",
+        json={"values": {
+            "model_mode": "custom",
+            "planning_provider": "minds_cloud",
+            "planning_model": "sonnet",
+            "coding_provider": "minds_cloud",
+            "model_overrides": json.dumps({"planning": {"providerType": "minds-cloud", "model": "sonnet"}}),
+        }},
+        headers=A_ADMIN,
+    )
+    assert recovered.status_code == 200
 
 
 def test_org_settings_writes_require_admin_role(client):

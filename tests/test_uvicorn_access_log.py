@@ -1,4 +1,4 @@
-"""Uvicorn's access line keeps each request's path and redacts its query."""
+"""Uvicorn's access line keeps each request's method and status, and drops its path and query."""
 from __future__ import annotations
 
 import json
@@ -25,7 +25,7 @@ _APP = """
 
 
 @pytest.mark.parametrize("launch", ["module", "run"])
-def test_uvicorns_access_line_keeps_the_path_and_redacts_the_query(tmp_path: Path, launch: Launch) -> None:
+def test_uvicorns_access_line_drops_the_path_and_the_query(tmp_path: Path, launch: Launch) -> None:
     run = run_uvicorn_app(tmp_path=tmp_path, app_source=_APP, paths=(f"/ok?code={PRIVATE}", "/ok"), launch=launch)
     assert run.statuses == (200, 200)
     events = [json.loads(line) for line in run.stderr.splitlines()]

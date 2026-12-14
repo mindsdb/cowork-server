@@ -1,0 +1,512 @@
+"""The security switches the desktop app sets in the server's launch
+environment (cowork.launch_switches).
+
+The environment outranks every .env file, so a .env line for one of these
+switches has no effect on the server the app starts. cowork.cli.main finds
+each such line, the lifespan logs a warning naming its file and switch, and
+GET /api/v1/security/events returns them. The hand-off refusals run in a
+child process with the rest of the launch in tests/test_launch_handoff.py.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from unittest import mock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+# Imported at module scope: cowork.server builds an app at import time.
+import cowork.server as cowork_server
+from cowork import app_secret, cli, launch_switches
+from cowork.common.settings.app_settings import AppSettings, get_app_settings
+from cowork.launch_switches import EnvLineIgnored, find_ignored_lines, switch_field
+
+TOKEN = "launch-switches-test-token"
+# COWORK_REQUIRE_AUTH with U+212A KELVIN SIGN for the K. str.lower() folds it
+# to an ASCII k, as settings fold names, while str.upper() leaves it.
+KELVIN_REQUIRE_AUTH = "COWOR\u212a_REQUIRE_AUTH"
+
+
+def _env_file(*, folder: Path, text: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ".env"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _found(*, lines: list[EnvLineIgnored]) -> list[tuple[str, str, str]]:
+    return [(line.file, line.name, line.value) for line in lines]
+
+
+class TestContract:
+    def test_the_switches_the_desktop_sets(self):
+        """The desktop app sets these four names in the server's launch
+        environment. A name changed on one side alone leaves that switch to
+        whatever a .env file says."""
+        assert launch_switches.SECURITY_SWITCHES == (
+            "COWORK_REQUIRE_AUTH",
+            "COWORK_TENANCY_MODE",
+            "COWORK_TRUST_IDENTITY_HEADERS",
+            "COWORK_ALLOWED_ORIGINS",
+        )
+
+    def test_each_switch_is_the_name_of_a_settings_field(self):
+        """A field alias renamed alone would leave the desktop's value unread,
+        so a .env line would decide that switch again, with no event."""
+        fields = {id(switch_field(switch)) for switch in launch_switches.SECURITY_SWITCHES}
+        assert len(fields) == len(launch_switches.SECURITY_SWITCHES)
+
+
+class TestFindIgnoredLines:
+    def test_a_line_in_each_file_is_named_with_its_file(self, tmp_path):
+        home = _env_file(folder=tmp_path / "home", text="KEEP=1\nCOWORK_REQUIRE_AUTH=false\n")
+        work = _env_file(folder=tmp_path / "work", text="COWORK_REQUIRE_AUTH=false\n")
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[home, work])
+
+        assert _found(lines=lines) == [
+            (str(home.resolve()), "COWORK_REQUIRE_AUTH", "false"),
+            (str(work.resolve()), "COWORK_REQUIRE_AUTH", "false"),
+        ]
+        assert {line.kind for line in lines} == {"env_line_ignored"}
+        assert all(line.at.utcoffset().total_seconds() == 0 for line in lines)
+
+    def test_every_switch_is_checked(self, tmp_path):
+        origins = '["https://elsewhere.example"]'
+        env = _env_file(
+            folder=tmp_path,
+            text="COWORK_REQUIRE_AUTH=false\nCOWORK_TENANCY_MODE=org\n"
+            f"COWORK_TRUST_IDENTITY_HEADERS=true\nCOWORK_ALLOWED_ORIGINS='{origins}'\n",
+        )
+        environ = {
+            "COWORK_REQUIRE_AUTH": "true",
+            "COWORK_TENANCY_MODE": "local",
+            "COWORK_TRUST_IDENTITY_HEADERS": "false",
+            "COWORK_ALLOWED_ORIGINS": '["http://localhost:5173"]',
+        }
+
+        lines = find_ignored_lines(environ=environ, files=[env])
+
+        assert [(line.name, line.value) for line in lines] == [
+            ("COWORK_REQUIRE_AUTH", "false"),
+            ("COWORK_TENANCY_MODE", "org"),
+            ("COWORK_TRUST_IDENTITY_HEADERS", "true"),
+            ("COWORK_ALLOWED_ORIGINS", origins),
+        ]
+
+    def test_the_same_value_is_no_line(self, tmp_path):
+        env = _env_file(folder=tmp_path, text="COWORK_REQUIRE_AUTH= true \n")
+        assert find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env]) == []
+
+    def test_a_value_settings_read_as_the_launched_one_is_no_line(self, tmp_path):
+        """Settings read True and yes as true, 0 as false, and the same origins
+        with other spacing as the same list."""
+        env = _env_file(
+            folder=tmp_path,
+            text="COWORK_REQUIRE_AUTH=True\nCOWORK_TRUST_IDENTITY_HEADERS=0\n"
+            "COWORK_ALLOWED_ORIGINS='[ \"http://localhost:5173\" ]'\n",
+        )
+        environ = {
+            "COWORK_REQUIRE_AUTH": "yes",
+            "COWORK_TRUST_IDENTITY_HEADERS": "false",
+            "COWORK_ALLOWED_ORIGINS": '["http://localhost:5173"]',
+        }
+        assert find_ignored_lines(environ=environ, files=[env]) == []
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            # The field accepts only lowercase modes, so settings refuse this.
+            ("COWORK_TENANCY_MODE", "LOCAL"),
+            ("COWORK_ALLOWED_ORIGINS", "not-json"),
+            ("COWORK_REQUIRE_AUTH", "maybe"),
+        ],
+    )
+    def test_a_value_settings_refuse_is_a_line(self, tmp_path, name, value):
+        env = _env_file(folder=tmp_path, text=f"{name}={value}\n")
+        environ = {"COWORK_TENANCY_MODE": "local", "COWORK_ALLOWED_ORIGINS": "[]", "COWORK_REQUIRE_AUTH": "true"}
+        assert _found(lines=find_ignored_lines(environ=environ, files=[env])) == [
+            (str(env.resolve()), name, value)
+        ]
+
+    def test_a_switch_the_environment_leaves_unset_is_no_line(self, tmp_path):
+        """The .env file decides that switch, as before."""
+        env = _env_file(folder=tmp_path, text="COWORK_REQUIRE_AUTH=false\n")
+        assert find_ignored_lines(environ={"COWORK_TENANCY_MODE": "local"}, files=[env]) == []
+
+    def test_a_name_that_is_no_switch_is_no_line(self, tmp_path):
+        env = _env_file(folder=tmp_path, text="COWORK_AUTH_TOKEN=from-the-file\n")
+        assert find_ignored_lines(environ={"COWORK_AUTH_TOKEN": "from-the-launch"}, files=[env]) == []
+
+    def test_a_missing_file_or_a_folder_is_skipped(self, tmp_path):
+        (tmp_path / "folder" / ".env").mkdir(parents=True)
+        env = _env_file(folder=tmp_path / "home", text="COWORK_REQUIRE_AUTH=false\n")
+
+        lines = find_ignored_lines(
+            environ={"COWORK_REQUIRE_AUTH": "true"},
+            files=[tmp_path / "missing" / ".env", tmp_path / "folder" / ".env", env],
+        )
+
+        assert _found(lines=lines) == [(str(env.resolve()), "COWORK_REQUIRE_AUTH", "false")]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="makes a symbolic link, which Windows restricts")
+    def test_a_link_loop_is_skipped(self, tmp_path):
+        """Agent code can put a link loop where a .env file goes. Settings
+        skip it, so the start must not stop over it here either."""
+        (tmp_path / ".env").symlink_to(".env")
+        env = _env_file(folder=tmp_path / "home", text="COWORK_REQUIRE_AUTH=false\n")
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[tmp_path / ".env", env])
+
+        assert _found(lines=lines) == [(str(env.resolve()), "COWORK_REQUIRE_AUTH", "false")]
+
+    def test_a_file_named_twice_counts_once(self, tmp_path, monkeypatch):
+        """The settings chain names the working folder's file as ".env", and
+        load_dotenv's search can find the same file by its full path."""
+        env = _env_file(folder=tmp_path, text="COWORK_REQUIRE_AUTH=false\n")
+        monkeypatch.chdir(tmp_path)
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[".env", str(env)])
+
+        assert _found(lines=lines) == [(str(env.resolve()), "COWORK_REQUIRE_AUTH", "false")]
+
+    @pytest.mark.parametrize("name", ["cowork_require_auth", KELVIN_REQUIRE_AUTH])
+    def test_a_name_spelled_in_another_case_counts(self, tmp_path, name):
+        """Settings fold names with str.lower(), so this line names the same
+        switch."""
+        env = _env_file(folder=tmp_path, text=f"{name}=false\n")
+
+        lines = find_ignored_lines(environ={"COWORK_REQUIRE_AUTH": "true"}, files=[env])
+
+        assert _found(lines=lines) == [(str(env.resolve()), name, "false")]
+
+    def test_the_launched_value_is_the_last_spelling(self, tmp_path):
+        """Settings keep the last of two spellings in the environment."""
+        env = _env_file(folder=tmp_path, text="COWORK_REQUIRE_AUTH=false\n")
+        environ = {"COWORK_REQUIRE_AUTH": "true", "cowork_require_auth": "false"}
+        assert find_ignored_lines(environ=environ, files=[env]) == []
+
+
+@dataclass
+class Launch:
+    home: Path
+    work: Path
+    #: The uvicorn module cli.main sees. A call on it means cli.main went on
+    #: to serve.
+    uvicorn: mock.MagicMock
+
+
+@pytest.fixture
+def launch(monkeypatch, tmp_path, launch_environment_restored, nothing_held):
+    """cowork.cli.main in this process, with the whole uvicorn module stubbed,
+    COWORK_HOME and the working folder in tmp_path, and no hand-off.
+
+    The module, not uvicorn.run alone: a stub of one function stubs nothing
+    once cli.main serves another way, and the test would then start a real
+    server. sys.argv is pytest's, so cli.main gets its own.
+
+    Settings fix their .env chain when cowork is imported, so the chain is set
+    to the one an import under this COWORK_HOME builds. load_dotenv's search
+    walks up from the cowork package here, so it finds the working folder's
+    file instead, as it does for a server started with ``python -c``.
+    """
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("COWORK_HOME", str(home))
+    monkeypatch.delenv(app_secret.STDIN_FLAG, raising=False)
+    monkeypatch.setitem(AppSettings.model_config, "env_file", [str(home / ".env"), ".env"])
+    monkeypatch.setattr(cli, "find_dotenv", lambda: str(work / ".env") if (work / ".env").is_file() else "")
+    uvicorn = mock.MagicMock()
+    monkeypatch.setattr(cli, "uvicorn", uvicorn)
+    monkeypatch.setattr(sys, "argv", ["cowork-server"])
+    get_app_settings.cache_clear()
+    yield Launch(home=home, work=work, uvicorn=uvicorn)
+    get_app_settings.cache_clear()
+
+
+class _StoppedAfterTheStartWarnings(Exception):
+    """Raised by the start step after the start's warnings, so the lifespan
+    goes no further than that."""
+
+
+async def _start_until_the_warnings(*, monkeypatch: pytest.MonkeyPatch, app: FastAPI) -> None:
+    """Run the real lifespan up to the step after its start warnings."""
+
+    def stop() -> None:
+        raise _StoppedAfterTheStartWarnings
+
+    monkeypatch.setattr(cowork_server, "run_dev_setup", lambda: None)
+    monkeypatch.setattr(cowork_server, "consume_pending_credential_clear", lambda *args: None)
+    monkeypatch.setattr(cowork_server, "_warm_agent_runtime", stop)
+    with pytest.raises(_StoppedAfterTheStartWarnings):
+        async with cowork_server.lifespan(app):
+            pass
+
+
+async def test_env_lines_for_a_launch_switch_are_ignored_logged_and_listed(
+    launch, monkeypatch, caplog, owned_logger
+):
+    """COWORK_REQUIRE_AUTH=false in cowork-home's .env and in the working
+    folder's, and true in the launch environment: the check stays on, the
+    start logs one warning per line naming its file and switch, and the
+    desktop's route lists both lines."""
+    home_env = _env_file(folder=launch.home, text="COWORK_REQUIRE_AUTH=false\n")
+    work_env = _env_file(folder=launch.work, text="COWORK_REQUIRE_AUTH=false\n")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", TOKEN)
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    owned = owned_logger("cowork.common.logger", level=logging.WARNING)
+    expected = [
+        (str(home_env.resolve()), "COWORK_REQUIRE_AUTH", "false"),
+        (str(work_env.resolve()), "COWORK_REQUIRE_AUTH", "false"),
+    ]
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    app = cowork_server.create_app()
+    await _start_until_the_warnings(monkeypatch=monkeypatch, app=app)
+
+    warnings = [
+        record for record in caplog.records
+        if record.name == "cowork.common.logger"
+        and record.levelno == logging.WARNING
+        and getattr(record, "event", None) == "env_line_ignored"
+    ]
+    assert [(record.env_file, record.env_name, record.env_value) for record in warnings] == expected
+    assert {record.getMessage() for record in warnings} == {
+        "A .env line is ignored because the launch environment sets this security switch"
+    }
+    # The console line keeps only the fields structured_logging.EVENT_FIELDS
+    # lists, so a field left out of them fails here.
+    printed = [json.loads(line) for line in owned.output().splitlines()]
+    assert [
+        (line["log_level"], line["env_file"], line["env_name"], line["env_value"])
+        for line in printed
+        if line.get("event") == "env_line_ignored"
+    ] == [("WARNING", *line) for line in expected]
+
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:26866") as client:
+        assert (await client.get("/api/v1/conversations/")).status_code == 401
+        authed = {"Authorization": f"Bearer {TOKEN}"}
+        assert (await client.get("/api/v1/conversations/", headers=authed)).status_code == 200
+        events = await client.get("/api/v1/security/events", headers=authed)
+
+    assert events.status_code == 200, events.text
+    body = events.json()
+    assert [(event["kind"], event["file"], event["name"], event["value"]) for event in body["events"]] == [
+        ("env_line_ignored", *line) for line in expected
+    ]
+    assert all(set(event) == {"kind", "file", "name", "value", "at"} for event in body["events"])
+
+
+@pytest.mark.parametrize("name", ["cowork_require_auth", KELVIN_REQUIRE_AUTH])
+def test_another_spelling_of_a_launch_name_is_dropped(launch, monkeypatch, name):
+    """Settings fold names with str.lower() and keep the last spelling, which
+    would be the one load_dotenv adds. The launch drops it, so a settings
+    object built later keeps the launch environment's value, and the line is
+    named. A name the launch environment leaves unset still loads.
+
+    A real start builds AppSettings at import, before load_dotenv; the
+    fixture's cache_clear makes it stand in for a settings object built
+    later, such as each turn's AntonSettings
+    (test_a_turn_keeps_the_launch_environments_analytics_switch)."""
+    kept = "LAUNCH_SWITCHES_TEST_KEPT"
+    work_env = _env_file(folder=launch.work, text=f"{name}=false\n{kept}=1\n")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    try:
+        cli.main()
+
+        assert get_app_settings().require_auth is True
+        assert name not in os.environ
+        assert os.environ.get(kept) == "1"
+    finally:
+        os.environ.pop(kept, None)
+        os.environ.pop(name, None)
+    assert _found(lines=list(launch_switches.ignored_env_lines())) == [(str(work_env.resolve()), name, "false")]
+    assert launch_switches.dropped_env_names() == (name,)
+
+
+def test_a_terminal_start_reads_the_switch_from_env_as_before(launch, monkeypatch):
+    """No hand-off and no switch in the environment: the .env file decides
+    COWORK_REQUIRE_AUTH, the server starts, and nothing is ignored."""
+    _env_file(folder=launch.home, text="COWORK_REQUIRE_AUTH=false\n")
+    for name in launch_switches.SECURITY_SWITCHES:
+        monkeypatch.delenv(name, raising=False)
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    assert get_app_settings().require_auth is False
+    assert launch_switches.ignored_env_lines() == ()
+
+
+async def test_a_kelvin_sign_line_is_logged_and_listed(launch, monkeypatch, caplog, owned_logger):
+    """A line that spells the K in COWORK as U+212A KELVIN SIGN is the switch
+    to settings, so it is named like any other."""
+    home_env = _env_file(folder=launch.home, text=f"{KELVIN_REQUIRE_AUTH}=false\n")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", TOKEN)
+    owned_logger("cowork.common.logger", level=logging.WARNING)
+
+    cli.main()
+
+    app = cowork_server.create_app()
+    await _start_until_the_warnings(monkeypatch=monkeypatch, app=app)
+    warnings = [record for record in caplog.records if getattr(record, "event", None) == "env_line_ignored"]
+    assert [(record.env_file, record.env_name) for record in warnings] == [
+        (str(home_env.resolve()), KELVIN_REQUIRE_AUTH)
+    ]
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:26866") as client:
+        assert (await client.get("/api/v1/conversations/")).status_code == 401
+        events = await client.get("/api/v1/security/events", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert [event["name"] for event in events.json()["events"]] == [KELVIN_REQUIRE_AUTH]
+
+
+async def test_the_dropped_names_are_logged_without_their_values(launch, monkeypatch, caplog, owned_logger):
+    """A developer whose proxy variable went away sees why. The value stays
+    out: a proxy URL can carry a password."""
+    _env_file(folder=launch.work, text="https_proxy=http://user:secret@proxy.example\n")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example")
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    owned = owned_logger("cowork.common.logger", level=logging.WARNING)
+
+    cli.main()
+
+    assert "https_proxy" not in os.environ
+    await _start_until_the_warnings(monkeypatch=monkeypatch, app=cowork_server.create_app())
+    dropped = [record for record in caplog.records if getattr(record, "event", None) == "env_names_dropped"]
+    assert [record.env_names for record in dropped] == [["https_proxy"]]
+    assert "secret" not in owned.output()
+    printed = [json.loads(line) for line in owned.output().splitlines()]
+    assert [line["env_names"] for line in printed if line.get("event") == "env_names_dropped"] == [["https_proxy"]]
+
+
+async def test_a_malformed_origins_line_is_ignored_and_listed(launch, monkeypatch):
+    """Settings decode the origins only from the value that wins, so a .env
+    line that isn't JSON neither stops the start nor changes the list."""
+    origins = '["http://localhost:5173"]'
+    home_env = _env_file(folder=launch.home, text="COWORK_ALLOWED_ORIGINS=not-json\n")
+    monkeypatch.setenv("COWORK_ALLOWED_ORIGINS", origins)
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", TOKEN)
+
+    cli.main()
+
+    assert launch.uvicorn.mock_calls, "cli.main stopped before it served"
+    assert get_app_settings().allowed_origins == json.loads(origins)
+    app = cowork_server.create_app()
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:26866") as client:
+        assert (await client.get("/api/v1/conversations/")).status_code == 401
+        events = await client.get("/api/v1/security/events", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert [(event["file"], event["name"], event["value"]) for event in events.json()["events"]] == [
+        (str(home_env.resolve()), "COWORK_ALLOWED_ORIGINS", "not-json")
+    ]
+
+
+def test_a_terminal_start_with_a_malformed_origins_line_still_fails(launch, monkeypatch):
+    """With nothing in the environment, the .env value is the one settings
+    decode, so a terminal start with a bad value fails, as before."""
+    _env_file(folder=launch.home, text="COWORK_ALLOWED_ORIGINS=not-json\n")
+    monkeypatch.delenv("COWORK_ALLOWED_ORIGINS", raising=False)
+
+    with pytest.raises(ValueError, match="COWORK_ALLOWED_ORIGINS"):
+        cli.main()
+
+
+# cowork.cli.main in a child process, in the order a real start imports and
+# loads: settings are built at import, before load_dotenv, and nothing clears
+# them. The whole uvicorn module is stubbed, as in the launch fixture.
+_REAL_ORDER_CLI = """
+import json
+from unittest import mock
+from cowork import cli, launch_switches
+cli.uvicorn = mock.MagicMock()
+cli.main()
+from anton.config.settings import AntonSettings
+print("RESULT" + json.dumps({
+    "served": bool(cli.uvicorn.mock_calls),
+    "analytics_enabled": AntonSettings().analytics_enabled,
+    "ignored": [[line.name, line.value] for line in launch_switches.ignored_env_lines()],
+    "dropped": list(launch_switches.dropped_env_names()),
+}))
+"""
+
+
+def _start_in_real_order(*, tmp_path: Path, launched_with: dict[str, str], dotenv: str) -> dict:
+    """Run _REAL_ORDER_CLI in tmp_path, whose .env holds ``dotenv``: that is
+    the file load_dotenv finds, as <COWORK_HOME>/.env is on a packaged
+    desktop. HOME is tmp_path too, so no file of the person running the tests
+    joins the chain."""
+    (tmp_path / "home").mkdir()
+    (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith(("COWORK_", "ANTON_")) and name != app_secret.STDIN_FLAG
+    }
+    env.update(
+        {
+            # The child runs in tmp_path; without this it imports whatever
+            # cowork the interpreter finds first.
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "HOME": str(tmp_path),
+            "COWORK_HOME": str(tmp_path / "home"),
+            "DATABASE_URI": f"sqlite:///{tmp_path / 'real-order.db'}",
+            **launched_with,
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", _REAL_ORDER_CLI],
+        capture_output=True, text=True, env=env, cwd=tmp_path, timeout=120, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT"))
+    return json.loads(line[len("RESULT"):])
+
+
+def test_a_turn_keeps_the_launch_environments_analytics_switch(tmp_path):
+    """The desktop app sets ANTON_ANALYTICS_ENABLED=false when usage events are
+    off. Each turn builds AntonSettings after load_dotenv, so without the
+    launch's drop an anton_analytics_enabled=true line in the found .env would
+    come last in the environment and turn analytics back on."""
+    started = _start_in_real_order(
+        tmp_path=tmp_path,
+        launched_with={"ANTON_ANALYTICS_ENABLED": "false"},
+        dotenv="anton_analytics_enabled=true\n",
+    )
+
+    assert started["served"] is True
+    assert started["analytics_enabled"] is False
+    assert started["dropped"] == ["anton_analytics_enabled"]
+
+
+def test_a_malformed_origins_line_does_not_stop_a_real_start(tmp_path):
+    """Settings are built at import, so the start would stop there, before
+    cli.main runs, if settings decoded the .env line."""
+    started = _start_in_real_order(
+        tmp_path=tmp_path,
+        launched_with={
+            "COWORK_REQUIRE_AUTH": "true",
+            "COWORK_TENANCY_MODE": "local",
+            "COWORK_TRUST_IDENTITY_HEADERS": "false",
+            "COWORK_ALLOWED_ORIGINS": '["http://localhost:5173"]',
+        },
+        dotenv="COWORK_ALLOWED_ORIGINS=not-json\n",
+    )
+
+    assert started["served"] is True
+    assert started["ignored"] == [["COWORK_ALLOWED_ORIGINS", "not-json"]]

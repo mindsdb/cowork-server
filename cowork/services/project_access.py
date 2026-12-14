@@ -1,0 +1,457 @@
+"""Who sees a project in MindsHub mode, and which project each person selected
+(ENG-4943).
+
+A project is private to its owner until they share it, with the same choices
+as an artifact: everyone at the org (``org_allowed``), teams of the org
+(``allowed_team_ids``) or people of the org (``allowed_user_ids``). Its
+audience lives in the ``project_access`` table (cowork.models.project_access).
+A project with no row is private to its ``created_by``; the org's General
+(the one ``general`` row of an org) is org-wide and owned by nobody.
+
+A project the caller can't see is not found, everywhere: ProjectService's
+lookups filter by ``visible_projects`` / ``is_visible``. Org admins get no
+extra read access. Desktop, the operator view and a personal partition are
+never filtered (``visibility_applies``), and neither is a scope with no person
+in it, which only background work holds.
+
+The caller's MindsHub teams are the ones skill sharing reads
+(cowork.services.mindshub_teams.fetch_mindshub_teams, cached per caller). A
+request binds who the caller is (``bind_project_viewer``) without asking
+MindsHub; the teams are read the first time a project shared only with teams
+is checked, from the database unit's worker thread. Where they can't be read
+the caller is in no team, which fails closed: they still see their own
+projects, the org-wide ones and the ones naming them.
+
+Each person also has their own General (``is_default``) and their own
+selected project (``project_selections``), instead of the org-wide
+``Project.is_active`` flag.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Literal
+from uuid import UUID
+
+from fastapi import Depends, Request
+
+from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope
+from cowork.models.project import Project
+from cowork.models.project_access import ProjectAccess, ProjectSelection
+from cowork.principal import caller_bearer
+
+logger = logging.getLogger(__name__)
+
+AccessMode = Literal["private", "org", "specific"]
+
+# What a person's own General reads as.
+OWN_DEFAULT_LABEL = "General"
+
+
+def visibility_applies(scope: TenantScope | None) -> bool:
+    """Whether projects are filtered by who they are shared with: MindsHub
+    mode, for a person. Desktop, the operator view, a personal partition and
+    background work with no person keep seeing every project in scope."""
+    return bool(scope is not None and scope.org_mode and scope.user_id)
+
+
+def is_org_general(project: Project) -> bool:
+    """The org's General: the one ``general`` row of an org, kept org-wide."""
+    from cowork.services.projects import GENERAL_PROJECT
+
+    return project.name == GENERAL_PROJECT
+
+
+@dataclass(frozen=True)
+class ProjectAudience:
+    """Who one project is shared with, as its row records it (or its
+    default, with no row)."""
+
+    owner_user_id: str | None
+    org_allowed: bool = False
+    allowed_team_ids: tuple[str, ...] = ()
+    allowed_user_ids: tuple[str, ...] = ()
+    shared_notice: bool = False
+    is_default: bool = False
+    project_id: UUID | None = None
+
+    @property
+    def mode(self) -> AccessMode:
+        if self.org_allowed:
+            return "org"
+        if self.allowed_team_ids or self.allowed_user_ids:
+            return "specific"
+        return "private"
+
+
+def audience_for(project: Project, row: ProjectAccess | None) -> ProjectAudience:
+    """``project``'s audience: its row's, else private to its creator. The
+    org's General is org-wide and nobody's, row or not. A project with no
+    row and no recorded creator predates attribution; it stays org-wide, as
+    the migration leaves such a project, so nothing disappears."""
+    if is_org_general(project):
+        return ProjectAudience(owner_user_id=None, org_allowed=True, project_id=project.id)
+    if row is None:
+        return ProjectAudience(
+            owner_user_id=project.created_by, org_allowed=not project.created_by, project_id=project.id
+        )
+    return ProjectAudience(
+        project_id=project.id,
+        owner_user_id=row.owner_user_id or project.created_by,
+        org_allowed=bool(row.org_allowed),
+        allowed_team_ids=tuple(row.allowed_team_ids or ()),
+        allowed_user_ids=tuple(row.allowed_user_ids or ()),
+        shared_notice=bool(row.shared_notice),
+        is_default=bool(row.is_default),
+    )
+
+
+# ── who is asking ─────────────────────────────────────────────────────────
+
+
+@dataclass
+class ProjectViewer:
+    """One person in MindsHub mode, as project visibility needs them. Their
+    teams are read on first use (team_ids), at most once per request."""
+
+    user_id: str | None
+    org_id: str | None = None
+    bearer_token: str = field(default="", repr=False)
+    # Background work (acting_for_standing_work): projects the person set it
+    # up in, whose team sharing counts while their teams can't be read.
+    standing_project_ids: frozenset[UUID] = frozenset()
+    _team_ids: frozenset[str] | None = field(default=None, repr=False)
+    _teams_known: bool = field(default=False, repr=False)
+
+    def owns(self, audience: ProjectAudience) -> bool:
+        return bool(self.user_id and audience.owner_user_id and audience.owner_user_id == self.user_id)
+
+    def named_in(self, audience: ProjectAudience) -> bool:
+        return bool(self.user_id) and self.user_id.lower() in audience.allowed_user_ids
+
+    def team_ids(self) -> frozenset[str]:
+        if self._team_ids is None:
+            self._team_ids, self._teams_known = _read_team_ids(self)
+        return self._team_ids
+
+    def teams_known(self) -> bool:
+        """Whether MindsHub answered with the caller's teams. While it
+        hasn't, a project shared only with teams reads as not visible, and
+        nothing may be decided from that (give_back_stranded)."""
+        self.team_ids()
+        return self._teams_known
+
+    def sees(self, audience: ProjectAudience) -> bool:
+        """Owner, everyone, the caller named, or one of the caller's teams.
+        The teams are asked for last, and only for a project shared with
+        teams."""
+        if self.owns(audience) or audience.org_allowed or self.named_in(audience):
+            return True
+        if not audience.allowed_team_ids:
+            return False
+        if not self.team_ids().isdisjoint(audience.allowed_team_ids):
+            return True
+        return audience.project_id in self.standing_project_ids and not self.teams_known()
+
+
+def _read_team_ids(viewer: ProjectViewer) -> tuple[frozenset[str], bool]:
+    """The viewer's MindsHub teams, and whether MindsHub answered, read
+    through the cache skill sharing reads them through. Asked from the
+    database unit's worker thread on the event loop that runs the request
+    (anyio.from_thread). Anywhere else, or without the caller's bearer, or
+    while MindsHub can't be asked: no team, unknown."""
+    if not (viewer.bearer_token and viewer.user_id and viewer.org_id):
+        return frozenset(), False
+    import anyio.from_thread
+
+    from cowork.services.mindshub_teams import fetch_mindshub_teams
+
+    try:
+        listing = anyio.from_thread.run(
+            partial(
+                fetch_mindshub_teams,
+                bearer_token=viewer.bearer_token,
+                org_id=viewer.org_id,
+                user_id=viewer.user_id,
+            )
+        )
+    except RuntimeError:
+        # Not on a worker thread of a running event loop: nothing to ask with.
+        logger.debug("project visibility read no teams: no event loop to ask MindsHub from")
+        return frozenset(), False
+    except Exception:
+        logger.warning("project visibility could not read the caller's teams", exc_info=True)
+        return frozenset(), False
+    if not listing.reachable:
+        return frozenset(), False
+    return listing.team_ids, True
+
+
+_bound_viewer: ContextVar[ProjectViewer | None] = ContextVar("project_viewer", default=None)
+
+
+async def bind_project_viewer(
+    request: Request, scope: TenantScope = Depends(get_tenant_scope)
+) -> None:
+    """FastAPI dependency: who this request's caller is, for project
+    visibility, bound for the request (its database units copy the context).
+    No I/O: MindsHub is asked for the caller's teams only when a project
+    shared with teams is checked. A coroutine, so it takes no thread."""
+    if not visibility_applies(scope):
+        return
+    _bound_viewer.set(
+        ProjectViewer(user_id=scope.user_id, org_id=scope.org_id, bearer_token=caller_bearer(request))
+    )
+
+
+@contextmanager
+def acting_for_standing_work(scope: TenantScope, project_id: UUID | None) -> Iterator[None]:
+    """Background work (a scheduled run, a channel's message) acting for the
+    person who set it up in ``project_id``. There is no request to read their
+    MindsHub teams with, so a project shared with teams counts as shared with
+    them, as it was when they set the work up there. A project that is no
+    longer shared with them at all (not with everyone, not naming them, with
+    no team) is still refused."""
+    if project_id is None or not visibility_applies(scope):
+        yield
+        return
+    token = _bound_viewer.set(
+        ProjectViewer(
+            user_id=scope.user_id, org_id=scope.org_id, standing_project_ids=frozenset({project_id})
+        )
+    )
+    try:
+        yield
+    finally:
+        _bound_viewer.reset(token)
+
+
+def current_viewer(scope: TenantScope) -> ProjectViewer:
+    """The viewer the request bound for ``scope``'s person, else one whose
+    teams are unknown (background work, a test calling a service)."""
+    bound = _bound_viewer.get()
+    if bound is not None and bound.user_id == scope.user_id and bound.org_id == scope.org_id:
+        return bound
+    return ProjectViewer(user_id=scope.user_id, org_id=scope.org_id)
+
+
+# ── reads ─────────────────────────────────────────────────────────────────
+
+
+def access_rows(session: ScopedSession, project_ids: Iterable[UUID] | None = None) -> dict[UUID, ProjectAccess]:
+    """The audience rows of ``project_ids``, or of every project in scope."""
+    stmt = session.select(ProjectAccess)
+    if project_ids is not None:
+        ids = list(dict.fromkeys(project_ids))
+        if not ids:
+            return {}
+        stmt = stmt.where(ProjectAccess.project_id.in_(ids))  # type: ignore[attr-defined]
+    return {row.project_id: row for row in session.exec(stmt).all()}
+
+
+# Past this many projects, one read of every row in scope beats an IN list
+# that long (and stays under SQLite's bound-parameter limit).
+_IN_LIST_MAX = 500
+
+
+def audiences(session: ScopedSession, projects: Iterable[Project]) -> dict[UUID, ProjectAudience]:
+    """Each project's audience, read in one query."""
+    projects = list(projects)
+    if len(projects) < _IN_LIST_MAX:
+        rows = access_rows(session, [p.id for p in projects])
+    else:
+        rows = access_rows(session)
+    return {p.id: audience_for(p, rows.get(p.id)) for p in projects}
+
+
+def project_audience(session: ScopedSession, project: Project) -> ProjectAudience:
+    return audiences(session, [project])[project.id]
+
+
+def visible_projects(session: ScopedSession, projects: Iterable[Project]) -> list[Project]:
+    """``projects`` the session's person can see, in order; all of them where
+    visibility doesn't apply."""
+    projects = list(projects)
+    if not visibility_applies(getattr(session, "scope", None)) or not projects:
+        return projects
+    viewer = current_viewer(session.scope)
+    by_id = audiences(session, projects)
+    return [p for p in projects if viewer.sees(by_id[p.id])]
+
+
+def is_visible(session: ScopedSession, project: Project | None) -> bool:
+    if project is None:
+        return False
+    return bool(visible_projects(session, [project]))
+
+
+def visible_project_or_none(session: ScopedSession, project_id: UUID | None) -> Project | None:
+    """The project by id when it is in scope and the person can see it. The
+    one check every request path that names a project by id makes, so an
+    invisible project is not found, as a missing one is."""
+    if project_id is None:
+        return None
+    project = session.get(Project, project_id)
+    return project if is_visible(session, project) else None
+
+
+def lost_access(viewer: ProjectViewer, audience: ProjectAudience) -> bool:
+    """Whether ``viewer`` can't see a project with ``audience``, and that is
+    known. A project shared with teams reads as lost only once MindsHub has
+    said which teams the viewer is in: an outage must never take anyone's
+    work away."""
+    if viewer.sees(audience):
+        return False
+    return not audience.allowed_team_ids or viewer.teams_known()
+
+
+def has_lost_access(session: ScopedSession, project_id: UUID | None) -> bool:
+    """Whether the session's person may no longer work in ``project_id``,
+    which they may hold a conversation in from before it was unshared. False
+    outside MindsHub mode."""
+    if project_id is None or not visibility_applies(session.scope):
+        return False
+    project = session.get(Project, project_id)
+    if project is None:
+        return False
+    return lost_access(current_viewer(session.scope), project_audience(session, project))
+
+
+def owns_project(session: ScopedSession, project: Project) -> bool:
+    """Whether the session's person owns ``project``. Outside MindsHub mode
+    everyone in scope does, as before."""
+    if not visibility_applies(session.scope):
+        return True
+    return current_viewer(session.scope).owns(project_audience(session, project))
+
+
+# ── the caller's own General ──────────────────────────────────────────────
+
+
+def own_default_row(session: ScopedSession, user_id: str) -> ProjectAccess | None:
+    return session.exec(
+        session.select(ProjectAccess).where(
+            ProjectAccess.owner_user_id == user_id,  # type: ignore[arg-type]
+            ProjectAccess.is_default.is_(True),  # type: ignore[union-attr]
+        )
+    ).first()
+
+
+# ── writes ────────────────────────────────────────────────────────────────
+
+
+def stage_audience(
+    session: ScopedSession,
+    project: Project,
+    *,
+    owner_user_id: str | None,
+    org_allowed: bool,
+    team_ids: Iterable[str],
+    user_ids: Iterable[str],
+) -> ProjectAccess:
+    """Stage ``project``'s audience; the caller commits. Any save clears the
+    migration's notice: the owner has chosen."""
+    row = access_rows(session, [project.id]).get(project.id)
+    if row is None:
+        row = ProjectAccess(project_id=project.id, owner_user_id=owner_user_id)
+    row.owner_user_id = row.owner_user_id or owner_user_id
+    row.org_allowed = bool(org_allowed)
+    row.allowed_team_ids = list(team_ids)
+    row.allowed_user_ids = list(user_ids)
+    row.shared_notice = False
+    session.add(row)
+    return row
+
+
+def dismiss_notice(session: ScopedSession, project: Project) -> None:
+    row = access_rows(session, [project.id]).get(project.id)
+    if row is not None and row.shared_notice:
+        row.shared_notice = False
+        session.add(row)
+        session.commit()
+
+
+# ── each person's selection ───────────────────────────────────────────────
+
+
+def selection_for(session: ScopedSession, user_id: str) -> ProjectSelection | None:
+    return session.exec(
+        session.select(ProjectSelection).where(ProjectSelection.user_id == user_id)  # type: ignore[arg-type]
+    ).first()
+
+
+def stage_selection(session: ScopedSession, project: Project, active: bool) -> None:
+    """Select ``project`` for the session's person, or clear their selection
+    of it. Nobody else's selection changes. The caller commits."""
+    user_id = session.scope.user_id
+    if not user_id:
+        return
+    row = selection_for(session, user_id)
+    if active:
+        if row is None:
+            row = ProjectSelection(project_id=project.id, user_id=user_id)
+        row.project_id = project.id
+        session.add(row)
+    elif row is not None and row.project_id == project.id:
+        session.delete(row)
+
+
+def selected_project_id(session: ScopedSession, *, default_id: UUID | None) -> UUID | None:
+    """The project the session's person selected, while they can still see
+    it; else ``default_id``, their own General."""
+    user_id = session.scope.user_id
+    row = selection_for(session, user_id) if user_id else None
+    if row is not None and visible_project_or_none(session, row.project_id) is not None:
+        return row.project_id
+    return default_id
+
+
+# ── what the API shows ────────────────────────────────────────────────────
+
+
+def can_share(project: Project, audience: ProjectAudience, user_id: str | None) -> bool:
+    """Whether ``user_id`` may change who ``project`` is shared with: its
+    owner, on any project but a General (the org's or a person's own)."""
+    from cowork.services.projects import GENERAL_PROJECT, is_own_general
+
+    return bool(
+        user_id
+        and audience.owner_user_id == user_id
+        and project.name != GENERAL_PROJECT
+        and not is_own_general(project.name)
+    )
+
+
+def access_view(audience: ProjectAudience, viewer_user_id: str | None) -> dict:
+    """The ``access`` block of a project payload. Who it is shared with, and
+    the migration's notice, are listed to the owner only."""
+    is_owner = bool(viewer_user_id and audience.owner_user_id == viewer_user_id)
+    return {
+        "mode": audience.mode,
+        "owner_user_id": audience.owner_user_id,
+        "is_owner": is_owner,
+        "org_allowed": audience.org_allowed,
+        "allowed_team_ids": list(audience.allowed_team_ids) if is_owner else [],
+        "allowed_user_ids": list(audience.allowed_user_ids) if is_owner else [],
+        "shared_notice": audience.shared_notice if is_owner else False,
+    }
+
+
+def local_access_view(project: Project) -> dict:
+    """The ``access`` block where sharing doesn't apply (desktop, a personal
+    partition): every project in scope is the caller's to use, as before, and
+    the client shows no Share button there."""
+    return {
+        "mode": "private",
+        "owner_user_id": project.created_by,
+        "is_owner": True,
+        "org_allowed": False,
+        "allowed_team_ids": [],
+        "allowed_user_ids": [],
+        "shared_notice": False,
+    }

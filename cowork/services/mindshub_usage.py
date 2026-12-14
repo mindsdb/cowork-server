@@ -23,15 +23,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from typing import Any, Optional
 
+from cowork.common.numeric import finite_float
 from cowork.schemas.mindshub_usage import (
     PLAN_STATUSES,
     PLAN_TIERS,
     PLAN_WINDOWS,
     MindsHubAutoTopUp,
     MindsHubBalance,
+    MindsHubBillingAccess,
     MindsHubCreditSpend,
     MindsHubFreeTokens,
     MindsHubPlan,
@@ -118,13 +119,8 @@ def _parse_free_tokens(payload: Any) -> Optional[MindsHubFreeTokens]:
     # and hand the caller a full allowance on a malformed body. A JSON integer
     # too large for a float raises rather than clamping, which would take the
     # whole usage route down with it.
-    if not isinstance(percent, (int, float)) or isinstance(percent, bool):
-        return None
-    try:
-        percent = float(percent)
-    except (OverflowError, ValueError):
-        return None
-    if not math.isfinite(percent):
+    percent = finite_float(percent)
+    if percent is None:
         return None
 
     percent = max(0.0, min(100.0, percent))
@@ -151,13 +147,8 @@ def _percent_used(value: Any) -> Optional[int]:
     an integer too large for a float would otherwise slip through as a full or
     an empty window.
     """
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (OverflowError, ValueError):
-        return None
-    if not math.isfinite(number):
+    number = finite_float(value)
+    if number is None:
         return None
     return int(round(max(0.0, min(100.0, number))))
 
@@ -217,12 +208,15 @@ def _parse_plan(payload: Any) -> Optional[MindsHubPlan]:
             return None
         windows.append(MindsHubPlanWindow(window=name, percent_used=percent, resets_at=resets_at))
 
+    # A non-bool reads as absent rather than failing the block.
+    use_balance = plan.get("use_balance_beyond_plan")
     return MindsHubPlan(
         tier=tier,
         status=status,
         renews_at=renews_at,
         cancel_at_period_end=cancel_at_period_end,
         windows=windows,
+        use_balance_beyond_plan=use_balance if isinstance(use_balance, bool) else None,
     )
 
 
@@ -309,6 +303,31 @@ def _wallet_can_consume(entitlements: Any) -> Optional[bool]:
     return wallet["can_consume"]
 
 
+_TOP_UP = "organization.billing.topup"
+_MANAGE_PAYMENT_METHODS = "organization.billing.payment_methods.manage"
+_MANAGE_AUTO_TOP_UP = "organization.billing.auto_recharge.manage"
+
+
+def _billing_access(entitlements: Any) -> Optional[MindsHubBillingAccess]:
+    """The caller's wallet permissions from entitlements/me, or None when it says nothing about them.
+
+    auth sends ``org_role`` null and an empty list when the caller is not a
+    member of the organization, or when it could not resolve the membership.
+    Neither says what the caller may do, so both are None too.
+    """
+    if not isinstance(entitlements, dict) or entitlements.get("org_role") is None:
+        return None
+    permissions = entitlements.get("permissions")
+    if not isinstance(permissions, list):
+        return None
+    held = {p for p in permissions if isinstance(p, str)}
+    return MindsHubBillingAccess(
+        top_up=_TOP_UP in held,
+        manage_payment_methods=_MANAGE_PAYMENT_METHODS in held,
+        manage_auto_top_up=_MANAGE_AUTO_TOP_UP in held,
+    )
+
+
 def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHubUsageView:
     """Turn the auth bodies into one view. Any body may be None."""
     if entitlements is None and wallet is None and summary is None:
@@ -322,21 +341,30 @@ def parse_usage(entitlements: Any, wallet: Any, summary: Any = None) -> MindsHub
         auto_top_up=_parse_auto_top_up(wallet),
         credit_spend=_parse_credit_spend(summary, wallet),
         wallet_can_consume=_wallet_can_consume(entitlements),
+        billing_access=_billing_access(entitlements),
     )
 
 
-async def fetch_mindshub_usage(*, bearer_token: str, org_id: str, user_id: str) -> MindsHubUsageView:
+async def fetch_mindshub_usage(
+    *, bearer_token: str, org_id: str, user_id: str, refresh: bool = False
+) -> MindsHubUsageView:
     """The caller's free allowance and their organization's wallet.
 
     Unreachable returns ``reachable=False`` rather than raising: the surfaces
     render nothing and keep whatever they last had.
+
+    ``refresh`` asks MindsHub even while the cached view is fresh, and caches
+    what it answers: a turn that just ended spent allowance the cached view
+    predates. Polls leave it off, so they stay free. A refresh MindsHub can't
+    answer keeps the fresh view it would have replaced, including one a
+    concurrent read cached while this one waited.
     """
     if not bearer_token:
         return MindsHubUsageView()
 
     key = CallerCacheKey.for_caller(org_id=org_id, user_id=user_id, bearer_token=bearer_token)
     cached = _cache.fresh(key)
-    if cached is not None:
+    if cached is not None and not refresh:
         return cached
 
     # get_mindshub_json never raises by contract; return_exceptions keeps one
@@ -349,6 +377,12 @@ async def fetch_mindshub_usage(*, bearer_token: str, org_id: str, user_id: str) 
     )
     entitlements, wallet, summary = (None if isinstance(r, BaseException) else r for r in results)
     view = parse_usage(entitlements, wallet, summary)
+    if not view.reachable:
+        # Re-read after the await: a concurrent read may have cached a good
+        # view while this one waited, and a failure must not replace it.
+        current = _cache.fresh(key)
+        if current is not None:
+            return current
     _cache.put(key, view)
     return view
 

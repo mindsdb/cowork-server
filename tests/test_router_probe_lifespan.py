@@ -32,6 +32,11 @@ def boot(monkeypatch):
     monkeypatch.setattr(server, "_start_channels", AsyncMock())
     monkeypatch.setattr(server, "_run_artifact_owner_backfill", AsyncMock())
     monkeypatch.setattr("cowork.channels.ingress.start_reconciler", lambda *args: None)
+    # The sweep walks every project left in the shared test DB by earlier tests;
+    # on a slow runner that alone outran the probe test's 2 s budget.
+    monkeypatch.setattr(
+        "cowork.services.scratchpad_sessions.sweep_orphan_sessions", lambda session: 0
+    )
 
     monkeypatch.setattr(router_probe, "run_router_startup_probe", AsyncMock())
 

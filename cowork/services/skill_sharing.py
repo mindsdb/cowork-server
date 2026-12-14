@@ -89,7 +89,12 @@ async def get_org_member_lookup(request: Request) -> OrgMemberLookup:
     validated (cowork.principal.caller_bearer). A coroutine, so the dependency
     takes none of anyio's default threads: it does no I/O until the lookup it
     returns is awaited."""
-    bearer_token = caller_bearer(request)
+    return org_member_lookup(caller_bearer(request))
+
+
+def org_member_lookup(bearer_token: str) -> OrgMemberLookup:
+    """The org membership check, asked with ``bearer_token``: the caller's
+    validated Authorization, a route's or a chat turn's."""
 
     async def lookup(ids: Iterable[str]) -> frozenset[str] | None:
         members = await org_members_by_ids(bearer_token=bearer_token, ids=ids)

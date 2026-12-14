@@ -11,6 +11,7 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, requi
 from cowork.common.settings.app_settings import OAuthSettings
 from cowork.db.scoped import ScopedSession, ScopedSessionDep, TenantScope, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, account_missing
 from cowork.schemas.connectors import DisabledConnection
 from cowork.schemas.schedules import (
     DEFAULT_MODEL_SENTINEL,
@@ -136,6 +137,7 @@ def _create_schedule(scoped: ScopedSession, *, body: ScheduleCreateRequest, excl
             timezone=body.timezone,
             project_id=body.project_id,
             enabled=body.enabled,
+            deliver_to_teams=body.deliver_to_teams,
             disabled_connections=exclusions,
         )
     except ValueError as e:
@@ -198,6 +200,8 @@ def delete_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
 def pause_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
     try:
         return _serialize(ScheduleService(scoped).pause_schedule(schedule_id), scoped)
+    except ScheduleConflict as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
@@ -233,7 +237,7 @@ def run_schedule_now(
         schedule_conversation_topic,
     )
     from cowork.services.conversations import ConversationService
-    from cowork.services.schedules import OrgRunsAtLimit, ScheduleBusy
+    from cowork.services.schedules import OrgRunsAtLimit, ScheduleBusy, ScheduleGone
 
     already_running = HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This task is already running.")
     org_full = HTTPException(
@@ -245,6 +249,8 @@ def run_schedule_now(
     # press Run again.
     if ScheduleRunService(scoped).has_active_run(schedule_id):
         raise already_running
+    if account_missing(schedule):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ACCOUNT_MISSING)
     if org_runs_full(scoped, schedule):
         raise org_full
     if not reserve_run_place():
@@ -265,6 +271,11 @@ def run_schedule_now(
         # two presses can't both take its last place.
         release_run_place()
         raise org_full
+    except ScheduleGone as exc:
+        # Deleted between the read above and the claim: the same answer the
+        # read gives a schedule that is already gone.
+        release_run_place()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found") from exc
     except BaseException:
         release_run_place()
         raise

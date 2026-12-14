@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Callable
 
@@ -109,12 +110,18 @@ class TaskTerminalService:
         terminal_id: str,
         after: int,
         timeout: float = 15.0,
+        *,
+        stop: threading.Event | None = None,
     ) -> TerminalPage:
+        """Wait for output after ``after``; setting ``stop`` ends the wait early.
+
+        A local wait returns its current page; a remote one raises ``WaitStopped``.
+        """
         session = self.get_session(session_id)
         self._require_tab(session, terminal_id)
         if self.remote.is_remote(session):
-            return self._remote_page(session, terminal_id, after, wait=timeout)
-        return self.runtimes.wait_for_terminal(session_id, terminal_id, after, timeout)
+            return self._remote_page(session, terminal_id, after, wait=timeout, stop=stop)
+        return self.runtimes.wait_for_terminal(session_id, terminal_id, after, timeout, stop=stop)
 
     def start(
         self,
@@ -152,9 +159,16 @@ class TaskTerminalService:
         terminal_id = self._first_id(self.get_session(session_id))
         return self.page(session_id, terminal_id, after) if terminal_id else TerminalPage()
 
-    def legacy_wait(self, session_id: str, after: int, timeout: float = 15.0) -> TerminalPage:
+    def legacy_wait(
+        self,
+        session_id: str,
+        after: int,
+        timeout: float = 15.0,
+        *,
+        stop: threading.Event | None = None,
+    ) -> TerminalPage:
         terminal_id = self._first_id(self.get_session(session_id))
-        return self.wait(session_id, terminal_id, after, timeout) if terminal_id else TerminalPage()
+        return self.wait(session_id, terminal_id, after, timeout, stop=stop) if terminal_id else TerminalPage()
 
     def legacy_start(
         self,
@@ -193,6 +207,7 @@ class TaskTerminalService:
         after: int,
         *,
         wait: float | None = None,
+        stop: threading.Event | None = None,
     ) -> TerminalPage:
         payload: dict[str, object] = {"terminal_id": terminal_id, "after": after}
         if wait is not None:
@@ -202,6 +217,7 @@ class TaskTerminalService:
             "terminal_page",
             payload,
             timeout=(wait + 5) if wait is not None else 20,
+            stop=stop,
         ))
 
     def _mutate(

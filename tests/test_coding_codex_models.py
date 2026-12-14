@@ -246,7 +246,7 @@ def test_session_loads_catalog_before_start_and_cleans_up(
             path = Path(overrides["model_catalog_json"])
             paths.append(path)
             assert json.loads(path.read_text())["models"][0]["slug"] == "fable"
-            assert overrides["model_auto_compact_token_limit"] == codex_config.auto_compact_token_limit()
+            assert "model_auto_compact_token_limit" not in overrides
             assert "real-secret" not in str(self.config)
             calls.append("start")
             if failure == "start":
@@ -312,10 +312,36 @@ def test_session_starts_on_fallback_metadata_for_unlisted_model(monkeypatch, tmp
     mock_catalog(monkeypatch, catalog)
     start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
     assert "model_catalog_json" not in start.started[0]
+    assert start.started[0]["model_auto_compact_token_limit"] == codex_config.FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
     # Only the catalog points the reviewer at a served model, so without it an
     # Approve for me task asks the person rather than failing every review.
     assert start.thread_params[0]["approvalsReviewer"] == "user"
     assert start.session._approvals_reviewer == "user"
+    start.session.close()
+
+
+def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, tmp_path):
+    mock_catalog(monkeypatch, {"error": "upstream error"}, 500)
+    session = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path).session
+    monkeypatch.setattr(session._client, "next_turn_notification", lambda turn_id: SimpleNamespace(
+        method="turn/completed", payload={"turn": {"id": turn_id, "status": "completed"}},
+    ), raising=False)
+    monkeypatch.setattr(session._client, "unregister_turn_notifications", lambda turn_id: None, raising=False)
+    monkeypatch.setattr(session, "_reap_turn_commands", lambda: None)
+
+    def notices(turn_id):
+        return [event.turn_id for event in session.events(turn_id) if event.title == "Approvals will come to you"]
+
+    assert notices("turn-1") == ["turn-1"]
+    assert notices("turn-2") == []
+    session.close()
+
+
+def test_session_with_a_catalog_keeps_the_reviewer_without_a_notice(monkeypatch, tmp_path, catalog):
+    mock_catalog(monkeypatch, catalog)
+    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    assert start.thread_params[0]["approvalsReviewer"] == "auto_review"
+    assert not start.session._reviewer_notice_pending
     start.session.close()
 
 

@@ -6,12 +6,19 @@ import shutil
 import socket
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from cowork.coding.contracts import DiffFile, GitState, TaskWorkspace, WorkspaceKind, WorkspaceReasonCode
+from cowork.coding.check_sandbox import (
+    CheckPolicy,
+    check_environment,
+    git_metadata,
+    sandbox_environment,
+    sandboxed_argv,
+)
+from cowork.coding.contracts import DiffFile, GitState, PermissionMode, TaskWorkspace, WorkspaceKind, WorkspaceReasonCode
 from cowork.coding.control_models import ExecutionWorkspace, WorkspaceStatus
 from cowork.coding.git_transport import validate_git_source
 from cowork.coding.project_models import (
@@ -26,6 +33,8 @@ from cowork.coding.project_models import (
 from cowork.coding.workspace import (
     ApplyPlan,
     PreparedWorkspace,
+    RecordedCommit,
+    UnsafeGitMetadata,
     WorkspaceError,
     WorkspaceManager,
     _org_mode,
@@ -121,18 +130,29 @@ class ProjectCommandRunner:
         on_start: Callable[[ProjectCommand, TaskWorkspace], None] | None = None,
         on_result: Callable[[CommandResult], None] | None = None,
         stop: Callable[[], bool] | None = None,
+        policy: CheckPolicy | None = None,
     ) -> list[CommandResult]:
         """Run a phase's commands in order, reporting each as it starts and ends.
 
         ``stop`` is checked before each command, so a cancelled task skips the
-        rest of its commands.
+        rest of its commands. With a ``policy`` the commands run inside the
+        task's sandbox, since they run code the agent may have written.
         """
         if _org_mode():
             raise WorkspaceError("Local Code Project commands are not available on this deployment")
         by_id = {workspace.folder_id: workspace for workspace in workspaces}
-        environment = os.environ.copy()
-        environment.update(project.environment.variables)
-        environment.update({name: str(value) for name, value in ports.items()})
+        if policy is None:
+            environment = os.environ.copy()
+            environment.update(project.environment.variables)
+            environment.update({name: str(value) for name, value in ports.items()})
+        else:
+            environment = check_environment(
+                os.environ,
+                variables=project.environment.variables,
+                ports=ports,
+                cache_root=policy.cache_root,
+            )
+        writable = [Path(workspace.workspace_path) for workspace in workspaces]
         results: list[CommandResult] = []
         for folder in project.folders:
             workspace = by_id[folder.id]
@@ -141,17 +161,29 @@ class ProjectCommandRunner:
                     return results
                 if on_start is not None:
                     on_start(command, workspace)
-                result = self._run_one(command, workspace, environment)
+                result = self._run_one(command, workspace, environment, policy, writable)
                 results.append(result)
                 if on_result is not None:
                     on_result(result)
         return results
 
     @staticmethod
-    def _run_one(command: ProjectCommand, workspace: TaskWorkspace, environment: dict[str, str]) -> CommandResult:
+    def _run_one(
+        command: ProjectCommand,
+        workspace: TaskWorkspace,
+        environment: dict[str, str],
+        policy: CheckPolicy | None = None,
+        writable: list[Path] | None = None,
+    ) -> CommandResult:
+        argv = list(command.argv)
+        if policy is not None:
+            roots = writable or [Path(workspace.workspace_path)]
+            protected = [path for root in roots for path in git_metadata(root)]
+            argv = sandboxed_argv(argv, policy, roots, read_only=protected)
+            environment = sandbox_environment(environment, policy)
         try:
             completed = subprocess.run(
-                command.argv,
+                argv,
                 cwd=workspace.workspace_path,
                 env=environment,
                 text=True,
@@ -191,11 +223,13 @@ class ProjectWorkspaceManager:
         ports: PortAllocator | None = None,
         commands: ProjectCommandRunner | None = None,
         repository_credentials: Callable[[CodeProject, RepositoryResource], GitPushCredentials] | None = None,
+        computer_id: str | None = None,
     ) -> None:
         self.workspaces = workspaces
         self.ports = ports or PortAllocator()
         self.commands = commands or ProjectCommandRunner()
         self.repository_credentials = repository_credentials
+        self.computer_id = computer_id
         self._lock = threading.RLock()
 
     def prepare(
@@ -238,21 +272,53 @@ class ProjectWorkspaceManager:
                 self.ports.release(session_id)
                 raise
 
+    def _local_worktree_folders(self, project: CodeProject) -> Iterator[ProjectFolder]:
+        for resource in project.resources:
+            if isinstance(resource, LocalFolderResource):
+                yield resource_folder(resource)
+            elif (
+                not _org_mode() and resource.local_path and resource.computer_id in {None, self.computer_id}
+                and (Path(resource.local_path).expanduser() / ".git").exists()
+            ):
+                # Only an actual checkout on this computer is eligible for setup.
+                # A missing or replaced checkout follows the normal reconnect/clone path.
+                yield resource_folder(resource)
+
     def worktree_problem(self, project: CodeProject) -> WorkspaceError | None:
         """Why a worktree task cannot use this project's folders, if it cannot.
 
-        A worktree needs each local folder to be a Git repository with a
-        commit; a repository without a checkout here is cloned instead.
+        A local checkout needs a commit or staged files for the worktree baseline.
+        A remote-only repository is cloned when the task starts.
         """
-        for resource in project.resources:
-            if not isinstance(resource, LocalFolderResource):
-                continue
-            folder = resource_folder(resource)
+        for folder in self._local_worktree_folders(project):
             try:
                 self.workspaces.check_source(folder.path)
             except WorkspaceError as exc:
                 return WorkspaceError.in_folder(folder.name, exc)
         return None
+
+    def folders_to_initialize(self, project: CodeProject) -> list[str] | None:
+        """The local folders Initialize Git would make ready for a worktree.
+
+        None when Initialize Git cannot clear every folder's problem, so the
+        action is only offered when it unblocks the whole project.
+        """
+        paths: list[str] = []
+        for folder in self._local_worktree_folders(project):
+            path = folder.path
+            try:
+                self.workspaces.check_source(path)
+            except WorkspaceError as exc:
+                fixable = exc.reason in {WorkspaceReasonCode.not_a_repository, WorkspaceReasonCode.no_commits}
+                if not fixable or not self.workspaces.ready_after_initialize_git(path):
+                    return None
+                paths.append(path)
+        return paths or None
+
+    def initialize_git(self, project: CodeProject) -> None:
+        """Run Initialize Git on each project folder that needs it."""
+        for path in self.folders_to_initialize(project) or []:
+            self.workspaces.initialize_git(path)
 
     def in_place_roots(self, project: CodeProject) -> list[tuple[ProjectFolder, Path]]:
         """Each project folder and the repository an in-place task would work in.
@@ -541,8 +607,13 @@ class ProjectWorkspaceManager:
         on_start: Callable[[ProjectCommand, TaskWorkspace], None] | None = None,
         on_result: Callable[[CommandResult], None] | None = None,
         stop: Callable[[], bool] | None = None,
+        policy: CheckPolicy | None = None,
     ) -> list[CommandResult]:
-        return self.commands.run(project, tuple(workspaces), phase, ports, on_start, on_result, stop)
+        return self.commands.run(project, tuple(workspaces), phase, ports, on_start, on_result, stop, policy)
+
+    def check_policy(self, owner_id: str, permission_mode: PermissionMode, network_access: bool) -> CheckPolicy:
+        """The sandbox for a task's checks and hooks, with a cache per project."""
+        return self.workspaces.check_policy(owner_id, permission_mode, network_access)
 
     def diff(self, workspaces: list[TaskWorkspace]) -> list[DiffFile]:
         files: list[DiffFile] = []
@@ -562,31 +633,42 @@ class ProjectWorkspaceManager:
             for workspace in workspaces
         ]
 
-    def commit(self, workspaces: list[TaskWorkspace], message: str) -> list[GitState]:
+    def commit(
+        self,
+        workspaces: list[TaskWorkspace],
+        message: str,
+        policy: CheckPolicy | None = None,
+    ) -> list[GitState]:
+        if policy is not None and policy.read_only:
+            raise WorkspaceError("This task is read-only and cannot commit changes")
         repositories = [workspace for workspace in workspaces if is_git_workspace(workspace)]
         # A missing author identity would fail every repository; ask for it
         # before touching any of them rather than after a rolled-back attempt.
         for workspace in repositories:
             self.workspaces.check_git_identity(workspace.workspace_path)
+            self.workspaces.check_no_operation_in_progress(workspace.workspace_path)
         states: list[GitState] = []
-        checkpoints: list[tuple[TaskWorkspace, str]] = []
+        recorded: list[tuple[TaskWorkspace, RecordedCommit]] = []
         try:
             for workspace in repositories:
-                state = self.workspaces.git_state(workspace.source_path, workspace.workspace_path)
+                state = self.workspaces.git_state(workspace.source_path, workspace.workspace_path, policy)
                 if state.dirty:
-                    checkpoint = self.workspaces.commit_checkpoint(workspace.workspace_path)
-                    checkpoints.append((workspace, checkpoint))
-                    state = self.workspaces.commit(workspace.workspace_path, message)
+                    if state.revision is None:
+                        raise WorkspaceError("This task repository has no commit to checkpoint")
+                    state = self.workspaces.commit(
+                        workspace.workspace_path, message, policy, workspace_kind=workspace.workspace_kind,
+                        on_recorded=lambda record, ws=workspace: recorded.append((ws, record)),
+                    )
                 states.append(state.model_copy(update={"folder_id": workspace.folder_id, "folder_name": workspace.folder_name}))
             return states
         except Exception as exc:
-            failures = self._rollback_commits(checkpoints)
+            failures = self._rollback_commits(recorded, exc)
             if failures:
                 raise WorkspaceError(
                     "Some repository commits could not be restored; open the task workspaces to recover them: "
                     + "; ".join(failures)
                 ) from exc
-            reason = str(exc).strip().splitlines()[0][:300] if str(exc).strip() else ""
+            reason = str(exc).strip()[:4_000]
             raise WorkspaceError(
                 "No repositories were committed"
                 + (f": {reason}" if reason else "")
@@ -655,11 +737,14 @@ class ProjectWorkspaceManager:
             keep_recovery=keep_recovery,
         )
 
-    def _rollback_commits(self, checkpoints: list[tuple[TaskWorkspace, str]]) -> list[str]:
+    def _rollback_commits(self, recorded: list[tuple[TaskWorkspace, RecordedCommit]], cause: Exception) -> list[str]:
         failures: list[str] = []
-        for workspace, revision in reversed(checkpoints):
+        for workspace, record in reversed(recorded):
+            if isinstance(cause, UnsafeGitMetadata) and record.common_dir == cause.common_dir:
+                failures.append(f"{workspace.folder_name}: {cause}")
+                continue
             try:
-                self.workspaces.rollback_commit(workspace.workspace_path, revision)
+                self.workspaces.rollback_commit(workspace.workspace_path, record)
             except WorkspaceError as exc:
                 failures.append(f"{workspace.folder_name}: {exc}")
         return failures

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.integration import test_post_deploy
 
@@ -20,11 +21,53 @@ def _canonical_prod_cowork_target(monkeypatch) -> None:
     monkeypatch.setenv("COWORK_BASE_URL", test_post_deploy.PROD_COWORK_BASE_URL)
 
 
-def test_integration_uses_callers_target_cluster_runner() -> None:
-    """Both reusable-workflow calls pass through the deployment runner."""
-    assert INTEGRATION.count("runs-on: ${{ inputs.runner }}") == 1
-    assert BUILD_DEPLOY.count("runner: ${{ inputs.build-runner }}") == 2
-    assert "build-runner: mdb-prod" in PUBLISH
+def test_every_job_runs_on_a_github_hosted_runner() -> None:
+    """No workflow names a runner inside a cluster, or lets a caller pick one."""
+    workflows = ROOT / ".github/workflows"
+    for path in sorted(workflows.glob("*.y*ml")):
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs", {})
+        for job_id, job in jobs.items():
+            if "runs-on" not in job:
+                continue
+            runs_on = str(job["runs-on"])
+            assert runs_on == "${{ matrix.os }}" or runs_on.endswith("-latest"), (
+                f"{path.name}:{job_id} runs on {runs_on}"
+            )
+    # The linter config declares no self-hosted runner labels.
+    actionlint = yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text(encoding="utf-8"))
+    assert "self-hosted-runner" not in actionlint
+
+
+def test_a_stalled_suite_ends_within_half_an_hour() -> None:
+    """The PR, staging, and production callers all wait on this one job."""
+    suite = yaml.safe_load(INTEGRATION)["jobs"]["integration-tests"]
+    assert suite["timeout-minutes"] == 30
+
+
+def test_the_cross_replica_test_skips_where_no_pod_is_reachable(monkeypatch) -> None:
+    """CI cannot reach a pod, so the test skips even where skips are failures."""
+    monkeypatch.setenv("COWORK_REQUIRE_INTEGRATION", "true")
+    monkeypatch.delenv("COWORK_BASE_URL_A", raising=False)
+    monkeypatch.delenv("COWORK_BASE_URL_B", raising=False)
+
+    with pytest.raises(pytest.skip.Exception, match="two reachable pods"):
+        test_post_deploy.test_reconnect_works_on_the_other_replica("conversation", {})
+
+
+def test_provisioning_sends_the_access_service_token_as_a_pair(monkeypatch) -> None:
+    monkeypatch.delenv("TEST_USER_CF_ACCESS_CLIENT_ID", raising=False)
+    monkeypatch.delenv("TEST_USER_CF_ACCESS_CLIENT_SECRET", raising=False)
+    assert test_post_deploy._access_headers() == {}
+
+    monkeypatch.setenv("TEST_USER_CF_ACCESS_CLIENT_ID", "caller-id")
+    with pytest.raises(pytest.fail.Exception, match="are a pair"):
+        test_post_deploy._access_headers()
+
+    monkeypatch.setenv("TEST_USER_CF_ACCESS_CLIENT_SECRET", "caller-secret")
+    assert test_post_deploy._access_headers() == {
+        "CF-Access-Client-Id": "caller-id",
+        "CF-Access-Client-Secret": "caller-secret",
+    }
 
 
 def test_prod_build_deploy_refuses_a_non_main_dispatch() -> None:
@@ -42,8 +85,10 @@ def test_prod_standing_key_docs_require_authoritative_environment_guards() -> No
     """The workflow guard must not be presented as protection for the key."""
     normalized_readme = " ".join(README.split())
     for required in (
-        "Do not store or use `COWORK_TEST_API_KEY` yet",
-        "nonempty required-reviewer rule",
+        "The identity is a dedicated account, never a person's",
+        "Never add the address to the staff roster",
+        "organization's UUID as `/v1/authenticate/` returns it",
+        "can_admins_bypass: false",
         "only entry is the `main` branch",
         "Workflow code is therefore defense in depth, not the authority",
         "protected_branches: false",

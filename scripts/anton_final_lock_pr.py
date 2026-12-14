@@ -109,7 +109,7 @@ def main() -> None:
         "Before merging, check that the final contains the anton changes staging needs, "
         "and let CI finish. Merge it before the staging → main release PR, which stays red "
         "until staging locks a final. anton's final usually lands during the release freeze, "
-        "when only the Devops team can merge into staging.\n\n"
+        "when only the Infrastructure team can merge into staging.\n\n"
         "The bot refreshes this branch when staging or the proposed lock changes, and closes "
         "it once there is nothing to propose. If this final is wrong for staging, close this PR "
         "without merging: the bot won't propose this final again for the same candidate."

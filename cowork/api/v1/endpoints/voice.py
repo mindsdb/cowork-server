@@ -10,6 +10,11 @@ MindsHub's 401, 402, 403 or 429, and answers 409 where live voice is off;
 operate keeps 401, 402, 403 or 429. Either puts a code and a sentence for the
 person in ``detail`` (inference's own sentence for a 402 or 429); any other
 failure is 424.
+
+Under zero data retention voice is off: its models (GPT-Live, the operator's)
+aren't ZDR, so status answers unavailable and session and operate answer 403
+``zdr_restricted`` without sending MindsHub anything. A ZDR status that can't
+be read counts as on, with a neutral sentence rather than the ZDR one.
 """
 
 from __future__ import annotations
@@ -22,16 +27,50 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
-from cowork.harnesses.memory.policy import resolve_memory_policy
-from cowork.principal import mindshub_credential
+from cowork.harnesses.memory.policy import memory_reads_off
+from cowork.principal import hub_credential_for, mindshub_credential
 from cowork.services import voice, voice_operator
 from cowork.services.memory import build_turn_memory
+from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+# Per mode: (ZDR on, ZDR unreadable). The unreadable one keeps voice off without saying ZDR is on.
+_ZDR_MESSAGES = {
+    "call": (
+        "Voice calls aren't available while zero data retention is on.",
+        "Voice calls are unavailable right now. Try again shortly.",
+    ),
+    "dictation": (
+        "Dictation isn't available while zero data retention is on.",
+        "Dictation is unavailable right now. Try again shortly.",
+    ),
+}
+
+
+async def _zdr_state(request: Request, scope: TenantScope) -> ZdrState:
+    """The caller's org's ZDR, read with their own credential; any voice use goes ahead only on OFF.
+    On the web that is the gateway-checked bearer, never a client-set header for another org."""
+    bearer = hub_credential_for(request, org_mode=scope.org_mode, org_id=scope.org_id)
+    try:
+        return await zdr_state(
+            bearer_token=bearer, org_id=scope.org_id or "", user_id=scope.user_id or "",
+        )
+    except Exception:
+        logger.warning("voice: couldn't read ZDR, so voice is off", exc_info=True)
+        return ZdrState.UNKNOWN
+
+
+def _refuse_under_zdr(state: ZdrState, mode: Literal["call", "dictation"] = "call") -> HTTPException:
+    on_message, unknown_message = _ZDR_MESSAGES[mode]
+    message = on_message if state is ZdrState.ON else unknown_message
+    return HTTPException(status_code=403, detail={"code": "zdr_restricted", "message": message})
 
 
 class VoiceSessionRequest(BaseModel):
@@ -47,7 +86,8 @@ def _person_memory(scope: TenantScope) -> dict[str, str]:
     """The person's own memory slots (profile, rules), unless memory is off.
     A read error leaves the call without memory rather than without a call."""
     try:
-        if resolve_memory_policy(scope=scope).off:
+        settings = get_user_settings(scope)
+        if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode):
             return {}
         return build_turn_memory(scope).get("global", {})
     except Exception:
@@ -68,7 +108,9 @@ class VoiceOperateRequest(BaseModel):
 
 
 @router.get("/status", response_model=voice.VoiceStatus, dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def voice_status(request: Request) -> voice.VoiceStatus:
+async def voice_status(request: Request, scope: TenantScope = Depends(get_tenant_scope)) -> voice.VoiceStatus:
+    if await _zdr_state(request, scope) is not ZdrState.OFF:
+        return voice.VoiceStatus(available=False)
     return voice.VoiceStatus(available=await voice.available(mindshub_credential(request)))
 
 
@@ -76,6 +118,8 @@ async def voice_status(request: Request) -> voice.VoiceStatus:
 async def voice_session(
     body: VoiceSessionRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
 ) -> dict:
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr, body.mode)
     context = ""
     if body.mode == "call":
         # Memory lives on the shared file store: read it in run_efs's slots and the
@@ -94,7 +138,11 @@ async def voice_session(
 
 
 @router.post("/operate", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def voice_operate(body: VoiceOperateRequest, request: Request) -> dict:
+async def voice_operate(
+    body: VoiceOperateRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
+) -> dict:
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
     try:
         return await voice_operator.operate(
             mindshub_credential(request), body.messages, body.snapshot, body.timezone, body.widgets

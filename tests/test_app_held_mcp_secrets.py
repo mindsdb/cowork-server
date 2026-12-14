@@ -165,21 +165,59 @@ class TestHealthProof:
         assert body["app_secret_protocol"] == 1
         assert SECRET not in json.dumps(body)
 
+    def test_proves_the_secret_for_the_answering_process(self, protected):
+        """server_pid is the process that answered, and app_secret_pid_proof
+        is the HMAC of "<challenge>:<server_pid>" under the secret, so the
+        app can require that the only listener on its port is that process."""
+        body = _client().get("/api/v1/health/", headers={app_secret.CHALLENGE_HEADER: self.CHALLENGE}).json()
+        assert body["server_pid"] == os.getpid()
+        message = f"{self.CHALLENGE}:{os.getpid()}"
+        expected = hmac.new(SECRET.encode(), message.encode(), hashlib.sha256).hexdigest()
+        assert body["app_secret_pid_proof"] == expected
+        # Kept beside it for apps that check the challenge alone.
+        assert body["app_secret_proof"] == app_secret.proof(self.CHALLENGE)
+        assert body["app_secret_pid_proof"] != body["app_secret_proof"]
+
     def test_a_different_challenge_gets_a_different_proof(self, protected):
         client = _client()
         first = client.get("/api/v1/health/", headers={app_secret.CHALLENGE_HEADER: self.CHALLENGE}).json()
         second = client.get("/api/v1/health/", headers={app_secret.CHALLENGE_HEADER: "a1" * 32}).json()
         assert first["app_secret_proof"] != second["app_secret_proof"]
+        assert first["app_secret_pid_proof"] != second["app_secret_pid_proof"]
 
     @pytest.mark.parametrize("headers", [{}, {app_secret.CHALLENGE_HEADER: "zz" * 32},
                                          {app_secret.CHALLENGE_HEADER: "ab"}, {app_secret.CHALLENGE_HEADER: "ab" * 65}])
     def test_no_proof_without_a_valid_challenge(self, protected, headers):
-        assert "app_secret_proof" not in _client().get("/api/v1/health/", headers=headers).json()
+        body = _client().get("/api/v1/health/", headers=headers).json()
+        assert not {"app_secret_proof", "server_pid", "app_secret_pid_proof"} & body.keys()
 
     def test_no_proof_without_a_secret(self, stores):
         body = _client().get("/api/v1/health/", headers={app_secret.CHALLENGE_HEADER: self.CHALLENGE}).json()
-        assert "app_secret_proof" not in body
+        assert not {"app_secret_proof", "server_pid", "app_secret_pid_proof"} & body.keys()
         assert "app_secret_protocol" not in body
+
+    def test_lists_the_stdin_watch_capability(self, stores):
+        """With a secret or without: the capability says what this build does
+        with a hand-off that holds stdin open."""
+        assert app_secret.STDIN_WATCH_CAPABILITY == "stdin-watch"
+        assert "stdin-watch" in _client().get("/api/v1/health/").json()["capabilities"]
+
+
+class TestPidProof:
+    CHALLENGE = "0f" * 32
+
+    def test_is_the_hmac_of_the_challenge_and_this_process_id(self, protected):
+        message = f"{self.CHALLENGE}:{os.getpid()}".encode()
+        assert app_secret.pid_proof(self.CHALLENGE) == hmac.new(SECRET.encode(), message, hashlib.sha256).hexdigest()
+
+    @pytest.mark.parametrize("challenge", [None, "", "zz" * 32, "ab", "ab" * 65], ids=["none", "empty", "not-hex", "short", "long"])
+    def test_is_none_where_proof_is(self, protected, challenge):
+        assert app_secret.proof(challenge) is None
+        assert app_secret.pid_proof(challenge) is None
+
+    def test_is_none_without_a_secret(self, stores):
+        assert app_secret.proof(self.CHALLENGE) is None
+        assert app_secret.pid_proof(self.CHALLENGE) is None
 
 
 class TestAppHeldMigration:
@@ -652,7 +690,7 @@ class TestStartup:
         the real startup order (flag, .env, settings, stdin) is what runs."""
         script = (
             "import sys, uvicorn, os\n"
-            "uvicorn.run = lambda *a, **k: None\n"
+            "uvicorn.Server.run = lambda self, *a, **k: setattr(self, 'started', True)\n"
             "from cowork import cli, app_secret\n"
             "cli.main()\n"
             "print(repr(app_secret.get_app_secret()))\n"

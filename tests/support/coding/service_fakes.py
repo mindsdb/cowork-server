@@ -40,9 +40,14 @@ def repository(tmp_path: Path) -> Path:
     return repo
 
 
+# Where Git LFS is installed, as on the macOS CI runner, each Git status read
+# runs sandboxed, which adds seconds to preparing and finishing a task.
+GIT_WAIT_SECONDS = 10
+
+
 def wait_for_status(service: CodingService, session_id: str, status: SessionStatus) -> CodingSession:
     """Wait for a task to reach ``status`` and return it as it is then."""
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + GIT_WAIT_SECONDS
     while time.monotonic() < deadline:
         session = service.get_session(session_id)
         if session.status == status:
@@ -72,7 +77,7 @@ def wait_for_run_to_follow(service: CodingService, session_id: str) -> CodingSes
     The run follows the session in a separate save, so a read between the two
     sees them disagree. A remote runtime owns its run's status; not for those.
     """
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + GIT_WAIT_SECONDS
     session = service.get_session(session_id)
     while time.monotonic() < deadline and session.run_status != session.status.value:
         time.sleep(0.01)
@@ -96,7 +101,7 @@ def wait_for_turn_thread(session_id: str) -> None:
 
 def wait_for_workspace(service: CodingService, session_id: str) -> CodingSession:
     """Wait for a new task's background preparation to give it a workspace."""
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + GIT_WAIT_SECONDS
     while time.monotonic() < deadline:
         session = service.get_session(session_id)
         if session.workspace_path or session.status == SessionStatus.failed:
@@ -184,7 +189,10 @@ class FakeSession:
         if self.engine.events_error:
             raise RuntimeError(self.engine.events_error_message)
         if self.engine.block_until_release:
-            self.engine.release_events.wait(timeout=2)
+            self.engine.release_events.wait(timeout=self.engine.release_timeout)
+        if self.engine.events_error_when_closed and self.engine.is_closed:
+            # As the Codex SDK's stream does once its client closes.
+            raise RuntimeError("transport closed")
         if self.engine.block_until_cancel:
             self.cancelled.wait(timeout=2)
             yield CodingEvent(type=EventType.session, data={"status": "interrupted"})
@@ -257,8 +265,11 @@ class FakeEngine:
         self.block_open = block_open
         self.block_until_cancel = block_until_cancel
         self.block_until_release = False
+        # How long a blocked turn waits for release_events before it goes on.
+        self.release_timeout = 2.0
         self.events_error = False
         self.events_error_message = "adapter stream disconnected"
+        self.events_error_when_closed = False
         self.turn_failure_message = ""
         self.block_compact = False
         self.compact_started = threading.Event()

@@ -26,6 +26,9 @@ class ProjectCapabilities(CamelResponse):
     # allocated. Renaming it is refused and deleting the project leaves it in
     # place, so the client has to say both things differently.
     directory_is_external: bool = False
+    # The caller may change who the project is shared with (its owner, in
+    # MindsHub mode; PUT /api/v1/projects/{id}/sharing).
+    can_share: bool = False
 
 
 class SkillCapabilities(CamelResponse):

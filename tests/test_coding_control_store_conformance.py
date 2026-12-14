@@ -9,6 +9,7 @@ from sqlmodel import SQLModel, create_engine
 from cowork.coding.contracts import utc_now
 from cowork.coding.control_models import (
     CodeTask,
+    Computer,
     ComputerCapabilities,
     ExecutionWorkspace,
     RunStatus,
@@ -44,6 +45,23 @@ def capabilities() -> ComputerCapabilities:
         agent_engines=["codex"],
         shells=["bash"],
     )
+
+
+def test_saved_computer_is_readable_after_a_server_downgrade(
+    store: ControlPlaneStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class EarlierCapabilities(ComputerCapabilities):
+        max_concurrent_runs: int = 4
+
+    class EarlierComputer(Computer):
+        capabilities: EarlierCapabilities
+
+    computer = Computer(id="desktop", name="Desktop", is_local=True, capabilities=capabilities())
+    monkeypatch.setattr(f"{type(store).__module__}.Computer", EarlierComputer)
+    for name in ("Desktop", "Renamed desktop"):
+        computer.name = name
+        store.save_computer(computer)
+        assert store.get_computer(computer.id).capabilities.max_concurrent_runs == 4
 
 
 def leased_run(store: ControlPlaneStore, tmp_path: Path) -> tuple[ControlPlaneService, TaskRun, str]:

@@ -436,6 +436,38 @@ def _names_inline_state(metadata: ArtifactMetadata, rel_path: str | None) -> boo
     return metadata.type == INLINE_STATE_TYPE and (rel_path or "").strip() in INLINE_PAGE_FILES
 
 
+def _names_a_file(canonical_folder: Path, rel: str) -> bool:
+    """Whether *rel* is a regular file inside the folder. Containment and the
+    other checks stay resolve_source's own; this only tells a missing primary."""
+    parts = Path(rel).parts
+    if Path(rel).is_absolute() or ".." in parts or rel.startswith("//"):
+        return True  # left to resolve_source's refusal
+    target = canonical_folder / rel
+    return target.is_file() or target.is_symlink()
+
+
+def _page_in_folder(folder: Path) -> str | None:
+    """The page the card opens when metadata.primary names nothing: an
+    index.html (the shallowest), else an .html file, as artifacts._pick_primary
+    picks, among editable content files only."""
+    from cowork.services.artifacts import _user_files
+
+    pages = [
+        p for p in _user_files(folder)
+        if p.suffix.lower() in EDITABLE_EXTENSIONS and p.suffix.lower() in {".html", ".htm"}
+        and JOURNAL_DIRNAME not in p.relative_to(folder).parts
+    ]
+    if not pages:
+        return None
+    def shallowest_first(page: Path) -> tuple[int, str]:
+        rel = page.relative_to(folder)
+        return len(rel.parts), rel.as_posix()
+
+    index = sorted((p for p in pages if p.name == "index.html"), key=shallowest_first)
+    chosen = index[0] if index else sorted(pages, key=shallowest_first)[0]
+    return chosen.relative_to(folder).as_posix()
+
+
 def resolve_source(
     folder: Path,
     metadata: ArtifactMetadata,
@@ -452,6 +484,13 @@ def resolve_source(
         inline_state = _names_inline_state(metadata, rel_path)
     canonical_folder = folder.resolve(strict=False)
     candidate_rel = (rel_path or metadata.primary or "").strip().replace("\\", "/")
+    if not (rel_path or "").strip() and candidate_rel and not _names_a_file(canonical_folder, candidate_rel):
+        # metadata.primary is agent-written and can name a file that isn't
+        # there (a full-stack app registered as "index.html" whose page is
+        # static/index.html). The card then opens the page it finds
+        # (artifacts._pick_primary); the source does the same rather than
+        # refusing every load and edit of the artifact.
+        candidate_rel = _page_in_folder(folder) or ""
     if not candidate_rel:
         # The card's own walk: content files only, no symlinks. The journal is
         # also refused below the top level, as the explicit-path gate does.

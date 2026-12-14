@@ -26,7 +26,13 @@ from cowork.db.session import get_open_session
 from cowork.models.schedule import Schedule, ScheduleRun
 from cowork.schemas.schedules import RunStatus
 from cowork.services.projects import GENERAL_PROJECT_ID
-from cowork.services.schedules import AbandonedTurn, OrgRunsAtLimit, ScheduleRunService, ScheduleService
+from cowork.services.schedules import (
+    AbandonedTurn,
+    OrgRunsAtLimit,
+    ScheduleGone,
+    ScheduleRunService,
+    ScheduleService,
+)
 
 # A slot that came due a minute ago, so the poll's missed-run pass leaves it due.
 SLOT = (datetime.now(timezone.utc) - timedelta(minutes=1)).replace(microsecond=0)
@@ -139,7 +145,7 @@ def turns(monkeypatch):
     release = asyncio.Event()
 
     class HeldHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -415,7 +421,7 @@ def test_org_runs_full_counts_only_runs_going(schedules):
         schedule = ScheduleService(scoped).get_schedule(schedule_id)
         for _ in range(5):
             finished = _running(schedules(org_id="org-a"))
-            ScheduleRunService(scoped).finish_run(finished.id, status=RunStatus.success)
+            ScheduleRunService(scoped).finish_run(finished.id)
         assert not scheduler.org_runs_full(scoped, schedule)
         for _ in range(scheduler._org_run_limit()):
             _running(schedules(org_id="org-a"))
@@ -432,7 +438,7 @@ async def test_run_now_is_refused_when_the_organization_is_at_its_limit(schedule
     schedule_id = schedules()
     monkeypatch.setattr(scheduler, "org_runs_full", lambda _session, _schedule: True)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
         answer = await client.post(f"/api/v1/schedules/{schedule_id}/run-now")
 
     assert answer.status_code == 409
@@ -451,12 +457,87 @@ async def test_run_now_taking_the_organizations_last_place_is_counted_in_its_cla
     schedule_id = schedules(org_id="org-a")
     monkeypatch.setattr(scheduler, "org_runs_full", lambda _session, _schedule: False)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
         answer = await client.post(f"/api/v1/schedules/{schedule_id}/run-now")
 
     assert answer.status_code == 409
     assert "account" in answer.json()["detail"]
     assert _runs(schedule_id) == []
+    assert scheduler._admission.held == 0
+
+
+# --- A schedule deleted before its run is inserted ------------------------------
+
+
+def _run_rows(schedule_id: UUID) -> list[ScheduleRun]:
+    """Every run row naming the schedule, whether or not the schedule exists."""
+    from sqlmodel import select
+
+    session = get_open_session()
+    try:
+        return list(session.exec(select(ScheduleRun).where(ScheduleRun.schedule_id == schedule_id)).all())
+    finally:
+        session.close()
+
+
+def test_a_run_for_a_deleted_schedule_is_refused_and_writes_nothing(schedules):
+    """The run's foreign key to its schedule refuses the insert. That refusal
+    is ScheduleGone; any other is unchanged (the slot and busy cases above)."""
+    schedule_id = schedules()
+    _delete_schedule(schedule_id)
+    session = get_open_session()
+    try:
+        with pytest.raises(ScheduleGone):
+            ScheduleRunService(ScopedSession(session, SYSTEM_SCOPE)).create_run(schedule_id, slot_at=SLOT)
+    finally:
+        session.close()
+    assert _run_rows(schedule_id) == []
+
+
+async def test_a_due_slot_whose_schedule_was_deleted_logs_and_starts_nothing(schedules, monkeypatch, caplog):
+    import logging
+
+    # The migration tests' alembic env calls fileConfig, which disables every
+    # logger that existed before it for the rest of the session.
+    monkeypatch.setattr(scheduler.logger, "disabled", False)
+    caplog.set_level(logging.WARNING, logger=scheduler.logger.name)
+    schedule_id = schedules()
+    _delete_schedule(schedule_id)
+
+    await scheduler.execute_schedule(schedule_id, slot_at=SLOT)
+
+    lines = [
+        record for record in caplog.records
+        if record.name == scheduler.logger.name and record.levelno >= logging.WARNING
+    ]
+    assert [(line.levelname, line.getMessage(), line.event, line.schedule_id) for line in lines] == [
+        ("WARNING", "Schedule was deleted before its run started; no run is recorded",
+         "schedule_run_dropped", str(schedule_id)),
+    ]
+    assert _run_rows(schedule_id) == []
+    assert scheduler._active_run_ids == set()
+
+
+async def test_run_now_for_a_schedule_deleted_during_the_press_answers_404(schedules, monkeypatch):
+    """The route reads the schedule, then claims its run; a delete between the
+    two gets the same 404 as a schedule already gone, and frees its place."""
+    from cowork.server import create_app
+
+    schedule_id = schedules()
+    claim = scheduler.claim_manual_run
+
+    def claim_after_a_delete(session, schedule_id, **kwargs):
+        _delete_schedule(schedule_id)
+        return claim(session, schedule_id, **kwargs)
+
+    monkeypatch.setattr(scheduler, "claim_manual_run", claim_after_a_delete)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
+        answer = await client.post(f"/api/v1/schedules/{schedule_id}/run-now")
+
+    assert answer.status_code == 404
+    assert answer.json()["detail"] == "Schedule not found"
+    assert _run_rows(schedule_id) == []
     assert scheduler._admission.held == 0
 
 
@@ -632,7 +713,7 @@ def test_lease_renewal_tells_a_deleted_run_from_a_finished_one(schedules):
     running_id, finished_id = _running(running).id, _running(finished).id
     with get_open_session() as session:
         scoped = ScopedSession(session, SYSTEM_SCOPE)
-        ScheduleRunService(scoped).finish_run(finished_id, status=RunStatus.success)
+        ScheduleRunService(scoped).finish_run(finished_id)
         before = _runs(running)[0].lease_expires_at
         assert scheduler._renew_run_lease(scoped, run_id=running_id) is True
         assert _runs(running)[0].lease_expires_at != before
@@ -683,7 +764,7 @@ def test_late_writes_leave_reaped_result_and_streak_untouched(schedules, write):
     with get_open_session() as session:
         scoped = ScopedSession(session, SYSTEM_SCOPE)
         if write == "finish":
-            scheduler._finish_run(scoped, run_id=before.id, conversation_id=None, error=None, status=RunStatus.success)
+            scheduler._finish_run(scoped, run_id=before.id, conversation_id=None, error=None)
         else:
             with pytest.raises(scheduler._LeaseLost):
                 if write == "outcome":

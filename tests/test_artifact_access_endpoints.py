@@ -27,6 +27,7 @@ from fastapi import FastAPI, HTTPException
 # publish_calls holds the fake, for every later test in the run.
 import cowork.services.artifact_autopublish  # noqa: F401
 from cowork.api.v1.endpoints import artifact_workspace as aw
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.principal import ORG_MANAGE_ROLE, Principal
@@ -253,7 +254,7 @@ async def test_a_malformed_save_is_a_400_with_a_sentence_never_a_422(as_owner, p
     access object, as the dialog sends them."""
     refusals = [
         ({"access": {"mode": "restricted", "allowed_user_ids": "nope"}}, "allowed_user_ids must be a list."),
-        ({"access": {"mode": "everyone"}}, "mode: Input should be 'restricted', 'password' or 'public'."),
+        ({"access": {"mode": "everyone"}}, "mode: Input should be 'restricted', 'password', 'public' or 'website'."),
         ({"access": {"mode": "restricted", "org_allowed": "maybe"}}, "org_allowed must be true or false."),
         ({"access": {"mode": "restricted", "notify": "everyone"}}, "notify must be an object."),
         ({"access": {"mode": "restricted", "notify": {"emails": "a@example.com"}}}, "notify.emails must be a list."),
@@ -264,6 +265,14 @@ async def test_a_malformed_save_is_a_400_with_a_sentence_never_a_422(as_owner, p
     for body, detail in refusals:
         answer = await _put_access(body)
         assert (answer.status_code, answer.json()) == (400, {"detail": detail}), body
+    assert publish_calls == []
+
+
+async def test_a_website_save_with_another_access_field_is_a_400(as_owner, publish_calls, publish_context):
+    from cowork.schemas.artifact_access import WEBSITE_FIELDS_REFUSAL
+
+    answer = await _put_access({"access": {"mode": "website", "password": "pw"}})
+    assert (answer.status_code, answer.json()) == (400, {"detail": WEBSITE_FIELDS_REFUSAL})
     assert publish_calls == []
 
 
@@ -1139,7 +1148,30 @@ async def test_the_turn_key_is_kept_while_a_timed_out_publish_still_runs(
 
 
 @pytest.fixture
-def share_pushes(monkeypatch):
+def zdr_reads(monkeypatch):
+    """The bearers the share's ZDR read was made with; the org reads as ZDR off."""
+    from cowork.services.mindshub_teams import ZdrState
+
+    reads: list[str] = []
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        reads.append(bearer_token)
+        return ZdrState.OFF
+
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_quietly", zdr_state_quietly)
+    monkeypatch.setattr("cowork.services.push.dispatch.push_enabled", lambda: True)
+    return reads
+
+
+async def _share_push_sent() -> None:
+    """Wait for the share's detached push task."""
+    from cowork.services.push import dispatch
+
+    await asyncio.gather(*list(dispatch._background_tasks))
+
+
+@pytest.fixture
+def share_pushes(monkeypatch, zdr_reads):
     """What the access route hands the push hook (cowork.services.push.hooks)."""
     pushes: list[dict] = []
     monkeypatch.setattr(
@@ -1149,13 +1181,15 @@ def share_pushes(monkeypatch):
 
 
 async def test_a_save_that_notifies_people_pushes_exactly_those_people(
-    as_owner, publish_calls, publish_context, share_pushes,
+    as_owner, publish_calls, publish_context, share_pushes, zdr_reads,
 ):
     from uuid import UUID
 
+    from cowork.services.mindshub_teams import ZdrState
+
     person = "aaaaaaaa-1111-1111-1111-111111111111"
     sharer = Principal(user_id=ORG_SCOPE.user_id, org_id=ORG_SCOPE.org_id, email="owner@example.com")
-    request = SimpleNamespace(headers={}, state=SimpleNamespace(principal=sharer))
+    request = SimpleNamespace(headers={"Authorization": "Bearer sharer-jwt"}, state=SimpleNamespace(principal=sharer))
     access = {
         "mode": "restricted", "allowed_emails": ["a@example.com"], "org_allowed": False,
         "notify": {"user_ids": [person], "emails": ["a@example.com"]},
@@ -1163,6 +1197,7 @@ async def test_a_save_that_notifies_people_pushes_exactly_those_people(
 
     artifact_id = await aw._artifact_id_from_path(UUID(ARTIFACT_ID))
     await aw.set_artifact_access("proj", artifact_id, aw._AccessBody(access=access), ORG_SCOPE, request, principal=sharer)
+    await _share_push_sent()
 
     assert share_pushes == [{
         "org_id": ORG_SCOPE.org_id,
@@ -1172,16 +1207,23 @@ async def test_a_save_that_notifies_people_pushes_exactly_those_people(
         "artifact_ref": f"proj-1/{artifact_id}",
         "artifact_title": "Q3 report",
         "url": "https://view.example/r/1",
+        "zdr": ZdrState.OFF,
     }]
+    # ZDR is read for the share itself, as the sharer.
+    assert zdr_reads == ["sharer-jwt"]
 
 
-async def test_a_save_without_notify_pushes_no_one(as_owner, publish_calls, publish_context, share_pushes):
+async def test_a_save_without_notify_pushes_no_one(
+    as_owner, publish_calls, publish_context, share_pushes, zdr_reads,
+):
     access = {"mode": "restricted", "allowed_emails": ["a@example.com"], "org_allowed": False}
     await aw.set_artifact_access("proj", ARTIFACT_ID, aw._AccessBody(access=access), ORG_SCOPE, _REQUEST, principal=None)
+    await _share_push_sent()
     assert share_pushes == []
+    assert zdr_reads == []
 
 
-async def test_a_failing_push_never_fails_the_save(as_owner, publish_calls, publish_context, monkeypatch):
+async def test_a_failing_push_never_fails_the_save(as_owner, publish_calls, publish_context, monkeypatch, zdr_reads):
     def broken(**_kwargs):
         raise RuntimeError("push down")
 
@@ -1191,7 +1233,42 @@ async def test_a_failing_push_never_fails_the_save(as_owner, publish_calls, publ
         "notify": {"user_ids": ["aaaaaaaa-1111-1111-1111-111111111111"]},
     }
     out = await aw.set_artifact_access("proj", ARTIFACT_ID, aw._AccessBody(access=access), ORG_SCOPE, _REQUEST, principal=None)
+    await _share_push_sent()
     assert out["url"] == "https://view.example/r/1"
+
+
+async def test_a_slow_zdr_read_neither_holds_the_share_nor_its_lock(
+    as_owner, publish_calls, publish_context, share_pushes, monkeypatch,
+):
+    """The push's ZDR read runs detached: the save answers, frees the lock and
+    revokes its key before the read ends."""
+    from cowork.services.mindshub_teams import ZdrState
+
+    read_started, read_may_end = asyncio.Event(), asyncio.Event()
+
+    async def slow_zdr(**_kwargs):
+        read_started.set()
+        await read_may_end.wait()
+        return ZdrState.ON
+
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_quietly", slow_zdr)
+    access = {
+        "mode": "restricted", "allowed_emails": ["a@example.com"], "org_allowed": False,
+        "notify": {"user_ids": ["aaaaaaaa-1111-1111-1111-111111111111"]},
+    }
+    out = await asyncio.wait_for(
+        aw.set_artifact_access("proj", ARTIFACT_ID, aw._AccessBody(access=access), ORG_SCOPE, _REQUEST, principal=None),
+        timeout=2,
+    )
+    assert out["url"] == "https://view.example/r/1"
+    assert _lock_is_free(as_owner)
+    assert publish_context == [True]
+    await asyncio.wait_for(read_started.wait(), timeout=2)
+    assert share_pushes == []
+
+    read_may_end.set()
+    await _share_push_sent()
+    assert [push["zdr"] for push in share_pushes] == [ZdrState.ON]
 
 
 # GET .../audience: who the artifact is shared with, for anyone who may
@@ -1362,3 +1439,65 @@ async def test_on_the_desktop_the_audience_is_the_owners_less_the_password(
     assert (out["accessMode"], out["accessEmails"], out["names"]) == ("restricted", ["a@example.com"], True)
     assert "accessPassword" not in out
     assert stored_rule.reads == [] and stored_rule.held_reads == []
+
+
+async def test_a_website_refusal_is_a_409_with_its_code(as_owner, publish_context, monkeypatch):
+    """However the publish ends in a website refusal, the Share dialog gets
+    its sentence and code, never the 502 of a failed publish."""
+    from cowork.services.publish import WEBSITE_REFUSALS, WEBSITE_REQUIRES_OWNER_CODE, WebsiteRefused
+
+    def refused(*args, **kwargs):
+        raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE)
+
+    monkeypatch.setattr("cowork.services.publish.publish_artifact", refused)
+    answer = await aw.set_artifact_access(
+        "proj", ARTIFACT_ID, aw._AccessBody(access={"mode": "public"}), ORG_SCOPE, _REQUEST,
+        principal=_REQUEST.state.principal,
+    )
+    assert _answer(answer) == (409, {"detail": WEBSITE_REFUSALS[WEBSITE_REQUIRES_OWNER_CODE], "code": WEBSITE_REQUIRES_OWNER_CODE})
+    assert _lock_is_free(as_owner)
+
+
+async def test_a_website_save_while_websites_are_off_is_a_409_and_publishes_nothing(
+    as_owner, publish_context, monkeypatch, websites_setting,
+):
+    from unittest import mock
+
+    from cowork.services.publish import WEBSITE_NOT_ENABLED_CODE, WEBSITE_REFUSALS
+
+    websites_setting("off")
+    upload = mock.Mock()
+    monkeypatch.setattr("anton.publisher.publish", upload)
+
+    refused = await aw.set_artifact_access(
+        "proj", ARTIFACT_ID, aw._AccessBody(access={"mode": "website"}), ORG_SCOPE, _REQUEST,
+        principal=_REQUEST.state.principal,
+    )
+
+    assert _answer(refused) == (409, {"detail": WEBSITE_REFUSALS[WEBSITE_NOT_ENABLED_CODE], "code": WEBSITE_NOT_ENABLED_CODE})
+    upload.assert_not_called()
+    assert not (as_owner / ".published.json").exists()
+    assert _lock_is_free(as_owner)
+
+
+async def test_the_upload_services_website_refusal_of_a_save_is_a_409_with_its_code(
+    as_owner, publish_context, monkeypatch, websites_setting,
+):
+    from cowork.services.publish import WEBSITE_REFUSALS, WEBSITE_REQUIRES_PUBLISH_KEY_CODE
+
+    websites_setting("on")
+    _upload_service_answers(
+        monkeypatch, 400, "Bad Request",
+        json.dumps({"error": "access/mode", "code": WEBSITE_REQUIRES_PUBLISH_KEY_CODE}).encode(),
+    )
+
+    refused = await aw.set_artifact_access(
+        "proj", ARTIFACT_ID, aw._AccessBody(access={"mode": "website"}), ORG_SCOPE, _REQUEST,
+        principal=_REQUEST.state.principal,
+    )
+
+    assert _answer(refused) == (
+        409, {"detail": WEBSITE_REFUSALS[WEBSITE_REQUIRES_PUBLISH_KEY_CODE], "code": WEBSITE_REQUIRES_PUBLISH_KEY_CODE},
+    )
+    assert not (as_owner / ".published.json").exists()
+    assert _lock_is_free(as_owner)

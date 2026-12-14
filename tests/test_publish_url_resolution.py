@@ -12,8 +12,10 @@ from types import SimpleNamespace
 import pytest
 from pydantic import SecretStr
 
+from cowork import app_secret
 from cowork.services import publish
 from cowork.services.providers import normalize_publish_url, publish_url_for_endpoint
+from tests._launch_handoff import GOOD
 
 
 def _settings(*, publish_url: str = "", minds_url: str = "https://api.mindshub.ai/v1"):
@@ -130,3 +132,37 @@ def test_without_a_publish_token_the_provider_key_is_sent(monkeypatch, openai_ba
     assert publish._resolve_publish_endpoint(_provider_settings(openai_base_url)) == (
         "http://publisher-api:8081", KEY_WITHOUT_TOKEN[openai_base_url],
     )
+
+
+@pytest.mark.parametrize(("origin", "expected"), [
+    ("https://api.mindshub.ai", "https://view.mindshub.ai"),
+    ("https://api.dev.mindshub.ai", "https://api.dev.mindshub.ai"),
+    ("https://api.staging.mindshub.ai", "https://api.staging.mindshub.ai"),
+    ("https://api-pr-example-7.dev.mindshub.ai", "https://api-pr-example-7.dev.mindshub.ai"),
+    ("http://gateway.example.test:8765", "http://gateway.example.test:8765"),
+])
+def test_desktop_publisher_comes_from_launch(monkeypatch, origin, expected):
+    handoff = app_secret.LaunchHandoff.model_validate({**GOOD, "minds_api_origin": origin})
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    monkeypatch.setenv("ANTON_PUBLISH_URL", "https://old.example.test")
+    settings = _settings(publish_url="https://saved.example.test", minds_url="https://previous.example.test")
+    assert publish._resolve_publish_endpoint(settings) == (expected, "mdb_key")
+
+
+@pytest.mark.parametrize(("provider", "expected_key"), [
+    ("https://inference.example.test:8443/v1", "mindshub_model_key"),
+    ("https://inference.example.test/v1", "mdb_key"),
+    ("http://inference.example.test:8443/v1", "mdb_key"),
+    ("https://api.mindshub.ai/v1", "mdb_key"),
+    ("https://unrelated.example.test/v1", "mdb_key"),
+    ("http://[", "mdb_key"),
+])
+def test_desktop_publishing_keeps_provider_keys_on_their_own_origin(private_inference_launch, provider, expected_key):
+    assert publish._resolve_publish_endpoint(_provider_settings(provider)) == (private_inference_launch, expected_key)
+
+
+def test_explicit_default_port_and_default_port_are_the_same_provider_origin(monkeypatch):
+    origin = "https://api.staging.mindshub.ai"
+    handoff = app_secret.LaunchHandoff.model_validate({**GOOD, "minds_api_origin": origin})
+    monkeypatch.setattr(app_secret, "_handoff", handoff)
+    assert publish._resolve_publish_endpoint(_provider_settings(origin + ":443/v1")) == (origin, "mindshub_model_key")

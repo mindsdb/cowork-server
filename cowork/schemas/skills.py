@@ -70,10 +70,13 @@ class SkillAccessView(CamelResponse):
 
 class SkillOwner(CamelResponse):
     """The skill's owner, by user id. ``email`` only when the owner is the
-    caller; anyone else is named through GET /hub/people/?ids=."""
+    caller; anyone else is named through GET /hub/people/?ids=. ``is_owner``
+    says whether the owner is the caller, which the app groups the skills
+    page by (Yours, Shared by others), whether or not their email is known."""
 
     id: str | None = None
     email: str | None = None
+    is_owner: bool = False
 
 
 class SkillUpdateRequest(CamelRequest):

@@ -14,6 +14,7 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
+from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import (
     build_cell_sandbox,
     code_sandbox_on,
@@ -27,7 +28,7 @@ from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import current_settings_scope, effective_turn_limits
+from cowork.common.settings.user_settings import Provider, current_settings_scope, effective_turn_limits
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
@@ -35,7 +36,7 @@ from cowork.db.units import run_db, run_efs, run_on_unit_threads, run_to_complet
 from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
-from cowork.harnesses.memory.policy import memory_policy
+from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
 from cowork.harnesses.memory.turn_layout import (
     TurnMemoryLayout,
     empty_turn_memory,
@@ -57,6 +58,8 @@ from cowork.services.connectors.connections import service
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.conversation_folders import ConversationFolderService, folder_refusal
 from cowork.services.conversations import read_earlier_answers
+from cowork.services.mindshub_teams import ZdrState
+from cowork.services.user_progress import desktop_plan, user_progress
 from cowork.services.live_apps import (
     TurnLiveApps,
     current_live_app_launcher,
@@ -204,7 +207,7 @@ _OVERLAID_SETTINGS: tuple[str, ...] = (
 )
 
 
-def _overlay_user_settings(anton_settings, user) -> list[str]:
+def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF) -> list[str]:
     """Copy the Cowork DB's settings onto anton's settings object.
 
     Extracted from ``_build_chat_session`` so it can be tested against a REAL
@@ -214,6 +217,8 @@ def _overlay_user_settings(anton_settings, user) -> list[str]:
     (a total agent outage) both shipped green.
 
     Returns the attrs actually applied, so a caller or test can assert on it.
+
+    *zdr*: the org's ZDR state. Unknown turns Jev off like on; web search goes only when it is known on.
 
     The three budgets come from ``effective_turn_limits``, so the
     ``limits_enabled`` switch decides them.
@@ -262,15 +267,24 @@ def _overlay_user_settings(anton_settings, user) -> list[str]:
     # The Jev opt-out covers anton's completion check too, so an organization
     # that turns Jev off sends it nothing. Only ever turns it off: on leaves
     # anton's own setting alone. An organization MindsHub refuses Jev to needs
-    # no switch: anton stops asking after the first refusal.
-    if getattr(user, "jev_decisions_enabled", True) is False and hasattr(anton_settings, "verifier_jev"):
+    # no switch: anton stops asking after the first refusal. Under ZDR it is never asked at all.
+    zdr_on = zdr is not ZdrState.OFF
+    jev_off = zdr_on or getattr(user, "jev_decisions_enabled", True) is False
+    if jev_off and hasattr(anton_settings, "verifier_jev"):
         anton_settings.verifier_jev = "off"
         applied.append("verifier_jev")
     # The same pattern for classify(): only ever turns it off. An anton that
-    # predates the setting has no classify() to turn off.
-    if getattr(user, "jev_classify_enabled", True) is False and hasattr(anton_settings, "classify_jev"):
+    # predates the setting has no classify() to turn off. Under ZDR it is off too.
+    classify_off = zdr_on or getattr(user, "jev_classify_enabled", True) is False
+    if classify_off and hasattr(anton_settings, "classify_jev"):
         anton_settings.classify_jev = "off"
         applied.append("classify_jev")
+    # Under ZDR MindsHub drops native web search, so the scratchpad's web_search() goes
+    # when its coding model runs there. An anton that predates the setting keeps it.
+    web_search_off = zdr is ZdrState.ON and getattr(user, "resolved_coding_provider", None) is Provider.MINDS_CLOUD
+    if web_search_off and hasattr(anton_settings, "scratchpad_web_search"):
+        anton_settings.scratchpad_web_search = "off"
+        applied.append("scratchpad_web_search")
     return applied
 
 
@@ -948,6 +962,22 @@ def _live_apps_rule(apps: TurnLiveApps | None) -> str:
     return rule
 
 
+async def _turn_zdr_state(user) -> ZdrState:
+    """ZDR for this in-process turn's org, asked with the stored MindsHub key; UNKNOWN when the read fails."""
+    from cowork.services.mindshub_zdr import zdr_state_for
+
+    try:
+        return await zdr_state_for(scope=_units_scope(), settings=user)
+    except Exception:
+        logger.warning("Could not read ZDR for the turn", exc_info=True)
+        return ZdrState.UNKNOWN
+
+
+async def _turn_zdr_on(user) -> bool:
+    """``_turn_zdr_state`` as a yes/no; unknown counts as on (it only keeps Jev and the browser off)."""
+    return await _turn_zdr_state(user) is not ZdrState.OFF
+
+
 def _units_scope() -> TenantScope:
     """The scope a turn's own database units run under: the one its settings
     resolve against (use_settings_scope). stream_response runs only in local
@@ -1241,6 +1271,8 @@ class AntonHarness:
         # The scheduler's own turn (see HarnessProvider).
         schedule_id: str | None = None,
         docs: bool = False,
+        # The handler's ZDR read for this turn; None reads it here (_turn_zdr_state).
+        zdr: ZdrState | None = None,
     ) -> AsyncIterator[str]:
         if get_app_settings().tenancy_mode == "org":
             # Org-mode turns must run on the remote worker, never in this
@@ -1413,6 +1445,7 @@ class AntonHarness:
                 interactive=interactive,
                 ui_locale=ui_locale,
                 docs=docs,
+                zdr=zdr,
                 **({"scheduled": True} if schedule_id is not None else {}),
             )
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
@@ -1546,6 +1579,15 @@ class AntonHarness:
             yield SkillCreated(draft)
         if turn_history is not None:
             yield turn_history
+        # Last, once everything the person waits for is out: a rename the
+        # agent made shows on the artifact's shared link too.
+        from cowork.services.artifact_rename import sync_turn_link_titles
+
+        await sync_turn_link_titles(
+            artifacts_base, turn_scope or _units_scope(),
+            project_id=str(conv_project_id) if conv_project_id else None,
+            tracked=set(getattr(session, "artifacts_touched", None) or ()),
+        )
 
     @staticmethod
     def _stamp_message(m) -> dict:
@@ -1758,6 +1800,7 @@ class AntonHarness:
         interactive: bool = True,
         ui_locale: str | None = None,
         docs: bool = False,
+        zdr: ZdrState | None = None,
         scheduled: bool = False,
     ) -> BuiltChatSession:
         """Build the same core runtime the Anton CLI uses, scoped to one project
@@ -1782,6 +1825,7 @@ class AntonHarness:
                 ui_locale=ui_locale,
                 live_app_notices=notices,
                 docs=docs,
+                zdr=zdr,
                 scheduled=scheduled,
             )
         except BaseException:
@@ -1813,6 +1857,7 @@ class AntonHarness:
         live_app_notices: list[UUID],
         ui_locale: str | None = None,
         docs: bool,
+        zdr: ZdrState | None = None,
         scheduled: bool = False,
     ) -> BuiltChatSession:
         """_build_chat_session's work. ``live_app_notices`` gets the launch
@@ -1840,6 +1885,7 @@ class AntonHarness:
         )
         from .schedule_connector_reporting import build_blocked_connector_tool
         from .schedule_tools import build_schedule_tools
+        from .share_tools import build_share_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
@@ -1903,7 +1949,10 @@ class AntonHarness:
             anton_settings.skills_extra_roots.append(DOC_SKILLS_ROOT)
 
         user = await run_on_unit_threads(get_user_settings)
-        _overlay_user_settings(anton_settings, user)
+        # The handler's read (made with the caller's bearer) wins; the stored key's is the fallback.
+        if zdr is None:
+            zdr = await _turn_zdr_state(user)
+        _overlay_user_settings(anton_settings, user, zdr=zdr)
 
         RECALL_HISTORY_TOOL = self._recall_history_tool(conversation, user)
         elicitor = build_elicitor(
@@ -1928,6 +1977,9 @@ class AntonHarness:
             if interactive and elicitor is not None and channel_context is None
             else []
         )
+        # Sharing an artifact from chat waits on a card the same way (ENG-5386).
+        if interactive and elicitor is not None and channel_context is None:
+            schedule_tools.append(build_share_tool())
         if scheduled and not interactive and disabled_connections:
             schedule_tools.append(build_blocked_connector_tool(disabled_connections))
 
@@ -2039,7 +2091,7 @@ class AntonHarness:
         # only then. Never for a channel turn.
         turn_browser = await _browser_config(
             user, channel_context=channel_context,
-            conversation_id=str(conversation.id), project_id=conversation.project_id,
+            conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
         project_context = (
             # Conversational only. The next line hands the agent the real path,
@@ -2226,12 +2278,17 @@ class AntonHarness:
             # The memory of the person who asked: their own tiers, or the
             # deployment's shared ones, read through the same resolvers as the
             # /memory API. A turn with no person on a trusted-identity
-            # deployment, and every turn there while memory is off, gets two
-            # empty tiers in its scratch folder, memory off and no background
-            # passes, so it reads and writes nobody's memory. The layout is
-            # picked before any real tier's folder is made or read.
+            # deployment, every turn there while memory is off, and a turn
+            # whose own settings (desktop, hosted org mode) say memory is
+            # off, gets two empty tiers in its scratch folder, memory off and
+            # no background passes, so it reads and writes nobody's memory.
+            # The layout is picked before any real tier's folder is made or
+            # read.
             memory_state = memory_policy(memory_enabled=anton_settings.memory_enabled)
-            memory_off = memory_state.off
+            memory_off = memory_state.off or memory_reads_off(
+                memory_enabled=anton_settings.memory_enabled,
+                memory_mode=anton_settings.memory_mode,
+            )
             memory_layout: TurnMemoryLayout | None = None
             if not memory_off:
                 memory_layout = person_turn_memory(
@@ -2361,14 +2418,21 @@ class AntonHarness:
                 ),
             ]
             read_only_dirs += anton_settings.skills_extra_roots
-            read_only_dirs += [Path(row.path).parent for row in attachment_rows or () if row.path]
+            attachment_dirs = [Path(row.path).parent for row in attachment_rows or () if row.path]
             # None with the sandbox off, and then not passed at all. Built in a
             # worker thread: it lists every person's partition and opens the
             # session's folders, file work that would otherwise hold the event
             # loop and every request on it. to_thread copies the context, so
             # the settings scope still applies there.
             cell_sandbox = await asyncio.to_thread(
-                build_cell_sandbox, scope=turn_scope, project_dir=base, read_only_dirs=read_only_dirs,
+                build_cell_sandbox, scope=turn_scope, project_dir=base,
+                read_only_dirs=[*read_only_dirs, *attachment_dirs],
+            )
+            # The desktop's Seatbelt sandbox for the same spawns, None when it
+            # is off; never with the Landlock policy.
+            seatbelt_sandbox = None if cell_sandbox is not None else await asyncio.to_thread(
+                build_seatbelt_sandbox, project_dir=base, read_only_dirs=read_only_dirs,
+                attachment_dirs=attachment_dirs,
             )
             # None with live apps off, for a turn that names nobody with an
             # email, or on a comparison side, and then not passed at all.
@@ -2376,11 +2440,21 @@ class AntonHarness:
                 None if comparison_side else live_app_host_for_turn(project_id=conversation.project.id)
             )
 
+            # "Suggest next steps" (ENG-5349): what the person has done so
+            # far, read only with the setting on. Never fails the turn; the
+            # plan gives up after a moment rather than hold it.
+            progress: dict = {}
+            if user.proactive_mode is not False:
+                progress = await user_progress(
+                    _units_scope(), conversation.id,
+                    connectors_total=len(vault_connections), plan=await desktop_plan(),
+                )
+
             deployment = identity_for_turn()
             deployment_kwargs = {} if deployment is None else {
                 "deployment_identity": deployment,
                 "learned_memory_scope": learned_memory_scope(
-                    off=memory_state.off,
+                    off=memory_off,
                     learns=memory_layout.learns,
                     shared=memory_state.shared,
                 ),
@@ -2436,10 +2510,20 @@ class AntonHarness:
                 # This harness rebuilds the session every message, so the verifier
                 # latch has to outlive it or a persistent failure diagnoses each time.
                 **supported_kwargs(ChatSessionConfig, shared_verifier_latch=True),
+                **supported_kwargs(ChatSessionConfig, scheduled_run=scheduled and not interactive),
                 # Whether the client renders a tool's message to the user (the
                 # brief when the agent acts first); without it the tool hands
                 # the content to the agent. Dropped by an anton without the field.
                 **supported_kwargs(ChatSessionConfig, tool_messages=tool_messages),
+                # Chart blocks, inline artifacts and widgets (ENG-4684), which
+                # this chat draws: on unless the agent setting turned them off
+                # (ENG-4904). Dropped by an anton without the field, which
+                # still decides from `surface`.
+                **supported_kwargs(ChatSessionConfig, inline_visuals=user.inline_visuals is not False),
+                # "Suggest next steps" (ENG-5349): on unless the agent setting
+                # turned it off. Dropped by an anton without the fields.
+                **supported_kwargs(ChatSessionConfig, proactive_mode=user.proactive_mode is not False),
+                **supported_kwargs(ChatSessionConfig, user_progress=progress or None),
                 # The app's language (ENG-4149): one line in anton's prompt.
                 # Dropped by an anton without the field, which then answers
                 # in the user's language as it always has.
@@ -2456,7 +2540,8 @@ class AntonHarness:
                 # Hosted web search stays off when COWORK_OPENAI_COMPATIBLE_API
                 # puts planning on the Responses API. The client above uses
                 # this same settings snapshot, even if settings change mid-build.
-                **web_tool_kwargs_for(user.resolved_planning_provider),
+                # Off only when ZDR is known on: a failed read keeps web search.
+                **web_tool_kwargs_for(user.resolved_planning_provider, zdr_on=zdr is ZdrState.ON),
                 # "Conversation started" stamp for the cache-stable prompt prefix
                 # (anton 2a). The live current time is rendered separately in the
                 # volatile tail, so resuming days later still reports the real "now".
@@ -2485,6 +2570,9 @@ class AntonHarness:
                 # refuses the sandbox on an anton without the field, and a
                 # dropped policy would run every cell unlocked.
                 **({"cell_sandbox": cell_sandbox} if cell_sandbox is not None else {}),
+                # Passed directly too: startup refuses COWORK_DESKTOP_SANDBOX=on
+                # on an anton without the field.
+                **({"seatbelt_sandbox": seatbelt_sandbox} if seatbelt_sandbox is not None else {}),
                 # Passed directly as well: create_app refuses live apps on an
                 # anton whose ChatSessionConfig takes no live_app_host.
                 **({"live_app_host": live_app_host} if live_app_host is not None else {}),
@@ -2529,6 +2617,7 @@ class AntonHarness:
 
 async def _browser_config(
     user, *, channel_context: ChannelContext | None, conversation_id: str, project_id,
+    zdr: ZdrState | None = None,
 ) -> "BrowserConfig | None":
     """anton's browser for an in-process turn: the desktop app's own browser,
     with the task's own session, or None.
@@ -2552,6 +2641,12 @@ async def _browser_config(
     from cowork.services.browser import browser_runs, desktop_browser_config, desktop_organization_off
 
     if channel_context is not None or not browser_runs(user):
+        return None
+    from cowork.handlers.jev_route import browser_needs_zdr
+
+    # Under ZDR MindsHub refuses Jev, so a browser whose steps it would pick doesn't run.
+    # *zdr*: the turn's read, when it has one; else read here.
+    if browser_needs_zdr(user) and (zdr is not ZdrState.OFF if zdr is not None else await _turn_zdr_on(user)):
         return None
     from cowork.common.settings.app_settings import TurnQueueSettings
     from cowork.handlers.jev_route import own_decision_target

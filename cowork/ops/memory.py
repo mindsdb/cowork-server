@@ -40,6 +40,7 @@ from cowork.harnesses.memory.policy import MEMORY_OFF_KEPT, resolve_memory_polic
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.harnesses.memory.store import (
     GlobalMemoryStore,
+    MemorySlotBusyError,
     deployment_memory_root,
     nested_project_memory_store,
     project_memory_store,
@@ -242,6 +243,14 @@ def clear_memory(target: MemoryTarget) -> str:
     if target.person is None:
         try:
             cleared = clear_deployment_memory()
+        except MemorySlotBusyError as error:
+            # MemorySlotBusyError subclasses OSError (TimeoutError does): its
+            # own except must come first, or the one below catches it.
+            raise OperatorCommandError(
+                f"Stopped clearing the deployment's shared memory in {deployment_memory_root()}: "
+                f"{error}. A slot still locked by a writer stops the clear partway; the "
+                "slots cleared before it stay cleared."
+            ) from None
         except OSError as error:
             raise OperatorCommandError(
                 f"Stopped clearing the deployment's shared memory in {deployment_memory_root()}: "

@@ -42,7 +42,7 @@ from cowork.common.settings.app_settings import default_draft_env_label, get_app
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_db, run_efs, run_on_unit_threads
 from cowork.draft_host.token import DRAFT_TTL_SECONDS, issue_draft_token
-from cowork.principal import Principal, get_principal
+from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.services.product_permissions import has_product_permission, require_product_permission
 from cowork.services.artifact_permissions import (
     artifact_capabilities,
@@ -52,7 +52,13 @@ from cowork.services.artifact_permissions import (
 )
 from cowork.services import artifact_files
 from cowork.services import pdf_viewer
-from cowork.services.artifact_autopublish import job_budget_for, lock_ttl_for
+from cowork.services.artifact_autopublish import (
+    LIVE_PUBLISH_LOCK_TTL_S,
+    LIVE_PUBLISH_TIMEOUT_S,
+    acquire_live_publish_lock,
+    job_budget_for,
+    org_publish_context,
+)
 from cowork.services.preview_html import prepare_preview_html
 from cowork.services.quick_edit import direct_edit_available, edits_in_place, quick_edit_available
 from cowork.services.artifact_identity import opened_artifact_folder
@@ -151,8 +157,8 @@ def _pdf_viewer_page(rel_path: str, *, cors: bool) -> HTMLResponse:
     return HTMLResponse(page, headers={**_DRAFT_RESPONSE_HEADERS, **_pdf_headers(cors)})
 
 
-_LIVE_PUBLISH_TIMEOUT_S = 60.0
-_LIVE_PUBLISH_LOCK_TTL_S = lock_ttl_for(_LIVE_PUBLISH_TIMEOUT_S)
+_LIVE_PUBLISH_TIMEOUT_S = LIVE_PUBLISH_TIMEOUT_S
+_LIVE_PUBLISH_LOCK_TTL_S = LIVE_PUBLISH_LOCK_TTL_S
 # The stats tracking toggle waits only briefly for an in-flight publish:
 # the full publish wait would freeze the switch for a minute.
 _STATS_TRACKING_LOCK_TIMEOUT_S = 5.0
@@ -497,6 +503,11 @@ class _SourceUpdateBody(BaseModel):
     summary: str = Field(default="Edited artifact", max_length=240)
 
 
+class _RenameBody(BaseModel):
+    # Checked in the route so a refusal reads as one line, not a validation list.
+    name: str = Field(max_length=4000)
+
+
 class _RestoreBody(BaseModel):
     expectedRevisionId: str = Field(min_length=1, max_length=80)
 
@@ -577,6 +588,7 @@ async def _sync_live_artifact(
         PublishOwnedByOtherUser,
         PublishTooLarge,
         ShareOrgRequired,
+        WebsiteRefused,
         desktop_publish_credential,
         publish_artifact,
         published_artifact_access,
@@ -670,11 +682,13 @@ async def _sync_live_artifact(
         # connections in the publish dialog, so no traceback.
         logger.warning("Could not synchronize live artifact %s: new connections need approval", folder)
         return False
-    except (AccessModeChanged, ShareOrgRequired):
+    except (AccessModeChanged, ShareOrgRequired, WebsiteRefused):
         # publish_artifact logged the refusal: a mode changed after the
         # owner's last save, or MindsHub refusing a share with everyone that
         # an entry from before the rule changed still asks for. It repeats on
-        # every save until the owner saves the artifact's sharing again.
+        # every save until the owner saves the artifact's sharing again. A
+        # website refusal was logged with its code; a refusal as not the
+        # owner's is remembered for a while (cowork.services.publish._website_refusals).
         return False
     except Exception:
         logger.warning("Could not synchronize live artifact %s", folder, exc_info=True)
@@ -692,28 +706,13 @@ async def _sync_live_artifact(
 async def _acquire_live_publish_lock(
     folder: Path, scope: TenantScope, *, timeout_s: float | None = None
 ) -> bool:
-    from cowork.services.artifact_locks import acquire
-
-    if timeout_s is None:
-        timeout_s = _LIVE_PUBLISH_TIMEOUT_S
-    loop = asyncio.get_running_loop()
-    lock_deadline = loop.time() + timeout_s
-    while True:
-        try:
-            if await run_efs(
-                partial(acquire, folder.parent, folder.name, ttl_s=_LIVE_PUBLISH_LOCK_TTL_S),
-                scope=scope,
-            ):
-                return True
-        except FilesystemBusy:
-            pass  # a busy file store is a busy lock: wait and try again
-        if loop.time() >= lock_deadline:
-            return False
-        await asyncio.sleep(0.1)
+    return await acquire_live_publish_lock(
+        folder, scope, timeout_s=_LIVE_PUBLISH_TIMEOUT_S if timeout_s is None else timeout_s
+    )
 
 
 async def _current_capabilities(
-    scope: TenantScope, capabilities: dict, *, source_path: str | None = None
+    scope: TenantScope, capabilities: dict, *, source_path: str | None = None, org_bearer: str = ""
 ) -> dict:
     """*capabilities* narrowed by the caller's current product permissions.
 
@@ -730,20 +729,23 @@ async def _current_capabilities(
     as a shortcut into the chat, so ``quickEditDirect`` is false for it.
     """
     if not capabilities["canEdit"]:
-        return {**capabilities, "canQuickEdit": False, "quickEditDirect": False}
+        return {**capabilities, "canQuickEdit": False, "quickEditDirect": False, "canRename": False}
     can_edit = await has_product_permission(scope, "artifact.manage")
     can_execute = await has_product_permission(scope, "product.execute")
     can_address = capabilities["canAddressWithAgent"] and can_edit and can_execute
     current = {
         **capabilities,
         "canEdit": can_edit,
+        "canRename": can_edit,
         "canAddressWithAgent": can_address,
         "canResolveComments": capabilities["canResolveComments"] and can_edit,
     }
     can_quick_edit = bool(can_address and quick_edit_available())
     current["canQuickEdit"] = can_quick_edit
     current["quickEditDirect"] = (
-        can_quick_edit and edits_in_place(source_path) and await direct_edit_available(scope)
+        can_quick_edit
+        and edits_in_place(source_path)
+        and await direct_edit_available(scope, org_bearer=org_bearer)
     )
     # The export route needs `artifact.manage` too, so it offers nothing here.
     if not can_edit and "exportFormats" in capabilities:
@@ -847,6 +849,7 @@ async def artifact_source(
     # scope (and the artifact roots it discovers) as an HTTP parameter.
     scope: TenantScope = Depends(get_tenant_scope),
     path: str | None = Query(default=None, max_length=1000),
+    request: Request = None,
 ):
     """Authenticated source + revision token for Desktop and Cowork SaaS.
 
@@ -873,6 +876,7 @@ async def artifact_source(
                 with_export_formats(scope, owner_capabilities, export_source), metadata.display
             ),
             source_path=result.get("path"),
+            org_bearer=caller_bearer(request),
         )
         return {**result, "capabilities": capabilities, "repair": repair}
     except FileNotFoundError as exc:
@@ -924,6 +928,48 @@ async def update_artifact_source(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_not_found_detail(exc)) from exc
     except (RevisionValidationError, TimeoutError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.patch("/workspace/{project_ref}/{artifact_id}", dependencies=[Depends(require(WindowProof))])
+async def rename_artifact(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    body: _RenameBody,
+    scope: ScopeDep,
+):
+    """Rename the artifact: its name, never its slug, so its links keep working.
+
+    A published artifact's link takes the name as its title, also when the
+    name is unchanged: sending the same name again retries a link that
+    failed to update."""
+    from cowork.services import artifact_rename
+
+    await require_product_permission(scope, "artifact.manage")
+    try:
+        name = artifact_rename.normalize_artifact_name(body.name)
+    except artifact_rename.ArtifactNameError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from cowork.docs.store import DocError
+
+    source, folder, _metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    try:
+        await run_efs(partial(artifact_rename.write_artifact_name, source, folder, name), scope=scope)
+    except artifact_rename.DocRenameRefused as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A doc is renamed from the doc itself.") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_not_found_detail(exc)) from exc
+    except (OSError, ValueError, DocError) as exc:
+        # A link or a damaged file where metadata.json should be.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="The artifact's metadata can't be renamed safely."
+        ) from exc
+    try:
+        link = await artifact_rename.sync_link_title(scope, folder, project_id=source.project_id)
+    except Exception:
+        # The name is saved; only the link lags, and a retry catches it up.
+        logger.warning("Link title sync failed after a rename", exc_info=True)
+        link = "failed"
+    return {"name": name, "linkTitle": link}
 
 
 _EXPORT_REFUSAL_STATUS = {
@@ -1035,6 +1081,7 @@ async def artifact_review_entry(
     # Spell out the dependency so SAST does not treat the server-derived
     # scope (and the artifact roots it discovers) as an HTTP parameter.
     scope: TenantScope = Depends(get_tenant_scope),
+    request: Request = None,
 ):
     """What a reviewer needs to comment, and nothing that reveals the source.
 
@@ -1063,6 +1110,7 @@ async def artifact_review_entry(
             scope=scope,
         ),
         source_path=(current_revision or {}).get("path"),
+        org_bearer=caller_bearer(request),
     )
     return {
         "artifactKey": artifact_key(artifact_id),
@@ -1143,7 +1191,7 @@ class CheckedAccess(NamedTuple):
 async def _checked_team_audience(
     access: ArtifactAccessRequest,
     *,
-    request: Request,
+    bearer_token: str,
     scope: TenantScope,
     principal: Principal | None,
     stored_rule: Callable[[], Awaitable[ArtifactRule]],
@@ -1185,7 +1233,8 @@ async def _checked_team_audience(
       id on the rule and refuses it on the next write.
 
     The caller's teams and permissions, and the org's members, are read with
-    the Authorization the gateway validated (cowork.principal.caller_bearer).
+    ``bearer_token``: the Authorization the gateway validated
+    (cowork.principal.caller_bearer), the route's or the turn's.
     ``principal`` is the route's get_principal dependency, so an override of
     it applies here too.
 
@@ -1193,7 +1242,6 @@ async def _checked_team_audience(
     is returned as it is: there are no teams or org members there, and
     artifact_audience.for_publisher keeps a rule that names them
     restricted to its owner."""
-    from cowork.principal import caller_bearer
     from cowork.services.artifact_access import FOREIGN_TEAM_REFUSAL, NOT_A_MEMBER_REFUSAL
     from cowork.services.mindshub_client import (
         PERMISSIONS_UNREACHABLE,
@@ -1204,8 +1252,8 @@ async def _checked_team_audience(
     from cowork.services.publish import ShareOrgRequired
     from cowork.services.skill_sharing import (
         default_team_as_org,
-        get_org_member_lookup,
         members_checked,
+        org_member_lookup,
         normalize_team_ids,
         normalize_user_ids,
         resolve_skill_viewer,
@@ -1227,7 +1275,7 @@ async def _checked_team_audience(
         rule = await stored_rule()
         if team_ids or (org_allowed and not rule.org_allowed):
             viewer = await resolve_skill_viewer(
-                scope=scope, principal=principal, bearer_token=caller_bearer(request)
+                scope=scope, principal=principal, bearer_token=bearer_token
             )
             # The org's default team has everyone in the org as members:
             # naming it is "Everyone at <org>", which is org_allowed.
@@ -1250,7 +1298,7 @@ async def _checked_team_audience(
                 # read would pass here and be refused by MindsHub only after
                 # the upload had made the save's emails and org flag live.
                 current = await read_mindshub_teams_now(
-                    bearer_token=caller_bearer(request),
+                    bearer_token=bearer_token,
                     org_id=scope.org_id or "",
                     user_id=scope.user_id or "",
                 )
@@ -1266,7 +1314,7 @@ async def _checked_team_audience(
                 # An admin's team they aren't in. Checked before the publish:
                 # MindsHub would refuse it only after the lambda had already
                 # made the save's emails and org flag live.
-                org_teams = await org_team_ids(bearer_token=caller_bearer(request))
+                org_teams = await org_team_ids(bearer_token=bearer_token)
                 if org_teams is None:
                     raise MindsHubUnreachable(TEAMS_UNREACHABLE)
                 foreign = [t for t in outside if t not in org_teams]
@@ -1280,7 +1328,7 @@ async def _checked_team_audience(
             me = (scope.user_id or "").lower()
             asked = [u for u in user_ids if u != me]
             members = await members_checked(
-                await get_org_member_lookup(request),
+                org_member_lookup(bearer_token),
                 added=[u for u in asked if u not in stored_people],
                 kept=[u for u in asked if u in stored_people],
                 refusal=NOT_A_MEMBER_REFUSAL,
@@ -1305,18 +1353,7 @@ def _owner_publish_context(scope: TenantScope, folder: Path):
     which exists on an org deployment — which is why the whole `/publish` router
     is local-only.
     """
-    from cowork.services.artifact_autopublish import _active_workspace_id, _publish_url
-    from cowork.services.artifact_publish_key import PublishKey
-
-    return (
-        folder.parent,
-        _publish_url(scope),
-        PublishKey(
-            str(scope.user_id), str(scope.org_id),
-            min_ttl_s=_LIVE_PUBLISH_LOCK_TTL_S + 60.0,
-            workspace_id=_active_workspace_id(scope),
-        ),
-    )
+    return (folder.parent, *org_publish_context(scope, lock_ttl_s=_LIVE_PUBLISH_LOCK_TTL_S))
 
 
 def _refuse_widget(metadata: ArtifactMetadata | None) -> None:
@@ -1487,6 +1524,19 @@ async def artifact_audience(
     artifact's organization gets how it is shared and no names
     (`_member_of_artifact_org`).
     """
+    _source, _folder, _metadata, state = await artifact_audience_state(scope, project_ref, artifact_id)
+    return ArtifactSharedAudienceView.of_access(
+        state, names=_member_of_artifact_org(scope, principal)
+    )
+
+
+async def artifact_audience_state(scope: TenantScope, project_ref: str, artifact_id: str):
+    """(source, folder, metadata, access state) of an artifact, for anyone who
+    may preview it: GET .../audience's read, and the agent's share_artifact
+    "who can see this?" (cowork.services.agent_share). Resolved the way the
+    review route resolves it; in org mode the rule is read as the artifact's
+    recorded owner, since MindsHub binds it to them. The state carries the
+    owner's password too: callers answer from it without it."""
     from dataclasses import replace
 
     from cowork.services.artifact_ownership import resolve_artifact_owner
@@ -1505,28 +1555,54 @@ async def artifact_audience(
     state = await _read_access_state(
         scope, folder, metadata, project_id=source.project_id, rule_scope=rule_scope
     )
-    return ArtifactSharedAudienceView.of_access(
-        state, names=_member_of_artifact_org(scope, principal)
-    )
+    return source, folder, metadata, state
 
 
-def _push_share(scope, principal: Principal | None, notices: list, *, artifact_ref: str) -> None:
+def _push_share(
+    scope, principal: Principal | None, notices: list, *, artifact_ref: str, bearer_token: str,
+) -> None:
     """Push the people the save asked to notify, the ones MindsHub emails:
     individuals by id only. People named by address alone, and the members
     of a team or the whole organization a share opens to, get no push, as
-    they get no email. Never raises."""
+    they get no email. Returns at once: the ZDR read and the pushes run on a
+    detached task, so they never hold the publish lock or the response.
+    Never raises."""
     try:
+        from cowork.services.push.dispatch import push_enabled, spawn
+
+        org_id = scope.org_id if scope.org_mode else None
+        if not org_id or not any(notice.recipients.user_ids for notice in notices) or not push_enabled():
+            return
+        spawn(_send_share_push(
+            org_id=org_id, user_id=scope.user_id or "",
+            sharer_id=principal.user_id if principal else None,
+            sharer_name=principal.email if principal else None,
+            notices=list(notices), artifact_ref=artifact_ref, bearer_token=bearer_token,
+        ))
+    except Exception:
+        logger.warning("Could not push an artifact share", exc_info=True, extra={"event": "push_share_failed"})
+
+
+async def _send_share_push(
+    *, org_id: str, user_id: str, sharer_id: str | None, sharer_name: str | None,
+    notices: list, artifact_ref: str, bearer_token: str,
+) -> None:
+    """Read ZDR as the sharer (unknown leaves the title out), then push. Never raises."""
+    try:
+        from cowork.services.mindshub_zdr import zdr_state_quietly
         from cowork.services.push.hooks import artifact_shared
 
+        zdr = await zdr_state_quietly(bearer_token=bearer_token, org_id=org_id, user_id=user_id)
         for notice in notices:
             artifact_shared(
-                org_id=scope.org_id if scope.org_mode else None,
-                sharer_id=principal.user_id if principal else None,
-                sharer_name=principal.email if principal else None,
+                org_id=org_id,
+                sharer_id=sharer_id,
+                sharer_name=sharer_name,
                 recipient_ids=notice.recipients.user_ids,
                 artifact_title=notice.artifact_title,
                 url=notice.artifact_url,
                 artifact_ref=artifact_ref,
+                zdr=zdr,
             )
     except Exception:
         logger.warning("Could not push an artifact share", exc_info=True, extra={"event": "push_share_failed"})
@@ -1547,6 +1623,25 @@ async def set_artifact_access(
     shared URL survives the change. This is the same call autopublish makes on
     every turn, with the owner's selection in place of the first-publish default.
     """
+    return await save_artifact_access(
+        scope, project_ref, artifact_id, body.access,
+        principal=principal, bearer_token=caller_bearer(request),
+    )
+
+
+async def save_artifact_access(
+    scope: TenantScope,
+    project_ref: str,
+    artifact_id: str,
+    access: ArtifactAccessRequest,
+    *,
+    principal: Principal | None,
+    bearer_token: str,
+):
+    """The Share dialog's save, for its route and for the agent's
+    share_artifact tool (cowork.services.agent_share): the same checks, the
+    same publish, the same refusals as HTTPExceptions. ``bearer_token`` is the
+    caller's validated Authorization, which MindsHub's reads act as."""
     await require_product_permission(scope, "artifact.manage")
     source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
@@ -1562,7 +1657,6 @@ async def set_artifact_access(
 
     # "Notify people" belongs to this save alone: read here and passed on its
     # own, so it is never stored with the access a later re-publish reads.
-    access = body.access
     try:
         notify = share_notify(access.notify)
     except ValueError as exc:
@@ -1584,14 +1678,14 @@ async def set_artifact_access(
         # its rule between the check's read and this publish, which plans
         # against the rule the check read rather than reading it again.
         checked = await _checked_team_audience(
-            access, request=request, scope=scope, principal=principal, stored_rule=stored_rule
+            access, bearer_token=bearer_token, scope=scope, principal=principal, stored_rule=stored_rule
         )
         return checked.access, checked.stored
 
     return await _publish_live(
         scope, source, folder, artifact_id,
         plan=plan, notify=notify or None, owner_save=True, principal=principal,
-        failure_log="Could not change access for artifact %s",
+        failure_log="Could not change access for artifact %s", bearer_token=bearer_token,
     )
 
 
@@ -1606,12 +1700,13 @@ async def _publish_live(
     owner_save: bool,
     principal: Principal | None,
     failure_log: str,
+    bearer_token: str = "",
 ):
     """Publish *folder* now, under its live publish lock, as the owner asked:
     the access and stored rule come from *plan*, run under the lock. Shared by
     the Share dialog's save and Publish changes (ENG-4595), with the same
     refusals mapped to the same statuses."""
-    from cowork.services.publish import PublishRejected, PublisherUnavailable, ShareOrgRequired
+    from cowork.services.publish import PublishRejected, PublisherUnavailable, ShareOrgRequired, WebsiteRefused
     from cowork.services.publish import publish_artifact as _publish_bundle
     from cowork.services.artifact_access import ArtifactAccessRefused, ArtifactAccessUnavailable
     from cowork.services.artifact_locks import refresh
@@ -1657,7 +1752,10 @@ async def _publish_live(
                 ),
                 timeout=_LIVE_PUBLISH_TIMEOUT_S,
             )
-            _push_share(scope, principal, notices, artifact_ref=f"{source.project_id}/{artifact_id}")
+            _push_share(
+                scope, principal, notices, artifact_ref=f"{source.project_id}/{artifact_id}",
+                bearer_token=bearer_token,
+            )
             return published
         except asyncio.TimeoutError as exc:
             publish_abandoned = True
@@ -1680,9 +1778,9 @@ async def _publish_live(
     # PublisherUnavailable and PublishRejected are RuntimeErrors, so they come first.
     except PublisherUnavailable as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except ShareOrgRequired as exc:
-        # This server's check or MindsHub refused the share with everyone, so
-        # nothing was published: a 403 the app can tell apart by its code.
+    except (ShareOrgRequired, WebsiteRefused) as exc:
+        # Refused before anything was published: the status and the code the
+        # app tells apart (403 share_org_required, 409 for a website).
         return JSONResponse(exc.refusal().model_dump(), status_code=exc.status_code)
     except PublishRejected as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
@@ -1778,13 +1876,15 @@ class CommentsAccessResponse(CamelResponse):
     current_revision: dict[str, Any] | None
 
 
-async def _call_stats_service(scope: TenantScope, folder: Path, call: Callable[..., Any]) -> Any:
+async def _call_stats_service(
+    scope: TenantScope, folder: Path, call: Callable[..., Any], *, allow_website: bool = False
+) -> Any:
     """Run one stats request with a publish key minted for it, then revoke the key."""
     from cowork.services import artifact_stats as stats
 
     key = None
     try:
-        report_id = await run_efs(partial(stats.report_id_for_folder, folder), scope=scope)
+        report_id = await run_efs(partial(stats.report_id_for_folder, folder, allow_website=allow_website), scope=scope)
         _artifacts_base, publish_url, key = await run_on_unit_threads(
             partial(_owner_publish_context, scope, folder)
         )
@@ -1923,7 +2023,7 @@ async def delete_artifact_stats(
     _source, folder, _metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
-    await _call_stats_service(scope, folder, stats.delete_stats)
+    await _call_stats_service(scope, folder, stats.delete_stats, allow_website=True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -1951,6 +2051,7 @@ async def enable_artifact_comments(
     project_ref: str,
     artifact_id: ArtifactIdDep,
     scope: ScopeDep,
+    request: Request = None,
 ) -> CommentsAccessResponse:
     """Turn on draft comments for the artifact's owner.
 
@@ -1983,7 +2084,7 @@ async def enable_artifact_comments(
             status_code=status.HTTP_409_CONFLICT,
             detail="Sharing is off while models are being compared. Continue with this side to share it.",
         )
-    capabilities = await _current_capabilities(scope, capabilities)
+    capabilities = await _current_capabilities(scope, capabilities, org_bearer=caller_bearer(request))
     review_scope = None
     if scope.org_mode:
         # `_owner_workspace` already refused anyone but the owner, so the owner is

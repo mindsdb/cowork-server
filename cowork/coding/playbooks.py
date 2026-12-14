@@ -127,7 +127,7 @@ class PlaybookService:
     def cleanup(self, project_id: str) -> None:
         shutil.rmtree(self._cache(project_id), ignore_errors=True)
 
-    def guidance(self, project_id: str) -> tuple[str, str]:
+    def guidance(self, project_id: str | CodeProject) -> tuple[str, str]:
         """Return adapter-neutral guidance plus a concise UI summary."""
         project, _, cache = self._configured(project_id)
         items = self._items(project, cache)
@@ -195,8 +195,8 @@ class PlaybookService:
             error=error,
         )
 
-    def _configured(self, project_id: str) -> tuple[CodeProject, PlaybookReference, Path]:
-        project = self.projects.get(project_id)
+    def _configured(self, project_id: str | CodeProject) -> tuple[CodeProject, PlaybookReference, Path]:
+        project = self.projects.get(project_id) if isinstance(project_id, str) else project_id
         if project.playbook is None:
             raise WorkspaceError("This Code Project does not have a team playbook")
         cache = Path(project.playbook.cache_path or self._cache(project.id)).resolve()

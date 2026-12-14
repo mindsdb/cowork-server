@@ -806,7 +806,11 @@ class TestConnectorTools:
         assert sources.steps == []
 
     def test_a_tool_of_an_engine_anton_has_not_classified_is_not_a_source(self):
-        issues = _tool("toolu_lin", "linear__list_issues", {"state": "open"}, json.dumps({"open_issues": 12}))
+        """Anton classifies the tools of the engines it hosts tables for
+        (HubSpot, Notion, Slack, Linear and GitHub as of mindsdb/anton#729).
+        An engine outside that list stays unclassified, so its read tool
+        sources nothing."""
+        issues = _tool("toolu_jira", "jira__search_issues", {"jql": "status = Open"}, json.dumps({"open_issues": 12}))
 
         sources = find_figure_sources(answer="There are 12 open issues.", question="", steps=[issues])
 

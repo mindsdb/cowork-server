@@ -457,9 +457,15 @@ async def test_global_memory_is_not_shared_between_teammates(memory_env):
 
 @pytest.mark.asyncio
 async def test_project_memory_is_shared_between_teammates(memory_env, tmp_path):
-    """The other half of the split: project rules are a team asset."""
+    """The other half of the split: project rules are a team asset, in a
+    project shared with the team (ENG-4943)."""
+    from _project_sharing import share_with_org
+    from cowork.models.project import Project
+
     engine, _ = memory_env
     project = _project_row(engine, _org(ORG_A, "alice"), tmp_path / "shared-proj")
+    owner = ScopedSession(Session(engine), _org(ORG_A, "alice"))
+    share_with_org(owner, owner.get(Project, project))
 
     alice = _memory_service(engine, _org(ORG_A, "alice"))
     bob = _memory_service(engine, _org(ORG_A, "bob"))

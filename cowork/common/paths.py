@@ -15,8 +15,9 @@ silently leak across builds and defeat the isolation.
 import os
 import shutil
 import stat
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,11 +46,19 @@ O_BINARY = getattr(os, "O_BINARY", 0)
 # ``O_NONBLOCK`` is POSIX-only too. An open with it never waits on a FIFO at
 # the path; Windows has no FIFOs a path can name, so 0 there loses nothing.
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+# POSIX-only: an open of a terminal device never makes it the server's
+# controlling terminal. 0 on Windows, which has no such terminals.
+O_NOCTTY = getattr(os, "O_NOCTTY", 0)
 # Linux only: a descriptor that names a directory without opening it for
 # reading, so the open checks no permission. On NFS that is one ACCESS call
 # fewer per folder. 0 where the platform has none, and dir_child_stat then
 # opens the folder as open_pinned_child does.
 O_PATH = getattr(os, "O_PATH", 0)
+
+# Windows antivirus and indexers hold a just-written file open for a moment,
+# and an unlink or rename of that file fails until they let go of it.
+_HELD_FILE_ATTEMPTS = 5
+_HELD_FILE_RETRY_S = 0.2
 
 
 def cowork_home() -> Path:
@@ -241,11 +250,28 @@ def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.replace(d.path / source_name, d.path / destination_name)
 
 
-def dir_mkdir(d: PinnedDir, name: str) -> None:
+def retry_while_file_is_held(*, operation: Callable[[], None]) -> None:
+    """Run *operation*, an unlink or rename of a just-written file, and run it
+    again after an OSError, up to five tries 0.2 s apart, so a scanner's brief
+    hold on the file doesn't fail it.
+
+    Raises the last OSError when every try failed.
+    """
+    for attempt in range(_HELD_FILE_ATTEMPTS):
+        try:
+            operation()
+            return
+        except OSError:
+            if attempt == _HELD_FILE_ATTEMPTS - 1:
+                raise
+            time.sleep(_HELD_FILE_RETRY_S)
+
+
+def dir_mkdir(d: PinnedDir, name: str, mode: int = 0o777) -> None:
     if d.fd is not None:
-        os.mkdir(name, dir_fd=d.fd)
+        os.mkdir(name, mode, dir_fd=d.fd)
     else:
-        os.mkdir(d.path / name)
+        os.mkdir(d.path / name, mode)
 
 
 def dir_rmdir(d: PinnedDir, name: str) -> None:
