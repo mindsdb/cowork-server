@@ -21,7 +21,13 @@ from pydantic import Field
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import anton_bridge, anton_events, mcp_tools
-from cowork.factory.anton_bridge import LEFT_OUT, LIBRARY_REPORT_LINE, agent_prompt, agent_scope, agent_tools
+from cowork.factory.anton_bridge import (
+    LEFT_OUT,
+    LIBRARY_REPORT_LINE,
+    agent_prompt,
+    agent_scope,
+    agent_tools,
+)
 from cowork.factory.library import trash_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import Tool, ToolInput
