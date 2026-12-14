@@ -1442,8 +1442,8 @@ def test_another_stores_marker_removes_its_claude_code_agents_snapshots_from_its
 
 def _one_revision_behind(*, store: FactoryHome, lineage: str) -> None:
     """Take the store's ``lineage``, the app's chain or the factory's, back by its head revision, as an earlier
-    build left a store that a later build added a revision to. A head that joins two lines changes no table, so
-    the store then stands at the two revisions it joins."""
+    build left a store that a later build added a revision to. Downgrading a join leaves its parents as heads
+    and undoes any schema or data changes made by the join."""
     config = _alembic_config(store.db_uri) if lineage == "app" else factory_alembic_config()
     engine = migration_engine(db_uri=store.db_uri)
     try:
@@ -1456,7 +1456,8 @@ def _one_revision_behind(*, store: FactoryHome, lineage: str) -> None:
             head = heads[-1]
             joined = script.get_revision(head).down_revision
             if isinstance(joined, tuple):
-                command.stamp(config, [*heads[:-1], *joined], purge=True)
+                # "-1" is ambiguous at a merge point. Target either parent on this branch.
+                command.downgrade(config, f"{head}@{joined[0]}")
             elif len(heads) == 1:
                 command.downgrade(config, "-1")
             else:

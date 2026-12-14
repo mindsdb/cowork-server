@@ -215,7 +215,11 @@ def register_hashes(
             if hosted_inference and purpose == "inference":
                 _known_anthropic_sessions.add(session_id)
                 _pending_anthropic_closes.pop(session_id, None)
-                _records[digest] = CapabilityRecord(purpose, session_id, scope, expires_at, anthropic_tab=anthropic_tab)
+                prior = _records.get(digest)
+                # Ownership was checked above. An identical restore PUT can race a
+                # Messages request that already holds this registration.
+                if prior is None or prior.scope is None:
+                    _records[digest] = CapabilityRecord(purpose, session_id, scope, expires_at, anthropic_tab=anthropic_tab)
             else:
                 _records.setdefault(digest, CapabilityRecord(purpose, session_id, scope, expires_at, runtime_owned))
 

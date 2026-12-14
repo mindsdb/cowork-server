@@ -150,7 +150,7 @@ class RequestInput(_RequestFields):
     route: Literal["mindshub", "claude_own_sign_in"]
     cost_usd: Annotated[Decimal, Field(ge=0, le=Decimal("9223372036854.775807"), allow_inf_nan=False)] | None = None
     # Only the hosted Claude receiver supplies this evidence. It survives deferred settlement.
-    claude_proxy: ClaudeProxyOutcome | None = None
+    claude_proxy: ClaudeProxyOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
     source_event_id: str | None = None
     prompt_id: str | None = None
 

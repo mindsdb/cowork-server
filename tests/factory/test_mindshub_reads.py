@@ -10,6 +10,7 @@ sleep; ``read_due_totals`` and the server's lifespan run the worker itself.
 """
 
 import asyncio
+import hashlib
 import logging
 import sys
 import threading
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from alembic import command
 from sqlmodel import Session, delete
 
 from cowork import server
@@ -29,6 +31,8 @@ from cowork.coding.store import CodingStore
 from cowork.factory import engine_events, environment, lineage
 from cowork.factory import events as ev
 from cowork.factory import mindshub_reads, records_delete, session_end, work_items
+from cowork.factory.claude_proxy_usage import record_proxy_reach
+from cowork.factory.connection_rules import migration_engine
 from cowork.factory.contract import (
     GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, LAUNCH_SEQ_HEADER, HostedTabExit,
 )
@@ -53,7 +57,7 @@ from cowork.factory.mindshub_reads import (
     read_next_due,
 )
 from cowork.factory.mindshub_usage import InferenceCredential, MindshubTotal, store_mindshub_total
-from cowork.factory.models import FactoryMindshubRead, FactorySessionRecordRow, FactoryWorkItemRow
+from cowork.factory.models import FactoryClaudeUsagePeriod, FactoryMindshubRead, FactorySessionRecordRow, FactoryWorkItemRow
 from cowork.factory.pr_records import apply_pr_observations
 from cowork.factory.records import launch_pick, read_session_record
 from cowork.factory.session_end import SessionNotFound
@@ -157,24 +161,30 @@ def test_hosted_usage_waits_for_the_proxy_payer_and_reads_again_after_resume(
     item = _item(store=priced_store, project=factory_work_item_project)
     turn = _launch(store=priced_store, item=item, session_id="hosted", agent="start_work",
                    harness="claude_code", launch_mode="mindshub", first=True)
-    _end(store=priced_store, turn=turn)
-    key = "mdb_test_saved" if saved else "test-org-turn-key"
+    key = "mdb_test_saved" if saved else "mdb_first_turn"
     origin = "https://hosted.example"
-    with write_transaction(db_uri=priced_store.db_uri) as session:
-        receipt = session.get(FactoryMindshubRead, "hosted")
-        receipt.claude_proxy_account = OWNER
-        receipt.claude_proxy_org = "org"
-        receipt.claude_proxy_origin = origin
-        receipt.claude_proxy_key_digest = mindshub_reads.saved_key_digest(key)
-        session.add(receipt)
-
     access = ClaudeAccess()
     monkeypatch.setattr(mindshub_reads, "desktop_access", access)
     monkeypatch.setattr(mindshub_reads, "caller_inference_origin", lambda: origin)
     held = {"value": key if saved else "test-session-token"}
     monkeypatch.setattr(runtime_credential, "get_minds_credential", lambda: held["value"])
+    turn_key = {"value": key}
     monkeypatch.setattr(runtime_credential, "get_pinned_inference_credential",
-                        lambda org: key if org == "org" else None)
+                        lambda org: turn_key["value"] if org == "org" else None)
+    access.handoff(account_id=OWNER, active_org="org", key_changed=False)
+
+    def proxy():
+        return record_proxy_reach(db_uri=priced_store.db_uri, session_id="hosted", identity=access.identity,
+                                  origin=origin, key_digest=access.billing_credential().saved_key_digest,
+                                  launch_seq=_launch_seq(store=priced_store, session_id="hosted"))
+
+    usage_id = proxy()
+    assert usage_id == "hosted"
+    if not saved:
+        turn_key["value"] = "mdb_new_turn"
+        assert proxy() == usage_id
+        turn_key["value"] = key = "mdb_after_close"
+    _end(store=priced_store, turn=turn)
     access.handoff(account_id=OWNER, active_org="different", key_changed=False)
     now = datetime.now(UTC) + timedelta(minutes=5)
     assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(IDLE_WAIT_S, wake_on_commit=False)
@@ -185,6 +195,7 @@ def test_hosted_usage_waits_for_the_proxy_payer_and_reads_again_after_resume(
     assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(0.0)
     assert mindshub.paths() == [b"/v1/usage/sessions/h-engine", b"/v1/usage/sessions/thread-sub"]
     mindshub.seen.clear()
+    now += timedelta(seconds=IDLE_WAIT_S)
     access.handoff(account_id=OWNER, active_org="org", key_changed=False)
     monkeypatch.setattr(mindshub_reads, "caller_inference_origin", lambda: "https://other.example")
     assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(IDLE_WAIT_S, wake_on_commit=False)
@@ -195,20 +206,267 @@ def test_hosted_usage_waits_for_the_proxy_payer_and_reads_again_after_resume(
         held["value"] = key
     assert not mindshub.seen
 
-    mindshub.answer("hosted", body=_answer(session_id="hosted", estimated_cost_usd=0.25))
+    mindshub.answer(usage_id, body=_answer(session_id=usage_id, estimated_cost_usd=0.25))
     assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(0.0)
     assert _mindshub_columns(store=priced_store, session_id="hosted") == (250_000, 0, False)
 
     _resume(store=priced_store, turn=turn, turn_index=1, seconds=30)
     _engine_stop(store=priced_store, turn=turn, turn_index=1, seconds=45)
-    mindshub.answer("hosted", body=_answer(session_id="hosted", estimated_cost_usd=0.75,
+    mindshub.answer(usage_id, body=_answer(session_id=usage_id, estimated_cost_usd=0.75,
                                          unpriced_requests=1, truncated=True))
     assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(0.0)
     assert _mindshub_columns(store=priced_store, session_id="hosted") == (750_000, 1, True)
     assert len(mindshub.seen) == 2
     for request in mindshub.seen:
-        assert str(request.url) == f"{origin}/v1/usage/sessions/hosted"
+        assert str(request.url) == f"{origin}/v1/usage/sessions/{usage_id}"
         assert request.headers["authorization"] == f"Bearer {key}"
+
+
+@pytest.fixture
+def hosted_payer(priced_store, monkeypatch):
+    access = ClaudeAccess()
+    origin = "https://hosted.example"
+    held = {"key": "mdb_first_payer"}
+    monkeypatch.setattr(runtime_credential, "get_minds_credential", lambda: held["key"])
+    monkeypatch.setattr(mindshub_reads, "caller_inference_origin", lambda: origin)
+    monkeypatch.setattr(mindshub_reads, "desktop_access", access)
+    access.handoff(account_id=OWNER, active_org="org", key_changed=False)
+
+    def switch(key):
+        held["key"] = key
+        access.handoff(account_id=OWNER, active_org="org", key_changed=True)
+
+    def reach(session_id, seq):
+        return record_proxy_reach(db_uri=priced_store.db_uri, session_id=session_id, launch_seq=seq,
+                                  identity=access.identity, origin=origin,
+                                  key_digest=access.billing_credential().saved_key_digest)
+
+    return switch, reach
+
+
+@pytest.mark.parametrize("action", ["matching-proxy", "matching-worker", "renewed-proxy"])
+def test_upgraded_receipt_proves_the_old_key_or_reserves_a_new_gateway_id(
+    priced_store, factory_work_item_project, mindshub, monkeypatch, action,
+):
+    store = priced_store
+    tab = "hosted"
+    item = _item(store=store, project=factory_work_item_project)
+    _launch(store=store, item=item, session_id=tab, agent="build", harness="claude_code",
+            first=True, launch_mode="mindshub")
+    seq = _launch_seq(store=store, session_id=tab)
+    access = ClaudeAccess()
+    origin = "https://hosted.example"
+    turn_key = {"value": "mdb_original_turn"}
+    monkeypatch.setattr(runtime_credential, "get_minds_credential", lambda: "desktop-session")
+    monkeypatch.setattr(runtime_credential, "get_pinned_inference_credential", lambda org: turn_key["value"])
+    monkeypatch.setattr(mindshub_reads, "desktop_access", access)
+    monkeypatch.setattr(mindshub_reads, "caller_inference_origin", lambda: origin)
+    access.handoff(account_id=OWNER, active_org="org", key_changed=False)
+    old_digest = hashlib.sha256(turn_key["value"].encode()).hexdigest()
+    now = datetime.now(UTC)
+    _mark_due(store=store, session_id=tab, now=now)
+    engine = migration_engine(db_uri=store.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "c6835d42ea91")
+            connection.exec_driver_sql("""
+                UPDATE factory_mindshub_reads SET claude_proxy_launch_seq = ?, claude_proxy_account = ?,
+                    claude_proxy_org = 'org', claude_proxy_origin = ?, claude_proxy_key_digest = ?
+                WHERE session_id = ?
+            """, (seq, OWNER, origin, old_digest, tab))
+            command.upgrade(config, "heads")
+    finally:
+        engine.dispose()
+
+    def reach():
+        credential = access.billing_credential()
+        return record_proxy_reach(db_uri=store.db_uri, session_id=tab, launch_seq=seq, identity=access.identity,
+                                  origin=origin, key_digest=credential.saved_key_digest,
+                                  credential_fingerprint=credential.fingerprint)
+
+    if action == "renewed-proxy":
+        turn_key["value"] = "mdb_renewed_turn"
+        assert read_next_due(db_uri=store.db_uri, now=now + READ_DELAY) == NextRead(IDLE_WAIT_S, wake_on_commit=False)
+        assert not mindshub.seen
+        usage_id = reach()
+        assert usage_id and usage_id != tab
+    else:
+        usage_id = tab
+        if action == "matching-proxy":
+            assert reach() == tab
+
+    mindshub.answer(usage_id, body=_answer(session_id=usage_id, estimated_cost_usd=0.25))
+    assert read_next_due(db_uri=store.db_uri, now=now + READ_DELAY) == NextRead(0.0)
+    assert mindshub.paths() == [f"/v1/usage/sessions/{usage_id}".encode()]
+    if action == "renewed-proxy":
+        assert _mindshub_columns(store=store, session_id=tab) == (None, None, False)
+        with read_transaction(db_uri=store.db_uri) as session:
+            assert session.get(FactoryClaudeUsagePeriod, tab).legacy_digest
+        turn_key["value"] = "mdb_original_turn"
+        mindshub.answer(tab, body=_answer(session_id=tab, estimated_cost_usd=0.10))
+        assert read_next_due(db_uri=store.db_uri, now=now + READ_DELAY) == NextRead(0.0)
+        assert _mindshub_columns(store=store, session_id=tab) == (350_000, 0, False)
+    else:
+        assert _mindshub_columns(store=store, session_id=tab) == (250_000, 0, False)
+    with read_transaction(db_uri=store.db_uri) as session:
+        period = session.get(FactoryClaudeUsagePeriod, tab)
+        assert (period.key_digest, period.legacy_digest) == (None, False)
+    turn_key["value"] = "mdb_yet_another_turn"
+    assert reach() == usage_id
+
+
+@pytest.mark.parametrize("visited_after_delete", [False, True])
+def test_upgrade_preserves_a_preexisting_records_delete(
+    priced_store, factory_work_item_project, mindshub, hosted_payer, visited_after_delete,
+):
+    store = priced_store
+    _, reach = hosted_payer
+    tab = "hosted"
+    item = _item(store=store, project=factory_work_item_project)
+    _launch(store=store, item=item, session_id=tab, agent="build", harness="claude_code",
+            first=True, launch_mode="mindshub")
+    seq = _launch_seq(store=store, session_id=tab)
+    engine = migration_engine(db_uri=store.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            command.downgrade(config, "c6835d42ea91")
+            db.exec_driver_sql("""
+                UPDATE factory_session_rows SET projection = json_set(projection, '$.reseeded_launch_seq', ?)
+                WHERE session_id = ?
+            """, (seq, tab))
+            db.exec_driver_sql("""
+                INSERT OR IGNORE INTO factory_mindshub_reads (session_id, mark_seq, attempts)
+                VALUES (?, 1, 0)
+            """, (tab,))
+            if visited_after_delete:
+                db.exec_driver_sql("""
+                    UPDATE factory_mindshub_reads SET claude_proxy_launch_seq = ?, claude_proxy_account = ?,
+                        claude_proxy_org = 'org', claude_proxy_origin = 'https://hosted.example', claude_proxy_key_digest = ?
+                    WHERE session_id = ?
+                """, (seq, OWNER, hashlib.sha256(b"mdb_first_payer").hexdigest(), tab))
+                db.exec_driver_sql("""
+                    UPDATE factory_run_rollups SET usd_mindshub_total = 400000, mindshub_unpriced_requests = 1,
+                           mindshub_truncated = 1 WHERE session_id = ?
+                """, (tab,))
+            command.upgrade(config, "heads")
+        with pytest.raises(RuntimeError, match="separated Claude usage periods"), engine.begin() as db:
+            config.attributes["connection"] = db
+            command.downgrade(config, "c6835d42ea91")
+    finally:
+        engine.dispose()
+    assert _mindshub_columns(store=store, session_id=tab) == (None, None, False)
+    new_id = reach(tab, seq)
+    assert new_id and new_id != tab
+    now = datetime.now(UTC)
+    _mark_due(store=store, session_id=tab, now=now)
+    mindshub.answer(new_id, body=_answer(session_id=new_id, estimated_cost_usd=0.10))
+    assert read_next_due(db_uri=store.db_uri, now=now + READ_DELAY) == NextRead(0.0)
+    assert mindshub.paths() == [f"/v1/usage/sessions/{new_id}".encode()]
+    assert _mindshub_columns(store=store, session_id=tab) == (
+        (None, None, False) if visited_after_delete else (100_000, 0, False)
+    )
+
+
+def test_blocked_prefix_is_deferred_before_sleeping_for_a_future_mark(
+    priced_store, factory_work_item_project, monkeypatch,
+):
+    for name in ("blocked-a", "blocked-b", "future"):
+        _engine_session(store=priced_store, project=factory_work_item_project, session_id=name)
+    now = datetime.now(UTC)
+    for name in ("blocked-a", "blocked-b"):
+        _mark_due(store=priced_store, session_id=name, now=now - READ_DELAY)
+    _mark_due(store=priced_store, session_id="future", now=now)
+    visited = []
+    def target(session, mark):
+        visited.append(mark.session_id)
+        return None
+    monkeypatch.setitem(MINDSHUB_SOURCES, "codex_engine", MindshubSource(served=lambda record: True, target=target))
+    assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(READ_DELAY.total_seconds())
+    assert sorted(visited) == ["blocked-a", "blocked-b"]
+    visited.clear()
+    assert read_next_due(db_uri=priced_store.db_uri, now=now) == NextRead(READ_DELAY.total_seconds())
+    assert visited == []
+
+
+@pytest.mark.parametrize("first_read", [True, False], ids=["first-payer-covered", "first-payer-waiting"])
+def test_relaunch_under_another_payer_retains_each_period(
+    priced_store, factory_work_item_project, mindshub, hosted_payer, first_read,
+):
+    from tests.factory.test_otlp_store import launch
+
+    switch, reach = hosted_payer
+    store = priced_store
+    now = datetime.now(UTC)
+    def start(second):
+        cap = launch(store, factory_work_item_project, second, launch_mode="mindshub")
+        return reach(cap.session_id, cap.scope.launch_seq)
+
+    def stop_and_read():
+        assert _mark_due(store=store, session_id="tab", now=now)
+        assert read_next_due(db_uri=store.db_uri, now=now + READ_DELAY) == NextRead(0.0)
+
+    first = start(0)
+    assert first == "tab"
+    mindshub.answer(first, body=_answer(session_id=first, estimated_cost_usd=0.25, truncated=True))
+    if first_read:
+        stop_and_read()
+        assert _mindshub_columns(store=store) == (250_000, 0, True)
+    switch("mdb_second_payer")
+    second = start(20)
+    assert second and second != first
+    assert _mindshub_columns(store=store) == (None, None, False)
+    mindshub.answer(second, body=_answer(session_id=second, estimated_cost_usd=0.10, unpriced_requests=1))
+    stop_and_read()
+    if not first_read:
+        assert _mindshub_columns(store=store) == (None, None, False)
+        switch("mdb_first_payer")
+        assert read_next_due(db_uri=store.db_uri, now=now + READ_DELAY + RETRY_DELAY) == NextRead(0.0)
+    assert _mindshub_columns(store=store) == (350_000, 1, True)
+
+
+@pytest.mark.parametrize("in_flight", [True, False], ids=["during-read", "after-read"])
+def test_deleted_usage_stays_out_of_later_reads(
+    priced_store, factory_work_item_project, hosted_payer, mindshub, monkeypatch, in_flight,
+):
+    store = priced_store
+    _, reach = hosted_payer
+    item = _item(store=store, project=factory_work_item_project)
+    _launch(store=store, item=item, session_id="hosted", agent="build", harness="claude_code",
+            first=True, launch_mode="mindshub")
+    seq = _launch_seq(store=store, session_id="hosted")
+    old_id = reach("hosted", seq)
+    assert old_id == "hosted"
+    mindshub.answer(old_id, body=_answer(session_id=old_id, estimated_cost_usd=0.25,
+                                        unpriced_requests=2, truncated=True))
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    assert _mark_due(store=store, session_id="hosted", now=now)
+    def delete():
+        records_delete.delete_all_records(db_uri=store.db_uri, user_id=OWNER)
+    if in_flight:
+        original_read = mindshub_reads.read_mindshub_total
+        def delete_during_read(**kwargs):
+            total = original_read(**kwargs)
+            delete()
+            return total
+        with monkeypatch.context() as patch:
+            patch.setattr(mindshub_reads, "read_mindshub_total", delete_during_read)
+            read_next_due(db_uri=store.db_uri, now=now + READ_DELAY)
+    else:
+        read_next_due(db_uri=store.db_uri, now=now + READ_DELAY)
+        assert _mindshub_columns(store=store, session_id="hosted") == (250_000, 2, True)
+        delete()
+    assert _mindshub_columns(store=store, session_id="hosted") == (None, None, False)
+    new_id = reach("hosted", seq)
+    assert new_id and new_id != old_id
+    mindshub.answer(new_id, body=_answer(session_id=new_id, estimated_cost_usd=0.10))
+    assert _mark_due(store=store, session_id="hosted", now=now)
+    read_next_due(db_uri=store.db_uri, now=now + READ_DELAY)
+    assert mindshub.paths()[-1] == f"/v1/usage/sessions/{new_id}".encode()
+    assert _mindshub_columns(store=store, session_id="hosted") == (100_000, 0, False)
 
 
 def _mark_seqs(*, store) -> dict[str, int]:

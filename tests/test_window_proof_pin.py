@@ -140,8 +140,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
-    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "move another session's Library page to the Trash, where the purge removes it",
-    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person moved to the Trash",
+    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",
+    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person archived",
+    ("/api/v1/factory/library/pages/{page_id}/delete", ("POST",)): "delete an archived Library page and its versions for good",
     ("/api/v1/factory/library/pages/{page_id}/file", ("POST",)): (
         "write a page's stored head over a file the person can't open in Cowork"
     ),
@@ -218,6 +219,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
+    ("/api/v1/factory/memory/repositories", ("GET",)): (
+        "read every repository fact and each project lesson Cowork saved, with the agent, work item and command "
+        "each came from"),
+    ("/api/v1/factory/memory/repositories/remove", ("POST",)): (
+        "remove a repository fact or a project lesson that later agents read, as a new version of its file"),
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"

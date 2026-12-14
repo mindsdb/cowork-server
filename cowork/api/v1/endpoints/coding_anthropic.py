@@ -14,7 +14,7 @@ from cowork.coding.anthropic_proxy import MAX_MESSAGES_BODY_BYTES, anthropic_err
 from cowork.coding.inference_proxy import read_inference_body
 from cowork.common.settings.app_settings import caller_inference_origin, get_app_settings
 from cowork.common.settings.runtime_credential import missing_minds_key_message
-from cowork.factory.claude_proxy_usage import record_proxy_reach, saved_key_digest
+from cowork.factory.claude_proxy_usage import record_proxy_reach
 from cowork.schemas.base import CamelRequest, CamelResponse
 
 router = APIRouter()
@@ -64,12 +64,12 @@ async def revoke(session_id: UUID, if_match: Annotated[str | None, Header()] = N
     return Response(status_code=204)
 
 
-def _authorization(token: str | None) -> tuple[str, capability_tokens.CapabilityRecord] | Response:
+def _authorization(token: str | None) -> tuple[anthropic_access.BillingCredential, capability_tokens.CapabilityRecord] | Response:
     row = capability_tokens.anthropic_registration(token=token, db_uri=get_app_settings().database.uri)
     access = anthropic_access.desktop_access
     if row is None or row.anthropic_tab is None or row.anthropic_tab.generation != access.generation:
         return anthropic_error(401, "authentication_error", "Invalid or revoked session token.")
-    credential = access.credential()
+    credential = access.billing_credential()
     if not anthropic_access.is_desktop_sidecar() or not credential:
         return anthropic_error(403, "permission_error", missing_minds_key_message())
     return credential, row
@@ -90,24 +90,29 @@ async def _forward(request: Request, path: str) -> Response:
     credential, row = authorization
     store = row.scope.db_uri if row.scope else None
     requested_model = None
+    usage_session_id = None
     if path == MESSAGES and store is not None:
+        pinned_digest = credential.saved_key_digest
         identity = anthropic_access.desktop_access.identity
         origin = caller_inference_origin().rstrip("/")
-        if identity is None or row.scope.launch_seq is None or not await asyncio.to_thread(
-            record_proxy_reach, db_uri=store, session_id=row.session_id, identity=identity, origin=origin,
-            key_digest=saved_key_digest(credential), launch_seq=row.scope.launch_seq,
-        ):
+        if identity is not None and row.scope.launch_seq is not None:
+            usage_session_id = await asyncio.to_thread(
+                record_proxy_reach, db_uri=store, session_id=row.session_id, identity=identity, origin=origin,
+                key_digest=pinned_digest, credential_fingerprint=credential.fingerprint, launch_seq=row.scope.launch_seq,
+            )
+        if usage_session_id is None:
             return anthropic_error(403, "permission_error", "This session has no matching MindsHub billing record.")
         requested_model = await asyncio.to_thread(request_model, body, request.headers.get("content-encoding", "identity"))
         # Reading the model and recording the visit may wait. Honor any intervening revoke or organization change.
         if isinstance(authorization := _authorization(token), Response):
             return authorization
         credential, current = authorization
-        if current.registration_id != row.registration_id or caller_inference_origin().rstrip("/") != origin:
+        if (current.registration_id != row.registration_id or caller_inference_origin().rstrip("/") != origin
+                or anthropic_access.desktop_access.identity != identity or credential.saved_key_digest != pinned_digest):
             return anthropic_error(401, "authentication_error", "The session's inference registration changed.")
     return await forward_anthropic(
-        request=request, path=path, body=body, credential=credential, task_id=row.anthropic_tab.task_id,
-        store=store, requested_model=requested_model,
+        request=request, path=path, body=body, credential=credential.value, task_id=row.anthropic_tab.task_id,
+        store=store, requested_model=requested_model, usage_session_id=usage_session_id,
     )
 
 

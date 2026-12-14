@@ -17,17 +17,17 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.responses import JSONResponse, Response
 
 from cowork.coding.inference_proxy import _inference_client, _UpstreamStreamingResponse
+from cowork.common.claude_identifiers import model_identifier
 from cowork.common.settings.app_settings import caller_inference_origin
 
 # Anthropic's Messages request limit applies to the forwarded body and to its decoded model projection.
 MAX_MESSAGES_BODY_BYTES = 32 * 1024 * 1024
-_MAX_MODEL_LENGTH = 512
 
 
 class _MessagesRequest(BaseModel):
     """The sole request field retained for metering. All other members are ignored."""
 
-    model: str = Field(strict=True, min_length=1, max_length=_MAX_MODEL_LENGTH)
+    model: str = Field(strict=True)
 
 
 class ProxyModels(NamedTuple):
@@ -49,7 +49,7 @@ def request_model(body: bytes, encoding: str = "identity") -> str | None:
                 return None
         elif encoding != "identity":
             return None
-        return _MessagesRequest.model_validate_json(body).model
+        return model_identifier(_MessagesRequest.model_validate_json(body).model)
     except (ValidationError, zlib.error):
         return None
 
@@ -96,11 +96,12 @@ def anthropic_error(status: int, kind: str, message: str) -> JSONResponse:
 def _remember(
     task_id: str, request_id: str, model: object, *, store: str | None = None, requested_model: str | None = None,
 ) -> bool:
-    if not isinstance(model, str) or not 0 < len(model) <= _MAX_MODEL_LENGTH or not model.isprintable() or len(request_id) > 256:
+    served = model_identifier(model)
+    if served is None or len(request_id) > 256:
         return False
     key = (store, task_id, request_id)
     with _models_lock:
-        _models[key] = ProxyModels(served=model, requested=requested_model)
+        _models[key] = ProxyModels(served=served, requested=model_identifier(requested_model))
         _models.move_to_end(key)
         if len(_models) > _MODEL_CAPACITY:
             _models.popitem(last=False)
@@ -134,6 +135,8 @@ def _model_in_prefix(prefix: bytes | bytearray) -> object:
     if not text.startswith("{", index):
         return None
     index += 1
+    model = None
+    is_message = False
     try:
         while True:
             key, index = _JSON.raw_decode(text, _JSON_SPACE.match(text, index).end())
@@ -142,9 +145,13 @@ def _model_in_prefix(prefix: bytes | bytearray) -> object:
                 return None
             value, index = _JSON.raw_decode(text, _JSON_SPACE.match(text, index + 1).end())
             if key == "model":
-                return value
-            if key == "type" and value != "message":
-                return None
+                model = value
+            elif key == "type":
+                if value != "message":
+                    return None
+                is_message = True
+            if is_message and model is not None:
+                return model
             index = _JSON_SPACE.match(text, index).end()
             if not text.startswith(",", index):
                 return None
@@ -246,23 +253,45 @@ class _AnthropicResponse(_UpstreamStreamingResponse):
             # A custom transport may supply a response already read into memory.
             if observer is not None:
                 observer.feed(upstream.content)
+                observer.finish()
             yield upstream.content
-        else:
-            async for chunk in upstream.aiter_raw():
-                if observer is not None:
-                    observer.feed(chunk)
+            return
+        last_chunk = None
+        observing_json = observer is not None and not observer.streaming and observer.remaining > 0
+        async for chunk in upstream.aiter_raw():
+            if not chunk:
+                continue
+            if observer is not None:
+                observer.feed(chunk)
+                if observing_json and not observer.remaining:
+                    # The bounded prefix is complete even if the upstream keeps sending bytes.
+                    observer.finish()
+                    observer = None
+                    observing_json = False
+                    if last_chunk is not None:
+                        yield last_chunk
+                        last_chunk = None
+            if observing_json:
+                # A client with Content-Length can finish before our iterator is exhausted.
+                # Hold one JSON chunk so the model is visible before it receives the final bytes.
+                if last_chunk is not None:
+                    yield last_chunk
+                last_chunk = chunk
+            else:
                 yield chunk
         if observer is not None:
             observer.finish()
+        if last_chunk is not None:
+            yield last_chunk
 
 
 async def forward_anthropic(
     *, request: Request, body: bytes, path: str, credential: str, task_id: str, store: str | None = None,
-    requested_model: str | None = None,
+    requested_model: str | None = None, usage_session_id: str | None = None,
 ) -> Response:
     """Send one request to the fixed gateway, returning its status and body even on errors.
 
-    Langfuse groups the turns by the saved Code task or the hosted Factory session named by ``task_id``.
+    Langfuse groups hosted usage by the payer period and standalone usage by the saved Code task.
     """
     if path not in _PATHS:
         return anthropic_error(404, "not_found_error", "Unknown Messages API path")
@@ -272,7 +301,7 @@ async def forward_anthropic(
     ]
     headers.extend([
         (b"authorization", f"Bearer {credential}".encode("ascii")),
-        (b"langfuse-session-id", task_id.encode("ascii")),
+        (b"langfuse-session-id", (usage_session_id or task_id).encode("ascii")),
         (b"accept-encoding", b"identity"),
     ])
     # The caller's credential goes only to the origin that minted it: a desktop

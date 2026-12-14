@@ -1,6 +1,7 @@
 """Price a settled model request, and name the model that answered it in a
 failover, in the transaction that first records it."""
 
+import re
 from collections.abc import Iterable
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
@@ -100,6 +101,38 @@ def requested_entry(*, entries: dict[str, PriceEntry], requested: str) -> PriceE
     return None
 
 
+def _requested_row(entries: dict[str, PriceEntry], request: PricingRequest) -> PriceEntry | None:
+    wire = request.requested_model
+    if wire is None:
+        return None
+    if request.claude_proxy == "served":
+        # Messages maps Claude Code's discovery namespace directly onto catalog aliases.
+        # Real Claude IDs use the published pin when present, then their family head.
+        undecorated = re.sub(r"\[[^\]]*\]\s*$", "", wire).strip()
+        if undecorated.startswith("anthropic-"):
+            wire = undecorated.removeprefix("anthropic-")
+        elif undecorated.lower().startswith("claude"):
+            pinned = requested_entry(entries=entries, requested=undecorated)
+            if pinned is not None:
+                return pinned
+            for family in ("opus", "sonnet", "haiku", "fable"):
+                if family in undecorated.lower():
+                    return entries.get(family)
+        # Once Messages has mapped the model ID, the inference gate removes these
+        # optional spellings before consulting its catalog. Other suffixes stay literal.
+        wire = wire.removeprefix("latest:")
+        base, separator, profile = wire.rpartition(":")
+        if separator and profile in {"lite", "crush"}:
+            wire = base
+    return requested_entry(entries=entries, requested=wire)
+
+
+def _failover(request: PricingRequest, entry: PriceEntry | None) -> str | None:
+    if request.route != "mindshub" or entry is None or request.model in (request.requested_model, entry.model, entry.alias):
+        return None
+    return request.model
+
+
 def failover_model(*, session: Session, request: PricingRequest) -> str | None:
     """The model that answered a MindsHub request in place of the model its
     requested alias names in the current catalog, or None.
@@ -115,14 +148,11 @@ def failover_model(*, session: Session, request: PricingRequest) -> str | None:
         return None
     # A request names an alias, which its own model answers: "sonnet" by
     # claude-sonnet-5-5. Any other model is a failover.
-    entry = requested_entry(entries=current_prices(session=session), requested=requested)
-    if entry is None or served in (entry.model, entry.alias):
-        return None
-    return served
+    return _failover(request, _requested_row(current_prices(session=session), request))
 
 
 def _eligible_entry(
-    *, entries: dict[str, PriceEntry], request: PricingRequest
+    *, entries: dict[str, PriceEntry], request: PricingRequest, requested: PriceEntry | None
 ) -> PriceEntry | None:
     """Match only the requested alias and the fallbacks the inference service may try for it."""
     if request.model is None:
@@ -135,7 +165,6 @@ def _eligible_entry(
             return entries.get(request.model)
         candidates = entries.values()
     else:
-        requested = requested_entry(entries=entries, requested=request.requested_model)
         if requested is None:
             return None
         candidates = (
@@ -156,42 +185,44 @@ def _eligible_entry(
 
 def price_request(*, session: Session, request: PricingRequest) -> RequestPrice:
     """Call on first insert, with the request writer's session and its current prices."""
-    price, _ = price_and_provider(session=session, request=request)
+    price, _, _ = price_at_settlement(session=session, request=request)
     return price
 
 
-def price_and_provider(*, session: Session, request: PricingRequest) -> tuple[RequestPrice, str | None]:
-    """Resolve the served provider and price against the same catalog row at settlement."""
+def price_at_settlement(*, session: Session, request: PricingRequest) -> tuple[RequestPrice, str | None, str | None]:
+    """Resolve the price, provider and failover model from a single catalog snapshot."""
     if request.claude_proxy == "error":
         # No upstream reply or billable tokens. Even a missing catalog must leave the rollup priced.
-        return RequestPrice(usd_list=0, price_source="mindshub_catalog"), None
+        return RequestPrice(usd_list=0, price_source="mindshub_catalog"), None, None
     if request.claude_proxy in ("not_proxied", "served_unknown"):
-        return _unpriced(reason=request.claude_proxy), None
+        return _unpriced(reason=request.claude_proxy), None, None
     if request.route == "claude_own_sign_in" and request.cost_usd is not None:
         micros = request.cost_usd * 1_000_000
         return RequestPrice(
             usd_list=int(micros.to_integral_value(rounding=ROUND_HALF_UP)),
             price_source="vendor_estimate",
-        ), None
+        ), None, None
     if request.speed == "fast" and request.claude_proxy != "served":
-        return _unpriced(reason="fast_tier"), None
+        return _unpriced(reason="fast_tier"), None, failover_model(session=session, request=request)
 
     entries = current_prices(session=session)
-    entry = _eligible_entry(entries=entries, request=request)
+    requested = _requested_row(entries, request)
+    failover = _failover(request, requested)
+    entry = _eligible_entry(entries=entries, request=request, requested=requested)
     provider = entry.provider if entry is not None else None
     if request.speed == "fast":
-        return _unpriced(reason="fast_tier"), provider
+        return _unpriced(reason="fast_tier"), provider, failover
     if entry is None:
-        return _unpriced(reason="no_row"), None
+        return _unpriced(reason="no_row"), None, failover
     # A concealed tier's reported alias identifies the exact price row, even
     # when its hidden backing model shares a name with a differently priced row.
     if entry.alias in CONCEALED_TIERS and entry.alias == request.model:
-        return _catalog_cost(tokens=request.tokens, entry=entry), provider
+        return _catalog_cost(tokens=request.tokens, entry=entry), provider, failover
     # A reply identifies a model by name. Even a matching alias cannot
     # disambiguate two different price schedules published under that name.
     metadata = {"alias", "model", "provider", "accepted_aliases", "fallbacks", "source", "source_url"}
     schedule = entry.model_dump(exclude=metadata)
     for row in entries.values():
         if row.model == entry.model and row.model_dump(exclude=metadata) != schedule:
-            return _unpriced(reason="price_ambiguous"), provider
-    return _catalog_cost(tokens=request.tokens, entry=entry), provider
+            return _unpriced(reason="price_ambiguous"), provider, failover
+    return _catalog_cost(tokens=request.tokens, entry=entry), provider, failover

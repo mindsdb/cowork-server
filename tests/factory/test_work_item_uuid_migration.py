@@ -26,7 +26,6 @@ from cowork.factory.work_item_contracts import WorkItem, WorkKind, canonical_wor
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 PARENT = "b4e7d2a91c06"
-REVISION = "38b1a02451e9"
 AT = datetime(2026, 12, 1, tzinfo=UTC)
 PROJECT = "project"
 #: The ID a line is built with before the store has one, which ``seeded`` then swaps for the stored form.

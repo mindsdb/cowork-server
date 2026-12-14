@@ -389,9 +389,8 @@ async def test_only_a_hosted_messages_call_leaves_a_durable_served_model_receipt
         ]:
             assert not claude_proxy_usage.record_proxy_reach(
                 db_uri=db_uri, session_id=session_id, identity=identity, origin=origin,
-                key_digest=claude_proxy_usage.saved_key_digest(key), launch_seq=launch_seq,
+                key_digest=hashlib.sha256(key.encode()).hexdigest(), launch_seq=launch_seq,
             )
-        assert claude_proxy_usage.saved_key_digest("rotating-turn-key") is None
 
         # Only a new registered launch can move this session to its replacement saved key.
         new_seq = _launch(db_uri, session=session_id)
@@ -407,6 +406,8 @@ async def test_only_a_hosted_messages_call_leaves_a_durable_served_model_receipt
         assert (await main.post(f"{route}/v1/messages", headers={"Authorization": f"Bearer {new_token}"})).status_code == 200
         with read_transaction(db_uri=db_uri) as session:
             current = session.get(FactoryMindshubRead, session_id)
+            assert current.claude_usage_id != session_id
+            assert client.send.await_args.args[0].headers["langfuse-session-id"] == current.claude_usage_id
             assert current.claude_proxy_launch_seq == new_seq
             assert current.claude_proxy_key_digest == hashlib.sha256(b"mdb_replacement").hexdigest()
             assert current.mark_seq > mark.mark_seq
@@ -414,6 +415,32 @@ async def test_only_a_hosted_messages_call_leaves_a_durable_served_model_receipt
             db_uri=db_uri, session_id=session_id, identity=("owner", "team"), origin=mark.claude_proxy_origin,
             key_digest=mark.claude_proxy_key_digest, launch_seq=launch_seq,
         )
+
+
+@pytest.mark.parametrize("change", ["saved-key", "identity"])
+async def test_payer_changing_during_model_lookup_never_forwards_with_the_preceding_gateway_id(db_uri, monkeypatch, change):
+    route = "/api/v1/coding/anthropic"
+    session_id = str(uuid4())
+    _launch(db_uri, session=session_id)
+    upstream = AsyncMock(return_value=JSONResponse({"ok": True}))
+    monkeypatch.setattr(coding_anthropic, "forward_anthropic", upstream)
+    access = anthropic_access.desktop_access
+    def change_payer(body, encoding):
+        if change == "saved-key":
+            monkeypatch.setattr(runtime_credential, "_minds_credential", "mdb_different")
+        else:
+            monkeypatch.setattr(access, "identity", ("other", "team"))
+        return "requested"
+    monkeypatch.setattr(coding_anthropic, "request_model", change_payer)
+    async with _client(create_app()) as main:
+        minted = await main.post(f"{route}/tokens", headers=MAIN, json={"sessionId": session_id, "taskId": session_id})
+        token = minted.json()["token"]
+        registration = f"/api/v1/factory/sessions/{session_id}/tokens"
+        assert (await main.put(registration, headers=MAIN,
+                               json={**_hashes(session_id), "inference": _hash(token)})).status_code == 204
+        response = await main.post(f"{route}/v1/messages", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 401
+        upstream.assert_not_awaited()
 
 
 async def test_inference_registration_needs_proof_and_a_billing_key(db_uri, monkeypatch):

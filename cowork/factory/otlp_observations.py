@@ -12,6 +12,7 @@ from typing import Literal, get_args
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from cowork.common.claude_identifiers import identifier as _label, model_identifier
 from cowork.factory.measurement_contracts import SQLITE_MAX, ProxyMiss
 from cowork.factory.claude_tool_buckets import CLAUDE_BUILTIN_TOOLS
 from cowork.factory.contract import CODEX_CONVERSATION_ID_PATTERN
@@ -65,7 +66,6 @@ _FACTORY_PLUGIN = f"{FACTORY_PLUGIN_NAME}@inline"
 _BUILTIN_AGENTS = frozenset({
     "Explore", "Plan", "general-purpose", "claude", "statusline-setup", "claude-code-guide", "web-fetch",
 })
-_LABEL = re.compile(r"[\w.:/@+~\[\]-]{1,512}", re.ASCII)
 _VERSION = re.compile(r"(\d{1,5})\.(\d{1,5})\.(\d{1,5})(?:[-+].*)?", re.ASCII)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_USD = Decimal(SQLITE_MAX) / 1_000_000
@@ -100,10 +100,6 @@ def _count(value: object, *, maximum: int = SQLITE_MAX) -> int | None:
     if isinstance(value, str) and len(value) <= 20 and value.isascii() and value.isdecimal():
         value = int(value)
     return value if type(value) is int and 0 <= value <= maximum else None
-
-
-def _label(value: object) -> str | None:
-    return value if isinstance(value, str) and _LABEL.fullmatch(value) else None
 
 
 def _at(record: dict, values: dict) -> datetime | None:
@@ -155,8 +151,8 @@ def _money(value: object) -> str | None:
 
 
 def _request(kind: ObservationKind, values: dict, *, legacy: bool) -> dict[str, Attribute] | None:
-    model = _label(values.get("model"))
-    if not model or not model[0].isalnum():
+    model = model_identifier(values.get("model"))
+    if model is None:
         return None
     attrs: dict[str, Attribute] = {
         key: label for key in _REQUEST_LABELS if (label := _label(values.get(key))) is not None

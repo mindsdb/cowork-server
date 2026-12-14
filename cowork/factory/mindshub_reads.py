@@ -37,27 +37,33 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import NamedTuple
+from uuid import uuid4
+
+import sqlalchemy as sa
 
 from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.coding.anthropic_access import desktop_access
 from cowork.common.settings.app_settings import caller_inference_origin
-from cowork.factory.claude_proxy_usage import saved_key_digest
+from cowork.factory.claude_proxy_usage import payer_periods
 from cowork.factory.events import LaunchPick, LaunchMode
 from cowork.factory.mindshub_usage import (
     InferenceCredential,
     MindshubTotal,
     MindshubUsageUnavailable,
     StoreOutcome,
+    clear_incomplete_mindshub_total,
     engine_inference_credential,
     engine_langfuse_ids,
     mindshub_total_missing,
+    keep_previous_total,
     read_mindshub_total,
     store_mindshub_total,
 )
-from cowork.factory.models import FactoryMindshubRead, FactorySessionRecordRow
+from cowork.factory.models import FactoryClaudeUsagePeriod, FactoryMindshubRead, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -89,6 +95,8 @@ class UsageTarget(NamedTuple):
 
     ids: list[str]
     credential: InferenceCredential | None
+    period_id: str | None = None
+    saved_key_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,18 +125,28 @@ def _engine_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget |
     return UsageTarget(engine_langfuse_ids(session=session, session_id=mark.session_id), credential)
 
 
-def _claude_target(_session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
+def _claude_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
     if mark.claude_proxy_account is None:
         return UsageTarget([], None)
     generation = desktop_access.generation
+    identity = desktop_access.identity
+    credential = desktop_access.billing_credential()
+    if identity is None or credential is None or desktop_access.generation != generation:
+        return None
     origin = caller_inference_origin().rstrip("/")
-    if (mark.claude_proxy_origin != origin
-            or desktop_access.identity != (mark.claude_proxy_account, mark.claude_proxy_org)):
-        return None
-    key = desktop_access.credential()
-    if not key or desktop_access.generation != generation or saved_key_digest(key) != mark.claude_proxy_key_digest:
-        return None
-    return UsageTarget([mark.session_id], InferenceCredential(minds_url=origin, api_key=key))
+    period = session.exec(payer_periods(
+        session_id=mark.session_id, identity=identity, origin=origin, key_digest=credential.saved_key_digest,
+        credential_fingerprint=credential.fingerprint,
+    ).where(FactoryClaudeUsagePeriod.needs_read,
+            col(FactoryClaudeUsagePeriod.exhausted_seq).is_distinct_from(mark.mark_seq),
+    )).first()
+    if period is None:
+        pending = session.exec(select(FactoryClaudeUsagePeriod.gateway_id).where(
+            FactoryClaudeUsagePeriod.session_id == mark.session_id, FactoryClaudeUsagePeriod.needs_read,
+        )).first()
+        return None if pending else UsageTarget([], None)
+    return UsageTarget([period.gateway_id], InferenceCredential(minds_url=origin, api_key=credential.value),
+                       period.gateway_id, credential.saved_key_digest)
 
 
 #: Each MindsHub-served harness, by ``FactorySessionRecordRow.agent``. Codex
@@ -155,6 +173,10 @@ def _mark(*, session: Session, session_id: str, now: datetime) -> None:
     if mark is None:
         mark = FactoryMindshubRead(session_id=session_id)
         session.add(mark)
+    if mark.claude_usage_id:
+        period = session.get(FactoryClaudeUsagePeriod, mark.claude_usage_id)
+        if period is not None:
+            period.needs_read = True
     mark.due_at = now + READ_DELAY
     mark.mark_seq += 1
     mark.attempts = 0
@@ -195,7 +217,9 @@ def number_past_deleted_mark(*, session: Session, session_id: str, deleted_mark_
     such a read from storing. The row holds no read due, so the agent's next
     trigger, or the next start's sweep, marks it.
     """
-    session.add(FactoryMindshubRead(session_id=session_id, mark_seq=deleted_mark_seq + 1))
+    record = session.get(FactorySessionRecordRow, session_id)
+    usage_id = str(uuid4()) if record is not None and record.agent == "claude_code" else None
+    session.add(FactoryMindshubRead(session_id=session_id, mark_seq=deleted_mark_seq + 1, claude_usage_id=usage_id))
 
 
 def _unread(*, record: FactorySessionRecordRow, mark: FactoryMindshubRead | None) -> bool:
@@ -310,6 +334,45 @@ def _settle(*, mark: FactoryMindshubRead, due: _DueRead, total: MindshubTotal | 
         mark.read_activity_at = None
 
 
+def _store_period(period: FactoryClaudeUsagePeriod, total: MindshubTotal) -> StoreOutcome:
+    if keep_previous_total(period.usd_micros, period.unpriced_requests, total):
+        return "kept"
+    period.covered = True
+    period.usd_micros = total.usd_micros
+    period.unpriced_requests = total.unpriced_requests
+    period.truncated = total.truncated
+    return "stored"
+
+
+def _finish_period_read(session: Session, mark: FactoryMindshubRead, *, now: datetime, publish: bool) -> None:
+    periods = session.exec(select(FactoryClaudeUsagePeriod).where(
+        FactoryClaudeUsagePeriod.session_id == mark.session_id,
+    )).all()
+    # A waiting payer stays pending even when another payer supplied a complete estimate.
+    # No partial sum is presented as a whole-run number.
+    if publish:
+        if any(not p.covered for p in periods):
+            clear_incomplete_mindshub_total(session=session, session_id=mark.session_id)
+        else:
+            amounts = [p.usd_micros for p in periods if p.usd_micros is not None]
+            try:
+                total = MindshubTotal(usd_micros=sum(amounts) if amounts else None,
+                                      unpriced_requests=sum(p.unpriced_requests or 0 for p in periods),
+                                      truncated=any(p.truncated for p in periods))
+            except ValidationError:
+                # Each subtotal fits SQLite on its own. Their sum may not.
+                logger.warning("factory_mindshub_aggregate_too_large", extra={"session_id": mark.session_id})
+                clear_incomplete_mindshub_total(session=session, session_id=mark.session_id)
+                mark.read_activity_at = None
+            else:
+                store_mindshub_total(session=session, session_id=mark.session_id, total=total, from_payer_subtotals=True)
+    if mark.due_at is None and any(p.needs_read for p in periods):
+        mark.read_activity_at = None
+        if any(p.needs_read and p.exhausted_seq != mark.mark_seq for p in periods):
+            mark.due_at = now
+            mark.attempts = 0
+
+
 def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
     """Read the earliest due session's MindsHub total and store it.
 
@@ -325,6 +388,7 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
     no mark with the read's number (``number_past_deleted_mark``).
     """
     at = now or datetime.now(UTC)
+    next_wait = None
     with read_transaction(db_uri=db_uri) as session:
         queue = session.exec(
             select(FactoryMindshubRead, FactorySessionRecordRow)
@@ -333,10 +397,11 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
             .order_by(col(FactoryMindshubRead.due_at))
             .execution_options(yield_per=16)
         )
-        waiting_for_key = False
+        blocked: list[tuple[str, int]] = []
         for mark, record in queue:
             if mark.due_at > at:
-                return NextRead(min((mark.due_at - at).total_seconds(), IDLE_WAIT_S))
+                next_wait = NextRead(min((mark.due_at - at).total_seconds(), IDLE_WAIT_S))
+                break
             source = _source(record=record)
             lookup_failed = False
             try:
@@ -347,7 +412,7 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
                 target = UsageTarget([], None)
             if target is None:
                 # Waiting for this payer must not hold up the other sessions in the queue.
-                waiting_for_key = True
+                blocked.append((mark.session_id, mark.mark_seq))
                 continue
             credential = target.credential
             due = _DueRead(
@@ -356,7 +421,17 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
             )
             break
         else:
-            return NextRead(IDLE_WAIT_S, wake_on_commit=not waiting_for_key)
+            return NextRead(IDLE_WAIT_S, wake_on_commit=not blocked)
+    if blocked:
+        # Move the blocked prefix once, so each ready session does not traverse it again.
+        with write_transaction(db_uri=db_uri) as session:
+            key = sa.tuple_(FactoryMindshubRead.session_id, FactoryMindshubRead.mark_seq)
+            for group in batched(blocked, 250):
+                session.execute(sa.update(FactoryMindshubRead).where(
+                    key.in_(group), col(FactoryMindshubRead.due_at) <= at,
+                ).values(due_at=at + timedelta(seconds=IDLE_WAIT_S)).execution_options(synchronize_session=False))
+    if next_wait is not None:
+        return next_wait
     total, failed = _read(due=due, credential=credential)
     failed = failed or lookup_failed
     retry_from = now or datetime.now(UTC)
@@ -367,13 +442,23 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
             # A newer mark landed during the read, and its own read follows, or
             # a records delete took the mark with the figures the read summed.
             return NextRead(0.0)
+        period = session.get(FactoryClaudeUsagePeriod, target.period_id) if target.period_id else None
+        if period is not None and period.legacy_digest:
+            period.legacy_digest = False
+            period.key_digest = target.saved_key_digest
+            if mark.claude_usage_id == period.gateway_id:
+                mark.claude_proxy_key_digest = target.saved_key_digest
         if total is not None:
-            outcome = store_mindshub_total(session=session, session_id=due.session_id, total=total)
-        uncovered = (
-            not failed and total is None and bool(due.ids)
-            and mindshub_total_missing(session=session, session_id=due.session_id)
+            outcome = (_store_period(period, total) if period is not None else
+                       store_mindshub_total(session=session, session_id=due.session_id, total=total))
+        uncovered = not failed and total is None and bool(due.ids) and (
+            period is not None or mindshub_total_missing(session=session, session_id=due.session_id)
         )
         _settle(mark=mark, due=due, total=total, outcome=outcome, failed=failed, uncovered=uncovered, now=retry_from)
+        if period is not None:
+            period.needs_read = mark.due_at is not None or mark.read_activity_at is None
+            period.exhausted_seq = mark.mark_seq if period.needs_read and mark.due_at is None else None
+            _finish_period_read(session, mark, now=retry_from, publish=total is not None and outcome != "kept")
     return NextRead(0.0)
 
 

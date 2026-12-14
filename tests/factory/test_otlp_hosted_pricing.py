@@ -6,13 +6,15 @@ from pathlib import Path
 
 import httpx
 import pytest
+from sqlmodel import delete
 
 from cowork.coding import anthropic_proxy
-from cowork.factory import otlp_store
+from cowork.factory import otlp_store, prices
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.claude_proxy_usage import record_proxy_reach
 from cowork.factory.otlp_observations import decode_logs
-from cowork.factory.write_path import dispose_engines
+from cowork.factory.models import FactoryPriceCatalog
+from cowork.factory.write_path import dispose_engines, write_transaction
 from tests.factory.test_engine_mindshub_total import priced_store
 from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import boundary, launch, request
@@ -121,6 +123,9 @@ def test_missing_reply_stays_unpriced_even_with_a_matching_client_id(priced_stor
 def test_recorded_hosted_error_reports_zero_without_catalog_or_reply(priced_store, hosted_tabs):
     store = priced_store
     cap = hosted_tabs("error", proxied=False)
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.exec(delete(FactoryPriceCatalog))
+        assert prices.current_prices(session=session) == {}
     fixture = json.loads(Path(__file__).with_name("claude_api_error.json").read_bytes())
     [error] = decode_logs(payload=fixture)
     error = error.model_copy(update={"at": when(3), "prompt_id": "prompt", "attributes": {
@@ -164,3 +169,75 @@ def test_recorded_failover_prices_the_native_call_at_the_served_opus_rate(priced
         "session", "mindshub_catalog", expected_micros, None,
     )]
     assert store.rows(sql="SELECT served_model FROM factory_request_records") == [("claude-opus-5-5",)]
+
+
+@pytest.mark.parametrize(("wire", "served", "provider", "micros", "failover"), [
+    ("claude-sonnet-5-5[1m]", "claude-sonnet-5-5", "anthropic", 20, None),
+    ("claude-fable-5-2[1m]", "claude-fable-5-2", "anthropic", 80, None),
+    ("claude-sonnet-4-6-20250929", "claude-sonnet-5-5", "anthropic", 20, None),
+    ("anthropic-gpt[1m]", "gpt-6-astra", "openai", 100, None),
+    ("anthropic-gpt:lite[1m]", "gpt-6-astra", "openai", 100, None),
+    ("latest:sonnet:crush", "claude-sonnet-5-5", "anthropic", 20, None),
+    ("gpt:unknown", "gpt-6-astra", None, None, None),
+    ("claude-sonnet-5-5[1m]", "gpt-6-astra", "openai", 100, "gpt-6-astra"),
+    ("claude-sonnet-5-5[1m]", "claude-haiku-5-5", None, None, "claude-haiku-5-5"),
+    (None, "claude-sonnet-5-5", "anthropic", 20, None),
+])
+def test_wire_spelling_and_served_model_share_one_catalog_snapshot(
+    priced_store, hosted_tabs, monkeypatch, wire, served, provider, micros, failover,
+):
+    store = priced_store
+    cap = hosted_tabs("tab")
+    load = prices.current_prices
+    reads = []
+
+    def catalog(**kwargs):
+        reads.append(True)
+        return load(**kwargs)
+
+    monkeypatch.setattr(prices, "current_prices", catalog)
+    boundary(store, cap, 1, 1, open_turn=True, prompt="prompt")
+    anthropic_proxy._remember("tab", "call", served, store=store.db_uri, requested_model=wire)
+    otlp_store.ingest_logs(capability=cap, observations=[
+        request("call", 3, "prompt", model="telemetry-model", input_tokens=10),
+    ])
+    finish(store=store, cap=cap)
+    assert store.rows(sql="SELECT requested_model, model, provider, usd_list, served_model FROM factory_request_records") == [
+        (wire, served, provider, micros, failover),
+    ]
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("batch_size", [1, 16])
+def test_a_relaunch_between_admission_and_drain_records_only_matches_from_the_old_turn(
+    priced_store, hosted_tabs, monkeypatch, batch_size,
+):
+    store = priced_store
+    cap = hosted_tabs("tab")
+    boundary(store, cap, 1, 1, open_turn=True, prompt="old")
+    boundary(store, cap, 10, 1, open_turn=False, prompt="old")
+    monkeypatch.setattr(otlp_store, "BATCH_SIZE", batch_size)
+    drain = otlp_store._drain_export_batch
+    relaunched = False
+
+    def relaunch_then_drain(*args):
+        nonlocal relaunched
+        if not relaunched:
+            relaunched = True
+            new = launch(store, cap.scope.project_id, 20, session_id="tab", launch_mode="mindshub")
+            if batch_size == 1:
+                assert store.rows(sql="SELECT count(*) FROM factory_pending_claude_observations") == [(2,)]
+            boundary(store, new, 21, 2, open_turn=True, prompt="new")
+            boundary(store, new, 22, 2, open_turn=False, prompt="new")
+        drain(*args)
+
+    monkeypatch.setattr(otlp_store, "_drain_export_batch", relaunch_then_drain)
+    otlp_store.ingest_logs(capability=cap, observations=[
+        request("matched", 4, "old"), request("also-matched", 5, "old"), request("unmatched", 6, "new")
+    ])
+    flush_due_requests(db_uri=store.db_uri, now=when(60))
+    assert relaunched
+    assert store.rows(sql="SELECT request_id, turn_index FROM factory_request_records ORDER BY request_id") == [
+        ("also-matched", 1), ("matched", 1),
+    ]
+    assert store.rows(sql="SELECT count(*) FROM factory_pending_claude_observations") == [(0,)]

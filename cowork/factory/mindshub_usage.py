@@ -191,7 +191,23 @@ def mindshub_total_missing(*, session: Session, session_id: str) -> bool:
     return stored is not None and stored.mindshub_unpriced_requests is None
 
 
-def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTotal) -> StoreOutcome:
+def clear_incomplete_mindshub_total(*, session: Session, session_id: str) -> None:
+    updated = session.execute(sa.update(tables.runs).where(
+        tables.runs.c.session_id == session_id, tables.runs.c.mindshub_unpriced_requests.is_not(None),
+    ).values(usd_mindshub_total=None, mindshub_unpriced_requests=None, mindshub_truncated=False))
+    if updated.rowcount:
+        save_cost_line(session=session, work_item_id=measurement_work_item_id(session=session, session_id=session_id))
+
+
+def keep_previous_total(usd_micros: int | None, unpriced_requests: int | None, total: MindshubTotal) -> bool:
+    return usd_micros is not None and (
+        total.usd_micros is None or (total.usd_micros < usd_micros
+                                     and (total.unpriced_requests > (unpriced_requests or 0) or total.truncated))
+    )
+
+
+def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTotal,
+                         from_payer_subtotals: bool = False) -> StoreOutcome:
     """Overwrite the run rollup's MindsHub figures with a newer read.
 
     A read never lowers a priced total while it counts more unpriced requests
@@ -200,7 +216,8 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
     requests while it can't price yet or while its price lookup fails, and a
     truncated answer sums only part of the session, so the stored figure is
     the better one. ``cowork.factory.mindshub_reads._settle`` reads a kept
-    answer again.
+    answer again. For an aggregate of separately metered payers, each subtotal
+    already applied this check against its own former figures.
     """
     stored = _stored_figures(session=session, session_id=session_id)
     if stored is None:
@@ -209,10 +226,8 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
         total.usd_micros, total.unpriced_requests, total.truncated,
     ):
         return "unchanged"
-    if stored.usd_mindshub_total is not None and (
-        total.usd_micros is None
-        or (total.usd_micros < stored.usd_mindshub_total
-            and (total.unpriced_requests > (stored.mindshub_unpriced_requests or 0) or total.truncated))
+    if not from_payer_subtotals and keep_previous_total(
+        stored.usd_mindshub_total, stored.mindshub_unpriced_requests, total,
     ):
         return "kept"
     session.execute(
