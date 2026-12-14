@@ -92,6 +92,7 @@ from cowork.factory.tray import (
 from cowork.factory.tray_contracts import TrayAttentionReason
 from cowork.factory.tray_joins import (
     QUEUED_CHECK,
+    SUBMIT_CHECK,
     attend,
     end_outcome,
     mailed_user,
@@ -345,6 +346,9 @@ def write_send_record(
                 _acknowledge_written_mail(session=session, record=record)
             else:
                 _type(record=record, at=min(write.entered_at.astimezone(UTC), now))
+                if record.writer_state == "working" and _writer_works(session=session, record=record, at=now):
+                    # Typed at the next step of a running turn: its check starts at that turn's end.
+                    record.check_due_at = None
             if write.send_now:
                 redirect_at = record.written_at
         else:
@@ -490,6 +494,12 @@ def _type(*, record: FactorySendRecordRow, at: datetime) -> None:
     submit_check(send=record, since=at)
 
 
+def _writer_works(*, session: Session, record: FactorySendRecordRow, at: datetime) -> bool:
+    """Whether a turn of the record's writer, in its newest launch, ran at ``at``."""
+    launch = launch_of(session=session, session_id=record.session_id, seq=UNSTORED_SEQ)
+    return launch is not None and LaunchTurns(session=session, launch=launch).runs_at(place=Place(at=at, seq=UNSTORED_SEQ))
+
+
 def _read(*, record: FactorySendRecordRow, at: datetime) -> None:
     """Move the record to ``read`` at ``at``, the prompt that carried its
     text, whose turn the record keeps as its reading turn."""
@@ -610,7 +620,9 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     of that end the comparison keeps to the last (``submitted_positions``).
     Each record marks one turn at most. The candidates are the unmarked
     records of the session's newest launch placed at or before ``at`` and
-    no more than ``TRAY_SENDING_TIMEOUT`` before it, and the
+    no more than ``TRAY_SENDING_TIMEOUT`` before it, where a record typed at
+    the next step of a running turn counts from that turn's end, when its
+    submit check starts, and counts while the turn runs; and the
     ``needs_attention`` records no prompt carried by their submit check
     (``typed_not_sent``), however long before: the user may submit the text
     that waits in the input late. The longest text that matches marks the
@@ -637,7 +649,12 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
         record.session_id == started.session_id, record.owner_user_id == started.user_id,
         record.project_id == started.project_id, record.launch_seq == launch.seq, col(record.typed_at).is_(None),
         or_(
-            and_(record.state == "written", col(record.written_at) <= at, col(record.written_at) >= earliest),
+            and_(record.state == "written", col(record.written_at) <= at, or_(
+                col(record.written_at) >= earliest,
+                and_(record.box != "mail_delivery", or_(
+                    col(record.check_due_at).is_(None), col(record.check_due_at) >= earliest + SUBMIT_CHECK,
+                )),
+            )),
             and_(record.state == "needs_attention", record.reason == "typed_not_sent", col(record.written_at) <= at),
             and_(
                 record.state == "queued", col(record.writer_state).is_not(None),
@@ -700,7 +717,8 @@ def _writer_records(
 def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
     """At the writer's turn end ``end``, stored as ``row``: move the queue
     check of each ``queued`` record that has one on to count from the end
-    when that is later than its queuing, and settle each ``read`` record
+    when that is later than its queuing, start the submit check of each
+    ``written`` record typed at the next step of the ended turn, and settle each ``read`` record
     whose reading turn the end ended in the writer's newest launch, with the
     tray's outcome of that end (``tray_joins.end_outcome``). A Stop answers a
     Chat record when it ends the reading turn as its own with a reply, and
@@ -724,6 +742,14 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
         assert queued.check_due_at is not None
         queued.check_due_at = max(queued.check_due_at, row.at + QUEUED_CHECK)
         session.add(queued)
+    # A record typed at the next step of the turn this end ended, that no
+    # prompt carried yet, gets its submit check from the end.
+    for typed in writer_records(matching=and_(
+        record.state == "written", record.box != "mail_delivery", col(record.check_due_at).is_(None),
+        col(record.written_at) <= row.at,
+    )):
+        submit_check(send=typed, since=row.at)
+        session.add(typed)
     outcome = end_outcome(end=end)
     if outcome is None:
         return

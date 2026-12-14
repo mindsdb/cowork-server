@@ -162,6 +162,37 @@ def test_a_written_record_no_prompt_carries_needs_attention_30_seconds_after_cow
     assert settle_due_sends(db_uri=factory_home.db_uri, now=entered + 2 * SUBMIT) == 0
 
 
+def test_a_record_typed_at_the_next_step_of_a_running_turn_gets_its_check_at_that_turns_end(
+    *, factory_home, library_api, writer,
+):
+    hook(capability=writer, kind="UserPromptSubmit", prompt="Keep going.", prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    queued = _put(client=library_api, body=_queued(), headers=MAIN)
+    assert queued.json()["delivered"] == "to_type", queued.text
+    entered = datetime.now(UTC)
+    assert _put(client=library_api, body=_written(entered_at=entered)).json()["record"]["state"] == "written"
+    # The running turn holds the typed text at its next step: no check yet.
+    assert _stored(factory_home=factory_home).check_due_at is None
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=entered + 10 * SUBMIT) == 0
+    hook(capability=writer, kind="Stop", last_assistant_message="Done with that.", prompt_id="p-1")
+    ended = _stored(factory_home=factory_home).check_due_at
+    assert ended is not None and ended >= entered + SUBMIT
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=ended - timedelta(seconds=1)) == 0
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=ended) == 1
+    assert _state(factory_home=factory_home) == ("needs_attention", "typed_not_sent")
+
+
+def test_a_record_typed_under_a_long_turn_is_read_by_the_prompt_after_that_turn(*, factory_home, library_api, writer):
+    hook(capability=writer, kind="UserPromptSubmit", prompt="Keep going.", prompt_id="p-1")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    assert _put(client=library_api, body=_queued()).json()["delivered"] == "to_type"
+    entered = datetime.now(UTC) - timedelta(minutes=4)
+    assert _put(client=library_api, body=_written(entered_at=entered)).json()["record"]["state"] == "written"
+    hook(capability=writer, kind="Stop", last_assistant_message="Done with that.", prompt_id="p-1")
+    hook(capability=writer, kind="UserPromptSubmit", prompt=TEXT, prompt_id="p-2")
+    assert _state(factory_home=factory_home) == ("read", None)
+
+
 def test_the_prompt_that_carries_the_text_reads_the_record_and_ends_its_check(*, factory_home, library_api, writer):
     entered = _typed(library_api=library_api)
     prompted = datetime.now(UTC)

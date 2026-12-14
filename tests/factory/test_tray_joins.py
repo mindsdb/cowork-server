@@ -280,6 +280,31 @@ def test_a_save_in_the_reading_turn_answers_the_send_with_its_version(*, factory
     )
 
 
+def test_a_save_of_the_writers_own_findings_page_answers_its_send_on_another_page(
+    *, factory_home, library_api, writer,
+):
+    findings_id, capability = writer
+    plan = library.write_page(
+        db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=PROJECT, session_id=WRITER, flow_agent="build",
+        harness="claude_code", work_item_id="wi_12", kind="plan", title="Clock plan", markdown=FIRST, base_version=None,
+    )
+    answer = _typed_send(factory_home=factory_home, library_api=library_api, page_id=plan.page_id)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1")
+    # A save of its findings page without the send's thread address answers nothing.
+    write(db_uri=factory_home.db_uri, markdown="# Clock test\n\nThe clock drifts.\n", base_version=1)
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "read"
+    thread = f"library:{plan.page_id}#{answer['send_id']}"
+    replies = f"# Clock test\n\n## Replies to your notes\n\n**Passage 1** · [the send's thread]({thread})\n\nBuild: Yes.\n"
+    write(db_uri=factory_home.db_uri, markdown=replies, base_version=2)
+    stored = _send(factory_home=factory_home, send_id=answer["send_id"])
+    # The answer is on the findings page, so it names no version of the plan.
+    assert (stored.state, stored.answered_version) == ("answered", None)
+    assert tray_events(db_uri=factory_home.db_uri)[-1] == (answer["send_id"], "answered", None, "sidecar")
+    hook(capability=capability, kind="Stop", last_assistant_message="", prompt_id="p-1")
+    assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "answered"
+    assert library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=findings_id).version == 3
+
+
 def _page_file(*, factory_home, page_id: str) -> Path:
     """The page's file, where the writer's Edit tool writes it."""
     page = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)

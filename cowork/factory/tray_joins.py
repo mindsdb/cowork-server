@@ -1338,19 +1338,47 @@ def _answer_with_version(*, session: Session, send: LibraryTraySendRow, version:
     append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
 
 
-def answer_sends_with_version(*, session: Session, page: LibraryPageRow, session_id: str, version: int) -> None:
+def answer_sends_with_version(
+    *, session: Session, page: LibraryPageRow, session_id: str, version: int, markdown: str,
+) -> None:
     """Mark each read send on ``page`` answered when its recipient saved
     ``version`` while the reading turn is open in the recipient's newest
     launch, by its own hooks' turn starts and ends (``tray_turns``).
     Versions record no turn, so the save's turn is the recipient's open
-    turn."""
+    turn. A save of the recipient's own findings page in ``markdown`` also
+    answers each of its read sends on another page whose thread address
+    (``library:<page_id>#<send_id>``) the save holds, since the message asks
+    for the replies there under that address; that answer names no version,
+    which is always one of the send's own page."""
     with _join(session=session, join="version"):
         sends = _page_sends(session=session, page=page, matching=LibraryTraySendRow.session_id == session_id)
-        turns = _writer_turns(session=session, session_id=session_id) if sends else None
-        for send in sends:
+        elsewhere = [
+            send for send in _writer_read_sends(session=session, page=page, session_id=session_id)
+            if f"library:{send.page_id}#{send.send_id}" in markdown
+        ] if page.kind == "findings" and page.writer_session_id == session_id else []
+        turns = _writer_turns(session=session, session_id=session_id) if sends or elsewhere else None
+        for send in [*sends, *elsewhere]:
             assert send.reading_turn_index is not None
-            if turns is not None and turns.is_open(turn_index=send.reading_turn_index):
+            if turns is None or not turns.is_open(turn_index=send.reading_turn_index):
+                continue
+            if send.page_id == page.page_id:
                 _answer_with_version(session=session, send=send, version=version)
+            elif send.state != "answered":
+                send.state = "answered"
+                send.updated_at = datetime.now(UTC)
+                send.answered_at = send.answered_at or send.updated_at
+                session.add(send)
+                append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+
+
+def _writer_read_sends(*, session: Session, page: LibraryPageRow, session_id: str) -> Sequence[LibraryTraySendRow]:
+    """The read sends to ``session_id`` on pages other than ``page``, in
+    ``page``'s owner and project, oldest first."""
+    return session.exec(select(LibraryTraySendRow).where(
+        LibraryTraySendRow.session_id == session_id, LibraryTraySendRow.page_id != page.page_id,
+        LibraryTraySendRow.owner_user_id == page.owner_user_id, LibraryTraySendRow.project_id == page.project_id,
+        col(LibraryTraySendRow.state).in_(READ_STATES), col(LibraryTraySendRow.reading_turn_index).is_not(None),
+    ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
 
 
 def _names_file(*, path: str, file: Path) -> bool:
