@@ -102,6 +102,7 @@ from cowork.services.connectors.sharepoint import (
     SharePointErrorKind,
 )
 from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
+from cowork.services.upload_types import UnsupportedFileType, check_text, checked_upload
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
 from cowork.services.shared_resources import (
@@ -1902,6 +1903,21 @@ def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, 
     _record_folder_time(scoped, project=project, folder=folder)
 
 
+def _check_written_type(path: _ValidatedProjectPath, content: str) -> None:
+    """415 for a text write the upload allowlist refuses (an .svg name, a NUL).
+    Artifact folders are exempt: they hold agent-made pages and assets, SVG
+    included, which this route may rewrite."""
+    parts = path.parts
+    if parts[0] == CONVERSATIONS_DIRNAME:
+        parts = parts[2:]
+    if parts[:2] == _ARTIFACTS_SUBPATH:
+        return
+    try:
+        check_text(path.parts[-1], content.encode("utf-8", "surrogatepass"))
+    except UnsupportedFileType as exc:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
+
+
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
@@ -1916,6 +1932,7 @@ async def write_project_file(
     principal: Principal | None = Depends(get_principal),
 ):
     from cowork.services.content_safety import check_content
+    _check_written_type(path, req.content or "")
     await check_content(req.content, purpose='input', scope=scope)
     return await run_efs_unit(
         partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
@@ -2158,9 +2175,13 @@ def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[Up
                 continue
             try:
                 written = _write_bytes_at_project_root(
-                    root=directory, path=_ValidatedProjectPath((safe_name,)), source=upload.file
+                    root=directory,
+                    path=_ValidatedProjectPath((safe_name,)),
+                    source=checked_upload(upload.file, safe_name),
                 )
                 results.append(ProjectUploadResult(name=safe_name, ok=True, size=written.st_size))
+            except UnsupportedFileType as exc:
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error=exc.detail))
             except Exception as exc:
                 logger.error("Failed to write file %s: %s", safe_name, exc)
                 results.append(ProjectUploadResult(name=safe_name, ok=False, error="File write failed"))
