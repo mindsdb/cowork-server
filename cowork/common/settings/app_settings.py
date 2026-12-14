@@ -649,17 +649,27 @@ class ConnectorSettings(Settings):
     )
 
 
+def _desktop_connector_secrets() -> dict[str, str]:
+    from cowork.app_secret import held_handoff
+
+    handoff = held_handoff()
+    if handoff is None:
+        return {}
+    return {name: value.get_secret_value() for name, value in handoff.connector_secrets.items()}
+
+
 class OAuthSettings(Settings):
     @classmethod
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
-        # Explicit values, process env (live, then as captured at launch), and
+        # Explicit values, the private desktop handoff, process env (live, then captured), and
         # the isolated COWORK_HOME dotenv all win. The fixed developer file is
         # a narrow fallback and returns only the validation aliases for the
         # two coding connectors.
         return (
             init_settings,
+            _desktop_connector_secrets,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
             dotenv_settings,

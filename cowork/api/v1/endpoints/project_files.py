@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
+from anton.core.artifacts import staging_contract as sc
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -86,6 +87,8 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
+from cowork.services.artifact_ownership import project_root_source
+from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
@@ -102,6 +105,7 @@ from cowork.services.connectors.sharepoint import (
     SharePointErrorKind,
 )
 from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
+from cowork.services.upload_types import UnsupportedFileType, check_text, checked_upload
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
 from cowork.services.shared_resources import (
@@ -732,7 +736,9 @@ async def _authorize_artifact_file_mutation(
             return
         parts = parts[2:]
     artifact_root = (".anton", "artifacts")
-    if parts[:2] == artifact_root or parts == artifact_root[:1]:
+    # A turn adopts what its conversation's staging folder holds as new artifacts.
+    staging_root = tuple(sc.STAGING_RELPATH.split("/"))
+    if parts[:2] == artifact_root or parts == artifact_root[:1] or parts[:2] == staging_root:
         await require_product_permission(scope, "artifact.manage")
 
 
@@ -772,6 +778,38 @@ def _require_canonical_workspace(path: _ValidatedProjectPath, scoped: ScopedSess
         return  # not a conversation workspace: a shared project folder
     if workspace_conversation_id(parts[1]) is None:
         raise HTTPException(status_code=404, detail="File not found")
+
+
+_ARTIFACTS_ROOT_REFUSED = "Only an artifact's owner can change files in the artifacts folder"
+
+
+def _require_artifact_owner_for_mutation(
+    path: _ValidatedProjectPath, scoped: ScopedSession, project_name: str
+) -> None:
+    """In org mode, a path at or below `.anton/artifacts/<slug>` changes
+    only for that artifact's owner, as in the artifact routes. Every other
+    spelling or entry of the root is refused: nobody owns it, and a file
+    planted there could stand in for the root. A conversation's legacy root
+    is its creator's alone already (_require_workspace_path)."""
+    parts = path.parts
+    if not scoped.scope.org_mode or parts[0] == CONVERSATIONS_DIRNAME:
+        return
+    folded = tuple(part.casefold() for part in parts)
+    in_root = folded[:2] == _ARTIFACTS_SUBPATH or folded == _ARTIFACTS_SUBPATH[:1]
+    if not in_root:
+        return
+    if parts[:2] != _ARTIFACTS_SUBPATH or len(parts) < 3 or parts[2].startswith("."):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ARTIFACTS_ROOT_REFUSED)
+    # The owner is looked up by the folder's name on disk, never by the request's
+    # text, so an unknown name from a request writes nothing to the owner log.
+    try:
+        with _opened_selected_project_directory(project_name, scoped) as directory:
+            with _opened_existing_project_entry(directory, parts[:3]) as (_, slug):
+                pass
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN) from None
+    project = _project_for_name(project_name, scoped)
+    require_artifact_owner(scoped, project_root_source(project), slug)
 
 
 @contextmanager
@@ -1902,6 +1940,21 @@ def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, 
     _record_folder_time(scoped, project=project, folder=folder)
 
 
+def _check_written_type(path: _ValidatedProjectPath, content: str) -> None:
+    """415 for a text write the upload allowlist refuses (an .svg name, a NUL).
+    Artifact folders are exempt: they hold agent-made pages and assets, SVG
+    included, which this route may rewrite."""
+    parts = path.parts
+    if parts[0] == CONVERSATIONS_DIRNAME:
+        parts = parts[2:]
+    if parts[:2] == _ARTIFACTS_SUBPATH:
+        return
+    try:
+        check_text(path.parts[-1], content.encode("utf-8", "surrogatepass"))
+    except UnsupportedFileType as exc:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
+
+
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
@@ -1916,6 +1969,7 @@ async def write_project_file(
     principal: Principal | None = Depends(get_principal),
 ):
     from cowork.services.content_safety import check_content
+    _check_written_type(path, req.content or "")
     await check_content(req.content, purpose='input', scope=scope)
     return await run_efs_unit(
         partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
@@ -1940,6 +1994,7 @@ def _write_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     body = req.content or ""
     encoded = body.encode("utf-8")
@@ -2158,9 +2213,13 @@ def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[Up
                 continue
             try:
                 written = _write_bytes_at_project_root(
-                    root=directory, path=_ValidatedProjectPath((safe_name,)), source=upload.file
+                    root=directory,
+                    path=_ValidatedProjectPath((safe_name,)),
+                    source=checked_upload(upload.file, safe_name),
                 )
                 results.append(ProjectUploadResult(name=safe_name, ok=True, size=written.st_size))
+            except UnsupportedFileType as exc:
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error=exc.detail))
             except Exception as exc:
                 logger.error("Failed to write file %s: %s", safe_name, exc)
                 results.append(ProjectUploadResult(name=safe_name, ok=False, error="File write failed"))
@@ -2370,6 +2429,7 @@ def _delete_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     instructions_context: _InstructionsDeleteContext | None = None
     if is_instructions_path:

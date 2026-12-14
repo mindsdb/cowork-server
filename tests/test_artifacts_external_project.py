@@ -550,7 +550,6 @@ async def test_adopted_preview_cold_starts_and_serves_over_proxy(engine, tmp_pat
 
     import httpx
     from starlette.requests import Request
-    from anton.core.artifacts import backend_launcher
     from cowork.api.v1.endpoints import artifacts as routes
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.services import artifacts, preview_proxy
@@ -599,10 +598,6 @@ async def test_adopted_preview_cold_starts_and_serves_over_proxy(engine, tmp_pat
             (folder / "metadata.json").write_text(f'{{"port": {stale_port}}}')
             try:
                 result = await routes.preview_mount_endpoint(routes._PathBody(path=str(entry)), request, session.scope)
-                if not hasattr(backend_launcher, "BackendPreviewDirectory"):
-                    assert not result["backendRunning"]
-                    assert "Update Anton" in result["launchError"]
-                    return
                 assert result["backendRunning"], result["launchError"]
                 assert result["port"] != stale_port
                 response = await preview_proxy.proxy_artifact_request(result["token"], "", request, scope=session.scope)

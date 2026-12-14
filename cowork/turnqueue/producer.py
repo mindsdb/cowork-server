@@ -271,32 +271,50 @@ def _new_correlation_id() -> str:
     return str(uuid.uuid4())
 
 
-def turn_coding_model(user_settings, org_id: str | None = None) -> str | None:
-    """None (the free model) unless ZDR blocks it; then the caller's resolved coding model when it
-    runs on MindsHub, else the first model ZDR allows. The org's last ZDR answer covers a saved list
-    that predates ZDR being turned on."""
+def turn_zdr_blocked(user_settings, org_id: str | None = None) -> frozenset[str]:
+    """The models ZDR rules out for the caller: the saved blocked list, plus the free model when
+    the org's last ZDR answer is on (that covers a saved list that predates ZDR being turned on)."""
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
-    from cowork.common.settings.user_settings import Provider, UserSettings, _first_available_model
+    from cowork.common.settings.user_settings import UserSettings
     from cowork.services.mindshub_teams import recent_org_zdr_state
     from cowork.services.mindshub_zdr import LAST_ZDR_ANSWER_MAX_AGE_S
 
     if not isinstance(user_settings, UserSettings):
-        return None
+        return frozenset()
     blocked = user_settings._minds_zdr_blocked_ids()
-    zdr_on = bool(org_id) and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.ON
-    if MINDS_FREE_MODEL not in blocked and not zdr_on:
+    if org_id and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.ON:
+        blocked = blocked | {MINDS_FREE_MODEL}
+    return blocked
+
+
+def turn_coding_model(
+    user_settings, org_id: str | None = None, blocked: frozenset[str] | None = None,
+) -> str | None:
+    """None (the free model) unless ZDR blocks it; then the caller's resolved coding model when it
+    runs on MindsHub and ZDR allows it, else the first model ZDR allows."""
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import Provider, UserSettings, _first_available_model
+
+    if not isinstance(user_settings, UserSettings):
+        return None
+    if blocked is None:
+        blocked = turn_zdr_blocked(user_settings, org_id)
+    if MINDS_FREE_MODEL not in blocked:
         return None
     if getattr(user_settings, "resolved_coding_provider", None) is Provider.MINDS_CLOUD:
-        return user_settings.resolved_coding_model
-    skip = blocked | {MINDS_FREE_MODEL}
-    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in skip}
-    return _first_available_model(enabled, skip)
+        # A saved list that predates ZDR can still resolve onto the free model; skip any blocked pick.
+        resolved = user_settings.resolved_coding_model
+        if resolved and resolved not in blocked:
+            return resolved
+    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in blocked}
+    return _first_available_model(enabled, blocked)
 
 
 async def mint_llm_block(*, org_id: str | None, user_id: str | None,
                          correlation_id: str, settings: TurnQueueSettings,
                          workspace_id: str | None = None, ttl_seconds: int | None = None,
-                         coding_model: str | None = None) -> dict:
+                         coding_model: str | None = None,
+                         zdr_blocked: frozenset[str] = frozenset()) -> dict:
     """Mint a short-TTL MindsHub turn key and build the job's `llm` block.
 
     The mint call is authenticated with the internal shared secret
@@ -315,16 +333,28 @@ async def mint_llm_block(*, org_id: str | None, user_id: str | None,
         ttl_seconds=ttl_seconds or settings.turn_key_lifetime_seconds, settings=settings,
         workspace_id=workspace_id,
     )
-    return _build_llm_block(api_key, settings, coding_model)
+    return _build_llm_block(api_key, settings, coding_model, zdr_blocked, org_id=org_id)
 
 
-def _build_llm_block(api_key: str, settings: TurnQueueSettings, user_coding_model: str | None = None) -> dict:
+def _build_llm_block(
+    api_key: str, settings: TurnQueueSettings, user_coding_model: str | None = None,
+    zdr_blocked: frozenset[str] = frozenset(), *, org_id: str | None = None,
+) -> dict:
     base_url = settings.minds_base_url or minds_chat_base_url(default_turn_minds_api_host())
     block = {"provider": "minds-cloud", "api_key": api_key, "base_url": base_url}
-    # Must be a MINDS alias (the pod runs on minds-cloud). The deployment override wins, then the
-    # caller's resolved coding model, then the free-bucket model. Anton also summarizes on it.
+    # Must be a MINDS alias (the pod runs on minds-cloud). The deployment override wins unless ZDR
+    # blocks it, then the caller's resolved coding model, then the free-bucket model.
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
-    coding_model = settings.minds_coding_model or user_coding_model or MINDS_FREE_MODEL
+    override = settings.minds_coding_model
+    if override and override in zdr_blocked:
+        logger.info(
+            "[producer] skipping the deployment coding model %s: ZDR blocks it for org %s", override, org_id,
+        )
+        override = ""
+    coding_model = override or user_coding_model or MINDS_FREE_MODEL
+    if coding_model in zdr_blocked:
+        # No model ZDR allows is known; MindsHub will refuse this one.
+        logger.warning("[producer] no ZDR-allowed coding model for org %s; using blocked %s", org_id, coding_model)
     if coding_model:
         block["coding_model"] = coding_model
     return block
@@ -345,6 +375,7 @@ class TurnLlm(NamedTuple):
 async def mint_turn_llm(
     *, org_id: str | None, user_id: str | None, correlation_id: str, settings: TurnQueueSettings,
     workspace_id: str | None = None, coding_model: str | None = None,
+    zdr_blocked: frozenset[str] = frozenset(),
 ) -> TurnLlm:
     """Mint a turn's key for its lifetime and build the job's `llm` block.
 
@@ -360,7 +391,7 @@ async def mint_turn_llm(
         workspace_id=workspace_id,
     )
     return TurnLlm(
-        block=_build_llm_block(minted.key, settings, coding_model),
+        block=_build_llm_block(minted.key, settings, coding_model, zdr_blocked, org_id=org_id),
         turn_key_id=minted.prefix if settings.needs_turn_key_id else None,
         ttl_seconds=minted.ttl_seconds,
     )
@@ -1312,6 +1343,31 @@ def step_stream_events(data: dict) -> list:
     return []
 
 
+def _saved_planning_effort(user_settings, model: str) -> str | None:
+    """The effort saved in Settings for the planning model, while that model is the one running.
+
+    The rule a desktop turn applies (providers.build_llm_client): a model the
+    turn runs instead of the saved one, picked in the composer or swapped in
+    by resolution when the balance can't pay, doesn't take an effort chosen
+    for another model.
+    """
+    saved = getattr(user_settings, "planning_reasoning_effort", None)
+    return saved if saved and getattr(user_settings, "planning_model", None) == model else None
+
+
+def _turn_effort(model: str, picked: str | None, user_settings, *, org_id: str | None,
+                 user_id: str | None) -> str | None:
+    """The effort a web turn sends: the pick when the model offers it, else the
+    saved planning effort (``_saved_planning_effort``) when the model offers
+    that, else None for the model's default. The order the composer's pill
+    names (resolveEffort), so a stale pick left on a task falls to the saved
+    effort, not past it."""
+    return (
+        _offered_effort(model, picked, org_id=org_id, user_id=user_id)
+        or _offered_effort(model, _saved_planning_effort(user_settings, model), org_id=org_id, user_id=user_id)
+    )
+
+
 def _offered_effort(model: str, effort: str | None, *, org_id: str | None,
                     user_id: str | None) -> str | None:
     """``effort`` when ``model`` advertises it, else None so the pod keeps its default.
@@ -1462,6 +1518,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 connector_drafts: bool = False,
                                 preview_checks: bool = False,
                                 host_tools: list[dict] | None = None,
+                                writable_artifacts: list[str] | None = None,
                                 ui_locale: str | None = None,
                                 reasoning_effort: str | None = None,
                                 memory_off: bool = False,
@@ -1493,6 +1550,11 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     this server whatever the pod mounts, but without artifact.manage the
     caller may not change artifacts, and the turn end records nothing for a
     workspace that is not persistent. Channel turns never send them.
+    `writable_artifacts` are the slugs of the project's artifacts the turn's
+    user owns, newest first (artifact_writable). scratchpad-controller
+    mounts them writable when it keeps the shared artifacts root read-only.
+    Always sent, empty for a workspace that is not persistent: the
+    controller reads a missing list as an empty one too.
     `ui_locale` is the app's language (cowork.common.ui_locale), which the
     pod's anton replies in when the user's message does not say; None for a
     turn with no request behind it.
@@ -1504,7 +1566,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     block: the pod recalls only what the block names, and a request without
     one would let it fall back to a mounted org skills tree
     (cowork.handlers.responses.remote_turn_skills).
-    `reasoning_effort` is the composer's pick for this turn; None leaves the
+    `reasoning_effort` is the composer's pick for this turn; None takes the
+    effort saved for the planning model while that model runs, else the
     pod's configured default.
     `memory_off` tells the controller this turn's settings say memory reads
     are off, so it mounts no global memory tier for the pod, on a new pod
@@ -1546,7 +1609,6 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         from cowork.db.units import run_on_unit_threads
 
         model = (await run_on_unit_threads(partial(get_user_settings, scope))).resolved_planning_model
-    reasoning_effort = _offered_effort(model, reasoning_effort, org_id=org_id, user_id=user_id)
 
     # Independent network round trips (llm's turn-key mint, oauth's active-
     # connections list) — run concurrently rather than paying both latencies
@@ -1560,6 +1622,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         from cowork.db.units import run_on_unit_threads
 
         user_settings = await run_on_unit_threads(partial(get_user_settings, scope))
+        reasoning_effort = _turn_effort(model, reasoning_effort, user_settings, org_id=org_id, user_id=user_id)
         workspace_id = getattr(user_settings, "hub_workspace_id", "") or None
         oauth_connections_coro = _oauth_block_and_connector_key(
             org_id=org_id, user_id=user_id, disabled=disabled, correlation_id=corr,
@@ -1571,9 +1634,11 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         else:
             # Both run to the end, so a connector key minted beside a failed
             # turn-key mint is known here and revoked rather than left live.
+            zdr_blocked = turn_zdr_blocked(user_settings, org_id)
             llm_result, oauth_result = await asyncio.gather(
                 mint_turn_llm(org_id=org_id, user_id=user_id, correlation_id=corr, settings=settings,
-                              workspace_id=workspace_id, coding_model=turn_coding_model(user_settings, org_id)),
+                              workspace_id=workspace_id, coding_model=turn_coding_model(user_settings, org_id, zdr_blocked),
+                              zdr_blocked=zdr_blocked),
                 oauth_connections_coro,
                 return_exceptions=True,
             )
@@ -1755,6 +1820,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               **({"preview_checks": True} if preview_checks and interactive else {}),
               # Tools this server runs for the pod; their answers come back on stdin.
               **({"host_tools": host_tools} if offered_host_tools else {}),
+              # The turn user's own artifacts (artifact_writable); the controller
+              # mounts them writable when the shared root is read-only.
+              "writable_artifacts": list(writable_artifacts or []) if workspace_mode == "persistent" else [],
               # False when the organization opted out of Jev: the pod's
               # completion check then never asks it. A controller that
               # predates the field drops it, and the pod keeps Jev on.
@@ -1962,7 +2030,12 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                             yield "turn_failed", _workspace_permission_failure()
                             return
                         authorized_workspace_mode = resolved_mode
-                        yield "progress", {"phase": "workspace_authorized", "workspace_mode": resolved_mode}
+                        authorized = {"phase": "workspace_authorized", "workspace_mode": resolved_mode}
+                        # An older controller sends no mount; the caller then
+                        # assumes the root may have been writable.
+                        if data.get("artifacts_mount") in ("ro", "rw"):
+                            authorized["artifacts_mount"] = data["artifacts_mount"]
+                        yield "progress", authorized
                         continue
                     if kind == "progress" and data.get("phase") == WORKER_ALIVE_PHASE:
                         # The caller decides whether the turn has been quiet long

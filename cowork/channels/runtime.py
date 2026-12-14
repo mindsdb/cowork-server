@@ -22,6 +22,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from anton.core.dispatch import OutboundMessage
 from cowork.handlers._turn_history import reject_unreplayable_tool_rows
+from cowork.handlers.turn_errors import ZDR_RESTRICTED_CODE, friendly_turn_error
 from cowork.build_info import build_trace_metadata
 from cowork.channels.registry import PluginRegistry, get_registry
 from cowork.channels.sharing import shared_state
@@ -37,7 +38,7 @@ from cowork.db.scoped import (
     scope_for_org,
     unsafe_unscoped_session,
 )
-from cowork.db.units import FilesystemBusy, conversation_writes, run_db, run_efs, run_efs_unit
+from cowork.db.units import FilesystemBusy, conversation_writes, run_db, run_efs, run_efs_unit, run_on_unit_threads
 from cowork.handlers.responses import stage_remote_workspace
 from cowork.harnesses.base import ChannelContext, HarnessProvider, get_harness
 from cowork.harnesses.memory.policy import memory_reads_off
@@ -52,6 +53,7 @@ from cowork.services.channel_bindings import ChannelBindingService
 from cowork.services.channels import ChannelConfigService, resolve_installation_by_external_account
 from cowork.services.conversations import ConversationService
 from cowork.services.files import store_file, upload_basename
+from cowork.services import model_list_refresh
 from cowork.services.model_list_refresh import refresh_saved_model_list_if_stale
 from cowork.services.settings import unit_setting_service
 from cowork.services.skills import SkillService
@@ -802,6 +804,12 @@ class AntonChannelRuntime:
                     pass
             except RemoteTurnFailed as exc:
                 remote_failure = exc
+                if exc.code == ZDR_RESTRICTED_CODE:
+                    # The saved list still offers the refused model; refresh it for the next turn.
+                    model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
+            except Exception as exc:
+                await _refresh_if_zdr_refusal(scope, exc)
+                raise
             finally:
                 # Persist the user message only after the harness has read this
                 # turn's history (it reads via a fresh query). Persisting earlier
@@ -956,3 +964,14 @@ class AntonChannelRuntime:
             return
         await adapter.deliver(OutboundMessage(address=event.address, text=reply))
         log.info("channel %s: delivered reply to %s", channel_type, event.address.platform_id)
+
+
+async def _refresh_if_zdr_refusal(scope: TenantScope, exc: Exception) -> None:
+    """Refresh the saved model list when an in-process turn died on a ZDR refusal. Never raises."""
+    try:
+        friendly = await run_on_unit_threads(partial(friendly_turn_error, exc))
+    except Exception:
+        log.debug("channel turn: could not classify the turn's error", exc_info=True)
+        return
+    if friendly is not None and friendly[0] == ZDR_RESTRICTED_CODE:
+        model_list_refresh.schedule_refresh_after_zdr_refusal(scope)

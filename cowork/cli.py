@@ -140,9 +140,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Every process this server starts inherits its environment: git, project
     # commands, terminals, the Codex app-server and anton's cells. Move this
     # server's own COWORK_* and MINDSHUB_* variables out of it, now that the
-    # cached settings hold them; the server reads them from
-    # cowork.common.launch_environment from here on.
-    scrub_launch_environment()
+    # cached settings hold them. For older desktop launchers, capture any
+    # connector secrets that still arrived in the environment too.
+    scrub_launch_environment(desktop_handoff=app_secret.held_handoff() is not None)
     scrub_python_launch_environment()
     port = settings.port
     host = settings.host

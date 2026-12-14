@@ -794,6 +794,88 @@ async def test_stream_remote_replies_forwards_reasoning_effort_only_when_selecte
     assert "reasoning_effort" not in without
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_model", "saved_effort", "selected", "queued"), [
+    ("m", "low", None, "low"),
+    ("m", "low", "high", "high"),
+    ("other", "low", None, "absent"),
+    ("m", None, None, "absent"),
+])
+async def test_a_turn_that_names_no_effort_takes_the_one_saved_for_its_model(
+    monkeypatch, org_settings, saved_model, saved_effort, selected, queued,
+):
+    """As on desktop: the saved planning effort applies only while the saved
+    planning model is the one the turn runs, and the composer's pick wins."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    scope = TenantScope(org_mode=True, org_id="effort-saved", user_id="u1")
+    snapshot = UserSettings(planning_model=saved_model, planning_reasoning_effort=saved_effort)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "effort-saved", reasoning_effort=selected)
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved", "queued"), [("low", "low"), (None, "absent")])
+async def test_a_stale_pick_the_model_no_longer_offers_falls_to_the_saved_effort(
+    monkeypatch, org_settings, saved, queued,
+):
+    """A task can still carry Max after its model dropped it. The pill then
+    names the saved effort, so the turn runs at it, not at the model's default."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort=saved)
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1", reasoning_effort="max")
+    assert params.get("reasoning_effort", "absent") == queued
+
+
+@pytest.mark.asyncio
+async def test_a_model_swapped_in_for_the_saved_one_does_not_take_its_effort(monkeypatch, org_settings):
+    """When the balance can't pay for the saved planning model, resolution
+    answers with another one; the effort chosen for the saved model stays behind."""
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    class _Swapped(UserSettings):
+        @property
+        def resolved_planning_model(self):
+            return "mindshub_air"
+
+    scope = TenantScope(org_mode=True, org_id="effort-swap", user_id="u1")
+    snapshot = _Swapped(planning_model="astra", planning_reasoning_effort="low")
+    with use_turn_settings(scope, snapshot):
+        fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+        monkeypatch.setattr(prod, "get_redis", lambda: fake)
+        monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+        monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
+        await _drain(prod.stream_remote_replies(
+            conversation_id="conv-1", org_id="effort-swap", user_id="u1", input_text="hi", model=None,
+        ))
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params["model"] == "mindshub_air"
+    assert "reasoning_effort" not in params
+
+
+@pytest.mark.asyncio
+async def test_a_saved_effort_the_model_no_longer_offers_is_left_out_of_the_job(
+    monkeypatch, org_settings,
+):
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+    from cowork.db.scoped import TenantScope
+
+    await _seed_org_catalog(monkeypatch, [{"id": "m", "reasoning_efforts": ["low", "high"]}])
+    scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    snapshot = UserSettings(planning_model="m", planning_reasoning_effort="max")
+    with use_turn_settings(scope, snapshot):
+        params = await _enqueued_params(monkeypatch, "o1")
+    assert "reasoning_effort" not in params
+
+
 def _seed_org_catalog(monkeypatch, rows):
     """Fill the real org catalog cache for o1/u1 from a faked gateway answer."""
 
@@ -1528,6 +1610,23 @@ async def test_llm_mint_and_oauth_connections_fetch_run_concurrently(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_turns_mint_passes_the_zdr_blocked_set_through(monkeypatch):
+    # The set is computed once per turn and reaches both the coding-model pick and the llm block.
+    monkeypatch.setenv("COWORK_TURN_MINDS_CODING_MODEL", "sonnet")
+    monkeypatch.setattr(prod, "turn_zdr_blocked", lambda user_settings, org_id: frozenset({"sonnet"}))
+    seen = []
+
+    def coding_model(user_settings, org_id=None, blocked=None):
+        seen.append(blocked)
+        return "kimi"
+
+    monkeypatch.setattr(prod, "turn_coding_model", coding_model)
+    params = await _turn_params(monkeypatch, [], _purpose_keyed_mint([]))
+    assert seen == [frozenset({"sonnet"})]
+    assert params["llm"]["coding_model"] == "kimi"
+
+
+@pytest.mark.asyncio
 async def test_stream_remote_replies_mints_and_attaches_llm_block(monkeypatch):
     fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
@@ -1759,6 +1858,96 @@ def test_the_orgs_zdr_answer_covers_a_saved_list_that_predates_it(provider, expe
     try:
         assert prod.turn_coding_model(user_settings, "org-zdr") == expected
         assert prod.turn_coding_model(user_settings, "org-other") is None
+    finally:
+        mindshub_teams._org_zdr_seen.pop("org-zdr", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zdr_blocked", "coding_model", "expected"),
+    [
+        # ZDR blocks the override: the caller's ZDR-allowed model, else the free model when ZDR allows it.
+        (frozenset({"sonnet"}), "kimi", "kimi"),
+        (frozenset({"sonnet"}), None, "mindshub_air"),
+        # The override is allowed, or ZDR blocks other models only: the override still wins.
+        (frozenset(), "kimi", "sonnet"),
+        (frozenset({"mindshub_air"}), "kimi", "sonnet"),
+    ],
+)
+async def test_the_deployment_override_yields_to_zdr(monkeypatch, zdr_blocked, coding_model, expected):
+    from cowork.common.settings.app_settings import TurnQueueSettings
+
+    monkeypatch.setattr(prod, "mint_turn_key_details", AsyncMock(
+        return_value=MintedTurnKey(key="k", prefix="p", ttl_seconds=60),
+    ))
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="sonnet")
+    llm = await prod.mint_turn_llm(
+        org_id="o", user_id="u", correlation_id="c", settings=settings,
+        coding_model=coding_model, zdr_blocked=zdr_blocked,
+    )
+    assert llm.block["coding_model"] == expected
+
+
+def test_a_stale_list_under_zdr_skips_a_resolved_free_model_and_a_blocked_override(caplog):
+    # ZDR just turned on: the saved list still allows the free model, which the caller resolves onto.
+    import time
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.services import mindshub_teams
+
+    user_settings = UserSettings(
+        coding_provider=Provider.MINDS_CLOUD, coding_model=MINDS_FREE_MODEL,
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: True, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([]),
+    )
+    mindshub_teams._org_zdr_seen["org-zdr"] = (ZdrState.ON, time.monotonic())
+    try:
+        blocked = prod.turn_zdr_blocked(user_settings, "org-zdr")
+        coding_model = prod.turn_coding_model(user_settings, "org-zdr", blocked)
+    finally:
+        mindshub_teams._org_zdr_seen.pop("org-zdr", None)
+    assert coding_model == "kimi"
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model=MINDS_FREE_MODEL)
+    with caplog.at_level(logging.INFO, logger=prod.logger.name):
+        block = prod._build_llm_block("k", settings, coding_model, blocked, org_id="org-zdr")
+    assert block["coding_model"] == "kimi"
+    assert "org-zdr" in caplog.text
+
+
+def test_a_zdr_org_with_no_allowed_model_warns_and_mints_on_the_free_model(caplog):
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+    from cowork.common.settings.user_settings import UserSettings
+
+    # Every listed model is blocked, so there is no ZDR-allowed pick.
+    user_settings = UserSettings(
+        coding_provider=Provider.ANTHROPIC, coding_model="claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: True, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL, "kimi"]),
+    )
+    blocked = prod.turn_zdr_blocked(user_settings, "org-zdr")
+    coding_model = prod.turn_coding_model(user_settings, "org-zdr", blocked)
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="")
+    with caplog.at_level(logging.WARNING, logger=prod.logger.name):
+        block = prod._build_llm_block("k", settings, coding_model, blocked, org_id="org-zdr")
+    assert coding_model is None
+    assert block["coding_model"] == MINDS_FREE_MODEL
+    assert "no ZDR-allowed coding model for org org-zdr" in caplog.text
+
+
+def test_turn_zdr_blocked_adds_the_free_model_when_the_orgs_zdr_is_on():
+    import time
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.services import mindshub_teams
+
+    user_settings = UserSettings(minds_model_zdr_blocked=json.dumps(["sonnet"]))
+    assert prod.turn_zdr_blocked(None, "org-zdr") == frozenset()
+    mindshub_teams._org_zdr_seen["org-zdr"] = (ZdrState.ON, time.monotonic())
+    try:
+        assert prod.turn_zdr_blocked(user_settings, "org-zdr") == {"sonnet", MINDS_FREE_MODEL}
+        assert prod.turn_zdr_blocked(user_settings, "org-other") == {"sonnet"}
     finally:
         mindshub_teams._org_zdr_seen.pop("org-zdr", None)
 
@@ -2203,6 +2392,26 @@ async def test_worker_cannot_change_an_acknowledged_mount_policy(monkeypatch):
     assert items[0] == ("progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"})
     assert items[1][0] == "turn_failed"
     assert items[1][1]["code"] == "permission_unavailable"
+
+
+@pytest.mark.parametrize(("mount", "passed"), [("ro", "ro"), ("rw", "rw"), (None, None), ("other", None)])
+async def test_the_acknowledgement_passes_on_the_artifacts_mount(monkeypatch, mount, passed):
+    authorized = {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+    if mount is not None:
+        authorized["artifacts_mount"] = mount
+    fake = FakeRedis([
+        ("scratchpad:reply:conv-1", _reply("progress", authorized)),
+        ("scratchpad:reply:conv-1", _reply("turn_completed", {})),
+    ], workspace_mode=None)
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    items = await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"
+    ), include_policy=True)
+    expected = {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+    if passed is not None:
+        expected["artifacts_mount"] = passed
+    assert items[0] == ("progress", expected)
 
 
 async def test_artifact_authority_outage_stops_before_queue_side_effects(monkeypatch):
@@ -3538,6 +3747,31 @@ async def test_host_tools_reach_the_job_only_for_a_persistent_workspace(monkeypa
                                             host_tools=host_tools))
     params = json.loads(fake.added[0][1]["payload"])["params"]
     assert params.get("host_tools") == (host_tools if expected else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writable,expected", [
+    (["new-mine", "old-mine"], ["new-mine", "old-mine"]),
+    ([], []),
+    (None, []),
+])
+async def test_writable_artifacts_always_reach_the_job(monkeypatch, writable, expected):
+    """scratchpad-controller decides whether to use the list; an absent list
+    would leave every artifact read-only, so the field is always sent."""
+    params = await _enqueued_params(monkeypatch, None, writable_artifacts=writable)
+
+    assert params["writable_artifacts"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_a_writable_workspace_gets_no_writable_artifacts(monkeypatch):
+    monkeypatch.setattr(prod, "require_product_permission", AsyncMock())
+    monkeypatch.setattr(prod.product_permissions, "has_product_permission", AsyncMock(return_value=False))
+
+    params = await _enqueued_params(monkeypatch, None, writable_artifacts=["mine-1"])
+
+    assert params["workspace_mode"] == "ephemeral"
+    assert params["writable_artifacts"] == []
 
 
 @pytest.mark.parametrize("enabled, expected", [(True, True), (False, False), (None, True)])
