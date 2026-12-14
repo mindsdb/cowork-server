@@ -80,7 +80,10 @@ def test_stop_uses_signal_fields_only(event, state, line):
 
 
 BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "reaches_people"}
-NONBLOCKING_KINDS = {"next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close"}
+NONBLOCKING_KINDS = {
+    "next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close",
+    "coordinator_replace", "coordinator_restart",
+}
 
 
 def test_every_ask_kind_and_session_state_has_a_classification():

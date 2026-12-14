@@ -46,7 +46,7 @@ from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propos
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
 from cowork.factory.session_end import SessionNotFound, request_close
-from cowork.factory.session_launches import active_launch, active_launch_named, latest_findings_page_id
+from cowork.factory.session_launches import active_project_launch, active_launch_named, latest_findings_page_id
 from cowork.factory.session_rows import (
     SESSION_LIST_ENDED_LIMIT,
     SessionSummary,
@@ -224,7 +224,8 @@ def _caller(capability: CapabilityRecord, request: QuestionRequest | None = None
     scope = capability.scope
     if scope is None:
         raise ToolRefusal("unknown_session")
-    row = active_launch(db_uri=scope.db_uri, session_id=capability.session_id)
+    row = active_project_launch(db_uri=scope.db_uri, user_id=scope.user_id, project_id=scope.project_id,
+                                session_id=capability.session_id)
     if row is None or row.seq != scope.launch_seq or (row.user_id, row.project_id, row.work_item_id, row.harness) != (
         scope.user_id, scope.project_id, scope.work_item_id, scope.harness,
     ):
@@ -601,7 +602,9 @@ SESSION_PROPOSE = Tool(
         "Propose an agent on a Draft or In progress work item in the project you coordinate. The user sees a"
         " card and decides whether to start it, and you keep working meanwhile. Opening the card starts nothing."
         " While your proposal of the same agent on the same work item is open, a second call returns its"
-        " proposal_ask_id and opens nothing."
+        " proposal_ask_id and opens nothing. To propose replacing yourself, set flow_agent to coordinator and"
+        " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."
+        " The user reviews the successor's start line and settings in the coordinator panel."
     ),
     input_model=SessionProposeInput,
     allowed_agents=frozenset({"coordinator"}),

@@ -15,6 +15,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import proposal_of
 from cowork.factory.contract import HostedHarness
+from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, read_card
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
 from cowork.factory.models import AskRow
@@ -48,9 +49,10 @@ class CoordinatorProject(BaseModel):
 
 
 class FactoryCoordinatorSession(BaseModel):
-    """The project's coordinator: the one whose launch is open, a Stopped one included, or else one whose process
-    exited while Cowork ran and that still offers Resume (``session_launches.coordinator_launch_in_transaction``).
-    Mirrored in cowork's src/shared/factory-contract.ts."""
+    """The project's coordinator: the one whose launch is open or that is Stopped, even past its process
+    (``coordinator_lifecycle.current_launch``), or else one whose process failed while Cowork ran and that still
+    offers Resume (``session_launches.coordinator_launch_in_transaction``). Mirrored in cowork's
+    src/shared/factory-contract.ts."""
 
     session_id: str
     name: str
@@ -96,6 +98,7 @@ class FactoryCoordinator(BaseModel):
     project_id: str
     name: str
     coordinator: FactoryCoordinatorSession | None
+    lifecycle: LifecycleCard | None = None
     #: Oldest first: the newest ``PANEL_LIST_LIMIT`` of them, from this coordinator and any earlier one.
     replies: list[FactoryCoordinatorReply]
     #: Oldest first: the newest ``PANEL_LIST_LIMIT`` agents started from this project's coordinator proposals,
@@ -183,13 +186,16 @@ def coordinator_project(*, session: Session, project_id: str) -> CoordinatorProj
 
 
 def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoordinator:
-    """The project's coordinator name, the owner's coordinator there (``coordinator_launch_in_transaction``), its
-    replies and the agents started from its proposals, from one snapshot."""
+    """The project's coordinator name, the owner's coordinator there (``FactoryCoordinatorSession`` says which), its
+    lifecycle card, its replies and the agents started from its proposals, from one snapshot."""
     with read_transaction(db_uri=db_uri) as session:
         project = coordinator_project(session=session, project_id=project_id)
         replies = _replies(session=session, owner=owner, project=project)
         started = _started(session=session, owner=owner, project=project)
-        launch = coordinator_launch_in_transaction(session=session, user_id=owner, project_id=project.project_id)
+        # The open or Stopped coordinator, a Stopped one past its process included, or else one whose
+        # process failed while Cowork ran and that still offers Resume.
+        launch = (current_launch(session=session, owner=owner, project_id=project.project_id)
+                  or coordinator_launch_in_transaction(session=session, user_id=owner, project_id=project.project_id))
         if launch is None or launch.session_id is None:
             return FactoryCoordinator(
                 project_id=project.project_id, name=project.name, coordinator=None, replies=replies, started=started,
@@ -197,6 +203,7 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         row = read_session_row_in_transaction(
             session=session, user_id=owner, project_id=project.project_id, session_id=launch.session_id,
         )
+        card = read_card(session=session, owner=owner, project_id=project.project_id, session_id=launch.session_id)
     # The go check refuses a session ID that launched before, and its launch
     # event writes the agent's row in the same write, so the row is there.
     # Should a store lack it, the panel answers from the launch alone.
@@ -209,5 +216,5 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         harness=launch.harness,
     )
     return FactoryCoordinator(
-        project_id=project.project_id, name=project.name, coordinator=running, replies=replies, started=started,
+        project_id=project.project_id, name=project.name, coordinator=running, lifecycle=card, replies=replies, started=started,
     )
