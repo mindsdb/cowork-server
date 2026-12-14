@@ -250,7 +250,7 @@ def test_the_resolver_refuses_a_path_a_projects_folder_cannot_hold(tmp_path, pat
     page = LibraryPageRow(page_id="pg_x", project_id=str(project_id), kind="source", path=path)
 
     with pytest.raises(PageLocationError):
-        roots.location(page=page)
+        library.page_location(roots=roots, page=page)
 
 
 def test_the_resolver_places_a_page_by_its_projects_folder(tmp_path):
@@ -258,7 +258,8 @@ def test_the_resolver_places_a_page_by_its_projects_folder(tmp_path):
     roots = LibraryRoots(store=tmp_path / "library", folders={own: tmp_path / "notes"})
 
     def location(*, project_id: str, path: str, kind: str = "findings") -> Path:
-        return roots.location(page=LibraryPageRow(page_id="pg_x", project_id=project_id, kind=kind, path=path)).path()
+        page = LibraryPageRow(page_id="pg_x", project_id=project_id, kind=kind, path=path)
+        return library.page_location(roots=roots, page=page).path()
 
     assert location(project_id=str(own), path="a/b c/Notes.MD") == tmp_path / "notes" / "a" / "b c" / "Notes.MD"
     assert location(project_id=str(own), path="findings/x.md") == tmp_path / "notes" / "findings" / "x.md"
@@ -272,7 +273,9 @@ def test_the_resolver_places_a_page_by_its_projects_folder(tmp_path):
             location(project_id=str(other), path=path, kind=kind)
     relative = LibraryRoots(store=tmp_path / "library", folders={own: Path("notes")})
     with pytest.raises(PageLocationError):
-        relative.location(page=LibraryPageRow(page_id="pg_x", project_id=str(own), kind="source", path="x.md"))
+        library.page_location(
+            roots=relative, page=LibraryPageRow(page_id="pg_x", project_id=str(own), kind="source", path="x.md"),
+        )
 
 
 @POSIX_ONLY

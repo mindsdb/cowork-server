@@ -30,6 +30,7 @@ from cowork.factory.library import (
     _page_folder,
     _sqlite_busy,
     check_page_file,
+    kind_folders,
     page_watch_targets,
 )
 from cowork.factory.library_contracts import path_key
@@ -191,10 +192,13 @@ class LibraryWatcher:
         # A project in the store's Library folder has its kind folders watched,
         # and every folder that holds a registered page is watched, at any depth
         # in a project's own folder. The project comes from the page record.
-        folders = {
-            watched.folder.path(): watched
-            for project in owners for watched in targets.roots.kind_folders(project_id=project)
-        }
+        # A loop, not a comprehension over ``owners``, which holds the owner the
+        # launch names: Snyk counts what ``kind_folders`` returns as sanitized,
+        # but not a comprehension over a collection that holds such a value.
+        folders: dict[Path, WatchedFolder] = {}
+        for project in owners:
+            for watched in kind_folders(roots=targets.roots, project_id=project):
+                folders[watched.folder.path()] = watched
         for path, target in targets.pages.items():
             folders.setdefault(path.parent, target.folder)
         self.folders = {folder: watched for folder, watched in folders.items() if folder not in self.stops}

@@ -55,9 +55,9 @@ def test_resume_file_uses_the_page_identity_and_original_title(slug, tmp_path):
                           created_at=day, path="resume/" + filename)
     own = library.LibraryRoots(store=STORE, folders={UUID(PROJECT): tmp_path / "notes"})
     assert library._store_page_location(store=STORE, page=page).path() == STORE / PROJECT / "resume" / filename
-    assert own.location(page=page).path() == tmp_path / "notes" / "resume" / filename
+    assert library.page_location(roots=own, page=page).path() == tmp_path / "notes" / "resume" / filename
     page.page_id = "pg_" + "3" * 32
     with pytest.raises(library.PageLocationError, match="identity"):
         library._store_page_location(store=STORE, page=page)
     with pytest.raises(library.PageLocationError, match="identity"):
-        own.location(page=page)
+        library.page_location(roots=own, page=page)
