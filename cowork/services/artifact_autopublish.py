@@ -30,7 +30,7 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from cowork.common.logger import log_context
-from cowork.db.units import run_efs, run_efs_cleanup, run_on_unit_threads
+from cowork.db.units import FilesystemBusy, run_efs, run_efs_cleanup, run_on_unit_threads
 from cowork.schemas.artifact_access import OWNER_ONLY_ACCESS, ArtifactAccessRequest
 from cowork.services.artifact_locks import LOCKS_DIRNAME, acquire, refresh, release
 from cowork.services.artifact_publish_key import PublishKey
@@ -84,8 +84,11 @@ _MIN_START_BUDGET_S = 5.0
 #   - from the refresh: job_budget + PUBLISH_THREAD_SLACK_S + LOCK_HEADROOM_S
 #     == lock_ttl.
 # PUBLISH_THREAD_SLACK_S covers writing .published.json and the last poll
-# request running past the budget. Live sync holds its lock for the same
-# factor of its own timeout and uses these helpers too.
+# request running past the budget. The link title request that follows
+# .published.json when a rename landed during the upload
+# (publish._send_link_title, a 10 s timeout) is rare and not counted there:
+# it comes out of LOCK_HEADROOM_S, which still leaves 20 s. Live sync holds its
+# lock for the same factor of its own timeout and uses these helpers too.
 # Enforced by tests/test_autopublish_budgets.py. Defaults: 135 + 15 + 30 = 180.
 PUBLISH_THREAD_SLACK_S = 15.0
 LOCK_HEADROOM_S = 30.0
@@ -99,6 +102,13 @@ def lock_ttl_for(timeout_s: float) -> float:
 
 def job_budget_for(lock_ttl: float) -> float:
     return lock_ttl - PUBLISH_THREAD_SLACK_S - LOCK_HEADROOM_S
+
+
+# Live sync and the owner's publish routes wait this long for one publish.
+LIVE_PUBLISH_TIMEOUT_S = 60.0
+# Also the age past which another holder's lock counts as abandoned, so every
+# taker of a live publish lock leaves a slow live publish its lock.
+LIVE_PUBLISH_LOCK_TTL_S = lock_ttl_for(LIVE_PUBLISH_TIMEOUT_S)
 
 
 # Reasons a candidate is skipped. Kept distinct because a single None would make
@@ -274,6 +284,22 @@ def _active_workspace_id(scope) -> str | None:
     return getattr(get_user_settings(scope), "hub_workspace_id", "") or None
 
 
+def org_publish_context(scope, *, lock_ttl_s: float) -> tuple[str, PublishKey]:
+    """The publish URL and an unminted PublishKey for an org-mode publish by
+    the scope's user, bound to their picked workspace. The key outlives the
+    lock TTL: an abandoned publish thread polls its job with it until the TTL
+    ends. Reads settings: run it off the loop."""
+    # Looked up per call, so a PublishKey replaced on its own module applies.
+    from cowork.services import artifact_publish_key
+
+    publish_url = _publish_url(scope)
+    key = artifact_publish_key.PublishKey(
+        str(scope.user_id), str(scope.org_id),
+        min_ttl_s=lock_ttl_s + 60.0, workspace_id=_active_workspace_id(scope),
+    )
+    return publish_url, key
+
+
 def _record(result: str, **fields: object) -> None:
     """The metric. cowork-server has no metrics backend, so this is a structured
     log line with a stable prefix — greppable now, collectable later.
@@ -437,9 +463,30 @@ async def _release(artifacts_base: Path, slug: str, *, scope) -> None:
     await run_efs_cleanup(partial(release, artifacts_base, slug), scope=scope)
 
 
-async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope) -> bool:
+async def acquire_live_publish_lock(
+    folder: Path, scope, *, timeout_s: float = LIVE_PUBLISH_TIMEOUT_S
+) -> bool:
+    """Take *folder*'s publish lock, waiting up to *timeout_s* for its holder.
+    True when taken. A cancel during a take frees the lock it took, as in
+    _acquire."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while True:
+        try:
+            if await _acquire(
+                folder.parent, folder.name, ttl_s=LIVE_PUBLISH_LOCK_TTL_S, scope=scope, deadline=True
+            ):
+                return True
+        except FilesystemBusy:
+            pass  # a busy file store is a busy lock: wait and try again
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+
+
+async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope, deadline: bool = False) -> bool:
     """Take a slug's publish lock. True when taken. It waits for a file store
-    slot rather than failing.
+    slot rather than failing, unless *deadline* (run_efs's) is set.
 
     A cancel that lands while it waits for a slot leaves at once, and the
     lock is never taken. One that lands once the take runs waits for it, as
@@ -453,7 +500,7 @@ async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope) -> b
         return taken
 
     try:
-        return await run_efs(take, scope=scope, deadline=False)
+        return await run_efs(take, scope=scope, deadline=deadline)
     except asyncio.CancelledError:
         if taken:
             await _release(artifacts_base, slug, scope=scope)
