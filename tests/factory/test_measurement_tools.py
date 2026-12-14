@@ -52,7 +52,7 @@ def test_upgrade_corrects_previously_counted_tools_and_remembers_the_preferred_s
             command.downgrade(config, "aa09f73c815b")
             for table in ("factory_turn_rollups", "factory_run_rollups"):
                 db.exec_driver_sql(f"UPDATE {table} SET tool_calls=?,tool_failures=1", ('{"notion__connection__search":1,"Read":1}',))
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     emit(measurement_store, "tool.used", 4, source="hook", tool_name="Read", tool_use_id="shared", success=True)
@@ -72,7 +72,7 @@ def test_schema_round_trip_preserves_two_same_named_logical_tool_calls(measureme
             config.attributes["connection"] = db
             command.downgrade(config, "aa09f73c815b")
             assert db.exec_driver_sql("SELECT json_extract(tool_calls,'$.Read') FROM factory_run_rollups").scalar_one() == 4
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
     finally:
         engine.dispose()
     assert counts(measurement_store) == [('{"Read": 2}', 0)]
