@@ -29,8 +29,9 @@ from sqlalchemy.exc import OperationalError
 
 from cowork.common import paths
 from cowork.common.paths import rejoined_path
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.structured_logging import make_formatter
-from cowork.factory import library, library_actions, library_purge, library_watcher, start, write_path
+from cowork.factory import library, library_actions, library_files, library_purge, library_watcher, start, write_path
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library import LibraryError
 from cowork.factory.library_action_contracts import LibraryActionPage, LibraryActionRequest
@@ -2546,6 +2547,70 @@ def test_the_downgrade_with_the_override_prints_each_file_it_leaves_and_goes_on(
     columns = [row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_pages)")]
     assert not {"set_aside_root", "set_aside_path"} & set(columns)
     assert _left_in(away / file.parent.name) == {aside: words}
+
+
+@pytest.mark.parametrize("library", ["beside-the-database", "COWORK_LIBRARY_DIR"])
+def test_the_downgrade_copies_each_pasted_image_back_where_the_preceding_build_reads_it(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch, library,
+):
+    """A pasted image lands in a project's own Library folder, and the preceding build, which places every page of
+    the project in the store's Library folder once the folder row is gone, reads a page's images in ``images/``
+    there: ``library`` beside the database, or the folder ``COWORK_LIBRARY_DIR`` names when the sidecar and the
+    downgrade run with it. So the documented downgrade copies each pasted image from the folder's ``images/`` to the
+    store's, private as that build's paste makes one, and the image stays in the person's folder too. A file the
+    person keeps in ``images/`` is not copied, and an image the store already has under that name, as a paste before
+    the Save stored it, stays as it is."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    store_library = factory_home.home / "library"
+    if library == "COWORK_LIBRARY_DIR":
+        store_library = tmp_path / "Pages kept elsewhere"
+        monkeypatch.setenv("COWORK_LIBRARY_DIR", str(store_library))
+        get_app_settings.cache_clear()
+    own = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="plan")
+    pasted = library_files.store_pasted_image(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, data=PNG)
+    store_images = store_library / project / "images"
+    earlier = f"{uuid4().hex}.png"
+    _put(folder=store_images, path=earlier, body=b"The store's copy, from a paste before the Save.")
+    _put(folder=own, path=f"images/{earlier}", body=b"The folder's copy, which the person changed since.")
+    _put(folder=own, path="images/mine.png", body=b"The person's own image.")
+    in_the_folder = _left_in(own / "images")
+
+    rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
+
+    assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
+    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    image = store_images / Path(pasted.path).name
+    assert _left_in(store_images) == {
+        image.name: PNG, earlier: b"The store's copy, from a paste before the Save.",
+    }
+    if sys.platform != "win32":
+        assert stat.S_IMODE(image.stat().st_mode) == 0o600
+    assert _left_in(own / "images") == in_the_folder
+    assert "could not copy" not in rolled_back.stderr
+
+
+def test_the_downgrade_names_each_pasted_image_it_cant_copy_back_and_goes_on(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """While the project's own Library folder is away, the downgrade can't read its pasted images, so it prints the
+    folder's ``images/`` and where its pasted images go, and goes on to the preceding build's head. The images stay
+    in the person's folder."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    own = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="plan")
+    pasted = library_files.store_pasted_image(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, data=PNG)
+    away = own.with_name("Team notes (drive away)")
+    own.rename(away)
+
+    rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
+
+    assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
+    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    store_images = factory_home.home / "library" / project / "images"
+    assert f"  {own / 'images'}/<each pasted image>\n    goes to {store_images} (ENOENT)" in rolled_back.stderr
+    assert not store_images.exists()
+    assert _left_in(away / "images") == {Path(pasted.path).name: PNG}
 
 
 @pytest.fixture

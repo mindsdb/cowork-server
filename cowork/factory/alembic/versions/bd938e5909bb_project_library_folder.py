@@ -1,7 +1,9 @@
 """Let a Project name its own Library folder and remember how its volume
 compares names, mark where each page's file came from, key each page's path
 as its volume compares names, name the hidden file a delete moves a page's
-file to, and remember the files whose listed page was deleted."""
+file to, and remember the files whose listed page was deleted. Its downgrade
+also copies the images pasted into a project's own Library folder back to
+the store's Library folder, where the preceding build reads them."""
 
 import errno
 import os
@@ -14,6 +16,7 @@ import unicodedata
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 import sqlalchemy as sa
 from alembic import context, op
@@ -221,10 +224,11 @@ def _holds(*, target: Path, fd: int) -> bool:
     return _identity(named) == _identity(os.fstat(fd))
 
 
-def _copy_exclusively(*, source: Path, target: Path) -> None:
+def _copy_exclusively(*, source: Path, target: Path, mode: int | None = None) -> None:
     """Copy ``source`` to a new file at ``target``, created only where no
-    entry is before a byte is read, a chunk at a time, so the copy holds one
-    chunk in memory whatever the file's size, and sync it. The copy counts
+    entry is before a byte is read, with the permission bits ``mode``, else
+    those of ``source``, a chunk at a time, so the copy holds one chunk in
+    memory whatever the file's size, and sync it. The copy counts
     only while ``source``, opened following no link (``_no_link``), is still
     the file its name held, unchanged, once copied (``_identity``), and
     ``target`` still holds the copy (``_holds``). A copy that fails
@@ -238,7 +242,8 @@ def _copy_exclusively(*, source: Path, target: Path) -> None:
     comparison takes the copy as it is after the last write."""
     with open(source, "rb", opener=_no_link) as reader:
         read = os.fstat(reader.fileno())
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, stat.S_IMODE(read.st_mode))
+        bits = stat.S_IMODE(read.st_mode) if mode is None else mode
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, bits)
         with os.fdopen(fd, "wb") as writer:
             try:
                 remaining = read.st_size
@@ -539,8 +544,86 @@ def _give_back_set_aside_files() -> None:
     raise CommandError(refusal)
 
 
+#: A name a paste gives an image, as this revision ships it (``IMAGE_ID`` in
+#: ``cowork/services/comment_images.py``): 32 hex digits and the extension of
+#: the image's type.
+_PASTED_IMAGE = re.compile(r"[0-9a-f]{32}\.(?:png|jpg|gif|webp)")
+
+
+def _store_library() -> Path:
+    """The store's Library folder of the database the downgrade runs on, as
+    the app's settings place it (``store_library_folder``): the folder
+    ``COWORK_LIBRARY_DIR`` names, else ``library`` beside the database. The
+    preceding build places it the same way."""
+    from cowork.factory.library import store_library_folder
+
+    return store_library_folder(db_uri=op.get_bind().engine.url.render_as_string(hide_password=False))
+
+
+def _copy_back_pasted_images() -> None:
+    """Copy each image a paste stored in a project's own Library folder,
+    each regular file in ``images/`` there under a name a paste gives an
+    image (``_PASTED_IMAGE``), to ``images/`` in the project's folder in the
+    store's Library folder (``_store_library``). The preceding build places
+    every page of the project in the store's Library folder once the folder
+    row is gone, and reads a page's images there. Each copy is made only
+    where no entry has the name (``_copy_exclusively``), private as that
+    build's paste makes an image, and an entry that has the name stays as
+    it is, such as an image a paste stored before the project's Save. The
+    images stay in the project's own folder too, and a file the person keeps
+    in ``images/`` under any other name is never copied.
+
+    An image the downgrade can't copy, as when the project's Library folder
+    isn't there, is printed to stderr with where it goes, and the downgrade
+    goes on: the image stays in the person's folder, and the preceding build
+    shows its page's alt text until the image is copied there by hand."""
+    store = _store_library()
+    unreached = []
+    rows = op.get_bind().exec_driver_sql(
+        "SELECT project_id, folder FROM factory_project_library_folders ORDER BY project_id"
+    ).all()
+    for project_id, folder in rows:
+        source = Path(folder) / "images"
+        target = store / str(UUID(hex=project_id)) / "images"
+        try:
+            if not _a_folder(Path(folder)):
+                raise FileNotFoundError(errno.ENOENT, "The Library folder isn't there", folder)
+            if not _a_folder(source):
+                continue
+            with os.scandir(source) as entries:
+                names = sorted(
+                    entry.name for entry in entries
+                    if _PASTED_IMAGE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+                )
+            if names:
+                target.mkdir(parents=True, exist_ok=True)
+                if not _a_folder(target):
+                    raise NotADirectoryError(errno.ENOTDIR, "The store's images folder is not a folder", str(target))
+        except OSError as error:
+            reason = errno.errorcode.get(error.errno or 0, type(error).__name__)
+            unreached.append(f"  {source}/<each pasted image>\n    goes to {target} ({reason})")
+            continue
+        for name in names:
+            try:
+                _copy_exclusively(source=source / name, target=target / name, mode=0o600)
+            except FileExistsError:
+                continue
+            except OSError as error:
+                reason = errno.errorcode.get(error.errno or 0, type(error).__name__)
+                unreached.append(f"  {source / name}\n    goes to {target / name} ({reason})")
+    if unreached:
+        # Printed rather than logged: the alembic command line configures no logging.
+        print(
+            "The downgrade could not copy these images a paste stored in a project's own Library folder to the "
+            "store's Library folder, where the preceding build reads a page's images, so their pages show each "
+            "image's alt text there until it is copied by hand:\n" + "\n".join(unreached),
+            file=sys.stderr,
+        )
+
+
 def downgrade() -> None:
     _give_back_set_aside_files()
+    _copy_back_pasted_images()
     _keep_unpublished_listed_pages()
     # Delete each page listed from a project's own Library folder, with every
     # row that names it. The preceding build places a page's file only at
