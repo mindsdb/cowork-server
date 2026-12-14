@@ -750,6 +750,71 @@ def test_personal_skill_discovery_follows_visible_directory_aliases_once(tmp_pat
     assert policy.hidden == set(paths)
 
 
+@pytest.mark.parametrize("bundled", [True, False])
+def test_a_factory_task_hides_each_other_skill_that_shares_a_bundled_name(tmp_path: Path, bundled: bool) -> None:
+    snapshot = tmp_path / "snapshot" / "review-own-pr" / "SKILL.md"
+    user_root = tmp_path / "codex" / "skills"
+    same_name = user_root / "my-review" / "SKILL.md"
+    other = user_root / "my-notes" / "SKILL.md"
+    for path, name in ((snapshot, "review-own-pr"), (same_name, "Review-Own-PR"), (other, "my-notes")):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: {name}\ndescription: A skill.\n---\nInstructions.", encoding="utf-8")
+    # A Code New task has no bundle, so a skill of a Factory name is the user's to load.
+    policy = codex_skills.NativeSkillPolicy(
+        user_root.parent, tmp_path / "task", tmp_path, frozenset({snapshot.resolve()}),
+        bundled_names=frozenset({"review-own-pr"} if bundled else ()),
+    )
+    client = Mock()
+    client.request.return_value = SimpleNamespace(data=[SimpleNamespace(skills=[
+        _codex_skill("review-own-pr", snapshot, "user"), _codex_skill("Review-Own-PR", same_name, "user"),
+        _codex_skill("my-notes", other, "user"),
+    ])])
+    policy.refresh(client)
+    assert policy.hidden == ({same_name} if bundled else set())
+
+
+def test_a_skill_nested_in_a_bundled_skills_folder_is_hidden(tmp_path: Path) -> None:
+    """A winner's folder travels whole, and Codex discovers a SKILL.md nested in it, which is no skill of the
+    bundle's, so a Factory task lists only the winner. A Code New task bundles nothing, so it hides nothing."""
+    snapshot = tmp_path / "snapshot" / "review-own-pr"
+    nested = snapshot / "examples" / "lint-only" / "SKILL.md"
+    team = snapshot / "replaced" / "team" / "examples" / "other" / "SKILL.md"
+    user = tmp_path / "codex" / "skills" / "my-notes" / "SKILL.md"
+    found = [("review-own-pr", snapshot / "SKILL.md"), ("lint-only", nested), ("other", team), ("my-notes", user)]
+    for name, path in found:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\nname: {name}\ndescription: A skill.\n---\nInstructions.", encoding="utf-8")
+    client = Mock()
+    client.request.return_value = SimpleNamespace(data=[SimpleNamespace(skills=[
+        _codex_skill(name, path, "user") for name, path in found
+    ])])
+    for allowed, hidden in ((frozenset({(snapshot / "SKILL.md").resolve()}), {nested, team}), (frozenset(), set())):
+        policy = codex_skills.NativeSkillPolicy(
+            tmp_path / "codex", tmp_path / f"task-{len(allowed)}", tmp_path, allowed,
+            bundled_names=frozenset({"review-own-pr"} if allowed else ()),
+        )
+        policy.refresh(client)
+        assert policy.hidden == hidden
+
+
+def test_a_verbatim_path_codex_reports_for_the_bundled_skill_stays_visible(tmp_path: Path) -> None:
+    """Rust's canonicalize gives a Windows path the ``\\\\?\\`` prefix, which Python's own resolve leaves off, so the
+    bundled copy would fall out of allowed and its own name would hide it."""
+    document = tmp_path / "snapshot" / "review-own-pr" / "SKILL.md"
+    document.parent.mkdir(parents=True)
+    document.write_text("---\nname: review-own-pr\ndescription: A skill.\n---\nInstructions.", encoding="utf-8")
+    (tmp_path / "codex").mkdir()
+    policy = codex_skills.NativeSkillPolicy(
+        tmp_path / "codex", tmp_path / "task", tmp_path, frozenset({Path("\\\\?\\" + str(document.resolve()))}),
+        bundled_names=frozenset({"review-own-pr"}),
+    )
+    assert not policy._hidden(path=Path("\\\\?\\" + str(document)), name="review-own-pr")
+    assert not policy._hidden(path=document, name="review-own-pr")
+    assert codex_skills.without_verbatim_prefix(path="\\\\?\\C:\\Users\\x") == "C:\\Users\\x"
+    assert codex_skills.without_verbatim_prefix(path="\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x"
+    assert codex_skills.without_verbatim_prefix(path="\\\\server\\share\\x") == "\\\\server\\share\\x"
+
+
 def test_nested_codex_error_maps_to_safe_text() -> None:
     event = codex_events.map_codex_notification(
         "error",

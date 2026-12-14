@@ -1,0 +1,2115 @@
+{
+  "commit": "c65d15d9546231ab734cd73be199b1a0c52b0e93",
+  "rows": [
+    {
+      "cell": "codex_home_marked_copy/small_fix/start_work",
+      "scenario": "codex_home_marked_copy",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": []
+          }
+        ],
+        "resolved": null,
+        "hidden": {
+          "bundle:findings-format": false,
+          "bundle:small-fix": false,
+          "bundle:start-work": false,
+          "codex_home:my-kickoff": true
+        }
+      }
+    },
+    {
+      "cell": "nothing_adapted/feature/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "feature",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "feature",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/feature/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "feature",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "feature",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/feature/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "feature",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "feature",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/small_fix/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/small_fix/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/small_fix/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "small_fix",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/debug/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "debug",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "debug",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/debug/debug",
+      "scenario": "nothing_adapted",
+      "work_kind": "debug",
+      "flow_agent": "debug",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "debug",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "find-and-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/debug/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "debug",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "debug",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/pr_review/pr_review",
+      "scenario": "nothing_adapted",
+      "work_kind": "pr_review",
+      "flow_agent": "pr_review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "pr-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/refactor/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "refactor",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "refactor",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/refactor/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "refactor",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "refactor",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/refactor/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "refactor",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "refactor",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/tests/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "tests",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "tests",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/tests/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "tests",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "tests",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/tests/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "tests",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "tests",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/docs/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "docs",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "docs",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/docs/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "docs",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "docs",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/docs/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "docs",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "docs",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/dependency_update/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "dependency_update",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "dependency-update",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/dependency_update/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "dependency_update",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "dependency-update",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/dependency_update/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "dependency_update",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "dependency-update",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/security/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "security",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "security",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/security/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "security",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "security",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/security/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "security",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "security",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/ops/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "ops",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "ops",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/ops/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "ops",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "ops",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/ops/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "ops",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "ops",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/architecture/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "architecture",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "architecture",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/architecture/build",
+      "scenario": "nothing_adapted",
+      "work_kind": "architecture",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "architecture",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/architecture/review",
+      "scenario": "nothing_adapted",
+      "work_kind": "architecture",
+      "flow_agent": "review",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "architecture",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "review-own-pr",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/general/start_work",
+      "scenario": "nothing_adapted",
+      "work_kind": "general",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "general",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/general/answer",
+      "scenario": "nothing_adapted",
+      "work_kind": "general",
+      "flow_agent": "answer",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "general",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "answer-question",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nothing_adapted/-/coordinator",
+      "scenario": "nothing_adapted",
+      "work_kind": null,
+      "flow_agent": "coordinator",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "coordinator",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "chat_only_docs/docs/build",
+      "scenario": "chat_only_docs",
+      "work_kind": "docs",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "docs",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "code_new_task/-/build",
+      "scenario": "code_new_task",
+      "work_kind": null,
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [],
+        "resolved": [
+          "Thermo-Nuclear Code Quality Review (built_in)"
+        ],
+        "hidden": {
+          "codex_home:my-kickoff": true,
+          "codex_home:my-notes": false,
+          "codex_home:start-work": false,
+          "repository:start-work": false,
+          "snapshot:thermo-nuclear-code-quality-review": false
+        }
+      }
+    },
+    {
+      "cell": "codex_my_notes/small_fix/start_work",
+      "scenario": "codex_my_notes",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": []
+          }
+        ],
+        "resolved": null,
+        "hidden": {
+          "bundle:findings-format": false,
+          "bundle:small-fix": false,
+          "bundle:start-work": false,
+          "codex_home:my-notes": false
+        }
+      }
+    },
+    {
+      "cell": "seeded_copy_with_ds_store/small_fix/build",
+      "scenario": "seeded_copy_with_ds_store",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "seeded_copy_of_an_older_version/feature/start_work",
+      "scenario": "seeded_copy_of_an_older_version",
+      "work_kind": "feature",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "feature",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "seeded_copy_switched_off_and_on/small_fix/build",
+      "scenario": "seeded_copy_switched_off_and_on",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "your_skill_switched_off/small_fix/build",
+      "scenario": "your_skill_switched_off",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "symlinked_folder/small_fix/build",
+      "scenario": "symlinked_folder",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "projects_limit_elsewhere/small_fix/build",
+      "scenario": "projects_limit_elsewhere",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "managed_skill_switched_off/small_fix/build",
+      "scenario": "managed_skill_switched_off",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "codex_nothing_adapted/small_fix/start_work",
+      "scenario": "codex_nothing_adapted",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": []
+          }
+        ],
+        "resolved": null,
+        "hidden": {
+          "bundle:findings-format": false,
+          "bundle:small-fix": false,
+          "bundle:start-work": false
+        }
+      }
+    },
+    {
+      "cell": "codex_repository_skill_of_another_name/small_fix/start_work",
+      "scenario": "codex_repository_skill_of_another_name",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": []
+          }
+        ],
+        "resolved": null,
+        "hidden": {
+          "bundle:findings-format": false,
+          "bundle:small-fix": false,
+          "bundle:start-work": false,
+          "repository:lint-rules": false
+        }
+      }
+    },
+    {
+      "cell": "claim_of_another_name/small_fix/build",
+      "scenario": "claim_of_another_name",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "team_skill_that_claims_nothing/small_fix/build",
+      "scenario": "team_skill_that_claims_nothing",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "unreadable_file_in_a_chat_skill/docs/build",
+      "scenario": "unreadable_file_in_a_chat_skill",
+      "work_kind": "docs",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "docs",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "relaunch_nothing_adapted/-/start_work",
+      "scenario": "relaunch_nothing_adapted",
+      "work_kind": null,
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "your_claiming_kickoff_ticket/small_fix/build",
+      "scenario": "your_claiming_kickoff_ticket",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "projects_limit_here/small_fix/build",
+      "scenario": "projects_limit_here",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "team_skill/small_fix/build",
+      "scenario": "team_skill",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "edited_seeded_copy/small_fix/build",
+      "scenario": "edited_seeded_copy",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "managed_skill/small_fix/build",
+      "scenario": "managed_skill",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "relaunch_after_an_edit/-/start_work",
+      "scenario": "relaunch_after_an_edit",
+      "work_kind": null,
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "codex_your_claiming_start_work/small_fix/start_work",
+      "scenario": "codex_your_claiming_start_work",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": []
+          }
+        ],
+        "resolved": null,
+        "hidden": {
+          "bundle:findings-format": false,
+          "bundle:small-fix": false,
+          "bundle:start-work": false
+        }
+      }
+    },
+    {
+      "cell": "linked_skill_md/small_fix/build",
+      "scenario": "linked_skill_md",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "file_under_the_limit/small_fix/build",
+      "scenario": "file_under_the_limit",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "nine_mb_file/small_fix/build",
+      "scenario": "nine_mb_file",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "unreadable_file/small_fix/build",
+      "scenario": "unreadable_file",
+      "work_kind": "small_fix",
+      "flow_agent": "build",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "kickoff-ticket",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "cowork-review",
+            "text": "shipped",
+            "files": null
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": null
+          }
+        ],
+        "resolved": null,
+        "hidden": null
+      }
+    },
+    {
+      "cell": "codex_home_same_name/small_fix/start_work",
+      "scenario": "codex_home_same_name",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": []
+          }
+        ],
+        "resolved": null,
+        "hidden": {
+          "bundle:findings-format": false,
+          "bundle:small-fix": false,
+          "bundle:start-work": false,
+          "codex_home:start-work": false
+        }
+      }
+    },
+    {
+      "cell": "repository_same_name/small_fix/start_work",
+      "scenario": "repository_same_name",
+      "work_kind": "small_fix",
+      "flow_agent": "start_work",
+      "outcome": {
+        "status": 200,
+        "detail": null,
+        "refused_skill": {},
+        "skills": [
+          {
+            "name": "small-fix",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "start-work",
+            "text": "shipped",
+            "files": []
+          },
+          {
+            "name": "findings-format",
+            "text": "shipped",
+            "files": []
+          }
+        ],
+        "resolved": null,
+        "hidden": {
+          "bundle:findings-format": false,
+          "bundle:small-fix": false,
+          "bundle:start-work": false,
+          "repository:start-work": false
+        }
+      }
+    }
+  ]
+}
