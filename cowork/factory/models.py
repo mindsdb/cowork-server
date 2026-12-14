@@ -576,6 +576,10 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     canonical lowercase form, and people read its first 8 hex characters."""
 
     __tablename__ = "factory_work_items"
+    __table_args__ = (sa.Index(
+        "ix_factory_work_items_pending_lifecycle", "owner_user_id",
+        sqlite_where=sa.text("merge_check_due IS 1 OR (cleanup_consent IS NOT NULL AND pending_close IS NULL)"),
+    ),)
 
     id: str = Field(default_factory=new_work_item_id, primary_key=True)
     owner_user_id: str
@@ -594,6 +598,15 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     parts_requested: int | None
     combined_into: str | None
     closed_reason: str | None
+    pending_close: str | None = None
+    last_merge_prs: list[list[Any]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    merge_check_due: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # Local Git grants and the previous state of a grouped Drop survive a restart.
+    cleanup_consent: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    # Identify the selection that last closed this row to resume an interrupted grouped commit.
+    lifecycle_receipt: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    dropped_from: str | None = None
+    undo_token: str | None = Field(default=None, index=True)
     snoozed_until: datetime | None = Field(sa_type=UTCDateTime)
     created_at: datetime = Field(sa_type=UTCDateTime)
     updated_at: datetime = Field(sa_type=UTCDateTime)
@@ -610,6 +623,17 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     #: revision sets it for work items made before it, from their old ID, so
     #: their lines keep one key; it is null for later work items.
     line_key: str | None = None
+
+
+class FactoryLifecycleOperation(FactoryModel, table=True):
+    """A consumed window request ID. Undo invalidates replay without erasing its identity."""
+
+    __tablename__ = "factory_lifecycle_operations"
+
+    owner_user_id: str = Field(primary_key=True)
+    operation_id: str = Field(primary_key=True)
+    selection: str
+    kind: str
 
 
 class FactoryWorkItemMember(FactoryModel, table=True):
@@ -637,6 +661,13 @@ class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     repo: str
     base_branch: str
     branch_created_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    branch_checkout: str | None = None
+    branch_generation: str | None = None
+    retired_tip: str | None = None
+    retired_remote_tip: str | None = None
+    retired_remote: str | None = None
+    branch_ownership_intervals: dict[str, list[list[str | None]]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    branch_retired_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
 class FactoryPullRequestRow(FactoryModel, table=True):
@@ -742,6 +773,8 @@ class FactoryBranchWorktree(FactoryModel, table=True):
     resource_id: str
     branch: str
     holder_session_id: str | None = None
+    branch_generation: str | None = None
+    branch_retired_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
 class FactoryBranchLease(FactoryModel, table=True):
@@ -807,6 +840,7 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     # The Keep for sweep reads one user's records by their last activity.
     __table_args__ = (sa.Index("ix_factory_session_records_user_activity", "user_id", "last_activity_at"),)
 
+    verified_launch_item: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     session_id: str = Field(primary_key=True)
     schema_version: int
     record_version: int
@@ -841,6 +875,7 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     interventions: dict[str, int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
     outcome: str
     outcome_source: str
+    finished_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     findings: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     started_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
