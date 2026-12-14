@@ -1828,3 +1828,44 @@ def test_artifact_datasource_approvals_upgrade_and_downgrade(tmp_path, monkeypat
     assert not _has_table(db_path, "artifact_datasource_approvals")
     _upgrade_to(engine, uri, "head")
     assert _has_table(db_path, "artifact_datasource_approvals")
+
+
+def test_doc_theme_upgrade_and_downgrade(tmp_path, monkeypatch):
+    """A person's saved doc themes: one name per person whatever its case
+    (name_key), within an org and, for rows with no org (the desktop, and
+    settings left shared), through the partial index."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "doc-theme.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    assert _has_table(db_path, "doc_theme")
+    columns = {column["name"]: column for column in inspect(engine).get_columns("doc_theme")}
+    # SQLite holds sa.Uuid as CHAR(32), the 32 hex digits.
+    assert (str(columns["org_id"]["type"]), str(columns["user_id"]["type"])) == ("CHAR(32)", "CHAR(32)")
+    assert (columns["org_id"]["nullable"], columns["user_id"]["nullable"]) == (True, False)
+    theme = text(
+        "INSERT INTO doc_theme (id, org_id, user_id, name, name_key, font, text, background, page_width, tabs) "
+        "VALUES (:id, :org, :user, :name, :key, 'inter', '#e6e6e6', '#1e1f22', 760, 'left')"
+    )
+    with engine.begin() as connection:
+        connection.execute(theme, {"id": "a" * 32, "org": _ORG, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "b" * 32, "org": None, "user": _LOCAL_PERSON, "name": "Ocean", "key": "ocean"})
+        # Another org's row, the same person's no-org row and another person's row are distinct.
+        connection.execute(theme, {"id": "c" * 32, "org": _OTHER_ORG, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "d" * 32, "org": None, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "e" * 32, "org": _ORG, "user": _LOCAL_PERSON, "name": "Ocean", "key": "ocean"})
+        for duplicate in (
+            {"id": "1" * 32, "org": _ORG, "user": _ALICE, "name": "OCEAN", "key": "ocean"},
+            {"id": "2" * 32, "org": None, "user": _LOCAL_PERSON, "name": "ocean", "key": "ocean"},
+        ):
+            with pytest.raises(IntegrityError):
+                with connection.begin_nested():
+                    connection.execute(theme, duplicate)
+
+    _downgrade_to(engine, uri, "3d7e9f1a2b4c")
+    assert not _has_table(db_path, "doc_theme")
+    _upgrade_to(engine, uri, "head")
+    assert _has_table(db_path, "doc_theme")
