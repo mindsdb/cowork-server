@@ -7,7 +7,9 @@ project upload's per-file answer) and leaves nothing behind.
 from __future__ import annotations
 
 import io
+import json
 import zipfile
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -15,6 +17,7 @@ import pytest
 
 from cowork.server import create_app
 from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
+from cowork.services.upload_types import _ALWAYS_REFUSED
 
 ORG = "5d6c1f0e-2b7a-4c3d-8e9f-0a1b2c3d4e5f"
 USER = "6e7d2a1f-3c8b-4d4e-9f0a-1b2c3d4e5f60"
@@ -279,3 +282,7 @@ async def test_the_editor_still_writes_an_svg_inside_an_artifact_folder(org_depl
 
     assert response.status_code == 200, response.text
 
+
+def test_the_refused_extensions_match_the_fixture_the_app_copies():
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "upload_refused_extensions.json").read_text())
+    assert sorted(_ALWAYS_REFUSED) == fixture["extensions"]
