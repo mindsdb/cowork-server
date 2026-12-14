@@ -351,17 +351,35 @@ class DeveloperIntegrationService:
         self, *, project: CodeProject, origin: str, repo: str, connection_name: str,
         path: tuple[str, ...], params: dict[str, str | int] | None = None,
     ) -> httpx.Response:
-        """GET a resource inside one repository with its exact Project account."""
+        """GET one repository, or a resource inside it, with its exact Project account. An empty ``path`` reads
+        the repository itself."""
+        return self._project_repository_request(
+            "GET", project=project, origin=origin, repo=repo, connection_name=connection_name, path=path, params=params,
+        )
+
+    def project_repository_post(
+        self, *, project: CodeProject, origin: str, repo: str, connection_name: str,
+        path: tuple[str, ...], body: dict[str, Any],
+    ) -> httpx.Response:
+        """POST to a resource inside one repository with its exact Project account."""
+        return self._project_repository_request(
+            "POST", project=project, origin=origin, repo=repo, connection_name=connection_name, path=path, json=body,
+        )
+
+    def _project_repository_request(
+        self, method: str, *, project: CodeProject, origin: str, repo: str, connection_name: str,
+        path: tuple[str, ...], **kwargs: Any,
+    ) -> httpx.Response:
         _, fields = self._connection(project, "github", connection_name, exact=True)
         self._check_github_origin(fields=fields, origin=origin)
         api, token, host = self._github_credentials(fields)
         owner, repository = self._github_repository(f"{origin}/{repo}", host)
         if not all(re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in path):
             raise WorkspaceError("Invalid GitHub resource path")
+        url = "/".join((f"{api}/repos/{owner}/{repository}", *path))
         return self._request(
-            "GET", f"{api}/repos/{owner}/{repository}/{'/'.join(path)}", params=params,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-            allow_redirects=False,
+            method, url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            allow_redirects=False, **kwargs,
         )
 
     def pull_request_status(

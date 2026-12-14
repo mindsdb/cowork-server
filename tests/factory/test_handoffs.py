@@ -162,21 +162,22 @@ async def test_closed_items_and_final_summary(caller, factory_work_item_project,
     assert len(asks(scope)) == 1
 
 
-@pytest.mark.parametrize(("role", "kind", "next_agent"), [
-    ("start_work", "general", "answer"),
-    ("build", "docs", "review"),
-    ("debug", "debug", "review"),
-    ("review", "docs", None),
-    ("pr_review", "pr_review", None),
+@pytest.mark.parametrize(("role", "kind", "next_agent", "offered"), [
+    ("start_work", "general", "answer", True),
+    # Build and Debug open their draft PRs after Sign off, so they name the next agent themselves.
+    ("build", "docs", "review", False),
+    ("debug", "debug", "review", False),
+    ("review", "docs", None, False),
+    ("pr_review", "pr_review", None, False),
 ])
 async def test_combined_sign_off_and_handoff_explains_the_sign_off(
-    caller, factory_work_item_project, api, role, kind, next_agent,
+    caller, factory_work_item_project, api, role, kind, next_agent, offered,
 ):
     item, scope, _, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
     combined = {"agent_step": "sign_off", "summary": "Checks pass", "next": next_agent}
     refused = await mcp.library_call(client, token, "step_done", **combined)
     opening = 'invalid_argument: Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
-    if next_agent:
+    if offered:
         assert refused == f"{opening} End your turn. On Sign off, Cowork offers Start {next_agent.capitalize()}."
     else:
         assert refused == f"{opening} After approval, hand off with step_done(summary=..., next=...), omitting agent_step."
@@ -364,13 +365,12 @@ async def test_sign_off_retries_return_the_human_decision_without_reopening(call
         assert answer.status_code == 200
         assert await mcp.library_call(client, token, "step_done", **report) == receipt
         assert (await mcp.library_call(client, token, "work_item_get", work_item_id=item.id))["sign_off"]["decision"] == "sign_off"
-        assert [r.handoff["kind"] for r in asks(scope)] == ["sign_off", "next"]
+        # Build opens its draft PRs after Sign off, so the sign-off offers no next agent yet.
+        assert [r.handoff["kind"] for r in asks(scope)] == ["sign_off"]
         new = await mcp.library_call(client, token, "step_done", **{**report, "summary": "Changed the fix and reran the checks"})
         assert new != receipt and asks(scope)[-1].state == "open"
         assert await mcp.library_call(client, token, "step_done", **report) == receipt
-        assert [(r.handoff["kind"], r.state) for r in asks(scope)] == [
-            ("sign_off", "answered"), ("next", "withdrawn"), ("sign_off", "open"),
-        ]
+        assert [(r.handoff["kind"], r.state) for r in asks(scope)] == [("sign_off", "answered"), ("sign_off", "open")]
 
 
 @pytest.mark.parametrize(("project_model", "expected_model", "source"), [

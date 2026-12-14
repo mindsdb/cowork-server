@@ -24,6 +24,7 @@ from cowork.factory.standards import STANDARDS_HEADING, STANDARDS_PRECEDENCE
 from cowork.factory.standards_contract import FACTORY_STANDARD_PATH
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
+from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_standards import (
     CASES,
     StandardsCase,
@@ -36,9 +37,10 @@ from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F
 from tests.factory.test_start_box import START
 
 BASE_COMMIT = "bde243d450430bd507d4fd5e83f77040a3e7930f"
-BASE = StandardsLaunches.model_validate_json(
+#: Build's and Debug's hand-off lines read as the head writes them, now that they open their draft PRs after Sign off.
+BASE = StandardsLaunches.model_validate_json(with_draft_pr_hand_off(
     (Path(__file__).parent / "fixtures" / "standards_launches_bde243d45.json").read_text(encoding="utf-8"),
-)
+))
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW
 #: Each standard as the user saves it.
 TEXTS = {

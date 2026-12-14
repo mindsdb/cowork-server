@@ -209,6 +209,21 @@ class WorkItemChange(BaseModel):
     selected: bool
 
 
+class DraftPr(BaseModel):
+    """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
+    with this title and body. ``merge_after`` names the work item's PRs that merge first, as ``owner/name#number``.
+    ``agent`` is the work item's agent that asks: Build, Debug or Review. Mirrored in cowork's
+    src/renderer/cowork/factory/asks/types.ts (``parseDraftPr``)."""
+
+    repo: str
+    head: str
+    base: str
+    title: str
+    body: str
+    merge_after: list[str] = Field(default_factory=list)
+    agent: FlowAgent
+
+
 class AskOpening(BaseModel):
     """Fields known at open. The event never carries the user's eventual answer."""
 
@@ -231,6 +246,8 @@ class AskOpening(BaseModel):
     handoff: Handoff | None = Field(default=None, exclude_if=lambda value: value is None)
     changes: list[WorkItemChange] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
+    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
+    draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: AwareDatetime | None = None

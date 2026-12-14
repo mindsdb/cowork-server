@@ -216,19 +216,23 @@ async def test_question_reconnects_with_the_same_identity_after_a_restart(tmp_pa
         await listener.stop()
 
 
+#: A question and a draft PR call both wait on the user, so a harness's cancel or exit reaches the sidecar.
+@pytest.mark.parametrize("tool", ["ask_user", "pr_create_draft"])
 @pytest.mark.parametrize("explicit_cancel", [True, False])
-async def test_cancellation_reaches_a_question_with_every_tool_slot_occupied(tmp_path, monkeypatch, explicit_cancel):
+async def test_cancellation_reaches_a_question_with_every_tool_slot_occupied(tmp_path, monkeypatch, explicit_cancel, tool):
     folder = session_folder(home=tmp_path)
     monkeypatch.setattr(mcp_bridge, "MAX_IN_FLIGHT", 1)
     app = FastAPI()
     opened = asyncio.Event()
     released = asyncio.Event()
     clients = []
+    stamps = []
 
     @app.post("/mcp")
     async def mcp(request: Request):
         data = await request.json()
         clients.append(request.headers["X-Cowork-MCP-Client"])
+        stamps.append(request.headers.get("X-Cowork-MCP-Started-At"))
         if data["method"] == ("notifications/cancelled" if explicit_cancel else mcp_bridge.QUESTION_DISCONNECTED):
             assert data["params"]["requestId"] == 7
             released.set()
@@ -243,7 +247,7 @@ async def test_cancellation_reaches_a_question_with_every_tool_slot_occupied(tmp
         with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as stream:
             output = io.BytesIO()
             bridge = asyncio.create_task(asyncio.to_thread(mcp_bridge.main, folder=folder, source=source, output=output))
-            stream.write(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ask_user"}}\n')
+            stream.write(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"%s"}}\n' % tool.encode())
             await asyncio.wait_for(opened.wait(), 2)
             if explicit_cancel:
                 stream.write(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}\n')
@@ -251,6 +255,8 @@ async def test_cancellation_reaches_a_question_with_every_tool_slot_occupied(tmp
             await asyncio.wait_for(bridge, 4)
             assert json.loads(output.getvalue())["result"] == {}
             assert len(clients) == 2 and clients[0] == clients[1]
+            # The call carries its start, which bounds the sidecar's wait to the harness's tool timeout.
+            assert stamps[0] is not None and float(stamps[0]) > 0
     finally:
         await listener.stop()
 

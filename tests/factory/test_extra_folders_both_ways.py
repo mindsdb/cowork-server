@@ -19,6 +19,7 @@ from cowork.factory.launch_memory import extra_folders_instruction
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.work_item_contracts import short_work_item_id
 from tests.factory import test_engine_launch
+from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
@@ -28,9 +29,10 @@ api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-BASE = ExtraFolderRuns.model_validate_json(
+#: Build's hand-off lines read as the head writes them, now that Build opens its draft PRs after Sign off.
+BASE = ExtraFolderRuns.model_validate_json(with_draft_pr_hand_off(
     (Path(__file__).parent / "fixtures" / "extra_folders_engine_c65d15d95.json").read_text(encoding="utf-8"),
-)
+))
 
 
 def _base(mode: PermissionMode) -> EngineLaunches:

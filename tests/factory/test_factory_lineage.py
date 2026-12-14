@@ -24,7 +24,7 @@ from cowork.factory.models import FACTORY_METADATA, FactoryModel
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 #: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "ca86e8fbff19"
+FACTORY_HEAD = "3c9ec1715df6"
 NEW_APP_REVISION = "9e8d7c6b5a40"
 
 
@@ -134,6 +134,7 @@ PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
     ("3c7a9e1d5b20", set()),
     ("6b35af0c1ed8", set()),
     ("ca86e8fbff19", {"9ab608e54f31"}),
+    ("3c9ec1715df6", set()),
 ]
 
 

@@ -21,13 +21,17 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import sanitize
-from cowork.factory.ask_answers import PermissionAnswer, WindowAnswer, prepare_opening
-from cowork.factory.ask_broker import AskBroker, AskHold, HoldLost, finish_in_transaction, get_ask_broker, record_opening_in_transaction
-from cowork.factory.ask_records import Ask, AskKind, Grant, HookMatch, TerminalReason
+from cowork.factory.ask_answers import PermissionAnswer, ReachesPeopleAnswer, WindowAnswer, prepare_opening
+from cowork.factory.ask_broker import (
+    AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction, get_ask_broker, record_opening_in_transaction,
+)
+from cowork.factory.ask_records import Ask, AskKind, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
+from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit,
@@ -171,6 +175,17 @@ class PermissionWait(AskHold):
 
     async def disconnect(self) -> None:
         await asyncio.to_thread(self.broker.release, ask_id=self.ask_id)
+
+
+class DraftPrWait(PermissionWait):
+    """A draft PR ask's held hook: Allow once lets the call reach ``pr_create_draft``, which reads the same answer
+    and pushes, and Deny names ``ask_denied`` to the agent."""
+
+    def deliver(self, *, answer: WindowAnswer) -> None:
+        if self.response.done() or not isinstance(answer, ReachesPeopleAnswer):
+            raise HoldLost
+        self.observer.sent_answer(self.key, self.ask_id)
+        self.response.set_result(draft_pr_hook_decision(answer=answer))
 
 
 def _digest(value: str | None) -> str | None:
@@ -480,7 +495,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
         elif sent[row.ask_id] and later_prompt:
             verdict = _verdict(row, mark, transcript, twins=twins)
         elif (isinstance(payload, UserPromptSubmit) and payload.agent_id is None and _writers_own(row)
-              and not _question(row) and row.opened_at <= began - _PROMPT_GRACE):
+              and not _question(row) and not awaits_draft_pr_call(row=row) and row.opened_at <= began - _PROMPT_GRACE):
             # The user can't submit a prompt while a dialog has focus, so a
             # dialog of the writer's own opened well before the prompt is
             # closed. A prompt the user queued while the dialog's own hook was
@@ -611,6 +626,7 @@ def _observe_hook(
     rows = [row for row in rows if row.state == "open"]
     kind: AskKind = "permission"
     grant = None
+    draft_pr: DraftPr | None = None
     actionable = False
     tool = None
     terminal_reason: TerminalReason | None = None
@@ -623,6 +639,17 @@ def _observe_hook(
             kind = "question"
         elif tool == "ExitPlanMode":
             kind = "plan_review"
+        elif tool == DRAFT_PR_HOOK_TOOL:
+            # The draft PR ask in place of a permission card. The call reuses it, and the tool runs its own checks.
+            kind = "reaches_people"
+            grant = Grant(type="mcp_tool", tool_name=tool)
+            draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent)
+            if draft_pr is not None:
+                summary = ask_summary(draft=draft_pr)
+            if _still_asks(db=db, session_id=session_id, tool=tool):
+                terminal_reason = "still_asks"
+            actionable = (draft_pr is not None and bool(payload.prompt_id) and terminal_reason is None
+                          and inbox_answers(launch.data.get("harness_version")))
         else:
             grant = permission_grant(payload)
             if tool is not None and _still_asks(db=db, session_id=session_id, tool=tool):
@@ -671,12 +698,13 @@ def _observe_hook(
         placeholder = open_agent_list_ask_in_transaction(db=db, session_id=session_id)
     ask = Ask(
         ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
-        work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at,
+        work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at, draft_pr=draft_pr,
         answerable_in=["inbox", "tab"] if actionable else ["tab"],
     )
     hold = None
     if actionable and grant is not None:
-        hold = PermissionWait(broker, ask.ask_id, grant, observer, (scope.launch_seq, payload.session_id))
+        wait = DraftPrWait if kind == "reaches_people" else PermissionWait
+        hold = wait(broker, ask.ask_id, grant, observer, (scope.launch_seq, payload.session_id))
     mark = HookMatch(
         launch=scope.launch_seq, conversation=_digest(payload.session_id), prompt=_digest(payload.prompt_id),
         form=_digest(getattr(payload, "elicitation_id", None)),
@@ -698,6 +726,7 @@ def _observe_hook(
         placeholder.kind = prepared.kind
         placeholder.summary = prepared.summary
         placeholder.grant = prepared.grant.model_dump(mode="json") if prepared.grant else None
+        placeholder.draft_pr = prepared.draft_pr.model_dump(mode="json") if prepared.draft_pr else None
         placeholder.answerable_in = prepared.answerable_in
         placeholder.hook_match = mark.model_copy(update={"enriched": True}).model_dump(mode="json")
         if receipt is not None:

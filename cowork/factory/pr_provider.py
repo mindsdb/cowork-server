@@ -14,6 +14,7 @@ from cowork.coding.integrations import DeveloperIntegrationService, ProjectSourc
 from cowork.coding.project_models import CodeProject
 from cowork.coding.workspace import WorkspaceError
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectGitHubScope, ProjectRepository
+from cowork.services.connectors.developer_validation import DeveloperProviderUnavailable
 
 
 class PRSnapshot(BaseModel):
@@ -161,12 +162,15 @@ class FactoryPRProvider:
             path=path, params=params,
         )
 
-    def list_branch(self, *, repo: str | ProjectRepository, branch: str) -> list[PRSnapshot]:
+    def list_branch(
+        self, *, repo: str | ProjectRepository, branch: str, state: Literal["all", "open"] = "all",
+    ) -> list[PRSnapshot]:
+        """The PRs on ``branch`` from the repository itself, never a fork: every one, or only the open and draft ones."""
         target, get = self._repository(repo=repo)
         owner = target.repo.split("/")[0]
         result = []
         try:
-            for row in _rows(get=get, path=("pulls",), filters={"state": "all", "head": f"{owner}:{branch}"}):
+            for row in _rows(get=get, path=("pulls",), filters={"state": state, "head": f"{owner}:{branch}"}):
                 pull = _Pull.model_validate(row)
                 if pull.head.ref != branch or not pull.head.repo or pull.head.repo.full_name.casefold() != target.repo.casefold():
                     continue
@@ -176,6 +180,43 @@ class FactoryPRProvider:
         except _UNAVAILABLE:
             raise FactoryConnectorRefusal("provider_unavailable") from None
         return result
+
+    def visibility(self, *, repo: str | ProjectRepository) -> Literal["public", "private", "unknown"]:
+        """The repository's visibility as GitHub reads it now: ``unknown`` when the read fails, and ``private``
+        for an internal repository, which only its enterprise's members see."""
+        try:
+            target, get = self._repository(repo=repo)
+            payload = get(path=()).json()
+        except (FactoryConnectorRefusal, *_UNAVAILABLE):
+            return "unknown"
+        if not isinstance(payload, dict) or not isinstance(payload.get("private"), bool):
+            return "unknown"
+        return "public" if payload["private"] is False and payload.get("visibility", "public") == "public" else "private"
+
+    def open_draft(
+        self, *, repo: ProjectRepository, head: str, base: str, title: str, body: str,
+    ) -> PRSnapshot:
+        """Open a draft PR from ``head`` into ``base`` in the repository itself. GitHub's own refusal, such as a 422
+        for a base that doesn't exist, raises its ``WorkspaceError`` for the caller to name."""
+        target, _ = self._repository(repo=repo)
+        if self.stop is not None and self.stop.is_set():
+            raise FactoryConnectorRefusal("poll_stopped")
+        try:
+            response = self.integrations.project_repository_post(
+                project=self.project, origin=target.origin, repo=target.repo,
+                connection_name=self.scope.connection(target=target),
+                path=("pulls",), body={"title": title, "body": body, "head": head, "base": base, "draft": True},
+            )
+            pull = _Pull.model_validate(response.json())
+            if pull.head.ref != head:
+                raise ProjectSourceOutOfScope("out_of_scope")
+            return pull.snapshot(target=target)
+        except ProjectSourceOutOfScope:
+            raise FactoryConnectorRefusal("out_of_scope") from None
+        except WorkspaceError:
+            raise
+        except (*_UNAVAILABLE, DeveloperProviderUnavailable):
+            raise FactoryConnectorRefusal("provider_unavailable") from None
 
     def read_pr(
         self, *, repo: str | ProjectRepository, number: int, checked_closed_head: str | None = None,

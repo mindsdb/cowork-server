@@ -13,7 +13,7 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.logger import log_context
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.anton_asks import MORE_TIME_SECONDS, more_time_target, record_more_time, seconds_left
-from cowork.factory.ask_answers import AnswerItem, AskError, PermissionAnswer, QuestionAnswer
+from cowork.factory.ask_answers import AnswerItem, AskError, PermissionAnswer, QuestionAnswer, ReachesPeopleAnswer
 from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, refuse_chat_answers
 from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
@@ -101,7 +101,7 @@ def _answer_schema() -> dict:
     retry = {"type": "object", "properties": {"retry": {"const": True, "type": "boolean"}},
              "required": ["retry"], "additionalProperties": False}
     return {"anyOf": [
-        PermissionAnswer.model_json_schema(), question, HandoffAnswer.model_json_schema(),
+        PermissionAnswer.model_json_schema(), question, ReachesPeopleAnswer.model_json_schema(), HandoffAnswer.model_json_schema(),
         FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
         rules, retry, MemoryChangeAnswer.model_json_schema(),
     ]}
@@ -130,6 +130,7 @@ def _answer_schema() -> dict:
             },
             "factory_plan": {"value": {"decision": "approve_review_edits", "opened_seq": 3}},
             "permission": {"value": {"decision": "allow_once"}},
+            "draft_pr": {"summary": "Allow a draft PR ask's push once", "value": {"decision": "allow_once", "note": None}},
             "question": {"value": {"answers": [{"index": 0, "values": ["Continue"]}]}},
             "not_now": {"value": {"decision": "not_now", "opened_seq": 12}},
         }},

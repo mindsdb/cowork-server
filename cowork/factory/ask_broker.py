@@ -259,10 +259,26 @@ def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime)
     ))
 
 
+def held_by_tool_call(*, row: AskRow | OpenAsk) -> bool:
+    """Whether the agent's own Cowork tool call holds the ask and waits for its answer: an ``ask_user``
+    question, or a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``)."""
+    return row.source == "mcp" and row.kind in ("question", "reaches_people")
+
+
+def awaits_draft_pr_call(*, row: AskRow) -> bool:
+    """Whether the ask is a draft PR ask that a Claude Code tab's hook opened, which the agent's
+    ``pr_create_draft`` call takes over once the tab's own prompt lets the call through."""
+    return row.source == "hook" and row.kind == "reaches_people"
+
+
 def _lose_hold(*, session: Session, row: AskRow) -> None:
+    if awaits_draft_pr_call(row=row):
+        # An answer at the tab's own prompt never counts as the user's. The ask stays open for
+        # the Inbox, the call that the prompt let through takes it over, and the turn's end closes it.
+        return
     # A tab keeps its own prompt, and a Codex engine keeps its own card in the
     # agent's Chat, which the engine's next record closes.
-    tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not (row.source == "mcp" and row.kind == "question")
+    tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not held_by_tool_call(row=row)
     if tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
         tab_only_in_transaction(session=session, row=row)
     else:
@@ -302,7 +318,7 @@ def _can_expire(*, row: AskRow | OpenAsk) -> bool:
     Anton counts its own deadline too, which More time moves, and its
     stream's ``timeout`` closes the ask.
     """
-    return row.source == "mcp" and row.kind == "question" and row.expiry_effect == "no_answer"
+    return held_by_tool_call(row=row) and row.expiry_effect == "no_answer"
 
 
 def deadline_action(
@@ -649,6 +665,14 @@ class AskBroker:
         """Called under the store's writer lock, once the opening has committed."""
         self._holds[ask_id] = hold
 
+    def replace_hold(self, *, ask_id: str, hold: AskHold) -> None:
+        """Hand an open ask to a new waiter, and release the one that held it. Called under the store's writer
+        lock, once the handover has committed."""
+        previous = self._holds.pop(ask_id, None)
+        if previous is not None and previous is not hold:
+            _release_waiter(previous)
+        self._holds[ask_id] = hold
+
     def holding(self, *, ask_id: str) -> bool:
         """Whether an adapter still waits on this ask in this process. Read it under the store's writer lock."""
         return ask_id in self._holds
@@ -681,7 +705,8 @@ class AskBroker:
         if answers_in_chat(row=row):
             raise _in_chat()
         mcp_question = row.source == "mcp" and row.kind == "question"
-        if mcp_question or row.kind in {"rule_proposal", "memory_change"}:
+        # A draft PR ask's allow pushes with the signed-in account's GitHub connection.
+        if mcp_question or row.kind in {"rule_proposal", "memory_change", "reaches_people"}:
             if owner_for_mcp is None:
                 raise AskError(status_code=401, body={"detail": "signed_in_account_required"})
             if row.user_id != owner_for_mcp():
@@ -730,7 +755,9 @@ class AskBroker:
                 raise _refused(reason="older_ask_open")
         sidecar_settles = _from_page(row=row)
         hold = self._holds.get(ask_id)
-        if not sidecar_settles and hold is None:
+        # A draft PR ask whose hook no longer holds it keeps the window's answer for the
+        # agent's pr_create_draft call, which reads it (cowork.factory.draft_prs).
+        if not sidecar_settles and hold is None and not awaits_draft_pr_call(row=row):
             _lose_hold(session=session, row=row)
             return _Reservation(ask_from_row(row=row), refusal=_lost())
         if hold is not None:
@@ -979,7 +1006,7 @@ class AskBroker:
                             continue
                         tab_only_in_transaction(session=db, row=row)
                         tab_only = True
-                    elif (row.source == "mcp" and row.kind == "question") or (
+                    elif held_by_tool_call(row=row) or awaits_draft_pr_call(row=row) or (
                         row.harness == "codex_engine" and withdrawable(row=row)
                     ) or (answers_in_chat(row=row) and withdrawable(row=row)):
                         finish_in_transaction(session=db, row=row, state="withdrawn", reason=COWORK_RESTARTED, source="sidecar")

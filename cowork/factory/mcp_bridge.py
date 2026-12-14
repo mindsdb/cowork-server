@@ -296,10 +296,12 @@ class Message:
         request_id = fields.get("id")
         self.request_id = request_id if type(request_id) in (int, str) else None
         params = fields.get("params")
-        self.question = (self.method == "tools/call" and self.request_id is not None
-                         and isinstance(params, dict) and params.get("name") == "ask_user")
+        call = self.method == "tools/call" and self.request_id is not None and isinstance(params, dict)
+        self.question = call and params.get("name") == "ask_user"
+        #: A draft PR call also waits on the user, so the harness's cancel and the session's end reach the sidecar.
+        self.held_call = call and params.get("name") == "pr_create_draft"
         # The client's tool timeout includes queuing, dispatch and any reconnect.
-        self.started_at = f"{time.time():.6f}" if self.question else None
+        self.started_at = f"{time.time():.6f}" if self.question or self.held_call else None
         target = params.get("requestId") if isinstance(params, dict) else None
         self.cancel_id = target if (self.notification and self.method == "notifications/cancelled"
                                     and type(target) in (str, int)) else None
@@ -437,7 +439,7 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
                 done = threading.Event()
                 handshake = done
             cancelled = None
-            if message.question:
+            if message.question or message.held_call:
                 with pending_lock:
                     if message.request_id in pending:
                         slots.release()

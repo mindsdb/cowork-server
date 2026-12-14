@@ -38,6 +38,16 @@ from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, open_next_agent
 from tests.factory.test_start_box import PICK, START
 from tests.factory.test_worktrees import make_repository
 
+
+@pytest.fixture(autouse=True)
+def _no_draft_pr_due(monkeypatch):
+    """These tests follow a Codex tab writer's sign-off, holder and restore, so Build's sign-off offers the next agent
+    at once, as when no draft PR is due. test_handoffs covers a sign-off with a draft PR due."""
+    from cowork.factory.mcp_tools import TOOLS
+
+    monkeypatch.delitem(TOOLS, "pr_create_draft")
+
+
 api = test_start_box.api
 body = test_start_box.body
 store = test_launch_go.store

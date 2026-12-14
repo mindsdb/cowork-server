@@ -215,7 +215,12 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
 
     line = line_starting(frame, "To hand off:")
     # A hand-off carries no agent_step, since the sidecar refuses a step and a hand-off in one call.
-    if following is not None:
+    if flow_agent in ("build", "debug"):
+        # Build and Debug open their draft PRs after Sign off through pr_create_draft, then name the next agent.
+        assert "After Sign off, read the decision with `work_item_get` and complete the separately approved" in line
+        assert f'call `step_done` with a summary and next set to "{following}", and no agent_step.' in line
+        assert "Cowork offers Start" not in line
+    elif following is not None:
         assert f"On Sign off, Cowork offers Start {following.capitalize()}." in line
         assert "next set to" not in line
     else:

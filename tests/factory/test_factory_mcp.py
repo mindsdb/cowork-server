@@ -83,6 +83,10 @@ TOOL_FIELDS = {
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces"},
     "memory_read": {"scope", "slot"},
 }
+#: The tool only the work item's Build, Debug and Review agents get, with its input fields.
+DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
+#: What the default caller, a Build agent, sees.
+BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.
 NOT_THE_COORDINATORS = {"step_done"}
@@ -175,9 +179,12 @@ async def test_handshake_and_typed_tool(caller):
     assert "tools" in hello["capabilities"]
     assert (await rpc(client, token, "ping"))["result"] == {}
     tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
-    assert tools.keys() == TOOL_FIELDS.keys()
-    for name, fields in TOOL_FIELDS.items():
-        if name in {
+    assert tools.keys() == BUILD_TOOL_FIELDS.keys()
+    for name, fields in BUILD_TOOL_FIELDS.items():
+        if name == "pr_create_draft":
+            # The one tool that changes an outside system declares neither hint false, and asks for no interaction.
+            assert tools[name]["annotations"] == {}
+        elif name in {
             "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
@@ -891,7 +898,7 @@ async def test_registry_enforces_declared_callers(caller, monkeypatch):
     _, token, client = caller
     restricted = replace(mcp_tools.SESSION_GET, name="restricted", allowed_agents=frozenset({"coordinator"}))
     monkeypatch.setitem(mcp_tools.TOOLS, restricted.name, restricted)
-    assert {tool["name"] for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]} == set(TOOL_FIELDS)
+    assert {tool["name"] for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]} == set(BUILD_TOOL_FIELDS)
     denied = (await rpc(client, token, "tools/call", name="restricted"))["result"]
     assert denied == {"isError": True, "content": [{"type": "text", "text": "wrong_agent"}]}
 
@@ -1312,6 +1319,8 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
         if coordinator:
             assert tools.keys() == (TOOL_FIELDS.keys() - NOT_THE_COORDINATORS) | COORDINATOR_TOOL_FIELDS.keys()
+        elif agent in {"build", "debug", "review"}:
+            assert tools.keys() == BUILD_TOOL_FIELDS.keys()
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():

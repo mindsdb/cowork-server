@@ -48,7 +48,15 @@ class QuestionAnswer(_Body):
     answers: list[AnswerItem] = Field(min_length=1)
 
 
-WindowAnswer = PermissionAnswer | QuestionAnswer
+class ReachesPeopleAnswer(_Body):
+    """The go on a write that other people see. ``allow_once`` is the card's go; a draft PR ask takes
+    ``allow_once`` or ``deny`` only, with no note."""
+
+    decision: Literal["allow_once", "deny", "send_back"]
+    note: str | None = None
+
+
+WindowAnswer = PermissionAnswer | QuestionAnswer | ReachesPeopleAnswer
 
 
 class ValidAnswer(NamedTuple):
@@ -122,7 +130,7 @@ def actionable_grant(grant: Grant | None) -> bool:
 
 _DISPLAY_FIELDS = {
     "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
-    "proposal", "changes", "files",
+    "proposal", "changes", "files", "draft_pr",
 }
 
 
@@ -146,7 +154,10 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
         safe.kind == "permission" and (
             not actionable_grant(safe.grant) or original["grant"] != display.get("grant")
         )
-    ) or (safe.kind == "question" and original["questions"] != display.get("questions")):
+    ) or (safe.kind == "question" and original["questions"] != display.get("questions")) or (
+        # A draft PR ask's Allow once pushes and opens exactly what its card shows.
+        safe.kind == "reaches_people" and (safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr"))
+    ):
         safe.answerable_in = ["tab"]
         if safe.grant is not None:
             safe.grant.remember = None
@@ -170,6 +181,12 @@ def validate_answer(*, ask: Ask, body: object) -> ValidAnswer:
             elif permission.rule is not None:
                 raise invalid_answer()
             return ValidAnswer(permission, permission.decision, None, None)
+        if ask.kind == "reaches_people":
+            # Only a draft PR ask opens this kind so far, and it takes Allow once or Deny.
+            go = ReachesPeopleAnswer.model_validate(body)
+            if ask.draft_pr is None or ask.secret or go.decision == "send_back" or go.note is not None:
+                raise invalid_answer()
+            return ValidAnswer(go, go.decision, None, None)
         if ask.kind != "question" or ask.secret:
             raise invalid_answer()
         question = QuestionAnswer.model_validate(body)

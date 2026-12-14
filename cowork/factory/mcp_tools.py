@@ -21,6 +21,7 @@ from cowork.common.reference_data import UNTRUSTED_REFERENCE
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
+from cowork.factory.draft_prs import DRAFT_PR_AGENTS, DRAFT_PR_TOOL, DraftPrInput, DraftPrRefusal, draft_pr_calls
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
@@ -441,7 +442,8 @@ async def _mail_wait(caller: Caller, args: MailWaitInput) -> dict:
     return {"messages": messages}
 
 
-def _connector_read(caller: Caller, args: ToolInput, *, name: str) -> dict:
+def _require_vault_scope(caller: Caller) -> None:
+    """Refuse a caller whose account's connections this sidecar doesn't hold."""
     scope = caller.scope
     # Desktop main opens one account's store and vault together at sidecar startup.
     if (
@@ -450,6 +452,11 @@ def _connector_read(caller: Caller, args: ToolInput, *, name: str) -> dict:
         or get_app_settings().database.uri != scope.db_uri
     ):
         raise ToolRefusal("out_of_scope")
+
+
+def _connector_read(caller: Caller, args: ToolInput, *, name: str) -> dict:
+    scope = caller.scope
+    _require_vault_scope(caller)
     if not scope.work_item_id and scope.flow_agent != "coordinator":
         raise ToolRefusal("not_your_work_item")
     item = _agent_work_item(caller=caller, work_item_id=scope.work_item_id) if scope.work_item_id else None
@@ -531,7 +538,7 @@ class Tool[Args: BaseModel]:
                 payload = await asyncio.to_thread(self._run, capability, arguments)
         except HandoffError as refusal:
             return {"content": [{"type": "text", "text": refusal.agent_text()}], "isError": True}
-        except (ToolRefusal, QuestionError, RuleRefusal) as refusal:
+        except (ToolRefusal, QuestionError, RuleRefusal, DraftPrRefusal) as refusal:
             return {"content": [{"type": "text", "text": str(refusal)}], "isError": True}
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -768,6 +775,32 @@ ASK_USER = Tool(
     input_model=QuestionInput, allowed_agents=_EVERY_AGENT, annotations=_MAIL_WRITE, handler=_ask_user,
     allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}),
 )
+async def _pr_create_draft(caller: Caller, args: DraftPrInput) -> dict:
+    scope = caller.scope
+    await asyncio.to_thread(_require_vault_scope, caller)
+    assert scope.work_item_id is not None
+    item = await asyncio.to_thread(_agent_work_item, caller=caller, work_item_id=scope.work_item_id)
+    result = await draft_pr_calls(db_uri=scope.db_uri).create(
+        session_id=caller.session_id, scope=scope, request=caller.request, item=item, args=args,
+    )
+    return result.model_dump(mode="json")
+
+
+#: The one tool that changes an outside system, so it declares neither destructiveHint nor openWorldHint false.
+#: It carries no requiresUserInteraction mark either: Claude Code would then ignore the hook's allow, and the
+#: Inbox couldn't answer its ask.
+PR_CREATE_DRAFT = Tool(
+    name=DRAFT_PR_TOOL,
+    description=(
+        "Push the work item's branch to one of its repositories and open its draft PR, or return the draft or open"
+        " PR already on the branch. Call it once per repository, after your sign-off. The user sees the repository,"
+        " head, base, title and full body in Cowork and answers Allow once or Deny; nothing reaches GitHub before the"
+        " allow. Returns ask_denied on a deny, and no_answer when the ask closes unanswered after ten minutes. Keep"
+        f" the title and body under {MAX_SANITIZED_STRING_CHARS:,} characters each."
+    ),
+    input_model=DraftPrInput, allowed_agents=DRAFT_PR_AGENTS, annotations={}, handler=_pr_create_draft,
+    needs_factory_context=True,
+)
 MEMORY_PROPOSE = Tool(
     name="memory_propose", description=MEMORY_PROPOSAL_INSTRUCTION, input_model=RuleProposalInput,
     allowed_agents=_EVERY_AGENT, allowed_harnesses=frozenset({"claude_code", "codex_engine"}),
@@ -787,6 +820,6 @@ TOOLS = {
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, STEP_DONE, LIBRARY_READ,
         LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS, SESSION_CLOSE,
-        *MAIL_TOOLS, ASK_USER,
+        *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT,
     )
 }

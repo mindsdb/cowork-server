@@ -14,8 +14,9 @@ from cowork.factory.mcp_bridge import (
     MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
     initialize_result,
 )
+from cowork.factory.draft_prs import draft_pr_calls
 from cowork.factory.mcp_questions import QuestionRequest, question_calls
-from cowork.factory.mcp_tools import ASK_USER, MEMORY_PROPOSE, TOOLS
+from cowork.factory.mcp_tools import ASK_USER, MEMORY_PROPOSE, PR_CREATE_DRAFT, TOOLS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 
 router = APIRouter()
@@ -91,6 +92,11 @@ async def receive_mcp(request: Request) -> Response:
                         await asyncio.to_thread(calls.confirm, call_id=call_id, receipt=receipt)
                 else:
                     await asyncio.to_thread(calls.cancel, call_id=call_id, disconnected=message.method == QUESTION_DISCONNECTED)
+        if message.method in {"notifications/cancelled", QUESTION_DISCONNECTED} and PR_CREATE_DRAFT.allows(capability.scope):
+            original = _question_request(request, message.params.get("requestId"))
+            if original is not None:
+                call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
+                await asyncio.to_thread(draft_pr_calls(db_uri=capability.scope.db_uri).cancel, call_id=call_id)
         return Response(status_code=202)
 
     headers = {}
@@ -114,7 +120,10 @@ async def receive_mcp(request: Request) -> Response:
             if tool is None:
                 return _error(message.id, -32602, "Unknown tool")
             question_request = None
-            if tool is ASK_USER:
+            if tool is PR_CREATE_DRAFT:
+                # The request's identity lets a cancel withdraw the call's ask, and its start stamp bounds the wait.
+                question_request = _question_request(request, message.id)
+            elif tool is ASK_USER:
                 if not supports_receipts:
                     return _error(message.id, -32602, "Restart the Cowork MCP bridge to ask a question")
                 question_request = _question_request(request, message.id)
@@ -125,7 +134,7 @@ async def receive_mcp(request: Request) -> Response:
                 if question_request is not None and question_request.receipt is not None:
                     headers[QUESTION_RECEIPT_HEADER] = question_request.receipt
             except asyncio.CancelledError:
-                if question_request is None:
+                if question_request is None or tool is not ASK_USER:
                     raise
                 # The private listener cancels ongoing requests during graceful shutdown. Let the
                 # bridge reconnect and check whether recovery withdrew this particular question.
