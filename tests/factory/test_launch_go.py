@@ -20,6 +20,7 @@ from sqlmodel import SQLModel
 
 from cowork import app_secret
 from cowork import capability_tokens as caps
+from cowork.coding.project_models import RepositoryResource
 from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.skill_layers import SkillLayers, read_bundle
 from cowork.coding.skill_library import SkillLibraryService
@@ -68,10 +69,13 @@ from cowork.factory.records import (
     StartBoxSessionRecord,
     read_session_record,
 )
+from cowork.factory.repository_memory import memory_root
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
-from cowork.factory.work_items import create_work_item, get_work_item
+from cowork.factory.work_item_contracts import (
+    RepositorySelection, WorkItemCreate, WorkItemPatch, short_work_item_id,
+)
+from cowork.factory.work_items import create_work_item, get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.skill_user_setting import SkillUserSetting
 from cowork.server import create_app
@@ -227,6 +231,24 @@ def plant_memory(store: Store) -> None:
     (project / "lessons.md").write_text("The sync job retries three times.\n")
 
 
+#: The memory.md line for a work item on one GitHub repository whose facts file holds two facts.
+REPOSITORY_FACTS_LINE = (
+    'Repository facts: mindsdb/cowork-server (2). memory_read reads them (scope "repository", repo as listed here).'
+)
+
+
+def plant_repository_facts(store: Store, *, add_resources) -> None:
+    """Put the store's work item on a GitHub repository whose facts file holds two facts."""
+    add_resources(RepositoryResource(
+        id="server", name="server", source_url="https://github.com/MindsDB/cowork-server.git", default_branch="main",
+    ))
+    patch_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id,
+                    patch=WorkItemPatch(repositories=[RepositorySelection(resource_id="server")]))
+    facts = memory_root() / "repositories" / "github.com" / "mindsdb" / "cowork-server" / "lessons.md"
+    facts.parent.mkdir(parents=True)
+    facts.write_text("- Run uv sync --locked before pytest.\n- The parser tests need Python 3.13.\n")
+
+
 async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store, factory_home):
     plant_memory(store)
     recorded_go(store)
@@ -371,6 +393,9 @@ async def test_the_start_box_go_opens_a_session_record_started_by_the_user(store
 
 
 async def test_a_later_agents_go_records_the_flow_step_as_its_starter(store):
+    # A work item with no kind runs Start work alone, so Build's go needs a kind whose flow holds Build.
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).work_kind = "feature"
     build = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", mode="manual")
     recorded_go(store, pick=build)
     session = _session()
@@ -416,6 +441,16 @@ async def test_memory_md_holds_the_frame_alone_without_memory_files(store):
     assert response.status_code == 200
     assert response.json()["memory_md"] == start_work_frame(store)
     assert "cowork-factory:start-work" in start_work_frame(store)
+
+
+async def test_memory_md_names_the_work_items_repositories_and_their_fact_counts(store,
+                                                                                add_work_item_project_resources):
+    plant_repository_facts(store, add_resources=add_work_item_project_resources)
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    assert response.json()["memory_md"] == f"{start_work_frame(store)}\n\n{REPOSITORY_FACTS_LINE}"
 
 
 async def test_memory_md_holds_the_frame_alone_with_memory_off(store, stored_memory_enabled):
@@ -1413,7 +1448,7 @@ def _item_with_id(store: Store, *, work_item_id: str) -> str:
         patch.setattr(FactoryWorkItemRow.model_fields["id"], "default_factory", lambda: work_item_id)
         return create_work_item(
             db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
-            item=WorkItemCreate(title="Retry the upload"),
+            item=WorkItemCreate(title="Retry the upload", work_kind="feature"),
         ).id
 
 

@@ -28,7 +28,7 @@ def test_a_page_id_that_names_a_path_is_not_found():
 
 
 def test_a_tray_send_to_a_page_id_that_names_a_path_is_not_found():
-    request = TraySendRequest(page_id="pg_1/../pg_2", notes=[TraySendNote(note_id="n_1", resolved_version=1, line=1)])
+    request = TraySendRequest(page_id="pg_1/../pg_2", notes=[TraySendNote(note_id="n_1", resolved_version=1, line=1, number=1)])
     with pytest.raises(tray.TrayError) as refused:
         tray.send_notes(db_uri=UNUSED_DB, owner_user_id="owner", request=request)
     assert refused.value.code == "not_found"

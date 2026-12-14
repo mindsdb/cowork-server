@@ -140,8 +140,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
-    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "move another session's Library page to the Trash, where the purge removes it",
-    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person moved to the Trash",
+    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",
+    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person archived",
+    ("/api/v1/factory/library/pages/{page_id}/delete", ("POST",)): "delete an archived Library page and its versions for good",
     ("/api/v1/factory/library/pages/{page_id}/file", ("POST",)): (
         "write a page's stored head over a file the person can't open in Cowork"
     ),
@@ -171,6 +172,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/release", ("POST",)): (
         "move a queued Library tray send to typing, so its notes go into the writer's terminal as the person's input"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/retry", ("POST",)): (
+        "type a stalled Library tray send's notes into the page writer's terminal again as the person's own input"
+    ),
     ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
         "rewrite the person's words in a queued Library tray send's notes before they are typed"
     ),
@@ -181,6 +185,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/send-records/{record_id}/taken", ("POST",)): (
         "mark the person's returned text from Chat or the coordinator's panel taken back into a box, which drops "
         "the only stored copy of the words"
+    ),
+    ("/api/v1/factory/send-records/{record_id}/resolve", ("POST",)): (
+        "close the person's stalled text from Chat or the coordinator's panel, which drops the only stored copy of "
+        "the words its Retry would type again"
     ),
     ("/api/v1/factory/queued-sends", ("GET",)): (
         "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel, "
@@ -218,6 +226,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
+    ("/api/v1/factory/memory/repositories", ("GET",)): (
+        "read every repository fact and each project lesson Cowork saved, with the agent, work item and command "
+        "each came from"),
+    ("/api/v1/factory/memory/repositories/remove", ("POST",)): (
+        "remove a repository fact or a project lesson that later agents read, as a new version of its file"),
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
