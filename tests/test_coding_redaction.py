@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cowork.coding.redaction import redact_text
@@ -111,3 +113,31 @@ def test_an_unquoted_value_keeps_the_closers_it_ran_into(text: str, redacted: st
 def test_a_quoted_or_bracketed_value_is_redacted_whole(text: str) -> None:
     assert redact_text(text) == text.split("=")[0] + "=[redacted]"
     assert "hunter2" not in redact_text(text)
+
+
+@pytest.mark.parametrize("output", [
+    {"stdout": "Authorization: Bearer sk-test-123", "stderr": ""},
+    {"content": "Authorization: Bearer sk-test-123\n"},
+    {"stdout": "Authorization: Bearer sk-test-123\nthe next line", "stderr": ""},
+    {"stdout": "API_KEY=sk-1\nTOKEN=sk-2\n"},
+    {"stdout": 'curl -H "Authorization: Bearer sk-test-123" example.test'},
+    {"text": "the line `Authorization: Bearer sk-test-123`.\r\n\tdone"},
+])
+def test_a_second_redaction_of_an_outputs_stored_json_text_changes_nothing(output: dict[str, str]) -> None:
+    # The hook mapping stores a tool's sanitized output as JSON text, and the stream sanitizes that text again.
+    from cowork.coding.redaction import sanitize
+
+    stored = json.dumps(sanitize(output), ensure_ascii=False)
+
+    assert redact_text(stored) == stored
+    assert "sk-" not in stored
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("Authorization: Bearer [redacted]sk-live-1", "Authorization: Bearer [redacted]"),
+    ('token=[redacted]"sk-live-1', "token=[redacted]"),
+    ("token=[redacted]\\nTOKEN=sk-live-1", "token=[redacted]\\nTOKEN=[redacted]"),
+    ("token=[redacted]\\\\nsk-live-1", "token=[redacted]"),
+])
+def test_text_after_a_redacted_marker_that_is_not_a_closer_or_line_break_is_redacted(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted

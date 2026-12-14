@@ -36,14 +36,29 @@ def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
 _CLOSERS = "\"'`)]}>."
 #: What may open a quoted or bracketed credential, which is redacted whole.
 _OPENERS = "\"'`([{<"
+#: What may follow a value this redactor already replaced, once its text is
+#: JSON-encoded: the closers it kept (a quote escaped or not), then a line
+#: break, escaped, and the text of the next line.
+_AFTER_REDACTED = re.compile(rf'((?:[{re.escape(_CLOSERS)}]|\\")*)(?:(\\[nrt])(.*))?', re.DOTALL)
 
 
 def _redact_value(match: re.Match[str]) -> str:
     """``_SENSITIVE_TEXT``'s label with its value redacted. An unquoted value
     keeps the closers it ran into after its last other character, so
     ``"Bearer sk-1",`` keeps its closing quote. A value that starts quoted or
-    bracketed is redacted whole, closers included."""
+    bracketed is redacted whole, closers included.
+
+    The stream redacts a tool's output again as the JSON text it is stored
+    as, so ``Bearer [redacted]\\n"`` keeps the closers and the escaped line
+    break after the marker, and the next line is redacted on its own. Any
+    other text after the marker is redacted whole with it."""
     label, value = match.group(1), match.group(2)
+    if value.startswith(REDACTED):
+        after = _AFTER_REDACTED.fullmatch(value, len(REDACTED))
+        if after is None:
+            return label + REDACTED
+        closers, line_break, next_line = after.group(1), after.group(2) or "", after.group(3) or ""
+        return label + REDACTED + closers + line_break + _SENSITIVE_TEXT.sub(_redact_value, next_line)
     kept = value.rstrip(_CLOSERS)
     if not kept or value[0] in _OPENERS:
         return label + REDACTED
