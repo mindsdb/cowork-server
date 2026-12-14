@@ -771,6 +771,7 @@ ASK_USER = Tool(
     name="ask_user",
     description="Ask the user one question and wait for the first answer. An unanswered question expires after ten minutes.",
     input_model=QuestionInput, allowed_agents=_EVERY_AGENT, annotations=_MAIL_WRITE, handler=_ask_user,
+    allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}),
 )
 MEMORY_PROPOSE = Tool(
     name="memory_propose", description=MEMORY_PROPOSAL_INSTRUCTION, input_model=RuleProposalInput,
@@ -782,7 +783,8 @@ MEMORY_PROPOSE = Tool(
 MEMORY_READ = Tool(
     name="memory_read",
     description="Read a memory slot's Markdown and latest recorded version. Project scope uses your Cowork project.",
-    input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT, annotations={"readOnlyHint": True},
+    input_model=MemoryReadInput, allowed_agents=_EVERY_AGENT,
+    allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}), annotations={"readOnlyHint": True},
     handler=lambda caller, args: read_memory(scope=caller.scope, args=args),
 )
 TOOLS = {
