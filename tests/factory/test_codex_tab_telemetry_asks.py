@@ -20,6 +20,7 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import SessionStarted
 from cowork.factory.session_rows import read_session_row_in_transaction
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.write_path import read_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
@@ -60,9 +61,10 @@ async def test_a_telemetry_row_points_to_its_terminal_and_its_own_approvals_open
         register_tab(factory_home, seq)
         await _export(server=server, session=SESSION, batch=batch(CODEX_CONVERSATION))
         await _export(server=server, session=SESSION, batch=own_approval(CODEX_CONVERSATION))
-    row = projection(factory_home)
-    assert (row["watch_level"], row["watch_cause"]) == ("telemetry", "no_hooks")
-    assert "asks_in_terminal" in row["watch_codes"] and row["watch_action_code"] == "open_terminal"
+    row = SessionProjection.model_validate(projection(factory_home))
+    assert (row.watch_level, row.watch_cause) == ("telemetry", "no_hooks")
+    # The Agents row's line "Asks show in its terminal", with Open Terminal.
+    assert "asks_in_terminal" in row.watch_codes and row.watch_action_code == "open_terminal"
     assert factory_home.rows(sql="SELECT ask_id FROM asks", parameters=()) == []
     assert ask_events(factory_home.db_uri) == []
 
