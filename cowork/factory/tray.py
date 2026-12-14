@@ -340,8 +340,8 @@ def _require_utf8(*, texts: Sequence[str | None]) -> None:
 
 
 def _owned_page(*, session: Session, owner_user_id: str, page_id: str, trashed: bool = False) -> LibraryPageRow:
-    """The owner's listed page, and with ``trashed`` one in the Trash too:
-    a page moved to the Trash keeps its tray and its open sends, which the
+    """The owner's listed page, and with ``trashed`` an archived one too:
+    an archived page keeps its tray and its open sends, which the
     window still lists, and which a list still returns once lost."""
     for in_trash in (False, True) if trashed else (False,):
         try:
@@ -511,8 +511,8 @@ def _last_return(*, session: Session, owner_user_id: str, page_id: str, in_tray:
 
 def list_notes(*, db_uri: str, owner_user_id: str, page_id: str) -> TrayNoteList:
     """The page's notes still in the tray, oldest first, with the page's
-    writer and the latest return that gave back one of them. A page in the
-    Trash still lists its tray."""
+    writer and the latest return that gave back one of them. An archived
+    page still lists its tray."""
     _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
     with read_transaction(db_uri=db_uri) as session:
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, trashed=True)
@@ -1508,7 +1508,7 @@ def list_sends(*, db_uri: str, owner_user_id: str, page_id: str, open_only: bool
     the open sends, the resolved ones, and each return of a message Cowork
     entered while its notes are in the tray (``_sent_tab_returns``), so the
     window can say for each one that the writer may already hold its notes.
-    A page in the Trash still lists its sends, so the window can see and
+    An archived page still lists its sends, so the window can see and
     resolve them, and the list returns the lost ones."""
     _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
     with read_transaction(db_uri=db_uri) as session:

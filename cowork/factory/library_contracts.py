@@ -3,11 +3,11 @@
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Literal, Self, get_args
+from datetime import UTC, date, datetime
+from typing import Annotated, Literal, get_args
 from uuid import UUID, uuid4
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.source_text import strip_hidden_characters
@@ -28,18 +28,16 @@ ANALYSIS_KINDS = frozenset({
 PAGE_ID_PATTERN = r"^pg_[0-9a-f]{32}$"
 #: A page id that a request or an event carries, checked against ``PAGE_ID_PATTERN``.
 PageId = Annotated[str, StringConstraints(pattern=PAGE_ID_PATTERN)]
-#: The kinds the user may move to the Trash: every kind an agent writes as a
+#: The kinds the user may archive: every kind an agent writes as a
 #: report or an answer, and the user's own source pages. A work item's note,
 #: the project's README, Context, State and Log pages, and a resume card stay.
 #: cowork mirrors this as ``DELETABLE_KINDS`` in
 #: src/renderer/cowork/factory/library/pages.ts.
 DELETABLE_KINDS = ANALYSIS_KINDS | {"answer", "source"}
-#: How long a page stays in the Trash before the purge removes it for good.
-TRASH_RETENTION = timedelta(days=30)
 
 #: The project's own pages, one of each kind per owner and project: the
 #: user's README, and the Context, State and Log that the project's current
-#: coordinator saves (``library.write_page``). None of them goes to the Trash
+#: coordinator saves (``library.write_page``). None of them can be archived
 #: (``DELETABLE_KINDS``).
 ProjectNoteKind = Literal["readme", "context", "state", "log"]
 PROJECT_NOTE_KINDS: tuple[ProjectNoteKind, ...] = get_args(ProjectNoteKind)
@@ -129,14 +127,9 @@ class LibraryPage(BaseModel):
     docs_artifact_id: str | None
     created_at: AwareDatetime
     updated_at: AwareDatetime
+    #: When the user archived the page; None while it is listed. An archived
+    #: page stays until the user deletes it.
     trashed_at: AwareDatetime | None = None
-    #: When the purge removes a page in the Trash; None while it is listed.
-    purge_at: AwareDatetime | None = None
-
-    @model_validator(mode="after")
-    def _purge_after_the_retention(self) -> Self:
-        self.purge_at = None if self.trashed_at is None else self.trashed_at + TRASH_RETENTION
-        return self
 
 
 #: Who saved a version: an agent's session, the user in Cowork, or an edit
