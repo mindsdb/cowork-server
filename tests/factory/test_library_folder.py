@@ -6,8 +6,10 @@ import asyncio
 import errno
 import logging
 import os
+import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import unicodedata
@@ -30,7 +32,7 @@ from cowork.common.paths import BUILD_HOME_NAMES, electron_app_data
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import library, library_folder, worktree_folder_settings
+from cowork.factory import library, library_folder, worktree_folder_settings, write_path
 from cowork.factory.contract import (
     FACTORY_LIBRARY_PAGES_PATH,
     FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH,
@@ -1478,17 +1480,18 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     )
 
 
-def test_a_save_leaves_an_image_already_at_its_name_and_makes_no_images_folder_without_a_paste(
+def test_a_save_counts_an_image_with_the_same_bytes_at_its_name_as_copied_and_makes_no_images_folder_without_a_paste(
     folder_api, factory_home, factory_work_item_project, tmp_path,
 ):
-    """A file in the folder's ``images/`` that has a pasted image's name, as an earlier copy cut short or one from
-    before a rollback leaves it, stays as it is, and the Save copies the rest. A project with no paste gets no
-    ``images/`` in its folder."""
+    """A file in the folder's ``images/`` that holds a pasted image's very bytes under its name, as an earlier Save's
+    copy or one from before a rollback leaves it, counts as copied: it stays the very file it was, and the Save copies
+    the rest. A project with no paste gets no ``images/`` in its folder."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     page_id = _store_page(db_uri=db_uri, project_id=project)
     shot, diagram = (_paste(folder_api, page_id=page_id, data=data) for data in (SHOT, DIAGRAM))
     notes = tmp_path / "notes"
-    _put(folder=notes, path=shot["path"], body=b"The person's own edit of the shot.")
+    earlier = _put(folder=notes, path=shot["path"], body=SHOT)
+    before = _identity(file=earlier)
     other = _add_project(db_uri=db_uri, name="beta", path=factory_home.home / "projects" / "beta")
     _store_page(db_uri=db_uri, project_id=other)
     plain = tmp_path / "plain"
@@ -1498,10 +1501,108 @@ def test_a_save_leaves_an_image_already_at_its_name_and_makes_no_images_folder_w
     no_paste = _save(folder_api, project_id=other, folder=plain)
 
     assert (saved.status_code, no_paste.status_code) == (200, 200)
-    assert _tree(folder=notes / "images") == {
-        Path(shot["path"]).name: b"The person's own edit of the shot.", Path(diagram["path"]).name: DIAGRAM,
-    }
+    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM}
+    assert _identity(file=earlier) == before
     assert not (plain / "images").exists()
+
+
+@pytest.mark.parametrize("held", [
+    pytest.param("the-persons-edit", id="the-persons-edit"),
+    pytest.param("part-written", id="part-written"),
+    pytest.param("folder", id="folder"),
+    pytest.param("link", id="link", marks=POSIX_ONLY),
+])
+def test_a_save_refuses_another_entry_at_a_pasted_images_name_and_changes_nothing(
+    folder_api, factory_home, factory_work_item_project, notes, tmp_path, held,
+):
+    """Any other entry under a pasted image's name in the folder's ``images/`` refuses the Save with
+    ``library_folder_file_exists`` and the path ``images/<name>``, as a different file or a part-written one at a
+    page's path does: the person's own edit of the image, a copy cut short in place on a volume with no exclusive
+    publish, a folder or a link. Nothing on disk tells a part-written copy from the person's file, so the Save
+    replaces neither, and the setting and the folder stay as they were."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot, diagram = (_paste(folder_api, page_id=page_id, data=data) for data in (SHOT, DIAGRAM))
+    at_the_name = notes / diagram["path"]
+    if held == "the-persons-edit":
+        _put(folder=notes, path=diagram["path"], body=b"The person's own edit of the diagram.")
+    elif held == "part-written":
+        _put(folder=notes, path=diagram["path"], body=DIAGRAM[: len(DIAGRAM) // 2])
+    elif held == "folder":
+        (at_the_name / "kept").mkdir(parents=True)
+    else:
+        at_the_name.parent.mkdir()
+        at_the_name.symlink_to(tmp_path / "elsewhere.png")
+    before = _tree(folder=notes)
+
+    response = _save(folder_api, project_id=project, folder=notes)
+
+    assert (response.status_code, response.json()) == (
+        409, {"detail": {"error": "library_folder_file_exists", "path": diagram["path"]}},
+    )
+    assert _tree(folder=notes) == before
+    assert not (notes / shot["path"]).exists()
+    assert folder_api.get(_path(project_id=project)).json()["folder"] is None
+
+
+#: A pasted screenshot of about 256 KiB, a PNG by its first bytes, whose copy a test cuts short.
+LARGE_SHOT = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 1024
+
+#: The Save, run as the sidecar runs it, killed (SIGKILL, as the desktop's quit does once its grace runs out, or a
+#: crash) once it has written half of a pasted image it copies: the sync of a file of the image's size cuts the
+#: file to half its bytes, syncs that, and kills the process.
+SAVE_KILLED_MID_IMAGE_COPY = """
+import os, signal, stat, sys
+from uuid import UUID
+
+import cowork.server  # every model, as the sidecar has them
+from cowork.factory.library_folder import save_library_folder
+
+size, real_fsync = int(sys.argv[5]), os.fsync
+
+
+def cut_then_killed(fd):
+    info = os.fstat(fd)
+    if stat.S_ISREG(info.st_mode) and info.st_size == size:
+        os.ftruncate(fd, size // 2)
+        real_fsync(fd)
+        os.kill(os.getpid(), signal.SIGKILL)
+    real_fsync(fd)
+
+
+os.fsync = cut_then_killed
+save_library_folder(db_uri=sys.argv[1], owner_user_id=sys.argv[2], project_id=UUID(sys.argv[3]), picked=sys.argv[4])
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL is a POSIX process exit")
+def test_a_save_killed_while_it_copies_an_image_leaves_no_part_of_it_and_the_next_save_copies_it_whole(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A Save killed while it writes a pasted image's copy, as the desktop's quit kills a sidecar whose Save outlasts
+    its grace, or a crash, commits nothing, and leaves no part of the image under the image's name: the copy is
+    published whole through a staged file. The person saves the same folder again, and its page shows the whole
+    image."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot = _paste(folder_api, page_id=page_id, data=LARGE_SHOT)
+    _save_page(db_uri=db_uri, page_id=page_id, body=f"# Shot\n\n![The shot]({shot['link']})\n".encode())
+    write_path.dispose_engines()
+
+    killed = subprocess.run(
+        [sys.executable, "-c", SAVE_KILLED_MID_IMAGE_COPY, db_uri, OWNER, project, str(notes), str(len(LARGE_SHOT))],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=120, check=False,
+    )
+
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    assert folder_api.get(_path(project_id=project)).json()["folder"] is None
+    assert not (notes / shot["path"]).exists()
+    again = _save(folder_api, project_id=project, folder=notes)
+    assert again.status_code == 200, again.text
+    assert (notes / shot["path"]).read_bytes() == LARGE_SHOT
+    shown = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/files/{shot['path']}")
+    assert (shown.status_code, shown.content) == (200, LARGE_SHOT)
+    assert (factory_home.home / "library" / project / shot["path"]).read_bytes() == LARGE_SHOT
 
 
 @pytest.mark.parametrize("held", [

@@ -560,25 +560,64 @@ def _store_library() -> Path:
     return store_library_folder(db_uri=op.get_bind().engine.url.render_as_string(hide_password=False))
 
 
+def _staged_image(name: str) -> str:
+    """The hidden name in the store's ``images/`` that the copy of the
+    pasted image ``name`` is written to before it takes ``name``. Only this
+    downgrade makes it, so a copy a crash or a quit cut short there is
+    removed and written again."""
+    return f".{name}.copy-back"
+
+
+def _copy_back_image(*, source: Path, target: Path, name: str) -> bool:
+    """Copy the pasted image ``name`` in ``source`` to ``name`` in
+    ``target``, whole: to its hidden staged name first, private as the
+    preceding build's paste makes an image (``_copy_exclusively``), then to
+    ``name`` only while no entry has it (``_publish``), so a copy cut short
+    by a crash or a quit never shows under the image's name. A regular file
+    at ``name`` that holds the very same bytes (``_same_bytes``) counts as
+    copied, such as the image a paste stored before the project's Save.
+    Returns False, and copies nothing, for any other entry at ``name``,
+    which stays as it is: a different image, or a part-written copy, as a
+    crash inside an in-place copy leaves it on a volume with no hard link."""
+    staged = target / _staged_image(name)
+    if _there(target / name):
+        return _same_bytes(aside=source / name, other=target / name)
+    with suppress(FileNotFoundError):
+        os.unlink(staged)
+    _copy_exclusively(source=source / name, target=staged, mode=0o600)
+    try:
+        _publish(folder=target, aside=staged.name, name=name)
+    except FileExistsError:
+        return _same_bytes(aside=source / name, other=target / name)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(staged)
+    return True
+
+
 def _copy_back_pasted_images() -> None:
     """Copy each image a paste stored in a project's own Library folder,
     each regular file in ``images/`` there under a name a paste gives an
     image (``_PASTED_IMAGE``), to ``images/`` in the project's folder in the
     store's Library folder (``_store_library``). The preceding build places
     every page of the project in the store's Library folder once the folder
-    row is gone, and reads a page's images there. Each copy is made only
-    where no entry has the name (``_copy_exclusively``), private as that
-    build's paste makes an image, and an entry that has the name stays as
-    it is, such as an image a paste stored before the project's Save. The
-    images stay in the project's own folder too, and a file the person keeps
-    in ``images/`` under any other name is never copied.
+    row is gone, and reads a page's images there. Each copy is published
+    whole, private as that build's paste makes an image, and a regular file
+    that already holds the very same bytes counts as copied
+    (``_copy_back_image``). The images stay in the project's own folder
+    too, and a file the person keeps in ``images/`` under any other name is
+    never copied.
 
     An image the downgrade can't copy, as when the project's Library folder
     isn't there, is printed to stderr with where it goes, and the downgrade
     goes on: the image stays in the person's folder, and the preceding build
-    shows its page's alt text until the image is copied there by hand."""
+    shows its page's alt text until the image is copied there by hand. So is
+    an image whose name the store's ``images/`` already gives another file,
+    which stays as it is: the preceding build shows that file until the
+    image is copied over it by hand."""
     store = _store_library()
     unreached = []
+    taken = []
     rows = op.get_bind().exec_driver_sql(
         "SELECT project_id, folder FROM factory_project_library_folders ORDER BY project_id"
     ).all()
@@ -605,18 +644,25 @@ def _copy_back_pasted_images() -> None:
             continue
         for name in names:
             try:
-                _copy_exclusively(source=source / name, target=target / name, mode=0o600)
-            except FileExistsError:
-                continue
+                if not _copy_back_image(source=source, target=target, name=name):
+                    taken.append(f"  {source / name}\n    goes to {target / name}")
             except OSError as error:
                 reason = errno.errorcode.get(error.errno or 0, type(error).__name__)
                 unreached.append(f"  {source / name}\n    goes to {target / name} ({reason})")
+    # Printed rather than logged: the alembic command line configures no logging.
     if unreached:
-        # Printed rather than logged: the alembic command line configures no logging.
         print(
             "The downgrade could not copy these images a paste stored in a project's own Library folder to the "
             "store's Library folder, where the preceding build reads a page's images, so their pages show each "
             "image's alt text there until it is copied by hand:\n" + "\n".join(unreached),
+            file=sys.stderr,
+        )
+    if taken:
+        print(
+            "The downgrade left these images a paste stored in a project's own Library folder where they are, "
+            "since the store's Library folder already gives each one's name another file, such as a different "
+            "image or a copy cut short, which stays as it is. Their pages show that file in the preceding build "
+            "until the image is copied over it by hand:\n" + "\n".join(taken),
             file=sys.stderr,
         )
 

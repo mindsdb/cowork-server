@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -2606,7 +2607,9 @@ def test_the_downgrade_copies_each_pasted_image_back_where_the_preceding_build_r
     downgrade run with it. So the documented downgrade copies each pasted image from the folder's ``images/`` to the
     store's, private as that build's paste makes one, and the image stays in the person's folder too. A file the
     person keeps in ``images/`` is not copied, and an image the store already has under that name, as a paste before
-    the Save stored it, stays as it is."""
+    the Save stored it with the same bytes, counts as copied. An image whose name the store gives another file, such
+    as a copy the person changed in their folder since, leaves the store's file as it is, and the downgrade prints
+    the image and where it goes."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     store_library = factory_home.home / "library"
     if library == "COWORK_LIBRARY_DIR":
@@ -2617,9 +2620,11 @@ def test_the_downgrade_copies_each_pasted_image_back_where_the_preceding_build_r
     page_id = _store_page(db_uri=db_uri, project_id=project, kind="plan")
     pasted = library_files.store_pasted_image(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, data=PNG)
     store_images = store_library / project / "images"
-    earlier = f"{uuid4().hex}.png"
-    _put(folder=store_images, path=earlier, body=b"The store's copy, from a paste before the Save.")
-    _put(folder=own, path=f"images/{earlier}", body=b"The folder's copy, which the person changed since.")
+    earlier, changed = f"{uuid4().hex}.png", f"{uuid4().hex}.png"
+    _put(folder=store_images, path=earlier, body=b"A paste before the Save, which the Save copied.")
+    _put(folder=own, path=f"images/{earlier}", body=b"A paste before the Save, which the Save copied.")
+    _put(folder=store_images, path=changed, body=b"The store's copy, from a paste before the Save.")
+    _put(folder=own, path=f"images/{changed}", body=b"The folder's copy, which the person changed since.")
     _put(folder=own, path="images/mine.png", body=b"The person's own image.")
     in_the_folder = _left_in(own / "images")
 
@@ -2629,12 +2634,74 @@ def test_the_downgrade_copies_each_pasted_image_back_where_the_preceding_build_r
     assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
     image = store_images / Path(pasted.path).name
     assert _left_in(store_images) == {
-        image.name: PNG, earlier: b"The store's copy, from a paste before the Save.",
+        image.name: PNG, earlier: b"A paste before the Save, which the Save copied.",
+        changed: b"The store's copy, from a paste before the Save.",
     }
+    assert sorted(entry.name for entry in store_images.iterdir()) == sorted([image.name, earlier, changed])
     if sys.platform != "win32":
         assert stat.S_IMODE(image.stat().st_mode) == 0o600
     assert _left_in(own / "images") == in_the_folder
     assert "could not copy" not in rolled_back.stderr
+    assert f"  {own / 'images' / changed}\n    goes to {store_images / changed}\n" in rolled_back.stderr + "\n"
+    assert earlier not in rolled_back.stderr
+
+
+#: A pasted screenshot of about 256 KiB, a PNG by its first bytes, whose copy a test cuts short.
+LARGE_SHOT = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 1024
+
+#: The documented downgrade, killed (SIGKILL, as a crash or a closed terminal ends it) once it has written half of a
+#: pasted image it copies back: the sync of a file of the image's size cuts the file to half its bytes, syncs that,
+#: and kills the process.
+DOWNGRADE_KILLED_MID_IMAGE_COPY = """
+import os, signal, stat, sys
+
+size, real_fsync = int(sys.argv[1]), os.fsync
+
+
+def cut_then_killed(fd):
+    info = os.fstat(fd)
+    if stat.S_ISREG(info.st_mode) and info.st_size == size:
+        os.ftruncate(fd, size // 2)
+        real_fsync(fd)
+        os.kill(os.getpid(), signal.SIGKILL)
+    real_fsync(fd)
+
+
+os.fsync = cut_then_killed
+from alembic.config import main
+
+main(argv=["-c", "cowork/factory/alembic.ini", *sys.argv[2:]], prog="alembic")
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL is a POSIX process exit")
+def test_a_downgrade_killed_while_it_copies_an_image_back_leaves_no_part_of_it_and_the_next_one_copies_it_whole(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """The documented downgrade, killed while it writes a pasted image's copy in the store's Library folder, leaves no
+    part of the image under the image's name there, since the copy takes the name only once it is whole. The same
+    downgrade run again copies the whole image, so its page shows it in the preceding build."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="plan")
+    pasted = library_files.store_pasted_image(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, data=LARGE_SHOT)
+    store_image = factory_home.home / "library" / project / pasted.path
+    write_path.dispose_engines()
+
+    killed = subprocess.run(
+        [sys.executable, "-c", DOWNGRADE_KILLED_MID_IMAGE_COPY, str(len(LARGE_SHOT)), "downgrade",
+         LIBRARY_FOLDER_ROLLBACK],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=120, check=False,
+        env={**os.environ, "DATABASE_URI": db_uri},
+    )
+
+    assert killed.returncode == -signal.SIGKILL, killed.stdout + killed.stderr
+    assert not store_image.exists()
+    rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
+    assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
+    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _left_in(store_image.parent) == {store_image.name: LARGE_SHOT}
+    assert sorted(entry.name for entry in store_image.parent.iterdir()) == [store_image.name]
 
 
 def test_the_downgrade_names_each_pasted_image_it_cant_copy_back_and_goes_on(

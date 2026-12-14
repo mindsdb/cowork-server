@@ -20,25 +20,20 @@ from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
 
 from cowork.common.paths import (
-    O_NOFOLLOW,
-    O_NONBLOCK,
     PinnedDir,
     dir_atomic_write,
-    dir_create_exclusively,
     dir_lstat,
-    dir_open,
     dir_rmdir,
     dir_scandir,
     dir_unlink,
     dir_utime,
     file_identity,
     is_child_name,
-    read_bounded,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
-from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, LIBRARY_MAX_FILE_BYTES
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, ResumeCardWritten, ResumeCardWrittenData
 from cowork.factory.library_contracts import (
@@ -81,6 +76,7 @@ from cowork.factory.records import record_page_answer_in_transaction
 from cowork.factory.session_rows import agents_row_name
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
 from cowork.factory.watched_files import (
+    FileRead,
     NamedFileSnapshot,
     _check_parts,
     is_link,
@@ -2410,30 +2406,58 @@ def _remove_copied_image(*, image: _ImageCopy) -> None:
         )
 
 
-def _copy_pasted_image(*, source: PinnedDir, target: PinnedDir, name: str) -> tuple[int, int, int, int, int] | None:
-    """Copy the image at ``name`` in ``source`` to a new file of that name
-    in ``target``, made only where no entry has the name
-    (``dir_create_exclusively``) and given the bits a new file there gets
+def _image_file(*, folder: LibraryFolder, name: str) -> FileRead:
+    """The bytes of the image at ``name`` in ``folder``, opening every folder
+    on the way without following a link, or why there are none: a paste
+    never stores one over ``LIBRARY_MAX_FILE_BYTES``."""
+    return read_named_file(
+        base=folder.base, parts=(*folder.names, name), limit=LIBRARY_MAX_FILE_BYTES, host_root=folder.host_root,
+    )
+
+
+def _holds_the_image(*, target: LibraryFolder, name: str, image: bytes) -> bool:
+    """Whether ``name`` in ``target`` holds ``image``: False for a name no
+    entry has, True for a regular file of the very same bytes, as an earlier
+    Save's copy leaves it. Any other entry refuses with
+    ``LibraryError("library_folder_file_exists", path="images/<name>")``: a
+    different image, a part-written copy, as a crash inside an in-place
+    write leaves it, a link or a folder. Nothing on disk tells a
+    part-written copy from a person's file, so neither is replaced."""
+    held = _image_file(folder=target, name=name)
+    if held == "missing":
+        return False
+    if held == image:
+        return True
+    raise LibraryError("library_folder_file_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}")
+
+
+def _copy_pasted_image(
+    *, source: LibraryFolder, target: LibraryFolder, pinned: PinnedDir, name: str,
+) -> tuple[int, int, int, int, int] | None:
+    """Copy the image at ``name`` in ``source`` to ``name`` in ``target``,
+    which ``pinned`` holds open, through a staged copy published only while
+    no entry has the name (``dir_atomic_write`` with ``create_only``), so a
+    copy cut short by a crash or a quit leaves only a hidden staged file,
+    never a part-written image under its name. Only a volume with no
+    exclusive publish, such as exFAT and FAT32 on macOS, has the bytes
+    written in place. The copy takes the bits a new file there gets
     (``_NEW_FOLDER_FILE_MODE``). Returns the copy's ``file_identity``, or
-    None when it copies nothing: for a name gone meanwhile, a link or
-    anything else but a regular file, which no paste makes, and a name an
-    entry in ``target`` already has, which stays as it is."""
-    try:
-        fd = dir_open(source, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-    except OSError as error:
-        if error.errno in (errno.ENOENT, errno.ELOOP):
-            return None
-        raise
-    try:
-        read = os.fstat(fd)
-        if not stat.S_ISREG(read.st_mode):
-            return None
-        dir_create_exclusively(target, name, chunks=read_bounded(fd, read.st_size), mode=_NEW_FOLDER_FILE_MODE)
-    except FileExistsError:
+    None when it copies nothing: for a name gone meanwhile, a link, a file
+    over ``LIBRARY_MAX_FILE_BYTES`` or anything else but a regular file,
+    none of which a paste makes, and for a name in ``target`` that already
+    holds the very same bytes (``_holds_the_image``). Any other entry at the
+    name, there before the copy or made while it runs, refuses with
+    ``LibraryError("library_folder_file_exists", path="images/<name>")``."""
+    image = _image_file(folder=source, name=name)
+    if not isinstance(image, bytes) or _holds_the_image(target=target, name=name, image=image):
         return None
-    finally:
-        os.close(fd)
-    return file_identity(dir_lstat(target, name))
+    try:
+        dir_atomic_write(pinned, name, content=image, mode=_NEW_FOLDER_FILE_MODE, create_only=True)
+    except FileExistsError:
+        if _holds_the_image(target=target, name=name, image=image):
+            return None
+        raise LibraryError("library_folder_file_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}") from None
+    return file_identity(dir_lstat(pinned, name))
 
 
 def _copy_pasted_images(
@@ -2445,10 +2469,13 @@ def _copy_pasted_images(
     to its own folder, so once the page's file lives in the new folder, the
     link, the image route (``LibraryRoots.project_folder``) and the person's
     own editor all read the image there. Only a regular file under a name a
-    paste gives an image (``IMAGE_ID``) counts, and each copy is made only
-    where no entry has its name (``_copy_pasted_image``): an entry there
-    stays as it is, such as an earlier copy from a Save cut short or from
-    before a rollback, which holds the same image under its uuid4 name. The
+    paste gives an image (``IMAGE_ID``) counts, and each copy is published
+    whole, only where no entry has its name (``_copy_pasted_image``). A
+    regular file there that holds the very same bytes counts as copied, as
+    an earlier Save's copy or one from before a rollback does, and any other
+    entry at the name refuses with
+    ``LibraryError("library_folder_file_exists", path="images/<name>")``, as
+    a different file or a part-written one at a page's path does. The
     images stay in the store's Library folder, as the pages' files do.
 
     Each image the copy makes joins ``images`` once it is made, and
@@ -2472,11 +2499,9 @@ def _copy_pasted_images(
     target = _own_folder(folder=folder).below(PASTED_IMAGES_DIRNAME)
     try:
         folders.extend(made for made in _missing_folders(folder=target) if made not in folders)
-        with _page_folder(folder=source, create=False) as from_folder, _page_folder(
-            folder=target, create=True,
-        ) as to_folder:
+        with _page_folder(folder=target, create=True) as pinned:
             for name in names:
-                made = _copy_pasted_image(source=from_folder, target=to_folder, name=name)
+                made = _copy_pasted_image(source=source, target=target, pinned=pinned, name=name)
                 if made is not None:
                     images.append(_ImageCopy(folder=target, name=name, identity=made))
     except OSError as error:
