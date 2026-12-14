@@ -30,13 +30,14 @@ from cowork.factory.contract import (
     ExtraFolders,
     ExtraFoldersWrite,
 )
-from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.environment import factory_owner_user_id, require_factory_owner
 from cowork.factory.event_stream import event_frames, parse_after, parse_event_id, stream_position
 from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
 from cowork.factory.launch_routes import factory_route, router as launch_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
+from cowork.factory.mail_history import MailHistory, read_history
 from cowork.factory.new_work_coordinator import router as new_work_coordinator_router
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
 from cowork.factory.otlp import router as otlp_router
@@ -99,6 +100,18 @@ router.include_router(records_delete_router)
 
 def _db_uri() -> str:
     return get_app_settings().database.uri
+
+
+@router.get("/sessions/{session_id}/messages", dependencies=[Depends(require_single_user)])
+def agent_messages(
+    session_id: str, owner: str = Depends(require_factory_owner),
+    before: str | None = Query(default=None, min_length=1, max_length=64),
+    revision: str | None = Query(default=None, min_length=1, max_length=64),
+) -> MailHistory:
+    history = read_history(db_uri=_db_uri(), owner=owner, session_id=session_id, before=before, revision=revision)
+    if history is None:
+        raise HTTPException(status_code=404, detail="session_not_found")
+    return history
 
 
 @router.post("/work-items/{work_item_id}/gate", dependencies=[Depends(require(WindowProof))], status_code=201)

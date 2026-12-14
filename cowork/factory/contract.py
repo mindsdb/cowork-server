@@ -915,9 +915,12 @@ def _absolute_path(value: str) -> str:
     return value
 
 
-CodexHomeText = Annotated[
+HostedConfigPath = Annotated[
     str, StringConstraints(min_length=1, max_length=CODEX_HOME_MAX_CHARS), AfterValidator(_absolute_path),
 ]
+
+CodexHomeText = HostedConfigPath
+
 
 #: The longest ask id the go check takes. Desktop main refuses a longer one
 #: before it asks. Mirrored in cowork's src/shared/factory-contract.ts.
@@ -1208,6 +1211,10 @@ class HostedTabSpawned(BaseModel):
     extra_dirs: list[str]
     resume_effort: str | None
     permission_pick: PermissionModeFlag | None
+    #: The actual Claude launch can offer bypass even when its current mode is plan.
+    bypass_available: bool | None = Field(default=None, strict=True)
+    #: Absolute profile used by this Claude process. Omitted by older desktops.
+    claude_config_dir: HostedConfigPath | None = None
     #: The tab row keeps none of it. ``none`` names the agent's missing tools
     #: on its Agents row (``hosted_tabs.record_spawned``).
     cowork_tools: CoworkTools
@@ -1215,7 +1222,7 @@ class HostedTabSpawned(BaseModel):
     #: tab's login shell sets it to an absolute path, else ``~/.codex``. None
     #: on Claude Code. The rollout reader finds a usage limit's reset time
     #: under it, since the sidecar's own environment may name another home.
-    codex_home: CodexHomeText | None = None
+    codex_home: HostedConfigPath | None = None
     #: True when the process runs Codex's trust step, as a launch that opened
     #: the trust step does, and as desktop main does in place of a restore's,
     #: Resume's or Reopen's ``codex resume``, or of a Start again's start line,

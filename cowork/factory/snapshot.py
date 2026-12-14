@@ -357,6 +357,7 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
             or_(col(FactoryEventRow.work_item_id).is_not(None), col(FactoryWorkItemMember.work_item_id).is_not(None)),
             or_(
                 col(FactoryEventRow.kind).in_(INBOX_CHANGE_KINDS),
+                (FactoryEventRow.kind == "mail.wake_blocked") & (col(FactoryEventRow.data)["reason"].as_string() != "no_wait"),
                 FactoryEventRow.kind == "work_item.created",
                 (FactoryEventRow.kind == "work_item.changed") & user_change,
             ),
