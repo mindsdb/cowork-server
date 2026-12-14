@@ -32,7 +32,7 @@ from cowork.factory.contract import (
     StartHarness,
     supports_launch_mode,
 )
-from cowork.factory.coordinator import coordinator_project, coordinator_start_line
+from cowork.factory.coordinator import coordinator_project, coordinator_start_line, project_coordinator_launch
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import (
     FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
@@ -48,7 +48,6 @@ from cowork.factory.library_update import check_update_page
 from cowork.factory.mail import write_notice_in_transaction
 from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import coordinator_launch_in_transaction
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.work_item_contracts import (
     FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem, WorkItemCreate, WorkKind,
@@ -405,8 +404,8 @@ def _record_click(
             or (by_coordinator and (proposal.harness, pick.harness) != ("claude_code", "claude_code"))
             or _coordinator_proposal_refused(session=session, row=row, proposal=proposal)):
         raise AskError(status_code=422, body={"detail": "unsupported_start_proposal"})
-    if proposal.flow_agent == "coordinator" and coordinator_launch_in_transaction(
-        session=session, user_id=row.user_id, project_id=row.project_id,
+    if proposal.flow_agent == "coordinator" and project_coordinator_launch(
+        session=session, owner=row.user_id, project_id=row.project_id,
     ) is not None:
         raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
     start_line = proposal.start_line

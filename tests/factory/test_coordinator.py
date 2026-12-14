@@ -34,7 +34,7 @@ from cowork.factory.kind_of_work import seed_kind_of_work
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mail import read_mail, send_mail, wait_for_mail
-from cowork.factory.models import AskRow, FactoryWorkItemRow
+from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorkItemRow
 from cowork.factory.records import ProposalSessionRecord, StartBoxSessionRecord, read_interventions, read_session_record
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import AgentProposal, propose_agent
@@ -543,6 +543,25 @@ async def test_a_coordinator_that_exited_cleanly_leaves_the_project_without_one(
         session_id = await _stopped_coordinator(client, factory_home, factory_work_item_project)
         await _exited(client, session_id=session_id, seq=_launch_seq(factory_home, session_id=session_id),
                       quitting=False, exit_code=0)
+        read = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()
+        second = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
+    assert read["coordinator"] is None
+    assert second.status_code == 201, second.text
+
+
+async def test_a_failed_coordinator_whose_launch_was_cancelled_is_not_the_projects_one(
+    api, factory_home, factory_work_item_project,
+):
+    """A cancelled launch is never relaunched, so a failed coordinator whose launch was cancelled has no Resume
+    to offer: the read answers no coordinator, as ``coordinator_lifecycle.current_launch`` skips that launch too,
+    and the start route starts a new one."""
+    params = {"project_id": factory_work_item_project}
+    async with api as client:
+        session_id = await _stopped_coordinator(client, factory_home, factory_work_item_project)
+        await _exited(client, session_id=session_id, seq=_launch_seq(factory_home, session_id=session_id),
+                      quitting=False, exit_code=1)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(FactoryLaunchCancellation(session_id=session_id, ask_id="cancelled-go"))
         read = (await client.get(FACTORY_COORDINATOR_PATH, params=params, headers=BEARER)).json()
         second = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
     assert read["coordinator"] is None

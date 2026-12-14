@@ -18,7 +18,7 @@ from cowork.factory.contract import HostedHarness
 from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, read_card
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction
 from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionState
@@ -49,9 +49,7 @@ class CoordinatorProject(BaseModel):
 
 
 class FactoryCoordinatorSession(BaseModel):
-    """The project's coordinator: the one whose launch is open or that is Stopped, even past its process
-    (``coordinator_lifecycle.current_launch``), or else one whose process failed while Cowork ran and that still
-    offers Resume (``session_launches.coordinator_launch_in_transaction``). Mirrored in cowork's
+    """The project's coordinator (``project_coordinator_launch``). Mirrored in cowork's
     src/shared/factory-contract.ts."""
 
     session_id: str
@@ -185,6 +183,15 @@ def coordinator_project(*, session: Session, project_id: str) -> CoordinatorProj
     )
 
 
+def project_coordinator_launch(*, session: Session, owner: str, project_id: str) -> FactoryEventRow | None:
+    """The project's one coordinator, read in the caller's transaction: the open or Stopped one, a Stopped one past
+    its process included (``coordinator_lifecycle.current_launch``), or else one whose process failed while Cowork
+    ran and that still offers Resume (``session_launches.coordinator_launch_in_transaction``). The panel shows it,
+    and a coordinator proposal's go refuses to start a second beside it."""
+    return (current_launch(session=session, owner=owner, project_id=project_id)
+            or coordinator_launch_in_transaction(session=session, user_id=owner, project_id=project_id))
+
+
 def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoordinator:
     """The project's coordinator name, the owner's coordinator there (``FactoryCoordinatorSession`` says which), its
     lifecycle card, its replies and the agents started from its proposals, from one snapshot."""
@@ -192,10 +199,7 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         project = coordinator_project(session=session, project_id=project_id)
         replies = _replies(session=session, owner=owner, project=project)
         started = _started(session=session, owner=owner, project=project)
-        # The open or Stopped coordinator, a Stopped one past its process included, or else one whose
-        # process failed while Cowork ran and that still offers Resume.
-        launch = (current_launch(session=session, owner=owner, project_id=project.project_id)
-                  or coordinator_launch_in_transaction(session=session, user_id=owner, project_id=project.project_id))
+        launch = project_coordinator_launch(session=session, owner=owner, project_id=project.project_id)
         if launch is None or launch.session_id is None:
             return FactoryCoordinator(
                 project_id=project.project_id, name=project.name, coordinator=None, replies=replies, started=started,
