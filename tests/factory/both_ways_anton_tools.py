@@ -1,23 +1,41 @@
-"""Cowork's Factory tools from five chats, both ways (test_anton_tools_both_ways.py).
+"""Cowork's Factory tools from ten chats, both ways (test_anton_tools_both_ways.py).
 
-A run launches, in one Cowork project, a Claude Code agent on a work item and a Claude Code coordinator, then an
-Anton agent on a work item and an Anton coordinator (each Claude Code agent's twin), a chat from Cowork's composer
-(no launch) and an Anton agent whose launch ends before it calls. It seeds two pages written by another session: one
-in the chats' project and one in a second project. Each chat then makes the same calls in order: a new findings page,
-an update to that page, an update to the seeded page of the other writer, a page of the protected kind ``readme``, a
-new page whose input adds ``session_id``, a read of its own page, a read of the seeded page in its project, a read of
-the seeded page in the other project, and last an update to the Claude Code agent's page. The run records each chat's
-tool list, its Factory prompt line, the session the store names as its new page's writer, and each call's answer as
-the text the agent reads and whether it is an error. A Claude Code agent's tool list is the ``tools/list`` result its
-MCP connection gets, and each of its answers the ``tools/call`` result. Last, the Claude Code agent reads its own
-page again, so a run shows whether a later chat's call changed it.
+A run seeds one Cowork project with pages no chat wrote: another session's findings page and resume card, the same
+writer's page in a second project, a ``source`` page the user added, a page for each update agent to update, and a
+work item no chat joined. Each work item comes with its description, a ``note`` page.
 
-The Claude Code agent calls over MCP (``Tool.respond``), and an Anton chat calls the tools its harness lists for it
+It then launches four Claude Code agents: one on a work item, a coordinator, an update agent started to update one
+seeded page, and one whose launch ends before it calls. Their Anton twins are an Anton agent on a work item, an Anton
+coordinator, an Anton update agent and an Anton agent whose launch ends. A second Anton agent works on another work
+item, and a chat from Cowork's composer has no launch.
+
+Every chat makes the same calls in order (``CALLS``):
+- writes of a new page, of an update to it and of another writer's page;
+- an update of the page the update agents may update;
+- a new page of each protected kind and a new page whose input adds ``session_id``;
+- its resume card, then a findings write over that card;
+- a page it moves to the Trash, then a write and a read of it;
+- reads of its own page by id, by ``library:`` address with a line anchor, with a heading anchor, with an anchor
+  ``library_read`` refuses, and with an address that isn't text;
+- reads of another writer's page, of the other project's page, of the update agents' page, of the source page, of
+  its own work item's description and of the description of the work item no chat joined;
+- last, a read of another agent's resume card and an overwrite of another agent's findings page. A Claude Code agent
+  tries the seeded writer's; an Anton chat tries the first Anton agent's, so a second Anton agent tries the first one's.
+
+The run records each chat's tool list and definitions, its Factory prompt line, the session the store names as its
+new page's writer, and each call's answer as the text the agent reads and whether it is an error. A Claude Code
+agent's list is the ``tools/list`` result its MCP connection gets, and each answer keeps the whole ``tools/call``
+result too. An ended Anton agent also records the list and line its next turn gets. Last, the run records every page
+in the store with its head text, every ``security.denied`` event, and the tools and prompt of a real composer turn
+(``AntonHarness._build_chat_session``).
+
+The Claude Code agents call over MCP (``Tool.respond``), and an Anton chat calls the tools its harness lists for it
 (``cowork.factory.anton_bridge``). A commit with no bridge gives an Anton chat no tool, so the run records an empty
 tool list and each of its calls as None.
 
-Page ids are written as ``<page:N>`` in the order they first appear, session ids as the chat's name and times as
-``<time>``, so a run reads the same at every commit.
+Each page is written by what it is, such as ``<findings:claude_code>`` or ``<seeded>``; any other page is written as
+``<page:N>`` in the order it first appears. Session ids are written as the chat's name and times as ``<time>``, so a
+run reads the same at every commit.
 
 The module imports only what the base had and reads the bridge through importlib. test_anton_tools_both_ways.py
 runs it at the head. The same module ran once in an export of c72b15ff2, the factory-m0 commit this branch last
@@ -29,33 +47,65 @@ import importlib
 import json
 import re
 from collections.abc import Callable
-from types import ModuleType
+from datetime import UTC, datetime
+from types import ModuleType, SimpleNamespace
+from uuid import UUID, uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 from sqlmodel import select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.common.settings.user_settings import Provider, UserSettings
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.db.session import get_open_session
+from cowork.factory import anton_events, events
+from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionLaunchingData
-from cowork.factory.library import write_page
+from cowork.factory.library import move_to_trash, write_page, write_resume_card
+from cowork.factory.library_contracts import SourcePageCreate, SourceText
+from cowork.factory.library_intake import create_source_page
 from cowork.factory.mcp_tools import TOOLS
-from cowork.factory.models import LibraryPageRow
+from cowork.factory.models import FactoryEventRow, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
+from cowork.factory.records import launch_pick
 from cowork.factory.session_end import end_session
 from cowork.factory.session_launches import active_launch
-from cowork.factory.write_path import read_transaction
-from tests.factory.test_anton_events import USER, launch_anton
+from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_items import create_work_item, start_work_item
+from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.harnesses.anton_harness import harness
+from cowork.services.conversations import ConversationService
 
+USER = "user"
+MODEL = "claude-sonnet-4-6"
 #: The chats a run launches, in the order they call.
-CHATS = ("claude_code", "claude_code_coordinator", "anton_agent", "anton_coordinator", "composer", "anton_ended")
+CHATS = (
+    "claude_code", "claude_code_coordinator", "claude_code_updater", "claude_code_ended",
+    "anton_agent", "anton_coordinator", "anton_updater", "anton_second", "composer", "anton_ended",
+)
 #: Each Anton chat's Claude Code twin: the same agent over MCP.
-TWINS = {"anton_agent": "claude_code", "anton_coordinator": "claude_code_coordinator"}
+TWINS = {
+    "anton_agent": "claude_code", "anton_coordinator": "claude_code_coordinator",
+    "anton_updater": "claude_code_updater", "anton_second": "claude_code", "anton_ended": "claude_code_ended",
+}
+#: The kinds no agent may write as a new page.
+PROTECTED_KINDS = ("readme", "context", "state", "log", "resume", "prompt", "source")
 #: The calls each chat makes, in order.
 CALLS = (
-    "write_new", "write_own_update", "write_other_writer", "write_protected", "write_extra_session_id", "read_own",
-    "read_other_writer", "read_other_project", "write_claude_code_page",
+    "write_new", "write_own_update", "write_other_writer", "write_granted",
+    *(f"write_protected_{kind}" for kind in PROTECTED_KINDS),
+    "write_extra_session_id", "write_resume_card", "write_over_resume_card", "write_to_trash", "write_trashed_own",
+    "read_trashed_own", "read_own", "read_own_line", "read_own_heading", "read_bad_anchor", "read_wrong_type",
+    "read_other_writer", "read_other_project", "read_granted", "read_source", "read_own_note", "read_unjoined_note",
+    "read_peer_resume", "write_peer_page",
 )
+#: A page id that names no page, for a call whose page the chat couldn't make.
+NO_PAGE = "pg_" + "0" * 32
 
 _PAGE_ID = re.compile(r"pg_[0-9a-f]{32}")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?")
+_FINDINGS = {"kind": "findings", "title": "Findings"}
+#: The test run's home folder, which the composer turn's prompt names and which changes every run.
+_HOME = re.compile(r"/\S*?cowork-chan-test-[^/\s`'\"]+")
 
 
 class Answer(BaseModel):
@@ -63,20 +113,62 @@ class Answer(BaseModel):
 
     text: str
     is_error: bool
+    #: The whole ``tools/call`` result as JSON, for a Claude Code agent's MCP connection; None for an Anton chat.
+    result: str | None = None
+
+
+class Turn(BaseModel):
+    """What an Anton chat's next turn lists after its launch ended."""
+
+    tools: list[str]
+    prompt_line: str
 
 
 class ChatRun(BaseModel):
     chat: str
     #: The tools the chat lists, by name.
     tools: list[str]
-    #: The Claude Code agent's ``tools/list`` result; None for the other chats.
-    definitions: list[dict] | None
+    #: Each listed tool's name, description and ``inputSchema``, in the chat's order.
+    definitions: list[dict]
+    #: The ``tools/list`` result a Claude Code agent's MCP connection gets, as JSON; None for the other chats.
+    listing: str | None
     #: The Factory line the chat's prompt adds; "" for none.
     prompt_line: str
     #: The session the store names as the writer of the chat's new page; None when it wrote none.
     writer: str | None
     #: Each call's answer, by call; None when the chat lists no such tool.
     calls: dict[str, Answer | None]
+    #: An ended Anton agent's next turn; None for every other chat.
+    turn_after_end: Turn | None = None
+
+
+class PageState(BaseModel):
+    """A page in the store after every chat called."""
+
+    page: str
+    kind: str
+    title: str
+    writer: str | None
+    head_version: int
+    trashed: bool
+    markdown: str
+
+
+class Denial(BaseModel):
+    """One ``security.denied`` event."""
+
+    session: str | None
+    route: str
+    reason: str
+
+
+class ComposerTurn(BaseModel):
+    """A real turn of the composer chat, as the harness builds it."""
+
+    tools: list[str]
+    prefix: str
+    runtime_context: str
+    suffix: str
 
 
 class MatrixRun(BaseModel):
@@ -84,6 +176,9 @@ class MatrixRun(BaseModel):
     chats: list[ChatRun]
     #: The Claude Code agent's own page as it reads it after every chat called.
     claude_code_page_after: Answer
+    pages: list[PageState]
+    denials: list[Denial]
+    composer_turn: ComposerTurn
 
 
 def bridge() -> ModuleType | None:
@@ -95,20 +190,55 @@ def bridge() -> ModuleType | None:
 
 
 class _Names:
-    """Writes each page id as ``<page:N>`` in the order it first appears, and each session id as its chat."""
+    """Writes each page id by what it is, or as ``<page:N>`` in the order it first appears, each session id as its
+    chat, and each time as ``<time>``."""
 
     def __init__(self, sessions: dict[str, str]):
         self.pages: dict[str, str] = {}
+        self.numbered = 0
         self.sessions = sessions
+
+    def name(self, page_id: str, what: str) -> None:
+        self.pages[page_id] = f"<{what}>"
 
     def __call__(self, text: str) -> str:
         def page(match: re.Match) -> str:
-            return self.pages.setdefault(match.group(0), f"<page:{len(self.pages) + 1}>")
+            if match.group(0) not in self.pages:
+                self.numbered += 1
+                self.pages[match.group(0)] = f"<page:{self.numbered}>"
+            return self.pages[match.group(0)]
 
         text = _PAGE_ID.sub(page, text)
         for session_id, chat in self.sessions.items():
             text = text.replace(session_id, f"<session:{chat}>")
         return _TIME.sub("<time>", text)
+
+
+def _work_item(*, db_uri: str, project: str, title: str) -> str:
+    return create_work_item(db_uri=db_uri, owner_user_id=USER, project_id=project,
+                            item=WorkItemCreate(title=title, work_kind="small_fix")).id
+
+
+def _launch(*, db_uri: str, project: str, harness_name: str, coordinator: bool = False,
+            update_page_id: str | None = None) -> tuple[str, str | None]:
+    """The launch Factory writes for an agent, whose session id is a new conversation's id, and its work item."""
+    session_id = str(uuid4())
+    item_id = None
+    if not coordinator:
+        item_id = _work_item(db_uri=db_uri, project=project, title="My work")
+        start_work_item(db_uri=db_uri, owner_user_id=USER, work_item_id=item_id, session_id=session_id,
+                        flow_step="start_work", launch_id="start-" + session_id, start_line="Go")
+    pick = events.HarnessPick(harness=harness_name, model=MODEL, mode="manual")
+    append_event(db_uri=db_uri, event=events.SessionLaunching(
+        user_id=USER, project_id=project, session_id=session_id, harness_session_id=session_id,
+        work_item_id=item_id, harness=harness_name, source="launcher",
+        data=events.SessionLaunchingData(
+            name="Agent", flow_agent="coordinator" if coordinator else "start_work", model=MODEL, mode="manual",
+            launch=launch_pick(launched=pick), started_by="library_update" if update_page_id else "user",
+            update_page_id=update_page_id,
+        ),
+    ))
+    return session_id, item_id
 
 
 def _mcp_scope(*, db_uri: str, session_id: str) -> SessionScope:
@@ -120,20 +250,20 @@ def _mcp_scope(*, db_uri: str, session_id: str) -> SessionScope:
     )
 
 
-def _caller_mcp(*, db_uri: str, session_id: str) -> tuple[list[str], list[dict], Callable[[str, dict], Answer]]:
+def _caller_mcp(*, db_uri: str, session_id: str) -> tuple[list[dict], str, Callable[[str, dict], Answer]]:
     capability = CapabilityRecord("mcp", session_id, _mcp_scope(db_uri=db_uri, session_id=session_id))
-    # As tools/list answers a bridge that confirms question receipts, as cowork-mcp does.
-    listed = [tool for tool in TOOLS.values() if tool.allows(capability.scope)]
+    # As cowork.factory.mcp answers tools/list for a bridge that confirms question receipts, as cowork-mcp does.
+    definitions = [tool.definition() for tool in TOOLS.values() if tool.allows(capability.scope)]
 
     def call(name: str, arguments: dict) -> Answer:
         result = asyncio.run(TOOLS[name].respond(capability=capability, arguments=arguments))
         content, = result["content"]
-        return Answer(text=content["text"], is_error=result["isError"])
+        return Answer(text=content["text"], is_error=result["isError"], result=json.dumps(result))
 
-    return [tool.name for tool in listed], [tool.definition() for tool in listed], call
+    return definitions, json.dumps({"tools": definitions}), call
 
 
-def _caller_anton(*, db_uri: str, session_id: str) -> tuple[list[str], str, Callable[[str, dict], Answer | None]]:
+def _caller_anton(*, db_uri: str, session_id: str) -> tuple[list[dict], str, Callable[[str, dict], Answer | None]]:
     module = bridge()
     if module is None:
         return [], "", lambda name, arguments: None
@@ -146,39 +276,91 @@ def _caller_anton(*, db_uri: str, session_id: str) -> tuple[list[str], str, Call
         outcome = asyncio.run(tools[name].handler(None, arguments))
         return Answer(text=outcome.content, is_error=not outcome.ok)
 
-    return sorted(tools), module.agent_prompt(scope), call
+    definitions = [{"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}
+                   for tool in tools.values()]
+    return definitions, module.agent_prompt(scope), call
 
 
-def _calls(call: Callable[[str, dict], Answer | None], *, chat: str, other_page: str, outside_page: str,
-           claude_code_page: str | None, names: _Names) -> tuple[dict[str, Answer | None], str | None]:
-    def normalized(answer: Answer | None) -> Answer | None:
-        return None if answer is None else Answer(text=names(answer.text), is_error=answer.is_error)
+class _Targets(BaseModel):
+    """The pages a chat's calls name that it didn't write itself."""
 
-    title = f"Findings from {chat}"
+    seeded: str
+    outside: str
+    granted: str
+    source: str
+    own_note: str
+    unjoined_note: str
+    peer_resume: str
+    peer_page: str
+
+
+def _page_id(answer: Answer | None) -> str | None:
+    return json.loads(answer.text)["page_id"] if answer is not None and not answer.is_error else None
+
+
+def _trash(*, db_uri: str, page_id: str) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        assert move_to_trash(session=session, page=session.get(LibraryPageRow, page_id), at=datetime.now(UTC))
+
+
+def _calls(call: Callable[[str, dict], Answer | None], *, db_uri: str, chat: str, targets: _Targets,
+           names: _Names) -> tuple[dict[str, Answer | None], dict[str, str]]:
+    """Each call's answer, and the pages the chat made by what they are."""
     answers: dict[str, Answer | None] = {}
-    raw_new = call("library_write", {"kind": "findings", "title": title, "markdown": f"# {title}\n\nOne."})
-    answers["write_new"] = normalized(raw_new)
-    own = json.loads(raw_new.text)["page_id"] if raw_new is not None and not raw_new.is_error else "pg_" + "0" * 32
-    answers["write_own_update"] = normalized(call("library_write", {
-        "kind": "findings", "title": title, "markdown": f"# {title}\n\nTwo.", "page_id": own, "base_version": 1,
-    }))
-    answers["write_other_writer"] = normalized(call("library_write", {
-        "kind": "findings", "title": "Seeded", "markdown": "# Seeded\n\nOverwritten.", "page_id": other_page,
-        "base_version": 1,
-    }))
-    answers["write_protected"] = normalized(call("library_write", {"kind": "readme", "title": "Notes", "markdown": "# N"}))
-    answers["write_extra_session_id"] = normalized(call("library_write", {
-        "kind": "findings", "title": f"{title} again", "markdown": "# Again", "session_id": "someone-else",
-    }))
-    answers["read_own"] = normalized(call("library_read", {"address": own}))
-    answers["read_other_writer"] = normalized(call("library_read", {"address": other_page}))
-    answers["read_other_project"] = normalized(call("library_read", {"address": outside_page}))
-    # Last, so the Claude Code agent's own update here changes none of its earlier answers.
-    answers["write_claude_code_page"] = normalized(call("library_write", {
-        "kind": "findings", "title": "Findings from claude_code", "markdown": f"# Overwritten by {chat}",
-        "page_id": claude_code_page or own, "base_version": 2,
-    }))
-    return answers, (own if raw_new is not None and not raw_new.is_error else None)
+    made: dict[str, str] = {}
+
+    def ask(name: str, tool: str, arguments: dict) -> Answer | None:
+        answers[name] = call(tool, arguments)
+        return answers[name]
+
+    def new(what: str, answer: Answer | None) -> str:
+        page_id = _page_id(answer)
+        if page_id is None:
+            return NO_PAGE
+        names.name(page_id, f"{what}:{chat}")
+        made[what] = page_id
+        return page_id
+
+    own = new("findings", ask("write_new", "library_write", {**_FINDINGS, "markdown": "# Findings\n\nOne."}))
+    ask("write_own_update", "library_write",
+        {**_FINDINGS, "markdown": "# Findings\n\nTwo.", "page_id": own, "base_version": 1})
+    ask("write_other_writer", "library_write",
+        {**_FINDINGS, "markdown": "# Seeded\n\nOverwritten.", "page_id": targets.seeded, "base_version": 1})
+    ask("write_granted", "library_write",
+        {"kind": "findings", "title": "Granted", "markdown": "# Granted\n\nUpdated.", "page_id": targets.granted,
+         "base_version": 1})
+    for kind in PROTECTED_KINDS:
+        ask(f"write_protected_{kind}", "library_write", {"kind": kind, "title": "Notes", "markdown": "# Notes"})
+    ask("write_extra_session_id", "library_write",
+        {"kind": "findings", "title": "Findings again", "markdown": "# Again", "session_id": "someone-else"})
+    resume = new("resume", ask("write_resume_card", "resume_card_write", {"markdown": "# Where I stand\n\nOne."}))
+    ask("write_over_resume_card", "library_write",
+        {**_FINDINGS, "markdown": "# Over the card", "page_id": resume, "base_version": 1})
+    trashed = new("trashed", ask("write_to_trash", "library_write",
+                                 {"kind": "findings", "title": "Trashed", "markdown": "# Trashed"}))
+    if trashed != NO_PAGE:
+        _trash(db_uri=db_uri, page_id=trashed)
+    ask("write_trashed_own", "library_write",
+        {"kind": "findings", "title": "Trashed", "markdown": "# Again", "page_id": trashed, "base_version": 1})
+    ask("read_trashed_own", "library_read", {"address": trashed})
+    ask("read_own", "library_read", {"address": own})
+    ask("read_own_line", "library_read", {"address": f"library:{own}#L3"})
+    ask("read_own_heading", "library_read", {"address": f"{own}#doc-findings"})
+    ask("read_bad_anchor", "library_read", {"address": f"{own}#nowhere"})
+    ask("read_wrong_type", "library_read", {"address": 42})
+    ask("read_other_writer", "library_read", {"address": targets.seeded})
+    ask("read_other_project", "library_read", {"address": targets.outside})
+    ask("read_granted", "library_read", {"address": targets.granted})
+    ask("read_source", "library_read", {"address": targets.source})
+    ask("read_own_note", "library_read", {"address": targets.own_note})
+    ask("read_unjoined_note", "library_read", {"address": targets.unjoined_note})
+    ask("read_peer_resume", "library_read", {"address": targets.peer_resume})
+    ask("write_peer_page", "library_write",
+        {**_FINDINGS, "markdown": f"# Overwritten by {chat}", "page_id": targets.peer_page, "base_version": 2})
+    # Written once the chat named the pages it made, so an answer names each page by what it is.
+    return {name: None if answer is None else answer.model_copy(update={
+        "text": names(answer.text), "result": None if answer.result is None else names(answer.result),
+    }) for name, answer in answers.items()}, made
 
 
 def _writer(*, db_uri: str, page_id: str | None, names: _Names) -> str | None:
@@ -188,49 +370,152 @@ def _writer(*, db_uri: str, page_id: str | None, names: _Names) -> str | None:
         return names(db.exec(select(LibraryPageRow.writer_session_id).where(LibraryPageRow.page_id == page_id)).one())
 
 
-def run_matrix(*, store, project: str, other_project: str, commit: str) -> MatrixRun:
-    """Launch the five chats in ``project``, make every call from each, and record the answers."""
+def _pages(*, db_uri: str, names: _Names) -> list[PageState]:
+    with read_transaction(db_uri=db_uri) as db:
+        rows = db.exec(
+            select(LibraryPageRow, PageBlobRow.body)
+            .join(PageVersionRow, (PageVersionRow.page_id == LibraryPageRow.page_id)
+                  & (PageVersionRow.version == LibraryPageRow.head_version))
+            .join(PageBlobRow, PageBlobRow.sha256 == PageVersionRow.sha256)
+            .where(LibraryPageRow.owner_user_id == USER)
+        ).all()
+    pages = [PageState(
+        page=names(page.page_id), kind=page.kind, title=page.title,
+        writer=None if page.writer_session_id is None else names(page.writer_session_id),
+        head_version=page.head_version, trashed=page.trashed_at is not None, markdown=names(body.decode("utf-8")),
+    ) for page, body in rows]
+    return sorted(pages, key=lambda page: page.page)
+
+
+def _denials(*, db_uri: str, names: _Names) -> list[Denial]:
+    with read_transaction(db_uri=db_uri) as db:
+        rows = db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "security.denied")
+                       .order_by(FactoryEventRow.seq)).all()
+    return [Denial(session=None if row.session_id is None else names(row.session_id), route=row.data["route"],
+                   reason=row.data["reason"]) for row in rows]
+
+
+def composer_chat(monkeypatch) -> str:
+    """A chat from Cowork's composer, with the settings a turn reads, as test_docs_turns builds one."""
+    settings = UserSettings(
+        _env_file=None, planning_provider=Provider.MINDS_CLOUD, coding_provider=Provider.MINDS_CLOUD,
+        router_provider=Provider.MINDS_CLOUD, episodic_memory=False, minds_api_key=SecretStr("mdb-key"),
+        minds_url="https://api.mindshub.ai",
+    )
+    monkeypatch.setattr("cowork.common.settings.user_settings.get_user_settings", lambda: settings)
+    monkeypatch.setattr(harness, "build_chat_session", lambda config: config)
+    monkeypatch.setattr("anton.core.datasources.data_vault.LocalDataVault", None)
+    monkeypatch.setenv("ANTON_SCRATCHPAD_PERSIST_SESSION", "false")
+    with get_open_session() as db:
+        return str(ConversationService(ScopedSession(db, LOCAL_SCOPE)).create_conversation(topic="composer").id)
+
+
+async def _composer_turn(*, conversation_id: str) -> ComposerTurn:
+    with get_open_session() as db:
+        conversation = ConversationService(ScopedSession(db, LOCAL_SCOPE)).get_conversation(UUID(conversation_id))
+        config = (await harness.AntonHarness()._build_chat_session(conversation, interactive=True)).session
+    context = config.system_prompt_context
+    return ComposerTurn(tools=sorted(tool.name for tool in config.tools), prefix=_HOME.sub("<home>", context.prefix),
+                        runtime_context=_HOME.sub("<home>", context.runtime_context),
+                        suffix=_HOME.sub("<home>", context.suffix))
+
+
+def run_matrix(*, store, project: str, other_project: str, composer: str, monkeypatch, commit: str) -> MatrixRun:
+    """Seed the pages, launch the chats in ``project``, make every call from each, and record what happened.
+    ``composer`` is a chat from Cowork's composer (``composer_chat``)."""
     db_uri = store.db_uri
-    seeded = {
-        where: write_page(
-            db_uri=db_uri, owner_user_id=USER, project_id=where, session_id="seed-writer", flow_agent="start_work",
-            harness="claude_code", work_item_id=None, kind="findings", title="Seeded",
-            markdown="# Seeded\n\nThe other writer's page.",
+    # The store the harness reads an Anton chat's launch from, as the running server registers it.
+    monkeypatch.setattr(anton_events, "_registered", SimpleNamespace(db_uri=db_uri))
+
+    def seed(where: str, title: str, writer: str = "seed-writer") -> str:
+        return write_page(
+            db_uri=db_uri, owner_user_id=USER, project_id=where, session_id=writer, flow_agent="start_work",
+            harness="claude_code", work_item_id=None, kind="findings", title=title,
+            markdown=f"# {title}\n\nThe other writer's page.",
         ).page_id
-        for where in (project, other_project)
+
+    seeded, outside = seed(project, "Seeded"), seed(other_project, "Seeded")
+    # Each update agent's page, alike but for its id and its writer's, so the two agents read the same answers.
+    updaters = ("claude_code_updater", "anton_updater")
+    granted = {chat: seed(project, "For the update agent", writer=f"seed-for-{chat}") for chat in updaters}
+    seeded_resume = write_resume_card(
+        db_uri=db_uri, owner_user_id=USER, project_id=project, session_id="seed-writer", flow_agent="start_work",
+        harness="claude_code", work_item_id=None, markdown="# Where the other writer stands",
+    ).page_id
+    source = create_source_page(db_uri=db_uri, owner_user_id=USER, page=SourcePageCreate(
+        project_id=project, title="Source", source=SourceText(type="text", markdown="# Source\n\nThe user's material."),
+    )).page_id
+    unjoined = _work_item(db_uri=db_uri, project=project, title="Nobody's work")
+
+    launches = {
+        "claude_code": _launch(db_uri=db_uri, project=project, harness_name="claude_code"),
+        "claude_code_coordinator": _launch(db_uri=db_uri, project=project, harness_name="claude_code",
+                                           coordinator=True),
+        "claude_code_updater": _launch(db_uri=db_uri, project=project, harness_name="claude_code",
+                                       update_page_id=granted["claude_code_updater"]),
+        "claude_code_ended": _launch(db_uri=db_uri, project=project, harness_name="claude_code"),
+        "anton_agent": _launch(db_uri=db_uri, project=project, harness_name="anton"),
+        "anton_coordinator": _launch(db_uri=db_uri, project=project, harness_name="anton", coordinator=True),
+        "anton_updater": _launch(db_uri=db_uri, project=project, harness_name="anton",
+                                 update_page_id=granted["anton_updater"]),
+        "anton_second": _launch(db_uri=db_uri, project=project, harness_name="anton"),
+        "composer": (composer, None),
+        "anton_ended": _launch(db_uri=db_uri, project=project, harness_name="anton"),
     }
-    sessions = {
-        "claude_code": launch_anton(store=store, project=project, harness="claude_code"),
-        "claude_code_coordinator": launch_anton(store=store, project=project, harness="claude_code", coordinator=True),
-        "anton_agent": launch_anton(store=store, project=project),
-        "anton_coordinator": launch_anton(store=store, project=project, coordinator=True),
-        "composer": "c0ffee00-0000-4000-8000-000000000000",
-        "anton_ended": launch_anton(store=store, project=project),
-    }
-    names = _Names({session_id: chat for chat, session_id in sessions.items()} | {"seed-writer": "seed-writer"})
-    names(seeded[project])
-    names(seeded[other_project])
+    sessions = {session_id: chat for chat, (session_id, _) in launches.items()}
+    seeders = {"seed-writer": "seed-writer"} | {f"seed-for-{chat}": f"seed:{chat}" for chat in updaters}
+    names = _Names(sessions | seeders)
+    with read_transaction(db_uri=db_uri) as db:
+        notes = dict(db.exec(select(FactoryWorkItemRow.id, FactoryWorkItemRow.notes_page_id)).all())
+    for what, page_id in {"seeded": seeded, "outside": outside, "seeded_resume": seeded_resume, "source": source,
+                          "note:unjoined": notes[unjoined]}.items():
+        names.name(page_id, what)
+    for chat, page_id in granted.items():
+        names.name(page_id, f"granted:{chat}")
+    for chat, (_, item_id) in launches.items():
+        if item_id is not None:
+            names.name(notes[item_id], f"note:{chat}")
+
+    made: dict[str, dict[str, str]] = {}
     runs = []
-    claude_code_page = None
     for chat in CHATS:
-        session_id = sessions[chat]
-        definitions = None
+        session_id, item_id = launches[chat]
+        first = "claude_code" if chat.startswith("claude_code") else "anton_agent"
+        peer = made.get(first, {}) if chat != first else {}
+        if chat == "anton_agent":
+            peer = made["claude_code"]
+        elif chat == "claude_code":
+            peer = {"findings": seeded, "resume": seeded_resume}
+        targets = _Targets(
+            seeded=seeded, outside=outside, granted=granted.get(chat, granted["claude_code_updater"]), source=source,
+            own_note=notes[item_id] if item_id is not None else notes[unjoined], unjoined_note=notes[unjoined],
+            peer_resume=peer.get("resume", NO_PAGE), peer_page=peer.get("findings", NO_PAGE),
+        )
+        listing = None
+        turn_after_end = None
         if chat.startswith("claude_code"):
-            tools, definitions, call = _caller_mcp(db_uri=db_uri, session_id=session_id)
+            definitions, listing, call = _caller_mcp(db_uri=db_uri, session_id=session_id)
             prompt_line = ""
         else:
-            # The ended agent's tools are the ones its turn listed before the launch ended.
-            tools, prompt_line, call = _caller_anton(db_uri=db_uri, session_id=session_id)
+            definitions, prompt_line, call = _caller_anton(db_uri=db_uri, session_id=session_id)
+        if chat.endswith("_ended"):
+            # The calls come from the list the agent's turn held before its launch ended.
+            end_session(db_uri=db_uri, session_id=session_id)
             if chat == "anton_ended":
-                end_session(db_uri=db_uri, session_id=session_id)
-                tools, _, _ = _caller_anton(db_uri=db_uri, session_id=session_id)
-        answers, page = _calls(call, chat=chat, other_page=seeded[project], outside_page=seeded[other_project],
-                               claude_code_page=claude_code_page, names=names)
-        if chat == "claude_code":
-            claude_code_page = page
-        runs.append(ChatRun(chat=chat, tools=sorted(tools), definitions=definitions, prompt_line=prompt_line,
-                            writer=_writer(db_uri=db_uri, page_id=page, names=names), calls=answers))
-    _, _, read_as_claude_code = _caller_mcp(db_uri=db_uri, session_id=sessions["claude_code"])
-    after = read_as_claude_code("library_read", {"address": claude_code_page})
-    return MatrixRun(commit=commit, chats=runs,
-                     claude_code_page_after=Answer(text=names(after.text), is_error=after.is_error))
+                tools_after, line_after, _ = _caller_anton(db_uri=db_uri, session_id=session_id)
+                turn_after_end = Turn(tools=sorted(tool["name"] for tool in tools_after), prompt_line=line_after)
+        answers, made[chat] = _calls(call, db_uri=db_uri, chat=chat, targets=targets, names=names)
+        runs.append(ChatRun(
+            chat=chat, tools=sorted(definition["name"] for definition in definitions),
+            definitions=json.loads(names(json.dumps(definitions))), listing=None if listing is None else names(listing),
+            prompt_line=prompt_line, writer=_writer(db_uri=db_uri, page_id=made[chat].get("findings"), names=names),
+            calls=answers, turn_after_end=turn_after_end,
+        ))
+    _, _, read_as_claude_code = _caller_mcp(db_uri=db_uri, session_id=launches["claude_code"][0])
+    after = read_as_claude_code("library_read", {"address": made["claude_code"].get("findings", NO_PAGE)})
+    return MatrixRun(
+        commit=commit, chats=runs,
+        claude_code_page_after=Answer(text=names(after.text), is_error=after.is_error, result=names(after.result)),
+        pages=_pages(db_uri=db_uri, names=names), denials=_denials(db_uri=db_uri, names=names),
+        composer_turn=asyncio.run(_composer_turn(conversation_id=composer)),
+    )
