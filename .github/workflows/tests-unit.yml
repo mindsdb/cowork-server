@@ -228,8 +228,8 @@ jobs:
     # process behind. The job also runs the migration backup tests: on
     # Windows, the copy a SQLite migration takes first goes through a pinned
     # folder with no directory descriptor and through Windows' rename and
-    # fsync, which Linux never runs. On Windows it also runs every test marked
-    # windows_native, so a new Windows-only test needs the marker, not an edit here.
+    # fsync, which Linux never runs. On Windows it also runs tests/windows/,
+    # so a new Windows-only test goes in that folder, not in this file.
     strategy:
       fail-fast: false
       matrix:
@@ -247,7 +247,7 @@ jobs:
       - name: Choose test evidence directories
         run: |
           echo "TEST_REPORT_DIR=$RUNNER_TEMP/test-inventory/desktop-export" >> "$GITHUB_ENV"
-          echo "NATIVE_REPORT_DIR=$RUNNER_TEMP/test-inventory/windows-native" >> "$GITHUB_ENV"
+          echo "NATIVE_REPORT_DIR=$RUNNER_TEMP/test-inventory/windows" >> "$GITHUB_ENV"
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v7
@@ -287,16 +287,16 @@ jobs:
           uv run python scripts/test_inventory.py check
           "$TEST_REPORT_DIR/inventory.json" --junit "$TEST_REPORT_DIR/junit.xml"
 
-      - name: Run Windows-native tests
+      - name: Run the Windows tests
         if: runner.os == 'Windows'
         run: >-
-          uv run python -m pytest -rs -m windows_native tests/ --ignore=tests/integration
-          -p scripts.pytest_inventory --test-cohort=windows-native
+          uv run python -m pytest -rs tests/windows/
+          -p scripts.pytest_inventory --test-cohort=windows
           --test-inventory="$NATIVE_REPORT_DIR/inventory.json"
           --junitxml="$NATIVE_REPORT_DIR/junit.xml"
 
-      - name: Check Windows-native evidence
-        # A marked test that skips here, or a selection that finds nothing, fails the job.
+      - name: Check the Windows test evidence
+        # A test in tests/windows/ that skips here, or an empty folder, fails the job.
         if: always() && runner.os == 'Windows'
         run: >-
           uv run python scripts/test_inventory.py check
