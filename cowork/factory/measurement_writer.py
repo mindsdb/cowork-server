@@ -26,7 +26,7 @@ from cowork.factory.models import (
     MeasurementClock,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.prices import failover_model, price_request
+from cowork.factory.prices import price_at_settlement
 from cowork.factory.tray_turns import LaunchTurns, Place, launch_of
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -45,10 +45,10 @@ def _settle(session: Session, request: RequestInput, working_seconds: float) -> 
     clock = session.get(MeasurementClock, (request.session_id, request.turn_index))
     request = queue.resolve_conversation(session, request, clock, owner, legacy=True)
     pricing = request.pricing_request()
-    record = request.settled(working_seconds=working_seconds, price=price_request(session=session, request=pricing))
-    # Decided once, against the catalog in force as the request settles; a
-    # later catalog never decides it again.
-    served_model = failover_model(session=session, request=pricing)
+    price, provider, served_model = price_at_settlement(session=session, request=pricing)
+    if request.claude_proxy == "served":
+        request = request.model_copy(update={"provider": provider})
+    record = request.settled(working_seconds=working_seconds, price=price)
     event = UsageRequest(
         user_id=owner.user_id, project_id=owner.project_id,
         work_item_id=rollups.measurement_work_item_id(session=session, session_id=request.session_id),
@@ -95,7 +95,9 @@ def _ended_together(*, session: Session, event: FactoryEvent, row: FactoryEventR
 
 def observe_measurement_event(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> None:
     """Project session events inside their caller's write lock, including broker-generated asks."""
-    if event.session_id is None or event.kind in {"usage.request", "pr.state", "ci.state", "tray_send.changed"}:
+    if event.session_id is None or event.kind in {
+        "usage.request", "pr.state", "ci.state", "tray_send.changed", "send_record.changed",
+    }:
         return
     if session.get(FactorySessionRecordRow, event.session_id, options=[defer(FactorySessionRecordRow.models)]) is None:
         return

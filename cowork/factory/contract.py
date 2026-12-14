@@ -47,6 +47,18 @@ SaveRefusal = Literal[
     "too_large", "store_busy", "disk_full",
 ]
 
+#: The code of each refusal that storing an image pasted into a page answers
+#: with a status of its own: an image over ``LIBRARY_MAX_FILE_BYTES`` (413),
+#: bytes that are no PNG, JPEG, GIF or WebP (415), a link, a file in place of
+#: a folder, or a folder the sidecar may not write on the way to the
+#: project's ``images/`` (409), and a disk without room (507).
+#: Mirrored in cowork's src/renderer/cowork/factory/library/pages.ts
+#: (``uploadPageImage``) and PageEditor.tsx (``IMAGES_FOLDER_REFUSALS``).
+PastedImageRefusal = Literal[
+    "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
+    "disk_full",
+]
+
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
 #: that no one answered: the engine's own closes, a Stop, a quit, a lost
 #: hold, and the session events that end the agent's wait. The desktop
@@ -122,6 +134,8 @@ FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
 
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
 LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
+#: Desktop sends the JSON exit receipt with a registration when it already observed that process exit.
+KNOWN_EXIT_HEADER = "X-Cowork-Known-Exit"
 
 #: Desktop main's durable position in the active store's notification stream.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
@@ -141,6 +155,12 @@ class NotifierCursor(BaseModel):
 #: refuses a longer body, and the window's intake refuses a text file over it.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
+
+#: The most bytes of one image file a Library page names. The page file route
+#: answers 413 for a larger file, the paste route refuses to store one, and the
+#: window refuses a larger paste before it uploads anything.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_MAX_FILE_BYTES = 10 * 1024 * 1024
 
 #: The most UTF-8 bytes of one guidance document an agent gets: each of the
 #: user's standards (``cowork.factory.standards``), whose save over it is
@@ -179,6 +199,8 @@ FACTORY_TRAY_RESOLVE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/resolve"
 FACTORY_TRAY_TAKE_BACK_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/take_back"
 FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
 FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
+#: The user's Retry or Ask again (``tray_contracts.TrayRetry``).
+FACTORY_TRAY_RETRY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/retry"
 
 #: Desktop main's record of a text send, the user's text from Chat or the
 #: coordinator's panel that waits in a hosted tab's queue, its mark that a
@@ -189,6 +211,9 @@ FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
 FACTORY_SEND_RECORDS_PATH = "/api/v1/factory/send-records"
 FACTORY_SEND_RECORD_PATH = FACTORY_SEND_RECORDS_PATH + "/{record_id}"
 FACTORY_SEND_RECORD_TAKEN_PATH = FACTORY_SEND_RECORD_PATH + "/taken"
+#: The user's Resolve of a ``needs_attention`` or ``finished_unanswered``
+#: record. Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_SEND_RECORD_RESOLVE_PATH = FACTORY_SEND_RECORD_PATH + "/resolve"
 FACTORY_QUEUED_SENDS_PATH = "/api/v1/factory/queued-sends"
 
 #: The longest message desktop main types into a Claude Code tab. A longer set
@@ -199,6 +224,34 @@ TRAY_TYPED_MAX_CHARS = 16_000
 #: The most code points in one note's text. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 TRAY_NOTE_MAX_CHARS = 4_000
+
+#: The most code points in the input a person adds to an agent's plan ask,
+#: with Keep planning or Approve plan. A hand-off's Send back takes the same
+#: bound (``AskNoteText``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+PLAN_NOTE_MAX_CHARS = 4_000
+
+
+def _note_has_words(value: str) -> str:
+    if not value.strip() or "\0" in value:
+        raise ValueError("A note needs words")
+    # A lone surrogate from the JSON decoder can't be stored or sent on.
+    value.encode("utf-8")
+    return value
+
+
+#: The input a person adds to an answer: Keep planning's or Approve plan's on
+#: a Claude Code agent's own plan, and a hand-off's Send back. It holds words
+#: and no NUL, in at most PLAN_NOTE_MAX_CHARS code points.
+AskNoteText = Annotated[str, StringConstraints(max_length=PLAN_NOTE_MAX_CHARS), AfterValidator(_note_has_words)]
+
+#: The most characters of a Claude Code agent's own plan (its ExitPlanMode)
+#: an ask shows. The person reads the plan whole before the go, and Claude
+#: Code 2.1.337 sends a 60-step plan of 13,010 characters, past the 8,192
+#: any other display string keeps. A longer plan's ask points to the
+#: Terminal. Cowork's own plan asks keep the 8,192 their step_done summary
+#: states.
+ASK_PLAN_MAX_CHARS = 32_768
 
 #: The most notes one send carries. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
@@ -237,6 +290,20 @@ TRAY_DRAIN_MARGIN_SECONDS = 2
 #: message, and the window reloads the tray once it passes. Mirrored in
 #: cowork's src/shared/factory-contract.ts.
 TRAY_SENDING_TIMEOUT_SECONDS = 120
+
+#: How long a typed tray send or text send may wait for the prompt that holds
+#: its message before it reads Needs attention, "typed, not sent": counted
+#: from Cowork's Enter, from the latest ``written`` report while a dialog
+#: holds the message, or, for a send typed while the writer's turn ran, from
+#: that turn's end. Mirrored in cowork's src/shared/factory-contract.ts.
+TRAY_SUBMIT_CHECK_SECONDS = 30
+
+#: How long a send may wait in desktop main's queue, past the later of its
+#: queuing and the writer's last turn end, before it reads Needs attention.
+#: A send held because the writer waits on the user (``needs_you``) keeps
+#: waiting, since that ask waits in the Inbox. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+TRAY_QUEUED_CHECK_SECONDS = 600
 
 #: Where desktop main posts an Enter on a typed line in an agent's Terminal.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
@@ -301,6 +368,13 @@ FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
 #: the start card, and GET reads whether one runs. Mirrored in cowork
 #: src/shared/factory-contract.ts.
 FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
+REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
+FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
+
+#: Whether the Start box starts the project's coordinator before new work: GET
+#: reads the user's setting and PUT stores it. Mirrored in cowork
+#: src/shared/factory-contract.ts.
+FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
 
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
@@ -326,11 +400,6 @@ def supports_launch_mode(*, harness: str, mode: LaunchMode | None) -> bool:
     return mode in ("own_login", "mindshub") if harness == "claude_code" else mode is None
 
 
-def waiting_for_served_model_records(*, mode: LaunchMode | None) -> bool:
-    """Factory can start this billing path once it records the release that served each request."""
-    return mode == "mindshub"
-
-
 #: Effort values supported by the hosted Claude Start box, mirrored in cowork src/shared/factory-contract.ts.
 ClaudeStartEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -350,8 +419,9 @@ FirstAgent = Literal["start_work", "pr_review", "review"]
 FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 
 #: The 409 ``reason`` of a coordinator start, and the go check's ``detail``,
-#: while the user's coordinator for the project is open. Mirrored in cowork's
-#: src/shared/factory-contract.ts.
+#: while the user's coordinator for the project is open. A coordinator start
+#: also answers it while the project's coordinator exited with an error and
+#: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
 
 #: What End agent's confirm reads before the user ends an agent
@@ -542,7 +612,8 @@ STOP_SESSION_ID_MAX_CHARS = 255
 #: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
 #: src/shared/factory-contract.ts.
 StopHow = Literal["now", "wrap_up"]
-#: The fixed text Stop types into an agent once its running turn ends, and queues for a Code mode engine agent.
+#: The fixed text Stop types into an agent once its running turn ends, queues for a Code mode engine agent, and sends
+#: as an Anton agent's next turn.
 #: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
 #: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
 WRAP_UP_TEXT = "Write your resume card, then stop."
@@ -689,7 +760,10 @@ COWORK_MCP_SERVER = "cowork"
 #: each one and allow every other Cowork tool, and an engine session's Codex
 #: config approves every Cowork tool, so a test fails when a tool in
 #: ``mcp_tools.TOOLS`` can write outside Cowork, or destroy, and is missing
-#: here. Mirrored in cowork's src/shared/factory-contract.ts.
+#: here. An Anton agent gets each tool its scope allows through
+#: ``cowork.factory.anton_bridge``, with no ask of its own and no MCP request,
+#: so, as for an engine session, the tool's own ask is the only control.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
 COWORK_WRITE_TOOLS = ("pr_create_draft", "linear_issue_create")
 
 #: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and

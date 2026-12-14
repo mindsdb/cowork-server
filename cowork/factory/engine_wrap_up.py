@@ -16,23 +16,18 @@ Code withdraws it when the turn ahead of it ends any way but completed, and a St
 """
 
 import logging
-from datetime import UTC, datetime
 from typing import Protocol
 
 from cowork.coding.contracts import CodingSession, InputReference
 from cowork.coding.control_errors import NoActiveTurn
 from cowork.coding.engines.base import EngineCredentials
+from cowork.factory import session_wrap_up
 from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.engine_plan_go import desktop_code_service, desktop_credentials
 from cowork.factory.events import StopObservationOutcome
 from cowork.factory.input_contracts import EngineSubmission
-from cowork.factory.models import FactorySessionRow
 from cowork.factory.session_launches import active_launch
-from cowork.factory.session_state import SessionProjection
-from cowork.factory.stop_commands import (
-    NoSuchAgent, StaleObservation, StopBatch, StopCommand, StopObservation, observe_stop,
-)
-from cowork.factory.write_path import read_transaction
+from cowork.factory.stop_commands import StopBatch, StopCommand, observe_sidecar_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +74,7 @@ def send_engine_text(*, db_uri: str, session_id: str, text: str, factory_input: 
 def wrap_up_is_current(*, db_uri: str, session_id: str, attempt_id: str) -> bool:
     """Whether ``attempt_id`` is still the agent's current Stop wrap-up, so its queued text may run. Code asks this
     before it runs a queued wrap-up text (``cowork.coding.service_turns``)."""
-    with read_transaction(db_uri=db_uri) as reader:
-        stored = reader.get(FactorySessionRow, session_id)
-        if stored is None:
-            return False
-        attempt = SessionProjection.model_validate(stored.projection).stop_attempt
-    return attempt is not None and attempt.how == "wrap_up" and attempt.id == attempt_id
+    return session_wrap_up.current_wrap_up(db_uri=db_uri, session_id=session_id, attempt_id=attempt_id) is not None
 
 
 def _give_text(*, db_uri: str, command: StopCommand) -> None:
@@ -103,19 +93,8 @@ def _give_text(*, db_uri: str, command: StopCommand) -> None:
         send_engine_text(db_uri=db_uri, session_id=command.session_id, text=WRAP_UP_TEXT, factory_input=submission)
 
 
-def _observe(*, db_uri: str, owner: str, command: StopCommand, outcome: StopObservationOutcome) -> bool:
-    """Record one receipt for the attempt, as desktop main reports its own. False when the attempt moved on."""
-    try:
-        observe_stop(db_uri=db_uri, owner=owner, observation=StopObservation(
-            session_id=command.session_id, attempt_id=command.attempt_id, outcome=outcome, at=datetime.now(UTC),
-        ))
-    except (NoSuchAgent, StaleObservation):
-        return False
-    return True
-
-
 def _deliver(*, db_uri: str, owner: str, command: StopCommand) -> None:
-    if not _observe(db_uri=db_uri, owner=owner, command=command, outcome="authorized"):
+    if not observe_sidecar_delivery(db_uri=db_uri, owner=owner, command=command, outcome="authorized"):
         # A Stop now replaced the wrap-up, or the agent ended, after the claim.
         return
     outcome: StopObservationOutcome = "dispatched"
@@ -126,7 +105,7 @@ def _deliver(*, db_uri: str, owner: str, command: StopCommand) -> None:
                        extra={"session_id": command.session_id, "error_type": type(error).__name__})
         outcome = "unconfirmed"
     # A wrap-up turn that already started has moved the attempt past ``authorized``, so its receipt is stale.
-    _observe(db_uri=db_uri, owner=owner, command=command, outcome=outcome)
+    observe_sidecar_delivery(db_uri=db_uri, owner=owner, command=command, outcome=outcome)
 
 
 def _withdraw_queued_text(*, db_uri: str, session_id: str) -> None:

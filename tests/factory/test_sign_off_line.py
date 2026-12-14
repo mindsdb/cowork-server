@@ -15,12 +15,13 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from sqlmodel import select
 
 from cowork.coding.contracts import SessionStatus
 from cowork.factory import ask_routes
 from cowork.factory.ask_records import Handoff
 from cowork.factory.contract import SESSION_END_PATH
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.send_record_contracts import FACTORY_MAIL_DELIVERY_TEXT, SIGN_OFF_LINE
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.sign_off_line import send_due_sign_off_lines, send_engine_line
@@ -206,6 +207,12 @@ def test_the_prompt_that_carries_a_fixed_line_marks_it_typed_with_no_typed_span(
     assert _spans(store=store, prompt_id="p-1") == []
     # The record is still marked, so the start read closes it as written.
     assert _record(store=store).typed_at == entered + timedelta(seconds=1)
+    # A fixed line wants no answer: its prompt never reads it, no check falls due, and its turn's end leaves it be.
+    hook(capability=capability, kind="Stop", last_assistant_message="", prompt_id="p-1")
+    stored = _record(store=store)
+    assert (stored.state, stored.read_at, stored.check_due_at) == ("written", None, None)
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "send_record.changed")).all() == []
 
 
 async def _engine_review_signed_off(client, factory_home, service, body):

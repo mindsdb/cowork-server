@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal, get_args
 from uuid import UUID, uuid4
@@ -33,6 +34,48 @@ PageId = Annotated[str, StringConstraints(pattern=PAGE_ID_PATTERN)]
 #: cowork mirrors this as ``DELETABLE_KINDS`` in
 #: src/renderer/cowork/factory/library/pages.ts.
 DELETABLE_KINDS = ANALYSIS_KINDS | {"answer", "source"}
+
+#: The project's own pages, one of each kind per owner and project: the
+#: user's README, and the Context, State and Log that the project's current
+#: coordinator saves (``library.write_page``). None of them can be archived
+#: (``DELETABLE_KINDS``).
+ProjectNoteKind = Literal["readme", "context", "state", "log"]
+PROJECT_NOTE_KINDS: tuple[ProjectNoteKind, ...] = get_args(ProjectNoteKind)
+#: The ``library_read`` address of the project's page of a kind, such as
+#: ``project:state``, which only the project's coordinator reads.
+PROJECT_PAGE_ADDRESS_PREFIX = "project:"
+#: The Log page's heading line. Each Log entry goes right under it, newest first.
+LOG_HEADING = "# Log"
+#: The longest Log entry, in characters: an entry is one line on a close, a drop, a reopen, a hand-off or a
+#: decision, and each later version of the Log keeps a copy of it.
+LOG_ENTRY_MAX_CHARS = 1000
+#: Where a project page's first body names the project's label.
+PROJECT_LABEL_MARK = "{label}"
+
+
+@dataclass(frozen=True)
+class ProjectPageTemplate:
+    """A project page as Cowork first writes it: version 1, by the user."""
+
+    title: str
+    #: The page's first Markdown body, which ends in a newline.
+    #: ``PROJECT_LABEL_MARK`` in it stands for the project's label.
+    body: str
+
+    def first_body(self, *, label: str) -> str:
+        """The first body with the project's label, its runs of whitespace
+        folded to one space, so the label stays on its one heading line."""
+        return self.body.replace(PROJECT_LABEL_MARK, " ".join(label.split()))
+
+
+#: Each project page's title and first body, by kind
+#: (``library.create_project_pages_in_transaction``).
+PROJECT_PAGE_TEMPLATES: dict[ProjectNoteKind, ProjectPageTemplate] = {
+    "readme": ProjectPageTemplate(title="README", body=f"# {PROJECT_LABEL_MARK}\n\nWhat this project is.\n"),
+    "context": ProjectPageTemplate(title="Context", body="## Rules\n\n## People\n\n## Repositories\n\n## Initiatives\n"),
+    "state": ProjectPageTemplate(title="State", body="## Open work items\n\n## Waiting on\n\n## Decisions\n"),
+    "log": ProjectPageTemplate(title="Log", body=f"{LOG_HEADING}\n"),
+}
 
 
 def initial_path(*, title: str, kind: str, day: date, page_id: str) -> str:

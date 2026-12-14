@@ -19,7 +19,7 @@ from pydantic import JsonValue, ValidationError
 from starlette.requests import ClientDisconnect
 
 from cowork.capability_tokens import CapabilityRecord, live_hook_sessions
-from cowork.factory.claude_permission_asks import ClaudePermissions, PermissionWait
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, CodexHook, CodexHookInput, hook_key
 from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
@@ -79,7 +79,13 @@ class HookTiming:
 PermissionHandler = Callable[[ReceivedHook], Awaitable[dict[str, JsonValue]]]
 
 
-async def _release_after_admission(operation: asyncio.Task[tuple[bool, PermissionWait | None]]) -> None:
+async def _held_answer(wait: HookWait) -> dict[str, JsonValue]:
+    """The JSON the hook prints for its held dialog: the answer, or nothing, which leaves the dialog to the terminal."""
+    decided = await wait.wait()
+    return {} if decided is None else decided.body()
+
+
+async def _release_after_admission(operation: asyncio.Task[tuple[bool, HookWait | None]]) -> None:
     _, opened = await operation
     if opened is not None:
         await opened.disconnect()
@@ -89,7 +95,7 @@ async def _release_after_admission(operation: asyncio.Task[tuple[bool, Permissio
 class QueuedHook:
     hook: ReceivedHook
     size: int
-    committed: asyncio.Future[tuple[bool, PermissionWait | None]] | None
+    committed: asyncio.Future[tuple[bool, HookWait | None]] | None
 
 
 class HookReceiver:
@@ -97,7 +103,7 @@ class HookReceiver:
 
     def __init__(
         self, *, permission_handler: PermissionHandler | None = None,
-        consumer: Callable[[ReceivedHook], bool | tuple[bool, PermissionWait | None]] | None = None,
+        consumer: Callable[[ReceivedHook], bool | tuple[bool, HookWait | None]] | None = None,
         admit_feedback: Callable[[ReceivedHook], bool] | None = None,
     ) -> None:
         self._admit_feedback = admit_feedback
@@ -201,7 +207,7 @@ class HookReceiver:
             finally:
                 self._queued_bytes -= item.size
 
-    async def _admit(self, hook: ReceivedHook, size: int, db_uri: str) -> tuple[bool, PermissionWait | None]:
+    async def _admit(self, hook: ReceivedHook, size: int, db_uri: str) -> tuple[bool, HookWait | None]:
         # The production consumer deduplicates with the write, including
         # after restart. A standalone queue has only its in-memory keys.
         session_id = hook.capability.session_id
@@ -297,7 +303,7 @@ class HookReceiver:
         self.timings.append(HookTiming(received_at, payload.hook_event_name, (perf_counter() - started) * 1000))
         handler = self.permission_handler
         if wait is not None:
-            response = wait.wait()
+            response = _held_answer(wait)
         elif isinstance(payload, CodexSessionStart) and account_home is not None:
             from cowork.factory.codex_hook_adapter import session_start_memory
 
@@ -348,7 +354,7 @@ def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, accoun
 
         permissions = ClaudePermissions(db_uri)
 
-        def store(hook: ReceivedHook) -> tuple[bool, PermissionWait | None]:
+        def store(hook: ReceivedHook) -> tuple[bool, HookWait | None]:
             if isinstance(hook.payload, CodexHookInput):
                 return store_codex_hook(hook=hook), None
             return store_hook_with_permissions(hook, permissions=permissions)

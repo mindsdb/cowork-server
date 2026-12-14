@@ -5,15 +5,13 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
-from typing import Literal
 from urllib.parse import urlsplit
-
-from pydantic import BaseModel
 
 from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory.ask_answers import _INTERPRETER, PermissionAnswer, actionable_grant
 from cowork.factory.ask_records import Grant
+from cowork.factory.claude_hook_decisions import AddRules, AllowedRule, HookAnswer, PermissionDecision
 from cowork.factory.hook_inputs import PermissionRequest
 
 
@@ -189,56 +187,20 @@ def permission_grant(payload: PermissionRequest) -> Grant | None:
     )
 
 
-class AddedRule(BaseModel):
-    toolName: str
-    ruleContent: str
-
-
-class RulesUpdate(BaseModel):
-    """The rules an allow adds to the harness's own permissions, for its session alone."""
-
-    type: Literal["addRules"] = "addRules"
-    behavior: Literal["allow"] = "allow"
-    destination: Literal["session"] = "session"
-    rules: list[AddedRule]
-
-
-class PermissionRequestDecision(BaseModel):
-    behavior: Literal["allow", "deny"]
-    #: What the harness shows under the call a deny refused.
-    message: str | None = None
-    updatedPermissions: list[RulesUpdate] | None = None
-
-
-class PermissionRequestHookOutput(BaseModel):
-    hookEventName: Literal["PermissionRequest"] = "PermissionRequest"
-    decision: PermissionRequestDecision
-
-
-class PermissionRequestOutput(BaseModel):
-    """The output of a PermissionRequest hook that decides the ask. Claude Code and Codex 0.173.0 read the same
-    shape (``cowork.factory.codex_permission_asks.codex_decision``). Serialize it with ``exclude_none``, so that a
-    decision carries only the fields it sets: an allow has no ``message``, and only an allow that adds a rule has
-    ``updatedPermissions``."""
-
-    hookSpecificOutput: PermissionRequestHookOutput
-
-
-def hook_decision(grant: Grant, answer: PermissionAnswer) -> dict:
-    """Serialize only a decision supported by the displayed grant."""
+def hook_decision(grant: Grant, answer: PermissionAnswer) -> HookAnswer | None:
+    """Only a decision the displayed grant supports, or None, which leaves the dialog to the terminal."""
     if not actionable_grant(grant):
-        return {}
-    updates = None
+        return None
+    rules = None
     if answer.decision == "allow_rule":
         if (
             grant.type != "command" or not grant.command or not grant.remember
             or grant.remember != answer.rule or grant.remember != _exact_rule(grant.command)
         ):
-            return {}
-        updates = [RulesUpdate(rules=[AddedRule(toolName="Bash", ruleContent=grant.remember[5:-1])])]
+            return None
+        rules = [AddRules(rules=[AllowedRule(tool_name="Bash", rule_content=grant.remember[5:-1])])]
     elif answer.rule is not None:
-        return {}
-    decision = PermissionRequestDecision(behavior="deny" if answer.decision == "deny" else "allow",
-                                         updatedPermissions=updates)
-    output = PermissionRequestOutput(hookSpecificOutput=PermissionRequestHookOutput(decision=decision))
-    return output.model_dump(mode="json", exclude_none=True)
+        return None
+    if answer.decision == "deny":
+        return HookAnswer.of(PermissionDecision(behavior="deny"))
+    return HookAnswer.of(PermissionDecision(behavior="allow", updated_permissions=rules))

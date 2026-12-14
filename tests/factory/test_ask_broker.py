@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 
 from cowork.factory import ask_broker as broker_module
+from cowork.factory.ask_answers import claude_dialog
 from cowork.factory.ask_broker import AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, Handoff
 from cowork.factory.event_stream import append_event, events_after
@@ -117,6 +118,20 @@ def test_oldest_open_ask_controls_delivery_and_repeated_confirms_are_noops(broke
     assert broker.answer(ask_id="b", body={"decision": "allow_once"}).sent_at is not None
     assert len(second.deliveries) == 1
     assert [event.kind for event in _events(broker=broker)] == ["ask.opened", "ask.opened", "ask.answered"]
+
+
+def test_a_claude_code_dialog_is_a_permission_question_or_plan_its_hook_raised():
+    """The answer route, the answer's validation and the restart read one rule (``claude_dialog``)."""
+    def row(**fields) -> AskRow:
+        return AskRow(**{"ask_id": "ask", "kind": "plan_review", "harness": "claude_code", "source": "hook",
+                         "handoff": None, **fields})
+
+    assert all(claude_dialog(row=row(kind=kind)) for kind in ("permission", "question", "plan_review"))
+    assert not any(claude_dialog(row=row(**fields)) for fields in (
+        {"kind": "next_agent"}, {"kind": "session_close"}, {"harness": "codex_engine"}, {"harness": "codex_tab"},
+        {"source": "window"}, {"source": "agent_view"}, {"source": "mcp"},
+        {"handoff": Handoff(kind="plan", flow_agent="build", report_written=False).model_dump(mode="json")},
+    ))
 
 
 def test_restart_settles_only_hosted_hook_and_engine_holds(broker):

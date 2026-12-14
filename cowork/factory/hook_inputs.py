@@ -76,7 +76,9 @@ class ToolHook(HookInput):
 class PermissionRequest(ToolHook):
     tool_use_id: str | None = None
     hook_event_name: Literal["PermissionRequest"]
-    permission_suggestions: list[dict[str, JsonValue]] = Field(default_factory=list)
+    #: Absent for AskUserQuestion, ExitPlanMode and an ask plan mode forced, and empty for an MCP tool whose
+    #: server marks it ``requiresUserInteraction`` (Claude Code 2.1.337).
+    permission_suggestions: list[dict[str, JsonValue]] | None = None
 
 
 class PostToolUse(ToolHook):
@@ -214,6 +216,9 @@ HOOK_INPUT = TypeAdapter(ClaudeHook)
 def source_event_id(payload: ClaudeHook) -> str | None:
     if isinstance(payload, (PostToolUse, PostToolUseFailure)):
         return payload.tool_use_id
+    if isinstance(payload, PreCompact) and payload.started_at is not None:
+        # The relay stamps each invocation before transport retries. A retry after Cancel still belongs to the old card.
+        return f"compact:{payload.started_at.isoformat()}"
     if isinstance(payload, Elicitation):
         return payload.elicitation_id
     return None
@@ -222,9 +227,13 @@ def source_event_id(payload: ClaudeHook) -> str | None:
 def tool_key(name: str, fields: dict[str, JsonValue]) -> str:
     """The digest that binds a tool's permission ask to the hook that reports the same call: Claude Code's
     (``cowork.factory.claude_permission_asks``) and a Codex tab's (``codex_hook_inputs.permission_match_key``)."""
-    # The native question dialog adds answers after the opening. Its original
-    # questions survive both observations, and the user's answer stays private.
+    # The native question dialog adds answers and other fields after the
+    # opening. Its original questions survive every observation, and the
+    # user's answer stays private. ExitPlanMode's hook input carries the plan,
+    # which its transcript call leaves out, so its name alone keys it.
     if name == "AskUserQuestion":
-        fields = {key: value for key, value in fields.items() if key != "answers"}
+        fields = {"questions": fields.get("questions")}
+    elif name == "ExitPlanMode":
+        fields = {}
     canonical = json.dumps([name, fields], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()

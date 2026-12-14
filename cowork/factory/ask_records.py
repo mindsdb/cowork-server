@@ -50,11 +50,13 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
+    "coordinator_replace", "coordinator_restart",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
 #: or cancels in the Inbox (``cowork.factory.session_end``).
-NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
+NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
+                                    "coordinator_replace", "coordinator_restart"})
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.
@@ -99,6 +101,8 @@ class ProposedPart(BaseModel):
 
 
 class Proposal(BaseModel):
+    #: The predecessor's immutable session ID on a coordinator replacement.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None
@@ -289,7 +293,8 @@ class AskOpenedData(AskOpening):
 #: Why an ask went back to its Terminal: ``still_asks`` when Claude Code still
 #: showed its permission prompt after the window's allow
 #: (``cowork.factory.claude_agent_view``), and for that tool's later asks in
-#: the same session. Mirrored in cowork's
+#: the same session, or would still show it, as for an MCP tool whose server
+#: marks it ``requiresUserInteraction``. Mirrored in cowork's
 #: src/renderer/cowork/factory/asks/types.ts (``ASK_TERMINAL_REASONS``).
 TerminalReason = Literal["still_asks"]
 
@@ -371,6 +376,8 @@ class Ask(AskOpening):
 
 
 class OpenAsk(Ask):
+    #: A replacement waiting for the incumbent's handoff has no action for the user yet.
+    coordinator_writing: bool = Field(default=False, exclude_if=lambda value: not value)
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     opened_seq: int = 0
     project_id: str

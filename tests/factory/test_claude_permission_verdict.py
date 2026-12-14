@@ -59,7 +59,8 @@ def _row(decision="allow_once", *, reported="tool-a", agent=False, sent=SENT):
     mark = HookMatch(launch=1, conversation=id_digest("conversation"), prompt=id_digest("prompt"),
                      input=tool_key("Bash", COMMAND), origin="PermissionRequest", tool="Bash",
                      reported_tool_id=id_digest(reported) if reported else None, agent=agent)
-    return SimpleNamespace(hook_match=mark.model_dump(mode="json"), decision=decision, sent_at=sent, opened_at=OPENED), mark
+    return SimpleNamespace(hook_match=mark.model_dump(mode="json"), kind="permission", decision=decision, sent_at=sent,
+                           opened_at=OPENED), mark
 
 
 ALLOWED = (_use(), _hook(), _result())

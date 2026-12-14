@@ -12,7 +12,8 @@ from typing import Literal, get_args
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from cowork.factory.measurement_contracts import SQLITE_MAX
+from cowork.common.claude_identifiers import identifier as _label, model_identifier
+from cowork.factory.measurement_contracts import SQLITE_MAX, ProxyMiss
 from cowork.factory.claude_tool_buckets import CLAUDE_BUILTIN_TOOLS
 from cowork.factory.contract import CODEX_CONVERSATION_ID_PATTERN
 from cowork.factory.measurement_rollups import tool_counter_name
@@ -33,6 +34,11 @@ class Observation(BaseModel):
     settings_sequence: int | None = Field(default=None, exclude_if=lambda value: value is None)
     settings_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
     fallback_request_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    # These are sidecar observations, outside the native telemetry and its replay identity.
+    served_model: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    proxy_requested_model: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    proxy_miss: ProxyMiss | None = Field(default=None, exclude_if=lambda value: value is None)
 
     def replay_id(self, launch_seq: int) -> str:
         if self.fallback_request_id is not None:
@@ -60,7 +66,6 @@ _FACTORY_PLUGIN = f"{FACTORY_PLUGIN_NAME}@inline"
 _BUILTIN_AGENTS = frozenset({
     "Explore", "Plan", "general-purpose", "claude", "statusline-setup", "claude-code-guide", "web-fetch",
 })
-_LABEL = re.compile(r"[\w.:/@+~\[\]-]{1,512}", re.ASCII)
 _VERSION = re.compile(r"(\d{1,5})\.(\d{1,5})\.(\d{1,5})(?:[-+].*)?", re.ASCII)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_USD = Decimal(SQLITE_MAX) / 1_000_000
@@ -95,10 +100,6 @@ def _count(value: object, *, maximum: int = SQLITE_MAX) -> int | None:
     if isinstance(value, str) and len(value) <= 20 and value.isascii() and value.isdecimal():
         value = int(value)
     return value if type(value) is int and 0 <= value <= maximum else None
-
-
-def _label(value: object) -> str | None:
-    return value if isinstance(value, str) and _LABEL.fullmatch(value) else None
 
 
 def _at(record: dict, values: dict) -> datetime | None:
@@ -150,8 +151,8 @@ def _money(value: object) -> str | None:
 
 
 def _request(kind: ObservationKind, values: dict, *, legacy: bool) -> dict[str, Attribute] | None:
-    model = _label(values.get("model"))
-    if not model or not model[0].isalnum():
+    model = model_identifier(values.get("model"))
+    if model is None:
         return None
     attrs: dict[str, Attribute] = {
         key: label for key in _REQUEST_LABELS if (label := _label(values.get(key))) is not None

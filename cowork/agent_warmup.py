@@ -13,8 +13,14 @@ async def wait_for_agent_runtime(task: asyncio.Task | None) -> None:
         await asyncio.shield(task)
 
 
+def request_agent_warmup(*, request: Request) -> asyncio.Task | None:
+    """The server's agent runtime start, which every agent turn waits on; None where the server started it before
+    serving."""
+    return getattr(request.app.state, "agent_warmup", None)
+
+
 async def wait_for_request_agent_runtime(request: Request) -> None:
-    await wait_for_agent_runtime(getattr(request.app.state, "agent_warmup", None))
+    await wait_for_agent_runtime(request_agent_warmup(request=request))
 
 
 def own_agent_warmup(lifespan):

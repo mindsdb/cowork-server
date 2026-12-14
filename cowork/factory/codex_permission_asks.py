@@ -26,10 +26,9 @@ from cowork.coding.redaction import sanitize
 from cowork.factory.ask_answers import PermissionAnswer, WindowAnswer, invalid_answer
 from cowork.factory.ask_broker import AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, HookMatch
+from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
 from cowork.factory.claude_permission_asks import id_digest, parse_release
-from cowork.factory.claude_permission_grants import (
-    PermissionRequestDecision, PermissionRequestHookOutput, PermissionRequestOutput, permission_grant,
-)
+from cowork.factory.claude_permission_grants import permission_grant
 from cowork.factory.codex_hook_adapter import tab_launch
 from cowork.factory.codex_hook_inputs import permission_match_key
 from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText
@@ -120,11 +119,10 @@ def permission_ask_id(*, scope: SessionScope, session_id: str, client: str, requ
 def codex_decision(*, answer: PermissionAnswer) -> str:
     """The ``permission_request`` result text for the Inbox's answer: the hook output Codex 0.173.0 reads."""
     if answer.decision == "deny":
-        decision = PermissionRequestDecision(behavior="deny", message=DENIED_MESSAGE)
+        decision = PermissionDecision(behavior="deny", message=DENIED_MESSAGE)
     else:
-        decision = PermissionRequestDecision(behavior="allow")
-    output = PermissionRequestOutput(hookSpecificOutput=PermissionRequestHookOutput(decision=decision))
-    return output.model_dump_json(exclude_none=True)
+        decision = PermissionDecision(behavior="allow")
+    return HookAnswer.of(decision).model_dump_json(by_alias=True, exclude_none=True)
 
 
 @dataclass(frozen=True)
