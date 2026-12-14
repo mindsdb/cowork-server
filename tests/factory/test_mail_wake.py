@@ -17,6 +17,7 @@ from cowork.factory.credentials import MAIL_WAIT_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
 from cowork.factory.mail_history import read_history
 from cowork.factory.mcp_bridge import MAIL_RECEIPT_HEADER
+from cowork.factory.mcp_tools import MCP_HARNESSES
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySessionRow, MailMessage, MeasurementClock
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -106,7 +107,16 @@ async def test_mail_wake_permission_matrix(mailroom, case):
     _tab(agent=sender, mode=case["sender_mode"], available=False)
 
     request = await _arm(room=mailroom, agent=receiver)
-    _, sent = await mailroom.send("sender", "start-13", "message body fixture", subject="subject fixture")
+    if case["sender_harness"] in MCP_HARNESSES:
+        _, sent = await mailroom.send("sender", "start-13", "message body fixture", subject="subject fixture")
+    else:
+        # No Factory MCP tool reaches an Anton turn, so its send goes to the mail store, as the tool's handler would.
+        refused, _ = await mailroom.send("sender", "start-13", "message body fixture", subject="subject fixture")
+        assert refused
+        sent = (await asyncio.to_thread(
+            mail.send_mail, scope=sender.scope, session_id=sender.session_id, to="start-13",
+            subject="subject fixture", body="message body fixture", in_reply_to=None,
+        ))._asdict()
     if not case["exit_code"]:
         assert _blocked(agent=receiver) == [
             {"mail_id": sent["id"], "to_session_id": receiver.session_id, "reason": "permission_class"},
