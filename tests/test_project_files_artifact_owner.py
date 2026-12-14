@@ -26,7 +26,12 @@ from cowork.models.conversation import Conversation
 from cowork.principal import ORG_MANAGE_ROLE, Principal
 from cowork.schemas.projects import ProjectCreateRequest
 from cowork.services.artifact_identity import ensure_full_id
-from cowork.services.artifact_ownership import record_artifact_owner
+from cowork.services import folder_listing
+from cowork.services.artifact_ownership import (
+    project_root_source,
+    record_artifact_owner,
+    resolve_artifact_owner,
+)
 
 ORG = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 ALICE = "11111111-1111-4111-8111-111111111111"
@@ -107,14 +112,20 @@ def _keep_to_owner(engine, folder: Path, owner: str) -> None:
         session.commit()
 
 
-def _write(engine, user_id, project, path=ARTIFACT_FILE, content="<p>changed</p>"):
+def _write(engine, user_id, project, path=ARTIFACT_FILE, content="<p>changed</p>", *, admin=False):
     return project_files._write_project_file(
         _scoped(engine, user_id),
         project_name=project["name"],
         path=project_files._validated_project_path(path),
         req=project_files._FileWriteRequest(content=content),
-        principal=_principal(user_id),
+        principal=_principal(user_id, admin=admin),
     )
+
+
+def _owner(engine, project, name):
+    alice = _scoped(engine, ALICE)
+    project_row = project_files._project_for_name(project["name"], alice)
+    return resolve_artifact_owner(alice, project_root_source(project_row), name)
 
 
 def _delete(engine, user_id, project, path=ARTIFACT_FILE, *, admin=False):
@@ -186,11 +197,82 @@ def test_only_an_admin_deletes_a_file_of_an_artifact_nobody_owns(org_engine):
         assert denied.value.status_code == 403
         assert denied.value.detail == "Artifact owner is unknown"
     with pytest.raises(HTTPException) as denied:
-        _write(org_engine, ADMIN, project)
+        _write(org_engine, ADMIN, project, admin=True)
     assert denied.value.status_code == 403
 
     _delete(org_engine, ADMIN, project, admin=True)
     assert not (folder / "index.html").exists()
+
+
+def test_a_case_variant_path_does_not_claim_an_ownerless_artifact(org_engine):
+    project, _base, _folder = _project_with_artifact(org_engine, owner=None)
+
+    try:
+        _write(org_engine, BOB, project, path=".Anton/artifacts/report/extra.js")
+    except HTTPException:
+        pass
+
+    assert _owner(org_engine, project, "report").unknown
+    with pytest.raises(HTTPException) as denied:
+        _write(org_engine, BOB, project)
+    assert denied.value.status_code == 403
+    assert denied.value.detail == "Artifact owner is unknown"
+
+
+def test_a_new_artifact_folder_belongs_to_its_first_writer(org_engine):
+    project, base, _folder = _project_with_artifact(org_engine)
+
+    _write(org_engine, BOB, project, path=".anton/artifacts/fresh/index.html", content="bob")
+
+    assert _owner(org_engine, project, "fresh").owner_user_id == BOB
+    with pytest.raises(HTTPException) as denied:
+        _write(org_engine, ALICE, project, path=".anton/artifacts/fresh/index.html")
+    assert denied.value.status_code == 403
+    assert (base / ".anton/artifacts/fresh/index.html").read_text() == "bob"
+
+
+def test_a_failed_write_releases_the_new_folders_owner(org_engine, monkeypatch):
+    project, base, _folder = _project_with_artifact(org_engine)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(project_files, "_write_project_bytes", fail)
+        with pytest.raises(HTTPException):
+            _write(org_engine, BOB, project, path=".anton/artifacts/fresh/index.html")
+
+    assert _owner(org_engine, project, "fresh").owner_user_id is None
+    _write(org_engine, ALICE, project, path=".anton/artifacts/fresh/index.html", content="alice")
+    assert _owner(org_engine, project, "fresh").owner_user_id == ALICE
+    assert (base / ".anton/artifacts/fresh/index.html").read_text() == "alice"
+
+
+def test_a_loose_file_in_the_artifacts_root_claims_no_name(org_engine):
+    project, base, _folder = _project_with_artifact(org_engine)
+
+    _write(org_engine, BOB, project, path=".anton/artifacts/fresh", content="loose")
+    _delete(org_engine, ADMIN, project, path=".anton/artifacts/fresh", admin=True)
+
+    _write(org_engine, ALICE, project, path=".anton/artifacts/fresh/index.html", content="alice")
+    assert _owner(org_engine, project, "fresh").owner_user_id == ALICE
+    assert (base / ".anton/artifacts/fresh/index.html").read_text() == "alice"
+
+
+def test_an_only_me_artifact_is_not_found_by_a_co_members_write_or_delete(org_engine):
+    project, _base, folder = _project_with_artifact(org_engine)
+    _keep_to_owner(org_engine, folder, ALICE)
+
+    for attempt in (
+        lambda: _write(org_engine, BOB, project),
+        lambda: _write(org_engine, BOB, project, path=".anton/artifacts/report/extra.js"),
+        lambda: _delete(org_engine, BOB, project),
+    ):
+        with pytest.raises(HTTPException) as hidden:
+            attempt()
+        assert hidden.value.status_code == 404
+    assert (folder / "index.html").read_text() == "<p>original</p>"
+    assert not (folder / "extra.js").exists()
 
 
 def test_ordinary_project_files_stay_writable_by_every_member(org_engine):
@@ -260,6 +342,31 @@ def test_an_only_me_artifact_is_not_found_by_a_co_member(org_engine):
             read()
         assert hidden.value.status_code == 404
     assert not any(path.startswith(".anton/artifacts/report") for path in _listed(org_engine, BOB, project))
+
+
+def test_hidden_artifact_files_do_not_use_up_the_listing_cap(org_engine, monkeypatch):
+    project, base, folder = _project_with_artifact(org_engine)
+    for i in range(5):
+        (folder / f"asset{i}.js").write_text("x")
+    deep = base / "notes" / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    (deep / "one.txt").write_text("1")
+    (deep / "two.txt").write_text("2")
+    _keep_to_owner(org_engine, folder, ALICE)
+    everything = project_files._list_project_files(
+        _scoped(org_engine, BOB), project_name=project["name"], principal=_principal(BOB)
+    )
+    visible = [f for f in everything["files"] if not f.get("synthetic")]
+    monkeypatch.setattr(folder_listing, "MAX_LISTED_FILES", len(visible))
+
+    listing = project_files._list_project_files(
+        _scoped(org_engine, BOB), project_name=project["name"], principal=_principal(BOB)
+    )
+
+    paths = {f["path"] for f in listing["files"]}
+    assert {"notes/a/b/c/one.txt", "notes/a/b/c/two.txt"} <= paths
+    assert not any(path.startswith(".anton/artifacts/report") for path in paths)
+    assert not listing.get("truncated")
 
 
 def test_the_owner_still_reads_and_lists_their_only_me_artifact(org_engine):

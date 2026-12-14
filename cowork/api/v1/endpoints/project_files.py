@@ -732,18 +732,30 @@ ArtifactLocation = tuple[tuple[str, ...], str]
 def _artifact_location(parts: tuple[str, ...]) -> ArtifactLocation | None:
     """The artifacts root a project path sits in and the artifact's folder (or
     loose file) name below it, for `.anton/artifacts/<name>/…` at the project
-    root or inside `conversations/<id>/`. None for any other path."""
+    root or inside `conversations/<id>/`. None for any other path.
+
+    Compared case-sensitively, as the organization's file store is: a case
+    variant names a different folder there, so it must not stand in for the
+    artifact's own."""
     prefix: tuple[str, ...] = ()
-    if len(parts) > 2 and parts[0].casefold() == CONVERSATIONS_DIRNAME:
+    if len(parts) > 2 and parts[0] == CONVERSATIONS_DIRNAME:
         try:
             UUID(parts[1])
         except ValueError:
             return None
         prefix = parts[:2]
     rest = parts[len(prefix):]
-    if len(rest) < 3 or tuple(part.casefold() for part in rest[:2]) != _ARTIFACTS_ROOT:
+    if len(rest) < 3 or tuple(rest[:2]) != _ARTIFACTS_ROOT:
         return None
     return (*prefix, *rest[:2]), rest[2]
+
+
+class _ArtifactOwnerClaim(NamedTuple):
+    """An owner row a PUT recorded for a new artifact folder."""
+
+    source: Any
+    name: str
+    folder: Path
 
 
 def _require_artifact_file_owner(
@@ -753,22 +765,28 @@ def _require_artifact_file_owner(
     principal: Principal | None,
     *,
     deleting: bool,
-) -> None:
+) -> _ArtifactOwnerClaim | None:
     """In org mode a project's shared artifacts tree holds every member's
     artifacts, so a generic write or delete there gets the artifact API's
     answer: only the artifact's owner, plus an org admin deleting one nobody
-    is recorded as owning. A write that starts a new artifact records the
-    writer as its owner. An artifact kept "Only me" from the caller is not
-    found. Desktop has one user; nothing changes there.
+    is recorded as owning. A write that starts a new artifact folder records
+    the writer as its owner and returns the claim, which the caller releases
+    if the write fails (_release_artifact_owner_claim). A new loose file in
+    the root records no owner. An artifact kept "Only me" from the caller is
+    not found. Desktop has one user; nothing changes there.
+
+    The claim is taken before the write, not after, so that of two members
+    starting the same folder at once the loser is refused before any of its
+    bytes land in the winner's folder.
 
     Conversation roots need nothing more: their artifacts' owner is the
     conversation's creator, the only member _require_workspace_path lets in.
     """
     if not scoped.scope.org_mode:
-        return
+        return None
     location = _artifact_location(path.parts)
-    if location is None or location[0][0].casefold() == CONVERSATIONS_DIRNAME:
-        return
+    if location is None or location[0][0] == CONVERSATIONS_DIRNAME:
+        return None
     from cowork.services.artifact_ownership import (
         project_root_source,
         record_artifact_owner,
@@ -786,19 +804,39 @@ def _require_artifact_file_owner(
     if _owner_only_hidden_folders(base, {location}, scoped):
         raise HTTPException(status_code=404, detail="File not found")
     source = project_root_source(project)
-    if not deleting and not os.path.lexists(base.joinpath(*root_parts, name)):
+    target = base.joinpath(*root_parts, name)
+    if not deleting and not os.path.lexists(target):
+        if len(path.parts) == len(root_parts) + 1:
+            return None
         winner = record_artifact_owner(
             scoped, project.id, name, scoped.scope.user_id, action="create"
         )
         if winner != scoped.scope.user_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_ONLY)
-        return
+        return _ArtifactOwnerClaim(source=source, name=name, folder=target)
     resolution = resolve_artifact_owner(scoped, source, name)
     if deleting and may_delete_ownerless_artifact(
         scoped, source, name, principal, resolution=resolution
     ):
-        return
+        return None
     require_artifact_owner(scoped, source, name, resolution=resolution)
+    return None
+
+
+def _release_artifact_owner_claim(
+    scoped: ScopedSession, claim: _ArtifactOwnerClaim | None
+) -> None:
+    """Drop the owner row a failed PUT recorded, unless the folder exists
+    after all, so no owner is left holding a name with nothing on disk.
+    Best-effort: the PUT's own error is what the caller raises."""
+    if claim is None or os.path.lexists(claim.folder):
+        return
+    from cowork.services.artifact_ownership import forget_artifact_owner
+
+    try:
+        forget_artifact_owner(scoped, claim.source, claim.name, actor_id=scoped.scope.user_id)
+    except Exception:
+        logger.exception("artifact owner claim release failed name=%s", claim.name)
 
 
 def _owner_only_hidden_folders(
@@ -825,6 +863,33 @@ def _owner_only_hidden_folders(
     for artifact_id in owner_only_hidden(scoped, by_id):
         hidden.update(by_id[artifact_id])
     return hidden
+
+
+def _owner_only_hidden_in_root(
+    base: Path,
+    location: ArtifactLocation,
+    scoped: ScopedSession,
+    hidden_by_root: dict[tuple[str, ...], set[str]],
+) -> bool:
+    """Whether ``location`` is hidden (_owner_only_hidden_folders), looked up
+    once per artifacts root for every entry in it and kept in
+    ``hidden_by_root``, so a listing asks once per root, not once per file."""
+    root_parts, name = location
+    hidden = hidden_by_root.get(root_parts)
+    if hidden is None:
+        try:
+            names = {entry.name for entry in os.scandir(base.joinpath(*root_parts))}
+        except OSError:
+            names = set()
+        names.add(name)
+        hidden = {
+            hidden_name
+            for _root, hidden_name in _owner_only_hidden_folders(
+                base, {(root_parts, n) for n in names}, scoped
+            )
+        }
+        hidden_by_root[root_parts] = hidden
+    return name in hidden
 
 
 def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
@@ -1669,26 +1734,25 @@ def _list_project_files(
     _conv_cache: dict = {}
     budget = folder_listing.WalkBudget()
     truncated = False
+    hidden_by_root: dict[tuple[str, ...], set[str]] = {}
     for p in folder_listing.iter_folder_files(base, budget):
         meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
             continue
+        location = _artifact_location(tuple(meta["path"].split("/")))
+        if location is not None and _owner_only_hidden_in_root(
+            base, location, scoped, hidden_by_root
+        ):
+            continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
-        # workspace) spend the whole listing on rows that are then dropped.
+        # workspace, an artifact kept "Only me") spend the whole listing on
+        # rows that are then dropped.
         if len(files) >= folder_listing.MAX_LISTED_FILES:
             truncated = True
             break
         files.append(meta)
     truncated = truncated or budget.exhausted
-    locations = {
-        f["path"]: _artifact_location(tuple(f["path"].split("/"))) for f in files
-    }
-    hidden = _owner_only_hidden_folders(
-        base, {loc for loc in locations.values() if loc is not None}, scoped
-    )
-    if hidden:
-        files = [f for f in files if locations[f["path"]] not in hidden]
     # The walk yields shallowest first, so the response is re-sorted by path.
     # Sibling prefixes order slightly differently from the old `sorted()` over
     # Path objects, which compared parts rather than the joined string.
@@ -2089,7 +2153,9 @@ def _write_project_file(
     if len(encoded) > TEXT_MAX_BYTES:
         raise HTTPException(status_code=413, detail="Content exceeds 2 MiB cap")
     # After the refusals that need no owner, so a refused write records none.
-    _require_artifact_file_owner(project_name, path, scoped, principal, deleting=False)
+    owner_claim = _require_artifact_file_owner(
+        project_name, path, scoped, principal, deleting=False
+    )
 
     instructions_context: _InstructionsWriteContext | None = None
     if is_instructions_path:
@@ -2169,6 +2235,7 @@ def _write_project_file(
         # The selector only chooses an already-pinned scoped project handle.
         st = _write_project_bytes(project_name, path, encoded, scoped)
     except (OSError, ValueError):
+        _release_artifact_owner_claim(scoped, owner_claim)
         if instructions_context is not None:
             _compensate_instruction_write(
                 instructions_context,
@@ -2178,6 +2245,7 @@ def _write_project_file(
             )
         raise HTTPException(status_code=404, detail="File not found")
     except Exception:
+        _release_artifact_owner_claim(scoped, owner_claim)
         if instructions_context is not None:
             _compensate_instruction_write(
                 instructions_context,
