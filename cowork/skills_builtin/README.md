@@ -11,44 +11,19 @@ it: an update replaces that one file atomically):
       my-skill/
         SKILL.md
 
-Seeding is versioned by `BUILTIN_SKILLS_VERSION`:
+Seeding is versioned by `BUILTIN_SKILLS_VERSION` and by a record of what each store's last seeding brought it:
 
-- Desktop stores the version in the `Setting` sentinel `_builtin_skills_set`.
-- Org mode stores it beside that organization's skills in `.builtins_seeded`,
-  so a lost durable volume reseeds instead of being masked by a surviving DB
-  row.
-- Seeding runs only when the stored version < `BUILTIN_SKILLS_VERSION`.
-- A builtin the store lacks is copied only if it is new since the store's
-  version, so a builtin someone deleted stays deleted.
-- A builtin the store has is replaced only when its files are exactly a version
-  we shipped (`shipped.json`). Anton's `stats.json` sidecar and dot-files such as
-  Finder's `.DS_Store` or an interrupted save's temp are ignored and kept. For a
-  Factory built-in, `shipped.json` also lists each version's skill without the
-  store's bookkeeping (`enabled`, `projects`, `display_name`, `created_at` and
-  `updated_at`), so a copy that a switch or a Projects pick rewrote is updated
-  too, and keeps that bookkeeping. A copy someone edited, or one holding a link,
-  is left as it is. The update
-  writes the new text beside `SKILL.md` and renames it over the old one, so a
-  copy is never missing or half written. A file that can't be replaced (a
-  Windows lock, say) is logged and skipped, and retried at the next version
-  bump; it never stops Desktop from starting.
-- To ship a new or changed builtin, in this order:
-  1. Bump `BUILTIN_SKILLS_VERSION` (`CODE_BUILTIN_SKILLS_VERSION` for a Code
-     skill). A store already at the old version would never see the change.
+- Desktop stores the version in the `Setting` sentinel `_builtin_skills_set`, and the record in a second raw row, `_builtin_skills_seeded`.
+- Org mode stores the version beside that organization's skills in `.builtins_seeded`, and the record beside it in `.builtins_seeded.json`, so a lost durable volume reseeds instead of being masked by a surviving DB row. The Code store keeps its own pair, with `CODE_BUILTIN_SKILLS_VERSION`.
+- The version files and the sentinel hold only the number, because an older build reads them with `isdigit`. The record (`SeededBuiltins` in [skills.py](../services/skills.py)) holds the version it was written at and each packaged builtin the store includes, by slug, with the fingerprint of its packaged folder.
+- Seeding runs when the stored version < `BUILTIN_SKILLS_VERSION`, or when the two are equal and the record differs from the packaged builtins, is missing, or was written at another version (`builtin_seeding_due`). It never runs in a store whose version is higher: a newer build seeded it.
+- A builtin the store lacks is copied only if it is new since the last seeding, so a builtin someone deleted stays deleted. With a record of the stored version, new means its slug is not in the record. Without one (a store an older build seeded), new means it was introduced after the stored version.
+- A builtin the store has is replaced only when its files are exactly a version we shipped (`shipped.json`). Anton's `stats.json` sidecar and dot-files such as Finder's `.DS_Store` or an interrupted save's temp are ignored and kept. For a Factory built-in, `shipped.json` also lists each version's skill without the store's bookkeeping (`enabled`, `projects`, `display_name`, `created_at` and `updated_at`), so a copy that a switch or a Projects pick rewrote is updated too, and keeps that bookkeeping. A copy someone edited, or one holding a link, is left as it is. The update writes the new text beside `SKILL.md` and renames it over the old one, so a copy is never missing or half written. A file that can't be replaced (a Windows lock, say) is logged and skipped, and retried at the next change to the builtins; it never stops Desktop from starting.
+- After seeding, the store's version and record are written. A store that can't be read keeps both as they were.
+- To ship a new or changed builtin:
+  1. On a pull request into staging (or main), bump `BUILTIN_SKILLS_VERSION` (`CODE_BUILTIN_SKILLS_VERSION` for a Code skill) above staging's number. A store already at staging's number would never see the change. On factory-m0, which is already above staging's number, change the builtin under the current number: each store's record differs from the new packaged builtins, so the store seeds again.
   2. Edit or add the skill here.
-  3. Run `python scripts/builtin_skills_shipped.py` in a full clone (it reads
-     git history). It refuses a new or changed builtin until the version is
-     bumped, and records a new one as introduced in the bumped version.
-  `test_every_packaged_builtin_is_in_the_shipped_list` fails if a builtin was
-  edited without running the script, and CI runs the script's `--check`: a
-  pull request against its base branch, a push against the commit before it.
-  The check collects shipped versions from the branch's own history only, so
-  a version that only another branch holds, such as staging's unreleased
-  edits on `main`, never fails it. For a pull request that changes a builtin
-  or a version constant, the required `migration-freshness` check also runs
-  it, against the tip of the base branch, so a refusal there blocks the merge. If the base already
-  records your version, because another pull request bumped to it first,
-  raise the version above the one the refusal names and run the script again.
+  3. Run `python scripts/builtin_skills_shipped.py` in a full clone (it reads git history). It compares with the manifest on `origin/staging`, refuses a new or changed builtin until the version is above staging's, and records a new one as introduced in the current version. `test_every_packaged_builtin_is_in_the_shipped_list` fails if a builtin was edited without running the script, and CI runs the script's `--check`: a pull request against its base branch (`origin/staging` for one into factory-m0), a push against the commit before it. The check collects shipped versions from the branch's own history only, so a version that only another branch holds, such as staging's unreleased edits on `main`, never fails it. For a pull request into staging or main that changes a builtin or a version constant, the required `migration-freshness` check also runs it, against the tip of the base branch, so a refusal there blocks the merge. If the base already records your version, because another pull request bumped to it first, raise the version above the one the refusal names and run the script again. A pull request into factory-m0 is not gated on the base's tip.
 
 On desktop, seeded copies remain ordinary editable/deletable file-backed skills.
 In org mode, packaged slugs are reserved and immutable for members, admins, and

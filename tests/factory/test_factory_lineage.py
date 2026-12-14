@@ -1,5 +1,7 @@
 """The factory lineage migrates after the app's chain at every start, each on
-its own version table, with one head per lineage."""
+its own version table. The app's chain keeps one head. The factory lineage may
+hold several, as when two pull requests that each add a revision on the same
+parent merge in either order, and a start upgrades it to every one."""
 
 from __future__ import annotations
 
@@ -8,29 +10,147 @@ import shutil
 import sqlite3
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine
 from sqlmodel import SQLModel
 
+from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.db import migrations
 from cowork.db.migrations import _alembic_config, run_schema_migrations
 from cowork.dev_setup import run_dev_setup
 from cowork.factory import lineage
 from cowork.factory.backup import backup_path
+from cowork.factory.connection_rules import migration_engine
+from cowork.factory.contract import factory_newer_refusal_line
 from cowork.factory.lineage import FactoryMigrationFailed
 from cowork.factory.models import FACTORY_METADATA, FactoryModel
+from cowork.factory.start import FactoryDataIsNewer, look_at_database, store_schema
+from tests.factory.conftest import FactoryHome, LineageCopy
 
 # These tests run the lineages from a first start.
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
-#: The factory lineage's head. Each new factory revision moves it.
-FACTORY_HEAD = "07f2d2869f47"
 NEW_APP_REVISION = "9e8d7c6b5a40"
+#: Two revisions that each name every head the build ships as their parent,
+#: as two pull requests off one base write them. Each creates its own table.
+SIBLING_TABLES = {"51b1e0000001": "factory_sibling_one", "51b1e0000002": "factory_sibling_two"}
+SIBLINGS = tuple(sorted(SIBLING_TABLES))
+#: The next revision after both siblings merged, which names both as its parents.
+JOIN = "701e00000003"
+NEWER_COMMIT = "c0ffee" + "0" * 34
 
 
 def _app_head() -> str:
     (head,) = ScriptDirectory.from_config(_alembic_config("sqlite://")).get_heads()
     return head
+
+
+def _factory_heads() -> tuple[str, ...]:
+    """Every head of the factory lineage's script, sorted as ``lineage.factory_heads`` reads a version table."""
+    return tuple(sorted(lineage.factory_script().get_heads()))
+
+
+def _stored_factory_heads(*, store: FactoryHome) -> tuple[str, ...]:
+    """The revisions the store's ``alembic_version_factory`` holds, sorted."""
+    return tuple(sorted(version for (version,) in store.rows(sql="SELECT version_num FROM alembic_version_factory")))
+
+
+def _table_names(*, store: FactoryHome) -> set[str]:
+    return {name for (name,) in store.rows(sql="SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _factory_revisions() -> list[str]:
+    return sorted(revision.revision for revision in lineage.factory_script().walk_revisions())
+
+
+def _parents(*, script: ScriptDirectory, revision: str) -> tuple[str, ...]:
+    """The revisions ``revision``'s file names as its ``down_revision``."""
+    down_revision = script.get_revision(revision).down_revision
+    if down_revision is None:
+        return ()
+    return (down_revision,) if isinstance(down_revision, str) else tuple(down_revision)
+
+
+def _with_ancestors(*, script: ScriptDirectory, revision: str) -> set[str]:
+    """``revision`` and every revision it descends from, read from each file's ``down_revision``."""
+    found: set[str] = set()
+    todo = [revision]
+    while todo:
+        current = todo.pop()
+        if current not in found:
+            found.add(current)
+            todo.extend(_parents(script=script, revision=current))
+    return found
+
+
+def _upgrade_store(*, store: FactoryHome, revisions: tuple[str, ...]) -> None:
+    """Apply the factory lineage up to each of ``revisions`` in turn, on the start's migration engine."""
+    engine = migration_engine(db_uri=store.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            for revision in revisions:
+                command.upgrade(config, revision)
+    finally:
+        engine.dispose()
+
+
+def _record_start_configs(*, monkeypatch) -> list[Config]:
+    """Keep each config ``run_factory_migrations`` builds from here on, so a test reads
+    the revisions ``env.py`` recorded as applied, in the order they applied."""
+    original = lineage.factory_alembic_config
+    configs: list[Config] = []
+
+    def recorded() -> Config:
+        configs.append(original())
+        return configs[-1]
+
+    monkeypatch.setattr(lineage, "factory_alembic_config", recorded)
+    return configs
+
+
+def _create_table(table: str) -> str:
+    return f'op.create_table("{table}", sa.Column("id", sa.Integer(), primary_key=True))'
+
+
+def _add_factory_revision(*, lineage_copy: LineageCopy, revision: str, parents: tuple[str, ...], upgrade: str) -> None:
+    """Write a revision into the lineage copy whose ``upgrade()`` body is ``upgrade``.
+
+    It names one parent as a string and several as a tuple, as ``alembic merge``
+    writes a join. Its file name is the one ``LineageCopy.remove_revision`` removes.
+    """
+    down_revision = parents[0] if len(parents) == 1 else parents
+    body = "\n".join(f"    {line}" for line in upgrade.strip().splitlines())
+    (lineage_copy.folder / "versions" / f"{revision}_test.py").write_text(
+        f'"""test revision {revision}"""\n'
+        "from alembic import op\n"
+        "import sqlalchemy as sa\n\n"
+        f"revision = {revision!r}\n"
+        f"down_revision = {down_revision!r}\n"
+        "branch_labels = None\n"
+        "depends_on = None\n\n\n"
+        "def upgrade() -> None:\n"
+        f"{body}\n\n\n"
+        "def downgrade() -> None:\n"
+        "    pass\n"
+    )
+
+
+def _add_siblings(*, lineage_copy: LineageCopy, failing: str | None = None) -> None:
+    """Add both siblings on every head the build ships; ``failing`` raises in its upgrade instead."""
+    shipped = _factory_heads()
+    for revision, table in SIBLING_TABLES.items():
+        upgrade = 'raise RuntimeError("the sibling fails")' if revision == failing else _create_table(table)
+        _add_factory_revision(lineage_copy=lineage_copy, revision=revision, parents=shipped, upgrade=upgrade)
+
+
+def _add_join(*, lineage_copy: LineageCopy) -> None:
+    _add_factory_revision(
+        lineage_copy=lineage_copy, revision=JOIN, parents=SIBLINGS, upgrade=_create_table("factory_join"),
+    )
 
 
 def _add_an_app_revision(*, tmp_path, monkeypatch) -> None:
@@ -54,133 +174,158 @@ def _add_an_app_revision(*, tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(migrations, "_script_location", lambda: app_copy)
 
 
-def test_each_lineage_has_one_head():
+def test_the_apps_chain_has_one_head():
     assert len(ScriptDirectory.from_config(_alembic_config("sqlite://")).get_heads()) == 1
-    assert lineage.factory_script().get_heads() == [FACTORY_HEAD]
 
 
-def test_the_factory_lineage_is_one_chain_with_no_join():
-    """Two revisions on one parent leave two heads, and a revision that joins
-    them names a tuple of parents. Either one breaks the chain that stamps of
-    published heads read as the chain up to that head."""
-    script = lineage.factory_script()
-    joins = [
-        revision.revision for revision in script.walk_revisions() if isinstance(revision.down_revision, (tuple, list))
-    ]
-    assert joins == []
-    assert script.get_heads() == [FACTORY_HEAD]
-    assert len(script.get_bases()) == 1
+def test_the_factory_lineage_has_one_base():
+    assert len(lineage.factory_script().get_bases()) == 1
 
 
-def _factory_chain() -> list[str]:
-    """The factory lineage's revisions from its base to its head."""
-    return [revision.revision for revision in reversed(list(lineage.factory_script().walk_revisions()))]
-
-
-#: Each head factory-m0 published, oldest first, with the other revisions that
-#: came out with it. A store stamped at a published head holds exactly the
-#: chain up to that head, so a start applies the rest of the chain and nothing
-#: else. Add a row when factory-m0 publishes a new head.
-PUBLISHED_HEADS: list[tuple[str, set[str]]] = [
-    ("f1f33d061ffb", set()),
-    ("34ce8cd63dfd", set()),
-    ("e8f6c41c2d30", set()),
-    ("b724e18a53c9", {"91bd1ee9a734"}),
-    ("5de9f63b8021", {"3ac16ed1db24"}),
-    ("c619e0527a74", {"a3f69bc21480"}),
-    ("27b8942fa371", set()),
-    ("b54d2631af82", {"fde547c321ab"}),
-    ("26c8220e4250", set()),
-    ("57afeaea861c", set()),
-    ("9a07d75e4f21", {"684b437ca209"}),
-    ("bf61e84a20d9", {"aa09f73c815b"}),
-    ("863f40b5d671", set()),
-    ("c82c4fc193fe", {"e149ee570c33"}),
-    ("fb4bf7e75675", {"05cefcba6201"}),
-    ("1b4e92d78cf0", {"ca6514f5cb7e"}),
-    ("f3231a553462", set()),
-    ("b1a61f009c25", {"b914e657d23c"}),
-    ("6de80791c523", {"ad83942dbe31"}),
-    ("e76ffd10777c", {"6d90470f318a", "e05cd261c9df"}),
-    ("8cb3ad074f26", set()),
-    ("b7f2c8104d96", {"b69318a2efc4", "d4b9c781f6a2"}),
-    ("d46ae7f16144", {"f98a265c3d14"}),
-    ("5d8c21a073bf", set()),
-    ("40e0b0680bfa", set()),
-    ("56817de38c73", {"625ba247c39e"}),
-    ("c6f39bddcce9", set()),
-    ("9eb5813cef6f", {"c75451eb9470"}),
-    ("bc5b137184e2", {"7a9e821c4f06"}),
-    ("ac8d2a9f704b", {"d06c49d85b45"}),
-    ("36799acc299a", {"7ef83cb0d260", "4b02151b0a4c"}),
-    ("9c3e5f1a2b7d", {"815a491c0012"}),
-    ("0584b2e637c0", {"36a851e7bac0", "ec0d2ab4a98f"}),
-    ("c1a4785b6d20", {"1fe29c6f08ab"}),
-    ("2b89218899b9", set()),
-    ("fa5d1dbf79d3", {"b3a911077a01", "b3a911077a02"}),
-    ("7d3e5a1c9b42", set()),
-    ("825d18dd80a9", set()),
-    ("4288dc9d35bd", {"3f6c2a9d8e14"}),
-    ("91ce472d89ce", set()),
-    ("a8a2d513503f", {"2e27ac377fca"}),
-    ("e3005ebe55c5", set()),
-    ("9a05bc126d3a", set()),
-    ("9983229dba77", set()),
-    ("275d68f0a48c", set()),
-    ("af65798f277f", set()),
-    ("63ab4ed912fc", set()),
-    ("b4e7d2a91c06", set()),
-    ("38b1a02451e9", set()),
-    ("3c7a9e1d5b20", set()),
-    ("6b35af0c1ed8", set()),
-    ("ca86e8fbff19", {"9ab608e54f31"}),
-    ("7e41c2a9d5f3", set()),
-    ("9f6704ea8d32", {"b2c94ae75fd1", "94b07d8f1ce2", "d1a76f53be90", "c9df607abc41"}),
-    ("07f2d2869f47", set()),
-]
-
-
-def test_each_published_head_holds_the_chain_up_to_it():
-    chain = _factory_chain()
-    held = 0
-    for head, published_with in PUBLISHED_HEADS:
-        position = chain.index(head) + 1
-        assert set(chain[held:position]) == published_with | {head}, head
-        held = position
-
-
-@pytest.mark.parametrize("published_head", [head for head, _ in PUBLISHED_HEADS])
-def test_a_store_at_each_published_head_reaches_head_applying_only_what_it_lacks(
-    factory_home, monkeypatch, published_head
+@pytest.mark.parametrize("stored", _factory_revisions())
+def test_a_store_at_any_factory_revision_reaches_every_head_applying_only_what_it_lacks(
+    factory_home, monkeypatch, stored
 ):
-    from alembic import command
+    """A store at any revision of the script, the published heads among them,
+    gets exactly the revisions that are neither ``stored`` nor its ancestors,
+    each after its parents. They apply in the order ``run_factory_migrations``
+    reads to name the revision that failed."""
+    script = lineage.factory_script()
+    _upgrade_store(store=factory_home, revisions=(stored,))
+    assert _stored_factory_heads(store=factory_home) == (stored,)
+    configs = _record_start_configs(monkeypatch=monkeypatch)
 
-    from cowork.factory.connection_rules import migration_engine
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
 
-    chain = _factory_chain()
-    original_config = lineage.factory_alembic_config
-    configs = []
+    (start,) = configs
+    applied = start.attributes[lineage.APPLIED_REVISIONS_KEY]
+    assert sorted(applied) == sorted(set(_factory_revisions()) - _with_ancestors(script=script, revision=stored))
+    for position, revision in enumerate(applied):
+        assert not set(_parents(script=script, revision=revision)) & set(applied[position:]), revision
+    assert applied == lineage._pending_revisions(script=script, current=(stored,))
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
+    assert set(FACTORY_METADATA.tables) <= _table_names(store=factory_home)
 
-    def recorded_config():
-        configs.append(original_config())
-        return configs[-1]
 
-    engine = migration_engine(db_uri=factory_home.db_uri)
-    try:
-        with engine.begin() as connection:
-            config = lineage.factory_alembic_config()
-            config.attributes["connection"] = connection
-            command.upgrade(config, published_head)
-            assert lineage.factory_heads(connection=connection) == (published_head,)
-        monkeypatch.setattr(lineage, "factory_alembic_config", recorded_config)
+def test_a_fresh_start_applies_both_siblings_and_holds_both_heads(factory_home, lineage_copy):
+    _add_siblings(lineage_copy=lineage_copy)
+    assert _factory_heads() == SIBLINGS
+
+    run_dev_setup()
+
+    assert _stored_factory_heads(store=factory_home) == SIBLINGS
+    assert set(SIBLING_TABLES.values()) <= _table_names(store=factory_home)
+    assert factory_home.rows(sql="SELECT factory_head FROM factory_lineage_commits ORDER BY id")[-1] == (
+        ",".join(SIBLINGS),
+    )
+
+
+@pytest.mark.parametrize("stored", SIBLINGS)
+def test_a_store_at_either_sibling_reaches_both_applying_only_the_other(
+    factory_home, lineage_copy, monkeypatch, stored
+):
+    """A database that ran one pull request's branch meets factory-m0 after
+    both merged: the start applies the other sibling alone."""
+    _add_siblings(lineage_copy=lineage_copy)
+    _upgrade_store(store=factory_home, revisions=(stored,))
+    assert look_at_database(database=factory_home.database, db_uri=factory_home.db_uri).factory_pending
+    configs = _record_start_configs(monkeypatch=monkeypatch)
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+    (start,) = configs
+    (other,) = set(SIBLINGS) - {stored}
+    assert start.attributes[lineage.APPLIED_REVISIONS_KEY] == [other]
+    assert _stored_factory_heads(store=factory_home) == SIBLINGS
+    assert set(SIBLING_TABLES.values()) <= _table_names(store=factory_home)
+    assert not look_at_database(database=factory_home.database, db_uri=factory_home.db_uri).factory_pending
+
+
+@pytest.mark.parametrize("stored", [SIBLINGS[:1], SIBLINGS[1:], SIBLINGS], ids=["first", "second", "both"])
+def test_a_join_brings_a_store_at_either_sibling_or_both_to_the_join(
+    factory_home, lineage_copy, monkeypatch, stored
+):
+    _add_siblings(lineage_copy=lineage_copy)
+    _add_join(lineage_copy=lineage_copy)
+    assert _factory_heads() == (JOIN,)
+    _upgrade_store(store=factory_home, revisions=stored)
+    assert _stored_factory_heads(store=factory_home) == stored
+    configs = _record_start_configs(monkeypatch=monkeypatch)
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+    (start,) = configs
+    assert start.attributes[lineage.APPLIED_REVISIONS_KEY] == [
+        *(sibling for sibling in SIBLINGS if sibling not in stored), JOIN,
+    ]
+    assert _stored_factory_heads(store=factory_home) == (JOIN,)
+    assert {"factory_join", *SIBLING_TABLES.values()} <= _table_names(store=factory_home)
+
+
+@pytest.mark.parametrize("failing", SIBLINGS)
+def test_a_failing_sibling_is_the_revision_the_failure_names(factory_home, lineage_copy, failing):
+    """Whichever sibling alembic applies first, the failure names the one that
+    raised, so the pending list runs in the upgrade's own order."""
+    _add_siblings(lineage_copy=lineage_copy, failing=failing)
+
+    with pytest.raises(FactoryMigrationFailed) as failure:
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
-        (start,) = configs
-        assert start.attributes[lineage.APPLIED_REVISIONS_KEY] == chain[chain.index(published_head) + 1:]
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
-        tables = {name for name, in factory_home.rows(sql="SELECT name FROM sqlite_master WHERE type='table'")}
-        assert set(FACTORY_METADATA.tables) <= tables
+
+    assert failure.value.revision == failing
+
+
+def test_a_failure_after_both_siblings_applied_names_both_heads(factory_home, lineage_copy, monkeypatch):
+    """The step's last check fails after every revision applied. The failure
+    names every head the step reached, as the lineage row names them, and not
+    only the sibling alembic applied last."""
+    _add_siblings(lineage_copy=lineage_copy)
+
+    def failing_check(**_) -> None:
+        raise RuntimeError("the check fails")
+
+    monkeypatch.setattr(lineage, "check_foreign_keys", failing_check)
+
+    with pytest.raises(FactoryMigrationFailed) as failure:
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+    assert failure.value.revision == ",".join(SIBLINGS)
+    assert failure.value.error_class == "RuntimeError"
+
+
+@pytest.mark.parametrize(("joined", "removed", "named"), [
+    (False, SIBLINGS[1:], SIBLINGS[1]),
+    (False, SIBLINGS, ", ".join(SIBLINGS)),
+    (True, (JOIN,), JOIN),
+], ids=["one-of-two-heads", "both-heads", "the-join"])
+def test_a_store_holding_a_revision_the_build_lacks_is_still_refused(
+    factory_home, lineage_copy, capsys, joined, removed, named
+):
+    """A store that ran a build with both siblings, or their join, meets a
+    build that lacks some of them, as a branch made before the other merged
+    does. The start refuses with the newer-data line, naming every revision
+    it doesn't ship, and leaves the store's heads as they were."""
+    _add_siblings(lineage_copy=lineage_copy)
+    if joined:
+        _add_join(lineage_copy=lineage_copy)
+    run_dev_setup()
+    held = _stored_factory_heads(store=factory_home)
+    connection = factory_home.connect()
+    try:
+        with connection:
+            connection.execute('UPDATE factory_lineage_commits SET "commit" = ?', (NEWER_COMMIT,))
     finally:
-        engine.dispose()
+        connection.close()
+    for revision in removed:
+        lineage_copy.remove_revision(revision=revision)
+    capsys.readouterr()
+
+    with pytest.raises(FactoryDataIsNewer):
+        run_dev_setup()
+
+    refusals = [line for line in capsys.readouterr().err.splitlines() if line.startswith(SERVER_REFUSAL_PREFIX)]
+    assert refusals == [factory_newer_refusal_line(commit=NEWER_COMMIT, revision=named)]
+    assert _stored_factory_heads(store=factory_home) == held
+    assert store_schema(database=factory_home.database, db_uri=factory_home.db_uri) == "newer"
 
 
 @pytest.mark.parametrize(("tip", "insert", "read", "expected"), [
@@ -450,7 +595,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
                 "INSERT INTO engine_adapter_windows (launch_seq, session_id, after_seq, through_seq) "
                 "VALUES (7, 'engine', 11, 15)"
             )
-            command.upgrade(config, FACTORY_HEAD)
+            command.upgrade(config, "heads")
             connection.exec_driver_sql(
                 "INSERT INTO factory_notifier_cursor (id, epoch, last_notified_seq) "
                 "SELECT id, epoch, last_seq FROM factory_stream"
@@ -458,7 +603,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
 
         with engine.begin() as connection:
             config.attributes["connection"] = connection
-            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_notifier_cursor").scalar_one() == 1
             # The rollback returns the store to the head published before the notifier,
             # which drops every revision after it in the chain.
@@ -521,14 +666,18 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
             head_tables = set(inspect(connection).get_table_names())
             head_columns = tab_columns(connection)
             assert "start_permission_mode" in head_columns
-            command.downgrade(config, "9f6704ea8d32")
-            assert lineage.factory_heads(connection=connection) == ("9f6704ea8d32",)
+            # The start mode revision is a sibling under the join 9b15d958d2ea: a downgrade to the join's other parent
+            # drops the join, and then one step down the start mode's own branch drops it alone.
+            command.downgrade(config, "a6e9c78b1510")
+            assert lineage.factory_heads(connection=connection) == ("07f2d2869f47", "a6e9c78b1510")
+            command.downgrade(config, "07f2d2869f47@-1")
+            assert lineage.factory_heads(connection=connection) == ("a6e9c78b1510",)
             assert set(inspect(connection).get_table_names()) == head_tables
             assert tab_columns(connection) == head_columns - {"start_permission_mode"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
-            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert tab_columns(connection) == head_columns
     finally:
         engine.dispose()
@@ -571,7 +720,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
-            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert set(inspect(connection).get_table_names()) == head_tables
             assert send_columns(connection) == head_send_columns
     finally:
@@ -619,7 +768,7 @@ def test_the_library_update_page_rollback_drops_its_columns_alone_and_upgrades_a
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
-            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert set(inspect(connection).get_table_names()) == head_tables
             assert update_columns(connection) == {"asks", "factory_session_records"}
             assert connection.exec_driver_sql("SELECT ask_id, update_page_id FROM asks").all() == [("start-box", None)]
@@ -643,7 +792,7 @@ def test_upgrade_from_the_published_notifier_head_preserves_its_cursor(factory_h
             )
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         assert factory_home.rows(sql="SELECT epoch, last_notified_seq FROM factory_notifier_cursor") == [(7, 42)]
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+        assert _stored_factory_heads(store=factory_home) == _factory_heads()
     finally:
         engine.dispose()
 
@@ -681,7 +830,7 @@ def test_start_and_mail_join_preserves_published_data(factory_home, tip):
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
             schema = inspect(connection)
-            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
             column = next(col for col in schema.get_columns("asks") if col["name"] == "start_request_digest")
             assert column["nullable"] and column["type"].length == 64
             assert {idx["name"]: idx["column_names"] for idx in schema.get_indexes("factory_mail")} == {
@@ -783,7 +932,7 @@ def test_mail_preview_stores_gain_published_lifecycle_and_work_kinds_once(factor
             db.exec_driver_sql("INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('owner')")
             assert inspect(db).has_table("factory_lifecycle_operations") == had_lifecycle
 
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
             assert db.exec_driver_sql("SELECT title, merge_check_due FROM factory_work_items").all() == [
                 ("Existing work", 0 if had_lifecycle else 1),
             ]
@@ -798,11 +947,11 @@ def test_mail_preview_stores_gain_published_lifecycle_and_work_kinds_once(factor
             db.exec_driver_sql("UPDATE factory_work_items SET merge_check_due = 0")
             db.exec_driver_sql("UPDATE factory_kind_of_work_seeds SET kinds = json_insert(kinds, '$[#]', 'pr_fix')")
             command.downgrade(config, "d1a76f53be90")
-            command.upgrade(config, "head")
+            command.upgrade(config, "heads")
             assert db.exec_driver_sql("SELECT merge_check_due FROM factory_work_items").scalar_one() == 0
             assert db.exec_driver_sql("SELECT json_array_length(kinds) FROM factory_kind_of_work_seeds").scalar_one() == 13
             assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "other-lineage"
-            assert lineage.factory_heads(connection=db) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=db) == _factory_heads()
     finally:
         engine.dispose()
 
@@ -845,7 +994,7 @@ def test_the_agents_view_revision_adds_the_failover_column_and_request_indexes_a
         assert indexes["ix_factory_request_turn_time"] == ["session_id", "turn_index", "began_at"]
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+        assert _stored_factory_heads(store=factory_home) == _factory_heads()
         columns, indexes, views = schema()
         assert "served_model" in columns and views
         assert {name: indexes.get(name) for name in added_indexes} == added_indexes
@@ -914,7 +1063,7 @@ def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(fact
                 """INSERT INTO factory_hosted_exits (session_id, launch_seq, pid, quitting, at)
                    VALUES ('older', 1, 42, 1, CURRENT_TIMESTAMP)"""
             )
-            command.upgrade(config, FACTORY_HEAD)
+            command.upgrade(config, "heads")
             assert connection.exec_driver_sql(
                 "SELECT turn_index, expected_restore_id FROM factory_claude_hook_state"
             ).all() == [(2, None)]
@@ -960,32 +1109,31 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
     assert not set(FACTORY_METADATA.tables) & set(SQLModel.metadata.tables)
 
 
-def test_a_fresh_database_starts_with_both_lineages_at_head(factory_home):
+def test_a_fresh_database_starts_with_both_lineages_at_every_head(factory_home):
     run_dev_setup()
 
     assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(_app_head(),)]
-    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
     (row,) = factory_home.rows(sql='SELECT "commit", public_head, factory_head FROM factory_lineage_commits')
-    assert row == (lineage.checkout_commit(), _app_head(), FACTORY_HEAD)
+    assert row == (lineage.checkout_commit(), _app_head(), ",".join(_factory_heads()))
     # A fresh database has nothing to back up.
     assert not backup_path(database=factory_home.database).exists()
 
 
 def test_a_database_at_the_previous_factory_revision_moves_to_the_new_head(factory_home, lineage_copy):
+    shipped = _factory_heads()
     run_dev_setup()
-    lineage_copy.add_revision(
-        revision="0a1b2c3d4e5f",
-        down_revision=FACTORY_HEAD,
-        upgrade='op.create_table("factory_probe", sa.Column("id", sa.Integer(), primary_key=True))',
+    _add_factory_revision(
+        lineage_copy=lineage_copy, revision="0a1b2c3d4e5f", parents=shipped, upgrade=_create_table("factory_probe"),
     )
 
     run_dev_setup()
 
     assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(_app_head(),)]
-    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [("0a1b2c3d4e5f",)]
+    assert _stored_factory_heads(store=factory_home) == ("0a1b2c3d4e5f",)
     assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'factory_probe'") == [("factory_probe",)]
     assert factory_home.rows(sql="SELECT factory_head FROM factory_lineage_commits ORDER BY id") == [
-        (FACTORY_HEAD,),
+        (",".join(shipped),),
         ("0a1b2c3d4e5f",),
     ]
     assert lineage.factory_script().get_heads() == ["0a1b2c3d4e5f"]
@@ -1109,24 +1257,24 @@ def test_upgrade_preserves_price_history_and_recovers_the_previous_catalog_sourc
         engine.dispose()
 
 
-def test_a_new_app_revision_moves_the_apps_chain_alone_and_keeps_one_head_each(factory_home, tmp_path, monkeypatch):
-    """A newer checkout that adds an app revision: the app's chain moves to it,
-    the factory lineage stays at its head, and each keeps one head. The backup
+def test_a_new_app_revision_moves_the_apps_chain_alone(factory_home, tmp_path, monkeypatch):
+    """A newer checkout that adds an app revision: the app's chain moves to it
+    and keeps one head, and the factory lineage stays at its heads. The backup
     is taken before the app's chain runs, on a start where the factory lineage
     already ran."""
     run_dev_setup()
     old_app_head = _app_head()
+    factory_heads = _factory_heads()
     _add_an_app_revision(tmp_path=tmp_path, monkeypatch=monkeypatch)
 
     run_dev_setup()
 
     assert ScriptDirectory.from_config(_alembic_config("sqlite://")).get_heads() == [NEW_APP_REVISION]
-    assert lineage.factory_script().get_heads() == [FACTORY_HEAD]
     assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(NEW_APP_REVISION,)]
-    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == factory_heads
     assert factory_home.rows(sql="SELECT public_head, factory_head FROM factory_lineage_commits ORDER BY id")[-1] == (
         NEW_APP_REVISION,
-        FACTORY_HEAD,
+        ",".join(factory_heads),
     )
     # The backup holds the database as it was before the app's chain moved.
     backup = sqlite3.connect(backup_path(database=factory_home.database))
@@ -1145,10 +1293,12 @@ def test_a_move_of_the_apps_chain_keeps_its_row_when_the_factory_revision_fails(
     commit, so an older build's refusal names the commit that moved it."""
     run_dev_setup()
     old_app_head = _app_head()
+    shipped = _factory_heads()
     _add_an_app_revision(tmp_path=tmp_path, monkeypatch=monkeypatch)
-    lineage_copy.add_revision(
+    _add_factory_revision(
+        lineage_copy=lineage_copy,
         revision="5f6a7b8c9d0e",
-        down_revision=FACTORY_HEAD,
+        parents=shipped,
         upgrade='raise RuntimeError("the factory revision fails")',
     )
 
@@ -1156,12 +1306,12 @@ def test_a_move_of_the_apps_chain_keeps_its_row_when_the_factory_revision_fails(
         run_dev_setup()
 
     assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(NEW_APP_REVISION,)]
-    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == shipped
     assert factory_home.rows(
         sql='SELECT "commit", public_head, factory_head FROM factory_lineage_commits ORDER BY id'
     ) == [
-        (lineage.checkout_commit(), old_app_head, FACTORY_HEAD),
-        (lineage.checkout_commit(), NEW_APP_REVISION, FACTORY_HEAD),
+        (lineage.checkout_commit(), old_app_head, ",".join(shipped)),
+        (lineage.checkout_commit(), NEW_APP_REVISION, ",".join(shipped)),
     ]
 
 
@@ -1182,7 +1332,7 @@ def test_an_app_database_the_factory_never_ran_on_is_backed_up_and_joins_the_lin
     run_dev_setup()
 
     assert factory_home.rows(sql="SELECT version_num FROM alembic_version") == [(_app_head(),)]
-    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(FACTORY_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
     assert backup_path(database=factory_home.database).exists()
 
 
@@ -1414,7 +1564,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
-            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert set(inspect(connection).get_table_names()) == head_tables
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_mindshub_reads").scalar() == 0
             for table in sorted(later_tables):
@@ -1466,7 +1616,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
-            assert lineage.factory_heads(connection=connection) == (FACTORY_HEAD,)
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert set(inspect(connection).get_table_names()) == head_tables
             assert "cost_line" in rollup_columns(connection)
             for table in sorted(tray_tables):
@@ -1630,5 +1780,46 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
             # revision stays applied.
             assert lineage.factory_heads(connection=connection) == ("275d68f0a48c",)
             assert connection.exec_driver_sql("SELECT root_path FROM factory_worktrees").scalar_one() == root
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("previous_base", ["3c7a9e1d5b20", "ca86e8fbff19"])
+@pytest.mark.parametrize("preview_head", ["b96fb76fa81a", "2c6ada978541"])
+def test_resume_preview_store_keeps_notes_and_gains_integrated_schema(factory_home, previous_base, preview_head):
+    from alembic import command
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            command.upgrade(config, previous_base)
+            with Operations.context(MigrationContext.configure(db)):
+                lineage.factory_script().get_revision("b96fb76fa81a").module.upgrade()
+            command.stamp(config, "b96fb76fa81a")
+            db.exec_driver_sql("INSERT INTO factory_kind_of_work_seeds (owner_user_id) VALUES ('resume-owner')")
+            command.upgrade(config, preview_head)
+            command.upgrade(config, "heads")
+            assert set(lineage.factory_heads(connection=db)) == set(lineage.factory_script().get_heads())
+            inspector = inspect(db)
+            assert "ix_asks_work_item_history" in {index["name"] for index in inspector.get_indexes("asks")}
+            assert inspector.has_table("factory_lifecycle_operations")
+            for table, expected in (
+                ("asks", {"note_continuation", "closed_at"}),
+                ("factory_hosted_tabs", {"bypass_available", "claude_config_dir"}),
+                ("factory_send_records", {"mail_ids"}),
+                ("factory_mail", {"manually_delivered_at"}),
+            ):
+                assert expected <= {column["name"] for column in inspector.get_columns(table)}
+            assert "feature" in db.exec_driver_sql(
+                "SELECT kinds FROM factory_kind_of_work_seeds WHERE owner_user_id='resume-owner'"
+            ).scalar_one()
+            assert not db.exec_driver_sql("PRAGMA foreign_key_check").all()
     finally:
         engine.dispose()

@@ -293,6 +293,9 @@ class AskRow(FactoryModel, table=True):
     __table_args__ = (
         sa.Index("ix_asks_queue", "state", "session_id", "opened_at", "opened_seq"),
         sa.Index("ix_asks_opened_seq", "opened_seq", unique=True, sqlite_where=sa.text("opened_seq > 0")),
+        #: A work item's History (``cowork.factory.snapshot.read_answer_history``): its own asks, and its agents'
+        #: asks that name no work item.
+        sa.Index("ix_asks_work_item_history", "work_item_id", "session_id", "opened_seq"),
         sa.Index(
             "ux_asks_launch_session", "launch_session_id", unique=True,
             sqlite_where=sa.text("launch_session_id IS NOT NULL"),
@@ -335,6 +338,9 @@ class AskRow(FactoryModel, table=True):
     expiry_effect: str | None = None
     sent_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: When the ask closed, answered, in its tab, withdrawn or expired (``ask_broker.finish_in_transaction``); None
+    #: while it is open. The answer history orders and pages by it.
+    closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     answered_in: str | None = None
     decision: str | None = None
     memory_level: str | None = None
@@ -363,6 +369,8 @@ class AskRow(FactoryModel, table=True):
     update_page_id: str | None = None
     #: ``GoPick`` as JSON; NULL until a go is recorded.
     go_pick: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: The prior session's launch whose reviewed resume note supplies this opening.
+    note_continuation: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     go_start_line: str | None = Field(default=None, sa_type=sa.Text)
     #: ``click`` or ``auto``.
     go_by: str | None = None

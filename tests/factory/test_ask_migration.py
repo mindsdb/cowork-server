@@ -72,7 +72,7 @@ def test_work_item_parent_keeps_existing_records_and_installs_asks(factory_home)
         assert factory_home.rows(sql="SELECT * FROM factory_work_item_counters") == [("owner", 7)]
         run_factory_migrations(db_uri=factory_home.db_uri)
         run_factory_migrations(db_uri=factory_home.db_uri)
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(factory_script().get_current_head(),)]
+        assert sorted(factory_home.rows(sql="SELECT version_num FROM alembic_version_factory")) == [(head,) for head in sorted(factory_script().get_heads())]
         # Work items are keyed by UUID at head, so no counter numbers them.
         assert factory_home.rows(sql="SELECT name FROM sqlite_master WHERE name = 'factory_work_item_counters'") == []
         assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
@@ -118,7 +118,7 @@ def test_ask_parent_backfills_lossy_ids_in_order_and_scrubs_historical_displays(
         before = factory_home.rows(sql="SELECT seq, data FROM factory_events ORDER BY seq")
         run_factory_migrations(db_uri=factory_home.db_uri)
         run_factory_migrations(db_uri=factory_home.db_uri)
-        assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(factory_script().get_current_head(),)]
+        assert sorted(factory_home.rows(sql="SELECT version_num FROM alembic_version_factory")) == [(head,) for head in sorted(factory_script().get_heads())]
         assert factory_home.rows(sql="SELECT seq, data FROM factory_events ORDER BY seq") == before
         assert factory_home.rows(sql="SELECT ask_id, opened_seq FROM asks ORDER BY opened_seq") == [
             (first_id, 1), (second_id, 2), (redacted_id, 3), ("tool", 4), ("empty", 5), ("question", 6), ("blank", 7),
@@ -170,5 +170,68 @@ def test_stored_question_options_become_labels_and_go_back(factory_home):
             command.downgrade(config, "2b89218899b9")
         (stored,), = factory_home.rows(sql="SELECT questions FROM asks")
         assert json.loads(stored) == before
+    finally:
+        engine.dispose()
+
+
+#: The parent of the revision that keeps each ask's close time.
+CLOSE_PARENT = "9f6704ea8d32"
+
+
+def test_the_close_revision_backfills_each_closed_asks_close_from_its_answer_or_latest_event(factory_home):
+    """An answer closed at its answer; a withdrawal or expiry at its latest closing event, which a Library
+    question that no harness holds writes with no session; a closed ask whose event is gone at its opening."""
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    question = [AskQuestion(text="Which suite?")]
+    asks = {
+        "answered": dict(state="answered", decision=None, answered_in="inbox", answered_at=AT + timedelta(seconds=10)),
+        "withdrawn": dict(state="withdrawn"),
+        "page": dict(state="withdrawn", page_id="page-1", line=3, item_key="q1", harness=None),
+        "expired": dict(state="expired"),
+        "open": dict(state="open"),
+    }
+    closes = [
+        ("withdrawn", "ask.withdrawn", "agent", 20), ("withdrawn", "ask.withdrawn", "agent", 30),
+        ("page", "ask.withdrawn", None, 40), ("page", "ask.withdrawn", "agent", 99),
+    ]
+    try:
+        with engine.begin() as connection:
+            _upgrade(connection, CLOSE_PARENT)
+            table = sa.Table("asks", sa.MetaData(), autoload_with=connection)
+            events = sa.Table("factory_events", sa.MetaData(), autoload_with=connection)
+            for seq, (ask_id, fields) in enumerate(asks.items(), start=1):
+                ask = Ask(**{
+                    "ask_id": ask_id, "kind": "question", "summary": "Which suite?", "session_id": "agent",
+                    "harness": "claude_code", "opened_at": AT, "questions": question, "answerable_in": ["inbox"],
+                    "opened_seq": seq, **fields,
+                })
+                stored = ask_row(ask=ask, source="mcp", **SCOPE).model_dump()
+                stored.pop("closed_at")
+                connection.execute(sa.insert(table), stored)
+            for seq, (ask_id, kind, session_id, seconds) in enumerate(closes, start=10):
+                at = AT + timedelta(seconds=seconds)
+                connection.execute(sa.insert(events), {
+                    "seq": seq, "event_id": f"event-{seq}", "schema_version": 1, "kind": kind, "at": at,
+                    "received_at": at, **SCOPE, "session_id": session_id, "harness": None, "source": "sidecar",
+                    "data": {"ask_id": ask_id, "reason": "Agent ended"},
+                })
+            connection.exec_driver_sql("UPDATE factory_stream SET last_seq = 13")
+        run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            table = sa.Table("asks", sa.MetaData(), autoload_with=connection)
+            closed = dict(connection.execute(sa.select(table.c.ask_id, table.c.closed_at)).all())
+        # The page question's event with a session is another ask's, as _scope never writes one for it.
+        assert closed == {
+            "answered": (AT + timedelta(seconds=10)).replace(tzinfo=None),
+            "withdrawn": (AT + timedelta(seconds=30)).replace(tzinfo=None),
+            "page": (AT + timedelta(seconds=40)).replace(tzinfo=None),
+            "expired": AT.replace(tzinfo=None),
+            "open": None,
+        }
+        with engine.begin() as connection:
+            config = factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, CLOSE_PARENT)
+            assert "closed_at" not in {column["name"] for column in sa.inspect(connection).get_columns("asks")}
     finally:
         engine.dispose()

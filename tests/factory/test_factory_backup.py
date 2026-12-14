@@ -104,7 +104,9 @@ def test_a_start_backs_up_rows_still_in_the_wal_before_it_migrates(factory_home,
     assert _rows(path=backup) == [("kept",)]
     # The backup is from before the factory revision ran.
     connection = sqlite3.connect(backup)
-    assert connection.execute("SELECT version_num FROM alembic_version_factory").fetchall() == [(lineage_copy.shipped_head,)]
+    assert sorted(connection.execute("SELECT version_num FROM alembic_version_factory").fetchall()) == [
+        (head,) for head in lineage_copy.shipped_heads
+    ]
     connection.close()
 
 
@@ -266,4 +268,6 @@ def test_a_start_whose_backup_fails_writes_its_line_and_changes_nothing(
     assert not _partial(database=factory_home.database).exists()
     assert not backup_path(database=factory_home.database).exists()
     assert factory_home.sha256() == digest
-    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(lineage_copy.shipped_head,)]
+    assert sorted(factory_home.rows(sql="SELECT version_num FROM alembic_version_factory")) == [
+        (head,) for head in lineage_copy.shipped_heads
+    ]
