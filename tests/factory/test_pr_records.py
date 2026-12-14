@@ -6,7 +6,7 @@ from uuid import UUID
 import pytest
 import sqlalchemy as sa
 from alembic import command
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from cowork.coding.project_models import RepositoryResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
@@ -411,3 +411,19 @@ def test_upgrade_preserves_an_old_sessions_primary_repo_and_distinguishes_missin
     scope = {**scope, "work_item_id": row.work_item_id}
     apply_pr_observations(**scope, observations=[_pr(), _pr(repo=SECOND)])
     assert {(e.data["repo"], e.session_id) for e in _events(scope=scope)} == {(REPO, "build")}
+
+
+def test_pr_discovery_uses_retirement_windows_but_follows_an_existing_link(scope):
+    _launch(scope=scope)
+    _confirm(scope=scope, repos=(REPO,))
+    apply_pr_observations(**scope, observations=[_pr(number=1, state="open")])
+    with write_transaction(db_uri=scope["db_uri"]) as db:
+        row = db.exec(select(FactoryWorkItemRepositoryRow).where(
+            FactoryWorkItemRepositoryRow.work_item_id == scope["work_item_id"], FactoryWorkItemRepositoryRow.repo == REPO,
+        )).one()
+        row.branch_ownership_intervals = {BRANCH: [[None, (START + timedelta(minutes=3)).isoformat()]]}
+    apply_pr_observations(**scope, observations=[_pr(number=1, state="merged", minute=5),
+                                                _pr(number=2, opened=2, minute=5),
+                                                _pr(number=3, opened=4, minute=5)])
+    item = get_work_item(db_uri=scope["db_uri"], owner_user_id="owner", work_item_id=scope["work_item_id"])
+    assert {(pr.number, pr.state) for pr in item.prs} == {(1, "merged"), (2, "draft")}

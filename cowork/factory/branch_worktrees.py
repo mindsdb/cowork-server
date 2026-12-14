@@ -24,13 +24,14 @@ from cowork.coding.workspace import WorkspaceError, WorkspaceManager
 from cowork.factory import worktrees as wt
 from cowork.factory.ask_records import Proposal
 from cowork.factory.branch_names import is_factory_branch_key
+from cowork.factory.branch_ownership import branch_generation, record_lifetime
 from cowork.factory.git_worktree_list import checked_out_branches
 from cowork.desktop_sandbox import desktop_sandbox_on
 from cowork.factory.go_records import GoPick
 from cowork.factory.engine_branch_use import engine_branch_busy, engine_transfer, park_idle_engine
 from cowork.factory.models import (
     AskRow, FactoryBranchLease, FactoryBranchWorktree, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow,
-    FactoryWorktree, FactoryWorktreePorts,
+    FactoryWorkItemRepositoryRow, FactoryWorktree, FactoryWorktreePorts,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import confirm_session_worktrees
@@ -39,7 +40,7 @@ from cowork.factory.stop_commands import StopRequest, claim_stop
 from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, WRITERS, ConfirmedWorktree, FlowAgent, WorkItem, WorkItemRepository,
 )
-from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch
+from cowork.factory.work_items import get_work_item_in_transaction, proposal_matches_checkouts, record_part_branch, retired_branch_tips
 from cowork.factory.worktree_ports import (
     AntonPortNameUnsupported, acquire_ports, preview_ports, release_ports, saved_preview_ports, session_ports,
     validate_anton_ports,
@@ -111,6 +112,7 @@ class Checkout:
     source_dirty: bool = False
     new_folder: bool = False
     new_branch_commit: str | None = None
+    generation: str | None = None
 
 
 _locks_guard = threading.Lock()
@@ -432,6 +434,9 @@ def writer_start(*, session: Session, item: WorkItem, flow_agent: FlowAgent, par
     if not repos:
         return None
     first = repos[0]
+    retired = retired_branch_tips(session=session, work_item_id=item.id)
+    if first.resource_id in retired:
+        return WriterStart(repository=first, ref=retired[first.resource_id] or first.base_branch)
     pair = _trees(session=session, item=item, branch=branch, repos=[first]).get(first.resource_id) if branch else None
     if pair is not None and pair[1].removed_at is None:
         return WriterStart(repository=first, folder=pair[1].path)
@@ -571,7 +576,8 @@ def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_s
 
 
 def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, repository: WorkItemRepository,
-              resource: RepositoryResource, branch: str, part: bool, position: int, removed: FactoryWorktree | None = None) -> Checkout:
+              resource: RepositoryResource, branch: str, part: bool, position: int, removed: FactoryWorktree | None = None,
+              retired: bool = False) -> Checkout:
     problem = wt.checkout_problem(resource)
     if problem:
         raise wt.WorktreeRefused("checkout_failed", problem)
@@ -610,16 +616,25 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
         row.public_id, row.id = removed.public_id, removed.id
     result = Checkout(manager=manager, resource=resource, repository=repository, row=row, branch=branch, source_dirty=info.dirty)
     if os.path.lexists(folder):
+        if retired:
+            raise wt.WorktreeRefused("branch_taken", "A different folder now occupies the retired worktree's path")
         _paths(manager=manager, row=row, branch=branch)
         row.commit = manager.git.run(folder, "rev-parse", "--verify", "HEAD").stdout.strip()
         return result
-    create_part = part and removed is None
+    create_part = part and (removed is None or retired)
     if create_part:
         existing = manager.git.run(source, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
         if existing.returncode == 0:
             raise wt.WorktreeRefused("branch_taken", f"Branch {branch} already exists outside this part's worktree")
-    added = manager.git.run(source, "worktree", "add", *(("-b", branch) if create_part else ()), "--", str(folder),
-                            _local_branch(item.branch) if create_part else branch, check=False)
+        from cowork.factory.work_item_branch import GitFailed, create_part_ref
+
+        try:
+            made = create_part_ref(repository, source, branch, row.commit)
+        except GitFailed as exc:
+            raise wt.WorktreeRefused("branch_taken", exc.git) from exc
+        result.generation = made.generation
+        result.new_branch_commit = made.commit
+    added = manager.git.run(source, "worktree", "add", "--", str(folder), branch, check=False)
     if added.returncode:
         registered = _registered_paths(manager=manager, source=source, branch=branch)
         other = registered - {folder}
@@ -627,11 +642,10 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
         owned_branch = folder in registered
         if os.path.lexists(folder) or owned_branch:
             wt._discard(manager, session_id=key, name=resource.id, source_path=str(source), path=str(folder))
-        if create_part and owned_branch and not other:
-            manager.git.run(source, "update-ref", "-d", f"refs/heads/{branch}", row.commit, check=False)
+        if create_part and not other:
+            _remove_part_ref(result)
         raise wt.WorktreeRefused("branch_taken" if other else "checkout_failed", wt.git_failure(added))
     result.new_folder = True
-    result.new_branch_commit = row.commit if create_part else None
     try:
         wt._private_folders(manager.root, "workspaces", key, resource.id)
         row.commit = manager.git.run(folder, "rev-parse", "--verify", "HEAD").stdout.strip()
@@ -639,6 +653,14 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
         _compensate(made=[result])
         raise
     return result
+
+
+def _remove_part_ref(checkout: Checkout) -> None:
+    source = Path(checkout.row.source_path)
+    common = checkout.manager.git.run(source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    if checkout.generation and branch_generation(Path(common), checkout.branch) == checkout.generation:
+        checkout.manager.git.run(source, "update-ref", "--no-deref", "-d", f"refs/heads/{checkout.branch}",
+                                 checkout.new_branch_commit, check=False)
 
 
 def _compensate(*, made: list[Checkout]) -> None:
@@ -654,7 +676,7 @@ def _compensate(*, made: list[Checkout]) -> None:
             source = Path(row.source_path)
             try:
                 if not _registered_paths(manager=manager, source=source, branch=checkout.branch):
-                    manager.git.run(source, "update-ref", "-d", f"refs/heads/{checkout.branch}", checkout.new_branch_commit)
+                    _remove_part_ref(checkout)
             except (WorkspaceError, OSError):
                 logger.warning("Could not remove the unassigned part branch", extra={"branch": checkout.branch}, exc_info=True)
 
@@ -676,6 +698,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     raise wt.WorktreeRefused("no_repository_selected" if remote else "no_remote_repository", None)
                 if not branch or not item.branch or not is_valid_branch_name(branch):
                     raise wt.WorktreeRefused("base_branch_missing", "The work item's branch is missing")
+                retired = retired_branch_tips(session=session, work_item_id=item.id)
                 pairs = _trees(session=session, item=item, branch=branch, repos=repos)
                 code = project.code
                 anton = GoPick.model_validate(ask.go_pick).harness == "anton"
@@ -699,6 +722,16 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                 if held.holder_busy or (held.holder_session_id != expected and not leases):
                     raise _held(held, "holder_changed")
                 session.expunge_all()
+            if to_restore := [repo for repo in repos if repo.resource_id in retired]:
+                from cowork.factory.work_item_branch import BranchBlocked, GitFailed, create_repository_branches
+
+                try:
+                    create_repository_branches(db_uri=db_uri, item=item, branch=item.branch, repositories=to_restore,
+                                               environment=environment)
+                except BranchBlocked as exc:
+                    raise wt.WorktreeRefused("branch_taken", "A different branch already uses this work item's name.") from exc
+                except (GitFailed, WorkspaceError) as exc:
+                    raise wt.WorktreeRefused("checkout_failed", "The work item's retired branch could not be restored.") from exc
             root = preparation.enter_context(wt.folder_at_start(db_uri=db_uri, owner=owner, project_id=item.project_id))
             resources = wt._repositories(code)
             made: list[Checkout] = []
@@ -724,7 +757,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                             _check_git_storage(common, confined_project)
                         checkout = _checkout(manager=manager, db_uri=db_uri, item=item, repository=repo, resource=resource,
                                              branch=branch, part=part_label is not None, position=position,
-                                             removed=pair[1] if pair else None)
+                                             removed=pair[1] if pair else None, retired=bool(pair and pair[0].branch_retired_at))
                         made.append(checkout)
                         if confined_project is not None:
                             verify_folder(manager=manager, row=checkout.row, branch=branch, confined_project=confined_project)
@@ -750,12 +783,22 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                             session.flush()
                             session.add(FactoryBranchWorktree(worktree_id=row.id, work_item_id=item.id,
                                                              resource_id=checkout.resource.id, branch=branch,
-                                                             holder_session_id=session_id))
+                                                             holder_session_id=session_id,
+                                                             branch_generation=checkout.generation))
                             session.flush()
                         elif pairs[checkout.resource.id][1].removed_at is not None:
                             stored = pairs[checkout.resource.id][1]
                             stored.removed_at, stored.prepared_at, stored.setup = None, None, None
                             stored.commit = row.commit
+                            pairs[checkout.resource.id][0].branch_retired_at = None
+                            if checkout.new_branch_commit:
+                                pairs[checkout.resource.id][0].branch_generation = checkout.generation
+                        if checkout.new_branch_commit:
+                            repository_row = session.exec(select(FactoryWorkItemRepositoryRow).where(
+                                FactoryWorkItemRepositoryRow.work_item_id == item.id,
+                                FactoryWorkItemRepositoryRow.resource_id == checkout.resource.id,
+                            )).one()
+                            record_lifetime(repository_row, branch, now, retiring=False)
                         if session.get(FactoryBranchLease, (session_id, row.id)) is None:
                             session.add(FactoryBranchLease(session_id=session_id, worktree_id=row.id, position=pos,
                                                           ask_id=ask_id, opened_seq=opened_seq, acquired_at=now))
@@ -793,6 +836,8 @@ def release_in_transaction(*, session: Session, session_id: str, owner: str) -> 
     for entry in leases:
         if entry.tree.holder_session_id == session_id:
             entry.tree.holder_session_id = None
+            from cowork.factory.lifecycle_wake import notify_folder_release
+            notify_folder_release(session)
     release_ports(session=session, session_id=session_id)
     return True
 
@@ -830,10 +875,10 @@ def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: 
     with branch_operation_lock(db_uri=db_uri, work_item_id=item_id):
         with read_transaction(db_uri=db_uri) as session:
             row = session.exec(select(FactoryWorktree).where(FactoryWorktree.public_id == worktree_id)).one_or_none()
-            if not row or row.owner_user_id != owner:
+            if not row or row.owner_user_id != owner or row.work_item_id != item_id:
                 raise wt.WorktreeNotFound
             tree = session.get(FactoryBranchWorktree, row.id)
-            if tree is None:
+            if tree is None or tree.work_item_id != item_id:
                 raise wt.WorktreeNotFound
             if tree.holder_session_id:
                 raise _held(_holder(session=session, db_uri=None, trees=[tree], incoming=None), "worktree_held")
@@ -841,5 +886,6 @@ def remove_branch_folder(*, db_uri: str, owner: str, worktree_id: str, item_id: 
                 return True
             session.expunge(row)
         wt._remove(wt._manager(wt._row_root(row)), row)
-        wt._mark_removed(db_uri=db_uri, row=row)
+        assert row.id is not None
+        wt._mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner, work_item_id=item_id)
         return True

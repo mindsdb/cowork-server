@@ -708,3 +708,24 @@ async def test_a_new_kind_keeps_the_page_for_its_new_first_agent(api, body, fact
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert isinstance(record, LibraryUpdateSessionRecord)
     assert (record.flow_agent, record.update_page_id) == ("pr_review", page_id)
+
+
+async def test_drop_undo_restores_the_retryable_draft_start_with_a_fresh_opening(api, body):
+    async with api as client:
+        created = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        root = f"{FACTORY_WORK_ITEMS_PATH}/{created['id']}"
+        original = (await client.get(root + "/first-start", headers=START)).json()
+        # The launcher reports a lost check before go is consumed. The draft now has a retryable opening.
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=str(uuid4())), headers=DESKTOP, json={
+            "reason": "go_check_unanswered", "ask_id": original["ask_id"], "expected_opened_seq": original["opened_seq"],
+        })
+        assert failed.status_code == 204
+        retry = (await client.get(root + "/first-start", headers=START)).json()
+        assert retry["state"] == "open"
+        drop = (await client.post(root + "/drop", headers=START)).json()
+        assert drop["dropped"]
+        restored = await client.post(FACTORY_WORK_ITEMS_PATH + "/bulk/undo", headers=START, json={"undo_token": drop["undo_token"]})
+        assert restored.json()["results"][0]["state"] == "draft"
+        next_start = (await client.get(root + "/first-start", headers=START)).json()
+        assert (next_start["ask_id"], next_start["state"], next_start["pick"]) == (retry["ask_id"], "open", retry["pick"])
+        assert next_start["opened_seq"] > retry["opened_seq"]
