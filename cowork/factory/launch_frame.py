@@ -56,6 +56,18 @@ def _plan_stop(agent: FlowAgent, name: str) -> Stop:
 
 
 _SIGN_OFF = Stop(step="sign_off", name="Your sign-off")
+#: What Sign off sends an agent whose own work goes on after its sign-off (``cowork.factory.sign_off_line``), and what
+#: the agent does first whatever starts its next turn, so a person's own "continue" works when the line never went.
+_LINE_STARTS_NEXT_TURN = ("On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
+                          "turn, read sign_off with `work_item_get` first")
+#: Review's and PR review's sign-off stop.
+SIGN_OFF_STOP_TEXT = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
+                      f"your turn. {_LINE_STARTS_NEXT_TURN}, and go on only after Sign off. On Send back, Cowork "
+                      "sends nothing; stop.")
+#: What opens Build's and Debug's hand-off once ``pr_create_draft`` is offered to them, so their Sign off opens no
+#: next agent.
+AFTER_DRAFT_PR_SIGN_OFF_TEXT = (f"{_LINE_STARTS_NEXT_TURN}, and complete the separately approved draft PR requests "
+                                "only after Sign off. ")
 
 #: Each work-item agent's stops and hand-off. Every step id is one the sidecar's step table holds.
 AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
@@ -154,9 +166,7 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
         how = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
                "your turn. On Send back, Cowork offers another attempt with the person's note.")
     elif stop.step == "sign_off":
-        how = ("After your checks, call `step_done` with agent_step \"sign_off\", a summary and no next, then end "
-               "your turn. On your next turn, read sign_off with `work_item_get`. Go on only after Sign off; on Send "
-               "back, stop.")
+        how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
         how = "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits."
     elif stop.step == "ask_for_reviews":
@@ -180,8 +190,7 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
         return (f"To hand off: {card}submit the sign-off summary and end your turn. On Sign off, Cowork offers "
                 f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
-    after_pr = ("After Sign off, read the decision with `work_item_get` and complete the separately approved "
-                "draft PR requests. " if flow_agent in ("build", "debug") else "")
+    after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") else ""
     return (f"To hand off: {after_pr}{card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
