@@ -33,9 +33,9 @@ async def preview(*, client, session_id, **kwargs):
     return await client.get(SESSION_RESUME_PATH.format(session_id=session_id), headers=START_HEADERS, **kwargs)
 
 
-async def confirm(*, client, session_id, revision, edits=()):
+async def confirm(*, client, session_id, revision, edits=(), missing=False):
     return await client.post(SESSION_RESUME_CONFIRM_PATH.format(session_id=session_id), headers=START_HEADERS,
-                             json={"revision": revision, "edits": list(edits)})
+                             json={"revision": revision, "edits": list(edits), "missing_transcript": missing})
 
 
 def write_note(*, store, agent, text, coordinator=False):
@@ -98,6 +98,17 @@ async def test_window_reviews_the_latest_note_and_records_the_delivered_prompt_o
     assert [(e.session_id, e.data["turn_index"]) for e in resumed] == [(agent.session_id, 2)]
     assert [r.turn_index for r in read_interventions(db_uri=store.db_uri, session_id=agent.session_id)
             if r.kind == "resume"] == [2]
+
+
+async def test_delayed_outside_edit_before_a_turn_keeps_the_generic_prompt(store, factory_home):
+    async with _client() as client:
+        agent = await launched(client=client, store=store, turns=0)
+        card = write_note(store=store, agent=agent, text="First draft")
+        _page_file(factory_home, card.page_id).write_text("Earlier outside edit")
+        worked(store=store, agent=agent, work_item_id=store.work_item_id, turns=1)
+        await stop_now(client=client, agent=agent)
+        shown = (await preview(client=client, session_id=agent.session_id)).json()["agent"]
+        assert (shown["note"]["changed_since_stop"], shown["input"]) == (False, "continue")
 
 
 async def test_an_old_card_uses_continue_and_a_failed_wrap_up_hides_it(store):

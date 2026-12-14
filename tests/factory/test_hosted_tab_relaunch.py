@@ -182,6 +182,21 @@ def open_permission(*, store: Store, agent: Agent) -> str:
     return ask_id
 
 
+@pytest.mark.parametrize("clean_quit", [True, False])
+async def test_suspended_limit_is_not_an_interrupted_step(store, clean_quit):
+    async with _client() as client:
+        agent = await launched(client=client, store=store, turns=0)
+        turn_on(store=store, agent=agent, turn_index=1)
+        append_event(db_uri=store.db_uri, event=ev.LimitReached(
+            **hook_scope(store=store, agent=agent, work_item_id=store.work_item_id), data=ev.LimitReachedData(),
+        ))
+        assert state_of(store=store, session_id=agent.session_id) == "limit_reached"
+        if clean_quit:
+            await exited(client=client, agent=agent, quitting=True)
+        listed, = await restorable(client=client)
+        assert (listed["state"], listed["interrupted_step"]) == ("limit_reached", False)
+
+
 async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation(store):
     plant_memory(store)
     async with _client() as client:
@@ -442,6 +457,29 @@ async def test_an_exit_alone_is_resumed_and_its_recovery_ask_withdrawn(store):
     assert [event.data["reason"] for event in closed] == [RELAUNCH_WITHDRAW_REASON]
 
 
+async def test_spawn_records_each_new_process_bypass_availability_and_preserves_unknown_legacy_rows(store):
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        assert hosted_tab(store=store, session_id=agent.session_id).bypass_available is None
+        assert hosted_tab(store=store, session_id=agent.session_id).claude_config_dir is None
+        previous_profile = None
+        for available in (True, False):
+            reopened = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+            assert reopened.status_code == 200, reopened.text
+            assert (reopened.json()["launch_mode"], reopened.json().get("claude_config_dir")) == ("own_login", previous_profile)
+            agent = Agent(agent.session_id, reopened.json()["launch_seq"], agent.conversation)
+            previous_profile = str(store.home / f"profile-{agent.launch_seq}")
+            response = await client.put(HOSTED_TAB_PATH.format(session_id=agent.session_id),
+                                        headers=seq_headers(seq=agent.launch_seq),
+                                        json={**spawn_body(agent=agent), "bypass_available": available,
+                                              "claude_config_dir": previous_profile})
+            assert response.status_code == 204, response.text
+            tab = hosted_tab(store=store, session_id=agent.session_id)
+            assert tab.bypass_available is available
+            assert tab.claude_config_dir == previous_profile
+            started(store=store, agent=agent, work_item_id=store.work_item_id)
+
+
 async def test_a_restore_withdraws_the_asks_the_crashed_process_left_open(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)
@@ -640,7 +678,7 @@ async def test_a_launch_still_open_is_not_reopened(store):
 
 async def test_a_shim_that_cannot_be_repaired_refuses_the_relaunch_as_the_sidecars_own_failure(store, monkeypatch):
     """A failed repair, as on a full disk, answers 503 as the repair route does, not a client's 409."""
-    def broken() -> None:
+    def broken(*, helper) -> None:
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(relaunch_module, "reinstall_mcp_shim_if_missing", broken)

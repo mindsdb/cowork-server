@@ -172,6 +172,10 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
     if current is not None and updated.state != current.state and updated.state in {"failed", "interrupted"}:
         row.data = {**row.data, "session_state_transition": updated.state}
     payload = updated.model_dump(mode="json", exclude_computed_fields=True)
+    if stored is not None and "unread_mail" not in stored.projection:
+        from cowork.factory.mail_wake import legacy_mail_fields
+
+        payload.update(legacy_mail_fields(db=session, row=stored))
     if stored is None:
         stored = FactorySessionRow(
             session_id=row.session_id, user_id=row.user_id, project_id=row.project_id, projection=payload,
@@ -179,6 +183,10 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         session.add(stored)
     else:
         stored.projection = payload
+    if current is not None and (current.permission_mode != updated.permission_mode or current.launch_seq != updated.launch_seq):
+        from cowork.factory.mail_wake import notify_mail_permission_change
+
+        notify_mail_permission_change(session, session_id=row.session_id)
     if updated.harness in HOSTED_HARNESSES and (updated.state == "stopped" or (current and current.state == "stopped")):
         tab = session.get(FactoryHostedTab, row.session_id)
         if tab is not None:
@@ -188,11 +196,22 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
     return effects
 
 
+def _public_row(*, session: Session, stored: FactorySessionRow) -> SessionRow:
+    # Rows persisted before idle wakes have no counts. Use the snapshot's transaction
+    # to read their existing mail without marking it read or appending retrospective events.
+    row = SessionRow.model_validate(stored.projection)
+    if "unread_mail" not in stored.projection:
+        from cowork.factory.mail_wake import legacy_mail_fields
+
+        return row.model_copy(update=legacy_mail_fields(db=session, row=stored))
+    return row
+
+
 def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> list[SessionRow]:
     # The reducer retains why the original conversation ended. The public row offers a replacement
     # until an uncancelled launch actually continues it, including after reopening an older store.
     rows = {
-        (entry.user_id, entry.project_id, entry.session_id): SessionRow.model_validate(entry.projection) for entry in stored
+        (entry.user_id, entry.project_id, entry.session_id): _public_row(session=session, stored=entry) for entry in stored
     }
     missing = [key for key, row in rows.items() if row.state == "done" and row.line_code == "transcript_missing"]
     for key in continued_predecessors(session=session, candidates=missing):

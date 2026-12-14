@@ -1,5 +1,7 @@
 # Cowork Server
 
+In the desktop Factory, the private mail wait wakes an eligible idle Claude Code agent once per announcement. The sidecar checks the agent's state, permission class, and message chain before recording a mail-opened turn. Viewing an agent's message history leaves its unread mail available to the agent.
+
 FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manages projects, conversations, files, scheduling, memory, and agent orchestration with a SQLite-backed data layer.
 
 This repo is the **Python backend**. The **frontend** (Electron shell + React SPA) lives in a separate repo: [`mindsdb/cowork`](https://github.com/mindsdb/cowork). They are developed and released independently. At runtime, the frontend spawns `cowork-server` as a local sidecar and communicates over HTTP (`127.0.0.1:26866`).
@@ -46,7 +48,7 @@ The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_
 
 Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. After sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
 
-The desktop window can preview and confirm a stopped agent’s latest resume note at `/api/v1/factory/sessions/{session_id}/resume`. Confirmation binds the displayed note version and session state. The sidecar records a resumed intervention when it receives evidence of the submitted turn. Starting a new agent from a reviewed note keeps the predecessor’s attempt number and records its session ID in `continues`.
+The desktop window previews a stopped agent’s latest resume note with `GET /api/v1/factory/sessions/{session_id}/resume` and confirms it with `POST /api/v1/factory/sessions/{session_id}/resume/confirm`. Confirmation binds the displayed note version and session state. The sidecar records a resumed intervention when it receives evidence of the submitted turn. Starting a new agent from a reviewed note keeps the predecessor’s attempt number and records its session ID in `continues`.
 
 ## Factory work item outcomes
 

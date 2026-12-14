@@ -66,7 +66,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
 from cowork.factory.session_rows import agents_row_name
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
-from cowork.factory.watched_files import is_link, named_folder, read_named_file
+from cowork.factory.watched_files import NamedFileSnapshot, is_link, named_folder, read_named_file_snapshot
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
@@ -344,12 +344,16 @@ _NoFileBody = Literal["missing", "link", "too_large"]
 _FileRead = bytes | _NoFileBody
 
 
-def _read_page_file(*, directory: Path, file: _PageFile) -> _FileRead:
+def _page_snapshot(*, directory: Path, file: _PageFile) -> NamedFileSnapshot:
     directory = directory.expanduser().absolute()
     parents = (directory.name,) if directory.name else ()
-    read = read_named_file(
+    return read_named_file_snapshot(
         base=directory.parent, parts=(*parents, *file), limit=LIBRARY_MAX_BODY_BYTES, host_root=bool(parents),
     )
+
+
+def _read_page_file(*, directory: Path, file: _PageFile) -> _FileRead:
+    read = _page_snapshot(directory=directory, file=file).body
     return "missing" if read == "not_regular" else read
 
 
@@ -468,7 +472,8 @@ def _log_not_text(*, page_id: str) -> None:
     )
 
 
-def _capture_outside_edit(*, session: Session, directory: Path, page: LibraryPageRow, at: datetime) -> OutsideCheck:
+def _capture_outside_edit(*, session: Session, directory: Path, page: LibraryPageRow, at: datetime,
+                          snapshot: NamedFileSnapshot | None = None) -> OutsideCheck:
     """Keep the page's file as an ``external`` version when it holds a body
     Cowork didn't write there. The project's one working session, when one
     works, is the suspected writer the version names. The edit kept at
@@ -483,9 +488,9 @@ def _capture_outside_edit(*, session: Session, directory: Path, page: LibraryPag
     ``not_text``. A file that can't be read raises ``OSError``.
     """
     file = _page_file(page=page)
-    read = _read_page_file(directory=directory, file=file)
+    read = snapshot.body if snapshot is not None else _read_page_file(directory=directory, file=file)
     if not isinstance(read, bytes):
-        return read
+        return "missing" if read == "not_regular" else read
     if _written_by_cowork(session=session, page=page, body=read):
         return "unchanged"
     if not _is_text(body=read):
@@ -745,13 +750,15 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> Outsid
     return outcome
 
 
-def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at: datetime) -> None:
+def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at: datetime) -> NamedFileSnapshot:
     """Before a save replaces the page's file, keep whatever an editor or a
     command wrote there as its own version, under the same lock and stamped no
     later than the save. A pending write needs no publish first: the publish
     after the save writes the save's body."""
     try:
-        outside = _capture_outside_edit(session=session, directory=_transaction_library_directory(session), page=page, at=at)
+        directory = _transaction_library_directory(session)
+        snapshot = _page_snapshot(directory=directory, file=_page_file(page=page))
+        outside = _capture_outside_edit(session=session, directory=directory, page=page, at=at, snapshot=snapshot)
     except OSError as error:
         # A file this save can't read may hold someone's words, so it isn't replaced.
         raise LibraryError("page_file_unreadable") from error
@@ -762,6 +769,7 @@ def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at
     if outside == "not_text":
         # Bytes that aren't text can't be kept as a version, so a save doesn't replace them.
         raise LibraryError("page_file_not_text")
+    return snapshot
 
 
 def save_start_draft(*, session: Session, page_id: str, owner: str, project_id: str,

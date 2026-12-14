@@ -370,6 +370,7 @@ def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -
                 state=projection.state, interrupted_step=projection.interrupted_on_restore, tab_open=tab.tab_open, pid=tab.pid,
                 project_id=launch.project_id, launch_mode=tab.launch_mode if launch.harness == "claude_code" else None,
                 conversation_empty=empty, inspect_only=inspect_only,
+                claude_config_dir=tab.claude_config_dir if launch.harness == "claude_code" and tab.launch_seq == launch.seq else None,
                 harness_session_id=tab.harness_session_id, harness=launch.harness,
             ))
     return RestorableTabs(tabs=listed)
@@ -582,6 +583,7 @@ def _relaunch_in_transaction(
         answer = ClaudeRelaunchAnswer(
             **(dict(shared) | {"plugin_skills": skills.skills}), harness="claude_code",
             harness_session_id=tab.harness_session_id, launch_mode=launch_mode,
+            claude_config_dir=tab.claude_config_dir if tab.launch_mode == launch_mode == "own_login" else None,
             project_id=launch.project_id if "mindshub" in (launch_mode, tab.launch_mode) else None,
             effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
             resume_effort=_known(adapter=_CLAUDE_EFFORT, value=tab.resume_effort),
@@ -623,7 +625,7 @@ def relaunch(
         tab = db.get(FactoryHostedTab, session_id)
         own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
-        reinstall_mcp_shim_if_missing()
+        reinstall_mcp_shim_if_missing(helper="cowork-mcp" if launch.harness == "codex_tab" else None)
     except OSError:
         # A failed repair, as on a full disk, is the sidecar's own failure, as
         # ``launch_routes.repair_mcp_shim`` answers it.

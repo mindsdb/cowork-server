@@ -1,13 +1,15 @@
 """Open a new hosted agent from the note the user reviewed on Resume."""
 
+import hashlib
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from cowork.api.v1.permissions import WindowProof, require
+from cowork.factory.ask_broker import reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal
 from cowork.factory.branch_worktrees import authority, branch_leases
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_RESUME_CONTINUATION_PATH, SessionIdText
@@ -19,13 +21,14 @@ from cowork.factory.library import LibraryError
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_resume import (
-    MissingTranscript, ResumeError, ResumeTarget, mark_missing_transcript_in_transaction, resume_preview_in_transaction,
+    MissingTranscript, ResumeError, ResumeTarget, continuation_line_digest, mark_missing_transcript_in_transaction,
+    resume_preview_in_transaction,
 )
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.start_box import _open_proposal
 from cowork.factory.start_routes import start_owner
 from cowork.factory.token_routes import RegistrationStore
-from cowork.factory.work_item_contracts import FlowAgent, WRITERS
+from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkKind
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import write_transaction
 
@@ -35,12 +38,14 @@ class ContinuationRequest(BaseModel):
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
     target_session_id: SessionIdText
     missing_transcript: bool = False
+    start_line: str | None = None
 
 
 class ContinuationOpening(BaseModel):
     ask_id: str
     opened_seq: int
     work_item_id: str | None
+    work_kind: WorkKind | None
     flow_agent: FlowAgent
     harness: Literal["claude_code", "codex_tab"]
     expected_holder: str | None
@@ -51,7 +56,7 @@ def _changed() -> HTTPException:
     return HTTPException(status_code=409, detail="resume_changed")
 
 
-def _reviewed_target(*, session: Session, owner: str, subject: str, body: ContinuationRequest) -> ResumeTarget:
+def _reviewed_target(*, session: Session, owner: str, subject: str, body: ContinuationRequest) -> tuple[ResumeTarget, str]:
     preview = resume_preview_in_transaction(
         session=session, owner=owner, session_id=subject, missing_transcript=body.missing_transcript,
     )
@@ -59,20 +64,26 @@ def _reviewed_target(*, session: Session, owner: str, subject: str, body: Contin
     if preview.revision != body.revision or target is None or target.session_id != body.target_session_id:
         raise ResumeError("resume_changed")
     missing = body.missing_transcript and target.session_id == subject and target.harness == "claude_code"
-    if (target.harness not in HOSTED_HARNESSES or target.note is None
+    if (target.harness not in HOSTED_HARNESSES
             or (missing and (target.conversation_empty or not target.harness_session_id))
             or not (missing or target.flow_agent == "coordinator" and target.state == "done")):
         raise ResumeError("resume_changed")
     if target.work_item_id is not None:
         item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=target.work_item_id)
-        if item.project_id != target.project_id or current_flow_session(session=session, item=item) != target.session_id:
+        current = current_flow_session(session=session, item=item, same_part_as=target.session_id)
+        if item.project_id != target.project_id or current != target.session_id:
             raise ResumeError("resume_changed")
-    return target
+    if target.note is not None and body.start_line is None:
+        return target, target.note.markdown
+    if target.note is None and body.start_line is not None:
+        digest = continuation_line_digest(target=target, start_line=body.start_line)
+        if session.get(FactorySessionRow, target.session_id).projection.get("continuation_line_digest") == digest:
+            return target, body.start_line
+    raise ResumeError("resume_changed")
 
 
 def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: ContinuationRequest) -> ContinuationOpening:
-    target = _reviewed_target(session=session, owner=owner, subject=session_id, body=body)
-    line = target.note.markdown
+    target, line = _reviewed_target(session=session, owner=owner, subject=session_id, body=body)
     if target.harness == "claude_code" and claude_command_line(start_line=line):
         raise HTTPException(status_code=422, detail="invalid_start_line")
     previous = session.exec(select(AskRow).where(
@@ -108,14 +119,29 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
         branch=item.branch if item else None, working_folder=folder.cwd, part_label=part, start_line=line,
     )
     # Both entry points and a lost response recover the same opening for this predecessor.
-    ask_id = str(uuid5(NAMESPACE_URL, f"factory/resume-note/{owner}/{target.session_id}/{body.revision}"))
-    binding = {**body.model_dump(), "subject": session_id}
+    opening_key = f"factory/resume-note/{owner}/{target.session_id}/{body.revision}"
+    if body.start_line is not None:
+        opening_key += "/" + hashlib.sha256(body.start_line.encode()).hexdigest()
+    ask_id = str(uuid5(NAMESPACE_URL, opening_key))
+    # A failed spawn reopens its ask. If the previous attempt ended the predecessor,
+    # or the user reviewed another note, only the new opening can be consumed.
+    obsolete = session.exec(select(AskRow).where(
+        AskRow.user_id == owner, AskRow.project_id == target.project_id, AskRow.ask_id != ask_id,
+        col(AskRow.note_continuation)["target_session_id"].as_string() == target.session_id,
+        col(AskRow.state).in_(("open", "answered")), col(AskRow.go_used_at).is_(None),
+    )).all()
+    for prior in obsolete:
+        withdraw_in_transaction(session=session, row=prior, reason="resume_changed")
+        prior.launch_failure_reason = "resume_changed"
+    binding = {**body.model_dump(exclude_none=True), "subject": session_id}
     row = session.get(AskRow, ask_id)
     if row is not None:
         if row.note_continuation != binding or row.launch_session_id is not None or row.go_used_at is not None:
             raise _changed()
         if row.state == "answered" and row.go_start_line != line:
             raise _changed()
+        if row.state == "withdrawn" and row.launch_failure_reason == "resume_changed":
+            reopen_launch_ask(session=session, row=row, reason=None, proposal=proposal)
         if row.state not in {"open", "answered"}:
             raise _changed()
     else:
@@ -129,7 +155,7 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
                                      memory_level=previous.memory_level)
         except GoNotRecorded as exc:
             raise HTTPException(status_code=422, detail="invalid_start_line") from exc
-    return ContinuationOpening(ask_id=row.ask_id, opened_seq=row.opened_seq, work_item_id=target.work_item_id,
+    return ContinuationOpening(ask_id=row.ask_id, opened_seq=row.opened_seq, work_item_id=target.work_item_id, work_kind=proposal.work_kind,
                                flow_agent=pick.flow_agent, harness=pick.harness, expected_holder=expected_holder, part_label=part)
 
 
@@ -138,10 +164,10 @@ def consume_continuation(*, session: Session, row: AskRow, pick: GoPick) -> tupl
     binding = dict(row.note_continuation)
     subject = binding.pop("subject")
     body = ContinuationRequest.model_validate(binding)
-    target = _reviewed_target(session=session, owner=row.user_id, subject=subject, body=body)
+    target, line = _reviewed_target(session=session, owner=row.user_id, subject=subject, body=body)
     if ((target.project_id, target.work_item_id, target.flow_agent, target.harness)
             != (row.project_id, row.work_item_id, pick.flow_agent, pick.harness)
-            or row.go_start_line != target.note.markdown or row.handoff is not None or row.go_by != "click"):
+            or row.go_start_line != line or row.handoff is not None or row.go_by != "click"):
         raise ResumeError("resume_changed")
     predecessor = session.get(FactoryEventRow, target.launch_seq)
     if predecessor is None or (predecessor.session_id, predecessor.kind, predecessor.source) != (

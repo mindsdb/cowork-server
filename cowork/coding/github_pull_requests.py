@@ -94,6 +94,7 @@ class GitHubPullRequests:
             author=author,
             unresolved_threads=unresolved_threads,
             head_branch=str((pull.get("head") or {}).get("ref") or ""),
+            head_repository=((pull.get("head") or {}).get("repo") or {}).get("full_name") or None,
             base_branch=str((pull.get("base") or {}).get("ref") or ""),
             reviews=[
                 {"author": str((item.get("user") or {}).get("login") or ""), "state": str(item.get("state") or "").lower()}

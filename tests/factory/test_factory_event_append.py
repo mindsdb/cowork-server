@@ -360,6 +360,9 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.LibraryWatcherStopped(user_id="user-1", project_id="proj-1", data=ev.LibraryWatcherStoppedData(
         project_id="proj-1", entries=10_001, largest_folder="findings")),
     ev.MailSent(**SESSION, source="mcp", data=ev.MailSentData(mail_id="mail_1", to_session_id="s-2")),
+    ev.MailWakeObserved(**SESSION, source="hook", prompt_id="native-wake", data=ev.MailWakeObservedData(turn_index=1)),
+    ev.MailWakeBlocked(**SESSION, source="sidecar", data=ev.MailWakeBlockedData(
+        mail_id="mail_1", to_session_id="s-2", reason="permission_class")),
     ev.MailRead(**SESSION, source="mcp", data=ev.MailReadData(mail_id="mail_1")),
     ev.MemoryProposed(**SESSION, source="mcp", data=ev.MemoryProposedData(
         result="pending", quote_passed=True, slot="rules", scope="project", quote_turn_id="t-1", ask_id="rule-1")),

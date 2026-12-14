@@ -14,6 +14,7 @@ from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, LaunchMode, SessionIdText
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import STREAM_SOURCES, ReasonData, Resumed, ResumedData, SessionEnded
+from cowork.factory.go_records import GoPickInvalid, valid_start_line
 from cowork.factory.library_contracts import PageActor, PageActorKind
 from cowork.factory.library_listing import listed
 from cowork.factory.models import (
@@ -74,6 +75,7 @@ class ResumeTarget(ResumeSignal):
     note: ResumeNote | None
     input: Literal["continue", "Continue from your resume card."]
     pid: int | None
+    claude_config_dir: str | None = None
     launch_mode: LaunchMode | None
     conversation_empty: bool
 
@@ -198,7 +200,7 @@ def _note(*, session: Session, owner: str, row: SessionProjection) -> tuple[Resu
     if page is None:
         return None, False
     # Check on every preview and confirmation. The watcher can lag behind a file edit.
-    library._keep_outside_edit_before_save(session=session, page=page, at=datetime.now(UTC))
+    snapshot = library._keep_outside_edit_before_save(session=session, page=page, at=datetime.now(UTC))
     version = session.get(PageVersionRow, (page.page_id, page.head_version))
     assert version is not None
     actor = PageActor.model_validate(version.actor)
@@ -222,15 +224,24 @@ def _note(*, session: Session, owner: str, row: SessionProjection) -> tuple[Resu
         col(FactoryEventRow.data)["version"].as_integer() == version.version,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     turns = _turns(row=row, owner=owner)
-    # Agent writes are journaled in the note's transaction. Edits from outside or the window are versioned
-    # without journal entries. Their version time and the event receipt time both come from the sidecar.
-    later = turns.where(FactoryEventRow.seq > written.seq if written else FactoryEventRow.received_at >= version.created_at)
-    fresh = not row.records_deleted and session.exec(later.limit(1)).first() is None
-    changed = version.created_at > (row.interrupted_step_at or row.state_since)
+    written_at = version.created_at
+    ordered = True
+    if actor.kind == "external":
+        # The watcher may first see an edit on this preview, after a turn and Stop that followed the edit.
+        # Use the file clock only when the same stable body still matches the captured version. A newer
+        # timestamp on identical bytes cannot prove those bytes were written again after a turn.
+        ordered = (isinstance(snapshot.body, bytes) and snapshot.modified_ns is not None
+                   and 0 <= snapshot.modified_ns <= int(version.created_at.timestamp() * 1_000_000_000)
+                   and hashlib.sha256(snapshot.body).hexdigest() == version.sha256)
+        if ordered:
+            written_at = datetime.fromtimestamp(snapshot.modified_ns / 1_000_000_000, UTC)
+    later = turns.where(FactoryEventRow.seq > written.seq if written else FactoryEventRow.received_at >= written_at)
+    fresh = ordered and not row.records_deleted and session.exec(later.limit(1)).first() is None
+    changed = ordered and written_at > (row.interrupted_step_at or row.state_since)
     if last_stop is not None and row.state == "stopped":
-        changed = written.seq > last_stop.seq if written else version.created_at > last_stop.received_at
+        changed = written.seq > last_stop.seq if written else ordered and written_at > last_stop.received_at
     return ResumeNote(page_id=page.page_id, version=version.version, markdown=library._markdown(
-        body=library._head_body(session=session, page=page)), written_at=version.created_at, writer_kind=actor.kind,
+        body=library._head_body(session=session, page=page)), written_at=written_at, writer_kind=actor.kind,
         writer_name=row.name if actor.kind == "session" else None, changed_since_stop=changed), fresh
 
 
@@ -269,6 +280,7 @@ def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended
                         stopped_at=row.interrupted_step_at or row.state_since, note=note,
                         input="Continue from your resume card." if row.state == "stopped" and fresh else "continue",
                         pid=tab.pid if same_tab and not exited and tab.closed_at is None else None,
+                        claude_config_dir=tab.claude_config_dir if same_tab and row.harness == "claude_code" else None,
                         launch_mode=None if row.harness == "codex_tab" else mode,
                         conversation_empty=empty)
 
@@ -362,8 +374,17 @@ def mark_resume_confirmed_in_transaction(*, session: Session, owner: str, sessio
                          "resume_confirmed_at": datetime.now(UTC).isoformat()}
 
 
+def continuation_line_digest(*, target: ResumeTarget, start_line: str) -> str:
+    try:
+        valid_start_line(start_line=start_line)
+    except GoPickInvalid as exc:
+        raise ResumeError("invalid_start_line") from exc
+    return hashlib.sha256(target.model_dump_json().encode() + b"\0" + library._body_bytes(markdown=start_line)).hexdigest()
+
+
 def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeConfirm) -> ResumePreview:
     edited = []
+    start_lines: dict[str, str] = {}
     with write_transaction(db_uri=db_uri) as session:
         scope = dict(session=session, owner=owner, session_id=session_id,
                      missing_transcript=request.missing_transcript)
@@ -373,7 +394,16 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
         targets = {t.session_id: t for t in (before.agent, before.coordinator) if t is not None}
         for edit in request.edits:
             target = targets.get(edit.session_id)
-            if target is None or target.note is None or target.note.page_id in edited:
+            if target is None:
+                raise ResumeError("resume_changed")
+            if target.note is None:
+                replacing = (request.missing_transcript and target.session_id == session_id and target.harness == "claude_code"
+                             or target.state == "done" and target.flow_agent == "coordinator")
+                if not replacing or target.session_id in start_lines:
+                    raise ResumeError("resume_changed")
+                start_lines[target.session_id] = continuation_line_digest(target=target, start_line=edit.markdown)
+                continue
+            if target.note.page_id in edited:
                 raise ResumeError("resume_changed")
             page = library.owned_page(session=session, owner_user_id=owner, page_id=target.note.page_id)
             body = library._body_bytes(markdown=edit.markdown)
@@ -385,7 +415,12 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
             edited.append(page.page_id)
         after = resume_preview_in_transaction(**scope) if edited else before
         for target in (after.agent, after.coordinator):
-            if target is not None and target.state != "done":
+            if target is None:
+                continue
+            if target.note is None:
+                stored = _owned(session=session, owner=owner, session_id=target.session_id)
+                stored.projection = {**stored.projection, "continuation_line_digest": start_lines.get(target.session_id)}
+            if target.state != "done":
                 mark_resume_confirmed_in_transaction(session=session, owner=owner, session_id=target.session_id,
                                                      turn_seq=target.turn_seq, expected_input=target.input)
     for page_id in edited:

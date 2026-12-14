@@ -51,6 +51,7 @@ SHIPPED_PICKS: dict[WorkKind, HarnessPick] = {
     "small_fix": _claude(_SONNET, "medium"),
     "debug": _claude(_OPUS, "xhigh"),
     "pr_review": _codex("high"),
+    "pr_fix": _claude(_OPUS, "high"),
     "refactor": _claude(_OPUS, "high"),
     "tests": _codex("medium", auto=True),
     "docs": _claude(_SONNET, "low", auto=True),
@@ -69,11 +70,24 @@ def seed_kind_of_work(*, db_uri: str, owner: str) -> None:
 
 
 def _ensure_seed(*, session: Session, owner: str) -> None:
-    if session.get(KindOfWorkSeedRow, owner) is not None:
+    """Install the shipped row of each kind this owner hasn't received yet, once: a row the owner removed stays
+    removed, and a kind Factory adds later arrives at the owner's next read."""
+    seed = session.get(KindOfWorkSeedRow, owner)
+    if seed is None:
+        seed = KindOfWorkSeedRow(owner_user_id=owner)
+        session.add(seed)
+    received = set(seed.kinds)
+    missing = [kind for kind in SHIPPED_PICKS if kind not in received]
+    if not missing:
         return
-    session.add(KindOfWorkSeedRow(owner_user_id=owner))
-    for kind, pick in SHIPPED_PICKS.items():
-        session.add(KindOfWorkRow(id=str(uuid4()), owner_user_id=owner, work_kind=kind, **pick.model_dump()))
+    held = set(session.exec(select(KindOfWorkRow.work_kind).where(
+        KindOfWorkRow.owner_user_id == owner, col(KindOfWorkRow.project_id).is_(None),
+    )))
+    for kind in missing:
+        if kind not in held:
+            session.add(KindOfWorkRow(id=str(uuid4()), owner_user_id=owner, work_kind=kind, **SHIPPED_PICKS[kind].model_dump()))
+    # A new list, so the JSON column records the change.
+    seed.kinds = [*seed.kinds, *missing]
 
 
 def kind_row_for_edit(
