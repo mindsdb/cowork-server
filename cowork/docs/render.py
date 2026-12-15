@@ -965,9 +965,10 @@ def _declarations(values: dict[str, str]) -> str:
 
 
 # The rail on the right: the nav stays first in the markup, so row-reverse moves it.
+# Folded it only shrinks: a shift to the right would widen the page past the window.
 _TABS_RIGHT_CSS = ("@media screen{body.tabbed.tabs-right{flex-direction:row-reverse}"
                    ".tabs-right .doc-tabs{border-right:0;border-left:1px solid var(--line);transform-origin:right center}"
-                   ".tabs-hidden .tabs-right .doc-tabs{border-left-color:transparent;transform:translateX(12px) scale(.985)}"
+                   ".tabs-hidden .tabs-right .doc-tabs{border-left-color:transparent;transform:scale(.985)}"
                    ".tabs-right .doc-tabs__show{left:auto;right:12px}}")
 # The strip above the page at every width, its first tab on the text's left edge:
 # the page's own width (theme_css) and gutter. Tabs can't be hidden there, so the

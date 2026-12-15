@@ -134,7 +134,8 @@ def test_tabs_on_the_right_move_the_rail_and_mirror_its_icons():
     assert "<body class='tabbed tabs-right'><nav class='doc-tabs'" in page
     assert ("flex-direction", "row-reverse") in rules["@media screen body.tabbed.tabs-right"]
     assert ("border-left", "1px solid var(--line)") in rules["@media screen .tabs-right .doc-tabs"]
-    assert ("transform", "translateX(12px) scale(.985)") in rules["@media screen .tabs-hidden .tabs-right .doc-tabs"]
+    # No shift past the window's edge, which would leave the page scrolling sideways.
+    assert ("transform", "scale(.985)") in rules["@media screen .tabs-hidden .tabs-right .doc-tabs"]
     assert ("right", "12px") in rules["@media screen .tabs-right .doc-tabs__show"]
     assert "M15 3v18" in page and "M9 3v18" not in page
     assert "tabs-right" not in theme_css({**DARK, "tabs": "right"})

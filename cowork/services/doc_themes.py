@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import ScopedSession, TenantScope
@@ -108,6 +109,10 @@ class DocThemeService:
             # Another request saved the same name between the check and the commit.
             self.session.rollback()
             raise _name_taken(name) from None
+        except StaleDataError:
+            # Another request deleted the theme being overwritten.
+            self.session.rollback()
+            raise _not_found() from None
         self.session.refresh(row)
         return row
 

@@ -155,6 +155,22 @@ def test_an_overwrite_takes_neither_a_reserved_name_nor_another_themes(service):
     assert [(row.name, row.font) for row in desktop.list_themes()] == [("Ocean", "inter"), ("Paper", "inter")]
 
 
+def test_overwriting_a_theme_deleted_meanwhile_is_not_found(service, monkeypatch):
+    desktop = service(LOCAL_SCOPE)
+    ident = desktop.create(_theme("Ocean")).id
+    find = DocThemeService._find
+
+    def find_then_lose(self, theme_id):
+        row = find(self, theme_id)
+        with get_open_session() as other:
+            other.exec(delete(DocTheme).where(DocTheme.id == ident))
+            other.commit()
+        return row
+
+    monkeypatch.setattr(DocThemeService, "_find", find_then_lose)
+    _refused(lambda: desktop.update(str(ident), _theme("Ocean", font="mono")), "not_found", 404)
+
+
 def test_at_the_limit_a_theme_can_still_be_overwritten(service):
     desktop = service(LOCAL_SCOPE)
     ids = [str(desktop.create(_theme(f"Theme {n}")).id) for n in range(50)]
