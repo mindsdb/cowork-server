@@ -1,4 +1,6 @@
-"""``pr_create_draft`` as the sidecar offers it to Build and Debug, for the tests that offer it or take it away."""
+"""``pr_create_draft`` offered to Build and Debug, for the tests that offer it or take it away. The fake also offers
+it on Anton, which the real tool (``mcp_tools.PR_CREATE_DRAFT``) leaves out, so the sign-off both-ways run keeps the
+cells it captured."""
 
 import pytest
 
@@ -6,7 +8,7 @@ from cowork.factory import mcp_tools
 
 
 class DraftPrTool:
-    """The draft PR tool, offered to Build and Debug on every harness."""
+    """The draft PR tool, offered to Build and Debug on every harness, Anton included."""
 
     def offered_to(self, *, flow_agent, harness, work_item_id) -> bool:
         return flow_agent in ("build", "debug")

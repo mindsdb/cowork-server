@@ -705,6 +705,8 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
     """Rolling back to the sidecar before the send checks, as FACTORY.md says, removes the hosted Claude metering revisions first, then the hosted tabs'
     start mode, then the coordinator hand-offs with a downgrade to the repository facts' join ``e97b69664e07``, which
     leaves the send checks' revision ``ef7e5a025404`` in place on its own branch, and last one step down that branch.
+    The first step leaves the draft PR asks' revision ``3c9ec1715df6`` as a head of its own, since it sits on
+    ``a6e9c78b1510``, and the MindsHub totals rollback's next step, a downgrade to ``3c9ec1715df6@-1``, drops it alone.
     It ends at ``e97b69664e07``, the head of the sidecar before the send checks, without their seven columns, beside
     the Inbox read state's revision ``b4e1d7c2a9f0``, whose join ``f8aac905e9d7`` the downgrade to ``e97b69664e07``
     removes. The next upgrade adds them again."""
@@ -733,7 +735,11 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
             every_column = all_columns(connection)
             assert send_checks <= every_column
             command.downgrade(config, "c6835d42ea91@a6e9c78b1510")
+            assert lineage.factory_heads(connection=connection) == ("3c9ec1715df6", "f17cfa212d09", "f8aac905e9d7")
+            assert ("asks", "draft_pr") in all_columns(connection)
+            command.downgrade(config, "3c9ec1715df6@-1")
             assert lineage.factory_heads(connection=connection) == ("f17cfa212d09", "f8aac905e9d7")
+            assert ("asks", "draft_pr") not in all_columns(connection)
             command.downgrade(config, "07f2d2869f47")
             command.downgrade(config, "07f2d2869f47@-1")
             command.downgrade(config, "e97b69664e07")

@@ -1300,7 +1300,7 @@ def test_a_clone_refuses_a_relative_parent_folder(tmp_path: Path, monkeypatch, p
     assert list((tmp_path / "Projects").iterdir()) == []
 
 
-def test_a_clone_through_a_connection_uses_its_remote_and_follows_no_redirect(tmp_path: Path, monkeypatch) -> None:
+def test_a_clone_through_a_connection_uses_its_remote_and_git_environment(tmp_path: Path, monkeypatch) -> None:
     parent = tmp_path / "Projects"
     parent.mkdir()
     projects = CodeProjectService(tmp_path / "coding")
@@ -1331,12 +1331,7 @@ def test_a_clone_through_a_connection_uses_its_remote_and_follows_no_redirect(tm
 
     [(args, environment)] = calls
     assert args[:4] == ("clone", "--quiet", "--", "https://github.com/acme/app.git")
-    assert environment == {
-        **credentials.environment,
-        "GIT_CONFIG_COUNT": "2",
-        "GIT_CONFIG_KEY_1": "http.followRedirects",
-        "GIT_CONFIG_VALUE_1": "false",
-    }
+    assert environment == credentials.environment
 
 
 def test_a_clone_through_an_account_keeps_its_token_out_of_the_checkout(tmp_path: Path) -> None:

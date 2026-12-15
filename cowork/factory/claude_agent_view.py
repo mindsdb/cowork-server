@@ -44,7 +44,7 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import (
-    finish_in_transaction, get_ask_broker, record_opening_in_transaction, return_to_tab_in_transaction,
+    awaits_draft_pr_call, finish_in_transaction, get_ask_broker, record_opening_in_transaction, return_to_tab_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, HookMatch
 from cowork.factory.claude_hook_watch import open_window, policy_at
@@ -382,6 +382,9 @@ class _Step:
         waited = self.previous.waited_asks if self.previous is not None else frozenset()
         for row in waits:
             if row.harness != "claude_code" or row.source not in ("hook", "agent_view") or row.sent_at is not None:
+                continue
+            if awaits_draft_pr_call(row=row):
+                # An answer at the Terminal's prompt never counts as the user's: the call takes the ask over.
                 continue
             if row.ask_id in waited or row.opened_at < self.tracker.started_at:
                 finish_in_transaction(

@@ -13,7 +13,7 @@ from sqlmodel import Session, select
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import proposal_of
-from cowork.factory.contract import ASK_PLAN_MAX_CHARS
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
@@ -33,6 +33,10 @@ FINDINGS_BEFORE_FACTS = (
     "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
     "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
 )
+#: How an agent that the sidecar serves ``pr_create_draft`` pushes, whatever its skill says. A team skill may say
+#: ``gh pr create``, and an agent with full access would then push with no ask.
+DRAFT_PR_CALL = (f"call `{DRAFT_PR_TOOL}` once per changed repository and wait for each answer; never push with git "
+                 "or gh.")
 
 
 @dataclass(frozen=True)
@@ -65,9 +69,8 @@ SIGN_OFF_STOP_TEXT = ('After your checks, call `step_done` with agent_step "sign
                       f"your turn. {_LINE_STARTS_NEXT_TURN}, and go on only after Sign off. On Send back, Cowork "
                       "sends nothing; stop.")
 #: What opens Build's and Debug's hand-off once ``pr_create_draft`` is offered to them, so their Sign off opens no
-#: next agent.
-AFTER_DRAFT_PR_SIGN_OFF_TEXT = (f"{_LINE_STARTS_NEXT_TURN}, and complete the separately approved draft PR requests "
-                                "only after Sign off. ")
+#: next agent: the Sign off line starts the turn that pushes through the tool, and the hand-off comes after.
+AFTER_DRAFT_PR_SIGN_OFF_TEXT = f"{_LINE_STARTS_NEXT_TURN}. Only after Sign off, {DRAFT_PR_CALL} Then "
 
 #: Each work-item agent's stops and hand-off. Every step id is one the sidecar's step table holds.
 AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
@@ -198,7 +201,7 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
         return (f"To hand off: {card}submit the sign-off summary and end your turn. On Sign off, Cowork offers "
                 f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
-    after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") else ""
+    after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") and DRAFT_PR_TOOL in served else ""
     return (f"To hand off: {after_pr}{card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
@@ -252,6 +255,8 @@ def agent_frame(
             lines += [f"- {_stop_text(flow_agent=flow_agent, harness=harness, stop=stop)}" for stop in stops]
         else:
             lines.append("You have no stops.")
+        if flow_agent == "review" and DRAFT_PR_TOOL in served:
+            lines.append(f"At Push fixes, after the fix plan go and before Your sign-off, {DRAFT_PR_CALL}")
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     status = "`work_item_note_append`" if "work_item_note_append" in served else "a `step_done` progress report"
     lines += [

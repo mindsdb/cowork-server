@@ -240,6 +240,32 @@ class WorkItemChange(BaseModel):
     selected: bool
 
 
+#: The agents that call ``pr_create_draft``, as a draft PR ask names its asker. ``cowork.factory.draft_prs``'s
+#: ``DRAFT_PR_AGENTS`` holds the same set, and a test checks that the two agree. Mirrored in cowork's
+#: src/shared/factory-contract.ts (``DRAFT_PR_AGENTS`` and ``DraftPrAgent``).
+DraftPrAgent = Literal["build", "debug", "review"]
+
+
+class DraftPr(BaseModel):
+    """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
+    whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
+    has an open or draft PR, the allow pushes ``head`` and returns that PR, whose title and body stay as they were.
+    ``merge_after`` names the work item's PRs that merge first, as ``owner/name#number``. ``agent`` is the work item's
+    agent that asks. Mirrored in cowork's src/shared/factory-contract.ts (``DraftPr``, read by ``readDraftPr``)."""
+
+    repo: str
+    head: str
+    base: str
+    title: str
+    body: str
+    merge_after: list[str] = Field(default_factory=list)
+    agent: DraftPrAgent
+    #: The ``Depends-On:`` lines Cowork writes after the caller's body, with a blank line before them when the body
+    #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
+    #: hook, which opens its ask before the call, never holds any. Left off when empty.
+    published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
+
+
 class AskOpening(BaseModel):
     """Fields known at open. The event never carries the user's eventual answer."""
 
@@ -262,6 +288,8 @@ class AskOpening(BaseModel):
     handoff: Handoff | None = Field(default=None, exclude_if=lambda value: value is None)
     changes: list[WorkItemChange] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
+    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
+    draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: AwareDatetime | None = None
@@ -434,3 +462,8 @@ def ask_from_row(*, row: AskRow) -> Ask:
 def proposal_of(*, row: AskRow) -> Proposal | None:
     """The stored proposal of a next-agent ask, read as its model; None for an ask that carries none."""
     return None if row.proposal is None else Proposal.model_validate(row.proposal)
+
+
+def draft_pr_of(*, row: AskRow) -> DraftPr | None:
+    """The stored push and PR of a draft PR ask, read as its model; None for an ask that carries none."""
+    return None if row.draft_pr is None else DraftPr.model_validate(row.draft_pr)

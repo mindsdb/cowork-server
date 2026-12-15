@@ -23,8 +23,9 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import events as ev
 from cowork.factory import inbox_new, inbox_watch
 from cowork.factory.ask_broker import record_opening_in_transaction
-from cowork.factory.ask_records import Ask, AskQuestion, Grant, Handoff, Proposal
+from cowork.factory.ask_records import Ask, AskQuestion, DraftPr, Grant, Handoff, Proposal
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, stream_position
 from cowork.factory.inbox_new import INBOX_NEW_KINDS, NewLine, NewLineParams, mark, mark_read, release_due_reminders
@@ -41,6 +42,10 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
 
 OWNER = "owner"
+#: A draft PR ask's push and PR, and its grant, as ``pr_create_draft`` opens it.
+DRAFT_PR = DraftPr(repo="acme/alpha", head="build/retry-sync", base="main", title="Retry the sync job",
+                   body="Retries the sync job.", agent="build")
+DRAFT_PR_GRANT = Grant(type="mcp_tool", tool_name=DRAFT_PR_HOOK_TOOL)
 
 
 @dataclass(frozen=True)
@@ -150,6 +155,10 @@ def test_a_permission_ask_names_its_agent_and_command(store):
     ("sign_off", {}, ("ask.sign_off", {"agent": "build"})),
     ("reaches_people", {"summary": "request reviews from Sam Lee and Priya Shah"},
      ("ask.reaches_people", {"agent": "build", "target": "request reviews from Sam Lee and Priya Shah"})),
+    ("reaches_people", {"summary": ask_summary(draft=DRAFT_PR), "grant": DRAFT_PR_GRANT, "draft_pr": DRAFT_PR},
+     ("ask.draft_pr", {"agent": "build", "target": "build/retry-sync", "repo": "acme/alpha"})),
+    # A Claude Code tab's draft PR ask whose input the card can't show keeps the tool's name as its summary.
+    ("reaches_people", {"summary": DRAFT_PR_HOOK_TOOL, "grant": DRAFT_PR_GRANT}, ("ask.reaches_people", {"agent": "build"})),
 ])
 def test_each_other_ask_kind_sets_its_own_line(store, kind, fields, line):
     store.ask(kind=kind, **fields)

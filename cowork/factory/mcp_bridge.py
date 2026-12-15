@@ -40,9 +40,10 @@ from typing import BinaryIO
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 # The March 2025 revision requires batch requests. Cowork's MCP servers handle individual messages.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
-# The contract's COWORK_MCP_SERVER and SESSION_FOLDER_ENV; a test pins these literals to them.
+# The contract's COWORK_MCP_SERVER, SESSION_FOLDER_ENV and DRAFT_PR_TOOL; a test pins these literals to them.
 SERVER_NAME = "cowork"
 SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
+DRAFT_PR_TOOL = "pr_create_draft"
 USAGE = "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 CONNECT_SECONDS = 30.0
 MAX_IN_FLIGHT = 8
@@ -378,10 +379,12 @@ class Message:
         request_id = fields.get("id")
         self.request_id = request_id if type(request_id) in (int, str) else None
         params = fields.get("params")
-        self.question = (self.method == "tools/call" and self.request_id is not None
-                         and isinstance(params, dict) and params.get("name") == self.HELD_TOOL)
+        call = self.method == "tools/call" and self.request_id is not None and isinstance(params, dict)
+        self.question = call and params.get("name") == self.HELD_TOOL
+        #: A draft PR call also waits on the user, so the harness's cancel and the session's end reach the sidecar.
+        self.held_call = call and params.get("name") == DRAFT_PR_TOOL
         # The client's tool timeout includes queuing, dispatch and any reconnect.
-        self.started_at = f"{time.time():.6f}" if self.question else None
+        self.started_at = f"{time.time():.6f}" if self.question or self.held_call else None
         target = params.get("requestId") if isinstance(params, dict) else None
         self.cancel_id = target if (self.notification and self.method == "notifications/cancelled"
                                     and type(target) in (str, int)) else None
@@ -540,7 +543,7 @@ def main(*, folder: Path, source: BinaryIO, output: BinaryIO, expected_digest: s
                 done = threading.Event()
                 handshake = done
             cancelled = None
-            if message.question:
+            if message.question or message.held_call:
                 with pending_lock:
                     if message.request_id in pending:
                         slots.release()
