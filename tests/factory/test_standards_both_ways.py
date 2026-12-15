@@ -14,7 +14,8 @@ proposal instruction that ends an engine session's instructions, whose lines on 
 Memory on and off alike: after the rest of a hosted tab's memory.md, and in an engine session's instructions after its
 memory and before the memory proposal instruction. An engine session's go still answers an empty memory.md. Review's
 and PR review's frames gained a line after the base, right after the one that reads the work item, that has the agent
-list its provisional findings before it reads a repository's facts (``with_findings_first``).
+list its provisional findings before it reads a repository's facts. Their hand-offs now send counts in the findings
+argument (``with_review_findings``).
 
 One case changes with the draft PR tool. The base's Build and Debug frames end with a hand-off that offers Start
 Review on Sign off. With ``pr_create_draft`` served, the head's Build and Debug open their draft PRs after Sign off and
@@ -102,21 +103,30 @@ def _with_head_instruction(launch: StandardsLaunch) -> StandardsLaunch:
 READ_ITEM_LINE = "Read the work item, its description and its gates"
 
 
-def with_findings_first(text: str) -> str:
-    """``text`` with ``FINDINGS_BEFORE_FACTS`` right after its frame's line that reads the work item, as the head's
-    Review and PR review frames have it."""
+def with_review_findings(text: str, *, agent: str) -> str:
+    """Read a captured Review or PR review frame with its provisional findings line and typed findings hand-off."""
+    before, after = {
+        "review": ("a findings object with numeric raised, confirmed and refuted counts, zeroes included",
+                   "what the fixes and checks found"),
+        "pr_review": ("a findings object with raised, confirmed and refuted counts, and which comments posted",
+                      "which comments posted"),
+    }[agent]
+    summary = f"The summary carries {before}."
+    assert text.count(summary) == 1
+    text = text.replace(summary, f"The summary carries {after}. Send raised, confirmed and refuted as numbers "
+                                 "in the findings argument, including zeroes.")
     lines = text.split("\n")
     at, = (index for index, line in enumerate(lines) if line.startswith(READ_ITEM_LINE))
     return "\n".join([*lines[:at + 1], FINDINGS_BEFORE_FACTS, *lines[at + 1:]])
 
 
 def _with_head_frame(launch: StandardsLaunch) -> StandardsLaunch:
-    """A Review or PR review ``launch`` with the head's line on provisional findings in the text that holds its frame:
+    """A Review or PR review ``launch`` with the head's findings instructions in the text that holds its frame:
     a Claude Code agent's memory.md or an engine session's instructions. A Codex tab's text holds no frame."""
     if launch.case.flow_agent not in FINDINGS_FIRST_AGENTS:
         return launch
     return launch.model_copy(update={
-        field: with_findings_first(text) for field in ("memory_md", "engine_instructions")
+        field: with_review_findings(text, agent=launch.case.flow_agent) for field in ("memory_md", "engine_instructions")
         if (text := getattr(launch, field)) is not None and READ_ITEM_LINE in text
     })
 
@@ -134,7 +144,8 @@ def _with_draft_pr_hand_off(launch: StandardsLaunch) -> StandardsLaunch:
 
 
 def _base(case: StandardsCase) -> list[StandardsLaunch]:
-    return [_with_draft_pr_hand_off(_with_head_frame(_with_head_instruction(launch)))
+    # The historical draft PR substitution recognizes Review by its original summary.
+    return [_with_head_frame(_with_draft_pr_hand_off(_with_head_instruction(launch)))
             for launch in BASE.launches if launch.case == case]
 
 

@@ -796,7 +796,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - CODEX_MEASUREMENT_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
+                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id",
@@ -1171,7 +1171,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members",
-        "factory_work_item_repositories", "factory_work_item_prompts", "factory_work_item_comments", "factory_pull_requests", "asks",
+        "factory_work_item_repositories", "factory_work_item_prompts", "factory_plan_estimates", "factory_work_item_comments", "factory_pull_requests", "asks",
         "factory_project_linear_teams",
         "factory_project_worktree_folders", "factory_project_extra_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
@@ -1688,7 +1688,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert set(inspect(connection).get_table_names()) == head_tables - CODEX_MEASUREMENT_TABLES - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_work_item_comments",
+                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_plan_estimates", "factory_work_item_comments",
                 "factory_hook_timings",
             } - later_tables | {"factory_work_item_counters"}
 
@@ -1742,7 +1742,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - CODEX_MEASUREMENT_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_work_item_comments", "factory_hook_timings"} - tray_tables
+                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1820,7 +1820,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert set(inspect(connection).get_table_names()) == tables - CODEX_MEASUREMENT_TABLES - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                "factory_work_item_comments", "factory_hook_timings",
+                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
@@ -2053,3 +2053,35 @@ def test_migration_backfills_a_mixed_legacy_conversation(factory_home, factory_w
             assert not db.exec_driver_sql("PRAGMA foreign_key_check").all()
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("revision", ["79ea341bc602", "4ccb5fc1da80", "1eba17b9e5f5"],
+                         ids=["plan-estimates", "tray-recipients", "codex-accounting"])
+def test_start_joins_plan_estimates_and_accounting_from_published_revisions(factory_home, revision):
+    join = lineage.factory_script().get_revision("8e2d9c5a714b")
+    assert set(join.down_revision) == {"79ea341bc602", "1eba17b9e5f5"}
+    _upgrade_store(store=factory_home, revisions=(revision,))
+    assert _stored_factory_heads(store=factory_home) == (revision,)
+
+    if revision == "79ea341bc602":
+        seed = """INSERT INTO factory_plan_estimates(session_id, value) VALUES ('build', '{"high_hours":4}')"""
+        read = """SELECT json_extract(value, '$.high_hours') FROM factory_plan_estimates WHERE session_id='build'"""
+        expected = 4
+    else:
+        seed = "INSERT INTO factory_hook_timings(received_at, kind, handling_ms) VALUES ('2026-12-15', 'Stop', 3.5)"
+        read = "SELECT handling_ms FROM factory_hook_timings WHERE kind='Stop'"
+        expected = 3.5
+    connection = factory_home.connect()
+    try:
+        connection.execute(seed)
+        connection.commit()
+    finally:
+        connection.close()
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
+    assert factory_home.rows(sql=read) == [(expected,)]
+    tables = {name for (name,) in factory_home.rows(sql="SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"factory_plan_estimates", "factory_hook_timings"} | CODEX_MEASUREMENT_TABLES <= tables
+    assert "recipient_kind" in {row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_tray_sends)")}

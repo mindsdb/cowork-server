@@ -62,6 +62,7 @@ from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.launch_frame import agent_frame
 from cowork.factory.library import write_page
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.measurement_rollups import get_run_rollup
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow,
 )
@@ -1056,6 +1057,8 @@ async def test_the_hosted_tab_row_follows_the_spawn_and_the_exit(store):
             assert (await client.put(HOSTED_TAB_PATH.format(session_id=session), headers=DESKTOP, json=spawned)).status_code == 204
             row = _hosted_tab(store, session)
             assert row.tab_open == visible and row.pid == 4242 and row.closed_at is None
+            with read_transaction(db_uri=store.db_uri) as db:
+                assert get_run_rollup(session=db, session_id=session).took_hours is None
         # Cowork quits: the row stays open for a restore.
         exit_path = HOSTED_TAB_EXIT_PATH.format(session_id=session)
         assert (await client.post(exit_path, headers=DESKTOP, json={"quitting": True})).status_code == 204

@@ -10,9 +10,10 @@ from pydantic import TypeAdapter
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FactoryEvent
 from cowork.factory.measurement_contracts import RequestInput
+from cowork.factory.measurement_timing import observe_claude_tool
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.records import record_request
-from cowork.factory.write_path import dispose_engines
+from cowork.factory.write_path import dispose_engines, write_transaction
 
 START = datetime(2026, 11, 2, 12, tzinfo=UTC)
 EVENT = TypeAdapter(FactoryEvent)
@@ -142,6 +143,34 @@ def test_session_end_settles_last_call_when_the_turn_hooks_never_arrive(store):
     assert flush_due_requests(db_uri=store.db_uri, now=when(45)) == 1
     assert credited(store) == [("only", 0)]
     assert store.rows(sql="SELECT COUNT(*) FROM factory_turn_records") == [(0,)]
+
+
+def test_took_freezes_after_the_final_clock_settles_and_relaunch_reopens_it(store, factory_work_item_project):
+    from tests.factory.test_session_records import _launch
+
+    def took():
+        return store.rows(sql="SELECT took_hours FROM factory_run_rollups WHERE session_id = 'tab'")[0][0]
+
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "first", 0)
+    emit(store, "ask.opened", 10, ask_id="permission", kind="permission", summary="Continue?", answerable_in=["inbox"])
+    emit(store, "ask.answered", 20, ask_id="permission", answered_in="inbox", decision="allow")
+    assert took() is None
+    emit(store, "tool.used", 30, tool_name="Read", success=True)
+    emit(store, "session.ended", 1030, source="launcher", reason="end_agent")
+    assert took() == pytest.approx(20 / 3600)
+    # A buffered Claude observation splits the 1,000-second idle gap into two working intervals.
+    with write_transaction(db_uri=store.db_uri) as db:
+        observe_claude_tool(db, "tab", 0, at=when(530), now=when(1031))
+    assert store.rows(sql="SELECT working_seconds FROM factory_run_rollups WHERE session_id = 'tab'") == [(1020,)]
+    emit(store, "session.ended", 1032, reason="second end report")
+    assert took() == pytest.approx(20 / 3600)
+    _launch(store=store, project=factory_work_item_project, session_id="tab", work_item_id=None, at=when(1045))
+    assert took() is None
+    emit(store, "turn.started", 1050, turn_index=1, opened_by="user")
+    call(store, "second", 1050, turn=1)
+    emit(store, "session.ended", 1055, source="launcher", reason="end_agent")
+    assert took() == pytest.approx(1025 / 3600)
 
 
 @pytest.mark.parametrize("resolve_first", [False, True])

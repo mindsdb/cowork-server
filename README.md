@@ -70,6 +70,12 @@ The coordinator proposes changes to work items with `work_item_propose`: a kind 
 
 ## Factory work item outcomes
 
+Build and Debug record their plan estimates in hours. Each plan ask shows the wording the agent submitted. The work item keeps its first estimate across revisions. At handoff, Review and PR Review must report how many findings they raised, confirmed, and refuted, including zero. Factory sums these counts across the work item's reviews.
+
+Anton reviewers send only `findings` to `step_done` before asking the person to end the agent in chat. This saves the counts without opening a handoff. A retry returns the first saved counts.
+
+Ending an agent saves its working hours, with waits and idle time excluded. Closing the work item saves the work measured up to Close across sessions, including agents you keep running. For a first estimate of build time after approval, Factory divides the total by that estimate's upper bound when the ratio can be represented. Reopening clears the close measurement. Deleting an agent's records also removes its contribution from Done. If the remaining time at Close is unknown, Done falls back to the finish date.
+
 The Factory desktop can close, drop, or reopen a work item. With no PR, Close records an accepted outcome and a finish time on the work item and its session records. Drop records an abandoned outcome. Undo restores the previous state and leaves a stopped agent stopped. An open or draft PR keeps the outcome open.
 
 When a confirmed Close or Drop includes Stop, desktop main releases the writer’s checkout after its selected launch stops and the writer is parked. The release commits first. The signed-in store’s background worker then rechecks the saved confirmation before removing local files or branches. A changed file requires a fresh confirmation. If the store closes, cleanup resumes when its owner opens it again.
