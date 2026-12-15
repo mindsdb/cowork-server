@@ -83,9 +83,11 @@ dependencies = [
     # 2.26.12.15.1rc4 is the first with `anton.core.artifacts.bundle`, which
     # multi-file HTML artifacts list, zip, version and serve through, and
     # TurnRequestV1.multi_file_artifacts (mindsdb/anton#964, #965, ENG-5509).
+    # 2.26.12.15.1rc5 adds one fit script to every deck, at build and on every
+    # artifact edit, so a slide always fits the window (mindsdb/anton#967, ENG-5521).
     # Desktop installs the anton this lock names, so a production release
     # names a final anton, never a release candidate.
-    "anton-agent>=2.26.12.15.1rc4,<3",
+    "anton-agent>=2.26.12.15.1rc5,<3",
     # Floor for GHSA-8bx3-mgpq-m8m9 (IDNA 2003 vs IDNA 2009 host-name encoding
     # mismatch in TLSStream/connect_tcp() lets a hijacked connection to an
     # internationalized domain present a certificate that validates against
