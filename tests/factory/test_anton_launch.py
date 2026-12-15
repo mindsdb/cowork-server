@@ -1465,6 +1465,7 @@ async def test_non_streaming_request_to_a_launched_agent_records_the_call_and_pr
 
     from anton.core.llm import provider
     from anton.core.llm.provider import StreamTextDelta
+    from cowork.db import session as db_session
     from cowork.factory.measurement_writer import flush_due_requests
     from cowork.handlers.response_routing import RouteDecision
     from cowork.factory.models import FactoryRequestRecordRow, FactoryTurnRecordRow
@@ -1491,6 +1492,7 @@ async def test_non_streaming_request_to_a_launched_agent_records_the_call_and_pr
     (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
     agent = str(uuid4())
     db_uri = factory_home.db_uri
+    monkeypatch.setattr(db_session.settings.database, "uri", db_uri)
     async with api as client:
         receipt = await _opening(client, body, starts)
         await _prepare(client=client, receipt=receipt, session_id=agent)

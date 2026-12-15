@@ -35,7 +35,7 @@ from cowork.common.settings.user_settings import Provider, current_settings_scop
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
-from cowork.db.units import run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
+from cowork.db.units import DatabaseBusy, run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
 from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
@@ -1660,7 +1660,8 @@ class AntonHarness:
         from cowork.factory.worktree_file_routes import SessionWorkingFolders
 
         factory_store = registered_anton_store()
-        observer = turn_observer() if interactive and channel_context is None and schedule_id is None else None
+        observes_usage = interactive and channel_context is None and schedule_id is None
+        observer = turn_observer() if observes_usage else None
         if observer is not None and observer.launch.scope.session_id != str(conv_id):
             observer = None
         lease = ExitStack()
@@ -1670,6 +1671,10 @@ class AntonHarness:
                 workspace = anton_turn_workspace(db_uri=factory_store, conversation_id=str(conv_id),
                                                  project_id=str(conv_project_id))
                 factory_workspace = await run_on_unit_threads(partial(lease.enter_context, workspace))
+            if factory_workspace is not None and observes_usage and observer is None:
+                # The registry can time out reading the launch. The independent workspace check above
+                # still knows this is a Factory agent. Retry before starting any paid model request.
+                raise DatabaseBusy("Factory could not open this agent's turn records")
             with observer.usage_context() if observer is not None else nullcontext():
                 built = await self._build_chat_session(
                     conversation,

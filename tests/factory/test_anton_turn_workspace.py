@@ -17,6 +17,7 @@ from cowork.coding.control_errors import StateConflict
 from cowork.common import chat_session
 from cowork.common.settings import user_settings
 from cowork.db import session as db_session
+from cowork.db.units import DatabaseBusy
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import anton_events, anton_launch
 from cowork.factory.anton_launch import AntonTurnWorkspace
@@ -109,6 +110,11 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_and_ports(
                 assert turn.turn_scratch_dir.parent == factory_home.home / "tmp"
 
 
+def workspace_observer(conversation_id):
+    return SimpleNamespace(launch=SimpleNamespace(scope=SimpleNamespace(session_id=conversation_id)),
+                           usage_context=nullcontext)
+
+
 @pytest.mark.parametrize("failure", [False, True], ids=["completed", "failed"])
 async def test_factory_branch_transfer_waits_for_scratchpad_exit(turns, factory_home, monkeypatch, failure):
     # The teardown fixture supplies the harness with a real child blocked on stdin.
@@ -143,6 +149,7 @@ async def test_factory_branch_transfer_waits_for_scratchpad_exit(turns, factory_
 
     monkeypatch.setattr(anton_events, "registered_anton_store", lambda: store)
     monkeypatch.setattr(anton_launch, "anton_turn_workspace", lease)
+    monkeypatch.setattr(anton_events, "turn_observer", lambda: workspace_observer(key["session_id"]))
     monkeypatch.setattr(teardown._ChildPad, "close", delayed_close)
     try:
         with pytest.raises(RuntimeError, match="model call failed") if failure else nullcontext():
@@ -182,6 +189,7 @@ async def test_a_factory_turn_hands_the_formatter_its_sessions_working_folders(t
     monkeypatch.setattr(teardown._Session, "close_worktree_backends", stop_worktree_backends, raising=False)
     monkeypatch.setattr(anton_events, "registered_anton_store", lambda: store)
     monkeypatch.setattr(anton_launch, "anton_turn_workspace", lease)
+    monkeypatch.setattr(anton_events, "turn_observer", lambda: workspace_observer("conv-1") if factory else None)
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
     try:
         events = await teardown._drain(turns.run(teardown._completes))
@@ -191,6 +199,28 @@ async def test_a_factory_turn_hands_the_formatter_its_sessions_working_folders(t
     (context,) = [event for event in events if isinstance(event, TurnContext)]
     expected = SessionWorkingFolders(db_uri=store, owner="owner", session_id="conv-1") if factory else None
     assert context.working_folders == expected
+
+
+@pytest.mark.parametrize("owner", [None, "another-chat"], ids=["no-observer", "another-turns-observer"])
+async def test_factory_turn_without_its_usage_observer_retries_before_provider_construction(
+    turns, factory_home, monkeypatch, owner,
+):
+    released = []
+    monkeypatch.setattr(anton_events, "registered_anton_store", lambda: factory_home.db_uri)
+    monkeypatch.setattr(anton_events, "turn_observer", lambda: workspace_observer(owner) if owner else None)
+
+    @contextmanager
+    def workspace(**kwargs):
+        try:
+            yield AntonTurnWorkspace(folders=(factory_home.home,), ports={})
+        finally:
+            released.append(kwargs["conversation_id"])
+
+    monkeypatch.setattr(anton_launch, "anton_turn_workspace", workspace)
+    with pytest.raises(DatabaseBusy) as retry:
+        await teardown._drain(turns.run(teardown._completes))
+    assert retry.value.status_code == 503
+    assert turns.sessions == [] and released == ["conv-1"]
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError], ids=["error", "cancelled"])
