@@ -86,7 +86,7 @@ TOOL_FIELDS = {
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
 #: What the default caller, a Build agent, sees.
-BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS
+BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.
 NOT_THE_COORDINATORS = {"step_done"}
@@ -186,7 +186,7 @@ async def test_handshake_and_typed_tool(caller):
             # The one tool that changes an outside system declares neither hint false, and asks for no interaction.
             assert tools[name]["annotations"] == {}
         elif name in {
-            "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose",
+            "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose", "estimate_set",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
         elif name in {"mail_read", "mail_who", "mail_wait", "session_list"}:
@@ -1337,8 +1337,10 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
         if coordinator:
             assert tools.keys() == (TOOL_FIELDS.keys() - NOT_THE_COORDINATORS) | COORDINATOR_TOOL_FIELDS.keys()
-        elif agent in {"build", "debug", "review"}:
+        elif agent in {"build", "debug"}:
             assert tools.keys() == BUILD_TOOL_FIELDS.keys()
+        elif agent == "review":
+            assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys()
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():

@@ -62,6 +62,10 @@ The coordinator proposes changes to work items with `work_item_propose`: a kind 
 
 ## Factory work item outcomes
 
+Build and Debug record their plan estimates in hours. Each plan ask shows the wording the agent submitted. The work item keeps its first estimate across revisions. At handoff, Review records how many findings it raised, confirmed, and refuted. Factory sums these counts across the work item's reviews.
+
+Ending an agent saves its working hours, with waits and idle time excluded. Closing the work item saves its total working hours across sessions. For a first estimate of build time after approval, Factory divides the total by that estimate's upper bound. Reopening the item clears the close measurement until it closes again.
+
 The Factory desktop can close, drop, or reopen a work item. With no PR, Close records an accepted outcome and a finish time on the work item and its session records. Drop records an abandoned outcome. Undo restores the previous state and leaves a stopped agent stopped. An open or draft PR keeps the outcome open.
 
 When a confirmed Close or Drop includes Stop, desktop main releases the writer’s checkout after its selected launch stops and the writer is parked. The release commits first. The signed-in store’s background worker then rechecks the saved confirmation before removing local files or branches. A changed file requires a fresh confirmation. If the store closes, cleanup resumes when its owner opens it again.

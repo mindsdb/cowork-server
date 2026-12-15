@@ -298,6 +298,7 @@ class AskOpening(BaseModel):
     grant: Grant | None = None
     questions: list[AskQuestion] = Field(default_factory=list)
     plan: str | None = None
+    estimate_text: str | None = Field(default=None, exclude_if=lambda value: value is None)
     parts: list[ProposedPart] = Field(default_factory=list)
     draft_message: str | None = None
     secret: bool = False

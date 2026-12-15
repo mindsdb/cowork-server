@@ -24,12 +24,15 @@ from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import publish_pending_page, save_start_draft
 from cowork.factory.library_update import update_page_of
 from cowork.factory.mail import notify_coordinator_in_transaction
+from cowork.factory.measurement_contracts import FindingCounts
+from cowork.factory.measurement_rollups import sync_session_findings
 from cowork.factory.mindshub_reads import mark_read_due
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow, LibraryPageRow,
-    PageVersionRow,
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
+    LibraryPageRow, PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
@@ -61,7 +64,7 @@ class StepDoneInput(BaseModel):
     agent_step: str | None = None
     summary: str | None = Field(default=None, min_length=1)
     next: FlowAgent | None = None
-    findings: dict | None = None
+    findings: FindingCounts | None = None
     parts: list[ProposedPart] | None = None
     #: Start work's pick of the kind of work, sent with its sign-off. It sets the kind only on a work item that has
     #: none, and needs one there; on a work item with a kind, it changes nothing. The field takes every kind, and
@@ -598,7 +601,9 @@ def _plan_submission(
 
     finishing = args.next == "review"
     parts = [part.model_dump(mode="json") for part in args.parts or ()]
-    if reusable and existing and existing.parts == parts and (finishing or existing.plan == args.summary):
+    estimate_text = plan_estimate_text(session=session, session_id=session_id, scope=scope)
+    if (reusable and existing and existing.parts == parts
+            and (finishing or existing.plan == args.summary and existing.estimate_text == estimate_text)):
         if existing.state == "open":
             return PlanSubmission(ask_id=existing.ask_id, opened=False, is_open=True)
         if existing.state == "answered" and existing.decision == "approve_review_edits":
@@ -612,7 +617,7 @@ def _plan_submission(
         ask=Ask(ask_id=str(uuid4()), kind="plan_review", work_item_id=item.id, session_id=session_id,
                 handoff=Handoff(kind="plan", flow_agent=item.flow_step, report_written=False),
                 harness=scope.harness, summary=args.summary, plan=args.summary, parts=args.parts or [],
-                conversation_id=conversation,
+                conversation_id=conversation, estimate_text=estimate_text,
                 answerable_in=["inbox"]),
     )
     if opened is None:
@@ -809,6 +814,14 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
             raise HandoffError("wrong_agent")
         result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
                                        scope=scope, args=args)
+        if (notification and args.agent_step is None and args.findings is not None
+                and scope.flow_agent in {"review", "pr_review"}):
+            record = db.get(FactorySessionRecordRow, session_id)
+            if record is None:
+                raise HandoffError("unknown_session")
+            record.findings = args.findings.model_dump()
+            record.record_version += 1
+            sync_session_findings(session=db, record=record)
         saved_page = None
         if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
             ask = db.get(AskRow, result["gate_ask_id"])

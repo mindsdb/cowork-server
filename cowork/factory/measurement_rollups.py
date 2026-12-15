@@ -11,6 +11,7 @@ from sqlmodel import Session, col
 
 from cowork.factory import measurement_rollup_tables as tables
 from cowork.factory.measurement_contracts import (
+    Estimate,
     InterventionKind,
     RequestRecord,
     RunRollup,
@@ -20,8 +21,11 @@ from cowork.factory.measurement_contracts import (
     TurnRecord,
     TurnRollup,
     WorkItemRollup,
+    estimate_ratio,
 )
-from cowork.factory.models import FactoryConversationRecordRow, FactorySessionRecordRow, MeasurementClock
+from cowork.factory.models import (
+    FactoryConversationRecordRow, FactorySessionRecordRow, FactoryWorkItemMember, FactoryWorkItemRow, MeasurementClock,
+)
 from cowork.factory.work_item_contracts import SourceLink
 
 
@@ -73,7 +77,9 @@ def ensure_session_rollups(*, session: Session, session_id: str) -> None:
     record = session.get(FactorySessionRecordRow, session_id)
     if record is None:
         raise ValueError("measurement requires a Factory session record")
-    item = _joined_work_item(session=session, session_id=session_id, work_item_id=record.work_item_id)
+    # A hosted handoff's checked go is recorded before the PTY spawns and joins the item.
+    item = (session.get(FactoryWorkItemRow, record.work_item_id) if record.verified_launch_item and record.work_item_id
+            else _joined_work_item(session=session, session_id=session_id, work_item_id=record.work_item_id))
     if item is not None and (item.owner_user_id != record.user_id or item.project_id != record.project_id):
         item = None
     created = session.execute(
@@ -119,10 +125,10 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     ``usd_priced`` and ``unpriced_requests`` stay exact to the micro-USD.
     ``outcome`` and ``finished_at`` stay as stored. The PR
     projection and the work item lifecycle write them, independent of which runs survive.
-    ``first_estimate`` has no writer yet, so it stays as stored too. The
-    change that adds its writer also recounts it here, from the runs the item
-    still has. With no run left the counters go to zero and the row stays, so
-    a later pull request read still finds it. The totals go in last, through
+    The first surviving estimate replaces a deleted estimate in the ratio.
+    Took stays the snapshot written at Close. With no run left the counters
+    go to zero and the row stays, so a later pull request read still finds it.
+    The totals go in last, through
     ``update_work_item_rollup``, so a closed item's cost line is saved again
     from the recounted rollup.
 
@@ -130,13 +136,14 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     attributed wrongly (``alembic/measurement_backfill._rebuild_item_contributions``),
     so a new item counter goes into both.
     """
-    if _one(session, tables.items, work_item_id=work_item_id) is None:
+    item = _one(session, tables.items, work_item_id=work_item_id)
+    if item is None:
         return
     runs, record = tables.runs, FactorySessionRecordRow
     contributors = session.execute(
         sa.select(
             runs.c.working_seconds, runs.c.waiting_on_person_seconds, runs.c.usd_priced, runs.c.unpriced_requests,
-            runs.c.interventions, runs.c.findings, record.redo_of, record.started_at,
+            runs.c.interventions, runs.c.findings, runs.c.estimates, record.redo_of, record.started_at,
         )
         .join(record, col(record.session_id) == runs.c.session_id)
         .where(runs.c.work_item_id == work_item_id)
@@ -161,6 +168,13 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     }
     if contributors:
         values["started_at"] = min(run.started_at for run in contributors)
+        values["awaiting_first_session"] = False
+    first_estimates = [run.estimates[0] for run in contributors if run.estimates]
+    if item.first_estimate not in first_estimates:
+        first = min((Estimate.model_validate(raw) for raw in first_estimates),
+                    key=lambda estimate: (estimate.at, estimate.session_id), default=None)
+        values.update(first_estimate=first.model_dump(mode="json") if first else None,
+                      estimate_ratio=_ratio(first, item.took_hours))
 
     slices = tables.slices
     session.execute(sa.delete(slices).filter_by(**_scope("item", work_item_id)))
@@ -182,6 +196,31 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     update_work_item_rollup(session=session, work_item_id=work_item_id, values=values)
 
 
+def recover_unassigned_runs(*, db_uri: str) -> None:
+    """Reattach runs whose hosted launch created the run before its approved membership was visible."""
+    from cowork.factory.write_path import write_transaction
+
+    runs, record = tables.runs, FactorySessionRecordRow
+    member = FactoryWorkItemMember
+    item = FactoryWorkItemRow
+    joined = sa.select(member.id).where(
+        member.session_id == record.session_id, member.work_item_id == record.work_item_id,
+    ).correlate(record).exists()
+    with write_transaction(db_uri=db_uri) as session:
+        repaired = set(session.scalars(
+            sa.update(runs).where(
+                runs.c.work_item_id.is_(None), runs.c.session_id == record.session_id,
+                record.work_item_id == item.id, record.user_id == item.owner_user_id, record.project_id == item.project_id,
+                sa.or_(record.verified_launch_item, joined),
+            ).values(work_item_id=record.work_item_id).returning(runs.c.work_item_id)
+        ))
+        for item_id in repaired:
+            row = session.get(item, item_id)
+            ensure_work_item_rollup(session=session, work_item_id=item_id, work_kind=row.work_kind, started_at=row.created_at,
+                                    sources=[SourceLink.model_validate(raw) for raw in row.sources])
+            rebuild_work_item_rollup(session=session, work_item_id=item_id)
+
+
 def _ensure_turn(session: Session, session_id: str, turn_index: int):
     key = {"session_id": session_id, "turn_index": turn_index}
     session.execute(insert(tables.turns).values(**key).on_conflict_do_nothing())
@@ -200,12 +239,32 @@ def measurement_work_item_id(*, session: Session, session_id: str) -> str | None
     return session.scalar(sa.select(tables.runs.c.work_item_id).where(tables.runs.c.session_id == session_id))
 
 
+def _ratio(first: Estimate | None, took: float | None) -> float | None:
+    if first is None:
+        return None
+    return estimate_ratio(basis=first.basis, high_hours=first.high_hours, took_hours=took)
+
+
 def set_work_item_outcome(
     *, session: Session, work_item_id: str, outcome: str | None, finished_at: datetime | None,
+    closed_as_done: bool | None = None,
 ) -> None:
-    """Set a work item's outcome and save its cost line in the same write."""
-    update_work_item_rollup(
-        session=session, work_item_id=work_item_id, values={"outcome": outcome, "finished_at": finished_at},
+    """Snapshot Took on Close and clear it on Reopen. PR observations change only the outcome."""
+    values: dict[str, Any] = {"outcome": outcome, "finished_at": finished_at}
+    if closed_as_done is not None:
+        row = _one(session, tables.items, work_item_id=work_item_id)
+        took = row.working_hours if closed_as_done else None
+        first = Estimate.model_validate(row.first_estimate) if row.first_estimate else None
+        values.update(took_hours=took, estimate_ratio=_ratio(first, took))
+    update_work_item_rollup(session=session, work_item_id=work_item_id, values=values)
+
+
+def record_session_took(*, session: Session, session_id: str, ended: bool) -> None:
+    """Freeze the first end after the run's last turn settles. A relaunch reopens the same run."""
+    run = tables.runs
+    session.execute(
+        sa.update(run).where(run.c.session_id == session_id)
+        .values(took_hours=sa.func.coalesce(run.c.took_hours, run.c.working_hours) if ended else None)
     )
 
 
@@ -400,6 +459,11 @@ def credit_closed_work(session: Session, clock: MeasurementClock, seconds: float
     record = session.get(FactorySessionRecordRow, clock.session_id, options=[defer(FactorySessionRecordRow.models)])
     record.working_seconds += seconds
     record.record_version += 1
+
+
+def sync_session_findings(*, session: Session, record: FactorySessionRecordRow) -> None:
+    """Publish the accepted Review report to its rollups in the handoff's transaction."""
+    _sync_findings(session, _context(session, record.session_id), record)
 
 
 def _sync_findings(session, run, record: FactorySessionRecordRow) -> None:

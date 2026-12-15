@@ -88,11 +88,11 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     ),
     "review": AgentFrame(
         stops=(_plan_stop("review", "The fix plan go"), _SIGN_OFF, Stop(step="ask_for_reviews", name="Ask for reviews")),
-        hand_off_carries="a findings object with numeric raised, confirmed and refuted counts, zeroes included",
+        hand_off_carries="what the fixes and checks found",
     ),
     "pr_review": AgentFrame(
         stops=(_SIGN_OFF, Stop(step="post", name="Post")),
-        hand_off_carries="a findings object with raised, confirmed and refuted counts, and which comments posted",
+        hand_off_carries="which comments posted",
     ),
     "answer": AgentFrame(stops=(), hand_off_carries="the answer and its Library link"),
 }
@@ -202,8 +202,10 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
                 f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
     after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") and DRAFT_PR_TOOL in served else ""
+    findings = (" Send raised, confirmed and refuted as numbers in the findings argument, including zeroes."
+                if flow_agent in ("review", "pr_review") else "")
     return (f"To hand off: {after_pr}{card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
-            f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
+            f"{AGENT_FRAMES[flow_agent].hand_off_carries}.{findings} Never start the next agent yourself.")
 
 
 def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill: str) -> list[str]:

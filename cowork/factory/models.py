@@ -337,6 +337,7 @@ class AskRow(FactoryModel, table=True):
     grant: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
     questions: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     plan: str | None = None
+    estimate_text: str | None = None
     parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     draft_message: str | None = None
     secret: bool
@@ -692,6 +693,8 @@ class FactoryWorkItemMember(FactoryModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", index=True)
     session_id: str = Field(unique=True)
+    #: Display wording for this writer's plan, kept apart from its numeric measurements.
+    estimate_text: str | None = None
 
 
 class FactoryWorkItemCommentRow(FactoryModel, table=True):

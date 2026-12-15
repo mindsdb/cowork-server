@@ -116,6 +116,8 @@ def observe_measurement_event(*, session: Session, event: FactoryEvent, row: Fac
         from cowork.factory.otlp_store import reconcile_turn
 
         reconcile_turn(session=session, row=row)
+    if event.kind == "session.ended" or (event.kind == "session.launching" and event.source == "launcher"):
+        rollups.record_session_took(session=session, session_id=event.session_id, ended=event.kind == "session.ended")
 
 
 def record_request_in_transaction(*, session: Session, request: RequestInput, now: datetime,

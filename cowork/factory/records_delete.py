@@ -153,6 +153,7 @@ from cowork.factory.models import (
     FactoryRuleTurn,
     FactorySessionRecordRow,
     FactorySessionRow,
+    FactoryWorkItemMember,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_attribution import KeptBranchOwner, RecordBranchFacts
@@ -323,7 +324,7 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
         "and an answered send keeps the writer's redacted reply"
     ),
     "factory_work_items": "the work item stays, with the agent that started it",
-    "factory_work_item_members": "the work item stays, with the agents that worked on it",
+    "factory_work_item_members": "the work item keeps its agents, whose pending plan wording goes with their records",
     "factory_work_item_prompts": "the work item's record of each start line",
     "factory_pull_requests": "pull requests stay and keep updating",
     "factory_worktrees": "working folders, which hold the work rather than records of it",
@@ -634,7 +635,12 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
         table=slices, where=sa.and_(slices.c.scope.in_(("turn", "run")), slices.c.scope_id == session_id),
     ))
 
-    if kept_launch is not None and _only_the_seed_left(
+    # A live writer can submit a new estimate after a reseed, before it opens another ask or emits an event.
+    # Past asks retain their own wording. A future plan must use an estimate from the new record.
+    cleared_estimate = _execute(session=session, statement=sa.update(FactoryWorkItemMember).where(
+        FactoryWorkItemMember.session_id == session_id, col(FactoryWorkItemMember.estimate_text).is_not(None),
+    ).values(estimate_text=None))
+    if not cleared_estimate and kept_launch is not None and _only_the_seed_left(
         session=session, row=row, record_version=record.record_version if record is not None else None,
         launch_seq=kept_launch.seq, agent_events=agent_events, doomed=doomed,
     ):

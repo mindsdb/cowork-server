@@ -58,6 +58,7 @@ from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
+from cowork.factory.plan_estimates import EstimateInput, EstimateRefusal, store_estimate
 from cowork.factory.project_connections import connector_read_scope
 from cowork.factory.session_end import SessionNotFound, request_close
 from cowork.factory.session_launches import active_project_launch, active_launch_named, latest_findings_page_id
@@ -612,6 +613,7 @@ class Tool[Args: BaseModel]:
     handler: Callable[[Caller, Args], dict | ToolResult] | Callable[[Caller, Args], Awaitable[dict]]
     allowed_harnesses: frozenset[str] | None = None
     needs_factory_context: bool = False
+    requires_work_item: bool = False
     #: False sends the result's text outside ASCII as itself, not as
     #: ``\uXXXX`` escapes, which cost the agent several tokens a character.
     #: Only a tool whose result holds no hidden characters sets it.
@@ -626,6 +628,7 @@ class Tool[Args: BaseModel]:
     def offered_to(self, *, flow_agent: FlowAgent, harness: str | None, work_item_id: str | None) -> bool:
         return (
             flow_agent in self.allowed_agents
+            and (not self.requires_work_item or work_item_id is not None)
             and (self.allowed_harnesses is None or harness in self.allowed_harnesses)
             and (not self.needs_factory_context or bool(work_item_id) or flow_agent == "coordinator")
         )
@@ -638,6 +641,8 @@ class Tool[Args: BaseModel]:
 
     def _validated(self, *, caller: Callable[[], Caller], arguments: dict) -> tuple[Caller, Args]:
         resolved = caller()
+        if self.requires_work_item and resolved.scope.work_item_id is None:
+            raise ToolRefusal("not_your_work_item")
         if not self.allows(resolved.scope):
             raise ToolRefusal("wrong_agent")
         try:
@@ -768,6 +773,22 @@ WORK_ITEM_GET = Tool(
     allowed_agents=frozenset(get_args(FlowAgent)),
     annotations={"readOnlyHint": True},
     handler=_work_item_get,
+)
+
+
+def _estimate_set(caller: Caller, args: EstimateInput) -> dict:
+    try:
+        store_estimate(scope=caller.scope, session_id=caller.session_id, args=args)
+    except EstimateRefusal as error:
+        raise ToolRefusal(str(error)) from None
+    return {"stored": True}
+
+
+ESTIMATE_SET = Tool(
+    name="estimate_set", input_model=EstimateInput,
+    description="Record your plan's low and high hours and basis. The text accompanies the plan you present for approval.",
+    allowed_agents=frozenset({"build", "debug"}), requires_work_item=True,
+    annotations={"destructiveHint": False, "openWorldHint": False}, handler=_estimate_set,
 )
 
 
@@ -1016,6 +1037,6 @@ TOOLS = {
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
         LIBRARY_READ, LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS,
-        SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT,
+        SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, ESTIMATE_SET,
     )
 }
