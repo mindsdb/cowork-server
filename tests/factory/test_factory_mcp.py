@@ -63,10 +63,14 @@ TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
     "work_item_get": {"work_item_id"},
-    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind"},
+    "step_done": {
+        "agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness", "recommended_model",
+        "recommended_effort", "recommended_ultracode",
+    },
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
+    "work_item_note_append": {"work_item_id", "markdown"},
     "tray_read": {"send_id", "cursor"},
     "github_issue_get": {"repo", "number"},
     "github_pr_status": {"repo", "number"},
@@ -79,7 +83,7 @@ TOOL_FIELDS = {
     "mail_done": {"id"},
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
-    "ask_user": {"question", "options", "files"},
+    "ask_user": {"question", "options", "files", "suggested"},
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
     "memory_read": {"scope", "slot", "repo"},
 }
@@ -186,7 +190,8 @@ async def test_handshake_and_typed_tool(caller):
             # The one tool that changes an outside system declares neither hint false, and asks for no interaction.
             assert tools[name]["annotations"] == {}
         elif name in {
-            "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose",
+            "library_write", "resume_card_write", "work_item_note_append", "session_close", "ask_user", "step_done",
+            "memory_propose",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
         elif name in {"mail_read", "mail_who", "mail_wait", "session_list"}:
@@ -1367,6 +1372,9 @@ async def test_the_coordinators_tool_schemas(caller):
     assert tools["session_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     assert tools["work_item_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     assert set(tools["work_item_propose"]["inputSchema"]["required"]) == {"action", "work_item_id", "reason"}
+    # The coordinator appends to the note of a work item in its project, so its append names the work item.
+    assert set(tools["work_item_note_append"]["inputSchema"]["properties"]) == TOOL_FIELDS["work_item_note_append"]
+    assert tools["work_item_note_append"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     propose = tools["session_propose"]["inputSchema"]
     assert set(propose["required"]) == {"flow_agent"}
     assert "Required for work-item proposals" in propose["properties"]["start_line"]["description"]

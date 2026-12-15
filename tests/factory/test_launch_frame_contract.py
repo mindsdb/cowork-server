@@ -9,15 +9,16 @@ from anton.core.tools.skill_format import parse_skill_dir
 
 from cowork.factory.handoffs import AGENT_STEPS, PLAN_STEPS, flow_agents, step_allowed
 from cowork.factory.launch_frame import AGENT_FRAMES, agent_frame, frame_step_ids, served_tools
+from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory.test_launch_frame import HARNESSES, TOOL_NAME, work_item
 
 #: Tools the sidecar does not serve to a work-item agent, so no frame names them.
-UNSERVED_TOOLS = (
-    "work_item_note_append", "linear_issue_create", "part_set", "estimate_set",
-)
+UNSERVED_TOOLS = ("linear_issue_create", "part_set", "estimate_set")
+#: The tool that appends to the work item's note, which the sidecar serves every work item's agent.
+NOTE_APPEND = "work_item_note_append"
 WORK_AGENTS: tuple[FlowAgent, ...] = tuple(agent for agent in AGENT_SKILLS if agent != "coordinator")
 #: A numbered step in a job skill, such as "1. **Picks.** `picks`." or "2. **Verify** on a Debug work item. `verify`."
 NUMBERED_STEP = re.compile(r"^\d+\. \*\*.*$", re.MULTILINE)
@@ -121,6 +122,21 @@ def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
     for tool in UNSERVED_TOOLS:
         assert tool not in served
         assert tool not in frame
+    # The sidecar serves the note's append, so the frame sends conclusions there and names it as a skill's status
+    # line, in place of a step_done progress report.
+    assert NOTE_APPEND in served
+    assert f"within each approved step. Append your conclusions and evidence with `{NOTE_APPEND}`. Report each" in frame
+    assert f"a status line is `{NOTE_APPEND}`, a report is `library_write`" in frame
+    assert "a status line is a `step_done` progress report" not in frame
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("kind", "agent"), [("feature", "start_work"), ("feature", "build"), ("general", "answer")])
+def test_a_frame_names_no_note_append_the_sidecar_does_not_serve(kind, agent, harness, monkeypatch):
+    monkeypatch.delitem(TOOLS, NOTE_APPEND)
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness=harness)
+    assert NOTE_APPEND not in frame and "Append your conclusions" not in frame
+    assert "within each approved step. Report each" in frame
     assert "a status line is a `step_done` progress report" in frame
 
 

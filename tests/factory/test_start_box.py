@@ -71,8 +71,9 @@ SKILLS_LINE = {
 }
 # Start work's line ends with its approval and its hand-off, after what it saves; PR review's has none.
 APPROVAL_LINE = {
-    "small_fix": (" Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-                  "Omit next and end your turn. Cowork opens the next prompt when the person signs off."),
+    "small_fix": (" Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+                  "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the "
+                  "next prompt when the person signs off."),
     "pr_review": "",
 }
 

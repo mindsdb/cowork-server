@@ -22,7 +22,7 @@ from cowork.factory.go_records import (
     CODEX_START_LINE_SHELL, AutoGoNeedsClick, CodexStartLineShell, GoPermissionChanged, GoPickInvalid,
     claude_command_line, codex_shell_line, engine_go_holds, record_go_in_transaction,
 )
-from cowork.factory.library import publish_auto_log
+from cowork.factory.library import LibraryError, append_to_work_item_note, publish_auto_log, publish_pending_page
 from cowork.factory.library_update import update_page_of
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
@@ -277,10 +277,30 @@ def _settle(*, session: Session, row: AskRow, decision: str, auto: AutoAnswer | 
 
 
 class _Decided(NamedTuple):
-    """A window decision: the hand-off ask it settled, and the next ask it opened, if any."""
+    """A window decision: the hand-off ask it settled, the next ask it opened, if any, and the work item's
+    description when the decision added Start work's signed draft to it."""
 
     settled: Ask
     opened: Ask | None
+    #: The description's page, which the caller publishes once its write commits.
+    note_page_id: str | None = None
+
+
+def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
+    """Add the draft the person just signed off to the work item's description, in the answer's write, and answer
+    the description's page. The draft is the sign-off's summary as the person read it, whole and under no
+    heading. Its version's actor is Start work's session, which wrote it, and its ``report.written`` carries the
+    source ``window``, as the answer that causes it does. A description that can't take the draft refuses the
+    Sign off with 409 and the ``LibraryError`` code as its reason, and the sign-off stays open."""
+    assert row.session_id is not None and row.harness is not None
+    try:
+        return append_to_work_item_note(
+            session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+            page_id=item.notes_page_id, markdown=row.summary, session_id=row.session_id, harness=row.harness,
+            source="window",
+        ).page_id
+    except LibraryError as error:
+        raise AskError(status_code=409, body={"reason": error.code}) from None
 
 
 def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> _Decided:
@@ -379,6 +399,10 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # Cowork has a sender of its line (cowork.factory.sign_off_line).
         row.handoff = handoff.model_copy(update={"continue_line": True}).model_dump(mode="json")
     _settle(session=session, row=row, decision=choice.decision, auto=auto)
+    note_page_id = None
+    if (handoff.kind, choice.decision, handoff.flow_agent) == ("sign_off", "sign_off", "start_work"):
+        # A sign-off takes one answer, so a draft enters the description once. A Send back adds nothing.
+        note_page_id = _add_signed_draft(session=session, row=row, item=item)
     opened = None
     if handoff.kind == "ended" and choice.decision == "start":
         opened = handoffs.open_manual_gate_in_transaction(
@@ -392,7 +416,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             update_page_id=update_page_id, source="window" if handoff.kind == "ended" else "sidecar",
             suggested=suggested,
         )
-    return _Decided(settled=ask_from_row(row=row), opened=opened)
+    return _Decided(settled=ask_from_row(row=row), opened=opened, note_page_id=note_page_id)
 
 
 def _answerable_handoff(*, row: AskRow, handoff: Handoff) -> bool:
@@ -407,6 +431,7 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
     with read_transaction(db_uri=db_uri) as reader:
         subject = reader.get(AskRow, ask_id)
         work_item_id = subject.work_item_id if subject and subject.user_id == owner and subject.handoff else None
+    note_page_id = None
     try:
         with (work_item_lock(work_item_id) if work_item_id else nullcontext()), write_transaction(db_uri=db_uri) as session:
             row = session.get(AskRow, ask_id)
@@ -421,7 +446,8 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
                 item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
                 if row.project_id != item.project_id:
                     raise WorkItemNotFound(item.id)
-                ask = _decide(session=session, row=row, handoff=handoff, item=item, body=body).settled
+                decided = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
+                ask, note_page_id = decided.settled, decided.note_page_id
     except CodexStartLineShell:
         raise _codex_start_line_shell() from None
     except ValidationError as error:
@@ -439,6 +465,8 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
     if ask.answered_in == "auto" and ask.work_item_id is not None:
         publish_auto_log(db_uri=db_uri, owner_user_id=owner, work_item_id=ask.work_item_id)
     notifier_for(db_uri=db_uri).publish()
+    if note_page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=note_page_id)
     return ask
 
 

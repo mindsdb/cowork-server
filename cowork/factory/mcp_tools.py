@@ -12,7 +12,7 @@ from io import StringIO
 from itertools import islice
 from typing import Literal, NamedTuple, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.integrations import DeveloperIntegrationService
@@ -23,7 +23,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
-from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, WORK_ITEM_CHANGES_PER_CARD
+from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD
 from cowork.factory.draft_prs import (
     DRAFT_PR_AGENTS, DRAFT_PR_TITLE_MAX_CHARS, DRAFT_PR_TOOL, PUSH_ALLOWANCE_SECONDS, DraftPrInput, DraftPrRefusal,
     draft_pr_calls,
@@ -31,12 +31,16 @@ from cowork.factory.draft_prs import (
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
-from cowork.factory.handoffs import HandoffError, StepDoneInput, flow_agents, read_gate_decisions, step_done
+from cowork.factory.handoffs import (
+    HandoffError, StepDoneInput, flow_agents, read_gate_decisions, read_sent_back_draft, step_done,
+)
 from cowork.factory.library import (
     LibraryError,
+    append_to_work_item_note,
     get_agent_page,
     get_page,
     get_project_page,
+    publish_pending_page,
     write_page,
     write_resume_card,
 )
@@ -56,6 +60,7 @@ from cowork.factory.mail import (
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
+from cowork.factory.notifier import notifier_for
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.project_connections import connector_read_scope
@@ -75,8 +80,10 @@ from cowork.factory.work_item_repositories import (
     has_remote_identity,
     local_project_in_transaction,
 )
-from cowork.factory.work_items import WorkItemNotFound, get_agent_work_item, list_project_work_items
-from cowork.factory.write_path import read_transaction
+from cowork.factory.work_items import (
+    WorkItemNotFound, get_agent_work_item, get_work_item_in_transaction, list_project_work_items,
+)
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import display_label
 
@@ -206,6 +213,28 @@ class ResumeCardWriteInput(ToolInput):
 
 class ResumeCardWriteResult(ToolResult):
     page_id: str
+    version: int
+
+
+class WorkItemNoteAppendInput(ToolInput):
+    work_item_id: str = Field(
+        min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    )
+    markdown: str = Field(min_length=1, description=(
+        "The Markdown to add after the description's text. Cowork adds no heading and no name, so write any heading"
+        " you want it to carry. The description with your text holds up to 2 MiB of UTF-8."
+    ))
+
+    @field_validator("markdown")
+    @classmethod
+    def _readable_markdown(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("The Markdown must contain text")
+        return value
+
+
+class WorkItemNoteAppendResult(ToolResult):
+    #: The note's version this append made.
     version: int
 
 
@@ -443,6 +472,9 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         )
         note = {"version": page.version, "markdown": page.body_markdown}
     decisions = read_gate_decisions(db_uri=caller.scope.db_uri, item=item, session_id=caller.session_id)
+    # A draft the person sent back is in no page, so the Start work agent that runs after it reads it here.
+    sent_back = (read_sent_back_draft(db_uri=caller.scope.db_uri, item=item)
+                 if caller.scope.flow_agent == "start_work" else None)
     return {
         "gates": {agent: "ask_me" for agent in flow_agents(item.work_kind)},
         **decisions,
@@ -455,6 +487,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         ],
         "prs": [pr.model_dump(include={"repo", "number", "state", "ci", "merge_after"}) for pr in item.prs],
         "note": note,
+        **({"sent_back_draft": sent_back.model_dump(mode="json")} if sent_back is not None else {}),
     }
 
 
@@ -485,6 +518,31 @@ def _resume_card_write(caller: Caller, args: ResumeCardWriteInput) -> ResumeCard
         flow_agent=scope.flow_agent, harness=scope.harness, work_item_id=scope.work_item_id, markdown=args.markdown,
     )
     return ResumeCardWriteResult(page_id=written.page_id, version=written.version)
+
+
+def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> WorkItemNoteAppendResult:
+    scope = caller.scope
+    allowed = _agent_work_item(caller=caller, work_item_id=args.work_item_id)
+    # One write holds the read of the head and the save, so two appends at once both land, each as its own version.
+    with write_transaction(db_uri=scope.db_uri) as session:
+        try:
+            item = get_work_item_in_transaction(
+                session=session, owner_user_id=allowed.owner_user_id, work_item_id=allowed.id,
+            )
+        except WorkItemNotFound:
+            raise ToolRefusal("not_your_work_item") from None
+        if item.item_type == "todo":
+            # A to-do runs no agent, and the person alone keeps its note until their Start makes it a work item.
+            # The write reads the type, so the note it saves is a work item's at that moment.
+            raise ToolRefusal("not_your_work_item")
+        appended = append_to_work_item_note(
+            session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+            page_id=item.notes_page_id, markdown=args.markdown, session_id=caller.session_id, harness=scope.harness,
+            source="mcp",
+        )
+    notifier_for(db_uri=scope.db_uri).publish()
+    publish_pending_page(db_uri=scope.db_uri, page_id=appended.page_id)
+    return WorkItemNoteAppendResult(version=appended.version)
 
 
 def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
@@ -763,7 +821,10 @@ WORK_ITEM_PROPOSE = Tool(
 )
 WORK_ITEM_GET = Tool(
     name="work_item_get",
-    description="Read your work item, or a work item in the project you coordinate.",
+    description=(
+        "Read your work item, or a work item in the project you coordinate. When the person sent Start work's draft"
+        " back, Start work also gets sent_back_draft: that draft, whole, and the note the person sent it back with."
+    ),
     input_model=WorkItemGetInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
     annotations={"readOnlyHint": True},
@@ -779,8 +840,10 @@ STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
         "Report progress with agent_step alone. For Your sign-off, send agent_step='sign_off' and summary, "
-        "without next. Start work submits the full draft this way and ends its turn. Cowork saves it on the item "
-        "and opens the next prompt when the person signs off. On a work item with no kind of work, Start work also "
+        "without next. Start work submits the full draft this way and ends its turn. Keep the draft within "
+        f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
+        "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
+        "item's description and opens the next prompt. On a work item with no kind of work, Start work also "
         "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
         "changes nothing. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
@@ -832,6 +895,21 @@ RESUME_CARD_WRITE = Tool(
     allowed_agents=frozenset(get_args(FlowAgent)),
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=_resume_card_write,
+)
+WORK_ITEM_NOTE_APPEND = Tool(
+    name="work_item_note_append",
+    description=(
+        "Add Markdown to the end of your work item's description, or of a work item's in the project you"
+        " coordinate: your conclusions and evidence as you reach them. Each call saves one new version that keeps"
+        " everything the description held, so it takes no base_version, and appends made at the same time all land."
+        " Returns the description's new version; read it back with work_item_get. A to-do refuses the append with"
+        " not_your_work_item: the person alone keeps a to-do's note."
+    ),
+    input_model=WorkItemNoteAppendInput,
+    allowed_agents=frozenset(get_args(FlowAgent)),
+    annotations={"destructiveHint": False, "openWorldHint": False},
+    handler=_work_item_note_append,
+    needs_factory_context=True,
 )
 
 
@@ -1015,7 +1093,7 @@ TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
-        LIBRARY_READ, LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS,
-        SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT,
+        LIBRARY_READ, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ,
+        *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT,
     )
 }

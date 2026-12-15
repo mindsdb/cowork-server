@@ -260,6 +260,13 @@ AskNoteText = Annotated[str, StringConstraints(max_length=PLAN_NOTE_MAX_CHARS), 
 #: states.
 ASK_PLAN_MAX_CHARS = 32_768
 
+#: The most characters of Start work's draft a hand-off ask shows, and so
+#: the longest draft Start work submits: the person reads the draft whole
+#: before signing off, and their Sign off adds it to the work item's
+#: description as they read it. ``step_done`` refuses a longer draft, or
+#: one redaction changes, with ``draft_not_shown_in_full``.
+START_DRAFT_MAX_CHARS = 65_536
+
 #: The most notes one send carries. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 TRAY_SEND_MAX_NOTES = 200
