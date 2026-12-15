@@ -310,10 +310,16 @@ def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> Ses
 
 
 def resume_preview_in_transaction(*, session: Session, owner: str, session_id: str,
-                                  missing_transcript: bool = False) -> ResumePreview:
+                                  missing_transcript: bool = False, reopen: bool = False) -> ResumePreview:
+    """The resume preview of the owner's agent ``session_id``. An Ended Claude Code agent answers only with
+    ``missing_transcript`` once its row says the transcript is gone, or with ``reopen`` while a tray send waits on a
+    go to reopen it (``tray_reopen.reopen_pending``), so desktop main can check its transcript before the reopen."""
     row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
-    agent = _target(session=session, owner=owner, row=row,
-                    allow_ended=missing_transcript and row.harness == "claude_code" and row.line_code == "transcript_missing")
+    ended = row.harness == "claude_code" and (
+        (missing_transcript and row.line_code == "transcript_missing")
+        or (reopen and reopen_pending(session=session, owner=owner, session_id=session_id))
+    )
+    agent = _target(session=session, owner=owner, row=row, allow_ended=ended)
     companion = _coordinator(session=session, owner=owner, row=row)
     coordinator = (_target(session=session, owner=owner, row=companion, allow_ended=True)
                    if companion is not None else None)
@@ -322,10 +328,12 @@ def resume_preview_in_transaction(*, session: Session, owner: str, session_id: s
     return preview.model_copy(update={"revision": revision})
 
 
-def preview_resume(*, db_uri: str, owner: str, session_id: str, missing_transcript: bool = False) -> ResumePreview:
+def preview_resume(
+    *, db_uri: str, owner: str, session_id: str, missing_transcript: bool = False, reopen: bool = False,
+) -> ResumePreview:
     with write_transaction(db_uri=db_uri) as session:
         return resume_preview_in_transaction(session=session, owner=owner, session_id=session_id,
-                                             missing_transcript=missing_transcript)
+                                             missing_transcript=missing_transcript, reopen=reopen)
 
 
 def mark_missing_transcript_in_transaction(*, session: Session, owner: str, session_id: str,

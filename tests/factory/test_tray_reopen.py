@@ -26,6 +26,7 @@ from cowork.factory.contract import (
     HOSTED_TAB_REOPEN_PATH,
     SESSION_END_PATH,
     SESSION_RESUME_MISSING_TRANSCRIPT_PATH,
+    SESSION_RESUME_PATH,
 )
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.library import write_page
@@ -194,6 +195,24 @@ async def test_a_retry_to_the_writer_still_refuses_a_proposed_send(store):
                                     json={"attempt_id": "ra_" + "b" * 32}, headers=TRAY)
         assert (refused.status_code, refused.json()["detail"]) == (409, "send_not_retryable")
         assert _ask(store=store, ask_id=answer["reopen"]["ask_id"]).state == "open"
+
+
+async def test_desktop_main_reads_the_ended_writers_conversation_while_its_reopen_waits(store):
+    async with _client() as client:
+        agent, _, answer = await proposed_send(client=client, store=store)
+        path = SESSION_RESUME_PATH.format(session_id=agent.session_id)
+        preview = await client.get(path, params={"reopen": "true"}, headers=START_HEADERS)
+        assert preview.status_code == 200, preview.text
+        target = preview.json()["agent"]
+        assert (target["session_id"], target["harness"], target["harness_session_id"]) == (
+            agent.session_id, "claude_code", agent.conversation,
+        )
+        assert "claude_config_dir" in target and "conversation_empty" in target
+        # Without the flag, or once no send waits on a reopen, an Ended agent has no resume preview.
+        assert (await client.get(path, headers=START_HEADERS)).status_code == 409
+        resolved = await client.post(FACTORY_TRAY_RESOLVE_PATH.replace("{send_id}", answer["send_id"]), headers=TRAY)
+        assert resolved.status_code == 200, resolved.text
+        assert (await client.get(path, params={"reopen": "true"}, headers=START_HEADERS)).status_code == 409
 
 
 async def test_a_missing_transcript_at_reopen_marks_the_ended_row_and_turns_reopen_off(store):

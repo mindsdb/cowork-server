@@ -36,9 +36,12 @@ def _resume_errors() -> Iterator[None]:
 
 
 @router.get(factory_route(SESSION_RESUME_PATH))
-def get_resume(*, session_id: str, db_uri: RegistrationStore, owner: Owner, missing_transcript: bool = False) -> ResumePreview:
+def get_resume(
+    *, session_id: str, db_uri: RegistrationStore, owner: Owner, missing_transcript: bool = False, reopen: bool = False,
+) -> ResumePreview:
     with _resume_errors():
-        return preview_resume(db_uri=db_uri, owner=owner, session_id=session_id, missing_transcript=missing_transcript)
+        return preview_resume(db_uri=db_uri, owner=owner, session_id=session_id,
+                              missing_transcript=missing_transcript, reopen=reopen)
 
 
 @router.post(factory_route(SESSION_RESUME_CONFIRM_PATH))
