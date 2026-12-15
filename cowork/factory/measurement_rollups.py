@@ -198,7 +198,7 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
 
 def recover_unassigned_runs(*, db_uri: str) -> None:
     """Reattach runs whose hosted launch created the run before its approved membership was visible."""
-    from cowork.factory.write_path import write_transaction
+    from cowork.factory.write_path import startup_sessions
 
     runs, record = tables.runs, FactorySessionRecordRow
     member = FactoryWorkItemMember
@@ -206,7 +206,7 @@ def recover_unassigned_runs(*, db_uri: str) -> None:
     joined = sa.select(member.id).where(
         member.session_id == record.session_id, member.work_item_id == record.work_item_id,
     ).correlate(record).exists()
-    with write_transaction(db_uri=db_uri) as session:
+    with startup_sessions(db_uri=db_uri) as (_, session), session.begin():
         repaired = set(session.scalars(
             sa.update(runs).where(
                 runs.c.work_item_id.is_(None), runs.c.session_id == record.session_id,

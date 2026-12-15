@@ -72,7 +72,7 @@ def replacement_reservation(*, session: Session, owner: str, project_id: str,
 
 def visible_coordinator(session_id: ColumnElement) -> ColumnElement[bool]:
     """Unconfirmed successors don't yet own the panel, the agent name, or mail."""
-    pending = _replacements().where(
+    pending = _replacements().with_only_columns(AskRow.ask_id).where(
         AskRow.launch_session_id == session_id, col(AskRow.go_used_at).is_(None),
     ).exists()
     # Reopening the click clears its launch_session_id. The durable cancellation still
