@@ -312,8 +312,8 @@ def _ratio(first: Estimate | None, took: float | None) -> float | None:
     return estimate_ratio(basis=first.basis, high_hours=first.high_hours, took_hours=took)
 
 
-def _freeze_close_seconds(session: Session, work_item_id: str) -> float:
-    """Replace each open turn's provisional request credit with its measured working time."""
+def _measured_run_seconds():
+    """Working time through the latest clock observation, including open turns."""
     runs, turns, clocks = tables.runs, tables.turns, MeasurementClock.__table__
     open_turns = clocks.outerjoin(turns, sa.and_(
         clocks.c.session_id == turns.c.session_id, clocks.c.turn_index == turns.c.turn_index,
@@ -325,7 +325,12 @@ def _freeze_close_seconds(session: Session, work_item_id: str) -> float:
         .select_from(open_turns).where(clocks.c.session_id == runs.c.session_id, clocks.c.ended_at.is_(None))
         .correlate(runs).scalar_subquery()
     )
-    seconds = sa.func.max(0, runs.c.working_seconds + sa.func.coalesce(correction, 0))
+    return sa.func.max(0, runs.c.working_seconds + sa.func.coalesce(correction, 0))
+
+
+def _freeze_close_seconds(session: Session, work_item_id: str) -> float:
+    runs = tables.runs
+    seconds = _measured_run_seconds()
     frozen = session.scalars(sa.update(runs).where(runs.c.work_item_id == work_item_id)
                              .values(work_item_close_seconds=seconds).returning(runs.c.work_item_close_seconds))
     return sum(frozen, 0.0)
@@ -740,11 +745,19 @@ def get_work_item_rollup(*, session: Session, work_item_id: str) -> WorkItemRoll
     row = _one(session, tables.items, work_item_id=work_item_id)
     if row is None:
         return None
-    sessions = (
-        sa.select(tables.runs.c.session_id).filter_by(work_item_id=work_item_id).order_by(tables.runs.c.session_id)
-    )
+    runs = tables.runs
+    sessions = sa.select(runs.c.session_id).filter_by(work_item_id=work_item_id).order_by(runs.c.session_id)
+    values = _fields(WorkItemRollup, row)
+    if row.took_hours is None:
+        session_ids = list(session.scalars(sessions))
+    else:
+        # Close and the live cost line use the same clock. Leave provisional
+        # request counters intact so settlement can replace them exactly once.
+        measured = session.execute(sessions.add_columns(_measured_run_seconds())).all()
+        values["working_hours"] = sum(seconds for _, seconds in measured) / 3600
+        session_ids = [session_id for session_id, _ in measured]
     return WorkItemRollup(
-        **_fields(WorkItemRollup, row),
+        **values,
         slices=_slices(session, _scope("item", work_item_id)),
-        session_ids=list(session.scalars(sessions)),
+        session_ids=session_ids,
     )

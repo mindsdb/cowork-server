@@ -72,6 +72,12 @@ class StepDoneInput(BaseModel):
     #: since the MCP layer answers a validation error with a bare invalid_argument and no hint.
     work_kind: WorkKind | None = None
 
+    @field_validator("findings", mode="before")
+    @classmethod
+    def _strict_finding_counts(cls, value: object) -> FindingCounts | None:
+        # Tool arguments must be integers even though older stored counts are read permissively.
+        return None if value is None else FindingCounts.model_validate(value, strict=True)
+
     @field_validator("summary")
     @classmethod
     def _readable_summary(cls, value: str | None) -> str | None:
@@ -827,8 +833,11 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
                 or session_id != current_flow_session(session=db, item=item)):
             raise HandoffError("wrong_agent")
         reviewer = scope.flow_agent in {"review", "pr_review"}
-        if scope.harness == "anton" and reviewer and args.model_fields_set == {"findings"} and args.findings is not None:
-            # Anton's handoff happens in chat. Saving the counts leaves the running agent and its gates alone.
+        if scope.harness == "anton" and reviewer and args.agent_step is None:
+            if args.model_fields_set != {"findings"} or args.findings is None:
+                raise HandoffError("invalid_argument", hint=(
+                    "Send findings alone with raised, confirmed and refuted counts. The person ends the agent in chat."
+                ))
             saved = _record_findings(session=db, session_id=session_id, findings=args.findings, new_handoff=False)
             return {"findings": saved}
         result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],

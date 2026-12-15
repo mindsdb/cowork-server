@@ -132,10 +132,23 @@ def test_confirmed_close_freezes_open_turn_work_once_after_its_last_observation(
     if grouped:
         expected[sibling] = 1 / 3600
     assert {row.id: row.took_hours for row in closed.results} == expected
+    for closed_item, hours in expected.items():
+        saved = WorkItemCost.model_validate(store.saved(closed_item))
+        assert rollup(store, closed_item).working_hours == saved.working_hours == hours
     assert_closed_measurement(store, item, 20 / 3600, 20 / 3600 / 4)
 
+    # A request spanning Close can settle after the frozen snapshot was taken.
+    began = START + timedelta(seconds=35)
+    record_request(db_uri=store.db_uri, now=began, request=RequestInput(
+        session_id="live", turn_index=0, request_id="after-close", model="opus", began_at=began,
+        route="claude_own_sign_in", source="otel", cost_usd="0.005",
+    ))
+    saved = WorkItemCost.model_validate(store.saved(item))
+    assert saved.working_hours == rollup(store, item).working_hours == 25 / 3600
+    assert saved.took_hours == 20 / 3600
     emit(store, "live", "session.ended", 40, source="launcher", reason="end_agent")
-    assert rollup(store, item).working_hours == 30 / 3600
+    saved = WorkItemCost.model_validate(store.saved(item))
+    assert saved.working_hours == rollup(store, item).working_hours == 30 / 3600
     replayed = transition(**args, choice=choice.model_copy(update={"replay_only": True}))
     assert {row.id: row.took_hours for row in replayed.results} == expected
     assert_closed_measurement(store, item, 20 / 3600, 20 / 3600 / 4)
