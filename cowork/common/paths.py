@@ -294,9 +294,21 @@ def dir_mkdir(d: PinnedDir, name: str, mode: int = 0o777) -> None:
         os.mkdir(d.path / name, mode)
 
 
-def dir_rmdir(d: PinnedDir, name: str) -> None:
+def _direct_child(d: PinnedDir, name: str, refusal: str) -> str:
+    """``name`` once checked to name one entry directly in ``d``: a direct-child
+    name (is_child_name), and, normalized against ``d``'s path, still one level
+    under it. The second check is the containment form CodeQL recognizes."""
     if not is_child_name(name):
-        raise ValueError("Directory removal path must be a direct-child name")
+        raise ValueError(refusal)
+    parent = os.path.normpath(d.path)
+    child = os.path.normpath(os.path.join(parent, name))
+    if not child.startswith(parent if parent.endswith(os.sep) else parent + os.sep):
+        raise ValueError(refusal)
+    return os.path.basename(child)
+
+
+def dir_rmdir(d: PinnedDir, name: str) -> None:
+    name = _direct_child(d, name, "Directory removal path must be a direct-child name")
     if d.fd is not None:
         os.rmdir(name, dir_fd=d.fd)
     else:
@@ -304,8 +316,7 @@ def dir_rmdir(d: PinnedDir, name: str) -> None:
 
 
 def dir_rmtree(d: PinnedDir, name: str) -> None:
-    if not is_child_name(name):
-        raise ValueError("Removal path must be a direct-child name")
+    name = _direct_child(d, name, "Removal path must be a direct-child name")
     if d.fd is not None:
         shutil.rmtree(name, dir_fd=d.fd)
     else:
