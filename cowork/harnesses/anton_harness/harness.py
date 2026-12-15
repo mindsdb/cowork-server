@@ -290,6 +290,21 @@ def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF
     if web_search_off and hasattr(anton_settings, "scratchpad_web_search"):
         anton_settings.scratchpad_web_search = "off"
         applied.append("scratchpad_web_search")
+    applied.extend(_apply_server_flags(anton_settings))
+    return applied
+
+
+def _apply_server_flags(anton_settings) -> list[str]:
+    """The deployment's switches for anton behaviour (not per person): today
+    COWORK_MULTI_FILE_ARTIFACTS onto ``multi_file_artifacts`` (ENG-5509).
+
+    Only ever turns a switch on, and only on an anton that has the field
+    (the skew guard above): off leaves anton's own default, which is off.
+    """
+    applied: list[str] = []
+    if getattr(get_app_settings(), "multi_file_artifacts", False) is True and hasattr(anton_settings, "multi_file_artifacts"):
+        anton_settings.multi_file_artifacts = True
+        applied.append("multi_file_artifacts")
     return applied
 
 

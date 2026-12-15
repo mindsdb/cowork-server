@@ -37,6 +37,7 @@ from cowork.common.paths import cowork_home, pod_local_only
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
 from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.schemas.artifact_access import (
@@ -2337,6 +2338,7 @@ def publish_artifact(
             raise
 
         title_kwargs = {"title": sent_title} if titles.publish_takes_title else {}
+        title_kwargs |= multi_file_kwargs(publish)
         try:
             result = publish(
                 publish_source,
@@ -2416,7 +2418,7 @@ def publish_artifact(
                 headline, advice = describe_minds_connection_error(exc)
                 raise PublishRejected(f"Publishing failed. {headline} {advice}") from exc
             # These texts come from the upload service or anton, never local paths.
-            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)):
+            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)) or _is_bundle_refusal(exc):
                 raise PublishRejected(f"Publishing failed: {exc}") from exc
             raise RuntimeError(f"Publishing failed: {exc}") from exc
         finally:
@@ -2591,6 +2593,17 @@ def publish_artifact(
         ).model_dump(by_alias=True, mode="json")
 
 
+def _is_bundle_refusal(exc: BaseException) -> bool:
+    """anton's refusal of a page whose bundle breaks a limit or rule
+    (``PublishBundleError``): its text is written for the person and names
+    no local path, so it is shown as is."""
+    try:
+        from anton.publisher import PublishBundleError
+    except ImportError:
+        return False
+    return isinstance(exc, PublishBundleError)
+
+
 def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
     """Recompute the md5 of the publish bundle for an artifact.
 
@@ -2635,7 +2648,7 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
         if is_fullstack:
             zipped, _included = _zip_fullstack(publish_source)
         else:
-            zipped = _zip_html(publish_source)
+            zipped = _zip_html(publish_source, **multi_file_kwargs(_zip_html))
     except MarkdownRenderBusy:
         raise
     except Exception:
