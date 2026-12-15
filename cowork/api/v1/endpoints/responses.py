@@ -11,10 +11,11 @@ POST /responses/cancel remains available with an optional run-instance guard.
 """
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from typing import Annotated, NamedTuple
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from redis.exceptions import RedisError
@@ -33,6 +34,8 @@ from cowork.db.scoped import (
     get_tenant_scope,
     scope_from_principal,
 )
+from cowork.factory.contract import FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_TRAY_ATTEMPT_HEADER
+from cowork.factory.input_contracts import TrayInput
 from cowork.handlers.addon_route import (
     budget_deadline,
     clean_local_key,
@@ -283,6 +286,75 @@ async def responses(
     request: Request,
     principal: Principal | None = Depends(get_principal),
 ):
+    return await _respond(responses_request, request, principal)
+
+
+@router.get(FACTORY_TRAY_ANTON_RESPONSE_PATH.removeprefix("/api/v1/responses"),
+            dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
+async def factory_tray_ready(send_id: str, request: Request, scope: TenantScopeDep):
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.start_routes import start_owner
+    from cowork.factory.tray_anton import AntonTrayBusy, AntonTrayChanged, ready_conversation
+
+    owner = start_owner(request=request)
+    try:
+        conversation = await asyncio.to_thread(ready_conversation, db_uri=get_app_settings().database.uri,
+                                               owner=owner, send_id=send_id, attempt_id=request.headers.get(FACTORY_TRAY_ATTEMPT_HEADER, ""))
+    except AntonTrayChanged:
+        raise HTTPException(status_code=409, detail="tray_handoff_changed") from None
+    except AntonTrayBusy:
+        return {"ready": False}
+    try:
+        await _refuse_while_answering(conversation=conversation, scope=scope)
+    except TurnInProgress:
+        return {"ready": False}
+    return {"ready": True}
+
+
+@router.post(FACTORY_TRAY_ANTON_RESPONSE_PATH.removeprefix("/api/v1/responses"),
+             dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
+async def factory_tray_response(responses_request: ResponsesRequest, request: Request,
+                                principal: Principal | None = Depends(get_principal)):
+    """Submit the explicit Library handoff through the private conversation's ordinary turn machinery."""
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.start_routes import start_owner
+    from cowork.factory.tray_anton import AntonTrayAdmission, AntonTrayBusy, AntonTrayChanged
+
+    owner = start_owner(request=request)
+    attempt_id = request.headers.get(FACTORY_TRAY_ATTEMPT_HEADER)
+    key = TrayInput.from_text(text=responses_request.input, attempt_id=attempt_id) if isinstance(responses_request.input, str) else None
+    conversation = _conversation_key(conversation=responses_request.conversation)
+    if (not attempt_id or key is None or conversation is None or responses_request.project_id is None
+            or not responses_request.stream or responses_request.harness != "anton" or responses_request.cancel_on_disconnect):
+        raise HTTPException(status_code=422, detail="invalid_tray_handoff")
+    admission = AntonTrayAdmission(db_uri=get_app_settings().database.uri, owner=owner, key=key, attempt_id=attempt_id,
+                                   session_id=conversation, project_id=str(responses_request.project_id))
+    try:
+        await asyncio.to_thread(admission.claim)
+    except AntonTrayBusy:
+        raise TurnInProgress(conversation_id=admission.session_id, turn_id=None) from None
+    except AntonTrayChanged:
+        raise HTTPException(status_code=409, detail="tray_handoff_changed") from None
+    try:
+        async def confirm():
+            try:
+                await asyncio.to_thread(admission.confirm)
+            except AntonTrayBusy:
+                raise TurnInProgress(conversation_id=admission.session_id, turn_id=None) from None
+            except AntonTrayChanged:
+                raise HTTPException(status_code=409, detail="tray_handoff_changed") from None
+
+        return await _respond(responses_request, request, principal, tray_input=key, before_start=confirm)
+    except TurnInProgress:
+        await asyncio.to_thread(admission.release, busy=True)
+        raise
+    except BaseException:
+        await asyncio.shield(asyncio.to_thread(admission.release, busy=False))
+        raise
+
+
+async def _respond(responses_request: ResponsesRequest, request: Request, principal: Principal | None, *,
+                   tray_input: TrayInput | None = None, before_start: Callable[[], Awaitable[None]] | None = None):
     # No request session: the handler runs its reads as short units, so no
     # connection stays checked out for the stream this returns.
     await _refuse_while_answering(
@@ -304,6 +376,10 @@ async def responses(
             # own header, never Accept-Language, which every browser sends.
             ui_locale=normalize_ui_locale(request.headers.get(UI_LOCALE_HEADER)),
         )
+        if tray_input is not None:
+            handler.before_start = before_start
+            handler.tray_input = tray_input
+            handler.adopt_missing_conversation = False
         if responses_request.cancel_on_disconnect:
             watch = DisconnectWatch(request.receive)
             try:

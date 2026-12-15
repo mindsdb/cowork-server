@@ -10,8 +10,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.capability_tokens import CapabilityRecord
-from cowork.factory.codex_hook_adapter import store_conversation_start
-from cowork.factory.otlp_observations import codex_conversation_start, decode_logs
+from cowork.factory.codex_measurements import ingest_codex_logs
+from cowork.factory.otlp_observations import decode_codex_logs, decode_logs
 from cowork.factory.otlp_store import ingest_logs
 
 router = APIRouter(prefix="/otlp/v1", dependencies=[Depends(require_single_user)])
@@ -37,8 +37,7 @@ def _process(*, body: bytes | bytearray, encoding: str, signal: str, capability:
         if observations:
             ingest_logs(capability=capability, observations=observations)
     elif signal == "logs" and capability.scope.harness == "codex_tab":
-        if conversation := codex_conversation_start(payload=payload):
-            store_conversation_start(capability=capability, conversation=conversation)
+        ingest_codex_logs(capability=capability, observations=list(decode_codex_logs(payload)))
 
 
 async def _receive(*, request: Request, signal: str) -> dict:

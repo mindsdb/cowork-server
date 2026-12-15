@@ -1,4 +1,4 @@
-"""Project Claude Code's OTLP log attributes before they reach storage or diagnostics."""
+"""Project Claude Code and Codex OTLP log attributes before they reach storage or diagnostics."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal, get_args
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -15,7 +15,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from cowork.common.claude_identifiers import identifier as _label, model_identifier
 from cowork.factory.measurement_contracts import SQLITE_MAX, ProxyMiss
 from cowork.factory.claude_tool_buckets import CLAUDE_BUILTIN_TOOLS
-from cowork.factory.contract import CODEX_CONVERSATION_ID_PATTERN
+from cowork.factory.codex_hook_inputs import CodexUsage
+from cowork.factory.contract import CODEX_CONVERSATION_ID_PATTERN, CodexEffort
 from cowork.factory.measurement_rollups import tool_counter_name
 from cowork.factory.starter_skills import FACTORY_PLUGIN_NAME
 
@@ -287,12 +288,74 @@ def decode_logs(*, payload: dict, launch_seq: int | None = None) -> list[Observa
     return observations
 
 
-def codex_conversation_start(*, payload: dict) -> str | None:
-    allowed = frozenset({"event.name", "conversation.id"})
+_CODEX_COUNTS = {
+    "input_token_count": "input_tokens", "output_token_count": "output_tokens",
+    "cached_token_count": "cached_input_tokens", "cache_write_token_count": "cache_write_input_tokens",
+    "reasoning_token_count": "reasoning_output_tokens",
+}
+_CODEX_KEYS = frozenset({
+    "event.name", "event.timestamp", "event.kind", "conversation.id", "reasoning_effort", "model_reasoning_effort",
+    "model", "service_tier", "turn.id", "usage.estimated_usd", "speed", *_CODEX_COUNTS,
+})
+
+
+class CodexObservation(BaseModel):
+    """Only these native fields may cross the Codex measurement receiver."""
+
+    model_config = ConfigDict(frozen=True)
+    source: Literal["start", "completion", "vendor"]
+    thread: str
+    at: AwareDatetime | None
+    stamp: str
+    turn_id: str | None = None
+    model: str | None = None
+    effort: CodexEffort | None = None
+    speed: Literal["normal", "fast"] | None = None
+    usage: CodexUsage | None = None
+    micro_usd: int | None = None
+
+
+def decode_codex_logs(payload: dict) -> Iterator[CodexObservation]:
     for _, record in _log_records(payload):
-        attributes = _values(record, allowed=allowed)
-        conversation = attributes.get("conversation.id")
-        if (attributes.get("event.name") == "codex.conversation_starts" and isinstance(conversation, str)
-                and re.fullmatch(CODEX_CONVERSATION_ID_PATTERN, conversation)):
-            return conversation
-    return None
+        fields = _values(record, allowed=_CODEX_KEYS)
+        thread = fields.get("conversation.id")
+        if not isinstance(thread, str) or not re.fullmatch(CODEX_CONVERSATION_ID_PATTERN, thread):
+            continue
+        at = _at(record, fields)
+        # Native nanoseconds distinguish identical-count requests in one microsecond.
+        ns = _count(record.get("timeUnixNano"), maximum=2**64 - 1)
+        observed_ns = _count(record.get("observedTimeUnixNano"), maximum=2**64 - 1)
+        stamp = str(ns or observed_ns or (at.isoformat() if at else ""))
+        base = dict(thread=thread, at=at, stamp=stamp)
+        outer_name = record.get("eventName")
+        name = fields.get("event.name", outer_name)
+        # Codex 0.177.4 puts its Rust tracing callsite in eventName and the semantic name in event.name.
+        if outer_name not in (None, "", name) and not (
+            isinstance(outer_name, str) and re.fullmatch(r"event [\w./-]+\.rs:[0-9]+", outer_name)
+        ):
+            continue
+        if name == "codex.conversation_starts":
+            effort = fields.get("reasoning_effort")
+            yield CodexObservation(**base, source="start", effort=effort if effort in get_args(CodexEffort) else None)
+        elif at is not None and name == "codex.sse_event" and fields.get("event.kind") == "response.completed":
+            values = {field: _count(fields[key]) for key, field in _CODEX_COUNTS.items() if key in fields}
+            if "input_tokens" not in values or "output_tokens" not in values or None in values.values():
+                continue
+            try:
+                usage = CodexUsage(**values)
+                usage.tokens()
+            except ValueError:
+                continue
+            effort = fields.get("model_reasoning_effort")
+            tier = fields.get("service_tier")
+            speed = "normal" if tier in (None, "default", "standard") else "fast" if tier == "priority" else None
+            yield CodexObservation(**base, source="completion", usage=usage, model=model_identifier(fields.get("model")),
+                                   effort=effort if effort in get_args(CodexEffort) else None, speed=speed)
+        elif at is not None and name == "codex.turn_cost":
+            cost = _money(fields.get("usage.estimated_usd"))
+            turn = _label(fields.get("turn.id"))
+            if cost is not None and turn:
+                micros = int((Decimal(cost) * 1_000_000).to_integral_value(rounding=ROUND_HALF_UP))
+                speed = fields.get("speed")
+                yield CodexObservation(**base, source="vendor", turn_id=turn, micro_usd=micros,
+                                       speed=speed if speed in ("normal", "fast") else None)

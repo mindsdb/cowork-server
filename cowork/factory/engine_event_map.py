@@ -34,6 +34,7 @@ class EngineData(BaseModel):
     wrap_up_attempt: str | None = Field(default=None, alias="factory_wrap_up_attempt")
     initial_mode: PermissionMode | None = Field(default=None, alias="factory_initial_mode")
     initial_model: str | None = Field(default=None, alias="factory_initial_model")
+    tray_reply: str | None = Field(default=None, alias="factory_tray_reply")
     terminal_status: SessionStatus | None = Field(default=None, alias="factory_terminal_status")
 
 
@@ -202,7 +203,8 @@ def project_engine_event(
         # A question's record carries the question's own status, such as its
         # timer's "expired", never the turn's.
         return
-    data = EngineData.model_validate({k: v for k, v in raw.data.items() if k in {"status", "factory_terminal_status"}})
+    terminal_fields = {"status", "factory_terminal_status", "factory_tray_reply"}
+    data = EngineData.model_validate({k: v for k, v in raw.data.items() if k in terminal_fields})
     if raw.turn_id and raw.turn_id != cursor.turn_id:
         return
     if not cursor.turn_open:
@@ -221,4 +223,6 @@ def project_engine_event(
     if reason:
         cursor.turn_open = False
         cursor.cancel_requested = False
-        yield events.TurnEnded(**envelope, at=raw.timestamp, data=events.TurnEndedData(turn_index=cursor.turn_index, reason=reason))
+        yield events.TurnEnded(**envelope, at=raw.timestamp, data=events.TurnEndedData(
+            turn_index=cursor.turn_index, reason=reason, reply=data.tray_reply,
+        ))
