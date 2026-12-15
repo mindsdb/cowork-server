@@ -2107,15 +2107,22 @@ def test_codex_downgrade_preserves_unsettled_measurements(factory_home, factory_
         engine.dispose()
 
 
-@pytest.mark.parametrize("revision", ["79ea341bc602", "4ccb5fc1da80", "1eba17b9e5f5"],
-                         ids=["plan-estimates", "tray-recipients", "codex-accounting"])
-def test_start_joins_plan_estimates_and_accounting_from_published_revisions(factory_home, revision):
+@pytest.mark.parametrize("revisions", [
+    pytest.param(("79ea341bc602",), id="plan-estimates"),
+    pytest.param(("4ccb5fc1da80",), id="tray-recipients"),
+    pytest.param(("1eba17b9e5f5",), id="codex-accounting"),
+    pytest.param(("6a83ec5d4192",), id="codex-reconciliation"),
+    pytest.param(("d6b9ae850cab",), id="hosted-skills"),
+    pytest.param(("6a83ec5d4192", "d6b9ae850cab"), id="both-heads"),
+])
+def test_start_joins_plan_estimates_and_accounting_from_published_revisions(factory_home, revisions):
     join = lineage.factory_script().get_revision("8e2d9c5a714b")
     assert set(join.down_revision) == {"79ea341bc602", "1eba17b9e5f5"}
-    _upgrade_store(store=factory_home, revisions=(revision,))
-    assert _stored_factory_heads(store=factory_home) == (revision,)
+    assert set(_parents(script=lineage.factory_script(), revision="5aa32511ba41")) == {"6a83ec5d4192", "d6b9ae850cab"}
+    _upgrade_store(store=factory_home, revisions=revisions)
+    assert _stored_factory_heads(store=factory_home) == tuple(sorted(revisions))
 
-    if revision == "79ea341bc602":
+    if "79ea341bc602" in revisions:
         seed = """INSERT INTO factory_plan_estimates(session_id, value) VALUES ('build', '{"high_hours":4}')"""
         read = """SELECT json_extract(value, '$.high_hours') FROM factory_plan_estimates WHERE session_id='build'"""
         expected = 4
@@ -2137,3 +2144,5 @@ def test_start_joins_plan_estimates_and_accounting_from_published_revisions(fact
     tables = {name for (name,) in factory_home.rows(sql="SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"factory_plan_estimates", "factory_hook_timings"} | CODEX_MEASUREMENT_TABLES <= tables
     assert "recipient_kind" in {row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_tray_sends)")}
+    assert "codex_usage_only" in {row[1] for row in factory_home.rows(sql="PRAGMA table_info(factory_conversation_records)")}
+    assert "project_skills_off" in {row[1] for row in factory_home.rows(sql="PRAGMA table_info(factory_hosted_tabs)")}
