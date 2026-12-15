@@ -31,8 +31,8 @@ def normalize_source_title(*, title: str) -> str:
     return normalized
 
 
-def _inline_text(value: str) -> str:
-    """Keep punctuation literal in generated Markdown headings and link labels."""
+def inline_text(value: str) -> str:
+    """Keep punctuation literal in generated Markdown headings, link labels and log lines."""
     return re.sub(r"([\\`*_\[\]<>~|&$#!])", r"\\\1", value)
 
 
@@ -45,9 +45,9 @@ def build_source_markdown(*, title: str, source: SourceText | SourceThread | Sou
             raise SourceBodyTooLarge(size)
         return text
 
-    heading = f"# {_inline_text(title)}\n\n"
+    heading = f"# {inline_text(title)}\n\n"
     if isinstance(source, SourceProjectFile):
-        label = _inline_text(source.name)
+        label = inline_text(source.name)
         parts = (heading, f"[{label}](project-file:{quote(source.name, safe='')})\n")
     else:
         parts = chain((heading,), iter_quoted_source_text(text=source.text, require_content=True), ("\n",))

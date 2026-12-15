@@ -63,10 +63,10 @@ TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
     "work_item_get": {"work_item_id"},
-    "step_done": {
-        "agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness", "recommended_model",
-        "recommended_effort", "recommended_ultracode",
-    },
+    # The four recommended_ fields are the picks an agent suggests for the next agent; the mode is not an agent's
+    # to suggest, so no field names it.
+    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
+                  "recommended_model", "recommended_effort", "recommended_ultracode"},
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
@@ -83,6 +83,7 @@ TOOL_FIELDS = {
     "mail_done": {"id"},
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
+    # ``suggested`` names the option the agent would pick, which the card marks and Auto answers with.
     "ask_user": {"question", "options", "files", "suggested"},
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
     "memory_read": {"scope", "slot", "repo"},
@@ -1711,14 +1712,15 @@ def _withdraw(db_uri: str, ask_id: str) -> None:
     ({"recommended_harness": "claude_code", "recommended_effort": "ultra"}, False),
     ({"recommended_harness": "codex_tab", "recommended_ultracode": True}, False),
     ({"recommended_harness": "codex_engine", "recommended_effort": "minimal"}, False),
-    ({"recommended_harness": "anton", "recommended_effort": "low"}, False),
+    ({"recommended_harness": "anton", "recommended_effort": "low"}, True),
+    ({"recommended_harness": "anton", "recommended_effort": "High"}, False),
     ({"recommended_harness": "anton", "recommended_ultracode": True}, False),
     ({"recommended_effort": "High"}, False),
     ({"recommended_ultracode": "yes"}, False),
 ], ids=[
     "nothing", "claude_default_max_ultracode", "claude_low_ultracode", "codex_tab_ultra", "codex_engine_xhigh",
     "anton_no_effort", "claude_default_ultra", "claude_ultra", "codex_ultracode", "codex_minimal", "anton_effort",
-    "anton_ultracode", "uppercase_effort", "ultracode_text",
+    "anton_uppercase_effort", "anton_ultracode", "uppercase_effort", "ultracode_text",
 ])
 async def test_session_propose_checks_each_recommendation_against_its_harness(
     caller, factory_work_item_project, arguments, allowed,

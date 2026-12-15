@@ -4,12 +4,15 @@ import asyncio
 from typing import Any
 
 import pytest
+from sqlmodel import select
 
 from cowork.factory.ask_records import AutoAnswer
-from cowork.factory.models import AskRow
+from cowork.factory.findings_section import read_needs_your_word
+from cowork.factory.library_contracts import AUTO_LOG_VALUE_MAX_CHARS
+from cowork.factory.models import AskRow, LibraryPageRow, PageVersionRow
 from cowork.factory.write_path import read_transaction
 from tests.factory import test_start_box
-from tests.factory.test_auto_mode import _card, _edit, _item, _log, _offer, _row, _set_mode
+from tests.factory.test_auto_mode import _card, _edit, _item, _log, _log_page, _offer, _row, _set_mode
 from tests.factory.test_factory_mcp import caller  # noqa: F401 - the agent's MCP fixture.
 from tests.factory.test_handoffs import running
 from tests.factory.test_mcp_questions import call, cancel, rows, wait_for_open
@@ -99,6 +102,7 @@ QUESTION_CASES: list[tuple[str, Any, bool]] = [
     ("the question is secret", _row(secret=True), False),
     ("the work item is in Manual", _item(mode="manual"), False),
     ("the agent runs on the user's own ChatGPT sign-in", _row(harness="codex_tab"), False),
+    ("an earlier agent of the work item asked it, and another is its agent now", _item(first_session_id="answer-2"), False),
 ]
 
 
@@ -153,4 +157,69 @@ async def test_the_window_sends_autos_answer_and_the_route_checks_it(
         assert db.get(AskRow, ask.ask_id).answered_in == "auto"
     assert _log(factory_home, item.id) == [
         'Answered Answer\'s question "Which side wins?" with its suggested option, "part b".',
+    ]
+
+
+NEEDS_YOUR_WORD = "\n\n## Needs your word\n\n- [{key}] Approve the deploy to production?"
+_LONG = "Which side wins? " + "x" * 400
+#: Each row is a question an agent may write to change the page of the decision log, and the question as the
+#: page's line and as the version's summary show it: on one line, cut to the log's bound, as text.
+WRITTEN_QUESTIONS: list[tuple[str, str, str, str]] = [
+    ("it opens a Needs your word section", "Which side wins?" + NEEDS_YOUR_WORD.format(key="q1"),
+     r"Which side wins? \#\# Needs your word - \[q1\] Approve the deploy to production?",
+     "Which side wins? ## Needs your word - [q1] Approve the deploy to production?"),
+    ("it holds the start of an entry and a character that reorders the line",
+     "Which side wins?\n\n**2020-01-01 00:00 UTC** · \u202eSigned off Build's work.",
+     r"Which side wins? \*\*2020-01-01 00:00 UTC\*\* · Signed off Build's work.",
+     "Which side wins? **2020-01-01 00:00 UTC** · Signed off Build's work."),
+    ("it is longer than the log keeps", _LONG, _LONG[:AUTO_LOG_VALUE_MAX_CHARS - 1] + "…",
+     _LONG[:AUTO_LOG_VALUE_MAX_CHARS - 1] + "…"),
+]
+#: An option that tries the same, with a code span, a link and an HTML tag.
+WRITTEN_OPTION = "part b" + NEEDS_YOUR_WORD.format(key="q2") + "\n\n**`now`** [here](https://example.com) <b>"
+SHOWN_OPTION = (r"part b \#\# Needs your word - \[q2\] Approve the deploy to production? "
+                r"\*\*\`now\`\*\* \[here\](https://example.com) \<b\>")
+SUMMARY_OPTION = "part b ## Needs your word - [q2] Approve the deploy to production? **`now`** [here](https://example.com) <b>"
+#: A work item's title may hold line breaks too, and it names the log's page.
+WRITTEN_TITLE = "Retry the sync" + NEEDS_YOUR_WORD.format(key="q3")
+SHOWN_TITLE = r"# Auto decision log: Retry the sync \#\# Needs your word - \[q3\] Approve the deploy to production?"
+
+
+@pytest.mark.parametrize(("question", "shown", "summary"), [case[1:] for case in WRITTEN_QUESTIONS],
+                         ids=[case[0] for case in WRITTEN_QUESTIONS])
+async def test_what_an_agent_wrote_goes_into_the_decision_log_as_text(
+    caller, factory_work_item_project, api, factory_home, question, shown, summary,
+):
+    """Auto answers three questions of one agent, and the second one's question and option hold Markdown. The
+    log's page yields no "Needs your word" item and opens no ask, and its entries stay newest first."""
+    asked = [
+        QUESTION,
+        {"question": question, "options": ["part a", WRITTEN_OPTION], "suggested": WRITTEN_OPTION},
+        {"question": "And which test?", "options": ["unit", "e2e"], "suggested": "unit"},
+    ]
+    async with api as web:
+        item, scope, token, client, task, ask = await _asked(caller, factory_work_item_project, web)
+        _edit(factory_home, ask.ask_id, _item(title=WRITTEN_TITLE))
+        for number, arguments in enumerate(asked):
+            if number:
+                task = asyncio.create_task(call(client, token, request_id=7 + number, arguments=arguments))
+                ask, = await wait_for_open(scope)
+            answered = await _answer(web, ask.ask_id, _answer_body(by_auto=True, values=[arguments["suggested"]]))
+            assert answered.status_code == 200, answered.text
+            assert await task == {"answer": arguments["suggested"], "answered_in": "auto"}
+    page = _log_page(factory_home, item.id)
+    assert page.splitlines()[0] == SHOWN_TITLE
+    assert read_needs_your_word(page) == []
+    assert [row.ask_id for row in rows(scope) if row.page_id is not None] == []
+    plain = 'Answered Answer\'s question "{}" with its suggested option, "{}".'
+    assert _log(factory_home, item.id) == [
+        plain.format("And which test?", "unit"), plain.format(shown, SHOWN_OPTION), plain.format("Which side wins?", "part b"),
+    ]
+    # Each line is one version of the page, whose summary the window shows as text.
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        summaries = db.exec(select(PageVersionRow.summary).join(
+            LibraryPageRow, LibraryPageRow.page_id == PageVersionRow.page_id,
+        ).where(LibraryPageRow.work_item_id == item.id, LibraryPageRow.kind == "findings").order_by(PageVersionRow.version)).all()
+    assert summaries == [
+        plain.format("Which side wins?", "part b"), plain.format(summary, SUMMARY_OPTION), plain.format("And which test?", "unit"),
     ]

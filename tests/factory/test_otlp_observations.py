@@ -5,7 +5,7 @@ import pytest
 
 from cowork.factory.otlp_observations import (
     Observation,
-    codex_conversation_start,
+    decode_codex_logs,
     decode_logs,
 )
 
@@ -109,9 +109,9 @@ def test_codex_conversation_start_reads_the_first_valid_start_in_any_group():
         _group(_record("codex.api_request", **{"conversation.id": conversation}),
                _record("codex.conversation_starts", **{"conversation.id": conversation})),
     ]}
-    assert codex_conversation_start(payload=starts) == conversation
-    assert codex_conversation_start(payload={"resourceLogs": starts["resourceLogs"][:1]}) is None
-    assert codex_conversation_start(payload={"resourceLogs": "not-a-list"}) is None
+    assert [row.thread for row in decode_codex_logs(starts)] == [conversation]
+    assert list(decode_codex_logs({"resourceLogs": starts["resourceLogs"][:1]})) == []
+    assert list(decode_codex_logs({"resourceLogs": "not-a-list"})) == []
 
 
 @pytest.mark.parametrize("version", ["2.1.309", "2.1.310"])

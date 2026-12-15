@@ -80,9 +80,12 @@ dependencies = [
     # kind and gives decks a starting kit (mindsdb/anton#961, ENG-5494).
     # 2.26.12.15.1rc2 lets the artifact editor edit a page with embedded images:
     # each shows as a placeholder (mindsdb/anton#963, ENG-5493).
+    # 2.26.12.15.1rc4 is the first with `anton.core.artifacts.bundle`, which
+    # multi-file HTML artifacts list, zip, version and serve through, and
+    # TurnRequestV1.multi_file_artifacts (mindsdb/anton#964, #965, ENG-5509).
     # Desktop installs the anton this lock names, so a production release
     # names a final anton, never a release candidate.
-    "anton-agent>=2.26.12.15.1rc2,<3",
+    "anton-agent>=2.26.12.15.1rc4,<3",
     # Floor for GHSA-8bx3-mgpq-m8m9 (IDNA 2003 vs IDNA 2009 host-name encoding
     # mismatch in TLSStream/connect_tcp() lets a hijacked connection to an
     # internationalized domain present a certificate that validates against
@@ -283,6 +286,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
+pythonpath = ["tests"]
 addopts = "-p tests.factory_connection_rules_off"
 asyncio_mode = "auto"
 # A test that hangs fails on its own name after this many seconds (setup, call

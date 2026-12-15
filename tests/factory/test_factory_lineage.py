@@ -32,6 +32,7 @@ from tests.factory.conftest import FactoryHome, LineageCopy
 # These tests run the lineages from a first start.
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
+CODEX_MEASUREMENT_TABLES = {"factory_codex_observations", "factory_codex_telemetry_gaps"}
 NEW_APP_REVISION = "9e8d7c6b5a40"
 #: Two revisions that each name every head the build ships as their parent,
 #: as two pull requests off one base write them. Each creates its own table.
@@ -793,10 +794,13 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - CODEX_MEASUREMENT_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_work_item_comments"} | {"factory_work_item_counters"})
-            assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
+                               "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
+            assert send_columns(connection) == head_send_columns - {
+                "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
+                "writer_context", "engine_instruction_id", "transfer_attempt_id",
+            }
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1160,6 +1164,7 @@ def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(fact
 
 def test_factory_tables_stay_out_of_the_apps_metadata():
     assert set(FACTORY_METADATA.tables) == {
+        *CODEX_MEASUREMENT_TABLES,
         "factory_prompt_submissions", "factory_rule_turns", "factory_change_turns", "factory_dropped_rules",
         "factory_memory_slot_versions", "factory_memory_rule_quotes", "factory_memory_folders", "factory_memory_sources",
         "factory_kind_of_work_picks", "factory_kind_of_work_seeds", "factory_user_default_picks",
@@ -1187,6 +1192,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_pending_requests", "factory_mindshub_reads", "factory_claude_usage_periods",
         "factory_unclaimed_work", "factory_measurement_gaps",
         "factory_measurement_ask_windows", "factory_model_first_use", "factory_measurement_tool_observations",
+        "factory_hook_timings",
     }
     assert FactoryModel.metadata is FACTORY_METADATA
     assert FACTORY_METADATA is not SQLModel.metadata
@@ -1679,10 +1685,11 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             command.downgrade(config, "3f6c2a9d8e14@-1")
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
-            assert set(inspect(connection).get_table_names()) == head_tables - {
+            assert set(inspect(connection).get_table_names()) == head_tables - CODEX_MEASUREMENT_TABLES - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                 "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_work_item_comments",
+                "factory_hook_timings",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1733,9 +1740,9 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - CODEX_MEASUREMENT_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_work_item_comments"} - tray_tables
+                               "factory_work_item_comments", "factory_hook_timings"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -1792,6 +1799,10 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
         assert sorted(factory_home.rows(sql="SELECT send_id, note_count FROM library_tray_sends")) == [
             ("snd_held", 0), ("snd_one", 1), ("snd_two", 2),
         ]
+        assert factory_home.rows(sql=(
+            "SELECT DISTINCT session_id, recipient_kind, recipient_reason, intent, summary, writer_context, "
+            "engine_instruction_id, transfer_attempt_id FROM library_tray_sends"
+        )) == [("writer", "writer", "wrote_page", "discuss", None, None, None, None)]
 
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
@@ -1799,16 +1810,17 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             tables = set(inspect(connection).get_table_names())
             command.downgrade(config, "e3005ebe55c5")
             assert lineage.factory_heads(connection=connection) == ("e3005ebe55c5",)
-            assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
-                "library_tray_sends",
-            )}
+            assert {"note_count", "recipient_kind", "recipient_reason", "intent", "summary", "writer_context",
+                    "engine_instruction_id", "transfer_attempt_id"}.isdisjoint(
+                column["name"] for column in inspect(connection).get_columns("library_tray_sends")
+            )
             # The worktree folders', Project extra folders', send records', work item UUID, standards', repository
             # facts' and change turns' revisions sit above the tray's, so the same downgrade drops the tables of all
             # but the UUID revision and brings back the work item counters.
-            assert set(inspect(connection).get_table_names()) == tables - {
+            assert set(inspect(connection).get_table_names()) == tables - CODEX_MEASUREMENT_TABLES - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                "factory_work_item_comments",
+                "factory_work_item_comments", "factory_hook_timings",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
@@ -1999,6 +2011,45 @@ def test_resume_preview_store_keeps_notes_and_gains_integrated_schema(factory_ho
             assert "feature" in db.exec_driver_sql(
                 "SELECT kinds FROM factory_kind_of_work_seeds WHERE owner_user_id='resume-owner'"
             ).scalar_one()
+            assert not db.exec_driver_sql("PRAGMA foreign_key_check").all()
+    finally:
+        engine.dispose()
+
+
+def test_migration_backfills_a_mixed_legacy_conversation(factory_home, factory_work_item_project):
+    from cowork.factory.measurement_contracts import Tokens
+    from cowork.factory.measurement_writer import flush_due_requests
+    from cowork.factory.price_catalog import SNAPSHOT_DATE, load_snapshot
+    from cowork.factory.price_store import import_prices
+    from cowork.factory.write_path import write_transaction
+    from tests.factory.test_measurement_usage import _at, _end, _item, _launch, _submit
+
+    store = factory_home
+    lineage.run_factory_migrations(db_uri=store.db_uri)
+    with write_transaction(db_uri=store.db_uri) as db:
+        import_prices(session=db, entries=load_snapshot(), effective_from=SNAPSHOT_DATE)
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id="legacy", agent="build", harness="codex_engine", first=True)
+    for model in ("gpt-6.1-sol", "missing-price"):
+        _submit(store=store, turn=turn, request_id=model, seconds=0, model=model,
+                tokens=Tokens(input_uncached=100, output=10), route="mindshub")
+    _end(store=store, turn=turn)
+    flush_due_requests(db_uri=store.db_uri, now=_at(60))
+
+    engine = migration_engine(db_uri=store.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            revision = lineage.factory_script().get_revision("14dc156a87b0")
+            command.downgrade(config, revision.down_revision[0])
+            # A real legacy store has the published request rows but no priced subtotal.
+            before = db.exec_driver_sql("SELECT request_id, usd_list FROM factory_request_records ORDER BY request_id").all()
+            assert before == [("gpt-6.1-sol", 300), ("missing-price", None)]
+            command.upgrade(config, "heads")
+            assert db.exec_driver_sql("SELECT usd_priced, unpriced_requests, unattributed_requests, has_codex_measurements "
+                                      "FROM factory_conversation_records WHERE session_id='legacy'").one() == (300, 1, 0, 0)
+            assert db.exec_driver_sql("SELECT request_id, usd_list FROM factory_request_records ORDER BY request_id").all() == before
             assert not db.exec_driver_sql("PRAGMA foreign_key_check").all()
     finally:
         engine.dispose()

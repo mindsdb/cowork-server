@@ -14,6 +14,7 @@ from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH, LaunchMode
 from cowork.factory.event_stream import events_after
 from cowork.factory.events import HarnessPick
 from cowork.factory.handoffs import HandoffError
+from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH
 from cowork.factory.models import AskRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
@@ -45,6 +46,7 @@ CLAUDE_OWN = _pick(ultracode=True)
 #: The same prefill on Claude · MindsHub, in Auto.
 CLAUDE_MINDSHUB = _pick(launch_mode="mindshub", ultracode=True, mode="auto")
 CODEX_TAB = _pick("codex_tab", launch_mode=None, model=None, effort="medium")
+ANTON = _pick("anton", launch_mode=None, model=None, effort=None)
 
 
 class PickCase(NamedTuple):
@@ -66,6 +68,8 @@ PICK_CASES = [
              _pick(ultracode=True)),
     PickCase("another harness takes its own model and effort and drops Ultracode", CLAUDE_OWN,
              SuggestedPicks(harness="codex_tab"), False, _pick("codex_tab", launch_mode=None, model=None, effort=None)),
+    PickCase("Anton takes the effort it names, from its model's levels", ANTON, SuggestedPicks(effort="ultra"), True,
+             ANTON.model_copy(update={"effort": "ultra"})),
     PickCase("another harness keeps the effort it names", CLAUDE_MINDSHUB,
              SuggestedPicks(harness="codex_engine", effort="ultra"), True,
              _pick("codex_engine", launch_mode=None, model=None, effort="ultra", mode="auto")),
@@ -95,7 +99,7 @@ def test_a_suggestion_lays_each_named_pick_over_the_prefill(case: PickCase):
 
 REFUSED_CASES = [
     ("Claude Code offers no ultra effort", CLAUDE_OWN, SuggestedPicks(effort="ultra")),
-    ("Anton offers no effort", _pick("anton", launch_mode=None, model=None, effort=None), SuggestedPicks(effort="low")),
+    ("Anton takes no Ultracode", ANTON, SuggestedPicks(ultracode=True)),
     ("a Codex tab takes no Ultracode", CODEX_TAB, SuggestedPicks(ultracode=True)),
     ("Codex · MindsHub takes no Ultracode", _pick("codex_engine", launch_mode=None, model=None),
      SuggestedPicks(ultracode=True)),
@@ -139,6 +143,13 @@ async def put_work_settings(client, **settings) -> None:
     assert saved.status_code == 200, saved.text
 
 
+async def _general_on_claude_code(client) -> None:
+    """Remove the General kind's row, which starts its agents on Anton, so Answer's ask opens on Claude Code's own
+    defaults, as tests/factory/test_handoffs.py does."""
+    removed = await client.delete(f"{FACTORY_KIND_OF_WORK_PATH}/general", headers=START)
+    assert removed.status_code == 204, removed.text
+
+
 async def _signed_off(client, home, body, *, pick=PICK, **suggestion):
     """A new General work item whose Start work, on ``pick``, signed off with ``suggestion`` and the user signed
     off: the sign-off's card and the next-agent ask for Answer that the user's Sign off opened."""
@@ -163,6 +174,7 @@ async def test_a_sign_offs_suggestion_opens_the_next_agents_ask_and_the_setting_
     api, body, factory_home, work_settings_store,
 ):
     async with api as client:
+        await _general_on_claude_code(client)
         sign_off, kept = await _signed_off(client, factory_home, body, **SUGGESTION)
         await put_work_settings(client, suggest_picks=False)
         dropped_sign_off, dropped = await _signed_off(client, factory_home, body, **SUGGESTION)
@@ -190,6 +202,7 @@ async def test_a_sign_offs_suggestion_opens_the_next_agents_ask_and_the_setting_
 async def test_a_suggested_claude_code_keeps_the_claude_path_of_the_persons_own_picks(api, body, factory_home):
     """The agent that suggests runs on the other path each time, and the card opens on the person's own."""
     async with api as client:
+        await _general_on_claude_code(client)
         _, after_mindshub = await _signed_off(client, factory_home, body, pick=MINDSHUB, recommended_harness="claude_code")
         await _own_picks(client, OWN_MINDSHUB)
         _, after_sign_in = await _signed_off(client, factory_home, body, pick=PICK, recommended_harness="claude_code")
@@ -203,6 +216,7 @@ async def test_a_sign_offs_suggestion_no_start_takes_is_refused_to_the_agent(api
     """A sign-off's suggestion lands on the next agent's prefill only at the user's Sign off, so picks no start
     takes are refused to the agent that sends them, as a hand-off's are, and open no sign-off the user can't give."""
     async with api as client:
+        await _general_on_claude_code(client)
         item_id, first = await _start_item(client, {**body, "pick": PICK}, "general")
         with pytest.raises((HandoffError, ValidationError)) as refused:
             _sign_off_ask(factory_home, item_id, first, **suggestion)
@@ -289,6 +303,7 @@ async def test_the_launch_records_the_recommendation_and_what_the_user_took(
     api, body, factory_home, work_settings_store, suggest, change, took,
 ):
     async with api as client:
+        await _general_on_claude_code(client)
         if not suggest:
             await put_work_settings(client, suggest_picks=False)
         _, card = await _signed_off(client, factory_home, body, **SUGGESTION)

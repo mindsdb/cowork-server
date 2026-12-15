@@ -23,15 +23,15 @@ CODEX_HARNESSES: frozenset[Harness] = frozenset({"codex_engine", "codex_tab"})
 #: the levels its model advertises in MindsHub's model listing, such as
 #: ``none`` on some GPT models, so any effort of the ``ReasoningEffort`` shape
 #: fits it here, and the engine task's creation checks the level against that
-#: listing (``cowork.coding.reasoning.resolve_reasoning_effort``). Anton has
-#: no effort set in this build, so it takes none. Mirrored in cowork's
+#: listing (``cowork.coding.reasoning.resolve_reasoning_effort``). Anton also uses the chosen model's
+#: effort levels. Mirrored in cowork's
 #: harnessOffers (src/shared/factory-contract.ts), which parseAskProposal
 #: uses to refuse the same pairs.
 _HARNESS_EFFORTS: dict[Harness, frozenset[str] | None] = {
     "claude_code": frozenset(get_args(ClaudeStartEffort)),
     "codex_tab": frozenset(get_args(CodexEffort)),
     "codex_engine": None,
-    "anton": frozenset(),
+    "anton": None,
 }
 _REASONING_EFFORT: TypeAdapter[str] = TypeAdapter(ReasoningEffort)
 
@@ -383,6 +383,16 @@ class AskOpenedData(AskOpening):
 TerminalReason = Literal["still_asks"]
 
 
+class PlanRestart(BaseModel):
+    """The effort and Ultracode an approved plan's build runs at, where they differ from what the agent's
+    process runs at (``cowork.factory.plan_picks``)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    effort: ClaudeStartEffort
+    ultracode: bool
+
+
 class HookMatch(BaseModel):
     """The private mark that binds a hook-owned ask to its Claude Code dialog,
     stored as JSON in ``AskRow.hook_match``. Digests stand in for Claude Code's
@@ -409,6 +419,13 @@ class HookMatch(BaseModel):
     #: The plan's approval changed its Effort or Ultracode row, so the hook answered a deny that holds the agent
     #: in plan mode until the window starts its process again (``cowork.factory.plan_picks``).
     held: bool = False
+    #: While ``held``: the note the user wrote on that approval, which the start again carries to the agent
+    #: (``contract.HeldPlanGo.note``). A discarded hold clears it with ``held``.
+    held_note: str | None = None
+    #: While ``held``: the rows that approval asked for. They become the agent's picks in the write that
+    #: finishes the ask as answered, so a hold that is discarded first changes no pick. A discarded hold
+    #: clears them with ``held``.
+    held_restart: PlanRestart | None = None
     reported_tool_id: str | None = None
     #: A subagent's or an in-process teammate's hook reported the dialog,
     #: not the writer's own turn.
@@ -462,16 +479,6 @@ class Ask(AskOpening):
         ):
             raise ValueError("only a Library open item keeps its answer text")
         return self
-
-
-class PlanRestart(BaseModel):
-    """The effort and Ultracode an approved plan's build runs at, where they differ from what the agent's
-    process runs at (``cowork.factory.plan_picks``)."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    effort: ClaudeStartEffort
-    ultracode: bool
 
 
 class PlanPicks(BaseModel):

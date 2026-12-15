@@ -37,6 +37,7 @@ from cowork.factory.events import (
     PrefillSource,
     SessionLaunching,
     SessionLaunchingData,
+    SuggestedModelEffort,
 )
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import FindingCounts, InterventionKind, PullRequestId, RequestInput
@@ -176,6 +177,10 @@ class ConversationRecord(BaseModel):
     ended_at: AwareDatetime | None
     turns: int
     usd_list: int | None
+    usd_priced: int
+    unpriced_requests: int
+    #: Requests without an identified user turn. Any nonzero count means turn coverage is incomplete.
+    unattributed_requests: int
     input_tokens: int
 
 
@@ -215,7 +220,7 @@ def launch_pick(
     approved: HarnessPick | None = None,
     prefill: HarnessPick | None = None,
     prefill_source: PrefillSource = "harness_default",
-    recommended: ModelEffort | None = None,
+    recommended: SuggestedModelEffort | None = None,
     recommended_ultracode: bool | None = None,
     recommended_harness: Harness | None = None,
     agent_suggested: bool = False,
@@ -803,6 +808,10 @@ def _current_conversation(
         session.add(current)
         session.flush()
     elif current.turns == 0 and harness_session_id is not None and current.harness_session_id != harness_session_id:
+        if current.has_codex_measurements and current.harness_session_id is not None:
+            # A startup request may cost money without opening a user turn. Keep its original conversation.
+            return _open_conversation(session=session, record=record, opened_by="startup", at=at,
+                                      harness_session_id=harness_session_id)
         current.harness_session_id = harness_session_id
         current.record_version += 1
         session.add(current)
@@ -812,18 +821,45 @@ def _current_conversation(
 def _open_conversation(
     *, session: Session, record: FactorySessionRecordRow, opened_by: ConversationOpener, at: datetime,
     harness_session_id: str | None,
-) -> None:
+) -> FactoryConversationRecordRow:
     previous = _latest_conversation(session=session, session_id=record.session_id)
     if previous is not None and previous.ended_at is None:
         previous.ended_at = at
         previous.record_version += 1
         session.add(previous)
     index = 1 if previous is None else previous.index + 1
-    session.add(_conversation(
+    conversation = _conversation(
         session_id=record.session_id, index=index, opened_by=opened_by,
         previous_index=None if previous is None else previous.index, at=at, harness_session_id=harness_session_id,
-    ))
+    )
+    session.add(conversation)
     session.flush()
+    return conversation
+
+
+def codex_measurement_conversation(*, session: Session, session_id: str, harness_session_id: str, at: datetime) -> int:
+    """Reserve a conversation when an authenticated launch first supplies pending usage.
+
+    An older launch can still have pending requests when the process starts a new conversation.
+    The reservation keeps those totals attached to the conversation that produced them.
+    """
+    record = session.get(FactorySessionRecordRow, session_id)
+    if record is None or record.agent != "codex_tab":
+        raise ValueError("Codex usage must belong to a recorded tab")
+    table = FactoryConversationRecordRow
+    known = session.exec(select(table).where(
+        table.session_id == session_id, table.harness_session_id == harness_session_id,
+        table.started_at <= at,
+    ).order_by(col(table.index).desc()).limit(1)).first()
+    if known is None:
+        known = _current_conversation(session=session, record=record, at=at, harness_session_id=harness_session_id)
+        if known.harness_session_id != harness_session_id:
+            known = _open_conversation(session=session, record=record, opened_by="startup", at=at,
+                                       harness_session_id=harness_session_id)
+    if not known.has_codex_measurements:
+        known.has_codex_measurements = True
+        session.add(known)
+    return known.index
 
 
 def _conversation(

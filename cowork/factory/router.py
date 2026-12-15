@@ -25,6 +25,8 @@ from cowork.factory.agents_preferences import router as agents_preferences_route
 from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
+from cowork.factory.coverage_routes import router as coverage_router
+from cowork.factory.usage_summary_routes import router as usage_summary_router
 from cowork.factory.contract import (
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
     FACTORY_SIGNED_IN_HEADER,
@@ -97,6 +99,7 @@ from cowork.factory.work_items import (
     PrFixNeedsStart, RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item,
 )
 from cowork.factory.work_settings_routes import router as work_settings_router
+from cowork.factory.worktree_file_routes import router as worktree_file_router
 from cowork.factory.worktree_folder_routes import router as worktree_folder_router
 from cowork.factory.worktree_routes import router as worktree_router
 from cowork.services.projects import ProjectNotFoundError
@@ -130,9 +133,12 @@ router.include_router(session_end_router)
 router.include_router(session_resume_router)
 router.include_router(agent_view_router)
 router.include_router(records_delete_router)
+router.include_router(worktree_file_router)
 router.include_router(work_item_event_router)
 router.include_router(next_agent_router)
 router.include_router(repository_memory_router)
+router.include_router(coverage_router)
+router.include_router(usage_summary_router)
 
 def _db_uri() -> str:
     return get_app_settings().database.uri

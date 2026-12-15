@@ -159,17 +159,19 @@ def test_get_lists_shipped_rows_then_only_this_owners_project_overrides(picks, f
     assert scoped[:-1] == rows
     assert (scoped[-1]["owner_user_id"], scoped[-1]["project_id"]) == ("alex", factory_work_item_project)
     assert picks.get(FACTORY_KIND_OF_WORK_PATH, headers=headers).json() == rows
-    for kind, source, model, effort in [
-        ("small_fix", "kind_of_work_table", sonnet, "high"),
-        ("docs", "kind_of_work_table", sonnet, "low"),
-        ("general", "harness_default", None, None),
+    # Each prefill reports the mode its work item starts in: the Docs row ships in Auto.
+    for kind, source, model, effort, mode in [
+        ("small_fix", "kind_of_work_table", sonnet, "high", "manual"),
+        ("docs", "kind_of_work_table", sonnet, "low", "auto"),
+        ("general", "kind_of_work_table", sonnet, "medium", "manual"),
     ]:
         response = picks.get(FACTORY_START_PREFILL_PATH, headers=headers, params={**params, "work_kind": kind})
         assert response.status_code == 200
         assert response.json() == {
             "prefill_source": source,
-            "prefill": {"harness": "claude_code", "launch_mode": "own_login", "model": model,
-                        "effort": effort, "ultracode": False, "mode": "manual"},
+            "prefill": {"harness": "anton" if kind == "general" else "claude_code",
+                        "launch_mode": None if kind == "general" else "own_login", "model": model,
+                        "effort": effort, "ultracode": False, "mode": mode},
         }
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(0,)]
 
@@ -221,7 +223,7 @@ def test_engine_project_default_precedes_user_default_only_after_a_launchable_ki
         stored.code_permission_mode = "supervised"
 
         def resolve(kind):
-            return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind=kind,
+            return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind=kind, mode="manual",
                                          harness="codex_engine", supported_harnesses=("claude_code", "codex_engine"),
                                          user_default=fallback)
 
@@ -299,7 +301,7 @@ def test_engine_prefill_checks_the_selected_models_cached_efforts(
         session.add(row)
 
         def resolve(kind):
-            return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind=kind,
+            return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind=kind, mode="manual",
                                          harness="codex_engine", supported_harnesses=("codex_engine",))
 
         assert resolve("tests").prefill.model == "gpt-sol-6-1"
@@ -321,7 +323,7 @@ def test_a_codex_tab_kind_row_opens_the_start_only_with_a_codex_effort(picks, fa
 
         def resolve():
             return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind="tests",
-                                         harness="codex_tab")
+                                         mode="manual", harness="codex_tab")
 
         assert resolve().prefill_source == "harness_default"
         row.effort = "ultra"
@@ -439,7 +441,7 @@ def test_each_codex_path_reads_only_its_own_personal_line(
     # ``gpt`` is a MindsHub id, and the user's own Codex has no model by that name.
     engine_line = {"model": "gpt", "effort": "high", "ultracode": False}
     assert picks.put(FACTORY_DEFAULT_PICKS_PATH + "/codex", headers=WINDOW, json=engine_line).status_code == 200
-    assert _opening(picks, "general")["prefill_source"] == "harness_default"
+    assert _opening(picks, "general")["prefill_source"] == "kind_of_work_table"
     project = factory_work_item_project
     assert _opening(picks, "general", project, "codex_engine")["prefill_source"] == "user_default"
     own = _opening(picks, "general", project, "codex_tab")
@@ -458,12 +460,13 @@ def test_each_codex_path_reads_only_its_own_personal_line(
     assert _opening(picks, "general", project, "codex_tab") == {"prefill_source": "user_default", "prefill": own_pick}
     with read_transaction(db_uri=factory_home.db_uri) as db:
         def resolve(**selection):
-            return resolve_start_prefill(session=db, owner="alex", project_id=None, work_kind="general", **selection)
+            return resolve_start_prefill(session=db, owner="alex", project_id=None, work_kind="general", mode="manual",
+                                         **selection)
 
         # A hand-off that kept the user's own Codex reads that line, and the engine's line stays the engine's.
-        handoff = resolve(fallback_harness="codex_tab")
+        handoff = resolve(fallback_harness="codex_tab", supported_harnesses=("codex_tab", "codex_engine"))
         assert (handoff.prefill_source, handoff.prefill.model_dump()) == ("user_default", own_pick)
-        handoff = resolve(fallback_harness="codex_engine")
+        handoff = resolve(fallback_harness="codex_engine", supported_harnesses=("codex_tab", "codex_engine"))
         assert (handoff.prefill.harness, handoff.prefill.model) == ("codex_engine", "gpt")
         # Without a hand-off harness, the engine's line comes first, as in Settings.
         first = resolve(supported_harnesses=("codex_tab", "codex_engine"))

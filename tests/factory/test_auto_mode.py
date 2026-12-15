@@ -1,28 +1,47 @@
 """Auto answers an open ask only from its allow-list, only when the window sends the answer it offers."""
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, get_args
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from sqlmodel import select
 
 from cowork.capability_tokens import SessionScope
-from cowork.factory.ask_records import AutoAnswer
-from cowork.factory.auto_mode import auto_answer
-from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
+from cowork.coding.contracts import PermissionMode
+from cowork.coding.project_models import RepositoryResource
+from cowork.factory import snapshot
+from cowork.factory.ask_answers import PlanAnswer, QuestionAnswer
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Ask, AutoAnswer, WorkItemChange
+from cowork.factory.auto_mode import (
+    GO_MODE_CHANGED, GO_WORK_ITEM_CLOSED, NOT_STARTED_BECAUSE, NOT_STARTED_REASONS, NotStartedReason, auto_answer,
+)
+from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, SESSION_END_PATH, LaunchFailedReason
+from cowork.factory.events import END_AGENT_REASON
+from cowork.factory.findings_section import read_needs_your_word
+from cowork.factory.handoff_answers import FactoryPlanAnswer, HandoffAnswer, HandoffStart
 from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH
 from cowork.factory.launches import fail_launch
+from cowork.factory.library import append_auto_decision, publish_pending_page
+from cowork.factory.library_contracts import AUTO_LOG_INTRO
 from cowork.factory.models import AskRow, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
+from cowork.factory.permission_contracts import EnginePermission
+from cowork.factory.records import read_session_record
 from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box
-from tests.factory.test_handoff_answers import _answer, _next_gates, _start_item
-from tests.factory.test_launch_go import OWNER, check
+from tests.factory.both_ways_engine import set_project_mode
+from tests.factory.test_handoff_answers import (
+    _answer, _branch_start, _gate, _launch_writer, _next_gates, _only_card, _start_item,
+)
+from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, check
 from tests.factory.test_start_box import PICK, START
+from tests.factory.test_worktrees import git, make_repository
 
 api = test_start_box.api
 body = test_start_box.body
@@ -35,6 +54,7 @@ _ROW = {"model": None, "effort": None, "ultracode": False, "mode": "manual"}
 OWN_MINDSHUB = {**_ROW, "harness": "claude_code", "launch_mode": "mindshub"}
 OWN_SIGN_IN = {**_ROW, "harness": "claude_code", "launch_mode": "own_login"}
 OWN_CODEX_TAB = {**_ROW, "harness": "codex_tab"}
+OWN_CODEX_ENGINE = {**_ROW, "harness": "codex_engine"}
 
 
 async def _set_mode(client, item_id: str, mode: str) -> None:
@@ -111,20 +131,22 @@ def _sign_off_ask(home, item_id: str, session_id: str, **fields):
     return _card(home, receipt["gate_ask_id"])
 
 
-async def _own_picks(client, pick: dict[str, Any]) -> None:
-    """Save ``pick`` as the person's own picks for the General kind."""
-    saved = await client.put(f"{FACTORY_KIND_OF_WORK_PATH}/general", headers=START, json=pick)
+async def _own_picks(client, pick: dict[str, Any], *, kind: str = "general") -> None:
+    """Save ``pick`` as the person's own picks for ``kind``, the General kind unless named."""
+    saved = await client.put(f"{FACTORY_KIND_OF_WORK_PATH}/{kind}", headers=START, json=pick)
     assert saved.status_code == 200, saved.text
 
 
 async def _auto_next_ask(
     client, body, home, *, pick=MINDSHUB, mode_first=True, own=OWN_MINDSHUB, recommended_harness=None,
+    kind: str = "general",
 ) -> tuple[str, str]:
-    """A General work item in Auto whose Start work, on ``pick``, suggested high effort and handed off: the open
-    next-agent ask for Answer. ``own`` is the person's own picks for the kind, which that ask opens on under
-    the suggestion. With ``mode_first`` off, the user switches to Auto only once that ask is open."""
-    await _own_picks(client, own)
-    item_id, first = await _start_item(client, {**body, "pick": pick}, "general")
+    """A work item of ``kind`` in Auto whose Start work, on ``pick``, suggested high effort and handed off: the
+    open next-agent ask, for Answer on the General kind. ``own`` is the person's own picks for the kind, which
+    that ask opens on under the suggestion. With ``mode_first`` off, the user switches to Auto only once that ask
+    is open."""
+    await _own_picks(client, own, kind=kind)
+    item_id, first = await _start_item(client, {**body, "pick": pick}, kind)
     if mode_first:
         await _set_mode(client, item_id, "auto")
     sign_off = _sign_off_ask(home, item_id, first, recommended_harness=recommended_harness, recommended_effort="high")
@@ -136,21 +158,42 @@ async def _auto_next_ask(
     return item_id, successor.ask_id
 
 
-def _log(home, item_id: str) -> list[str]:
-    """The lines of the work item's Auto decision log, newest first, or none when it has no log."""
+def _log_page(home, item_id: str) -> str | None:
+    """The Markdown of the work item's Auto decision log, or None when it has no log."""
     with read_transaction(db_uri=home.db_uri) as db:
         page = db.exec(select(LibraryPageRow).where(
             LibraryPageRow.work_item_id == item_id, LibraryPageRow.kind == "findings",
         )).first()
         if page is None:
-            return []
+            return None
         head = db.exec(select(PageVersionRow).where(
             PageVersionRow.page_id == page.page_id, PageVersionRow.version == page.head_version,
         )).one()
         assert (page.writer_session_id, page.writer_flow_agent, head.actor) == (None, None, {"kind": "auto", "id": None})
-        text = db.get(PageBlobRow, head.sha256).body.decode()
-    assert "Needs your word" not in text
+        return db.get(PageBlobRow, head.sha256).body.decode()
+
+
+def _log(home, item_id: str) -> list[str]:
+    """The lines of the work item's Auto decision log, newest first, or none when it has no log. The page asks
+    the person nothing."""
+    text = _log_page(home, item_id)
+    if text is None:
+        return []
+    assert read_needs_your_word(text) == []
     return [line.split(" · ", 1)[1] for line in text.splitlines() if line.startswith("**")]
+
+
+def _log_pending(home, item_id: str) -> bool | None:
+    """Whether the work item's Auto decision log still waits for its newest line's publish, or None with no log."""
+    with read_transaction(db_uri=home.db_uri) as db:
+        page = db.exec(select(LibraryPageRow).where(
+            LibraryPageRow.work_item_id == item_id, LibraryPageRow.kind == "findings",
+        )).first()
+        return None if page is None else page.pending_version is not None
+
+
+#: The line Auto's start of ``_auto_next_ask``'s ask writes, which names Start work's suggestion.
+STARTED_ANSWER = "Started Answer on Claude · MindsHub, high effort, as Start work suggested."
 
 
 async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, body, factory_home):
@@ -187,6 +230,7 @@ NEXT_ASK_CASES: list[tuple[str, Any, bool]] = [
     ("the work item is done", _item(state="done"), False),
     ("the next agent runs on the user's own Claude sign-in", _proposal(launch_mode="own_login"), False),
     ("the next agent runs in a Codex tab", _proposal(harness="codex_tab", launch_mode=None, model=None, effort="high"), False),
+    ("the next agent runs on Anton", _proposal(harness="anton", launch_mode=None, model=None, effort=None), False),
     ("the person's own picks for the agent run on their Claude sign-in", _own(launch_mode="own_login"), False),
     ("the person's own picks for the agent run in a Codex tab", _own(harness="codex_tab", launch_mode=None), False),
     ("the start failed and its ask opened again", _row(launch_failure_reason="spawn_failed"), False),
@@ -232,21 +276,189 @@ async def test_no_suggestion_moves_an_auto_start_onto_mindshub(api, body, factor
         assert _log(factory_home, item_id) == []
 
 
-async def test_a_start_that_failed_waits_on_the_person(api, body, factory_home):
+@pytest.mark.parametrize("by_auto", [True, False], ids=["Auto's start", "a click's start"])
+async def test_a_start_that_failed_waits_on_the_person(api, body, factory_home, by_auto):
+    """The go's launch fails, and its ask opens again for the person's own Start. Auto's log said it started the
+    agent, so the write that records the failure adds that the start did not happen. A click's start wrote no
+    line, and its failure writes none."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        marked = {"by_auto": True} if by_auto else {}
+        assert (await _answer(client, card, "start", pick=_opened_on(card), **marked)).status_code == 200
+        session_id = str(uuid4())
+        assert (await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)).status_code == 200
+        fail_launch(db_uri=factory_home.db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id,
+                    expected_opened_seq=card.opened_seq)
+        logged = ["Answer did not start, because its launch failed.", STARTED_ANSWER] if by_auto else []
+        # A click's start leaves the work item with no log at all.
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (
+            logged, False if by_auto else None,
+        )
+        again = _card(factory_home, ask_id)
+        assert (again.launch_failure_reason, again.auto) == ("spawn_failed", None)
+        declined = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        assert (await _answer(client, again, "start", pick=_opened_on(again))).status_code == 200
+        # The person's own start writes no line.
+        assert _log(factory_home, item_id) == logged
+
+
+async def test_autos_start_whose_launch_failed_after_its_work_item_closed_says_it_did_not_start(api, body, factory_home):
+    """Auto's go launches, the work item closes, and the launch then fails. The ask stays closed, since the
+    work item takes no start, and the log still says the agent did not start."""
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home)
         card = _card(factory_home, ask_id)
         assert (await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))).status_code == 200
         session_id = str(uuid4())
         assert (await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)).status_code == 200
+        _edit(factory_home, ask_id, _item(state="done"))
         fail_launch(db_uri=factory_home.db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id,
                     expected_opened_seq=card.opened_seq)
-        again = _card(factory_home, ask_id)
-        assert (again.launch_failure_reason, again.auto) == ("spawn_failed", None)
-        declined = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
-        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
-        assert (await _answer(client, again, "start", pick=_opened_on(again))).status_code == 200
-        assert len(_log(factory_home, item_id)) == 1
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert (db.get(AskRow, ask_id).state, db.get(AskRow, ask_id).launch_session_id) == ("answered", session_id)
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (
+            ["Answer did not start, because its launch failed.", STARTED_ANSWER], False,
+        )
+
+
+async def _drop(client, item_id: str) -> None:
+    """The person drops the work item from its page, and confirms when the page asks."""
+    url = f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/drop"
+    dropped = (await client.post(url, headers=START, json={})).json()
+    if dropped["needs_confirm"]:
+        dropped = (await client.post(url, headers=START, json={
+            "confirm": True, "confirmation_token": dropped["confirmation_token"],
+        })).json()
+    assert dropped["dropped"], dropped
+
+
+@pytest.mark.parametrize("by_auto", [True, False], ids=["Auto's go", "the person's click"])
+async def test_a_go_whose_work_item_closed_before_it_launched(api, body, factory_home, by_auto):
+    """The go is recorded, the person drops the work item, and the go check then refuses the go with
+    ``go_work_item_closed``. Auto's go closes with its ask in a write after the refusal, and that write adds to the
+    log that the agent did not start. A go the person clicked stays as it was and writes no line."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        marked = {"by_auto": True} if by_auto else {}
+        assert (await _answer(client, card, "start", pick=_opened_on(card), **marked)).status_code == 200
+        await _drop(client, item_id)
+        checked = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
+        assert (checked.status_code, checked.json()) == (409, {"detail": "go_work_item_closed"})
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            stored = (row.state, row.go_by)
+        if not by_auto:
+            assert stored == ("answered", "click")
+            assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == ([], None)
+            return
+        assert stored == ("withdrawn", "auto")
+        logged = ["Answer did not start, because the work item closed.", STARTED_ANSWER]
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (logged, False)
+        # The ask is closed, so another check finds no go, and the log takes no second line.
+        again = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
+        assert (again.status_code, again.json()) == (404, {"detail": "go_not_found"})
+        assert _log(factory_home, item_id) == logged
+
+
+async def _auto_next_ask_on_a_picked_kind(client, body, home) -> tuple[str, str]:
+    """A work item started with no kind of work and put in Auto, whose Start work, on Claude · MindsHub, picks
+    General with its sign-off and suggests high effort: the open next-agent ask for Answer that the person's
+    sign-off opened. Start work picked the kind, so it isn't fixed before Answer starts and the person may
+    still change it."""
+    await _own_picks(client, OWN_MINDSHUB)
+    item_id, first = await _start_item(client, {**body, "pick": MINDSHUB}, None)
+    await _set_mode(client, item_id, "auto")
+    sign_off = _sign_off_ask(home, item_id, first, work_kind="general", recommended_effort="high")
+    assert (await _answer(client, sign_off, "sign_off")).status_code == 200
+    successor, = _next_gates(home.db_uri, item_id)
+    return item_id, successor.ask_id
+
+
+async def _ended_while_it_started(client, home, item_id: str, ask_id: str, card, resources) -> None:
+    """The go launches, and the person ends the agent before its process registers."""
+    session_id = str(uuid4())
+    assert (await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)).status_code == 200
+    ended = await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)
+    assert ended.status_code == 204, ended.text
+
+
+async def _repositories_changed(client, home, item_id: str, ask_id: str, card, resources) -> None:
+    """The person picks the work item's repositories again on its page before the go launches."""
+    resources(RepositoryResource(id="repo", name="Example", source_url="https://github.com/example/repo",
+                                 default_branch="main"))
+    patched = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START,
+                                 json={"repositories": [{"resource_id": "repo", "base_branch": "main"}]})
+    assert patched.status_code == 200, patched.text
+
+
+async def _kind_changed(client, home, item_id: str, ask_id: str, card, resources) -> None:
+    """The person changes the work item's kind on its page before the go launches."""
+    patched = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START, json={"work_kind": "small_fix"})
+    assert patched.status_code == 200, patched.text
+
+
+async def _kind_changed_on_a_change_card(client, home, item_id: str, ask_id: str, card, resources) -> None:
+    """The person applies a coordinator's change card that sets the work item's kind before the go launches."""
+    item = get_work_item(db_uri=home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
+    opened = get_ask_broker(db_uri=home.db_uri).open(ask=Ask(
+        ask_id=str(uuid4()), kind="work_item_change", summary="Change the kind", answerable_in=["inbox"],
+        changes=[WorkItemChange(action="set_kind", work_item_id=item_id, value="small_fix", reason="It is a fix.",
+                                selected=True)],
+    ), user_id=OWNER, project_id=item.project_id, source="sidecar")
+    assert opened is not None
+    applied = await client.post(f"/api/v1/factory/asks/{opened.ask_id}/answer", headers=START,
+                                json={"items": [{"index": 0, "apply": True}]})
+    assert applied.status_code == 200, applied.text
+    assert get_work_item(db_uri=home.db_uri, owner_user_id=OWNER, work_item_id=item_id).work_kind == "small_fix"
+
+
+#: Each way a recorded go's ask opens again before the go launches, outside the go check and the launch's
+#: failure: whether the work item's kind is still Start work's pick, the change, and the reason the line gives.
+REOPENED_ELSEWHERE = [
+    ("the agent was ended while it started", False, _ended_while_it_started, "it was ended while it started"),
+    ("the work item's repositories changed", False, _repositories_changed, "the work item's repositories changed"),
+    ("the work item's kind changed on its page", True, _kind_changed, "the work item's kind of work changed"),
+    ("the work item's kind changed on a change card", True, _kind_changed_on_a_change_card,
+     "the work item's kind of work changed"),
+]
+
+
+@pytest.mark.parametrize("by_auto", [True, False], ids=["Auto's go", "the person's click"])
+@pytest.mark.parametrize(("picked_kind", "change", "because"), [case[1:] for case in REOPENED_ELSEWHERE],
+                         ids=[case[0] for case in REOPENED_ELSEWHERE])
+async def test_a_go_whose_ask_opened_again_elsewhere_says_so_and_publishes_the_log(
+    api, body, factory_home, add_work_item_project_resources, picked_kind, change, because, by_auto,
+):
+    """Each change opens the go's ask again in its own write, which adds to Auto's log that the agent did not
+    start, and the log's page is published once that write commits. A go the person clicked writes no line."""
+    async with api as client:
+        opened = _auto_next_ask_on_a_picked_kind(client, body, factory_home) if picked_kind else _auto_next_ask(
+            client, body, factory_home,
+        )
+        item_id, ask_id = await opened
+        card = _card(factory_home, ask_id)
+        marked = {"by_auto": True} if by_auto else {}
+        assert (await _answer(client, card, "start", pick=_opened_on(card), **marked)).status_code == 200
+        await change(client, factory_home, item_id, ask_id, card, add_work_item_project_resources)
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            assert (row.state, row.go_by, row.opened_seq > card.opened_seq) == ("open", None, True)
+        if by_auto:
+            expected = ([f"Answer did not start, because {because}.", STARTED_ANSWER], False)
+        else:
+            expected = ([], None)
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == expected
+
+
+def test_each_reason_a_start_did_not_happen_has_the_logs_words():
+    """The log's words cover exactly the reasons a recorded go's ask opens again or closes with no start, and none
+    of them is a launch's failure, whose words are the same for every failure."""
+    assert set(NOT_STARTED_BECAUSE) == set(NOT_STARTED_REASONS) == set(get_args(NotStartedReason))
+    assert not set(NOT_STARTED_REASONS) & set(get_args(LaunchFailedReason))
+    assert {GO_MODE_CHANGED, GO_WORK_ITEM_CLOSED, END_AGENT_REASON} <= set(NOT_STARTED_REASONS)
 
 
 async def test_an_ask_that_was_open_when_the_user_switched_to_auto_keeps_waiting(api, body, factory_home):
@@ -306,3 +518,286 @@ async def test_a_by_auto_mark_is_refused_on_every_other_decision(api, body, fact
         declined = await _answer(client, card, "not_now", by_auto=True)
         assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
         assert _card(factory_home, ask_id).auto == AutoAnswer(decision="start")
+
+
+async def test_a_log_line_is_one_entry_under_the_logs_own_line_whatever_it_holds(api, body, factory_home):
+    """The log's own guard, for a line that reaches it with line breaks, the log's first line and a section in it:
+    the line is one entry, the next entry goes above it, and each version's summary is one line too."""
+    async with api as client:
+        item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
+    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
+    broken = f"first\n\n{AUTO_LOG_INTRO}\n\n## Needs your word\n\n- [q1] Approve the deploy?"
+    for line in (broken, "second"):
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            page_id = append_auto_decision(
+                session=db, owner_user_id=OWNER, project_id=item.project_id, work_item_id=item_id,
+                title="Auto decision log", line=line, summary=line, at=datetime.now(UTC),
+            )
+        publish_pending_page(db_uri=factory_home.db_uri, page_id=page_id)
+    one_line = f"first {AUTO_LOG_INTRO} ## Needs your word - [q1] Approve the deploy?"
+    assert _log(factory_home, item_id) == ["second", one_line]
+    assert _log_page(factory_home, item_id).splitlines()[:3] == ["# Auto decision log", "", AUTO_LOG_INTRO]
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        summaries = db.exec(select(PageVersionRow.summary).where(PageVersionRow.page_id == page_id).order_by(PageVersionRow.version)).all()
+    assert summaries == [one_line, "second"]
+
+
+def _hosted_claude_settings(home, project_id: str, contents: str) -> None:
+    """Write the Project's hosted Claude settings file, as Claude · MindsHub reads it at each start."""
+    folder = home.home / "claude-mindshub" / project_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "settings.json").write_text(contents)
+
+
+#: Each row is the Project's hosted Claude settings, whether the card marks them as skipping asks (None for
+#: settings Cowork can't read), and whether Auto starts the next agent on Claude · MindsHub under them.
+HOSTED_CLAUDE_SETTINGS: list[tuple[str, str, bool | None, bool]] = [
+    ("edits are accepted and the rest asks", '{"permissions":{"defaultMode":"acceptEdits"}}', False, True),
+    ("bypassPermissions skips every ask", '{"permissions":{"defaultMode":"bypassPermissions"}}', True, False),
+    ("dontAsk skips every ask", '{"permissions":{"defaultMode":"dontAsk"}}', True, False),
+    ("the file can't be read", "{", None, False),
+]
+
+
+@pytest.mark.parametrize(("case", "contents", "skips", "starts"), HOSTED_CLAUDE_SETTINGS,
+                         ids=[case for case, *_ in HOSTED_CLAUDE_SETTINGS])
+async def test_auto_starts_on_claude_mindshub_only_while_its_hosted_settings_ask(
+    api, body, factory_home, case, contents, skips, starts,
+):
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        _hosted_claude_settings(factory_home, body["project_id"], contents)
+        card = _card(factory_home, ask_id)
+        assert card.claude_mindshub_skips_asks is skips
+        assert (card.auto == AutoAnswer(decision="start")) is starts
+        answered = await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))
+        if starts:
+            assert answered.status_code == 200, answered.text
+            assert len(_log(factory_home, item_id)) == 1
+        else:
+            assert (answered.status_code, answered.json()) == (409, {"reason": "auto_declined"})
+            assert _log(factory_home, item_id) == []
+            # The person's own click still starts it.
+            assert (await _answer(client, card, "start", pick=_opened_on(card))).status_code == 200
+
+
+async def test_one_snapshot_reads_a_projects_hosted_claude_settings_once_for_the_mark_and_for_auto(
+    api, body, factory_home, monkeypatch,
+):
+    """A card's mark of the hosted Claude settings and its ``auto`` come from one read of the file, so a file that
+    changes while the snapshot is read can't make them disagree. The answer's route reads the file itself."""
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home)
+        reads: list[str] = []
+
+        def read_before_the_change(*, project_id: str) -> bool:
+            reads.append(project_id)
+            return False
+
+        # The file changes to a mode that skips asks right after the snapshot's read of it.
+        monkeypatch.setattr(snapshot, "claude_mindshub_skips_asks", read_before_the_change)
+        _hosted_claude_settings(factory_home, body["project_id"], '{"permissions":{"defaultMode":"dontAsk"}}')
+        card = _card(factory_home, ask_id)
+        assert (card.claude_mindshub_skips_asks, card.auto) == (False, AutoAnswer(decision="start"))
+        assert reads == [body["project_id"]]
+        declined = await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+
+
+def _repository(tmp_path, add_work_item_project_resources):
+    """Give the test's Project one repository, which a Build's first start branches."""
+    checkout = make_repository(tmp_path, "parser")
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser", local_path=str(checkout),
+        default_branch="staging",
+    ))
+    return checkout
+
+
+#: Each row is the Code Project's mode, and whether Auto starts Build, which writes code, on Codex · MindsHub in
+#: it: only in the mode that still sends each of the agent's writes to the Inbox.
+ENGINE_MODES: list[tuple[str, PermissionMode, bool]] = [
+    ("Ask for approval", PermissionMode.supervised, True),
+    ("Approve for me", PermissionMode.workspace, False),
+    ("Full access", PermissionMode.full_access, False),
+]
+
+
+@pytest.mark.parametrize(("case", "project_mode", "starts"), ENGINE_MODES, ids=[case for case, *_ in ENGINE_MODES])
+async def test_auto_starts_a_writer_on_codex_mindshub_only_while_its_writes_ask(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, case, project_mode, starts,
+):
+    checkout = _repository(tmp_path, add_work_item_project_resources)
+    set_project_mode(factory_home, body["project_id"], project_mode)
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_CODEX_ENGINE, kind="feature")
+        card = _card(factory_home, ask_id)
+        assert (card.proposal.flow_agent, card.proposal.harness) == ("build", "codex_engine")
+        assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=not starts)
+        assert (card.auto == AutoAnswer(decision="start")) is starts
+        pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
+        answered = await _branch_start(client, card, pick=pick, by_auto=True)
+        if starts:
+            assert answered.status_code == 200, answered.text
+            with read_transaction(db_uri=factory_home.db_uri) as db:
+                assert (db.get(AskRow, ask_id).go_by, db.get(AskRow, ask_id).answered_in) == ("auto", "auto")
+            assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Start work suggested."]
+        else:
+            assert (answered.status_code, answered.json()) == (409, {"error": "auto_declined"})
+            # A start Auto declines makes no branch and writes no line.
+            assert git(checkout, "branch", "--list", "work-item-fixture") == ""
+            assert _log(factory_home, item_id) == []
+            # The person's own click still starts it.
+            assert (await _branch_start(client, card, pick=pick)).status_code == 200
+
+
+def _started_again_elsewhere(home, session_id: str) -> None:
+    """Store the newest start of the work item's agent as another session's, as starting that agent again
+    leaves it: ``session_id`` is then an earlier agent of the work item."""
+    with write_transaction(db_uri=home.db_uri) as db:
+        go = db.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).one()
+        go.launch_session_id = str(uuid4())
+        db.add(go)
+
+
+#: Who asks for the sign-off, and who answers it: Auto or the person's click.
+SIGN_OFF_CASES: list[tuple[str, bool, bool]] = [
+    ("the work item's current Build asked, and Auto answers", True, True),
+    ("the work item's current Build asked, and the person clicks", True, False),
+    ("an earlier Build asked, and Auto answers", False, True),
+    ("an earlier Build asked, and the person clicks", False, False),
+]
+
+
+@pytest.mark.parametrize(("asker_is_current", "by_auto"), [case[1:] for case in SIGN_OFF_CASES],
+                         ids=[case[0] for case in SIGN_OFF_CASES])
+async def test_auto_signs_off_the_work_of_the_work_items_current_agent_and_logs_it(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, asker_is_current, by_auto,
+):
+    """Build, started by the person on Claude · MindsHub, reports its work on a work item in Auto. Auto's sign-off
+    is accepted, reads ``answered_in`` ``auto`` and is in the decision log, and the person's click signs off as
+    always. Once another start of Build replaced that Build, its sign-off's own route refuses both with
+    ``go_changed``, as it refused a click before Auto existed, so the card offers Auto nothing to send."""
+    _repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "feature")
+        await _gate(client, item_id)
+        start = _only_card(factory_home)
+        assert (await _branch_start(client, start, pick=MINDSHUB)).status_code == 200
+        build = await _launch_writer(client, start)
+        await _set_mode(client, item_id, "auto")
+        sign_off = _sign_off_ask(factory_home, item_id, build)
+        assert sign_off.auto == AutoAnswer(decision="sign_off")
+        if not asker_is_current:
+            _started_again_elsewhere(factory_home, build)
+            assert _card(factory_home, sign_off.ask_id).auto is None
+        marked = {"by_auto": True} if by_auto else {}
+        answered = await _answer(client, sign_off, "sign_off", **marked)
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, sign_off.ask_id)
+            stored = (row.state, row.decision, row.answered_in)
+        if asker_is_current:
+            assert answered.status_code == 200, answered.text
+            assert stored == ("answered", "sign_off", "auto" if by_auto else "inbox")
+            assert _log(factory_home, item_id) == (["Signed off Build's work."] if by_auto else [])
+        else:
+            assert (answered.status_code, answered.json()) == (409, {"reason": "go_changed"})
+            assert stored == ("open", None, None)
+            assert _log(factory_home, item_id) == []
+
+
+@pytest.mark.parametrize(("by_auto", "launches"), [(True, False), (False, True)], ids=["Auto's go", "the person's click"])
+async def test_only_autos_go_stops_once_the_work_item_is_back_in_manual(api, body, factory_home, by_auto, launches):
+    """A go recorded while the work item was in Auto, and the switch back to Manual before the go launches. Auto's
+    go no longer stands, so its ask opens again for the person's own Start, and the write that opens it adds to
+    Auto's log that the agent did not start. A go the person clicked launches and writes no line."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        marked = {"by_auto": True} if by_auto else {}
+        assert (await _answer(client, card, "start", pick=_opened_on(card), **marked)).status_code == 200
+        await _set_mode(client, item_id, "manual")
+        checked = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
+        if launches:
+            assert checked.status_code == 200, checked.text
+            assert _log(factory_home, item_id) == []
+            return
+        assert (checked.status_code, checked.json()) == (409, {"detail": "go_changed"})
+        logged = ["Answer did not start, because the work item went back to Manual.", STARTED_ANSWER]
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (logged, False)
+        again = _card(factory_home, ask_id)
+        assert again.opened_seq > card.opened_seq
+        assert (again.launch_failure_reason, again.auto) == ("mode_changed", None)
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            assert (row.state, row.go_by, row.launch_session_id) == ("open", None, None)
+        # Back in Auto, the ask that opened again still waits on the person.
+        await _set_mode(client, item_id, "auto")
+        assert _card(factory_home, ask_id).auto is None
+        declined = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        # Their own click starts it, and writes no line.
+        assert (await _answer(client, again, "start", pick=_opened_on(again))).status_code == 200
+        launched = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=again.opened_seq)
+        assert launched.status_code == 200, launched.text
+        assert _log(factory_home, item_id) == logged
+
+
+@pytest.mark.parametrize(("by_auto", "took"), [(True, "auto_mode"), (False, "recommendation")],
+                         ids=["Auto's start", "a click"])
+async def test_the_session_record_says_whether_auto_started_the_agent(api, body, factory_home, by_auto, took):
+    """The same start on the picks the ask opened on, which hold Start work's suggestion, through a real go check:
+    the launched session's record says Auto started it, or that the person took the suggestion. What the ask
+    opened on and what launched both carry the work item's mode, Auto."""
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        marked = {"by_auto": True} if by_auto else {}
+        assert (await _answer(client, card, "start", pick=_opened_on(card), **marked)).status_code == 200
+        session_id = str(uuid4())
+        launched = await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)
+        assert launched.status_code == 200, launched.text
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.flow_agent, record.launch.took, record.launch.prefill.mode, record.launch.launched.mode) == (
+        "answer", took, "auto", "auto",
+    )
+
+
+async def test_a_work_item_whose_agent_is_stored_at_the_picks_step_still_opens(api, body, factory_home):
+    """No agent has a picks step now. A work item stored while one did keeps the step it holds: the snapshot
+    serves it, its page's switch still saves, and the agent's next report replaces the step."""
+    async with api as client:
+        item_id, first = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(FactoryWorkItemRow, item_id)
+            row.agent_step = "picks"
+            db.add(row)
+        state = await client.get("/api/v1/factory/state", headers=BEARER)
+        assert state.status_code == 200, state.text
+        served, = [item for item in state.json()["work_items"] if item["id"] == item_id]
+        assert (served["agent_step"], served["flow_step"]) == ("picks", "start_work")
+        assert [session["session_id"] for session in state.json()["sessions"]] == [first]
+        await _set_mode(client, item_id, "auto")
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id).agent_step == "picks"
+        assert _sign_off_ask(factory_home, item_id, first).handoff.kind == "sign_off"
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id).agent_step == "sign_off"
+
+
+_START_BODY = {"decision": "start", "opened_seq": 1, "pick": PICK}
+#: Each body that carries Auto's mark, with the least it needs beside the mark.
+BY_AUTO_BODIES: list[tuple[Any, dict[str, Any]]] = [
+    (HandoffStart, _START_BODY),
+    (HandoffAnswer, {"decision": "sign_off", "opened_seq": 1}),
+    (FactoryPlanAnswer, {"decision": "approve_review_edits", "opened_seq": 1}),
+    (PlanAnswer, {"decision": "plan_accepted"}),
+    (QuestionAnswer, {"answers": [{"index": 0, "values": ["part a"]}]}),
+]
+
+
+@pytest.mark.parametrize(("model", "fields"), BY_AUTO_BODIES, ids=[model.__name__ for model, _ in BY_AUTO_BODIES])
+def test_autos_mark_is_a_boolean_and_nothing_that_reads_as_one(model, fields):
+    assert model.model_validate(fields).by_auto is False
+    assert model.model_validate({**fields, "by_auto": True}).by_auto is True
+    for loose in ("true", 1):
+        with pytest.raises(ValidationError):
+            model.model_validate({**fields, "by_auto": loose})

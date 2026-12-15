@@ -15,7 +15,7 @@ from cowork.factory.ask_records import Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
 from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
 from cowork.factory.first_start import reopen_for_kind
-from cowork.factory.library import create_work_item_note, publish_pending_page
+from cowork.factory.library import create_work_item_note, publish_auto_log, publish_pending_page
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -451,7 +451,12 @@ def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: 
 
 
 def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch: WorkItemPatch) -> WorkItem:
-    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_patch(patch=patch))
+    changed = _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_patch(patch=patch))
+    if {"work_kind", "repositories"} & patch.model_fields_set:
+        # A new kind or new repositories open the work item's waiting next-agent asks again, and a go Auto recorded
+        # among them adds a line to the work item's decision log in the patch's write (``reopen_launch_ask``).
+        publish_auto_log(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id)
+    return changed
 
 
 def patch_work_item_in_transaction(

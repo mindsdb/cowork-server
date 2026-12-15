@@ -112,10 +112,21 @@ def save_engine_input(*, db_uri: str, submission: EngineSubmission, session_id: 
             if not launch or launch.seq != submission.launch_seq or launch.harness != "codex_engine":
                 return
             when = datetime.now(UTC)
+            spans = [PromptSpan(**span.model_dump()) for span in submission.spans]
+            if submission.tray_send_id is not None:
+                from cowork.factory.models import LibraryTraySendRow
+
+                send = db.get(LibraryTraySendRow, submission.tray_send_id)
+                if (send is None or send.session_id != session_id or send.harness != launch.harness
+                        or send.engine_instruction_id != submission.tray_instruction_id
+                        or (send.owner_user_id, send.project_id) != (launch.user_id, launch.project_id)
+                        or prompt != "".join(part["text"] for part in send.parts)):
+                    return
+                spans = [PromptSpan.model_validate(label) for label in send.spans]
             event = TurnStarted(user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
                                 session_id=session_id, harness="codex_engine", source="engine", at=when,
                                 data=TurnStartedData(opened_by="user", turn_index=0, engine_turn_id=turn_id,
-                                                     prompt=prompt, spans=[PromptSpan(**s.model_dump()) for s in submission.spans]))
+                                                     prompt=prompt, spans=spans))
             body = bounded_data(event=event)
             db.add(FactoryPromptSubmission(launch_seq=launch.seq, id=str(uuid4()) if steer else "turn:" + turn_id,
                             kind="steer" if steer else "turn", native_turn=turn_id, at=when,

@@ -121,6 +121,9 @@ def _launched_mode(home, session_id: str) -> str:
 
 @pytest.mark.parametrize("mode", ["manual", "auto"])
 async def test_a_start_never_changes_the_work_items_mode(api, body, factory_home, mode):
+    # The General row starts its agents on Anton. Without it, Answer's ask opens on Claude Code, whose two paths
+    # the pick below switches between.
+    _remove_kind_row(factory_home, "general")
     async with api as client:
         receipt = await _post_start(client, body, "general")
         item_id = receipt["id"]

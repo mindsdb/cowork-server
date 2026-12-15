@@ -435,7 +435,8 @@ def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
         elif original.prefill_source in ("project_default", "harness_default"):
             fallback_harness = original.prefill.harness
     return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
-                                 work_kind=item.work_kind, user_default=default, fallback_harness=fallback_harness)
+                                 work_kind=item.work_kind, mode=item.mode, user_default=default,
+                                 fallback_harness=fallback_harness)
 
 
 def _handoff_note(proposal: Proposal) -> str | None:

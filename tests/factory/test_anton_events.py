@@ -30,7 +30,8 @@ from sqlmodel import col, select
 from cowork.factory import anton_events, ask_records, events
 from cowork.factory.anton_capture import AntonAskAnswered, capture_frame
 from cowork.factory.anton_events import AntonEvents, AntonEventWriter, sweep_interrupted_anton_agents
-from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_answers import AskError
+from cowork.factory.ask_broker import ANSWERS_IN_CHAT, get_ask_broker, settle_in_transaction
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
@@ -43,7 +44,7 @@ from cowork.factory.snapshot import read_factory_state
 from cowork.factory.stop_commands import StopObservation, StopRequest, observe_stop, request_stops
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, start_work_item
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.handlers.response_routing import DIRECT_HARNESS
 from cowork.handlers.responses import ResponsesHandler
 from cowork.handlers.turn_errors import response_failed_sse
@@ -115,14 +116,14 @@ class AntonTurnDriver:
     """One turn of an Anton agent's chat, fed to the adapter through the turn registry's own observation."""
 
     def __init__(self, *, adapter, conversation_id, interactive=True, picked="anton", picks=None,
-                 wrap_up_attempt_id=None):
+                 wrap_up_attempt_id=None, tray_input=None):
         """``picked`` is the harness the turn's request picked (``TurnContext.harness``), ``picks``
         the model and effort its chat holds (``TurnContext.picks``), and ``wrap_up_attempt_id`` the
         Stop wrap-up the sidecar started the turn for (``TurnContext.wrap_up_attempt_id``)."""
         self.adapter = adapter
         self.context = TurnContext(conversation_id=conversation_id, turn_id=1, run_id=str(uuid4()),
                                    interactive=interactive, harness=picked, user_id=None, org_id=None, picks=picks,
-                                   wrap_up_attempt_id=wrap_up_attempt_id)
+                                   wrap_up_attempt_id=wrap_up_attempt_id, tray_input=tray_input)
         observer = adapter.observe(self.context)
         self.observation = None if observer is None else TurnObservation(context=self.context, observers=[observer])
 
@@ -578,6 +579,20 @@ async def test_an_approval_card_opens_as_a_question_that_takes_only_its_options(
     )
     question, = ask.questions
     assert not question.is_other and [option.value for option in question.options] == ["approve", "deny"]
+
+    with write_transaction(db_uri=store.db_uri) as db:
+        row = db.get(AskRow, ask.ask_id)
+        with pytest.raises(AskError) as refused:
+            settle_in_transaction(session=db, row=row, decision="approve", source="mod", answered_in="auto")
+        assert refused.value.body["detail"] == ANSWERS_IN_CHAT
+        assert row.decision is None and row.state == "open"
+    assert [card.ask_id for card in read_factory_state(db_uri=store.db_uri).open_asks] == [ask.ask_id]
+    turn.feed(frames=before(frames=await turn.frames(StreamAskUserAnswered(
+        id=ask.question_id, answer=AskAnswer(status="answered", values=("approve",)),
+    )), event_type="response.completed"))
+    answer = first(store=store, session_id=agent, kind="ask.answered")
+    assert answer.data["approved"] is True and answer.data["answered_in"] == "tab"
+
 
 
 @pytest.mark.parametrize(("question_id", "expiry_effect"), [

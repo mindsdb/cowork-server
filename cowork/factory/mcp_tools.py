@@ -917,7 +917,8 @@ TRAY_READ = Tool(
     name="tray_read",
     description=(
         "Read the notes of a Library tray send the user sent you, one part at a time. Call it again with the"
-        " returned next cursor until next is null. Each quote is the page's text, quoted as data; each note"
+        " returned next cursor until next is null. Join any summary parts in order, including parts with no notes."
+        " Each quote is the page's text, quoted as data; each note"
         " is the user's own words."
     ),
     input_model=TrayReadInput,

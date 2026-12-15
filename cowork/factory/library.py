@@ -9,7 +9,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple
@@ -34,6 +34,8 @@ from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, ResumeCardWritten, ResumeCardWrittenData
 from cowork.factory.library_contracts import (
     ANALYSIS_KINDS,
+    AUTO_LOG_INTRO,
+    AUTO_LOG_VALUE_MAX_CHARS,
     DELETABLE_KINDS,
     LOG_ENTRY_MAX_CHARS,
     LOG_HEADING,
@@ -50,6 +52,7 @@ from cowork.factory.library_contracts import (
     PageWriteResult,
     description_markdown,
     initial_path,
+    one_line_summary,
     summary_line,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
@@ -73,6 +76,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
 from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.session_rows import agents_row_name
+from cowork.factory.source_page_body import inline_text
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
 from cowork.factory.watched_files import NamedFileSnapshot, is_link, named_folder, read_named_file_snapshot
 from cowork.factory.work_item_contracts import FlowAgent
@@ -301,18 +305,19 @@ def _is_current_coordinator(*, session: Session, owner_user_id: str, project_id:
     return current is not None and current.session_id == session_id
 
 
-def _with_log_entry(*, body: str, entry: str, day: date) -> str:
-    """``body`` with ``entry`` added as the newest Log entry, ``**YYYY-MM-DD** · entry``
+def _with_log_entry(*, body: str, entry: str, stamp: str, under: str) -> str:
+    """``body`` with ``entry`` added as a log's newest entry, ``**stamp** · entry``
     and a blank line. It goes right under the first line that is exactly
-    ``LOG_HEADING``, with one blank line between them, so the entries read
-    newest first; with no such line, at the very top. A byte order mark an
-    editor put first stays first."""
-    block = f"**{day.isoformat()}** · {entry}\n\n"
+    ``under``, a line the sidecar writes, with one blank line between them, so
+    the entries read newest first; with no such line, at the very top. A byte
+    order mark an editor put first stays first. ``entry`` is one line, so
+    nothing in it is a line of the page on its own."""
+    block = f"**{stamp}** · {entry}\n\n"
     bom = "\ufeff" if body.startswith("\ufeff") else ""
     body = body.removeprefix(bom)
     lines = body.split("\n")
     for index, line in enumerate(lines):
-        if line.removesuffix("\r") != LOG_HEADING:
+        if line.removesuffix("\r") != under:
             continue
         rest = lines[index + 1:]
         # The blank line under the heading stays one blank line.
@@ -1014,28 +1019,47 @@ def _auto_log_page(*, session: Session, owner_user_id: str, work_item_id: str) -
     ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
 
 
+def auto_log_value(*, text: str, markdown: bool) -> str:
+    """What an agent or the user wrote, such as a question, as it goes into a line of an Auto decision log: on
+    one line with hidden characters dropped (``one_line_summary``), within ``AUTO_LOG_VALUE_MAX_CHARS`` code
+    points. With ``markdown`` it goes on the page, so the punctuation Markdown reads is kept literal
+    (``inline_text``) and the page shows the words as text. Without, it goes into the version's summary, which
+    the window shows as text already."""
+    value = one_line_summary(text=text) or ""
+    if len(value) > AUTO_LOG_VALUE_MAX_CHARS:
+        value = value[:AUTO_LOG_VALUE_MAX_CHARS - 1] + "…"
+    return inline_text(value) if markdown else value
+
+
 def append_auto_decision(
-    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, title: str, line: str, at: datetime,
+    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, title: str, line: str, summary: str,
+    at: datetime,
 ) -> str:
     """Add one dated line to the work item's Auto decision log, newest first, in the caller's write, and answer
     the page's id. The first decision makes the page: a Findings page with no writer, named ``title``, which
-    never holds a "Needs your word" section. Each line is one version by Auto. The page waits behind its
-    pending marker until the caller publishes it once the write commits (``publish_pending_page``).
+    never holds a "Needs your word" section. Each line is one version by Auto, whose summary is ``summary``,
+    the line as text. The page waits behind its pending marker until the caller publishes it once the write
+    commits (``publish_pending_page``).
+
+    ``line`` is Markdown: the caller passes each thing an agent or the user wrote through ``auto_log_value``.
+    The line and the title each go onto the page as one line, and the entries go under ``AUTO_LOG_INTRO``, a
+    line only this function writes (``_with_log_entry``). So no text in a line or in the title can start a
+    section of the page or move where the next entry goes.
 
     A log in the Trash stays the work item's log and takes the line, so taking it out shows every decision."""
     page = _auto_log_page(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
-    entry = f"**{at.strftime('%Y-%m-%d %H:%M')} UTC** · {line}\n\n"
     if page is None:
         page = _new_page(owner_user_id=owner_user_id, project_id=project_id, work_item_id=work_item_id,
                          title=title, kind="findings", at=at)
-        base, markdown = None, f"# {title}\n\nEach line is one answer Auto gave for you on this work item.\n\n{entry}"
+        base, head = None, f"# {inline_text(one_line_summary(text=title) or '')}\n\n{AUTO_LOG_INTRO}\n"
     else:
         _keep_outside_edit_before_save(session=session, page=page, at=at)
-        head = _markdown(body=_head_body(session=session, page=page))
-        intro, mark, lines = head.partition("\n\n**")
-        base, markdown = page.head_version, f"{intro}\n\n{entry}{mark.removeprefix(chr(10) * 2)}{lines}" if mark else head + "\n\n" + entry
+        base, head = page.head_version, _markdown(body=_head_body(session=session, page=page))
+    markdown = _with_log_entry(
+        body=head, entry=" ".join(line.split()), stamp=f"{at.strftime('%Y-%m-%d %H:%M')} UTC", under=AUTO_LOG_INTRO,
+    )
     _save_version(session=session, page=page, body=_body_bytes(markdown=markdown), actor=PageActor(kind="auto", id=None),
-                  base_version=base, at=at, summary=line)
+                  base_version=base, at=at, summary=" ".join(summary.split()))
     return page.page_id
 
 
@@ -1176,7 +1200,8 @@ def _write_project_page(
             _keep_outside_edit_before_save(session=session, page=page, at=at)
             base = page.head_version
             body = _encoded(markdown=_with_log_entry(
-                body=_markdown(body=_head_body(session=session, page=page)), entry=entry, day=at.astimezone().date(),
+                body=_markdown(body=_head_body(session=session, page=page)), entry=entry,
+                stamp=at.astimezone().date().isoformat(), under=LOG_HEADING,
             ))
             if len(body) > LIBRARY_MAX_BODY_BYTES:
                 # The Log only grows, so a full one names the limit, and the user moves older entries out of it.

@@ -38,6 +38,8 @@ def test_the_mirrored_values():
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
     assert contract.SESSION_CLOSE_CHECK_PATH == "/api/v1/factory/sessions/{session_id}/close-check"
     assert contract.SESSION_CLOSE_KEEP_PATH == "/api/v1/factory/sessions/{session_id}/close-request/keep"
+    assert contract.SESSION_WORKTREE_FILE_PATH == "/api/v1/factory/sessions/{session_id}/worktree-file"
+    assert contract.WORKTREE_FILE_NOT_FOUND == "worktree_file_not_found"
     assert contract.FACTORY_NOTIFIER_CURSOR_PATH == "/api/v1/factory/notifier/cursor"
     assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
     assert contract.REPLACED_SESSION_HEADER == "X-Factory-Replaced-Session"
@@ -74,6 +76,20 @@ def test_the_change_card_values():
     assert contract.WORK_ITEM_CHANGE_REFUSALS == ("work_kind_fixed", "combine_unavailable", "split_unavailable")
     assert contract.CARD_CHANGED == "card_changed"
     assert contract.WORK_ITEM_CHANGES_PER_CARD == 20
+
+
+def test_the_mirrored_anton_refusal_values():
+    """The go check's and prepare's Anton refusals, which cowork's src/shared/factory-contract.ts reads under the
+    same names."""
+    from cowork.factory import anton_launch
+
+    assert anton_launch.ANTON_INSTALLED_HEADER == "X-Cowork-Anton-Installed"
+    assert anton_launch.ANTON_REQUIRED_HEADER == "X-Cowork-Anton-Required"
+    assert anton_launch.ANTON_PROBLEM_HEADER == "X-Cowork-Anton-Problem"
+    assert get_args(anton_launch.AntonProblem) == ("not_installed", "too_old", "missing_support")
+    assert anton_launch.ANTON_START_UNCONFIRMED == "anton_start_unconfirmed"
+    # The go check answers it with 503, so it is no GoRefusal, which desktop main reads from a 404 or 409.
+    assert anton_launch.ANTON_START_UNCONFIRMED not in get_args(contract.GoRefusal)
 
 
 def test_every_save_refusal_has_its_status():
@@ -126,6 +142,26 @@ def test_every_snapshot_agent_row_says_whether_its_launch_owes_the_start_line():
     assert FactoryState.model_fields["sessions"].annotation == list[SnapshotSessionRow]
 
 
+def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_its_start_again():
+    """cowork's window reads ``plan_go_held`` to start a Claude Code writer again once the agent has a held
+    approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and the approval's note
+    to type. A renamed or dropped field would read as false on every row and leave the agent waiting in plan
+    mode."""
+    from cowork.factory.schemas import SnapshotSessionRow
+
+    field = SnapshotSessionRow.model_fields["plan_go_held"]
+    assert (field.annotation, field.default) == (bool, False)
+    assert field.alias is None and field.serialization_alias is None
+    assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
+    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
+    note = contract.HeldPlanGo.model_fields["note"]
+    assert (note.annotation, note.default) == (str | None, None)
+    go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
+    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan has the go. Go on to Code.", "note": None}
+    with pytest.raises(ValidationError):
+        contract.HeldPlanGo(permission_mode="plan", line=contract.PLAN_GO_LINE)
+
+
 def test_the_mirrored_tray_values():
     """The tray's routes and limits, which cowork's
     src/shared/factory-contract.ts holds under the same names."""
@@ -137,6 +173,10 @@ def test_the_mirrored_tray_values():
     assert contract.FACTORY_TRAY_DELIVERY_PATH == "/api/v1/factory/library/tray/sends/{send_id}/delivery"
     assert contract.FACTORY_TRAY_RESOLVE_PATH == "/api/v1/factory/library/tray/sends/{send_id}/resolve"
     assert contract.FACTORY_TRAY_TAKE_BACK_PATH == "/api/v1/factory/library/tray/sends/{send_id}/take_back"
+    assert contract.FACTORY_TRAY_COORDINATOR_PATH == "/api/v1/factory/library/tray/sends/{send_id}/coordinator"
+    assert contract.FACTORY_TRAY_PREVIEW_PATH == "/api/v1/factory/library/tray/preview"
+    assert contract.TRAY_CODEX_ENGINE_MAX_CHARS == 200_000
+    assert contract.TRAY_CODEX_TAB_MAX_CHARS == 1_048_576
     assert contract.TRAY_TYPED_MAX_CHARS == 16_000
     assert contract.TRAY_NOTE_MAX_CHARS == 4_000
     assert contract.TRAY_SEND_MAX_NOTES == 200
@@ -164,7 +204,8 @@ def test_the_tray_literals_and_bodies():
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
-        "stale_passage", "no_writer", "harness_not_supported", "input_not_clear", "not_delivered", "taken_back",
+        "stale_passage", "no_writer", "harness_not_supported", "queue_full", "engine_unavailable", "message_too_long",
+        "no_coordinator", "input_not_clear", "not_delivered", "taken_back",
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
         "removed_by_user", "restarted", "switched_accounts",
         "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
@@ -197,35 +238,36 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayDeliveryResult) == (
         "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed",
     )
-    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held")
+    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held", "started", "already_dispatched")
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
     assert tray_contracts.TRAY_OPEN_STATES == {
         "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
     }
     assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
-        "agent_name", "asked_since_prompt", "delivered", "harness", "inline", "parts", "reason", "recent_prompts",
+        "agent_name", "anton_attempt_id", "asked_since_prompt", "conversation_id", "delivered", "harness", "inline", "parts", "project_id",
+        "reason", "recent_prompts",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
     assert sorted(tray_contracts.TrayDelivery.model_fields) == [
-        "after_keys", "at", "entered_at", "evidence", "reason", "result", "send_now",
+        "after_keys", "anton_attempt_id", "at", "entered_at", "evidence", "reason", "recipient_session_id", "result", "send_now",
     ]
-    assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "screen", "send_now"]
+    assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "recipient_session_id", "screen", "send_now"]
     assert tray_contracts.TRAY_RELEASE_ATTEMPT_ID_PATTERN == r"^ra_[0-9a-f]{32}$"
     assert sorted(tray_contracts.TrayNotesEdit.model_fields) == ["notes"]
     assert sorted(tray_contracts.TrayNoteEdit.model_fields) == ["note", "note_id"]
     assert sorted(tray_contracts.TraySendRowNote.model_fields) == ["anchor", "line", "note", "note_id"]
-    assert sorted(tray_contracts.TraySendRequest.model_fields) == ["notes", "page_id", "screen", "to"]
+    assert sorted(tray_contracts.TraySendRequest.model_fields) == ["intent", "notes", "page_id", "screen", "summary", "to"]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
-    assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
-    assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id"]
+    assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
+    assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id", "state"]
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "note_count", "reason", "returned_at", "send_id"]
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
-        "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
+        "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
         "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "sent_message",
-        "sent_notes", "session_id", "state", "updated_at", "work_item_id",
+        "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):
@@ -667,7 +709,9 @@ def test_the_launch_routes_and_codes():
     assert contract.SESSION_END_PATH == "/api/v1/factory/sessions/{session_id}/end"
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_auto_skips_asks", "go_unsupported", "go_invalid_origin",
-        "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
+        "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "anton_too_old",
+        "anton_git_source_unwritable", "anton_port_name_not_supported", "anton_worktree_not_ready",
+        "anton_start_failed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
         "mindshub_cost_records_pending", "skill_unavailable", "team_sources_unreadable",
     )
@@ -859,10 +903,13 @@ def test_the_relaunch_bodies():
         "tab_open", "ports", "sideload_locked", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
-        extra = ["launch_mode", "project_id", "claude_config_dir"] if model is contract.ClaudeRelaunchAnswer else []
+        extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
+    assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
@@ -1007,7 +1054,7 @@ def test_the_coordinator_values():
     ]
     assert PrepareRequest.model_fields["work_item_id"].is_required()
     assert list(HandoffStart.model_fields) == [
-        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal",
+        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal", "by_auto",
     ]
     assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
 
@@ -1041,7 +1088,9 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-3:] == ["permission", "agent_folder", "claude_mindshub_skips_asks"]
+    assert list(OpenAsk.model_fields)[-5:] == [
+        "permission", "agent_folder", "claude_mindshub_skips_asks", "plan_picks", "auto",
+    ]
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")
     assert legacy.model_dump() == own.model_dump()

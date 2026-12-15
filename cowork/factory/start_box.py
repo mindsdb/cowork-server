@@ -40,7 +40,7 @@ from cowork.factory.first_start import (
     first_start_row, is_original_opening,
 )
 from cowork.factory.go_records import (
-    GoAskClosed, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
+    GoAskClosed, GoPick, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
 )
 from cowork.factory.kind_of_work import starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
@@ -48,11 +48,12 @@ from cowork.factory.library import LibraryError, publish_pending_page, save_note
 from cowork.factory.library_contracts import PageId
 from cowork.factory.library_update import check_update_page
 from cowork.factory.mail import write_notice_in_transaction
-from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.work_item_contracts import (
-    FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem, WorkItemCreate, WorkKind,
+    CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem,
+    WorkItemCreate, WorkKind,
 )
 from cowork.factory.work_item_repositories import check_coordinator_repositories
 from cowork.factory.work_items import (
@@ -122,9 +123,11 @@ class FactoryStartRequest(BaseModel):
     @field_validator("opening")
     @classmethod
     def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
+        # The opening's mode is the one the prefill reported for the work item. The work item's own mode comes
+        # from ``starting_mode`` in the Start's write, never from the opening.
         if value is not None:
             pick = value.prefill
-            if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
+            if (pick.harness not in get_args(StartHarness)
                     or not supports_launch_mode(harness=pick.harness, mode=pick.launch_mode)):
                 raise ValueError("the opening must be a supported first Start pick")
             displayed_pick(pick.model_dump())
@@ -575,6 +578,43 @@ def answer_first_proposal(
     return ask_from_row(row=row)
 
 
+def _anton_go(row: AskRow) -> bool:
+    return row.go_pick is not None and GoPick.model_validate(row.go_pick).harness == "anton"
+
+
+def _cancelled_anton_launch(*, session: Session, row: AskRow) -> bool:
+    """Whether the go started an Anton launch that failed or ended before its chat started. Its ask stays answered
+    when it can't reopen, as when another agent took the work item's step. A Claude Code or Codex launch's opening
+    reads as it always has."""
+    return (_anton_go(row) and row.launch_session_id is not None
+            and session.get(FactoryLaunchCancellation, row.launch_session_id) is not None)
+
+
+def go_item_closed(*, session: Session, row: AskRow) -> bool:
+    """Whether the go names a work item that is gone or closed, so no go on it can start. ``launches.fail_launch``,
+    whatever the harness, and End before an Anton agent's first question (``anton_launch.end_pending_anton_start``)
+    then leave the go's ask answered rather than reopening it."""
+    if row.work_item_id is None:
+        return False
+    item = _proposal_item(session=session, row=row)
+    return item is None or item.state in CLOSED_WORK_ITEM_STATES
+
+
+def _closed_anton_item(*, session: Session, row: AskRow) -> bool:
+    """Whether an Anton go's work item is gone or closed (``go_item_closed``). The opening then reads as missing, so
+    desktop main never offers a Start on it. A fence for a lost go answer that arrives before or after that read
+    leaves the closed item's ask alone either way."""
+    return _anton_go(row) and go_item_closed(session=session, row=row)
+
+
+def _visible_launch(*, session: Session, row: AskRow) -> str | None:
+    # A Factory Anton first turn may still fail before persistence. A lost go-check
+    # response cannot open its chat until the first question is committed.
+    if _anton_go(row) and row.go_used_at is None:
+        return None
+    return None if _cancelled_anton_launch(session=session, row=row) else row.launch_session_id
+
+
 def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFirstStart:
     with read_transaction(db_uri=db_uri) as session:
         row = first_start_row(session=session, owner=owner, work_item_id=work_item_id)
@@ -593,7 +633,8 @@ def get_first_start(*, db_uri: str, owner: str, work_item_id: str) -> FactoryFir
             work_item_id=work_item_id, ask_id=row.ask_id, opened_seq=row.opened_seq,
             original_opening=is_original_opening(session=session, row=row),
             work_kind=proposal.work_kind, flow_agent=fields["flow_agent"],
-            state=state, pick=displayed_pick(fields), opening=row.start_opening, session_id=row.launch_session_id,
+            state=state, pick=displayed_pick(fields), opening=row.start_opening,
+            session_id=_visible_launch(session=session, row=row),
             launch_failure_reason=row.launch_failure_reason,
         )
 
@@ -774,7 +815,8 @@ def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: st
         else:
             query = query.where(AskRow.ask_id == ask_id)
         row = session.exec(query.order_by(col(AskRow.go_recorded_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
-        if row is None or row.go_pick is None or not row.proposal or row.go_start_line is None:
+        if (row is None or row.go_pick is None or not row.proposal or row.go_start_line is None
+                or _cancelled_anton_launch(session=session, row=row) or _closed_anton_item(session=session, row=row)):
             raise AskError(status_code=404, body={"detail": "launch_opening_not_found"})
         proposal = Proposal.model_validate(row.proposal)
         return FactoryLaunchOpening(
@@ -782,5 +824,5 @@ def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: st
             original_opening=row.start_request_digest is not None and is_original_opening(session=session, row=row),
             work_kind=proposal.work_kind, flow_agent=row.go_pick["flow_agent"],
             state="used" if row.go_used_at is not None else "approved", pick=displayed_pick(row.go_pick),
-            opening=row.start_opening, session_id=row.launch_session_id, start_line=row.go_start_line,
+            opening=row.start_opening, session_id=_visible_launch(session=session, row=row), start_line=row.go_start_line,
         )

@@ -21,7 +21,7 @@ from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, StartPrefill
 from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
 from cowork.factory.work_item_contracts import WorkKind
-from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.work_settings import WorkItemMode, work_settings_in_transaction
 from cowork.factory.write_path import write_transaction
 from cowork.services.projects import ProjectService
 from cowork.services.providers import cached_minds_models
@@ -178,12 +178,15 @@ class EngineStartEfforts:
 
 
 def resolve_start_prefill(
-    *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None,
+    *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None, mode: WorkItemMode,
     harness: Harness | None = None, supported_harnesses: Sequence[Harness] = get_args(StartHarness),
     user_default: HarnessPick | None = None, fallback_harness: Harness | None = None,
 ) -> StartPrefill:
     """Choose the first launchable pick. A harness selection narrows every source to that harness. With no kind of
-    work, the kind-of-work table is skipped, since its read with no kind returns every kind's rows."""
+    work, the kind-of-work table is skipped, since its read with no kind returns every kind's rows.
+
+    ``mode`` is the work item's mode at this start, which the pick reports whatever its source: for a new work
+    item the mode it starts in (``starting_mode``), and for one that exists its own mode. No Start picks it."""
     if not supported_harnesses or (harness is not None and harness not in supported_harnesses):
         raise ValueError("This Start box cannot launch the selected harness")
     engine_efforts = EngineStartEfforts(session)
@@ -206,8 +209,7 @@ def resolve_start_prefill(
     )
     for row in reversed(rows):
         if available(row):
-            # Settings retains the kind's starting mode. The current first-agent go is always Manual.
-            pick = HarnessPick.model_validate({**row.model_dump(), "mode": "manual"})
+            pick = HarnessPick.model_validate({**row.model_dump(), "mode": mode})
             return StartPrefill(prefill=pick, prefill_source="kind_of_work_table")
 
     default = user_default if user_default is not None and available(user_default) else None
@@ -226,16 +228,16 @@ def resolve_start_prefill(
         if not engine_efforts.offers(model, effort):
             effort = None
         if model is not None or effort is not None:
-            pick = HarnessPick(harness=selected, model=model, effort=effort, mode="manual")
+            pick = HarnessPick(harness=selected, model=model, effort=effort, mode=mode)
             return StartPrefill(prefill=pick, prefill_source="project_default")
     if default is None:
         stored = session.get(UserDefaultPickRow, (owner, _DEFAULT_FAMILY[selected]))
         if stored is not None and (stored.model is not None or stored.effort is not None or stored.ultracode):
             candidate = HarnessPick(harness=selected, launch_mode=start_launch_mode(harness=selected),
-                                    model=stored.model, effort=stored.effort, ultracode=stored.ultracode, mode="manual")
+                                    model=stored.model, effort=stored.effort, ultracode=stored.ultracode, mode=mode)
             if available(candidate):
                 default = candidate
     if default is not None:
-        return StartPrefill(prefill=default.model_copy(update={"mode": "manual"}), prefill_source="user_default")
-    pick = HarnessPick(harness=selected, launch_mode=start_launch_mode(harness=selected), mode="manual")
+        return StartPrefill(prefill=default.model_copy(update={"mode": mode}), prefill_source="user_default")
+    pick = HarnessPick(harness=selected, launch_mode=start_launch_mode(harness=selected), mode=mode)
     return StartPrefill(prefill=pick, prefill_source="harness_default")
