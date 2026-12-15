@@ -3,8 +3,11 @@
 import uuid
 from datetime import date
 from typing import Annotated, Literal, get_args
+from urllib.parse import urlsplit
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+from cowork.factory.source_text import strip_hidden_characters
 
 
 FlowAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_review", "coordinator"]
@@ -90,6 +93,12 @@ class WorkItemRepository(WorkItemFields):
     repo: str
     base_branch: str
     branch_created_at: AwareDatetime | None = None
+    #: The repository's facts tier as ``host/owner/path``, lowercased, such as ``github.com/mindsdb/cowork-server``:
+    #: the name an outside edit's ``memory_change.repo`` and Memories' list give it. The sidecar stores the tier the
+    #: Project's repository named when the work item selected it, and answers it while the Project's repository still
+    #: names that tier. None when the Project no longer holds the repository, or its remote names no tier or another
+    #: one, on another host or at another path. Mirrored as tier_key in cowork's src/renderer/cowork/factory/workItems.ts.
+    tier_key: str | None = None
 
 
 class ConfirmedWorktree(WorkItemFields):
@@ -135,9 +144,13 @@ class SavedPrompt(WorkItemFields):
     saved_at: AwareDatetime
 
 
+#: A to-do is the person's own note of work: a Draft no agent works on until Start makes it a work item.
+ItemType = Literal["work_item", "todo"]
+
+
 class WorkItem(WorkItemFields):
     id: str
-    item_type: Literal["work_item", "todo"] = "work_item"
+    item_type: ItemType = "work_item"
     title: NonemptyText
     state: WorkItemState = "draft"
     flow_step: FlowAgent | None = "start_work"
@@ -147,6 +160,10 @@ class WorkItem(WorkItemFields):
     origin: Origin | None = None
     repositories: list[WorkItemRepository] = Field(default_factory=list)
     work_kind: WorkKind | None = None
+    #: Whether the kind is fixed: a kind the user picked, in the Start box once Start work started or with Change
+    #: on a started work item, or an agent's pick once the agent after Start work started. An agent's pick that
+    #: isn't fixed yet takes the user's Change.
+    work_kind_fixed: bool = False
     owner_user_id: NonemptyText
     session_ids: list[str] = Field(default_factory=list)
     parts_requested: int | None = None
@@ -197,18 +214,134 @@ class WorkItemCreate(WorkItemFields):
     due: CalendarDate | None = None
 
 
+#: The most characters a to-do's typed note or quoted selection may hold.
+TODO_TEXT_MAX_CHARS = 20_000
+#: The most characters a to-do's title may hold as sent, the Library's title limit (``LIBRARY_MAX_TITLE_CHARS``),
+#: since the title also names the to-do's note page. Mirrored as TODO_TITLE_MAX in cowork's
+#: src/shared/factory-contract.ts.
+TODO_TITLE_MAX_CHARS = 512
+#: A Linear identifier the capture may look up, such as ``NW-128``.
+TICKET_REF_PATTERN = r"^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,8}$"
+#: The most ticket-like words a capture sends for its Linear lookup.
+TICKET_REFS_MAX = 3
+#: The most characters an origin's page or session id may hold.
+ORIGIN_ID_MAX_CHARS = 128
+#: The most characters an origin's web address may hold.
+ORIGIN_URL_MAX_CHARS = 2048
+#: Each refusal the to-do routes and a to-do's Start answer for the to-do itself. Mirrored as TODO_REFUSALS in
+#: cowork's src/shared/factory-contract.ts.
+TODO_REFUSALS: tuple[str, ...] = ("not_removable", "not_a_draft_todo", "not_a_todo", "origin_page_unknown")
+#: Each ``LibraryError`` code a to-do's Start can meet while it saves the Start text as the to-do's note, which
+#: the Start answers as 409 ``{"reason": code}``: a note file replaced by a link, unreadable, not text or over the
+#: size limit (``library._keep_outside_edit_before_save``), and a base version the note doesn't have
+#: (``library._save_as_user``). Mirrored as TODO_NOTE_REFUSALS in cowork's src/shared/factory-contract.ts.
+TODO_NOTE_REFUSALS: tuple[str, ...] = (
+    "page_file_link", "page_file_unreadable", "page_file_not_text", "page_file_too_large", "invalid_argument",
+)
+
+
+def _todo_title(title: str) -> str:
+    """A to-do's title on one line with no hidden characters, as ``normalize_source_title``
+    (``cowork.factory.source_page_body``) makes a source page's title: every control, bidi and Unicode tag character
+    dropped, and every run of whitespace, line ends included, one space."""
+    normalized = " ".join(strip_hidden_characters(text=title).split())
+    if not normalized:
+        raise ValueError("a to-do's title needs visible text")
+    return normalized
+
+
+TodoTitle = Annotated[str, Field(min_length=1, max_length=TODO_TITLE_MAX_CHARS), AfterValidator(_todo_title)]
+TicketRef = Annotated[str, Field(pattern=TICKET_REF_PATTERN)]
+
+
+class TodoCapture(WorkItemFields):
+    """The window's capture of a to-do: a Draft with no agent, its note and where it came from."""
+
+    title: TodoTitle
+    project_id: str
+    note: Annotated[str, Field(max_length=TODO_TEXT_MAX_CHARS)] | None = None
+    quote: Annotated[str, Field(max_length=TODO_TEXT_MAX_CHARS)] | None = None
+    #: One source: a Library page and its line, an agent's session, or a web address.
+    origin: Origin | None = None
+    priority: Priority = 0
+    due: CalendarDate | None = None
+    #: The ticket-like words of the title, in order. The capture links the first one the Project's Linear team
+    #: names (``cowork.factory.todos.ticket_source``).
+    ticket_refs: Annotated[list[TicketRef], Field(max_length=TICKET_REFS_MAX)] | None = None
+
+    @field_validator("origin")
+    @classmethod
+    def _one_source(cls, origin: Origin | None) -> Origin | None:
+        """A capture's origin names exactly one source, within its bounds. The rules hold here, where a capture
+        writes an origin, so a work item's read never fails on an origin stored before them."""
+        if origin is None:
+            return None
+        if sum(value is not None for value in (origin.page_id, origin.session_id, origin.url)) != 1:
+            raise ValueError("an origin names one source: a page, a session or a web address")
+        if any(len(value) > ORIGIN_ID_MAX_CHARS for value in (origin.page_id, origin.session_id) if value is not None):
+            raise ValueError(f"an origin's page or session id holds at most {ORIGIN_ID_MAX_CHARS} characters")
+        if origin.line is not None and (origin.page_id is None or origin.line < 1):
+            raise ValueError("a line needs its page and counts from 1")
+        if origin.url is not None:
+            _origin_url(url=origin.url)
+        return origin
+
+
+def _origin_url(*, url: str) -> None:
+    """Refuse a web address that isn't a plain http or https link, or that carries a user name or password, as
+    ``start_box._source`` refuses one."""
+    if len(url) > ORIGIN_URL_MAX_CHARS:
+        raise ValueError(f"an origin's web address holds at most {ORIGIN_URL_MAX_CHARS} characters")
+    try:
+        parsed = urlsplit(url)
+        # A port urlsplit can't read refuses here.
+        parsed.port
+    except ValueError:
+        raise ValueError("an origin's web address is an http or https link") from None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or "\\" in url:
+        raise ValueError("an origin's web address is an http or https link")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("an origin's web address carries no user name or password")
+
+
+#: The most characters one comment on a to-do may hold.
+COMMENT_BODY_MAX_CHARS = 10_000
+#: A comment holds at least one character that isn't whitespace.
+CommentBody = Annotated[str, Field(min_length=1, max_length=COMMENT_BODY_MAX_CHARS, pattern=r"\S")]
+
+
+class WorkItemCommentCreate(WorkItemFields):
+    body: CommentBody
+
+
+class WorkItemComment(WorkItemFields):
+    id: str
+    work_item_id: str
+    body: CommentBody
+    created_at: AwareDatetime
+
+
+class WorkItemComments(WorkItemFields):
+    """A work item's comments, oldest first."""
+
+    comments: list[WorkItemComment]
+
+
 class WorkItemPatch(WorkItemFields):
+    """The fields a PATCH sets; an absent field stays as it is. ``"due": null`` clears the due date, and
+    ``"work_kind": null`` clears the kind of a work item no agent has started (``work_items.patch_work_item``)."""
+
     title: Annotated[NonemptyText, Field(pattern=r"\S")] | None = None
     work_kind: WorkKind | None = None
     repositories: list[RepositorySelection] | None = None
     priority: Priority | None = None
     due: CalendarDate | None = None
 
-    @field_validator("title", "work_kind", "repositories", "priority", mode="before")
+    @field_validator("title", "repositories", "priority", mode="before")
     @classmethod
     def require_value_when_present(cls, value: object) -> object:
         if value is None:
-            raise ValueError("only the due date can be cleared with null")
+            raise ValueError("only the due date and the kind of work can be cleared with null")
         return value
 
 

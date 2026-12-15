@@ -73,7 +73,7 @@ def _serve_local_engine(*, factory_home, tmp_path, monkeypatch, test_key: bool):
     monkeypatch.setattr(coding, "_model_levels", lambda _: None)
     monkeypatch.setattr(coding_service, "get_coding_service", lambda: service)
     if test_key:
-        monkeypatch.setattr(coding, "_credentials", lambda _: CREDS)
+        monkeypatch.setattr(coding, "_credentials", lambda *_: CREDS)
         monkeypatch.setattr(user_settings, "get_user_settings", lambda *_: settings)
     yield service, engine
     service.close_all()
@@ -974,11 +974,11 @@ async def test_direct_status_can_open_during_another_factory_start(api, body, lo
     opening, release = threading.Event(), threading.Event()
     open_runtime = service.runtimes.open_locked
 
-    def hold_direct(task, credentials):
+    def hold_direct(task, credentials, **options):
         if not task.factory_owned:
             opening.set()
             assert release.wait(timeout=8)
-        return open_runtime(task, credentials)
+        return open_runtime(task, credentials, **options)
 
     monkeypatch.setattr(service.runtimes, "open_locked", hold_direct)
     async with api as client:

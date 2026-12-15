@@ -34,7 +34,7 @@ FINDINGS_KIND = "findings"
 
 DROPPED_REASON = "A newer version of the page is available"
 ANSWERED_ON_PAGE_REASON = "answered on the page"
-TRASHED_REASON = "The page moved to the Trash"
+TRASHED_REASON = "The page was archived"
 
 class CrossedAnswer(NamedTuple):
     """An Inbox answer that a writer's save based on an earlier version left out, to write back under its item."""
@@ -90,8 +90,8 @@ def sync_page_asks_in_transaction(
 
     ``crossing_base`` is the base version of a writer's ``library_write`` or
     of the user's save from the editor, and None for every other version: a
-    restored version, an outside edit, an answer's version or a Restore from
-    the Trash. The result lists the Inbox answers such a save dropped although
+    restored version, an outside edit, an answer's version or a Restore of
+    an archived page. The result lists the Inbox answers such a save dropped although
     it was based on a version before them; the caller writes those back as a
     version by the user, and no ask opens for them.
     """
@@ -150,7 +150,7 @@ def sync_page_asks_in_transaction(
 
 
 def withdraw_page_asks_in_transaction(*, session: Session, page: LibraryPageRow) -> None:
-    """Withdraw the page's open asks as it moves to the Trash. Restore opens them again from its head."""
+    """Withdraw the page's open asks as it is archived. Restore opens them again from its head."""
     for row in session.exec(select(AskRow).where(
         AskRow.page_id == page.page_id, AskRow.user_id == page.owner_user_id, AskRow.project_id == page.project_id,
         AskRow.state == "open", col(AskRow.kind) == "question",

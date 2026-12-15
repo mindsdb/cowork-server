@@ -37,24 +37,33 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import NamedTuple
+from uuid import uuid4
+
+import sqlalchemy as sa
 
 from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
+from cowork.coding.anthropic_access import desktop_access
+from cowork.common.settings.app_settings import caller_inference_origin
+from cowork.factory.claude_proxy_usage import payer_periods
 from cowork.factory.events import LaunchPick, LaunchMode
 from cowork.factory.mindshub_usage import (
-    EngineInferenceCredential,
+    InferenceCredential,
     MindshubTotal,
     MindshubUsageUnavailable,
     StoreOutcome,
+    clear_incomplete_mindshub_total,
     engine_inference_credential,
     engine_langfuse_ids,
     mindshub_total_missing,
+    keep_previous_total,
     read_mindshub_total,
     store_mindshub_total,
 )
-from cowork.factory.models import FactoryMindshubRead, FactorySessionRecordRow
+from cowork.factory.models import FactoryClaudeUsagePeriod, FactoryMindshubRead, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -81,12 +90,21 @@ IDLE_WAIT_S = 60.0
 ERROR_WAIT_S = 5.0
 
 
+class UsageTarget(NamedTuple):
+    """A snapshot of where this harness sent requests and which session ids it used."""
+
+    ids: list[str]
+    credential: InferenceCredential | None
+    period_id: str | None = None
+    saved_key_digest: str | None = None
+
+
 @dataclass(frozen=True)
 class MindshubSource:
     """How to tell that MindsHub served an agent, and the Langfuse ids its requests carried."""
 
     served: Callable[[FactorySessionRecordRow], bool]
-    ids: Callable[[Session, FactorySessionRecordRow], list[str]]
+    target: Callable[[Session, FactoryMindshubRead], UsageTarget | None]
 
 
 def _launch_mode(*, record: FactorySessionRecordRow) -> LaunchMode | None:
@@ -100,14 +118,35 @@ def _launch_mode(*, record: FactorySessionRecordRow) -> LaunchMode | None:
         return None
 
 
-def _engine_ids(session: Session, record: FactorySessionRecordRow) -> list[str]:
-    return engine_langfuse_ids(session=session, session_id=record.session_id)
+def _engine_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
+    credential = engine_inference_credential()
+    if credential is None:
+        return None
+    return UsageTarget(engine_langfuse_ids(session=session, session_id=mark.session_id), credential)
 
 
-def _no_recorded_ids(session: Session, record: FactorySessionRecordRow) -> list[str]:
-    # A MindsHub tab's requests don't record the id they send MindsHub yet,
-    # so its read finds no id and sends nothing.
-    return []
+def _claude_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
+    if mark.claude_proxy_account is None:
+        return UsageTarget([], None)
+    generation = desktop_access.generation
+    identity = desktop_access.identity
+    credential = desktop_access.billing_credential()
+    if identity is None or credential is None or desktop_access.generation != generation:
+        return None
+    origin = caller_inference_origin().rstrip("/")
+    period = session.exec(payer_periods(
+        session_id=mark.session_id, identity=identity, origin=origin, key_digest=credential.saved_key_digest,
+        credential_fingerprint=credential.fingerprint,
+    ).where(FactoryClaudeUsagePeriod.needs_read,
+            col(FactoryClaudeUsagePeriod.exhausted_seq).is_distinct_from(mark.mark_seq),
+    )).first()
+    if period is None:
+        pending = session.exec(select(FactoryClaudeUsagePeriod.gateway_id).where(
+            FactoryClaudeUsagePeriod.session_id == mark.session_id, FactoryClaudeUsagePeriod.needs_read,
+        )).first()
+        return None if pending else UsageTarget([], None)
+    return UsageTarget([period.gateway_id], InferenceCredential(minds_url=origin, api_key=credential.value),
+                       period.gateway_id, credential.saved_key_digest)
 
 
 #: Each MindsHub-served harness, by ``FactorySessionRecordRow.agent``. Codex
@@ -115,8 +154,8 @@ def _no_recorded_ids(session: Session, record: FactorySessionRecordRow) -> list[
 #: "Claude · MindsHub" launch only. An Anton launch records no MindsHub-or-key
 #: choice, so it cannot be attributed here. A Codex tab uses its own sign-in.
 MINDSHUB_SOURCES: dict[str, MindshubSource] = {
-    "codex_engine": MindshubSource(served=lambda record: True, ids=_engine_ids),
-    "claude_code": MindshubSource(served=lambda record: _launch_mode(record=record) == "mindshub", ids=_no_recorded_ids),
+    "codex_engine": MindshubSource(served=lambda record: True, target=_engine_target),
+    "claude_code": MindshubSource(served=lambda record: _launch_mode(record=record) == "mindshub", target=_claude_target),
 }
 
 
@@ -132,6 +171,10 @@ def _mark(*, session: Session, session_id: str, now: datetime) -> None:
     if mark is None:
         mark = FactoryMindshubRead(session_id=session_id)
         session.add(mark)
+    if mark.claude_usage_id:
+        period = session.get(FactoryClaudeUsagePeriod, mark.claude_usage_id)
+        if period is not None:
+            period.needs_read = True
     mark.due_at = now + READ_DELAY
     mark.mark_seq += 1
     mark.attempts = 0
@@ -172,7 +215,9 @@ def number_past_deleted_mark(*, session: Session, session_id: str, deleted_mark_
     such a read from storing. The row holds no read due, so the agent's next
     trigger, or the next start's sweep, marks it.
     """
-    session.add(FactoryMindshubRead(session_id=session_id, mark_seq=deleted_mark_seq + 1))
+    record = session.get(FactorySessionRecordRow, session_id)
+    usage_id = str(uuid4()) if record is not None and record.agent == "claude_code" else None
+    session.add(FactoryMindshubRead(session_id=session_id, mark_seq=deleted_mark_seq + 1, claude_usage_id=usage_id))
 
 
 def _unread(*, record: FactorySessionRecordRow, mark: FactoryMindshubRead | None) -> bool:
@@ -246,7 +291,7 @@ def _retry_at(*, attempts: int, limit: int, now: datetime) -> datetime | None:
     return now + RETRY_DELAY * 2 ** (attempts - 1) if attempts < limit else None
 
 
-def _read(*, due: _DueRead, credential: EngineInferenceCredential | None) -> _ReadResult:
+def _read(*, due: _DueRead, credential: InferenceCredential | None) -> _ReadResult:
     """The read's total, and whether it failed."""
     if not due.ids:
         return _ReadResult(total=None, failed=False)
@@ -287,12 +332,50 @@ def _settle(*, mark: FactoryMindshubRead, due: _DueRead, total: MindshubTotal | 
         mark.read_activity_at = None
 
 
+def _store_period(period: FactoryClaudeUsagePeriod, total: MindshubTotal) -> StoreOutcome:
+    if keep_previous_total(period.usd_micros, period.unpriced_requests, total):
+        return "kept"
+    period.covered = True
+    period.usd_micros = total.usd_micros
+    period.unpriced_requests = total.unpriced_requests
+    period.truncated = total.truncated
+    return "stored"
+
+
+def _finish_period_read(session: Session, mark: FactoryMindshubRead, *, now: datetime, publish: bool) -> None:
+    periods = session.exec(select(FactoryClaudeUsagePeriod).where(
+        FactoryClaudeUsagePeriod.session_id == mark.session_id,
+    )).all()
+    # A waiting payer stays pending even when another payer supplied a complete estimate.
+    # No partial sum is presented as a whole-run number.
+    if publish:
+        if any(not p.covered for p in periods):
+            clear_incomplete_mindshub_total(session=session, session_id=mark.session_id)
+        else:
+            amounts = [p.usd_micros for p in periods if p.usd_micros is not None]
+            try:
+                total = MindshubTotal(usd_micros=sum(amounts) if amounts else None,
+                                      unpriced_requests=sum(p.unpriced_requests or 0 for p in periods),
+                                      truncated=any(p.truncated for p in periods))
+            except ValidationError:
+                # Each subtotal fits SQLite on its own. Their sum may not.
+                logger.warning("factory_mindshub_aggregate_too_large", extra={"session_id": mark.session_id})
+                clear_incomplete_mindshub_total(session=session, session_id=mark.session_id)
+                mark.read_activity_at = None
+            else:
+                store_mindshub_total(session=session, session_id=mark.session_id, total=total, from_payer_subtotals=True)
+    if mark.due_at is None and any(p.needs_read for p in periods):
+        mark.read_activity_at = None
+        if any(p.needs_read and p.exhausted_seq != mark.mark_seq for p in periods):
+            mark.due_at = now
+            mark.attempts = 0
+
+
 def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
     """Read the earliest due session's MindsHub total and store it.
 
-    Returns how long the worker may sleep: 0 after a read, since another may
-    be due, else the time to the next due mark, at most ``IDLE_WAIT_S``.
-    While no MindsHub key is set, reads wait and the answer's
+    Returns 0 after a read. A session waiting on its payer yields to another
+    due session. When every due session needs a credential, the answer's
     ``wake_on_commit`` is False. A failing read gets up to ``MAX_ATTEMPTS``
     tries per mark. A read that leaves requests unpriced, or whose figures
     ``store_mindshub_total`` kept, gets up to ``UNPRICED_ATTEMPTS`` tries per
@@ -303,36 +386,50 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
     no mark with the read's number (``number_past_deleted_mark``).
     """
     at = now or datetime.now(UTC)
+    next_wait = None
     with read_transaction(db_uri=db_uri) as session:
-        mark = session.exec(
-            select(FactoryMindshubRead).where(col(FactoryMindshubRead.due_at).is_not(None))
-            .order_by(col(FactoryMindshubRead.due_at)).limit(1)
-        ).first()
-        if mark is None or mark.due_at is None:
-            return NextRead(IDLE_WAIT_S)
-        if mark.due_at > at:
-            return NextRead(min((mark.due_at - at).total_seconds(), IDLE_WAIT_S))
-        record = session.get(FactorySessionRecordRow, mark.session_id)
-        source = _source(record=record)
-        # Read once, and only for a due read: settings load fresh on each call.
-        # The wait below and the read then use the same key.
-        credential = engine_inference_credential() if source is not None else None
-        if source is not None and credential is None:
-            # A read with ids can't run without the key, so the whole queue
-            # waits for it rather than spending tries; a mark with no ids waits too.
-            return NextRead(IDLE_WAIT_S, wake_on_commit=False)
-        ids: list[str] | None = None
-        lookup_failed = False
-        if source is not None and record is not None:
+        queue = session.exec(
+            select(FactoryMindshubRead, FactorySessionRecordRow)
+            .outerjoin(FactorySessionRecordRow, FactorySessionRecordRow.session_id == FactoryMindshubRead.session_id)
+            .where(col(FactoryMindshubRead.due_at).is_not(None))
+            .order_by(col(FactoryMindshubRead.due_at))
+            .execution_options(yield_per=16)
+        )
+        blocked: list[tuple[str, int]] = []
+        for mark, record in queue:
+            if mark.due_at > at:
+                next_wait = NextRead(min((mark.due_at - at).total_seconds(), IDLE_WAIT_S))
+                break
+            source = _source(record=record)
+            lookup_failed = False
             try:
-                ids = source.ids(session, record)
+                target = source.target(session, mark) if source else UsageTarget([], None)
             except Exception:
                 logger.exception("factory_mindshub_ids_failed", extra={"session_id": mark.session_id})
                 lookup_failed = True
-        due = _DueRead(
-            session_id=mark.session_id, mark_seq=mark.mark_seq,
-            activity_at=record.last_activity_at if record is not None else at, ids=ids,
-        )
+                target = UsageTarget([], None)
+            if target is None:
+                # Waiting for this payer must not hold up the other sessions in the queue.
+                blocked.append((mark.session_id, mark.mark_seq))
+                continue
+            credential = target.credential
+            due = _DueRead(
+                session_id=mark.session_id, mark_seq=mark.mark_seq,
+                activity_at=record.last_activity_at if record is not None else at, ids=target.ids,
+            )
+            break
+        else:
+            return NextRead(IDLE_WAIT_S, wake_on_commit=not blocked)
+    if blocked:
+        # Move the blocked prefix once, so each ready session does not traverse it again.
+        with write_transaction(db_uri=db_uri) as session:
+            key = sa.tuple_(FactoryMindshubRead.session_id, FactoryMindshubRead.mark_seq)
+            for group in batched(blocked, 250):
+                session.execute(sa.update(FactoryMindshubRead).where(
+                    key.in_(group), col(FactoryMindshubRead.due_at) <= at,
+                ).values(due_at=at + timedelta(seconds=IDLE_WAIT_S)).execution_options(synchronize_session=False))
+    if next_wait is not None:
+        return next_wait
     total, failed = _read(due=due, credential=credential)
     failed = failed or lookup_failed
     retry_from = now or datetime.now(UTC)
@@ -343,13 +440,23 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
             # A newer mark landed during the read, and its own read follows, or
             # a records delete took the mark with the figures the read summed.
             return NextRead(0.0)
+        period = session.get(FactoryClaudeUsagePeriod, target.period_id) if target.period_id else None
+        if period is not None and period.legacy_digest:
+            period.legacy_digest = False
+            period.key_digest = target.saved_key_digest
+            if mark.claude_usage_id == period.gateway_id:
+                mark.claude_proxy_key_digest = target.saved_key_digest
         if total is not None:
-            outcome = store_mindshub_total(session=session, session_id=due.session_id, total=total)
-        uncovered = (
-            not failed and total is None and bool(due.ids)
-            and mindshub_total_missing(session=session, session_id=due.session_id)
+            outcome = (_store_period(period, total) if period is not None else
+                       store_mindshub_total(session=session, session_id=due.session_id, total=total))
+        uncovered = not failed and total is None and bool(due.ids) and (
+            period is not None or mindshub_total_missing(session=session, session_id=due.session_id)
         )
         _settle(mark=mark, due=due, total=total, outcome=outcome, failed=failed, uncovered=uncovered, now=retry_from)
+        if period is not None:
+            period.needs_read = mark.due_at is not None or mark.read_activity_at is None
+            period.exhausted_seq = mark.mark_seq if period.needs_read and mark.due_at is None else None
+            _finish_period_read(session, mark, now=retry_from, publish=total is not None and outcome != "kept")
     return NextRead(0.0)
 
 

@@ -17,11 +17,13 @@ planted, and records the text its agent gets at its go and at its relaunch (``St
 Nothing a case records names a session id, a path or a time. The work item's id, a new UUID in each store, and its
 short form stand as placeholders, so a capture holds each text as the agent got it otherwise.
 
-The module imports only what bde243d45 had. test_standards_both_ways.py runs it at the head, after it saves all three
-standards through the route desktop calls, or saves none. The same module ran in an export of bde243d45, which has no
-standards, to capture the fixture fixtures/standards_launches_bde243d45.json: run there as a test file, with
-STANDARDS_BOTH_WAYS_CAPTURE naming the fixture's path and STANDARDS_BOTH_WAYS_COMMIT the commit,
-``test_capture_launches`` runs every case and writes the fixture once all of them ran.
+test_standards_both_ways.py runs it at the head, after it saves all three standards through the route desktop calls,
+or saves none. The same module ran in an export of the tree that adds the fixture
+fixtures/standards_launches_4ce9ed78f.json, with no standard saved, to capture it: run there as a test file, with
+STANDARDS_BOTH_WAYS_CAPTURE naming the fixture's path and STANDARDS_BOTH_WAYS_COMMIT the factory-m0 commit the tree
+merged in last, ``test_capture_launches`` runs every case and writes the fixture once all of them ran. That commit
+names the fixture but doesn't produce it: an export of 4ce9ed78f gives the Claude Code texts without this tree's plan
+mode lines.
 """
 
 import os
@@ -64,8 +66,12 @@ from tests.factory.test_launch_go import (  # noqa: F401 - store is the capture'
 HARNESSES: tuple[StartHarness, ...] = ("claude_code", "codex_tab", "codex_engine")
 #: The engine session's own developer instructions, which its runtime composes after the frame.
 ENGINE_INSTRUCTIONS = "Keep each commit to one change, and run the tests before it."
-#: A kind whose flow holds the agent, for each agent whose frame the store's work item, which has no kind, can't hold.
-_KINDS: dict[FlowAgent, WorkKind] = {"debug": "debug", "answer": "general", "pr_review": "pr_review"}
+#: The kind the store's work item, which has none, takes before each agent's go: one whose flow holds the agent. The
+#: frame of Start work on a work item with no kind has its own test (test_launch_frame.py).
+_KINDS: dict[FlowAgent, WorkKind] = {
+    "start_work": "feature", "build": "feature", "review": "feature", "debug": "debug", "answer": "general",
+    "pr_review": "pr_review",
+}
 #: The capture's settings: the fixture's path, and the commit the run is at.
 CAPTURE_PATH_VAR = "STANDARDS_BOTH_WAYS_CAPTURE"
 CAPTURE_COMMIT_VAR = "STANDARDS_BOTH_WAYS_COMMIT"
@@ -93,7 +99,8 @@ class StandardsLaunch(BaseModel):
 
 
 class StandardsLaunches(BaseModel):
-    """A fixture: every case's go and relaunch in ``CASES`` order, with the commit they ran at."""
+    """A fixture: every case's go and relaunch in ``CASES`` order, with the factory-m0 commit their tree merged in
+    last."""
 
     commit: str
     launches: list[StandardsLaunch]

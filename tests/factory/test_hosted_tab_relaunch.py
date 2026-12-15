@@ -27,6 +27,7 @@ from cowork.factory import records_delete as records_delete_module
 from cowork.factory import relaunch as relaunch_module
 from cowork.factory.ask_broker import RELAUNCH_WITHDRAW_REASON, get_ask_broker
 from cowork.factory.ask_records import Ask, Grant
+from cowork.factory.claude_permission_asks import go_mode
 from cowork.factory.contract import (
     ERROR_SKILL_HEADER,
     ERROR_SKILL_LAYER_HEADER,
@@ -41,13 +42,16 @@ from cowork.factory.contract import (
     SESSION_END_PATH,
     STOP_NOW_PATH,
 )
+from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.library import write_page
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, FactoryWorkItemRow,
+)
 from cowork.factory.records import LibraryUpdateSessionRecord, launch_pick, read_session_record
 from cowork.factory.records_delete import RecordsDeleteCleanupFailed, delete_agent_records, delete_all_records
 from cowork.factory.session_launches import active_launch_named
@@ -60,8 +64,9 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory.test_factory_mcp import kept_versions, library_call
 from tests.factory.test_launch_go import (  # noqa: F401
-    DESKTOP, HARNESS_VERSION, OWNER, PICK, START_HEADERS, WINDOW, Store, _client, _start_request, _your_start_work,
-    check, launches_of, plant_memory, recorded_go, refused_skill, start_work_frame, store,
+    DESKTOP, HARNESS_VERSION, OWNER, PICK, REPOSITORY_FACTS_LINE, START_HEADERS, WINDOW, Store, _client, _start_request,
+    _your_start_work, check, launches_of, plant_memory, plant_repository_facts, recorded_go, refused_skill,
+    start_work_frame, store,
 )
 
 PID = 4242
@@ -84,10 +89,10 @@ def seq_headers(*, seq: int) -> dict[str, str]:
     return {**DESKTOP, LAUNCH_SEQ_HEADER: str(seq)}
 
 
-def spawn_body(*, agent: Agent, pid: int = PID) -> dict:
+def spawn_body(*, agent: Agent, pid: int = PID, permission_pick: str | None = "default") -> dict:
     return {
         "harness_session_id": agent.conversation, "pid": pid, "cwd": "/work/wt", "worktree": "wt-1",
-        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": "default", "cowork_tools": "flags",
+        "extra_dirs": ["/work/other"], "resume_effort": "xhigh", "permission_pick": permission_pick, "cowork_tools": "flags",
     }
 
 
@@ -114,9 +119,11 @@ def worked(*, store: Store, agent: Agent, turns: int, work_item_id: str | None =
         ))
 
 
-async def spawned(*, client: httpx.AsyncClient, agent: Agent, seq: int | None = None, pid: int = PID) -> None:
+async def spawned(*, client: httpx.AsyncClient, agent: Agent, seq: int | None = None, pid: int = PID,
+                  permission_pick: str | None = "default") -> None:
     put = await client.put(HOSTED_TAB_PATH.format(session_id=agent.session_id),
-                           headers=seq_headers(seq=seq or agent.launch_seq), json=spawn_body(agent=agent, pid=pid))
+                           headers=seq_headers(seq=seq or agent.launch_seq),
+                           json=spawn_body(agent=agent, pid=pid, permission_pick=permission_pick))
     assert put.status_code == 204, put.text
 
 
@@ -258,16 +265,25 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
         assert listed["launch_seq"] == second.seq
 
 
+async def test_a_relaunch_names_the_work_items_repositories_and_their_fact_counts(store,
+                                                                                add_work_item_project_resources):
+    plant_repository_facts(store, add_resources=add_work_item_project_resources)
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        await exited(client=client, agent=agent, quitting=True)
+        response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert response.status_code == 200, response.text
+    assert response.json()["memory_md"] == f"{start_work_frame(store)}\n\n{REPOSITORY_FACTS_LINE}"
+
+
 @pytest.mark.parametrize(("quitting", "recovery_intent"), [(False, "restore"), (True, "restore"), (True, "resume")],
                          ids=["crash", "graceful-restore", "graceful-resume"])
-async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, monkeypatch, quitting, recovery_intent):
+async def test_hosted_restore_keeps_the_recorded_payer_until_a_personal_process_registers(store, quitting, recovery_intent):
     """A recorded hosted conversation keeps its payer on restore until the user explicitly changes it."""
     async with _client() as client:
         recorded_go(store, pick=PICK.model_copy(update={"launch_mode": "mindshub"}))
         session_id = str(uuid4())
-        with monkeypatch.context() as metered:
-            metered.setattr("cowork.factory.launches.waiting_for_served_model_records", lambda **_: False)
-            launch = await check(client, session_id=session_id)
+        launch = await check(client, session_id=session_id)
         assert launch.status_code == 200, launch.text
         assert (launch.json()["launch_mode"], launch.json()["project_id"]) == ("mindshub", store.project_id)
         agent = Agent(session_id, launch.json()["launch_seq"], str(uuid4()))
@@ -276,13 +292,7 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
         if quitting:
             await exited(client=client, agent=agent, quitting=True)
         assert hosted_tab(store=store, session_id=session_id).launch_mode == "mindshub"
-        held = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
-        assert (held.status_code, held.json()) == (409, {"detail": "mindshub_cost_records_pending"})
-        assert len(launches_of(store)) == 1
-        # The automatic restore keeps the same conversation and approved billing path.
-        with monkeypatch.context() as metered:
-            metered.setattr("cowork.factory.relaunch.waiting_for_served_model_records", lambda **_: False)
-            restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
+        restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
         assert restored.status_code == 200, restored.text
         data = restored.json()
         assert (data["launch_mode"], data["project_id"], data["harness_session_id"]) == ("mindshub", store.project_id, agent.conversation)
@@ -300,8 +310,6 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
 
         for payer in ("own_login", "mindshub"):
             assert (await choose(payer, seq, with_proof=False)).status_code == 403
-        retry = await choose("mindshub", seq)
-        assert (retry.status_code, retry.json()) == (409, {"detail": "mindshub_cost_records_pending"})
         selected = await choose("own_login", seq)
         assert (selected.status_code, selected.json()["launch_mode"]) == (200, "own_login")
         seq = selected.json()["launch_seq"]
@@ -309,9 +317,12 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
         await exited(client=client, agent=agent, seq=seq, quitting=True, exit_code=None, pid=None)
         assert hosted_tab(store=store, session_id=session_id).launch_mode == "mindshub"
         automatic = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
-        assert (automatic.status_code, automatic.json()) == (409, {"detail": "mindshub_cost_records_pending"})
-        retry = await choose("mindshub", seq)
-        assert (retry.status_code, retry.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        assert automatic.status_code == 200, automatic.text
+        assert (automatic.json()["launch_mode"], automatic.json()["harness_session_id"]) == ("mindshub", agent.conversation)
+        seq = automatic.json()["launch_seq"]
+        await spawned(client=client, agent=agent, seq=seq)
+        if quitting:
+            await exited(client=client, agent=agent, seq=seq, quitting=True)
         personal = await choose("own_login", seq)
         assert personal.status_code == 200, personal.text
         assert (personal.json()["launch_mode"], personal.json()["project_id"]) == ("own_login", store.project_id)
@@ -499,7 +510,7 @@ async def stop_now(*, client: httpx.AsyncClient, agent: Agent) -> None:
     assert stopped.status_code == 200, stopped.text
 
 
-async def test_a_stopped_agent_is_not_restored_and_its_resume_keeps_it_stopped(store):
+async def test_a_stopped_agent_is_not_restored_and_its_resume_takes_it_out_of_stopped(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)
         await stop_now(client=client, agent=agent)
@@ -510,13 +521,13 @@ async def test_a_stopped_agent_is_not_restored_and_its_resume_keeps_it_stopped(s
         assert (refused.status_code, refused.json()) == (409, {"detail": "not_restorable"})
         resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert resumed.status_code == 200, resumed.text
-    assert state_of(store=store, session_id=agent.session_id) == "stopped"
+    assert state_of(store=store, session_id=agent.session_id) == "starting"
 
 
-async def test_a_stopped_agent_left_by_a_crash_is_resumed_and_stays_stopped(store):
+async def test_a_stopped_agent_left_by_a_crash_is_resumed_out_of_stopped(store):
     """Stop keeps the process, so a crash or a power loss leaves a Stopped
     agent's launch open with no exit receipt. A restore leaves it Stopped,
-    and the user's Resume brings it back."""
+    and the user's Resume brings it back out of Stopped."""
     async with _client() as client:
         agent = await launched(client=client, store=store)
         await stop_now(client=client, agent=agent)
@@ -528,7 +539,7 @@ async def test_a_stopped_agent_left_by_a_crash_is_resumed_and_stays_stopped(stor
         resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert resumed.status_code == 200, resumed.text
     assert launches_of(store)[-1].data["relaunch"] == "resume"
-    assert state_of(store=store, session_id=agent.session_id) == "stopped"
+    assert state_of(store=store, session_id=agent.session_id) == "starting"
 
 
 async def test_a_codex_engine_session_is_never_relaunched(store):
@@ -712,6 +723,9 @@ async def test_only_desktop_main_relaunches_for_the_signed_in_account(store, mon
 
 
 async def test_a_relaunch_copies_the_attempt_so_a_later_redo_counts_on(store):
+    # A work item with no kind runs Start work alone, so Build's relaunch needs a kind whose flow holds Build.
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).work_kind = "feature"
     agent = Agent(session_id=str(uuid4()), launch_seq=0, conversation=str(uuid4()))
     pick = ev.HarnessPick(harness="claude_code", model="claude-opus-5-5", mode="auto", launch_mode="own_login", effort="high")
     first = append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
@@ -915,6 +929,68 @@ async def test_the_relaunched_tab_keeps_the_last_reported_mode(store, reported, 
         # The new process's row keeps the last mode until its own hooks report one.
         await spawned(client=client, agent=agent, seq=response.json()["launch_seq"], pid=PID + 1)
     assert hosted_tab(store=store, session_id=agent.session_id).permission_mode == reported
+
+
+async def prompted(*, store: Store, agent: Agent, launch_seq: int, mode: str, source: str) -> None:
+    """A prompt in the process of launch ``launch_seq``, through the hook route, whose hooks report the
+    permission mode the agent runs in, as Claude Code's own hooks do."""
+    launch = next(row for row in launches_of(store) if row.seq == launch_seq)
+    token = caps.mint(purpose="hooks", session_id=agent.session_id, scope=caps.SessionScope(
+        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=store.work_item_id,
+        harness="claude_code", flow_agent=launch.data["flow_agent"], launch_mode=launch.data["launch_mode"],
+        launch_seq=launch_seq,
+    ))
+    turn = {"session_id": agent.conversation, "cwd": "/work/wt", "prompt_id": f"prompt-{launch_seq}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_hook_app(db_uri=store.db_uri)), base_url="http://cowork",
+    ) as hooks:
+        for hook in (
+            {"hook_event_name": "SessionStart", "source": source},
+            {"hook_event_name": "UserPromptSubmit", "prompt": "Plan the retry", "permission_mode": mode},
+            {"hook_event_name": "Stop", "permission_mode": mode},
+        ):
+            posted = await hooks.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: token}, json={**turn, **hook})
+            assert posted.status_code == 200, posted.text
+
+
+@pytest.mark.parametrize("intent", ["restore", "resume", "reopen"])
+async def test_a_relaunched_writer_goes_on_in_the_mode_it_started_in(store, intent):
+    """A Build whose launch passed no permission flag started in the user's own ``acceptEdits``. Desktop main
+    relaunches a writer that waits on its plan with ``--permission-mode plan``, so the new process's first hook
+    reports ``plan``. The tab keeps the mode the agent first started in, and Approve plan still sets
+    ``acceptEdits``."""
+    # A work item with no kind runs Start work alone, so Build's relaunch needs a kind whose flow holds Build.
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).work_kind = "feature"
+    agent = Agent(session_id=str(uuid4()), launch_seq=0, conversation=str(uuid4()))
+    pick = ev.HarnessPick(harness="claude_code", model="claude-opus-5-5", mode="manual", launch_mode="own_login")
+    first = append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+        user_id=OWNER, project_id=store.project_id, session_id=agent.session_id, work_item_id=store.work_item_id,
+        harness="claude_code", source="launcher", data=ev.SessionLaunchingData(
+            name="build-1", flow_agent="build", mode="manual", model="claude-opus-5-5", launch_mode="own_login",
+            launch=launch_pick(launched=pick), started_by="user",
+        ),
+    )).row
+    async with _client() as client:
+        await spawned(client=client, agent=agent, seq=first.seq, permission_pick=None)
+        await prompted(store=store, agent=agent, launch_seq=first.seq, mode="acceptEdits", source="startup")
+        if intent == "reopen":
+            ended = await client.post(SESSION_END_PATH.format(session_id=agent.session_id), headers=DESKTOP)
+            assert ended.status_code == 204
+        await exited(client=client, agent=agent, quitting=intent == "restore", seq=first.seq,
+                     exit_code=None if intent == "reopen" else 0)
+        response = await relaunch(client=client, session_id=agent.session_id, intent=intent, seq=first.seq)
+        assert response.status_code == 200, response.text
+        second = response.json()["launch_seq"]
+        await spawned(client=client, agent=agent, seq=second, pid=PID + 1,
+                      permission_pick=response.json()["permission_pick"])
+        await prompted(store=store, agent=agent, launch_seq=second, mode="plan", source="resume")
+    with read_transaction(db_uri=store.db_uri) as db:
+        tab = db.get(FactoryHostedTab, agent.session_id)
+        assert (tab.launch_seq, tab.permission_pick, tab.start_permission_mode, tab.permission_mode) == (
+            second, None, "acceptEdits", "plan",
+        )
+        assert go_mode(db=db, session_id=agent.session_id, flow_agent="build") == "acceptEdits"
 
 
 @pytest.mark.parametrize(("recorded", "answered"), [("high", "high"), ("ultrathink", None), (None, None)])
@@ -1308,22 +1384,25 @@ async def test_a_snapshot_the_row_delete_cant_remove_fails_the_delete_and_is_log
 
 @pytest.mark.parametrize("deleted", [False, True], ids=["as_it_was", "after_its_row_delete"])
 async def test_a_resumed_stopped_agent_that_never_reaches_claude_code_fails_also_after_a_delete(store, deleted):
-    """A Stopped agent's resume keeps its row Stopped until the new process's
-    first start. A code-0 exit before it, as when the person declines a trust
+    """A Stopped agent's resume takes its row out of Stopped, and the row
+    waits for the new process's first start. A code-0 exit before it, as when the person declines a trust
     or managed-settings prompt, means Claude Code never started, so the agent
-    fails. The record a delete seeded for that launch stands for no start
-    there, since none happened."""
+    fails. A delete runs while the agent is Stopped, since a starting agent's
+    delete is refused, and the record it seeded stands for no start in the
+    resume's launch, since none happened."""
     async with _client() as client:
         agent = await launched(client=client, store=store, turns=2)
         await stop_now(client=client, agent=agent)
         await exited(client=client, agent=agent, quitting=True)
-        resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
-        seq = resumed.json()["launch_seq"]
-        await spawned(client=client, agent=agent, seq=seq, pid=PID + 1)
         if deleted:
             delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id=agent.session_id)
             row = projection(store=store, session_id=agent.session_id)
-            assert (row.state, row.awaiting_relaunch_start, row.reseeded_launch_seq) == ("stopped", True, seq)
+            assert (row.state, row.reseeded_launch_seq) == ("stopped", agent.launch_seq)
+        resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
+        seq = resumed.json()["launch_seq"]
+        await spawned(client=client, agent=agent, seq=seq, pid=PID + 1)
+        row = projection(store=store, session_id=agent.session_id)
+        assert (row.state, row.awaiting_relaunch_start) == ("starting", True)
         await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=0, pid=PID + 1)
     ends = [(event.kind, event.data.get("reason")) for event in events_after(db_uri=store.db_uri, after=seq)
             if event.kind in ("failed", "session.ended")]

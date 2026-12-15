@@ -146,6 +146,7 @@ from cowork.factory.models import (
     FACTORY_METADATA,
     ClaudeHookReceipt,
     ClaudeHookWindow,
+    FactoryChangeTurn,
     FactoryEventRow,
     FactoryMindshubRead,
     FactoryPromptSubmission,
@@ -213,10 +214,10 @@ MIGRATED_COPY = STORE_DATABASE + MIGRATED_COPY_SUFFIX
 KEPT_EVENT_KINDS = frozenset({"pr.state", "ci.state", "report.written", "resume_card.written", "tray_send.changed"})
 
 #: The tables with a ``session_id`` column whose rows for the agent go, apart
-#: from the three ``delete_session_records`` treats on their own:
-#: ``factory_events`` (filtered by kind), ``factory_rule_turns`` (whose
-#: foreign key to the events has no ON DELETE, so they go first) and
-#: ``factory_session_records``. The record's children come before it although
+#: from the four ``delete_session_records`` treats on their own:
+#: ``factory_events`` (filtered by kind), ``factory_rule_turns`` and
+#: ``factory_change_turns`` (whose foreign keys to the events have no ON
+#: DELETE, so they go first) and ``factory_session_records``. The record's children come before it although
 #: their foreign keys cascade, so the delete never depends on that rule being on.
 #: While the agent's launch is open, ``factory_send_records`` keeps the
 #: records an earlier delete closed while they were queued
@@ -244,6 +245,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_subagent_rollups",
     "factory_subagent_ids",
     "factory_mindshub_reads",
+    "factory_claude_usage_periods",
     "factory_send_records",
 )
 
@@ -259,7 +261,9 @@ _SEEDED_TABLES = frozenset({"factory_run_rollups", "factory_mindshub_reads", "fa
 #: the agent a delete removes. tests/factory/test_records_delete.py walks the
 #: schema: a new table with such a column, or with a foreign key to a work
 #: item member's row, goes here, in ``LAUNCH_TABLES`` or in ``KEPT_TABLES``.
-DELETED_TABLES = frozenset({*_SESSION_TABLES, "factory_rule_turns", "factory_session_records", "factory_events"})
+DELETED_TABLES = frozenset({
+    *_SESSION_TABLES, "factory_rule_turns", "factory_change_turns", "factory_session_records", "factory_events",
+})
 
 
 class LaunchTable(NamedTuple):
@@ -307,6 +311,10 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "factory_launch_cancellations": "the go a cancelled launch can no longer use, which the work item's flow reads",
     "asks": "the person's asks and answers stay, hand-off asks included",
     "factory_memory_rule_quotes": "memory stays, with the turns its rules quote",
+    "factory_memory_sources": (
+        "memory stays, with the command each repository fact cites and the agent behind each lesson Cowork saved, "
+        "on a card or by Autopilot"
+    ),
     "factory_mail": "mail stays, with the agents that sent and received it",
     "library_pages": "Library pages stay, with the agent that wrote them",
     "library_tray_sends": (
@@ -591,19 +599,18 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
         agent_events = sa.and_(agent_events, FactoryEventRow.seq != kept_launch.seq)
     doomed_seqs = select(FactoryEventRow.seq).where(agent_events)
 
-    rule_turns, submissions = FactoryRuleTurn.__table__, FactoryPromptSubmission.__table__
+    rule_turns, change_turns = FactoryRuleTurn.__table__, FactoryChangeTurn.__table__
+    submissions = FactoryPromptSubmission.__table__
     receipts, windows, slices = ClaudeHookReceipt.__table__, ClaudeHookWindow.__table__, rollups.slices
     # The window's submitted prompts hang off a launch. A kept launch keeps
     # its other bookkeeping, but its prompts are the agent's records.
     submitted_to = submissions.c.launch_seq.in_(doomed_seqs)
     if kept_launch is not None:
         submitted_to = sa.or_(submitted_to, submissions.c.launch_seq == kept_launch.seq)
-    # The rule turns go before the events their foreign key names.
+    # The rule and change turns go before the events their foreign keys name.
     doomed = [
-        _SessionRows(
-            table=rule_turns,
-            where=sa.or_(rule_turns.c.session_id == session_id, rule_turns.c.turn_seq.in_(doomed_seqs)),
-        ),
+        *(_SessionRows(table=turns, where=sa.or_(turns.c.session_id == session_id, turns.c.turn_seq.in_(doomed_seqs)))
+          for turns in (rule_turns, change_turns)),
         _SessionRows(table=submissions, where=submitted_to),
         _SessionRows(table=receipts, where=receipts.c.launch_seq.in_(doomed_seqs)),
         # A kept launch keeps its own polling intervals; an earlier launch's go with that launch.
@@ -736,10 +743,14 @@ def _only_the_seed_left(
     if row is None or row.reseeded_launch_seq != launch_seq or record_version != 1:
         return False
     checks = [select(FactoryEventRow.seq).where(agent_events)]
-    checks += [
-        sa.select(sa.literal(1)).select_from(rows.table).where(rows.where)
-        for rows in doomed if rows.table.name not in _SEEDED_TABLES
-    ]
+    for rows in doomed:
+        where = rows.where
+        if rows.table.name == "factory_mindshub_reads":
+            # A reseeded mark is empty. A new Claude proxy visit records its billing identity there.
+            where = sa.and_(where, rows.table.c.claude_proxy_origin.is_not(None))
+        elif rows.table.name in _SEEDED_TABLES:
+            continue
+        checks.append(sa.select(sa.literal(1)).select_from(rows.table).where(where))
     return not any(session.execute(check.limit(1)).first() is not None for check in checks)
 
 
@@ -839,8 +850,7 @@ def apply_pending_records_delete_at_start(*, db_uri: str) -> None:
     remove the files ended engine agents still wait on.
 
     Each step runs on its own, and one that fails logs its error's class
-    while the start goes on to serve, as the Library's start purge does. A
-    marker whose delete or scrub fails stays for the next start. The
+    while the start goes on to serve. A marker whose delete or scrub fails stays for the next start. The
     checkpoint copies the WAL into the database and empties it, so nothing an
     earlier process deleted stays in the WAL file; one that fails is left for
     the next start's.

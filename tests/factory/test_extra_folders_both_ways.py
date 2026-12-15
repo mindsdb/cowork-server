@@ -2,11 +2,22 @@
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
 Its hand-off lines also name `resume_card_write`, and its Review launches include the approval for GitHub thread actions.
+The test reads Review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop).
 
-A Project that lists no extra folders launches every agent as the base did, and its configs name no extra folders. A
+The fixture predates repository facts, so each base launch first gains their memory line and instruction
+(``_with_repository_facts``), and each Review launch gains its frame's line on provisional findings
+(``_with_findings_first``).
+A Project that lists no extra folders then launches every agent as the base did, and its
+configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
 instructions as one paragraph before the memory proposal instruction, to the macOS profile as each folder's .claude
 and .git read-only entries, and, on a turn that writes, as a writable folder in the profile and on Linux.
+
+One case changes with the draft PR tool. The base's Build frame ends with a hand-off that offers Start Review on Sign
+off. With ``pr_create_draft`` served, the head's Build opens its draft PRs after Sign off and then names Review itself,
+and Review's frame gains a Push fixes line before its hand-off (``both_ways_draft_prs.with_draft_pr_hand_off``). The
+fixture keeps the base's text, and ``test_the_draft_pr_hand_off_changes_only_the_frames_of_the_agents_that_push`` pins
+which launches change.
 """
 
 from pathlib import Path
@@ -15,27 +26,91 @@ import pytest
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.contract import FACTORY_PROJECT_EXTRA_FOLDERS_PATH
+from cowork.factory.draft_prs import DRAFT_PR_AGENTS
+from cowork.factory.launch_frame import FINDINGS_FIRST_AGENTS
 from cowork.factory.launch_memory import extra_folders_instruction
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.work_item_contracts import short_work_item_id
 from tests.factory import test_engine_launch
+from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
+from tests.factory.both_ways_frame import with_head_sign_off_stop
+from tests.factory.test_standards_both_ways import with_findings_first
 from tests.factory.test_start_box import START
 
 api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-BASE = ExtraFolderRuns.model_validate_json(
+BASE = ExtraFolderRuns.model_validate_json(with_head_sign_off_stop(
     (Path(__file__).parent / "fixtures" / "extra_folders_engine_c65d15d95.json").read_text(encoding="utf-8"),
+))
+
+
+#: The memory proposal instruction as the base launched it, before repository facts joined it.
+BASE_PROPOSAL_INSTRUCTION = MEMORY_PROPOSAL_INSTRUCTION.split(" Before you run a repository's checks")[0]
+#: The memory line a work item on the test's one repository adds, with no fact saved yet.
+REPOSITORY_LINE = (
+    'Repository facts: example/parser (0). memory_read reads them (scope "repository", repo as listed here).'
 )
 
 
+def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with what repository facts add to every engine launch: the memory line that names the work
+    item's repository, and the proposal instruction's sentences on reading and proposing facts."""
+    def added(text: str) -> str:
+        assert text.count(BASE_PROPOSAL_INSTRUCTION) == 1
+        return text.replace(BASE_PROPOSAL_INSTRUCTION, f"{REPOSITORY_LINE}\n\n{MEMORY_PROPOSAL_INSTRUCTION}")
+
+    thread = launch.thread_params["developerInstructions"]
+    return launch.model_copy(update={
+        "developer_instructions": added(launch.developer_instructions),
+        "thread_params": {**launch.thread_params, "developerInstructions": added(thread)},
+    })
+
+
+def _with_findings_first(launch: EngineLaunch) -> EngineLaunch:
+    """A Review ``launch`` with the line on provisional findings that the head's frame adds, in its config's
+    instructions and in its thread's."""
+    if launch.agent not in FINDINGS_FIRST_AGENTS:
+        return launch
+    thread = launch.thread_params["developerInstructions"]
+    return launch.model_copy(update={
+        "developer_instructions": with_findings_first(launch.developer_instructions),
+        "thread_params": {**launch.thread_params, "developerInstructions": with_findings_first(thread)},
+    })
+
+
+def _with_draft_pr_hand_off(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with the head's hand-off for a sidecar that serves ``pr_create_draft``, in its config's
+    instructions and in its thread's."""
+    thread = launch.thread_params["developerInstructions"]
+    return launch.model_copy(update={
+        "developer_instructions": with_draft_pr_hand_off(launch.developer_instructions),
+        "thread_params": {**launch.thread_params, "developerInstructions": with_draft_pr_hand_off(thread)},
+    })
+
+
 def _base(mode: PermissionMode) -> EngineLaunches:
+    """The base's launches in ``mode``, with repository facts' additions and the Review frame's line on provisional
+    findings, which the fixture predates, and with the draft PR tool's hand-off."""
     run, = (run for run in BASE.runs if run.project_mode == mode)
-    return run
+    return run.model_copy(update={"launches": [
+        _with_draft_pr_hand_off(_with_findings_first(_with_repository_facts(launch))) for launch in run.launches
+    ]})
+
+
+def test_the_draft_pr_hand_off_changes_only_the_frames_of_the_agents_that_push():
+    """Every Build and Review launch changes, and no Start work launch does. At the base, Build's frame offers Start
+    Review on Sign off."""
+    launches = [launch for run in BASE.runs for launch in run.launches]
+    changed = [launch for launch in launches if _with_draft_pr_hand_off(launch) != launch]
+    assert changed == [launch for launch in launches if launch.agent in DRAFT_PR_AGENTS]
+    assert {launch.agent for launch in changed} == {"build", "review"}
+    assert all("On Sign off, Cowork offers Start Review." in launch.developer_instructions
+               for launch in changed if launch.agent == "build")
 
 
 async def _run(

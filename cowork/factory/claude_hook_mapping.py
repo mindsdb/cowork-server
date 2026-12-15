@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 
 from pydantic import JsonValue
 
-from cowork.coding.redaction import REDACTED, sanitize
+from cowork.coding.redaction import REDACTED, sanitize_reporting_cuts
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.contract import HostedHarness
+from cowork.factory.inbox_view import in_view
 from cowork.factory.measurement_contracts import TurnOpener
 from cowork.factory.resume_effort import stop_effort_level
 
@@ -38,6 +39,25 @@ class ClaudeHookEnvelope(HookEnvelope):
     """A Claude Code hook's envelope, with the dedupe key its payload gives (``hook_inputs.source_event_id``)."""
 
     source_event_id: str | None
+
+
+class MappedToolUse(NamedTuple):
+    """A hosted tab's tool observation as ``tool_used_data`` maps it, with the
+    fields of its data the mapping already cut. Each adapter builds the
+    ``tool.used`` around the data with its own envelope (``HookObservation``)."""
+
+    data: events.ToolUsedData
+    cut_fields: frozenset[str] = frozenset()
+
+
+class HookObservation(NamedTuple):
+    """An event a hosted tab's hook maps to, with the fields of its data the
+    mapping already cut. The append can't see those cuts, so each adapter
+    passes them on with the event (``event_stream.append_in_transaction``'s
+    ``cut_fields``)."""
+
+    event: events.FactoryEvent
+    cut_fields: frozenset[str] = frozenset()
 
 
 def hook_envelope(*, hook: ReceivedHook) -> ClaudeHookEnvelope:
@@ -101,22 +121,27 @@ def _response_lengths(*, response: JsonValue) -> list[int]:
     return lengths
 
 
-def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFailure) -> events.ToolUsedData:
+def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFailure) -> MappedToolUse:
     if isinstance(payload, hook_inputs.PostToolUse):
         response, success = payload.tool_response, True
     else:
         response, success = payload.error, False
     return tool_used_data(
         tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
-        response=response, success=success, from_agent=payload.agent_id is not None,
+        response=response, success=success, from_agent=payload.agent_id is not None, cwd=payload.cwd,
     )
 
 
 def tool_used_data(
     *, tool_name: str, tool_use_id: str, tool_input: dict[str, JsonValue], response: JsonValue, success: bool,
-    from_agent: bool,
-) -> events.ToolUsedData:
-    """Project a hosted tab's tool observation before either side of the call enters the journal."""
+    from_agent: bool, cwd: str | None = None,
+) -> MappedToolUse:
+    """Project a hosted tab's tool observation before either side of the call enters the journal. ``cwd`` is the
+    folder the hook input names, which the evidence check compares runs by."""
+    cut_fields: frozenset[str] = frozenset()
+    # The background mark reads the arguments as the agent sent them, before any redaction below.
+    background = tool_input.get("run_in_background") is True or (
+        isinstance(response, dict) and bool(response.get("backgroundTaskId")))
     if tool_name in {"AskUserQuestion", "mcp__cowork__ask_user", "request_user_input"}:
         # Selected labels can occur in the options, annotations, and free-form error echoes.
         # Build both views from counts alone. No unrecognized result text enters the event.
@@ -124,7 +149,7 @@ def tool_used_data(
         output_lengths = _response_lengths(response=response) if success else []
         tool_input = {"answer_chars": input_lengths}
         output = json.dumps({"answer_chars": output_lengths or input_lengths})
-    elif isinstance(command := tool_input.get("command"), str) and displayable_command(command) is None:
+    elif isinstance(command := tool_input.get("command"), str) and displayable_tool_command(command) is None:
         # A tool result or error can echo the same credential as its arguments.
         tool_input = {"command": REDACTED}
         output = REDACTED if response is not None else None
@@ -133,31 +158,41 @@ def tool_used_data(
         if response is None or isinstance(response, str):
             output = response
         else:
-            output = json.dumps(sanitize(response), ensure_ascii=False)
-    return events.ToolUsedData(
+            sanitized = sanitize_reporting_cuts(value=response)
+            output = json.dumps(sanitized.value, ensure_ascii=False)
+            if sanitized.cut:
+                # The append reads only this JSON of what the bounds kept, so it can't see this cut.
+                cut_fields = frozenset({"output"})
+    # The stored output keeps only its first 8 KiB, so the background, interrupted and exit marks are read from
+    # the whole response.
+    interrupted = isinstance(response, dict) and response.get("interrupted") is True
+    # Claude Code reads exit 1 of test, [, grep, diff and git diff as no error, and says so only in the response.
+    nonzero_exit = isinstance(response, dict) and bool(response.get("returnCodeInterpretation"))
+    return MappedToolUse(events.ToolUsedData(
         tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=from_agent,
-    )
+        from_agent=from_agent, background=background, interrupted=interrupted, nonzero_exit=nonzero_exit, cwd=cwd,
+    ), cut_fields)
 
 
-def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpener = "user") -> events.FactoryEvent | None:
-    """Map one observation. The caller resolves lifecycle boundaries and assigns the durable turn index."""
+def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpener = "user") -> HookObservation | None:
+    """Map one observation, or None when it maps to no event. The caller resolves lifecycle boundaries and assigns
+    the durable turn index."""
     payload = hook.payload
     envelope = hook_envelope(hook=hook)
     match payload:
         case hook_inputs.UserPromptSubmit():
-            return events.TurnStarted(**envelope, data=events.TurnStartedData(
+            return HookObservation(events.TurnStarted(**envelope, data=events.TurnStartedData(
                 turn_index=turn_index, opened_by=opened_by, prompt=payload.prompt,
-            ))
+            )))
         case hook_inputs.Stop():
             types = [kind for task in payload.background_tasks if isinstance(kind := task.get("type"), str)]
             recurring = any(cron.get("recurring") is True for cron in payload.session_crons)
-            return events.TurnEnded(**envelope, data=events.TurnEndedData(
+            return HookObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
                 turn_index=turn_index, reason="stop", reply=payload.last_assistant_message,
                 background_tasks=events.BackgroundTasks(count=len(payload.background_tasks), types=types),
                 session_crons=events.SessionCrons(count=len(payload.session_crons), recurring=recurring),
                 effort=stop_effort_level(payload=payload),
-            ))
+            )))
         case hook_inputs.Interrupt():
             # An aborted turn ended, which fires no Stop. A user stop is the
             # user's own key in the terminal on a running turn, as desktop
@@ -165,33 +200,37 @@ def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpene
             # an Esc that rejected a dialog. Any abort Claude Code pins on the
             # user is the user's intervention, a client's stop included.
             user_stop = payload.source == "user" and payload.via != "client" and payload.reason == "stop"
-            return events.TurnEnded(**envelope, data=events.TurnEndedData(
+            return HookObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
                 turn_index=turn_index, reason="interrupt", user_stop=user_stop, by_user=payload.source == "user",
                 hook_started_at=hook.relay_started_at(),
-            ))
+            )))
         case hook_inputs.PostToolUse() | hook_inputs.PostToolUseFailure():
-            return events.ToolUsed(**envelope, data=_tool_data(payload=payload))
+            tool = _tool_data(payload=payload)
+            return HookObservation(events.ToolUsed(**envelope, data=tool.data), tool.cut_fields)
         case hook_inputs.StopFailure():
             if payload.error == "rate_limit" and hook.capability.scope.launch_mode == "own_login":
-                return events.LimitReached(**envelope, data=events.LimitReachedData())
-            return events.Failed(**envelope, data=events.FailedData(reason=payload.error))
+                return HookObservation(events.LimitReached(**envelope, data=events.LimitReachedData()))
+            return HookObservation(events.Failed(**envelope, data=events.FailedData(reason=payload.error)))
         case hook_inputs.Notification(notification_type="quota_auto_resume_fired"):
-            return events.LimitResumed(**envelope)
+            return HookObservation(events.LimitResumed(**envelope))
         case hook_inputs.Notification(notification_type="quota_auto_resume_disabled" | "quota_auto_resume_stale"):
-            return events.LimitResumeNeeded(
+            return HookObservation(events.LimitResumeNeeded(
                 **envelope, data=events.LimitResumeNeededData(notification_type=payload.notification_type),
-            )
-        case hook_inputs.Notification(notification_type="idle_prompt"):
-            return events.WaitingUser(**envelope)
-        case hook_inputs.SubagentStart():
-            return events.SubagentStarted(
-                **envelope, data=events.SubagentStartedData(agent_id=payload.agent_id, agent_type=payload.agent_type),
-            )
-        case hook_inputs.PreCompact():
-            return events.Compacted(**envelope, data=events.CompactedData(trigger=payload.trigger))
-        case hook_inputs.PostModelSwitch(source="command" | "picker"):
-            return events.ModelChanged(**envelope, data=events.ModelChangedData(
-                from_model=payload.from_model, to_model=payload.to_model, by="tab",
             ))
+        case hook_inputs.Notification(notification_type="idle_prompt"):
+            # A wait marks the work item New only while the agent's page is out of view.
+            return HookObservation(events.WaitingUser(
+                **envelope, data=events.WaitingUserData(marked_new=not in_view(session_id=envelope["session_id"])),
+            ))
+        case hook_inputs.SubagentStart():
+            return HookObservation(events.SubagentStarted(
+                **envelope, data=events.SubagentStartedData(agent_id=payload.agent_id, agent_type=payload.agent_type),
+            ))
+        case hook_inputs.PreCompact():
+            return HookObservation(events.Compacted(**envelope, data=events.CompactedData(trigger=payload.trigger)))
+        case hook_inputs.PostModelSwitch(source="command" | "picker"):
+            return HookObservation(events.ModelChanged(**envelope, data=events.ModelChangedData(
+                from_model=payload.from_model, to_model=payload.to_model, by="tab",
+            )))
         case _:
             return None

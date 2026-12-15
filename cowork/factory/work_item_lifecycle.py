@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -14,13 +15,16 @@ from sqlmodel import Session, col, select
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
+from cowork.factory.ask_answers import hook_question_texts
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
+from cowork.factory.ask_records import draft_pr_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.lifecycle_contracts import (
     Action, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
 )
 from cowork.factory.lifecycle_wake import cleanup_wake
+from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
 from cowork.factory.models import (
     AskRow, FactoryBranchWorktree, FactoryLifecycleOperation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
@@ -29,7 +33,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
-from cowork.factory.work_item_contracts import WorkItem
+from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import _change_in_transaction, _owned_row, _read, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -86,7 +90,17 @@ def _running(item_id: str, agent: SessionProjection) -> RunningAgent:
                         launch_seq=agent.launch_seq, stop_capability=lifecycle_stop_capability(agent))
 
 
+def _todo_check(*, item: WorkItem, action: Action) -> Check:
+    """A to-do has no agent, ask or checkout, so its moves check nothing else: Done and Drop from a Draft, and
+    Reopen, which Undo also takes, from Done or Dropped."""
+    if (action in {"done", "drop"} and item.state == "draft") or (action == "reopen" and item.state in {"done", "dropped"}):
+        return Check(item, [], [], None, False)
+    raise InvalidTransition(item.state)
+
+
 def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None) -> Check:
+    if item.item_type == "todo":
+        return _todo_check(item=item, action=action)
     if item.item_type != "work_item":
         raise InvalidTransition(item.state)
     if action == "reopen" and item.state in {"done", "dropped"}:
@@ -105,7 +119,9 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
     for check in checks:
         item_id = check.item.id
         asks = [a for a in check.asks if action == "done" and not _lifecycle_ask(a)]
-        result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary) for a in asks)
+        result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary,
+                                        draft_pr=draft_pr_of(row=a), question_texts=hook_question_texts(row=a))
+                                for a in asks)
         result.running_agents.extend(_running(item_id, agent) for agent in check.agents)
         targets = []
         if check.inventory is not None:
@@ -151,8 +167,12 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
     def change(session: Session, row: FactoryWorkItemRow) -> None:
         if not check.cleanup_only:
             if action == "reopen":
-                previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
-                row.state = previous if row.state == "dropped" else "in_progress"
+                if row.item_type == "todo":
+                    # A to-do never leaves its Draft for work in progress.
+                    row.state = "draft"
+                else:
+                    previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
+                    row.state = previous if row.state == "dropped" else "in_progress"
                 first = (row.lifecycle_receipt or {}).get("first_start")
                 if first:
                     ask = session.get(AskRow, first["ask_id"])
@@ -166,7 +186,9 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     row.dropped_from = row.state
                 row.undo_token = group
                 row.state = row.closed_reason = "done" if action == "done" else "dropped"
-            _manual_outcome(session, check.item, action, when)
+            if check.item.item_type != "todo":
+                # A to-do has no agent and no cost, so it keeps no outcome rollup.
+                _manual_outcome(session, check.item, action, when)
             if action == "reopen":
                 row.lifecycle_receipt = ({"operation_id": operation_id, "selection": selection, "launches": {}}
                                          if operation_id else None)
@@ -188,6 +210,22 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
     for ask in check.asks:
         withdraw_in_transaction(session=db, row=ask, reason="withdrawn at close" if action == "done" else "work item dropped")
     return result
+
+
+#: The outcome words of each action in the notice that tells the coordinator a work item closed or reopened.
+_NOTICE_OUTCOMES: dict[Action, str] = {"done": "closed: Done", "drop": "closed: dropped", "reopen": "reopened"}
+
+
+def _notify_coordinators(*, session: Session, items: Sequence[WorkItem], action: Action) -> None:
+    """Tell the project's coordinator (``notify_coordinator_in_transaction``), in the caller's write, that each of
+    ``items`` closed or reopened. The notice names only the work item's ids and the outcome, never its title."""
+    outcome = _NOTICE_OUTCOMES[action]
+    for item in items:
+        short_id = short_work_item_id(work_item_id=item.id)
+        notify_coordinator_in_transaction(
+            session=session, user_id=item.owner_user_id, project_id=item.project_id,
+            subject=f"Work item {short_id} {outcome}", body=f"Work item {short_id} ({item.id}) {outcome}.",
+        )
 
 
 def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
@@ -345,13 +383,16 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             for row in active:
                 _check(db, item=_read(session=db, row=row), action=action, inventory=None)
             active_ids = [row.id for row in active]
+            item_types = {row.id: row.item_type for row in active}
+            # A to-do has no checkout to inspect or clean up.
+            checkouts = [row.id for row in active if row.item_type != "todo"]
             restores = {row.id: CleanupInventory.model_validate(row.cleanup_consent)
                         for row in active if action == "reopen" and row.cleanup_consent is not None}
         # A crash may leave the approved checkout in Factory's private verification directory.
         # Restore it before clearing the receipt that locates it; a collision leaves the receipt intact.
         for item_id, approved in restores.items():
             restore_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved)
-        inventories = ({i: inspect_item(db_uri=db_uri, owner=owner, work_item_id=i) for i in active_ids}
+        inventories = ({i: inspect_item(db_uri=db_uri, owner=owner, work_item_id=i) for i in checkouts}
                        if action != "reopen" else {})
         with write_transaction(db_uri=db_uri) as db:
             current_rows = [_owned_row(session=db, owner_user_id=owner, work_item_id=i) for i in ordered]
@@ -365,6 +406,10 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                 row = _owned_row(session=db, owner_user_id=owner, work_item_id=item_id)
                 if merge_check and not row.merge_check_due:
                     return LifecycleResult()
+                if row.item_type != item_types[item_id]:
+                    # Start made a to-do a work item after the first read skipped its checkouts, so this check
+                    # would run with no inventory. The window reads the item again.
+                    return LifecycleResult(kind="stale")
                 checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id)))
             result, token = _findings(checks, action, selection)
             hazards = result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
@@ -390,6 +435,12 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             result.results = [_commit(db, check=check, action=action, group=group, when=when,
                                       selection=selection, confirmed=choice.confirmation_token,
                                       operation_id=choice.operation_id) for check in checks]
+            # A deferred cleanup's commit changes no work item's state, so it tells the coordinator nothing. A
+            # replay returns its receipt (``_replay``, ``_receipt``) earlier in this function, before any commit,
+            # so it never tells the coordinator twice.
+            _notify_coordinators(
+                session=db, items=[check.item for check in checks if not check.cleanup_only], action=action,
+            )
             if cleanup_only:
                 # An already settled sibling only receives this selection's replay receipt.
                 # Preserve its original Drop group, state, timestamps and asks.

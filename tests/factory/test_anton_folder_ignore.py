@@ -3,9 +3,16 @@ folder Anton fills stays out of git status and out of the agent's commits."""
 
 import logging
 import subprocess
+from uuid import uuid4
 
+from PIL import Image
+
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import anton_launch
-from cowork.factory.anton_launch import ANTON_FOLDER_IGNORE, AntonTurnWorkspace, ignore_anton_folder
+from cowork.factory.anton_launch import (
+    ANTON_FOLDER_IGNORE, AntonTurnWorkspace, conversation_folder, ignore_anton_folder, ignore_conversation_folder,
+)
+from cowork.services.files import _files_root
 from tests.factory.test_anton_factory_prompt import build_suffix, worktrees  # noqa: F401
 
 
@@ -83,14 +90,54 @@ def test_a_linked_ignore_file_stays_as_it_is(tmp_path):
     assert (folder / ".gitignore").is_symlink()
 
 
+def test_the_conversation_folder_is_ignored_and_the_users_own_conversations_files_are_not(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    git(project, "init", "--quiet")
+    conversation_id = uuid4()
+    (project / "conversations").mkdir()
+    (project / "conversations" / "notes.md").write_text("the user's own file")
+
+    ignore_conversation_folder(root=project, conversation_id=conversation_id)
+    copy = conversation_folder(root=project, conversation_id=conversation_id) / "attachments" / "1" / "image.png"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(b"an attachment's copy")
+
+    assert (project / "conversations" / str(conversation_id) / ".gitignore").read_text() == ANTON_FOLDER_IGNORE
+    assert git(project, "status", "--porcelain", "--untracked-files=all") == "?? conversations/notes.md\n"
+
+
+async def test_a_factory_turn_with_an_attachment_leaves_the_projects_git_status_clean(factory_home, build_suffix):
+    """Every local Anton turn copies the chat's attachments into its Project (ENG-5493), and a Factory agent's Project
+    is the user's own checkout. The copy is the path the agent's prompt lists, and the prompt lets it read that."""
+    project = factory_home.home / "projects" / "alpha"
+    project.mkdir(parents=True)
+    git(project, "init", "--quiet")
+    stored = _files_root(LOCAL_SCOPE) / str(uuid4()) / "screenshot.png"
+    stored.parent.mkdir(parents=True)
+    Image.new("RGB", (4, 4), "white").save(stored)
+
+    built = await build_suffix(AntonTurnWorkspace(folders=worktrees(factory_home, "first"), ports={}),
+                               attachment=stored)
+
+    (copy,) = project.glob("conversations/*/attachments/*/screenshot.png")
+    (web_copy,) = project.glob("conversations/*/attachments-web/*/screenshot-*.png")
+    assert git(project, "status", "--porcelain", "--untracked-files=all") == ""
+    assert str(web_copy) in built.suffix
+    assert f"You may also read the copies of the files attached to this conversation under `{copy.parents[2]}`." in (
+        built.suffix)
+
+
 async def test_only_a_factory_turn_writes_the_ignore_file(factory_home, build_suffix):
     project = (await build_suffix(None)).project
     ignore = project / ".anton" / ".gitignore"
     assert not ignore.exists()
+    assert list(project.glob("conversations/*/.gitignore")) == []
 
     await build_suffix(AntonTurnWorkspace(folders=worktrees(factory_home, "first"), ports={}))
 
     assert ignore.read_text() == "*\n"
+    assert [path.read_text() for path in project.glob("conversations/*/.gitignore")] == ["*\n"]
 
 
 async def test_a_factory_turn_writes_the_ignore_file_in_each_of_the_agents_checkouts(factory_home, build_suffix):

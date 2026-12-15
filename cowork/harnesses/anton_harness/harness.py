@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     from anton.core.browser.config import BrowserConfig
     from anton.core.session import ChatSession
 
+    from cowork.capability_tokens import SessionScope
     from cowork.schemas.artifact_card import ArtifactCard
     from cowork.services.conversations import ReplayHistory
 
@@ -999,6 +1000,19 @@ def _live_apps_rule(apps: TurnLiveApps | None) -> str:
     return rule
 
 
+def _factory_agent_scope() -> "SessionScope | None":
+    """The scope of the Factory Anton agent whose turn runs in this context: the
+    launch the turn's observer read once at the turn's start and pinned for its
+    records (``anton_events.turn_launch``). The turn's tools and its records
+    therefore name the same launch. Any other chat gets None, and so does a
+    turn whose launch read failed, which the observer logs and leaves
+    unrecorded, so the chat still answers."""
+    from cowork.factory.anton_events import turn_launch
+
+    launch = turn_launch()
+    return None if launch is None else launch.tool_scope
+
+
 async def _turn_zdr_state(user) -> ZdrState:
     """ZDR for this in-process turn's org, asked with the stored MindsHub key; UNKNOWN when the read fails."""
     from cowork.services.mindshub_zdr import zdr_state_for
@@ -1024,17 +1038,80 @@ def _units_scope() -> TenantScope:
 
 @dataclass(frozen=True)
 class _AttachedFile:
-    """An attachment's stored path and file name, as a database unit read them."""
+    """An attachment's stored path and file name, as a database unit read them,
+    and its copy inside the project (``staged``, "" when there is none)."""
 
     path: str
     filename: str
+    staged: str = ""
+    # The file's id: the turn's `[image n]` labels name it (ENG-5498).
+    file_id: str = ""
+    # An image's web copy in the project, uniquely named and scaled for a page
+    # (FileService.stage_web_images), "" when there is none.
+    web: str = ""
+
+    @property
+    def usable_path(self) -> str:
+        """The path to hand the agent: the copy in the project when there is one.
+
+        The stored file sits in the files store, outside the project; on a
+        server whose store is partitioned (``<root>/<partition>/files/...``)
+        anton's generate_artifact refuses it as outside the workspace, so an
+        uploaded screenshot never reaches a page (ENG-5493). The project copy
+        is inside the workspace, where every anton tool takes it.
+        """
+        return self.web or self.staged or self.path
 
 
-def _attached_files(session: ScopedSession, *, conversation_id: UUID) -> list[_AttachedFile]:
-    from cowork.services.files import FileService, attachment_purpose
+def _attached_files(
+    session: ScopedSession, *, conversation_id: UUID, project_path: str | None = None,
+) -> list[_AttachedFile]:
+    from cowork.services.files import FileService, attachment_purpose, staged_attachment_path
 
-    rows = FileService(session).list_file_rows(purpose=attachment_purpose(str(conversation_id)))
-    return [_AttachedFile(path=row.path or "", filename=row.filename) for row in rows]
+    service = FileService(session)
+    if project_path:
+        # The same copy a cloud turn gets (responses._produce_remote), made for
+        # a turn run here too, every turn, so a file attached at message 4 is
+        # still in the project at message 40. Idempotent and best-effort.
+        try:
+            service.stage_conversation_attachments(conversation_id, project_path)
+        except Exception:
+            logger.warning(
+                "attachments: could not copy the conversation's files into its project",
+                exc_info=True, extra=log_context(conversation_id=conversation_id),
+            )
+    web: dict[str, Path] = {}
+    if project_path:
+        # Pasted screenshots all arrive as `image.png`, and anton's page builder
+        # copies an attached image next to the page by its name and embeds it,
+        # with a size budget a retina screenshot can pass alone: an image's
+        # web copy is uniquely named and scaled down (ENG-5493).
+        try:
+            web = service.stage_web_images(conversation_id, project_path)
+        except Exception:
+            logger.warning(
+                "attachments: could not make web copies of the conversation's images",
+                exc_info=True, extra=log_context(conversation_id=conversation_id),
+            )
+    out: list[_AttachedFile] = []
+    for row in service.list_file_rows(purpose=attachment_purpose(str(conversation_id))):
+        staged = ""
+        if project_path and row.path:
+            copy = staged_attachment_path(project_path, conversation_id, row.id, Path(row.path).name)
+            try:
+                if copy is not None and copy.is_file():
+                    staged = str(copy)
+            except OSError:
+                staged = ""
+        copy = web.get(str(row.id))
+        try:
+            web_path = str(copy) if copy is not None and copy.is_file() else ""
+        except OSError:
+            web_path = ""
+        out.append(_AttachedFile(
+            path=row.path or "", filename=row.filename, staged=staged, file_id=str(row.id), web=web_path,
+        ))
+    return out
 
 
 def _replay_history(session: ScopedSession, *, conversation_id: UUID) -> "ReplayHistory":
@@ -1075,7 +1152,9 @@ async def _turn_skills_off_for_me(scope: TenantScope | None) -> frozenset[str]:
         return frozenset()
 
 
-async def _read_attachments(conversation, *, scope: TenantScope | None) -> list[_AttachedFile] | None:
+async def _read_attachments(
+    conversation, *, scope: TenantScope | None, project_path: str | None = None,
+) -> list[_AttachedFile] | None:
     """The conversation's attachments, read in a database unit, or None when
     they could not be looked up.
 
@@ -1088,6 +1167,9 @@ async def _read_attachments(conversation, *, scope: TenantScope | None) -> list[
     are still filtered by the files partition in the read below. A failed read
     logs too. A wait for a connection that runs out is the turn's failure, not
     a missing listing, so it propagates.
+
+    With ``project_path`` (the turn's project folder), the attachments are
+    copied into it first and each row carries its copy (``_AttachedFile.staged``).
     """
     try:
         if scope is None:
@@ -1107,7 +1189,9 @@ async def _read_attachments(conversation, *, scope: TenantScope | None) -> list[
                 conversation.id, conversation.org_id, scope.org_id,
             )
             return None
-        return await run_db(partial(_attached_files, conversation_id=conversation.id), scope=scope)
+        return await run_db(
+            partial(_attached_files, conversation_id=conversation.id, project_path=project_path), scope=scope,
+        )
     except PoolTimeoutError:
         raise
     except Exception:
@@ -1167,8 +1251,9 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation, f
     attached: list[str] = []
     for row in rows:
         try:
-            if row.path and Path(row.path).exists():
-                attached.append(f"  - {row.path}  ({row.filename})")
+            if row.usable_path and Path(row.usable_path).exists():
+                named = f"{row.filename}, file id {row.file_id}" if row.file_id else row.filename
+                attached.append(f"  - {row.usable_path}  ({named})")
         except Exception:
             logger.warning(
                 "Skipping unresolvable attachment %r while building context for conversation %s",
@@ -1182,10 +1267,14 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation, f
         )
     return (
         " The user has attached the following files to THIS conversation. "
-        "They live OUTSIDE the project directory, so a project-only scan will "
-        "miss them — read them directly from these absolute paths whenever the "
-        "user refers to uploaded or reference materials, and never report them "
-        "missing just because they aren't in the project folder:\n"
+        "Read them directly from these absolute paths whenever the user refers "
+        "to uploaded or reference materials, and never report them missing just "
+        "because a scan of the project folder didn't list them. To put an "
+        "attached image (a screenshot, a logo) into an artifact, pass its path "
+        "below, exactly as written, in generate_artifact's `attachments`. When the "
+        "user writes [image 1], [image 2]…, the line before each image in their "
+        "message names its file id, and the file with that id below is the one "
+        "they mean:\n"
         + "\n".join(attached)
     )
 
@@ -1292,14 +1381,19 @@ def _factory_exceptions(*, artifacts_dir: Path, skill_drafts_dir: Path, output_d
     )
 
 
-def _factory_project_paragraph(*, label: str, folders: tuple[Path, ...], base: Path, exceptions: str) -> str:
+def _factory_project_paragraph(
+    *, label: str, folders: tuple[Path, ...], base: Path, exceptions: str, attachments: Path,
+) -> str:
     """The opening of a Factory agent's project context: its checkout, its other repositories, and the Project
-    folder it must leave alone but for ``exceptions`` (``_factory_exceptions``)."""
+    folder it must leave alone but for ``exceptions`` (``_factory_exceptions``) and ``attachments``, the folder where
+    the turn copies the chat's attachments (``cowork.factory.anton_launch.conversation_folder``), whose paths the
+    attachment list hands the agent (``_AttachedFile.usable_path``)."""
     others = f", and your other repositories are {', '.join(map(str, folders[1:]))}" if len(folders) > 1 else ""
     return (
         f"You are operating in the project {label} as a Factory agent. Your checkout is {folders[0]}{others}. "
         "Read and change the work item's files there. "
         f"The Project folder at {base} is the user's own checkout, which you must not read or change {exceptions}. "
+        f"You may also read the copies of the files attached to this conversation under `{attachments}`. "
     )
 
 
@@ -1695,6 +1789,15 @@ class AntonHarness:
             yield SkillCreated(draft)
         if turn_history is not None:
             yield turn_history
+        # Last, once everything the person waits for is out: a rename the
+        # agent made shows on the artifact's shared link too.
+        from cowork.services.artifact_rename import sync_turn_link_titles
+
+        await sync_turn_link_titles(
+            artifacts_base, turn_scope or _units_scope(),
+            project_id=str(conv_project_id) if conv_project_id else None,
+            tracked=set(getattr(session, "artifacts_touched", None) or ()),
+        )
 
     @staticmethod
     def _stamp_message(m) -> dict:
@@ -1984,6 +2087,8 @@ class AntonHarness:
         # Console and pops a webbrowser, both of which die in the FastAPI
         # process. The wrapper exposes the same schema to the LLM but
         # routes through a server-aware handler.
+        from cowork.factory.anton_bridge import agent_prompt, agent_tools
+
         from .tools import (
             build_cowork_connect_datasource_tool,
             build_cowork_publish_tool,
@@ -1995,6 +2100,8 @@ class AntonHarness:
         )
         from .schedule_connector_reporting import build_blocked_connector_tool
         from .schedule_tools import build_schedule_tools
+        from .share_tools import build_share_tool
+        from .view_tools import build_view_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
@@ -2039,11 +2146,14 @@ class AntonHarness:
         if factory_workspace is not None:
             # A Factory agent leaves the git status of the Project and of its
             # own working folders as it found them, though its turns fill an
-            # .anton folder in each, and its git add -A commits none of it.
-            from cowork.factory.anton_launch import ignore_anton_folder
+            # .anton folder in each and copy the chat's attachments into the
+            # Project (_read_attachments below), and its git add -A commits
+            # none of it.
+            from cowork.factory.anton_launch import ignore_anton_folder, ignore_conversation_folder
 
             for root in (base, *factory_workspace.folders):
                 ignore_anton_folder(root=root)
+            ignore_conversation_folder(root=base, conversation_id=conversation.id)
 
         # Per-project skills
         project_skills_dir = base / "skills"
@@ -2093,8 +2203,19 @@ class AntonHarness:
             if interactive and elicitor is not None and channel_context is None
             else []
         )
+        # Sharing an artifact from chat waits on a card the same way (ENG-5386).
+        if interactive and elicitor is not None and channel_context is None:
+            schedule_tools.append(build_share_tool())
+        # Looking at an artifact as the preview shows it, and the word that
+        # online images are fine in Cowork (ENG-5493): for a turn in the app.
+        if interactive and channel_context is None:
+            schedule_tools.append(build_view_tool())
         if scheduled and not interactive and disabled_connections:
             schedule_tools.append(build_blocked_connector_tool(disabled_connections))
+        # A Factory Anton agent's chat gets Cowork's Factory tools and the
+        # Library line (cowork.factory.anton_bridge); every other chat, and a
+        # turn the agent's records don't follow, gets neither.
+        factory_scope = _factory_agent_scope() if interactive else None
 
         _apply_user_credentials(anton_settings, user)
 
@@ -2162,10 +2283,14 @@ class AntonHarness:
         # project root and wrongly reports "no files uploaded" (Cyberdeck bug).
         # Read once: the prompt lists them, and the code sandbox grants their
         # folders read-only.
-        attachment_rows = await _read_attachments(conversation, scope=current_settings_scope())
+        attachment_rows = await _read_attachments(
+            conversation, scope=current_settings_scope(), project_path=str(base),
+        )
         if doc_tool_ctx is not None:
             # An attached image may go in a doc (copied beside it).
-            doc_tool_ctx.attached_files = frozenset(Path(a.path) for a in attachment_rows or [] if a.path)
+            doc_tool_ctx.attached_files = frozenset(
+                Path(p) for a in attachment_rows or [] for p in (a.path, a.staged) if p
+            )
         attachment_context = _attachment_context_for(
             attachment_rows, conversation=conversation, factory=factory_workspace is not None,
         )
@@ -2227,9 +2352,12 @@ class AntonHarness:
         # is the user's, so its prompt names the checkouts as its files. One in
         # a Project with no repository works in the Project folder itself.
         if factory_workspace is not None and not _works_in_project(workspace=factory_workspace, base=base):
+            from cowork.factory.anton_launch import conversation_folder
+
             project_paragraph = _factory_project_paragraph(
                 label=display_label(conversation.project), folders=factory_workspace.folders, base=base,
                 exceptions=anton_folder_exceptions,
+                attachments=conversation_folder(root=base, conversation_id=conversation.id),
             )
             working_directory = (
                 f"Your scratchpad's working directory is {factory_workspace.folders[0]}: "
@@ -2690,6 +2818,7 @@ class AntonHarness:
                         + _MESSAGE_TIME_CONTEXT
                         + f"{project_context}"
                         + f"{output_context}"
+                        + agent_prompt(scope=factory_scope)
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
                         # The user's standards for a Factory agent's role (AntonTurnWorkspace.standards).
@@ -2776,6 +2905,7 @@ class AntonHarness:
                     # UPDATE_FORM_TOOL,
                     *([RECALL_HISTORY_TOOL] if RECALL_HISTORY_TOOL else []),
                     *schedule_tools,
+                    *agent_tools(scope=factory_scope, session_id=str(conversation.id)),
                     *mcp_tool_defs,
                 ],
                 # Same gate as the discovery call above, not a second one:

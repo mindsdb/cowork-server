@@ -11,6 +11,7 @@ from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory.ask_answers import _INTERPRETER, PermissionAnswer, actionable_grant
 from cowork.factory.ask_records import Grant
+from cowork.factory.claude_hook_decisions import DIALOG_TOOLS, AddRules, AllowedRule, HookAnswer, PermissionDecision
 from cowork.factory.hook_inputs import PermissionRequest
 
 
@@ -68,9 +69,32 @@ def displayable_command(value: object) -> str | None:
     # The text redactor handles labelled assignments. A separate shell argument
     # has no label of its own, so omit the entire grant before making a rule.
     try:
-        arguments = shlex.split(command)
+        shlex.split(command)
     except ValueError:
         return None
+    return displayable_tool_command(command)
+
+
+def displayable_tool_command(value: object) -> str | None:
+    """A command a tool ran, as tool history may keep it, or None when it may carry a credential.
+
+    Unlike a grant, it needs no separate arguments. Text ``shlex`` can't
+    split, such as a heredoc with an apostrophe in a comment, gets the same
+    checks with its whole text as one argument. That text, and each argument
+    that holds white space, such as the script of ``bash -c``, is a script a
+    shell reads again, so each is checked again without its quotes and
+    backslashes. A quoted ``"curl"``, an escaped ``c\\url`` or a split
+    ``my"sql"`` then still reaches its check.
+    """
+    command = _text(value)
+    if command is None:
+        return None
+    try:
+        arguments = shlex.split(command)
+        scripts = [argument for argument in arguments if any(character.isspace() for character in argument)]
+    except ValueError:
+        arguments = scripts = [command]
+    arguments = [*arguments, *(re.sub(r"[\"'\\]", "", script) for script in scripts)]
     # An argument may itself be a shell command, for example the body of sh -c.
     if any(_CREDENTIAL_OPTION.search(arg) for arg in arguments):
         return None
@@ -144,7 +168,7 @@ def permission_grant(payload: PermissionRequest) -> Grant | None:
         if absolute == "/net" or absolute.startswith(("/net/", "//")):
             return None
         return Grant(type="other", tool_name=tool, paths=[path])
-    if tool in {"AskUserQuestion", "ExitPlanMode"} or not _text(tool):
+    if tool in DIALOG_TOOLS or not _text(tool):
         return None
     # An unfamiliar schema can carry a destination or operation in any
     # field. Only recognize inputs whose complete scope fits the Grant.
@@ -163,21 +187,20 @@ def permission_grant(payload: PermissionRequest) -> Grant | None:
     )
 
 
-def hook_decision(grant: Grant, answer: PermissionAnswer) -> dict:
-    """Serialize only a decision supported by the displayed grant."""
+def hook_decision(grant: Grant, answer: PermissionAnswer) -> HookAnswer | None:
+    """Only a decision the displayed grant supports, or None, which leaves the dialog to the terminal."""
     if not actionable_grant(grant):
-        return {}
-    decision: dict[str, object] = {"behavior": "deny" if answer.decision == "deny" else "allow"}
+        return None
+    rules = None
     if answer.decision == "allow_rule":
         if (
             grant.type != "command" or not grant.command or not grant.remember
             or grant.remember != answer.rule or grant.remember != _exact_rule(grant.command)
         ):
-            return {}
-        decision["updatedPermissions"] = [{
-            "type": "addRules", "behavior": "allow", "destination": "session",
-            "rules": [{"toolName": "Bash", "ruleContent": grant.remember[5:-1]}],
-        }]
+            return None
+        rules = [AddRules(rules=[AllowedRule(tool_name="Bash", rule_content=grant.remember[5:-1])])]
     elif answer.rule is not None:
-        return {}
-    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+        return None
+    if answer.decision == "deny":
+        return HookAnswer.of(PermissionDecision(behavior="deny"))
+    return HookAnswer.of(PermissionDecision(behavior="allow", updated_permissions=rules))

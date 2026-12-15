@@ -2,11 +2,12 @@
 
 import re
 from collections.abc import Iterable
-from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Literal, Self, get_args
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from typing import Annotated, Literal, get_args
 from uuid import UUID, uuid4
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.source_text import strip_hidden_characters
@@ -27,14 +28,54 @@ ANALYSIS_KINDS = frozenset({
 PAGE_ID_PATTERN = r"^pg_[0-9a-f]{32}$"
 #: A page id that a request or an event carries, checked against ``PAGE_ID_PATTERN``.
 PageId = Annotated[str, StringConstraints(pattern=PAGE_ID_PATTERN)]
-#: The kinds the user may move to the Trash: every kind an agent writes as a
+#: The kinds the user may archive: every kind an agent writes as a
 #: report or an answer, and the user's own source pages. A work item's note,
 #: the project's README, Context, State and Log pages, and a resume card stay.
 #: cowork mirrors this as ``DELETABLE_KINDS`` in
 #: src/renderer/cowork/factory/library/pages.ts.
 DELETABLE_KINDS = ANALYSIS_KINDS | {"answer", "source"}
-#: How long a page stays in the Trash before the purge removes it for good.
-TRASH_RETENTION = timedelta(days=30)
+
+#: The project's own pages, one of each kind per owner and project: the
+#: user's README, and the Context, State and Log that the project's current
+#: coordinator saves (``library.write_page``). None of them can be archived
+#: (``DELETABLE_KINDS``).
+ProjectNoteKind = Literal["readme", "context", "state", "log"]
+PROJECT_NOTE_KINDS: tuple[ProjectNoteKind, ...] = get_args(ProjectNoteKind)
+#: The ``library_read`` address of the project's page of a kind, such as
+#: ``project:state``, which only the project's coordinator reads.
+PROJECT_PAGE_ADDRESS_PREFIX = "project:"
+#: The Log page's heading line. Each Log entry goes right under it, newest first.
+LOG_HEADING = "# Log"
+#: The longest Log entry, in characters: an entry is one line on a close, a drop, a reopen, a hand-off or a
+#: decision, and each later version of the Log keeps a copy of it.
+LOG_ENTRY_MAX_CHARS = 1000
+#: Where a project page's first body names the project's label.
+PROJECT_LABEL_MARK = "{label}"
+
+
+@dataclass(frozen=True)
+class ProjectPageTemplate:
+    """A project page as Cowork first writes it: version 1, by the user."""
+
+    title: str
+    #: The page's first Markdown body, which ends in a newline.
+    #: ``PROJECT_LABEL_MARK`` in it stands for the project's label.
+    body: str
+
+    def first_body(self, *, label: str) -> str:
+        """The first body with the project's label, its runs of whitespace
+        folded to one space, so the label stays on its one heading line."""
+        return self.body.replace(PROJECT_LABEL_MARK, " ".join(label.split()))
+
+
+#: Each project page's title and first body, by kind
+#: (``library.create_project_pages_in_transaction``).
+PROJECT_PAGE_TEMPLATES: dict[ProjectNoteKind, ProjectPageTemplate] = {
+    "readme": ProjectPageTemplate(title="README", body=f"# {PROJECT_LABEL_MARK}\n\nWhat this project is.\n"),
+    "context": ProjectPageTemplate(title="Context", body="## Rules\n\n## People\n\n## Repositories\n\n## Initiatives\n"),
+    "state": ProjectPageTemplate(title="State", body="## Open work items\n\n## Waiting on\n\n## Decisions\n"),
+    "log": ProjectPageTemplate(title="Log", body=f"{LOG_HEADING}\n"),
+}
 
 
 def initial_path(*, title: str, kind: str, day: date, page_id: str) -> str:
@@ -86,14 +127,9 @@ class LibraryPage(BaseModel):
     docs_artifact_id: str | None
     created_at: AwareDatetime
     updated_at: AwareDatetime
+    #: When the user archived the page; None while it is listed. An archived
+    #: page stays until the user deletes it.
     trashed_at: AwareDatetime | None = None
-    #: When the purge removes a page in the Trash; None while it is listed.
-    purge_at: AwareDatetime | None = None
-
-    @model_validator(mode="after")
-    def _purge_after_the_retention(self) -> Self:
-        self.purge_at = None if self.trashed_at is None else self.trashed_at + TRASH_RETENTION
-        return self
 
 
 #: Who saved a version: an agent's session, the user in Cowork, or an edit
@@ -144,6 +180,73 @@ def one_line_summary(*, text: str | None) -> str | None:
     if text is None:
         return None
     return " ".join(strip_hidden_characters(text=text).split()) or None
+
+
+_LINE_MARKERS = re.compile(r"^(?:>\s*)*(?:[-*+]\s+|\d+[.)]\s+)?(?:\[[ xX]\]\s+)?")
+#: An ATX heading: one to six hashes, then a space or the line's end, so "#812 fixes the retry" is text.
+_HEADING = re.compile(r"#{1,6}(\s|$)")
+_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+#: A code span, whose text stays as written.
+_CODE_SPAN = re.compile(r"(?<!`)(`+)([^`]+)\1(?!`)")
+#: Where a code span's text waits while the marks around it come off. ``strip_hidden_characters`` takes every NUL
+#: out of the line first, so only a held span reads as one.
+_HELD_CODE = re.compile(r"\x00(\d+)\x00")
+#: A strong, emphasis or strikethrough pair around text that starts and ends with no space. An underscore pair
+#: opens and closes only at a word's edge, so ``snake_case`` keeps its underscores.
+_PAIRED_MARKS = re.compile(
+    r"\*\*(?=\S)([^*]+)(?<=\S)\*\*"
+    r"|(?<!\w)__(?=\S)([^_]+)(?<=\S)__(?!\w)"
+    r"|~~(?=\S)([^~]+)(?<=\S)~~"
+    r"|\*(?=\S)([^*]+)(?<=\S)\*"
+    r"|(?<!\w)_(?=\S)([^_]+)(?<=\S)_(?!\w)"
+)
+#: The most of one line the summary line reads. It keeps only ``PAGE_SUMMARY_MAX_CHARS`` of it, and the bound keeps
+#: the marks' passes over a long line, up to ``LIBRARY_MAX_BODY_BYTES``, short.
+_SUMMARY_SCAN_CHARS = 4 * PAGE_SUMMARY_MAX_CHARS
+
+
+def _unmarked(*, text: str) -> str:
+    """``text`` with each link and each paired Markdown mark taken off, and the text they mark kept. A code span's
+    text stays as written, and a lone ``*``, ``_`` or backtick stays."""
+    codes: list[str] = []
+
+    def hold(match: re.Match[str]) -> str:
+        codes.append(match[2])
+        return f"\x00{len(codes) - 1}\x00"
+
+    def inner(match: re.Match[str]) -> str:
+        return next(part for part in match.groups() if part is not None)
+
+    text = _LINK.sub(r"\1", _CODE_SPAN.sub(hold, strip_hidden_characters(text=text)))
+    # Each pass takes off the pairs it finds, so a pair inside another, as in ``***x***``, comes off on a later pass.
+    while (unmarked := _PAIRED_MARKS.sub(inner, text)) != text:
+        text = unmarked
+    return _HELD_CODE.sub(lambda match: codes[int(match[1])], text)
+
+
+def _capped(text: str) -> str:
+    """``text`` within ``PAGE_SUMMARY_MAX_CHARS`` code points, ending in an ellipsis where it is cut."""
+    return text if len(text) <= PAGE_SUMMARY_MAX_CHARS else text[:PAGE_SUMMARY_MAX_CHARS - 1] + "…"
+
+
+def summary_line(*, markdown: str, title: str) -> str:
+    """A page's summary line: the first non-blank line of its body that is not a
+    heading, with its paired Markdown marks taken off, or its title when it has
+    no such line, within ``PAGE_SUMMARY_MAX_CHARS``.
+
+    The Inbox's "New finding" line and an agent's ``last_finding`` both read it.
+    """
+    fenced = False
+    for raw in markdown.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced or not line or _HEADING.match(line) or set(line) <= set("-=*_ |:"):
+            continue
+        if text := one_line_summary(text=_unmarked(text=_LINE_MARKERS.sub("", line[:_SUMMARY_SCAN_CHARS]))):
+            return _capped(text)
+    return _capped(one_line_summary(text=title) or title)
 
 
 def _folded_summary(value: object) -> object:

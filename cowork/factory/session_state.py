@@ -28,6 +28,8 @@ from cowork.factory.events import (
     HarnessPick,
     MailWakeReason,
     SessionLaunchingData,
+    ToolUsedData,
+    ran_late,
 )
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.pr_attribution import KeptBranchOwner
@@ -221,6 +223,10 @@ class SessionRow(BaseModel):
     #: The user deleted this agent's records (``cowork.factory.records_delete``).
     #: Its next launch, or a turn the user opens, clears it.
     records_deleted: bool = False
+    #: The summary line of the agent's newest findings page
+    #: (``library_contracts.summary_line``), read with the row and never stored
+    #: in its projection; None when it saved none.
+    last_finding: str | None = None
 
     @computed_field
     @property
@@ -418,7 +424,10 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     fresh = launch.relaunch == "start_again" or launch.trust_step
     # A trust step's exit leaves the row Stopped, though no agent ran in its
     # process, so the relaunch after it brings the agent back as a restore does.
-    stopped = previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
+    # A Resume is the user's own go on a Stopped agent, so the agent leaves
+    # Stopped: it comes back at its prompt, and a later quit restores it.
+    stopped = (previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
+               and launch.relaunch != "resume")
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
@@ -530,7 +539,7 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         row = row.model_copy(update={"blocking_asks": outstanding, "idle_under_ask": between_turns})
         return _transition(row, "needs_you", "needs_you", event.at)
     if event.kind == "ask.returned":
-        # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
+        # The tab never applied the sent answer, so it still asks and the agent waits again.
         opened_seq = data.get("opened_seq")
         if not isinstance(opened_seq, int) or opened_seq in outstanding:
             return row
@@ -798,6 +807,20 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     return _transition(row, "idle", "idle", event.at)
 
 
+def _ran_late(event: FactoryEventRow) -> bool:
+    """``events.ran_late`` on a stored ``tool.used`` row.
+
+    Every append stores a validated ``ToolUsedData`` whose late flags precede its bounded input
+    (``event_stream._event_preview``), so every appended row validates again here. A row that fails to validate
+    came from somewhere other than an append, and the reducer reads it as a step that ran in time.
+    """
+    try:
+        data = ToolUsedData.model_validate(event.data)
+    except ValidationError:
+        return False
+    return ran_late(data)
+
+
 def reduce_session(current: SessionProjection | None, event: FactoryEventRow) -> SessionProjection | None:
     """Apply a bounded stored row. Irrelevant events return the original projection."""
     if event.kind == "session.launching" and event.source == "launcher":
@@ -809,10 +832,7 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         or (event.kind == "adapter.degraded" and event.source == "otel")
     ):
         return current
-    if event.kind == "tool.used" and event.source == "hook" and (
-        event.data.get("after_process_exit") is True or event.data.get("after_conversation_end") is True
-        or event.data.get("after_turn_end") is True
-    ):
+    if event.kind == "tool.used" and event.source == "hook" and _ran_late(event):
         return current
     row = current
     kind, source, data = event.kind, event.source, event.data
@@ -936,6 +956,9 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
                 if changed.state in _STARTING:
                     return _transition(changed, "working", "working", event.at)
                 return _activity(changed, event)
+        if codex_tab and source == "hook" and kind == "ask.opened" and changed is not row:
+            # Only Codex's hooks open a tab's hook ask, its PermissionRequest hook's call included.
+            return changed.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True})
         if changed is not row and fallback and not row.seen_hook:
             return changed.model_copy(update={"watch_level": "agent_list"})
         return changed
@@ -975,13 +998,21 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if kind == "waiting.outside" and claude and source == "mcp" and row.state == "working":
         args = LineArguments(reason=data.get("reason"), until=data.get("until"))
         return _transition(row, "waiting_outside", "waiting_outside", event.at, args=args)
-    if kind in {"model.changed", "effort.changed"} and source in {harness_source, "window"}:
+    # The sidecar moves a Claude Code agent's effort pick to the level a Stop reported once the user's /effort
+    # cleared a composer pick (``resume_effort.observe_stop_effort``).
+    if kind in {"model.changed", "effort.changed"} and (
+        source in {harness_source, "window"} or (claude and kind == "effort.changed" and source == "sidecar")
+    ):
         field = "model" if kind == "model.changed" else "effort"
         value = data.get("to_" + field)
         # None restores the harness's own pick: the default effort, or Anton's Model Router.
         if isinstance(value, str) or ("to_" + field in data and value is None):
+            changes = {field: value}
+            # A Claude Code effort pick carries its Ultracode beside the effort (``EffortChangedData.ultracode``).
+            if kind == "effort.changed" and isinstance(data.get("ultracode"), bool):
+                changes["ultracode"] = data["ultracode"]
             try:
-                pick = HarnessPick.model_validate({**row.pick.model_dump(), field: value})
+                pick = HarnessPick.model_validate({**row.pick.model_dump(), **changes})
             except ValidationError:
                 return row
             row = _activity(row.model_copy(update={"pick": pick}), event)

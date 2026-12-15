@@ -23,7 +23,7 @@ from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, Setting
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
-from cowork.common.paths import cowork_home
+from cowork.common.paths import cowork_home, uses_default_production_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
@@ -369,8 +369,8 @@ def _env_file_chain() -> list[str]:
 
     ``<COWORK_HOME>/.env`` is the current global config, with a local ``.env``
     highest for dev overrides. The legacy ``~/.anton/.env`` is a fallback for
-    un-migrated installs — but ONLY for the default (prod) home. An isolated
-    build (``COWORK_HOME`` set) must NOT inherit that prod-era file: a path var
+    un-migrated installs using the implicit production home. Explicit homes
+    and the source checkout's dev fallback must skip it because a path var
     living there (``DATABASE_URI``, ``MASTER_KEY_PATH``, ``COWORK_PROJECTS_DIR``,
     …) would resolve every build back onto the same DB/paths and defeat the
     isolation (the exact ENG-324 shared-DB failure this exists to prevent).
@@ -389,7 +389,7 @@ def _env_file_chain() -> list[str]:
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
     files = [str(cowork_home() / ".env"), ".env"]
-    if not launch_value("COWORK_HOME"):
+    if uses_default_production_home():
         # Prod (default home) still consults the legacy file, ordered BEFORE
         # <COWORK_HOME>/.env so the migrated file wins (fresh over stale).
         files.insert(0, str(Path.home() / ".anton" / ".env"))
@@ -649,17 +649,27 @@ class ConnectorSettings(Settings):
     )
 
 
+def _desktop_connector_secrets() -> dict[str, str]:
+    from cowork.app_secret import held_handoff
+
+    handoff = held_handoff()
+    if handoff is None:
+        return {}
+    return {name: value.get_secret_value() for name, value in handoff.connector_secrets.items()}
+
+
 class OAuthSettings(Settings):
     @classmethod
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
-        # Explicit values, process env (live, then as captured at launch), and
+        # Explicit values, the private desktop handoff, process env (live, then captured), and
         # the isolated COWORK_HOME dotenv all win. The fixed developer file is
         # a narrow fallback and returns only the validation aliases for the
         # two coding connectors.
         return (
             init_settings,
+            _desktop_connector_secrets,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
             dotenv_settings,

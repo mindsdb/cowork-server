@@ -285,6 +285,28 @@ def test_the_heads_version_is_kept_only_above_the_baseline_and_not_above_the_sto
         "introduced": 1, "version": 5, "current": "pdf-v4"}
 
 
+def test_an_edited_builtin_the_baseline_lacks_keeps_the_version_it_was_introduced_in():
+    # Staging's manifest holds no Factory builtin, so each one is absent from
+    # the baseline while the branch's own manifest records it.
+    script = _shipped_script()
+    staging = {"pdf": {"introduced": 1, "version": 6, "current": "pdf-v6"}}
+    head = {"start-work": {"introduced": 12, "version": 16, "current": "sw-v16"}}
+
+    edited = script.entry_for("start-work", "sw-edited", 25, staging, store_last=6, head=head)
+
+    assert edited == {"introduced": 12, "version": 25, "current": "sw-edited"}
+    # Unchanged content keeps what the head recorded, as before.
+    assert script.entry_for("start-work", "sw-v16", 25, staging, store_last=6, head=head) == {
+        "introduced": 12, "version": 16, "current": "sw-v16"}
+    # A builtin new on the branch still takes the store's version.
+    assert script.entry_for("brand-new", "b", 25, staging, store_last=6, head=head) == {
+        "introduced": 25, "version": 25, "current": "b"}
+    # A head value at or below the baseline's stores, or above the store's, is not kept.
+    for stale in (6, 26):
+        bad = {"start-work": {**head["start-work"], "introduced": stale}}
+        assert script.entry_for("start-work", "sw-edited", 25, staging, store_last=6, head=bad)["introduced"] == 25
+
+
 @pytest.fixture()
 def manifest_branch(tmp_path, monkeypatch):
     """The manifest script on a scratch folder of builtins, without git.

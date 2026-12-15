@@ -23,6 +23,7 @@ from cowork.api.v1.endpoints import (
     health,
     mindshub_account_deletion,
     mindshub_org_icons,
+    asset_images,
     mindshub_people,
     mindshub_teams,
     mindshub_usage,
@@ -146,6 +147,8 @@ V1_ROUTERS = (
     (mindshub_org_icons.router, "/hub/org-icons", ["mindshub-org-icons"]),
     (mindshub_account_deletion.router, "/hub/deletion-request", ["mindshub-account-deletion"]),
     (org_branding.router, "/org-branding", ["org-branding"]),
+    # Online images an artifact uses, for the app's preview (ENG-5493).
+    (asset_images.router, "/assets/image", ["assets"]),
     (factory.router, "/factory", ["factory"]),
 
     # ── Compat routes (SHIM:client-compat — delete this section) ────────

@@ -6,11 +6,18 @@ from typing import get_args
 
 import pytest
 
+from cowork.factory.ask_answers import prepare_opening
+from cowork.factory.ask_records import Ask
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS
+from cowork.factory import launch_frame
+from cowork.factory.contract import DRAFT_PR_TOOL
 from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
+    AFTER_DRAFT_PR_SIGN_OFF_TEXT,
     AGENT_FRAMES,
     FRAME_MAX_CHARS,
     FRAME_TITLE_MAX_CHARS,
+    SIGN_OFF_STOP_TEXT,
     FrameHarness,
     Stop,
     _stop_text,
@@ -18,19 +25,22 @@ from cowork.factory.launch_frame import (
     served_tools,
     with_frame,
 )
-from cowork.factory.mcp_tools import MCP_HARNESSES
-from cowork.factory.starter_skills import AGENT_SKILLS
+from cowork.factory.mcp_tools import TOOLS
+from cowork.factory.starter_skills import AGENT_SKILLS, approval_instruction
 from cowork.factory.work_item_contracts import (
     FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem, WorkItemRepository, WorkKind,
 )
+from tests.factory.draft_pr_tool import offer_draft_pr
 
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 TITLE = "Add retries to the upload client"
 ITEM_ID = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
 HARNESSES: tuple[FrameHarness, ...] = get_args(FrameHarness)
-#: The harnesses whose agents reach Cowork's Factory tools. Anton's turns reach none.
-TOOL_HARNESSES: tuple[FrameHarness, ...] = tuple(harness for harness in HARNESSES if harness in MCP_HARNESSES)
+#: The harnesses whose stops and hand-off all go through Cowork's tools. Cowork starts no Anton turn at a go or a Sign
+#: off, so an Anton agent asks for its plan go with its own ask_user, and only its sign-off whose Sign off offers the
+#: next agent goes through step_done.
+TOOL_HARNESSES: tuple[FrameHarness, ...] = tuple(harness for harness in HARNESSES if harness != "anton")
 #: A frame names a tool in backticks, and names it only when the sidecar serves it to the agent on its harness.
 TOOL_NAME = re.compile(r"`([a-z_]+)`")
 #: What each agent's hand-off summary carries, as its job skill said before the frame took it over.
@@ -60,7 +70,20 @@ RUNS: list[tuple[FlowAgent, WorkKind | None, str]] = [
 EVERY_RUN: list[tuple[FlowAgent, WorkKind | None]] = [
     (agent, kind) for kind in (*get_args(WorkKind), None) for agent in flow_agents(kind)
 ]
+#: Every run whose Anton agent asks for its sign-off in its chat and hands off there: Review and PR review, whose own
+#: work goes on after a Sign off that Cowork carries to no Anton agent, and Answer, which has no sign-off.
+ANTON_CHAT_RUNS: list[tuple[FlowAgent, WorkKind | None]] = [
+    (agent, kind) for agent, kind in EVERY_RUN if agent in ("review", "pr_review", "answer")
+]
+#: Every run whose Anton agent signs off with `step_done`, as on every harness: Start work, Build and Debug, whose
+#: Sign off offers the next agent, since the sidecar offers no Anton agent pr_create_draft.
+ANTON_STEP_DONE_RUNS: list[tuple[FlowAgent, WorkKind | None]] = [
+    (agent, kind) for agent, kind in EVERY_RUN if (agent, kind) not in ANTON_CHAT_RUNS
+]
 STOP_LINE = re.compile(r"^- (?P<name>.+?) \((?P<step>[a-z_]+)\): ")
+#: How Build and Debug after Sign off, and Review at Push fixes, push when the sidecar serves them pr_create_draft.
+DRAFT_PR_CALL = ("call `pr_create_draft` once per changed repository and wait for each answer; never push with git or "
+                 "gh.")
 
 
 def work_item(*, kind: WorkKind | None, title: str = TITLE) -> WorkItem:
@@ -95,7 +118,7 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
         f"Your job skill is {skill}."
     )
     if harness == "anton":
-        # Anton has no work_item_get, so its frame sends it to the start line and names no id to read.
+        # An Anton frame sends the agent to the start line and names no id to read.
         assert ITEM_ID not in frame
         assert frame.splitlines()[1].startswith("Work from the start line below and the ticket pasted into it")
         return
@@ -103,6 +126,44 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
     assert frame.count(ITEM_ID) == 1
     assert frame.splitlines()[1].startswith(
         f"Read the work item, its description and its gates with `work_item_get` for {ITEM_ID} first.")
+
+
+#: The line that has Review and PR review list their findings before the repository's facts can steer them.
+FINDINGS_BEFORE_FACTS = (
+    "Before you call `memory_read` with scope \"repository\", write your provisional findings in your reply. Read the "
+    "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
+)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_review_agents_list_their_findings_before_they_read_repository_facts(flow_agent, kind, harness):
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness).splitlines()
+
+    if flow_agent in ("review", "pr_review"):
+        # An Anton turn registers memory_read too (cowork.factory.anton_bridge), so its review agents get the line.
+        work = "Work from the start line below" if harness == "anton" else "Read the work item, its description"
+        assert lines[1].startswith(work)
+        assert lines[2] == FINDINGS_BEFORE_FACTS
+    else:
+        assert FINDINGS_BEFORE_FACTS not in lines
+        assert "provisional findings" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_build_part_gets_no_findings_order(harness):
+    frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
+
+    assert "provisional findings" not in frame
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("review", "feature"), ("pr_review", "pr_review")])
+def test_the_findings_order_needs_memory_read_served(flow_agent, kind, harness, monkeypatch):
+    without_memory_read = frozenset({"work_item_get", "step_done", "mail_send"})
+    monkeypatch.setattr(launch_frame, "served_tools", lambda **_: without_memory_read)
+
+    assert "provisional findings" not in agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
 
 SIGN_OFF = ("Your sign-off", "sign_off")
@@ -147,6 +208,28 @@ def test_answer_has_no_stops(harness):
     assert "These are your stops" not in frame
 
 
+#: What the Claude Code plan stop says about the plan's text, plan mode's asks and a split, word for word.
+CLAUDE_CODE_PLAN_TEXT = (
+    f"Keep the plan under {ASK_PLAN_MAX_CHARS:,} characters, with no credential-shaped name: value or name=value "
+    "text, such as a token: str field, or only the tab can answer it."
+)
+CLAUDE_CODE_PLAN_MODE = (
+    "Outside plan mode a progress report opens no ask. Plan mode asks the user before each of Cowork's tools that "
+    "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
+    "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
+)
+CLAUDE_CODE_SPLIT = (
+    "For a split, call `step_done` with agent_step \"plan\", the summary and parts, then read plan_review with "
+    "`work_item_get` until it records the decision, which is the go. In plan mode, make that call before the go: it "
+    "runs once the user allows it. The go leaves you in plan mode, so then present the approved plan with "
+    "ExitPlanMode before your next write. For one item, "
+)
+#: What Build's step report line adds, so it never says the split's plan report waits for ExitPlanMode.
+CLAUDE_CODE_SPLIT_REPORT = (
+    " The one exception is a split's `step_done`, which you make in plan mode before the go, as your plan stop says."
+)
+
+
 @pytest.mark.parametrize(("flow_agent", "kind", "step"), [
     ("build", "feature", "plan"), ("debug", "debug", "plan_fix"), ("review", "feature", "fix_plan"),
 ])
@@ -154,13 +237,53 @@ def test_claude_code_plan_go_uses_plan_mode(flow_agent, kind, step):
     line = stop_line(agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="claude_code"), step)
 
     assert "call EnterPlanMode" in line
-    assert "present the plan with ExitPlanMode" in line
-    assert "An ExitPlanMode error is never a go." in line
+    assert ("present the plan with ExitPlanMode and wait for the answer, from the Inbox or the tab. An ExitPlanMode "
+            "error is never a go.") in line
     assert "8,192" not in line
+    assert line.endswith(CLAUDE_CODE_PLAN_TEXT)
     if flow_agent == "build":
-        assert f"For a split, call `step_done` with agent_step \"{step}\", the summary and parts" in line
+        # An agent that edits code stays in plan mode until its go, so the split's step_done comes first in plan
+        # mode, its decision is the go, and only then does ExitPlanMode leave plan mode.
+        assert CLAUDE_CODE_SPLIT in line
+        assert (line.index("call `step_done`") < line.index("which is the go")
+                < line.index("present the approved plan with ExitPlanMode") < line.index("For one item, "))
     else:
-        assert "parts" not in line
+        assert "parts" not in line and "split" not in line
+
+
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_every_claude_code_agent_learns_when_plan_mode_asks_for_a_progress_report(flow_agent, kind):
+    """Any Claude Code agent can start in plan mode, Start work, Answer and PR review as well as the writers, and
+    plan mode asks before ``step_done`` whatever Cowork's allow rule says. So the line that asks for progress reports
+    says so, and never says a report opens no ask without the plan mode exception beside it. Build's line names the
+    split's ``step_done`` as the one report it makes in plan mode, as its plan stop says."""
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="claude_code").splitlines()
+
+    split_report = CLAUDE_CODE_SPLIT_REPORT if flow_agent == "build" else ""
+    assert lines[1].endswith(f"unless a stop below says more. {CLAUDE_CODE_PLAN_MODE}{split_report}")
+    assert sum(line.count("opens no ask") for line in lines) == 1
+
+
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_a_codex_engine_progress_report_opens_no_ask(flow_agent, kind):
+    lines = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="codex_engine").splitlines()
+
+    assert lines[1].endswith("unless a stop below says more; a progress report opens no ask.")
+    assert "plan mode" not in "\n".join(lines)
+
+
+def test_the_plan_texts_example_keeps_a_claude_code_plan_out_of_the_inbox():
+    """The frame and the writers' skills name a token: str field as text that leaves only the tab to answer a plan,
+    so the broker's opening of an ExitPlanMode plan that holds one must make it tab-only, and one without stays in
+    the Inbox."""
+    def answerable_in(plan: str) -> list[str]:
+        ask = Ask(ask_id="plan_1", kind="plan_review", harness="claude_code", summary="ExitPlanMode", plan=plan,
+                  answerable_in=["inbox", "tab"])
+        return prepare_opening(ask=ask).answerable_in
+
+    assert "such as a token: str field" in CLAUDE_CODE_PLAN_TEXT
+    assert answerable_in("1. Add a token: str field to the settings.") == ["tab"]
+    assert answerable_in("1. Add a retry field to the settings.") == ["inbox", "tab"]
 
 
 @pytest.mark.parametrize(("flow_agent", "kind", "step"), [
@@ -180,7 +303,7 @@ def test_codex_engine_plan_go_reports_the_plan_step_and_ends_the_turn(flow_agent
         assert "parts" not in line
 
 
-@pytest.mark.parametrize("harness", TOOL_HARNESSES)
+@pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize("kind", ["feature", "general", None])
 def test_start_work_submits_one_draft_and_stops(kind, harness):
     line = stop_line(agent_frame(item=work_item(kind=kind), flow_agent="start_work", harness=harness), "sign_off")
@@ -202,8 +325,24 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
     if flow_agent in ("build", "debug"):
         assert "On Send back, Cowork offers another attempt" in line
     else:
-        assert "On your next turn, read sign_off with `work_item_get`." in line
+        assert line.endswith(
+            "then end your turn. On Sign off, Cowork sends you a line that starts your next turn. Whatever starts "
+            "your next turn, read sign_off with `work_item_get` first, and go on only after Sign off. On Send back, "
+            "Cowork sends nothing; stop."
+        )
+        assert line.endswith(SIGN_OFF_STOP_TEXT)
     assert "ask_user" not in line
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_start_work_with_no_kind_picks_one_with_its_sign_off(harness):
+    frame = agent_frame(item=work_item(kind=None), flow_agent="start_work", harness=harness)
+
+    line = line_starting(frame, "To hand off:")
+    assert "read the work item again with `work_item_get`" in line
+    assert "send it as work_kind with the sign-off summary" in line
+    assert "On Sign off, Cowork offers the kind's next agent." in line
+    assert "Start Build" not in line and "next set to" not in line
 
 
 @pytest.mark.parametrize("harness", TOOL_HARNESSES)
@@ -212,7 +351,6 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
     ("start_work", "small_fix", "build"),
     ("start_work", "debug", "debug"),
     ("start_work", "general", "answer"),
-    ("start_work", None, "build"),
     ("build", "feature", "review"),
     ("debug", "debug", "review"),
     ("review", "feature", None),
@@ -225,12 +363,54 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
 
     line = line_starting(frame, "To hand off:")
     # A hand-off carries no agent_step, since the sidecar refuses a step and a hand-off in one call.
-    if following is not None:
+    if flow_agent in ("build", "debug"):
+        # Build and Debug open their draft PRs after Sign off through pr_create_draft, in the turn the Sign off line
+        # starts, then name the next agent.
+        assert line.startswith(
+            "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
+            f"turn, read sign_off with `work_item_get` first. Only after Sign off, {DRAFT_PR_CALL} Then ")
+        assert f'call `step_done` with a summary and next set to "{following}", and no agent_step.' in line
+        assert "Cowork offers Start" not in line
+    elif following is not None:
         assert f"On Sign off, Cowork offers Start {following.capitalize()}." in line
         assert "next set to" not in line
     else:
         assert "call `step_done` with a summary and next set to null, and no agent_step." in line
     assert line.endswith("Never start the next agent yourself.")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
+def test_the_agents_that_push_name_pr_create_draft_and_never_git_or_gh(flow_agent, kind, harness):
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
+    lines = frame.splitlines()
+    hand_off = line_starting(frame, "To hand off:")
+
+    pushes = [line for line in lines if "pr_create_draft" in line or "git or gh" in line]
+    if harness == "anton":
+        # pr_create_draft holds its MCP request while its ask waits, so the sidecar offers it to no Anton agent.
+        assert pushes == []
+    elif flow_agent in ("build", "debug"):
+        # test_hand_off_names_the_following_agent pins where the hand-off line names it.
+        assert pushes == [hand_off]
+    elif flow_agent == "review":
+        # Review pushes its fixes to the open PR, or opens one, before its own sign-off. The line follows the stops.
+        assert pushes == [f"At Push fixes, after the fix plan go and before Your sign-off, {DRAFT_PR_CALL}"]
+        assert lines.index(pushes[0]) == lines.index(hand_off) - 1
+    else:
+        assert pushes == []
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("build", "feature"), ("debug", "debug"), ("review", "feature")])
+def test_a_frame_names_no_push_when_the_sidecar_serves_no_pr_create_draft(flow_agent, kind, harness, monkeypatch):
+    monkeypatch.delitem(TOOLS, DRAFT_PR_TOOL)
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
+
+    assert "pr_create_draft" not in frame and "Push fixes" not in frame and "git or gh" not in frame
+    if flow_agent != "review":
+        # With no draft PR to open, Sign off offers Review itself, on Anton too.
+        assert "On Sign off, Cowork offers Start Review." in line_starting(frame, "To hand off:")
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -276,16 +456,26 @@ def test_the_frame_keeps_messages_and_missing_tools_in_bounds(flow_agent, kind, 
 
 @pytest.mark.parametrize(("flow_agent", "kind"), EVERY_RUN)
 def test_an_anton_frame_works_from_the_start_line_and_never_stops_on_a_missing_tool(flow_agent, kind):
-    """An Anton turn has no Factory tools, so its frame sends the agent to the start line and its ticket, has it ask
-    with Anton's own ask_user, and hands off through End agent, rather than stopping it on the first tool it lacks."""
+    """An Anton frame sends the agent to the start line and its ticket rather than stopping it on the first tool it
+    lacks. A report is a Library page, as the Anton bridge's own prompt line says."""
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
 
     assert frame.splitlines()[1].startswith(
         "Work from the start line below and the ticket pasted into it, and if the ticket isn't there, ask the person "
         "to paste it.")
-    assert ("No Factory tool reaches this chat. Where a skill or the start line names one, skip that call, say in the "
-            "chat what it would have recorded, and never use a shell command or another connector in its place.") in frame
-    assert "a go or a sign-off is your `ask_user` question to the person" in frame
+    assert ("If a named tool is missing, say so in the chat, and never use a shell command or another connector in "
+            "its place.") in frame
+    assert "No Factory tool reaches this chat" not in frame
+
+
+@pytest.mark.parametrize(("flow_agent", "kind"), ANTON_CHAT_RUNS)
+def test_an_anton_agent_that_goes_on_after_sign_off_asks_for_it_and_hands_off_in_its_chat(flow_agent, kind):
+    """Cowork sends an Anton agent no Sign off line, so Review and PR review, whose own work goes on after Sign off,
+    ask for it with Anton's own ask_user and hand off through End agent, and so does Answer, which has no sign-off."""
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
+
+    assert ("In a skill written for another tool, a go or a sign-off is your `ask_user` question to the person, a "
+            "report is `library_write`, and a status line or a message to another agent is text in this chat.") in frame
     hand_off = line_starting(frame, "To hand off:")
     assert "write your hand-off summary in the chat" in hand_off
     assert "ask the person to End this agent when they are ready to move on" in hand_off
@@ -299,30 +489,85 @@ def test_an_anton_frame_works_from_the_start_line_and_never_stops_on_a_missing_t
 @pytest.mark.parametrize(("flow_agent", "kind", "step"), [
     ("build", "feature", "plan"), ("debug", "debug", "plan_fix"), ("review", "feature", "fix_plan"),
 ])
-def test_an_anton_plan_go_and_sign_off_ask_the_person(flow_agent, kind, step):
+def test_an_anton_plan_go_asks_the_person_and_only_review_asks_for_its_sign_off(flow_agent, kind, step):
+    """Cowork starts no Anton turn at a plan go, so every plan go is an ask_user question. Build's and Debug's Sign
+    off offers Review and needs no turn of theirs, so they sign off with step_done; Review goes on after Sign off,
+    which Cowork carries to no Anton agent, so it asks for it in the chat."""
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
 
     assert "Use `ask_user` to request the plan go." in stop_line(frame, step)
     sign_off = stop_line(frame, "sign_off")
-    assert ("After your checks, present a summary in the chat, then use `ask_user` to ask the person to Sign off or "
-            "Send back. Go on only after Sign off.") in sign_off
-    assert "after Sign off, write your hand-off summary" in line_starting(frame, "To hand off:")
+    hand_off = line_starting(frame, "To hand off:")
+    if flow_agent == "review":
+        assert ("After your checks, present a summary in the chat, then use `ask_user` to ask the person to Sign off "
+                "or Send back. Go on only after Sign off.") in sign_off
+        assert hand_off.startswith("To hand off: after Sign off, ")
+        assert "write your hand-off summary in the chat" in hand_off
+    else:
+        assert ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end your '
+                "turn. On Send back, Cowork offers another attempt with the person's note.") in sign_off
+        assert "ask_user" not in sign_off
+        assert "On Sign off, Cowork offers Start Review." in hand_off
+        assert "in the chat" not in hand_off and "End this agent" not in hand_off
 
 
-def test_an_anton_start_work_asks_to_sign_off_its_draft():
-    frame = agent_frame(item=work_item(kind="feature"), flow_agent="start_work", harness="anton")
+@pytest.mark.parametrize(("flow_agent", "kind", "following"), [
+    ("start_work", "feature", "build"),
+    ("start_work", "small_fix", "build"),
+    ("start_work", "debug", "debug"),
+    ("start_work", "general", "answer"),
+    ("build", "feature", "review"),
+    ("debug", "debug", "review"),
+])
+def test_an_anton_writer_or_start_work_signs_off_with_step_done_and_cowork_offers_the_next_agent(
+    flow_agent, kind, following,
+):
+    """The sidecar offers no Anton agent pr_create_draft, so Start work's, Build's and Debug's Sign off offers the
+    next agent (handoffs.sign_off_successor), and their frame names the same step_done sign-off as every harness."""
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
 
+    assert (flow_agent, kind) in ANTON_STEP_DONE_RUNS
+    assert "Wait for each recorded decision before the next step." in frame
+    assert '`step_done` with agent_step "sign_off"' in stop_line(frame, "sign_off")
+    hand_off = line_starting(frame, "To hand off:")
+    assert f"submit the sign-off summary and end your turn. On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[following]}." in hand_off
+    assert "In a skill written for another tool, a go is your `ask_user` question to the person," in frame
+    assert "a sign-off is your `ask_user` question" not in frame
+
+
+@pytest.mark.parametrize("kind", ["feature", "general"])
+def test_an_anton_start_work_names_the_sign_off_its_start_line_names(kind):
+    """The start line that follows the frame in the same prompt tells Start work to open its sign-off with
+    step_done, so the frame's sign-off stop says the same and never asks for it with ask_user."""
+    frame = agent_frame(item=work_item(kind=kind), flow_agent="start_work", harness="anton")
+
+    assert 'step_done(agent_step="sign_off", summary=<draft>)' in approval_instruction("start_work", harness="anton")
     assert stop_line(frame, "sign_off").startswith(
-        "- Your sign-off (sign_off): Present the full draft in the chat, then use `ask_user` to ask the person to Sign "
-        "off or Send back.")
-    assert "On Send back, work on their note and ask again." in stop_line(frame, "sign_off")
+        '- Your sign-off (sign_off): Call `step_done` with agent_step "sign_off", the full draft as summary and no '
+        "next, then end your turn.")
+    assert "ask_user" not in stop_line(frame, "sign_off")
 
 
 def test_an_anton_answer_with_no_sign_off_hands_off_at_once():
     hand_off = line_starting(agent_frame(item=work_item(kind="general"), flow_agent="answer", harness="anton"),
                              "To hand off:")
 
-    assert hand_off.startswith("To hand off: write your hand-off summary in the chat.")
+    assert "after Sign off" not in hand_off
+    assert "then write your hand-off summary in the chat." in hand_off
+
+
+def test_an_anton_start_work_with_no_kind_sends_its_kind_with_a_step_done_sign_off():
+    """Only step_done carries the kind Start work picks on a work item with no kind, and an Anton turn registers it,
+    so that sign-off goes through Cowork's tool, as on every harness, and its go stays Anton's ask_user."""
+    frame = agent_frame(item=work_item(kind=None), flow_agent="start_work", harness="anton")
+
+    assert "Wait for each recorded decision before the next step." in frame
+    sign_off = stop_line(frame, "sign_off")
+    assert '`step_done` with agent_step "sign_off", the full draft as summary and no next' in sign_off
+    assert "ask_user" not in sign_off
+    assert "send it as work_kind with the sign-off summary" in line_starting(frame, "To hand off:")
+    assert "In a skill written for another tool, a go is your `ask_user` question to the person," in frame
+    assert "a sign-off is your `ask_user` question" not in frame
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -412,3 +657,18 @@ def test_with_frame_puts_the_frame_first_and_drops_empty_parts():
     assert with_frame("F", "") == "F"
     assert with_frame("", "M") == "M"
     assert with_frame("F", "M", None, "P") == "F\n\nM\n\nP"
+
+
+@pytest.mark.parametrize("harness", TOOL_HARNESSES)
+@pytest.mark.parametrize(("flow_agent", "kind"), [("build", "feature"), ("debug", "debug")])
+def test_a_writer_offered_a_draft_pr_reads_its_sign_off_first_whatever_starts_its_next_turn(
+    monkeypatch, flow_agent, kind, harness,
+):
+    offer_draft_pr(monkeypatch, offered=True)
+    line = line_starting(agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness), "To hand off:")
+    assert line.startswith(
+        "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
+        "turn, read sign_off with `work_item_get` first. Only after Sign off, call `pr_create_draft` once per changed "
+        "repository and wait for each answer; never push with git or gh. Then "
+    )
+    assert line.startswith(f"To hand off: {AFTER_DRAFT_PR_SIGN_OFF_TEXT}")

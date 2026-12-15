@@ -760,6 +760,7 @@ class UserSettings(Settings):
         description="Automatically pin important items.",
     )
     factory_branch_prefix: str | None = Field(default=None, title="Branch Prefix", description="The Factory's branch prefix: null until filled once, empty when the person cleared it.")
+    factory_new_work_coordinator: bool = Field(default=True, title="Use a coordinator for new work", description="The Factory's Start box starts the project's coordinator, or resumes a stopped one, before Start work.")
     show_dots: bool = Field(
         default=True,
         title="Show Dots",
@@ -923,8 +924,9 @@ class UserSettings(Settings):
         title="Enable Claude Code in the Harness Picker",
         description="Offer Claude Code as a per-task harness choice in Coding Mode.",
     )
+    # A mode someone picked is a stored row; with no row, the default applies.
     memory_mode: Annotated[str, PINNED] = Field(
-        default="off",
+        default="autopilot",
         title="Memory Mode",
         description="How memory is managed: autopilot, copilot or off.",
     )
@@ -1140,8 +1142,8 @@ class UserSettings(Settings):
         # On by default, deliberately. It was drafted as off because publishing a
         # fullstack artifact resolved datasource secrets from a process-global
         # vault, so one org's artifact could ship another's credentials. That is
-        # closed: the vault is org-keyed now (`vault_for_scope` ->
-        # `scoped_storage_root(..., store="data-vault")`), and a missing scope
+        # closed: the vault is scoped now (`vault_for_scope` -> `own_vault_root`,
+        # per member in org mode), and a missing scope
         # RAISES on an org deployment rather than falling back to the shared root,
         # so the leak cannot reappear silently.
         #

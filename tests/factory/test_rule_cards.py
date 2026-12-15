@@ -174,9 +174,9 @@ async def test_refused_origins_and_capacity(socket_caller, enabled, monkeypatch)
     assert await call(private, token) == "quote_not_typed"
     boundary(scope, start=False, index=7)
     assert not state(scope).open_asks
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: False)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: None)
     assert await call(private, token) == "memory_off"
-    monkeypatch.setattr(rule_proposals, "memory_is_on", lambda: True)
+    monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     for index in range(8, 11):
         boundary(scope, start=True, index=index)
         assert (await call(private, token, text=f"Rule {index}"))["state"] == "pending"
@@ -186,6 +186,17 @@ async def test_refused_origins_and_capacity(socket_caller, enabled, monkeypatch)
     assert len(state(scope).open_asks) == 3
     outcomes = [r.data["result"] for r in events_after(db_uri=scope.db_uri, after=0) if r.kind == "memory.proposed"]
     assert outcomes.count("quote_not_typed") == 7 and outcomes[-1] == "too_many_proposals"
+
+
+def test_a_proposal_result_has_either_a_state_or_an_error():
+    from pydantic import ValidationError
+
+    pending = rule_proposals.ProposalResult(state="pending", ask_id="rule-1")
+    assert pending.model_dump(exclude_none=True) == {"state": "pending", "ask_id": "rule-1"}
+    assert rule_proposals.ProposalResult(state="saved").model_dump(exclude_none=True) == {"state": "saved"}
+    for neither_both_or_unknown in ({}, {"state": "pending", "error": "memory_off"}, {"state": "kept"}):
+        with pytest.raises(ValidationError):
+            rule_proposals.ProposalResult(**neither_both_or_unknown)
 
 
 async def test_late_turn_end_and_replay_settle_only_their_own_card(caller, enabled):
@@ -414,7 +425,7 @@ async def test_validates_rule_text_and_scope_on_proposal_and_edit(caller, enable
     assert await call(private, token, slot="lessons", kind=None) == "read_only_scope"
     invalid = ["Use purple. <!-- note -->", "Use\u202epurple.", "Use\u200b purple.", "Use\x07purple."]
     for text in invalid:
-        assert await call(private, token, text=text) == "invalid_argument"
+        assert await call(private, token, text=text) == "invalid_argument: A memory item must be safe to display in full"
     proposal = await call(private, token)
     boundary(scope, start=False)
     path = f"/api/v1/factory/asks/{proposal['ask_id']}/answer"

@@ -789,6 +789,26 @@ def _named_files(value: Any, *, depth: int = 0) -> list[tuple[str, ...]]:
     return found
 
 
+def _image_project_path(literal: str, files: AgentFiles) -> str | None:
+    """The project path the UI fetches an image by. An image a turn wrote
+    into the conversation's staging folder is named by its staged copy while
+    that exists, since the shared copy exists only once the turn end adopts
+    it; the saved event then names where the adoption moved it
+    (artifact_adopt.AdoptOutcome.moved_folders). Without the staged copy it
+    is named by its path in the project's artifacts folder."""
+    project_path = files.adopted_path(literal)
+    if project_path is None:
+        named = files.reported_file(literal)
+        if named is None or named.path is None or files.in_staging(named.path):
+            return None
+        return named.path
+    staged = files.named_file(literal)
+    if staged is not None and staged.path is not None:
+        return staged.path
+    shared = files.reported_file(project_path)
+    return project_path if shared is not None and shared.path is not None else None
+
+
 def generated_images(
     content: str, files: AgentFiles, *, working_folders: SessionWorkingFolders | None = None,
 ) -> list[dict[str, str]]:
@@ -832,13 +852,14 @@ def generated_images(
 def _shown_image_path(
     literal: str, *, files: AgentFiles, working_folders: SessionWorkingFolders | None,
 ) -> str | None:
-    """The path the UI reads the image ``literal`` names by: its project path,
-    or in a Factory agent's turn its absolute path in one of the session's
-    working folders. None for an attachment and for any other place."""
-    named = files.reported_file(literal)
-    if named is not None:
-        return named.path
-    return None if working_folders is None else working_folders.served_path(literal)
+    """The path the UI reads the image ``literal`` names by: its project path
+    (``_image_project_path``), or in a Factory agent's turn, for a file outside
+    the project, its absolute path in one of the session's working folders.
+    None for an attachment and for any other place."""
+    path = _image_project_path(literal, files)
+    if path is not None or working_folders is None or files.reported_file(literal) is not None:
+        return path
+    return working_folders.served_path(literal)
 
 
 async def format_responses_stream(

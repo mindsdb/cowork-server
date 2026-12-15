@@ -10,9 +10,14 @@ from sqlalchemy.exc import OperationalError
 
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.ask_answers import PlanAnswer
 from cowork.factory.ask_broker import AskHold, get_ask_broker
-from cowork.factory.ask_records import Ask, AskQuestion, Grant
+from cowork.factory.ask_records import Ask, AskQuestion, DraftPr, Grant
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
+from cowork.factory.handoff_answers import HANDOFF_DECISIONS
 from cowork.factory.lineage import run_factory_migrations
 from cowork.server import create_app
 from tests.factory._findings_pages import store_findings_page
@@ -108,6 +113,58 @@ async def test_wrong_kind_lost_hold_and_unheld_question(sidecar, factory_home):
         assert lost.status_code == 409 and lost.json() == {"reason": "hold_lost"}
 
 
+def open_plan(*, db_uri: str, ask_id: str, answerable_in: list[str]) -> CountingHold:
+    """A Claude Code agent's own plan, its ExitPlanMode, as the agent's hook opens it."""
+    hold = CountingHold()
+    get_ask_broker(db_uri=db_uri).open(
+        ask=Ask(ask_id=ask_id, kind="plan_review", summary="ExitPlanMode", plan="# Plan\n\n1. Split the parser.",
+                session_id=f"agent-{ask_id}", harness="claude_code", answerable_in=answerable_in),
+        hold=hold, user_id="owner", project_id="project", source="hook", tool_name="ExitPlanMode",
+    )
+    return hold
+
+
+async def test_only_keep_planning_on_a_claude_code_plan_goes_to_the_broker(sidecar, factory_home, monkeypatch):
+    """``send_back`` names both a Claude Code agent's Keep planning and a hand-off's answer. The route sends a hook
+    plan's ``send_back`` to the broker, which hands it to the held hook, or refuses a tab-only plan with 409. Every
+    other hand-off decision reaches the hand-off gate, which refuses a hook plan with 422. So does ``send_back`` on
+    a hook's permission or question, which has no Keep planning, even when only its tab answers it."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    signed_in = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}
+    held = open_plan(db_uri=factory_home.db_uri, ask_id="plan", answerable_in=["inbox", "tab"])
+    open_plan(db_uri=factory_home.db_uri, ask_id="tab-plan", answerable_in=["tab"])
+    broker = get_ask_broker(db_uri=factory_home.db_uri)
+    dialog_holds = [CountingHold(), CountingHold()]
+    broker.open(ask=Ask(ask_id="tab-permission", summary="Run the tests?", kind="permission",
+                        grant=Grant(type="command", command="make test"), session_id="agent-permission",
+                        harness="claude_code", answerable_in=["tab"]),
+                hold=dialog_holds[0], user_id="owner", project_id="project", source="hook", tool_name="Bash")
+    broker.open(ask=Ask(ask_id="tab-question", summary="Which parser?", kind="question",
+                        questions=[AskQuestion(text="Which parser?")], session_id="agent-question",
+                        harness="claude_code", answerable_in=["tab"]),
+                hold=dialog_holds[1], user_id="owner", project_id="project", source="hook",
+                tool_name="AskUserQuestion")
+    keep_planning = {"decision": "send_back", "note": "Split the parser change out."}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        for ask_id in ("plan", "tab-plan"):
+            for decision in HANDOFF_DECISIONS:
+                if decision != "send_back":
+                    refused = await client.post(PATH.replace("permission", ask_id), headers=signed_in,
+                                                json={"decision": decision, "opened_seq": 1})
+                    assert refused.status_code == 422, (ask_id, decision)
+        for ask_id in ("tab-permission", "tab-question"):
+            refused = await client.post(PATH.replace("permission", ask_id), headers=signed_in,
+                                        json={**keep_planning, "opened_seq": 1})
+            assert refused.status_code == 422 and refused.json() == {"detail": "Invalid answer for this ask"}, ask_id
+        assert [hold.answers for hold in dialog_holds] == [[], []]
+        tab_only = await client.post(PATH.replace("permission", "tab-plan"), headers=signed_in, json=keep_planning)
+        assert tab_only.status_code == 409 and tab_only.json() == {"reason": "hold_lost"}
+        assert held.answers == []
+        sent = await client.post(PATH.replace("permission", "plan"), headers=signed_in, json=keep_planning)
+        assert sent.status_code == 200 and sent.json()["sent_at"]
+    assert held.answers == [PlanAnswer.model_validate(keep_planning)]
+
+
 async def test_storage_failure_preserves_the_window_refusal(sidecar, factory_home, monkeypatch, caplog):
     from cowork.factory import credentials
 
@@ -156,7 +213,15 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     route = sidecar.openapi()["paths"]["/api/v1/factory/asks/{ask_id}/answer"]["post"]
     body = route["requestBody"]
     content = body["content"]["application/json"]
-    permission, question, handoff, plan, first, not_now, proposal, rules, retry, memory = content["schema"]["anyOf"]
+    (permission, question, draft_pr, claude_plan, handoff, plan, first, not_now, proposal, rules, retry,
+     memory, changes) = content["schema"]["anyOf"]
+    # A draft PR ask takes Allow once or Deny, with no note, though the body names the other decision its kind has.
+    assert draft_pr["required"] == ["decision"] and set(draft_pr["properties"]) == {"decision", "note"}
+    assert draft_pr["properties"]["decision"]["enum"] == ["allow_once", "deny", "send_back"]
+    assert content["examples"]["draft_pr"]["value"] == {"decision": "allow_once"}
+    assert claude_plan["required"] == ["decision"]
+    assert claude_plan["properties"]["decision"]["enum"] == ["plan_accepted", "send_back"]
+    assert claude_plan["properties"]["note"]["anyOf"][0]["maxLength"] == 4_000
     assert memory["required"] == ["decision", "external_version_id"]
     assert memory["properties"]["decision"]["enum"] == ["keep", "revert"]
     assert first["required"] == ["decision", "opened_seq", "pick", "memory_level"]
@@ -175,7 +240,36 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert not_now["required"] == ["decision", "opened_seq"]
     assert not_now["properties"]["decision"]["const"] == "not_now"
     assert rules["properties"]["items"]["items"]["required"] == ["index", "decision"]
+    assert changes["required"] == ["items"] and changes["additionalProperties"] is False
+    assert changes["properties"]["items"]["items"]["required"] == ["index", "apply"]
     assert retry["required"] == ["retry"] and retry["properties"]["retry"]["const"] is True
     assert question["required"] == ["answers"]
     item = question["properties"]["answers"]["items"]
     assert item["required"] == ["index"] and set(item["properties"]) == {"index", "values", "text"}
+
+
+async def test_a_draft_pr_ask_refuses_send_back_and_a_note_at_the_route_and_stays_open(sidecar, factory_home, monkeypatch):
+    # The answer body names every decision its kind has, and the route refuses the ones a draft PR ask can't take.
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    hold = CountingHold()
+    draft = DraftPr(repo="acme/alpha", head="build/retry-sync", base="main", title="Retry the sync job",
+                    body="Retries the sync job.", agent="build")
+    get_ask_broker(db_uri=factory_home.db_uri).open(
+        ask=Ask(ask_id="draft-pr", kind="reaches_people", summary=ask_summary(draft=draft), session_id="agent",
+                harness="claude_code", grant=Grant(type="mcp_tool", tool_name=DRAFT_PR_HOOK_TOOL), draft_pr=draft,
+                answerable_in=["inbox", "tab"]),
+        hold=hold, user_id="owner", project_id="project", source="mcp", tool_name=DRAFT_PR_HOOK_TOOL,
+    )
+    signed_in = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}
+    path = PATH.replace("permission", "draft-pr")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=sidecar), base_url="http://127.0.0.1:8769") as client:
+        # Send back goes to the gate's path, and a note to the broker's; both answer 422.
+        for body in ({"decision": "send_back", "note": None}, {"decision": "deny", "note": "Not yet"}):
+            response = await client.post(path, headers=signed_in, json=body)
+            assert response.status_code == 422
+            ask, = (await client.get("/api/v1/factory/state", headers=BEARER)).json()["open_asks"]
+            assert (ask["ask_id"], ask["state"], ask["sent_at"], ask["decision"]) == ("draft-pr", "open", None, None)
+        assert hold.answers == []
+        allowed = await client.post(path, headers=signed_in, json={"decision": "allow_once"})
+        assert allowed.status_code == 200 and allowed.json()["sent_at"]
+    assert [answer.decision for answer in hold.answers] == ["allow_once"]

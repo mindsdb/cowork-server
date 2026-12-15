@@ -10,7 +10,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory import ask_records, contract, hook_inputs, send_record_contracts, tray, tray_contracts
+from cowork.factory import ask_records, contract, hook_inputs, schemas, send_record_contracts, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 
@@ -29,6 +29,7 @@ def test_the_mirrored_values():
     assert PAGE_ID_PATTERN == r"^pg_[0-9a-f]{32}$"
     assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
     assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
+    assert contract.LIBRARY_MAX_FILE_BYTES == 10 * 1024 * 1024
     assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
     assert contract.SESSION_CLOSE_CHECK_PATH == "/api/v1/factory/sessions/{session_id}/close-check"
@@ -37,8 +38,15 @@ def test_the_mirrored_values():
     assert contract.WORKTREE_FILE_NOT_FOUND == "worktree_file_not_found"
     assert contract.FACTORY_NOTIFIER_CURSOR_PATH == "/api/v1/factory/notifier/cursor"
     assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
+    assert contract.REPLACED_SESSION_HEADER == "X-Factory-Replaced-Session"
     assert contract.LAUNCH_SEQ_HEADER == "X-Cowork-Launch-Seq"
+    assert contract.KNOWN_EXIT_HEADER == "X-Cowork-Known-Exit"
     assert contract.SESSION_RECORDS_PATH == "/api/v1/factory/sessions/{session_id}/records"
+    assert contract.SESSION_PICKS_PATH == "/api/v1/factory/sessions/{session_id}/picks"
+    assert contract.SESSION_PICKS_LOCKED == "picks_locked"
+    assert contract.SESSION_PICKS_EFFORT_REQUIRED == "effort_required"
+    assert list(schemas.SessionPicksWrite.model_fields) == ["model", "effort", "ultracode"]
+    assert list(schemas.SessionPicks.model_fields) == ["model", "effort", "ultracode"]
     assert contract.FACTORY_RECORDS_PATH == "/api/v1/factory/records"
     assert get_args(contract.RecordsDeleteRefusal) == ("agent_running", "unknown_agent")
     assert contract.PENDING_RECORDS_DELETE_MARKER == ".pending-records-delete"
@@ -53,6 +61,17 @@ def test_the_mirrored_values():
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
         "too_large", "store_busy", "disk_full",
     )
+    assert get_args(contract.PastedImageRefusal) == (
+        "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
+        "disk_full",
+    )
+
+
+def test_the_change_card_values():
+    assert get_args(contract.WorkItemChangeOutcome) == ("applied", "refused", "skipped")
+    assert contract.WORK_ITEM_CHANGE_REFUSALS == ("work_kind_fixed", "combine_unavailable", "split_unavailable")
+    assert contract.CARD_CHANGED == "card_changed"
+    assert contract.WORK_ITEM_CHANGES_PER_CARD == 20
 
 
 def test_the_mirrored_anton_refusal_values():
@@ -73,6 +92,12 @@ def test_every_save_refusal_has_its_status():
     from cowork.factory.library_routes import _SAVE_REFUSALS
 
     assert set(_SAVE_REFUSALS) == set(get_args(contract.SaveRefusal))
+
+
+def test_every_pasted_image_refusal_has_its_status():
+    from cowork.factory.library_routes import _PASTED_IMAGE_REFUSALS
+
+    assert set(_PASTED_IMAGE_REFUSALS) == set(get_args(contract.PastedImageRefusal))
 
 
 def test_the_account_roots_own_code_root_is_the_mirrored_coding_folder(tmp_path, monkeypatch):
@@ -146,13 +171,20 @@ def test_the_tray_literals_and_bodies():
     """The send states, reasons and body fields the window and desktop main
     read under these names."""
     assert get_args(tray_contracts.TraySendState) == (
-        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
+        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved", "needs_attention",
+        "finished_unanswered",
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
         "stale_passage", "no_writer", "harness_not_supported", "input_not_clear", "not_delivered", "taken_back",
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
         "removed_by_user", "restarted", "switched_accounts",
+        "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+        "turn_error", "writer_ended",
+    )
+    assert get_args(tray_contracts.TrayAttentionReason) == (
+        "typed_not_sent", "queued_too_long", "tab_gone", "writer_stopped", "writer_interrupted", "writer_failed",
+        "writer_limited", "turn_error", "writer_ended",
     )
     assert get_args(tray_contracts.TrayHoldReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
@@ -169,6 +201,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
+        "send_not_retryable",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -178,7 +211,10 @@ def test_the_tray_literals_and_bodies():
     )
     assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held")
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
-    assert tray_contracts.TRAY_OPEN_STATES == {"sending", "queued", "typed", "next_step", "read", "answered"}
+    assert tray_contracts.TRAY_OPEN_STATES == {
+        "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
+    }
+    assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
         "agent_name", "asked_since_prompt", "delivered", "harness", "inline", "parts", "reason", "recent_prompts",
         "send_id", "session_id", "writer_state",
@@ -196,8 +232,8 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
     assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id"]
-    assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "reason", "returned_at", "send_id"]
-    assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "resolved_version"]
+    assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "note_count", "reason", "returned_at", "send_id"]
+    assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
         "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id",
@@ -209,15 +245,17 @@ def test_the_tray_literals_and_bodies():
     with pytest.raises(ValidationError):
         tray_contracts.TraySendRequest.model_validate(
             {"page_id": "p", "to": "writer", "session_id": "s",
-             "notes": [{"note_id": "n", "resolved_version": 1, "line": 1}]},
+             "notes": [{"note_id": "n", "resolved_version": 1, "line": 1, "number": 1}]},
         )
     with pytest.raises(ValidationError):
         tray_contracts.TraySendNote.model_validate(
-            {"note_id": "n", "resolved_version": 1, "line": contract.TRAY_LINE_MAX + 1},
+            {"note_id": "n", "resolved_version": 1, "line": contract.TRAY_LINE_MAX + 1, "number": 1},
         )
     with pytest.raises(ValidationError):
+        tray_contracts.TraySendNote.model_validate({"note_id": "n", "resolved_version": 1, "line": 1, "number": 0})
+    with pytest.raises(ValidationError):
         tray_contracts.TrayDelivery.model_validate({"result": "queued", "reason": "tab_gone"})
-    note = {"note_id": "n", "resolved_version": 1, "line": 1}
+    note = {"note_id": "n", "resolved_version": 1, "line": 1, "number": 1}
     assert tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note]}).screen is None
     for turn in ("idle", "working"):
         request = {"page_id": "p", "notes": [note], "screen": {"session_id": "s", "turn": turn}}
@@ -326,23 +364,41 @@ def test_the_queue_s_tray_bodies():
 def test_the_send_record_literals_and_bodies():
     """The send record's literals and bodies desktop main writes and reads under these names."""
     records = send_record_contracts
-    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery")
-    assert get_args(records.SendRecordState) == ("queued", "written", "tab_gone", "removed")
+    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery", "sign_off_delivery")
+    assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
+    assert get_args(records.SendRecordState) == (
+        "queued", "written", "tab_gone", "removed", "read", "answered", "needs_attention", "finished_unanswered",
+        "resolved",
+    )
+    assert records.SEND_RECORD_RETRY_STATES == {"needs_attention", "finished_unanswered"}
+    assert records.SEND_RECORD_TEXT_STATES == {"queued", "written", "read", "needs_attention", "finished_unanswered"}
+    assert records.SEND_RECORD_AFTER_STATES == {"written", "read", "needs_attention", "finished_unanswered"}
+    assert get_args(records.SendRecordAttentionReason) == (
+        "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+        "turn_error", "writer_ended",
+    )
     assert get_args(records.SendRecordReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
         "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+        "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+        "turn_error", "writer_ended",
     )
     assert get_args(records.SendRecordRefusal) == (
         "not_found", "send_record_closed", "invalid_argument", "harness_not_supported", "send_record_queued",
+        "send_record_not_open",
     )
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "box", "entered_at", "mail_batch_id", "reason", "screen", "send_now", "session_id", "state", "text",
+        "ask_id", "box", "entered_at", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state", "text",
     ]
+    with pytest.raises(ValidationError):
+        records.SendRecordWrite.model_validate({
+            "state": "written", "session_id": "s", "box": "dock", "entered_at": "2026-12-14T03:00:00Z", "retry": True,
+        })
     assert sorted(records.SendRecordRow.model_fields) == [
-        "agent_name", "box", "created_at", "reason", "record_id", "session_id", "state", "taken_at", "text",
-        "updated_at", "written_at",
+        "agent_name", "answered_at", "box", "created_at", "read_at", "reason", "record_id", "resolved_at",
+        "session_id", "state", "taken_at", "text", "updated_at", "written_at",
     ]
     assert sorted(records.SendRecordAnswer.model_fields) == [
         "asked_since_prompt", "delivered", "harness", "recent_prompts", "record", "writer_state",
@@ -622,6 +678,7 @@ def test_the_launch_routes_and_codes():
     assert contract.SESSION_FOLDER_ENV == "COWORK_SESSION_FOLDER"
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
+    assert contract.DRAFT_PR_TOOL == "pr_create_draft"
     assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create")
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
@@ -870,6 +927,7 @@ def test_the_coordinator_values():
         FactoryCoordinatorStart,
     )
     from cowork.factory.handoff_answers import CoordinatorProposalLink, HandoffStart
+    from cowork.factory.new_work_coordinator import FactoryNewWorkCoordinator
     from cowork.factory.start_box import FactoryCoordinatorStartReceipt, FactoryCoordinatorStartRequest
     from cowork.factory.work_item_contracts import NO_CODE_AGENTS
     from cowork.factory.worktree_routes import PrepareRequest
@@ -879,13 +937,20 @@ def test_the_coordinator_values():
     # test_factory_version.py pins the current markers.
     assert "factory-api-110" in factory_api_markers()
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
+    assert contract.FACTORY_NEW_WORK_COORDINATOR_PATH == "/api/v1/factory/new-work-coordinator"
+    assert list(FactoryNewWorkCoordinator.model_fields) == ["use_coordinator"]
+    assert contract.FACTORY_COORDINATOR_LIFECYCLE_PATH == "/api/v1/factory/coordinator/lifecycle"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
     assert get_args(StartedBy) == ("user", "flow_step", "proposal", "library_update")
     assert list(FactoryCoordinatorStartRequest.model_fields) == ["request_id", "project_id", "pick", "memory_level"]
     assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
-    assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "replies", "started"]
-    assert list(FactoryCoordinatorSession.model_fields) == ["session_id", "name", "state", "launched_at"]
+    assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "lifecycle", "replies", "started"]
+    assert list(FactoryCoordinatorSession.model_fields) == [
+        "session_id", "name", "state", "launched_at", "launch_seq", "harness", "launch_mode",
+    ]
+    assert get_args(FactoryCoordinatorSession.model_fields["harness"].annotation) == ("claude_code", "codex_tab")
+    assert FactoryCoordinatorSession.model_fields["launch_mode"].annotation == contract.LaunchMode | None
     assert list(FactoryCoordinatorReply.model_fields) == ["id", "sender", "subject", "body", "sent_at"]
     assert list(FactoryCoordinatorStart.model_fields) == [
         "ask_id", "flow_agent", "work_item_id", "work_item_title", "started_at",
@@ -953,8 +1018,8 @@ def test_the_startable_agents():
     assert contract.FIRST_AGENTS == {"start_work", "pr_review", "review"}
     assert {first_agent(kind) for kind in get_args(WorkKind)} == contract.FIRST_AGENTS
     assert start_box._STARTABLE_AGENTS == contract.FIRST_AGENTS | {"coordinator"}
-    # A coordinator proposes any agent but itself.
-    assert set(get_args(start_box.ProposableAgent)) == set(get_args(FlowAgent)) - {"coordinator"}
+    # Coordinator proposals can name a project coordinator when the current one proposes its replacement.
+    assert start_box.AgentProposal.model_fields["flow_agent"].annotation == FlowAgent
 
 
 def test_the_effort_sets():

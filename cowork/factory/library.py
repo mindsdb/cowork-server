@@ -7,9 +7,10 @@ import os
 import shutil
 import sqlite3
 import stat
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
@@ -34,7 +35,11 @@ from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, Res
 from cowork.factory.library_contracts import (
     ANALYSIS_KINDS,
     DELETABLE_KINDS,
+    LOG_ENTRY_MAX_CHARS,
+    LOG_HEADING,
     PAGE_KINDS,
+    PROJECT_NOTE_KINDS,
+    PROJECT_PAGE_TEMPLATES,
     LibraryPage,
     PageActor,
     PageDetail,
@@ -45,6 +50,7 @@ from cowork.factory.library_contracts import (
     PageWriteResult,
     description_markdown,
     initial_path,
+    summary_line,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_section import read_needs_your_word, with_answer
@@ -64,6 +70,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
+from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.session_rows import agents_row_name
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
 from cowork.factory.watched_files import NamedFileSnapshot, is_link, named_folder, read_named_file_snapshot
@@ -140,7 +147,7 @@ def save_body_blob(*, session: Session, body: bytes) -> str:
 def _save_version(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor,
     base_version: int | None, at: datetime, restored_from: int | None = None, summary: str | None = None,
-    save_id: str | None = None, writer_save: bool = False,
+    save_id: str | None = None, writer_save: bool = False, keep_read: bool = False,
 ) -> SavedVersion:
     """Store ``body`` as the page's new head.
 
@@ -151,12 +158,15 @@ def _save_version(
     dropped an answer that came after its base version, the answer is
     written back under its item as one more version, by the user, so the
     page's head is then that version, and the answer's ask records it.
+
+    A session's save marks the page unread, unless ``keep_read`` keeps its
+    read mark as it was, as the coordinator's saves of the project's pages do.
     """
     digest = save_body_blob(session=session, body=body)
     page.head_version += 1
     page.updated_at = at
     page.pending_version = page.head_version
-    if actor.kind == "session" and restored_from is None:
+    if actor.kind == "session" and restored_from is None and not keep_read:
         page.read_at = None
     session.add(page)
     # Make the parent keys visible before inserting the version's two foreign keys.
@@ -204,8 +214,138 @@ def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: st
     return page.page_id
 
 
+def save_note_text_in_transaction(
+    *, session: Session, owner_user_id: str, page_id: str, markdown: str, base_version: int | None,
+) -> int | None:
+    """Save ``markdown`` as the owner's work item note's new head, by the user, in the caller's write, as a save
+    from the window's editor writes it (``_save_as_user``). ``base_version`` is the note version the text was read
+    at, and None bases it on the head. A base older than the head lands on top of the newer version and keeps its
+    base, as a window save with that base does, so the newer edit stays in the note's versions.
+
+    Returns the new version, or None when the text is the head's or, with an older base, that base's own, since
+    the person then changed nothing. The caller publishes the pending version after its commit. Raises
+    ``LibraryError`` with a code in ``work_item_contracts.TODO_NOTE_REFUSALS``: ``invalid_argument`` for a base the
+    note doesn't have, and the file refusals of ``_keep_outside_edit_before_save``."""
+    page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+    base = page.head_version if base_version is None else base_version
+    body = _body_bytes(markdown=markdown)
+    if body == _head_body(session=session, page=page):
+        return None
+    if 1 <= base < page.head_version and body == _version_body(session=session, page_id=page.page_id, version=base):
+        return None
+    return _save_as_user(
+        session=session, owner_user_id=owner_user_id, page=page, body=body, base_version=base,
+    ).version
+
+
+def delete_work_item_note_in_transaction(*, session: Session, page: LibraryPageRow) -> None:
+    """Delete a work item's note for good with its work item, in the caller's write: its file, its versions, its row
+    and each of its blobs that no other version names. A file the delete can't remove refuses with
+    ``page_file_unwritable``, and the caller's write keeps every row."""
+    from cowork.factory.library_purge import delete_page
+
+    try:
+        delete_page(session=session, directory=_transaction_library_directory(session), page=page)
+    except OSError as error:
+        raise LibraryError("page_file_unwritable") from error
+
+
+def create_project_pages_in_transaction(
+    *, session: Session, owner_user_id: str, project_id: str, project_label: str, at: datetime,
+) -> list[str]:
+    """Add each of the project's README, Context, State and Log pages it
+    lacks, from ``PROJECT_PAGE_TEMPLATES``, at version 1 by the user and with
+    no writer, in the caller's write. A kind the project already has a page
+    of, listed or archived, gets none, so a second call adds nothing.
+
+    Returns the new pages' ids in ``PROJECT_NOTE_KINDS`` order. Each waits
+    behind its pending marker until the caller publishes it once the write
+    commits (``publish_new_pages``).
+    """
+    held = set(session.exec(select(LibraryPageRow.kind).where(
+        LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.project_id == project_id,
+        col(LibraryPageRow.kind).in_(PROJECT_NOTE_KINDS),
+    )).all())
+    created: list[str] = []
+    for kind in PROJECT_NOTE_KINDS:
+        if kind in held:
+            continue
+        template = PROJECT_PAGE_TEMPLATES[kind]
+        page = _new_page(
+            owner_user_id=owner_user_id, project_id=project_id, work_item_id=None, title=template.title, kind=kind,
+            at=at, writer_session_id=None, writer_flow_agent=None,
+        )
+        _save_version(
+            session=session, page=page, body=_body_bytes(markdown=template.first_body(label=project_label)),
+            actor=PageActor(kind="user", id=owner_user_id), base_version=None, at=at,
+        )
+        created.append(page.page_id)
+    return created
+
+
+def _project_page(*, session: Session, owner_user_id: str, project_id: str, kind: str) -> LibraryPageRow | None:
+    """The project's page of ``kind``: its one listed page of that kind for the owner and project."""
+    return session.exec(select(LibraryPageRow).where(
+        LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.project_id == project_id,
+        LibraryPageRow.kind == kind, listed(),
+    ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
+
+
+def _is_current_coordinator(*, session: Session, owner_user_id: str, project_id: str, session_id: str) -> bool:
+    """Whether ``session_id`` is the project's current coordinator: the session of its newest open coordinator
+    launch. Only that session reads and writes the project's Context, State and Log."""
+    current = active_agent_launch_in_transaction(
+        session=session, user_id=owner_user_id, project_id=project_id, flow_agent="coordinator",
+    )
+    return current is not None and current.session_id == session_id
+
+
+def _with_log_entry(*, body: str, entry: str, day: date) -> str:
+    """``body`` with ``entry`` added as the newest Log entry, ``**YYYY-MM-DD** · entry``
+    and a blank line. It goes right under the first line that is exactly
+    ``LOG_HEADING``, with one blank line between them, so the entries read
+    newest first; with no such line, at the very top. A byte order mark an
+    editor put first stays first."""
+    block = f"**{day.isoformat()}** · {entry}\n\n"
+    bom = "\ufeff" if body.startswith("\ufeff") else ""
+    body = body.removeprefix(bom)
+    lines = body.split("\n")
+    for index, line in enumerate(lines):
+        if line.removesuffix("\r") != LOG_HEADING:
+            continue
+        rest = lines[index + 1:]
+        # The blank line under the heading stays one blank line.
+        if len(rest) > 1 and rest[0].removesuffix("\r") == "":
+            rest = rest[1:]
+        return bom + "\n".join(lines[:index + 1]) + "\n\n" + block + "\n".join(rest)
+    return bom + block + body
+
+
 #: The largest integer SQLite stores, so no stored version number is larger.
 _MAX_STORED_VERSION = 2**63 - 1
+
+
+def page_summary_lines(*, session: Session, page_ids: Collection[str]) -> dict[str, str]:
+    """Each page's summary line from its head version (``summary_line``), by page ID, in one read; a page that is
+    gone has no entry."""
+    rows = session.exec(
+        select(LibraryPageRow.page_id, LibraryPageRow.title, PageBlobRow.body)
+        .outerjoin(PageVersionRow, and_(
+            col(PageVersionRow.page_id) == col(LibraryPageRow.page_id),
+            col(PageVersionRow.version) == col(LibraryPageRow.head_version),
+        ))
+        .outerjoin(PageBlobRow, col(PageBlobRow.sha256) == col(PageVersionRow.sha256))
+        .where(col(LibraryPageRow.page_id).in_(page_ids))
+    ).all()
+    return {
+        page_id: summary_line(markdown=_markdown(body=body) if body is not None else "", title=title)
+        for page_id, title, body in rows
+    }
+
+
+def page_summary_line(*, session: Session, page_id: str) -> str | None:
+    """The page's summary line from its head version (``summary_line``), or None when the page is gone."""
+    return page_summary_lines(session=session, page_ids=[page_id]).get(page_id)
 
 
 def _is_version_number(*, version: int) -> bool:
@@ -532,10 +672,23 @@ def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
     return hashlib.sha256(read).hexdigest() if isinstance(read, bytes) else None
 
 
+def page_file_holds_what_cowork_wrote(*, session: Session, page: LibraryPageRow) -> bool:
+    """Whether ``page``'s file holds no edit made outside Cowork, read as the check before a save reads it
+    (``_keep_outside_edit_before_save``): no file, or a body Cowork wrote there. A file someone edited, replaced by a
+    link, filled past the size limit or made unreadable answers False, since it may hold words no version keeps."""
+    try:
+        read = _read_page_file(directory=_transaction_library_directory(session), file=_page_file(page=page))
+    except OSError:
+        return False
+    if read == "missing":
+        return True
+    return isinstance(read, bytes) and _written_by_cowork(session=session, page=page, body=read)
+
+
 def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: datetime) -> OutsideCheck | None:
     """Publish the latest head under SQLite's writer lock, even from concurrent
     sidecars. Returns what the file held, or None when nothing was pending or
-    the page is in the Trash.
+    the page is archived.
 
     The row and blob are already durable. Never publish a snapshot captured before acquiring
     this lock: an older rename could overwrite a newer file after its marker was cleared.
@@ -546,7 +699,7 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     keeps it. A file over the size limit, one that isn't valid UTF-8, or one
     that can't be read (which raises ``OSError``), holds what Cowork can't
     keep, so it stays with the marker, and the page's next save refuses.
-    Restore file replaces it on the user's word. A page in the Trash keeps its
+    Restore file replaces it on the user's word. An archived page keeps its
     marker and its file untouched until ``restore_trashed_page`` publishes it.
     """
     page = session.get(LibraryPageRow, page_id)
@@ -625,6 +778,37 @@ def publish_pending_page(*, db_uri: str, page_id: str, notify: bool = True) -> O
         # change tells an open Library list and reader to read the page again.
         notifier_for(db_uri=db_uri).publish_state_change()
     return outcome
+
+
+def publish_new_pages(*, db_uri: str, page_ids: Sequence[str]) -> None:
+    """Publish the pages a write created, once it commits, and tell an open
+    Library list to read them, since no event names a page Cowork made
+    (``create_project_pages_in_transaction``)."""
+    if not page_ids:
+        return
+    for page_id in page_ids:
+        publish_pending_page(db_uri=db_uri, page_id=page_id)
+    notifier_for(db_uri=db_uri).publish_state_change()
+
+
+#: Runs a function once the route's answer is sent, as FastAPI's ``BackgroundTasks.add_task`` does.
+AfterResponse = Callable[[Callable[[], None]], object]
+
+
+def publish_new_pages_after(*, db_uri: str, page_ids: Sequence[str], after_response: AfterResponse | None) -> None:
+    """Publish the pages a launch's write created. Each publish waits on the
+    writer, and desktop main gives the go check and a relaunch a fixed time,
+    so a route passes ``after_response`` and answers first. The pages keep
+    their pending marker until then, so a publish that never runs happens at
+    the page's next read or the sidecar's next start. With no
+    ``after_response`` the pages publish now."""
+    if not page_ids:
+        return
+    publish = partial(publish_new_pages, db_uri=db_uri, page_ids=list(page_ids))
+    if after_response is None:
+        publish()
+    else:
+        after_response(publish)
 
 
 def recover_pending_pages(*, db_uri: str) -> None:
@@ -797,7 +981,7 @@ def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle
     Then ``settle`` closes the ask Answered, and the answer goes under the
     item on the head as a new version whose actor is the user. The writer
     gets a notice that names the page and the item, never the answer's
-    words, and its ``answer`` intervention. A page in the Trash, or a head
+    words, and its ``answer`` intervention. An archived page, or a head
     whose item is no longer open, refuses with ``ask_closed``, and a page the
     answer would push past the size limit with ``page_file_too_large``; a
     refusal writes nothing.
@@ -849,14 +1033,137 @@ def _launch_name(
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)
 
 
+#: The project pages its current coordinator saves. The README is the user's alone.
+_COORDINATOR_KINDS = frozenset(PROJECT_NOTE_KINDS) - {"readme"}
+
+
+def _write_project_page(
+    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, harness: Harness,
+    work_item_id: str | None, kind: str, markdown: str, page_id: str | None, base_version: int | None,
+    summary: str | None,
+) -> PageWriteResult:
+    """Save the project's page of ``kind``, one of ``_COORDINATOR_KINDS``, for
+    the project's current coordinator: the coordinator's newest open launch,
+    read in this write. Any other session refuses with ``not_your_page``.
+
+    The page is the project's page of that kind, never one picked by writer,
+    title or work item, and a ``page_id`` that names another page refuses
+    with ``not_your_page``. A project with no page of that kind, as for a
+    coordinator that started before Cowork made them, gets its missing pages
+    in this write first, and the save lands on the new page's version 1, so
+    it needs no ``base_version``. The page keeps its title and its empty
+    writer, and its read mark.
+
+    ``context`` and ``state`` take ``markdown`` as the whole body, with the
+    ``base_version`` it was read at. The user edits these pages too, so a save
+    on an older version refuses with ``base_version_stale`` and the head, and
+    the coordinator reads the head again instead of saving over the user's
+    edit. ``log`` takes ``markdown``
+    as one new entry, which goes on top of the head's entries with the day it
+    was saved in the sidecar's time zone (``_with_log_entry``); its
+    ``base_version`` is never needed, and one it gets changes nothing. An
+    entry runs to ``LOG_ENTRY_MAX_CHARS``, and one that would push the Log past
+    ``LIBRARY_MAX_BODY_BYTES`` refuses with ``page_file_too_large``, since the
+    Log only grows and the user moves older entries out of it.
+    """
+    # A Log entry is one line: each run of whitespace, line breaks included, folds to one space.
+    entry = " ".join(markdown.split()) if kind == "log" else None
+    with write_transaction(db_uri=db_uri) as session:
+        # Who writes comes first, so any other session gets not_your_page whatever it sent.
+        if not _is_current_coordinator(
+            session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
+        ):
+            raise LibraryError("not_your_page")
+        if entry is not None:
+            if not entry:
+                raise LibraryError("invalid_argument")
+            if len(entry) > LOG_ENTRY_MAX_CHARS:
+                raise LibraryError("invalid_argument", max_chars=LOG_ENTRY_MAX_CHARS)
+            _encoded(markdown=entry)
+        at = datetime.now(UTC)
+        created: list[str] = []
+        page = _project_page(session=session, owner_user_id=owner_user_id, project_id=project_id, kind=kind)
+        if page is None:
+            label = project_labels(session=session, project_ids={project_id}).get(project_id)
+            if label is None:
+                # The project is gone, so it gets no pages.
+                raise LibraryError("not_found")
+            created = create_project_pages_in_transaction(
+                session=session, owner_user_id=owner_user_id, project_id=project_id, project_label=label, at=at,
+            )
+            page = _project_page(session=session, owner_user_id=owner_user_id, project_id=project_id, kind=kind)
+            if page is None:
+                raise LibraryError("not_found")
+        if page_id is not None and page_id != page.page_id:
+            raise LibraryError("not_your_page")
+        if entry is not None:
+            _keep_outside_edit_before_save(session=session, page=page, at=at)
+            base = page.head_version
+            body = _encoded(markdown=_with_log_entry(
+                body=_markdown(body=_head_body(session=session, page=page)), entry=entry, day=at.astimezone().date(),
+            ))
+            if len(body) > LIBRARY_MAX_BODY_BYTES:
+                # The Log only grows, so a full one names the limit, and the user moves older entries out of it.
+                raise LibraryError("page_file_too_large", max_bytes=LIBRARY_MAX_BODY_BYTES)
+        else:
+            body = _body_bytes(markdown=markdown)
+            if base_version is None and not created:
+                raise LibraryError("base_version_required", head_version=page.head_version, page_id=page.page_id)
+            # A page made in this write is at its version 1, which nobody could have read before.
+            base = page.head_version if base_version is None else base_version
+            if not 1 <= base <= page.head_version:
+                raise LibraryError("invalid_argument")
+            _keep_outside_edit_before_save(session=session, page=page, at=at)
+            if base < page.head_version:
+                raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
+        saved = _save_version(
+            session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
+            base_version=base, at=at, summary=summary, keep_read=True,
+        )
+        # The page has no writer, so each save names the coordinator that made it.
+        actor_name = session.exec(_launch_name(
+            user_id=owner_user_id, project_id=project_id, session_id=session_id, before=at,
+        )).first()
+        append_in_transaction(session=session, event=ReportWritten(
+            user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
+            work_item_id=work_item_id, source="mcp", data=ReportWrittenData(
+                page_id=page.page_id, report_kind=page.kind, version=saved.version, actor_name=actor_name,
+            ),
+        ))
+        answer_sends_with_version(
+            session=session, page=page, session_id=session_id, version=saved.version, markdown=body,
+        )
+        result = PageWriteResult(page_id=page.page_id, version=saved.version, concurrent_with=None)
+    notifier_for(db_uri=db_uri).publish()
+    if saved.moved:
+        # An ask kept at its item's new line, or an answer written back, changes the read model without an event.
+        notifier_for(db_uri=db_uri).publish_state_change()
+    # The saved page may be one this write made, which then publishes once, with the save's body.
+    publish_new_pages(db_uri=db_uri, page_ids=created)
+    publish_pending_page(db_uri=db_uri, page_id=result.page_id)
+    return result
+
+
 def write_page(
     *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, flow_agent: FlowAgent, harness: Harness,
     work_item_id: str | None, kind: str, title: str, markdown: str, page_id: str | None = None,
     base_version: int | None = None, asked: str | None = None, summary: str | None = None,
 ) -> PageWriteResult:
+    """Save an agent's ``library_write``: a new page of an analysis kind, or
+    a new version of the agent's own page or of the page it was started to
+    update. The project's coordinator also saves the project's Context, State
+    and Log (``_write_project_page``). Every other page, and every other
+    session's save of those, refuses with ``not_your_page``."""
     if kind not in PAGE_KINDS and kind != "prompt":
         raise LibraryError("invalid_argument", kinds=list(PAGE_KINDS))
-    if kind in ("readme", "context", "state", "log", "resume", "prompt", "source"):
+    if flow_agent == "coordinator" and kind in _COORDINATOR_KINDS:
+        # The page keeps its own title, and it answers no request, so the save reads neither.
+        return _write_project_page(
+            db_uri=db_uri, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
+            work_item_id=work_item_id, kind=kind, markdown=markdown, page_id=page_id, base_version=base_version,
+            summary=summary,
+        )
+    if kind in (*PROJECT_NOTE_KINDS, "resume", "prompt", "source"):
         raise LibraryError("not_your_page")
     asked = _original_request(asked=asked)
     try:
@@ -875,7 +1182,7 @@ def write_page(
         )
         query = own_pages.where(listed())
         if page_id is None:
-            # While the user keeps the agent's page in the Trash, a write by
+            # While the user keeps the agent's page archived, a write by
             # title starts a new page. A Restore can then list two pages with
             # one title, and the newer one takes the write.
             query = query.where(LibraryPageRow.work_item_id == work_item_id, LibraryPageRow.title == title)
@@ -890,8 +1197,8 @@ def write_page(
                 session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id, page_id=page_id,
             )
             if page is not None and page.trashed_at is not None:
-                # The user keeps the page in the Trash. It reads as gone, as the
-                # writer's own page in the Trash does, and the save is no
+                # The user keeps the page archived. It reads as gone, as the
+                # writer's own archived page does, and the save is no
                 # attempt on another writer's page.
                 raise LibraryError("not_found")
             asked = None
@@ -900,7 +1207,7 @@ def write_page(
         concurrent_actor = None
         if page is None:
             if page_id is not None and session.exec(own_pages.where(LibraryPageRow.page_id == page_id)).first() is not None:
-                # The writer's own page, which the user moved to the Trash. It
+                # The writer's own page, which the user archived. It
                 # reads as gone, as library_read answers, and the save is no
                 # attempt on another writer's page.
                 raise LibraryError("not_found")
@@ -913,10 +1220,10 @@ def write_page(
                 kind=kind, at=at, writer_session_id=session_id, writer_flow_agent=flow_agent,
             )
         else:
-            if page.kind in ("readme", "context", "state", "log", "resume"):
+            if page.kind in (*PROJECT_NOTE_KINDS, "resume"):
                 raise LibraryError("not_your_page")
             if base_version is None:
-                raise LibraryError("base_version_required", head_version=page.head_version)
+                raise LibraryError("base_version_required", head_version=page.head_version, page_id=page.page_id)
             if not 1 <= base_version <= page.head_version:
                 raise LibraryError("invalid_argument")
             _keep_outside_edit_before_save(session=session, page=page, at=at)
@@ -947,7 +1254,9 @@ def write_page(
                 concurrent_actor=concurrent_actor, actor_name=actor_name,
             ),
         ))
-        answer_sends_with_version(session=session, page=page, session_id=session_id, version=version)
+        answer_sends_with_version(
+            session=session, page=page, session_id=session_id, version=version, markdown=markdown,
+        )
         result = PageWriteResult(page_id=page.page_id, version=version, concurrent_with=concurrent_with)
     notifier_for(db_uri=db_uri).publish()
     if saved.moved:
@@ -1090,7 +1399,7 @@ def list_pages(
     writer_session_id: str | None = None, q: str = "", kinds: Sequence[str] = (), unread_only: bool = False,
     include_trashed: bool = False, include_reminded: bool = False,
 ) -> list[PageListItem]:
-    """The owner's pages, newest first. Pages in the Trash come back only with
+    """The owner's pages, newest first. Archived pages come back only with
     ``include_trashed``. Each listed page with no pending write says whether
     its file is missing, so the Library can name it above the list."""
     directory = _library_directory(db_uri=db_uri)
@@ -1121,7 +1430,7 @@ def list_pages(
                 func.instr(func.casefold(cast(PageBlobRow.body, String)), needle) > 0,
             ))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
-        # A page in the Trash keeps its pending write until a Restore.
+        # An archived page keeps its pending write until a Restore.
         pending = [page.page_id for page, _, _ in rows if page.pending_version is not None and page.trashed_at is None]
         # A pending write puts a missing file back right after this list.
         file_states = _file_states(directory=directory, pages=[page for page, _, _ in rows if page.trashed_at is None])
@@ -1171,7 +1480,9 @@ def get_agent_page(
     its Cowork project's ``source`` pages or the page it was started to update
     (``cowork.factory.library_update``) before reading the body. The user adds
     a source page for the project's agents to read; ``library_read`` marks its
-    text as data."""
+    text as data. The project's coordinator also reads any work item's
+    description in its project, and the project's current coordinator reads
+    the project's README, Context, State and Log."""
     note_item = select(FactoryWorkItemRow.id).where(
         FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
         FactoryWorkItemRow.notes_page_id == LibraryPageRow.page_id,
@@ -1182,10 +1493,18 @@ def get_agent_page(
             LibraryPageRow.work_item_id == work_item_id, FactoryWorkItemMember.session_id == session_id,
         )
     query = _page_query(owner_user_id=owner_user_id, project_id=project_id)
-    readable = query.where(or_(
+    readable_pages = [
         LibraryPageRow.writer_session_id == session_id, and_(LibraryPageRow.kind == "note", note_item.exists()),
         LibraryPageRow.kind == "source",
-    ))
+    ]
+    if coordinator:
+        with read_transaction(db_uri=db_uri) as session:
+            current = _is_current_coordinator(
+                session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
+            )
+        if current:
+            readable_pages.append(col(LibraryPageRow.kind).in_(PROJECT_NOTE_KINDS))
+    readable = query.where(or_(*readable_pages))
     try:
         return _read_page(db_uri=db_uri, page_id=page_id, query=readable)
     except LibraryError as error:
@@ -1193,11 +1512,35 @@ def get_agent_page(
             raise
     # Only a page the agent can't read otherwise asks its record for the
     # grant, as write_page does, so an ordinary read opens no second read
-    # transaction. The query keeps a page in the Trash out of the grant too.
+    # transaction. The query keeps an archived page out of the grant too.
     granted = granted_read(
         db_uri=db_uri, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id, page_id=page_id,
     )
     return _read_page(db_uri=db_uri, page_id=page_id, query=query.where(granted))
+
+
+def get_project_page(
+    *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, kind: str,
+) -> PageDetail:
+    """The project's page of ``kind`` for its current coordinator's
+    ``library_read`` of ``project:<kind>``. Any other caller, another
+    coordinator included, gets ``not_found`` whatever kind it names, as for a
+    page it can't read, and so does a project with no page of that kind. The
+    current coordinator gets ``invalid_argument`` for a kind other than the
+    project's four pages."""
+    with read_transaction(db_uri=db_uri) as session:
+        if not _is_current_coordinator(
+            session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
+        ):
+            raise LibraryError("not_found")
+        if kind not in PROJECT_NOTE_KINDS:
+            raise LibraryError("invalid_argument", kinds=list(PROJECT_NOTE_KINDS))
+        page = _project_page(session=session, owner_user_id=owner_user_id, project_id=project_id, kind=kind)
+        if page is None:
+            raise LibraryError("not_found")
+        page_id = page.page_id
+    query = _page_query(owner_user_id=owner_user_id, project_id=project_id).where(LibraryPageRow.kind == kind)
+    return _read_page(db_uri=db_uri, page_id=page_id, query=query)
 
 
 #: What each outcome of the outside-change check tells the window about the file.
@@ -1324,7 +1667,7 @@ def page_key(page_id: str) -> str:
 
 
 def owned_page(*, session: Session, owner_user_id: str, page_id: str, in_trash: bool = False) -> LibraryPageRow:
-    """The owner's page, listed or, with ``in_trash``, in the Trash."""
+    """The owner's page, listed or, with ``in_trash``, archived."""
     page = session.get(LibraryPageRow, page_id) if page_id.isascii() else None
     if page is None or page.owner_user_id != owner_user_id or (page.trashed_at is not None) != in_trash:
         raise LibraryError("not_found")
@@ -1619,7 +1962,7 @@ def restore_page_version(
 
 
 def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bool:
-    """Move the page to the Trash and withdraw its open asks, in the caller's write."""
+    """Archive the page and withdraw its open asks, in the caller's write."""
     if page.kind not in DELETABLE_KINDS:
         return False
     page.trashed_at = at
@@ -1637,10 +1980,10 @@ def take_out_of_trash(*, session: Session, page: LibraryPageRow) -> None:
 
 
 def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Move a listed page to the Trash. Its versions and its file stay where
-    they are until Restore, or until the purge after ``TRASH_RETENTION``. A
-    work item's note and the project's own pages refuse with
-    ``kind_not_deletable``."""
+    """Archive a listed page. Its versions and its file stay where they are
+    until Restore, or until the user deletes the page with
+    ``delete_archived``. A work item's note and the project's own pages
+    refuse with ``kind_not_deletable``."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         if not move_to_trash(session=session, page=page, at=datetime.now(UTC)):
@@ -1654,8 +1997,8 @@ def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
 
 
 def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Put a page in the Trash back in its list, with every version, then
-    publish the pending write it held while in the Trash, if any."""
+    """Put an archived page back in its list, with every version, then
+    publish the pending write it held while archived, if any."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
         take_out_of_trash(session=session, page=page)
@@ -1667,6 +2010,30 @@ def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> No
     notifier_for(db_uri=db_uri).publish_state_change()
     if pending:
         publish_pending_page(db_uri=db_uri, page_id=page_id)
+
+
+def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
+    """Delete an archived page for good: its file, its versions, its row and
+    each of its blobs that no other version names. A listed page refuses with
+    ``not_archived``, and a page the owner doesn't have with ``not_found``. A
+    file the delete can't remove, such as one behind a link, refuses with
+    ``page_file_unwritable`` and leaves the page archived with its rows."""
+    from cowork.factory.library_purge import delete_archived_page
+    from cowork.factory.library_watcher import refresh_watch_targets
+
+    with write_transaction(db_uri=db_uri) as session:
+        try:
+            owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
+        except LibraryError:
+            # Not archived: a listed page refuses, and owned_page raises not_found for any other id.
+            owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+            raise LibraryError("not_archived") from None
+        try:
+            delete_archived_page(session=session, directory=_library_directory(db_uri=db_uri), page_id=page_id)
+        except OSError as error:
+            raise LibraryError("page_file_unwritable") from error
+    refresh_watch_targets(db_uri=db_uri)
+    notifier_for(db_uri=db_uri).publish_state_change()
 
 
 def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirmed: bool) -> None:

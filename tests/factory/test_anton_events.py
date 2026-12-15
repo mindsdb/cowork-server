@@ -115,12 +115,15 @@ def launch_anton(*, store, project, user=USER, coordinator=False, harness="anton
 class AntonTurnDriver:
     """One turn of an Anton agent's chat, fed to the adapter through the turn registry's own observation."""
 
-    def __init__(self, *, adapter, conversation_id, interactive=True, picked="anton", picks=None):
-        """``picked`` is the harness the turn's request picked (``TurnContext.harness``), and ``picks``
-        the model and effort its chat holds (``TurnContext.picks``)."""
+    def __init__(self, *, adapter, conversation_id, interactive=True, picked="anton", picks=None,
+                 wrap_up_attempt_id=None):
+        """``picked`` is the harness the turn's request picked (``TurnContext.harness``), ``picks``
+        the model and effort its chat holds (``TurnContext.picks``), and ``wrap_up_attempt_id`` the
+        Stop wrap-up the sidecar started the turn for (``TurnContext.wrap_up_attempt_id``)."""
         self.adapter = adapter
         self.context = TurnContext(conversation_id=conversation_id, turn_id=1, run_id=str(uuid4()),
-                                   interactive=interactive, harness=picked, user_id=None, org_id=None, picks=picks)
+                                   interactive=interactive, harness=picked, user_id=None, org_id=None, picks=picks,
+                                   wrap_up_attempt_id=wrap_up_attempt_id)
         observer = adapter.observe(self.context)
         self.observation = None if observer is None else TurnObservation(context=self.context, observers=[observer])
 

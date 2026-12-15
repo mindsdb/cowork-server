@@ -140,13 +140,17 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
-    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "move another session's Library page to the Trash, where the purge removes it",
-    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person moved to the Trash",
+    ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",
+    ("/api/v1/factory/library/pages/{page_id}/restore", ("POST",)): "bring back a Library page the person archived",
+    ("/api/v1/factory/library/pages/{page_id}/delete", ("POST",)): "delete an archived Library page and its versions for good",
     ("/api/v1/factory/library/pages/{page_id}/file", ("POST",)): (
         "write a page's stored head over a file the person can't open in Cowork"
     ),
     ("/api/v1/factory/library/pages/{page_id}/read", ("POST",)): "mark a Library page read on the person's behalf",
     ("/api/v1/factory/library/pages/{page_id}/unread", ("POST",)): "mark a Library page unread on the person's behalf",
+    ("/api/v1/factory/library/pages/{page_id}/images", ("POST",)): (
+        "store an image in the project's Library folder as the person's paste, which the page's next version links"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/versions", ("POST",)): (
         "save the agent's own words as a Library page version by the person, on any of the person's pages, a source"
         " page that every agent in the Cowork project reads included, so the page's history says the person wrote them"
@@ -171,6 +175,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/release", ("POST",)): (
         "move a queued Library tray send to typing, so its notes go into the writer's terminal as the person's input"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/retry", ("POST",)): (
+        "type a stalled Library tray send's notes into the page writer's terminal again as the person's own input"
+    ),
     ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
         "rewrite the person's words in a queued Library tray send's notes before they are typed"
     ),
@@ -181,6 +188,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/send-records/{record_id}/taken", ("POST",)): (
         "mark the person's returned text from Chat or the coordinator's panel taken back into a box, which drops "
         "the only stored copy of the words"
+    ),
+    ("/api/v1/factory/send-records/{record_id}/resolve", ("POST",)): (
+        "close the person's stalled text from Chat or the coordinator's panel, which drops the only stored copy of "
+        "the words its Retry would type again"
     ),
     ("/api/v1/factory/queued-sends", ("GET",)): (
         "read the person's queued sends, their notes and the text they typed in Chat or the coordinator's panel, "
@@ -211,6 +222,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/sessions/{session_id}/records", ("DELETE",)): (
         "deletes the person's records, which only the person decides"
     ),
+    ("/api/v1/factory/sessions/{session_id}/picks", ("PUT",)): (
+        "change the model and effort a running agent takes at its next resume"
+    ),
     ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
     ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
     ("/api/v1/factory/asks/{ask_id}/more-time", ("POST",)): (
@@ -218,6 +232,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
+    ("/api/v1/factory/memory/repositories", ("GET",)): (
+        "read every repository fact and each project lesson Cowork saved, with the agent, work item and command "
+        "each came from"),
+    ("/api/v1/factory/memory/repositories/remove", ("POST",)): (
+        "remove a repository fact or a project lesson that later agents read, as a new version of its file"),
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
     ("/api/v1/factory/sessions/{session_id}/worktree-file", ("GET",)): (
         "read a file in another agent's working folders, which that agent's sandbox keeps from the caller's"
@@ -246,10 +265,19 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "close or drop a selection of the person's work items and authorize cleanup across their repositories"
     ),
     ("/api/v1/factory/work-items/bulk/undo", ("POST",)): "restore the group of work items the person dropped",
+    ("/api/v1/factory/work-items/{work_item_id}/read", ("POST",)): "mark the person's Inbox entry seen",
+    ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
+    ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
+    ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item and change which repositories and base branches its agents use"
     ),
+    ("/api/v1/factory/work-items/todos", ("POST",)): (
+        "write a to-do and its note as the person, so plant text that a later Start hands an agent as the person's own"
+    ),
+    ("/api/v1/factory/work-items/{work_item_id}", ("DELETE",)): "delete the person's to-do and its note for good",
+    ("/api/v1/factory/work-items/{work_item_id}/comments", ("POST",)): "write a comment on the person's to-do as the person",
     ("/api/v1/factory/library/pages/attachment/availability", ("GET",)): (
         "read a project file's presence on behalf of the signed-in Library window"
     ),
@@ -308,6 +336,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/branch-prefix", ("PUT",)): (
         "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
+    ),
+    ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
+        "decide whether the person's next Start also starts or resumes the project's coordinator"
     ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"
@@ -608,6 +639,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/publish/update", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/publish/activate", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PATCH",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/access", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/republish", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/restore", ("POST",)): (

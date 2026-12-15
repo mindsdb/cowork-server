@@ -80,7 +80,10 @@ def test_stop_uses_signal_fields_only(event, state, line):
 
 
 BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "reaches_people"}
-NONBLOCKING_KINDS = {"next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close"}
+NONBLOCKING_KINDS = {
+    "next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close",
+    "coordinator_replace", "coordinator_restart",
+}
 
 
 def test_every_ask_kind_and_session_state_has_a_classification():
@@ -440,6 +443,46 @@ def test_a_compact_in_an_idle_codex_tab_leaves_it_idle():
         assert (row.state, row.line_code, row.state_since, row.conversation_count) == ("idle", "idle", idle.state_since, 1)
 
 
+def plan_question(agent, ask_id="question"):
+    """Store what a Codex tab's PreToolUse on ``request_user_input``, a Plan mode question, stores: the call, then
+    its card, which only the tab answers and which names no conversation. Return the card's opening seq."""
+    agent.apply("tool.requested", harness_id=THREAD, tool_name="request_user_input", tool_use_id="call")
+    ask(agent, "question", ask_id=ask_id, summary="request_user_input", tool_name="request_user_input",
+        tool_use_id="call", answerable_in=["tab"])
+    return agent.seq
+
+
+def test_a_codex_tabs_plan_question_needs_the_user_until_its_post_tool_use_answers_it():
+    """The recorded Plan session's order (``codex_0_173_plan_and_tools``): the question's PreToolUse, the
+    PostModelRequest of the request that asked it, then its PostToolUse, whose close follows the call's tool.used."""
+    agent = codex_turn()
+    opened = plan_question(agent)
+    assert (agent.row.state, agent.row.group, agent.row.line_code) == ("needs_you", "needs_you", "needs_you")
+    row = agent.apply("model_request.observed", harness_id=THREAD, phase="completed", kind="sampling", thread_id=THREAD)
+    assert row.state == "needs_you"
+    row = agent.apply("tool.used", harness_id=THREAD, tool_name="request_user_input", tool_use_id="call")
+    assert row.state == "needs_you"
+    row = agent.apply("ask.answered", ask_id="question", opened_seq=opened, answered_in="tab", answer_chars=17)
+    assert (row.state, row.line_code) == ("working", "working")
+    assert agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="stop").state == "idle"
+
+
+@pytest.mark.parametrize("ask_kind", ["question", "permission"])
+def test_an_esc_at_a_codex_tabs_card_leaves_the_tab_idle_once_the_card_closes(ask_kind):
+    """An Esc at a Plan question or at Codex's own permission prompt sends Interrupt. The adapter writes its
+    turn.ended before the close, so the row waits on the card until the close and is then Idle."""
+    agent = codex_turn()
+    if ask_kind == "question":
+        opened = plan_question(agent, ask_id="card")
+    else:
+        ask(agent, "permission", ask_id="card", answerable_in=["tab"])
+        opened = agent.seq
+    row = agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="interrupt")
+    assert (row.state, row.idle_under_ask) == ("needs_you", True)
+    row = agent.apply("ask.answered", ask_id="card", opened_seq=opened, answered_in="tab")
+    assert (row.state, row.line_code, row.idle_under_ask) == ("idle", "idle", False)
+
+
 def relaunched_codex_tab(relaunch):
     """A Codex tab whose finished turn left it Idle on ``THREAD``, relaunched: a restore after Cowork quit runs
     ``codex resume <id>``, and Start again starts Codex with the go's start line."""
@@ -536,20 +579,20 @@ def test_only_the_launchers_trust_step_event_makes_a_restores_exit_a_stop(degrad
     assert agent.apply("session.ended", "launcher", reason="process_exit").state == state
 
 
-def test_a_trust_step_in_place_of_a_stopped_agents_resume_keeps_it_stopped():
-    """A Resume of a Stopped agent keeps the row Stopped, the trust step desktop main runs in its place included,
-    so its exit has nothing to change. The Start again after it brings the agent back as a restore does, since
-    no agent ran in the trust step."""
+def test_a_trust_step_in_place_of_a_stopped_agents_resume_waits_on_trust():
+    """A Resume of a Stopped agent is the user's go, so the row leaves Stopped. When desktop main runs the trust
+    step in its place, the row waits on trust, as any trust step does. The Start again after it brings the agent
+    back as a restore does, since no agent ran in the trust step."""
     agent = codex_turn()
     assert agent.apply("turn.ended", harness_id=THREAD, turn_index=1, reason="stop").state == "idle"
     agent.apply("stop.requested", "window", attempt_id="one", how="now")
     assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
     resumed = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
                           relaunch="resume")
-    assert (resumed.state, resumed.action_code) == ("stopped", "resume")
+    assert (resumed.state, resumed.action_code) == ("starting", None)
     row = agent.apply("adapter.degraded", "launcher", **TRUST_STEP_IN_PLACE)
-    assert (row.state, row.trust_step) == ("stopped", True)
-    assert agent.apply("session.trust_pending", "sidecar") is row
+    assert (row.state, row.trust_step) == ("starting", True)
+    assert agent.apply("session.trust_pending", "sidecar").state == "waiting_on_trust"
     start = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
                         relaunch="resume")
     assert (start.state, start.restoring) == ("starting", True)
@@ -884,16 +927,22 @@ def test_a_launch_whose_relaunch_names_no_intent_leaves_the_row_as_it_was():
     assert after == before
 
 
-def test_a_relaunch_keeps_a_stopped_agent_stopped():
+@pytest.mark.parametrize(("relaunch", "state", "restoring", "started"), [
+    # Must hold: the user's Resume takes the agent out of Stopped, and it waits at its prompt.
+    ("resume", "starting", True, "idle"),
+    # Must stay free: a later launch that isn't a Resume keeps a Stopped agent Stopped.
+    ("reopen", "stopped", False, "stopped"),
+])
+def test_only_a_resume_takes_a_relaunched_agent_out_of_stopped(relaunch, state, restoring, started):
     agent = Agent()
     agent.working()
     agent.apply("turn.ended", turn_index=1, reason="stop", background_tasks={"count": 2})
     agent.apply("stop.requested", "window", attempt_id="one", how="now")
     assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
     start = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
-                        launch_mode="own_login", relaunch="resume")
-    assert (start.state, start.restoring) == ("stopped", False)
-    assert agent.apply("session.started").state == "stopped"
+                        launch_mode="own_login", relaunch=relaunch)
+    assert (start.state, start.restoring) == (state, restoring)
+    assert agent.apply("session.started").state == started
 
 
 @pytest.mark.parametrize(("terminal", "state"), [
@@ -1291,6 +1340,19 @@ def test_tool_stop_waits_for_the_allowed_tool_after_its_approval():
         row = agent.apply("tool.used", tool_name="Bash", tool_use_id=identity, success=True, at=at)
         assert row.stop_attempt.phase == "pending_tool"
     assert agent.apply("tool.used", tool_name="Bash", tool_use_id="allowed", success=False).stop_attempt.phase == "ready"
+
+
+def test_a_codex_engines_cowork_tool_fires_the_stop_its_prefixed_ask_held():
+    # A draft PR ask's grant names the tool as a Claude Code tab does, and the engine's tool.used names it bare.
+    agent = Agent("codex_engine", mode=None)
+    agent.working()
+    ask(agent, ask_kind="reaches_people", source="mcp", tool_name="mcp__cowork__pr_create_draft")
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    row = agent.apply("ask.answered", "window", ask_id="a", decision="allow_once")
+    assert (row.state, row.stop_attempt.phase) == ("working", "pending_tool")
+    assert agent.apply("tool.used", "engine", tool_name="ask_user", success=True).stop_attempt.phase == "pending_tool"
+    row = agent.apply("tool.used", "engine", tool_name="pr_create_draft", tool_use_id="item-1", success=True)
+    assert row.stop_attempt.phase == "ready"
 
 
 def test_conversation_replacement_invalidates_force_and_a_late_original_opener_keeps_its_turn_stopped():

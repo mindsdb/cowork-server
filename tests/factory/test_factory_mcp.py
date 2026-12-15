@@ -63,7 +63,7 @@ TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
     "work_item_get": {"work_item_id"},
-    "step_done": {"agent_step", "summary", "next", "findings", "parts"},
+    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind"},
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
@@ -80,9 +80,13 @@ TOOL_FIELDS = {
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
     "ask_user": {"question", "options", "files"},
-    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces"},
-    "memory_read": {"scope", "slot"},
+    "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
+    "memory_read": {"scope", "slot", "repo"},
 }
+#: The tool only the work item's Build, Debug and Review agents get, with its input fields.
+DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
+#: What the default caller, a Build agent, sees.
+BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.
 NOT_THE_COORDINATORS = {"step_done"}
@@ -90,9 +94,10 @@ NOT_THE_COORDINATORS = {"step_done"}
 
 COORDINATOR_TOOL_FIELDS = {
     "work_item_list": {"state", "limit"},
+    "work_item_propose": {"action", "work_item_id", "target_id", "value", "reason"},
     "session_propose": {
         "flow_agent", "work_item_id", "start_line", "recommended_harness", "recommended_model", "recommended_effort",
-        "recommended_ultracode", "recommended_mode", "work_kind", "parts_requested", "part_label",
+        "recommended_ultracode", "recommended_mode", "work_kind", "parts_requested", "part_label", "replaces",
     },
 }
 
@@ -175,9 +180,12 @@ async def test_handshake_and_typed_tool(caller):
     assert "tools" in hello["capabilities"]
     assert (await rpc(client, token, "ping"))["result"] == {}
     tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
-    assert tools.keys() == TOOL_FIELDS.keys()
-    for name, fields in TOOL_FIELDS.items():
-        if name in {
+    assert tools.keys() == BUILD_TOOL_FIELDS.keys()
+    for name, fields in BUILD_TOOL_FIELDS.items():
+        if name == "pr_create_draft":
+            # The one tool that changes an outside system declares neither hint false, and asks for no interaction.
+            assert tools[name]["annotations"] == {}
+        elif name in {
             "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
@@ -207,6 +215,17 @@ async def test_handshake_and_typed_tool(caller):
     assert (notification.status_code, notification.content) == (202, b"")
     malformed = await client.post(MCP_PATH, headers={MCP_TOKEN_HEADER: token}, content=b"{")
     assert malformed.json()["error"]["code"] == -32700
+
+
+async def test_the_session_server_never_offers_the_hooks_permission_tool(caller):
+    """Only ``cowork-mcp hooks`` serves ``permission_request``, at its own route: a session's ``/mcp`` neither
+    lists nor calls it, for a Codex tab either."""
+    scope, token, client = caller
+    for agent in (token, agent_token(scope, "codex-tab", harness="codex_tab", launch_mode=None)):
+        tools = {tool["name"] for tool in (await rpc(client, agent, "tools/list"))["result"]["tools"]}
+        assert "ask_user" in tools and "permission_request" not in tools
+        refused = await rpc(client, agent, "tools/call", name="permission_request", arguments={})
+        assert refused["error"] == {"code": -32602, "message": "Unknown tool"}
 
 
 async def test_client_requesting_the_batch_revision_is_offered_a_supported_version(caller):
@@ -516,11 +535,13 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     second = await library_call(client, writer, "library_write", **report, base_version=1)
     assert second == {**first, "version": 2}
     missing_base = await library_call(client, writer, "library_write", **report)
-    assert missing_base == {"error": "base_version_required", "head_version": 2}
+    assert missing_base == {"error": "base_version_required", "head_version": 2, "page_id": page_id}
     head_report = {**report, "markdown": report["markdown"] + "\r\n## Risks"}
     raced = await library_call(client, writer, "library_write", **head_report, page_id=page_id, base_version=1)
     assert raced == {**first, "version": 3, "concurrent_with": 2}
-    for address in (page_id, f"library:{page_id}", f"library:{page_id}#doc-", f"library:{page_id}#doc-scope"):
+    # A tray send's thread address reads as the bare page.
+    thread = f"library:{page_id}#snd_0123456789abcdef0123456789abcdef"
+    for address in (page_id, f"library:{page_id}", f"library:{page_id}#doc-", f"library:{page_id}#doc-scope", thread):
         read = await library_call(client, writer, "library_read", address=address)
         assert read == {
             "page_id": page_id, "title": head_report["title"], "version": 3, "markdown": head_report["markdown"],
@@ -528,7 +549,8 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     read = await library_call(client, writer, "library_read", address=f"library:{page_id}#L42")
     assert read["markdown"].splitlines() == [f"{n}: actual {n}" for n in range(22, 63)]
     assert await library_call(client, writer, "library_read", address="library:missing") == "not_found"
-    for fragment in ("#L0", "#", "#doc", "#doc-a b", "#doc-#"):
+    snd_refused = ("#snd_x", "#snd_", "#snd_" + "a" * 31, "#snd_" + "A" * 32, "#snd_" + "a" * 33, "#snd_" + "g" * 32)
+    for fragment in ("#L0", "#", "#doc", "#doc-a b", "#doc-#", *snd_refused):
         assert await library_call(client, writer, "library_read", address=f"library:{page_id}{fragment}") == "invalid_argument"
     assert await library_call(client, writer, "library_read", address=page_id, project_id="other") == "invalid_argument"
 
@@ -891,7 +913,7 @@ async def test_registry_enforces_declared_callers(caller, monkeypatch):
     _, token, client = caller
     restricted = replace(mcp_tools.SESSION_GET, name="restricted", allowed_agents=frozenset({"coordinator"}))
     monkeypatch.setitem(mcp_tools.TOOLS, restricted.name, restricted)
-    assert {tool["name"] for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]} == set(TOOL_FIELDS)
+    assert {tool["name"] for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]} == set(BUILD_TOOL_FIELDS)
     denied = (await rpc(client, token, "tools/call", name="restricted"))["result"]
     assert denied == {"isError": True, "content": [{"type": "text", "text": "wrong_agent"}]}
 
@@ -1087,7 +1109,7 @@ async def test_an_update_keeps_the_pages_base_version_rules(caller, factory_home
     page_id = await written_page(client, writer)
     updater = started_token(scope, "updater", started_by="library_update", update_page_id=page_id)
     missing = await library_call(client, updater, "library_write", **CLOCK_TEST, markdown="update\n", page_id=page_id)
-    assert missing == {"error": "base_version_required", "head_version": 1}
+    assert missing == {"error": "base_version_required", "head_version": 1, "page_id": page_id}
     for base_version in (0, 2):
         out_of_range = await library_call(
             client, updater, "library_write", **CLOCK_TEST, markdown="update\n", page_id=page_id, base_version=base_version,
@@ -1303,6 +1325,7 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
     calls = {
         "session_list": {}, "work_item_list": {},
         "session_propose": {"flow_agent": "build", "work_item_id": item.id, "start_line": "Build the fix."},
+        "work_item_propose": {"action": "set_priority", "work_item_id": item.id, "value": 3, "reason": "Blocks others."},
     }
     outcomes = {}
     for agent in get_args(FlowAgent):
@@ -1314,6 +1337,8 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
         if coordinator:
             assert tools.keys() == (TOOL_FIELDS.keys() - NOT_THE_COORDINATORS) | COORDINATOR_TOOL_FIELDS.keys()
+        elif agent in {"build", "debug", "review"}:
+            assert tools.keys() == BUILD_TOOL_FIELDS.keys()
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():
@@ -1326,9 +1351,9 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         assert (await call(client, token, "work_item_get", work_item_id=item.id))["id"] == item.id
     allowed = {key for key, outcome in outcomes.items() if outcome == "allowed"}
     assert allowed == {(agent, "session_list") for agent in get_args(FlowAgent)} | {
-        ("coordinator", "work_item_list"), ("coordinator", "session_propose"),
+        ("coordinator", "work_item_list"), ("coordinator", "session_propose"), ("coordinator", "work_item_propose"),
     }
-    assert (len(allowed), len(outcomes) - len(allowed)) == (9, 12)
+    assert (len(allowed), len(outcomes) - len(allowed)) == (10, 18)
 
 
 async def test_the_coordinators_tool_schemas(caller):
@@ -1340,10 +1365,13 @@ async def test_the_coordinators_tool_schemas(caller):
         assert tools[name]["inputSchema"]["additionalProperties"] is False
     assert tools["work_item_list"]["annotations"] == {"readOnlyHint": True}
     assert tools["session_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
+    assert tools["work_item_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
+    assert set(tools["work_item_propose"]["inputSchema"]["required"]) == {"action", "work_item_id", "reason"}
     propose = tools["session_propose"]["inputSchema"]
-    assert set(propose["required"]) == {"flow_agent", "work_item_id", "start_line"}
-    assert "coordinator" not in propose["properties"]["flow_agent"]["enum"]
-    assert not {"harness", "replaces"} & set(propose["properties"])
+    assert set(propose["required"]) == {"flow_agent"}
+    assert "Required for work-item proposals" in propose["properties"]["start_line"]["description"]
+    assert "coordinator" in propose["properties"]["flow_agent"]["enum"]
+    assert "harness" not in propose["properties"]
     # The coordinator reads each recommendation's rule in tools/list.
     effort = propose["properties"]["recommended_effort"]
     assert {value for option in effort["anyOf"] for value in option.get("enum", [])} == {
@@ -1455,8 +1483,8 @@ async def test_session_list_keeps_every_open_agent_and_the_newest_ended_ones(cal
         reads.append(arguments["session_ids"])
         return latest_findings(**arguments)
 
-    latest_findings = session_rows.latest_findings_page_ids_in_transaction
-    monkeypatch.setattr(session_rows, "latest_findings_page_ids_in_transaction", counted)
+    latest_findings = session_rows.latest_page_ids_in_transaction
+    monkeypatch.setattr(session_rows, "latest_page_ids_in_transaction", counted)
 
     listed = (await call(client, token, "session_list"))["sessions"]
 
@@ -1583,6 +1611,30 @@ async def test_session_propose_opens_one_card_each_and_starts_nothing(caller, fa
     assert (await call(client, coordinator, "session_list"))["sessions"]
 
 
+async def test_only_the_current_coordinator_can_propose_its_replacement(caller, factory_work_item_project):
+    scope, _, client = caller
+    scope = replace(scope, project_id=factory_work_item_project, harness="claude_code",
+                    launch_mode="own_login", flow_agent="coordinator", work_item_id=None)
+    seq = launch(scope, "original", "coord-alpha").row.seq
+    token = capability_tokens.mint(purpose="mcp", session_id="original", scope=replace(scope, launch_seq=seq))
+
+    async def propose(predecessor, **options):
+        return await rpc(client, token, "tools/call", name="session_propose", arguments={
+            "flow_agent": "coordinator", "replaces": predecessor, **options,
+        })
+
+    refused = (await propose("build-12"))["result"]
+    assert refused == {"isError": True, "content": [{"type": "text", "text": "invalid_argument"}]}
+    assert read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks == []
+    opened = (await propose("coord-alpha"))["result"]
+    assert opened["isError"] is False
+    ask_id = json.loads(opened["content"][0]["text"])["proposal_ask_id"]
+    assert (await propose("original", start_line="Continue coordinating."))["result"] == opened
+    [card] = read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).open_asks
+    assert card.ask_id == ask_id and card.proposal.replaces == "original"
+    assert len(read_factory_state(db_uri=scope.db_uri).sessions) == 2
+
+
 async def test_session_propose_refuses_work_outside_the_project_and_the_coordinator_itself(
     caller, factory_work_item_project, add_factory_project,
 ):
@@ -1599,6 +1651,7 @@ async def test_session_propose_refuses_work_outside_the_project_and_the_coordina
     def propose(**arguments):
         return call(client, coordinator, "session_propose", **{"flow_agent": "build", "start_line": "Go.", **arguments})
 
+    assert await call(client, coordinator, "session_propose", flow_agent="build", work_item_id=inside.id) == "invalid_argument"
     for work_item_id in (outside.id, theirs.id, "wi_999", "not-an-id"):
         assert await propose(work_item_id=work_item_id) == "not_your_work_item"
     for arguments in (

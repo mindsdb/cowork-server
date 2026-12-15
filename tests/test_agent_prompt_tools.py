@@ -130,6 +130,7 @@ def test_the_prompt_lets_the_agent_write_its_skill_drafts_in_anton():
             artifacts_dir=project / ".anton" / "artifacts", skill_drafts_dir=project / ".anton" / "skill_drafts",
             output_dir=project / ".anton" / "output",
         ),
+        attachments=project / "conversations" / "c1",
     )
     (factory_exceptions,) = re.findall(r"must not read or change \((.*?) are the exceptions\)", factory)
     assert str(project / ".anton" / "artifacts") in factory_exceptions
@@ -137,3 +138,6 @@ def test_the_prompt_lets_the_agent_write_its_skill_drafts_in_anton():
     # Anton writes its output there (the reading-files skill's text, the fallback "save to" line), so the paragraph
     # that forbids the Project folder names it too.
     assert str(project / ".anton" / "output") in factory_exceptions
+    # The attachment list hands the agent the copies the turn makes in the Project, so the paragraph that forbids
+    # the Project folder lets the agent read them.
+    assert f"You may also read the copies of the files attached to this conversation under `{project}/conversations/c1`." in factory

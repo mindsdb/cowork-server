@@ -38,18 +38,19 @@ from cowork.factory.write_path import read_transaction, write_transaction
 logger = logging.getLogger(__name__)
 
 #: A task in either state still runs its turn, so its mode waits for the turn to end.
-_TURN_RUNNING = {SessionStatus.running, SessionStatus.awaiting_approval}
+TURN_RUNNING = {SessionStatus.running, SessionStatus.awaiting_approval}
 #: The decision the person's go records on a Plan ask (``cowork.factory.handoff_answers.FactoryPlanAnswer``).
 _GO = "approve_review_edits"
 #: One sender lock per Code task, kept while a sender holds it, as Code keeps its session locks
 #: (``cowork.coding.runtime.RuntimeManager.session_lock``).
 _sender_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _sender_locks_guard = threading.Lock()
-#: The waits before each new try of a move a Code reservation or a changed task refused (reconcile_writer_now).
-_REFUSED_MOVE_WAITS = (0.5, 1.0, 2.0)
+#: The waits before each new try of a move a Code reservation or a changed task refused (reconcile_writer_now), and
+#: of a Sign off line's send (``cowork.factory.sign_off_line.send_engine_sign_off_line_now``).
+REFUSED_MOVE_WAITS = (0.5, 1.0, 2.0)
 
 
-def _sender_lock(session_id: str) -> threading.RLock:
+def sender_lock(session_id: str) -> threading.RLock:
     """The writer's sender lock: each sender holds it for the whole of its hold or its send, the claim, the submit
     and the clear included, so a sender waits for one in flight and then reads again. It comes before Code's session
     lock and the Factory write lock, so no caller of a sender holds either one."""
@@ -189,7 +190,7 @@ def _claim_go(*, db_uri: str, session_id: str, stranded: datetime | None = None)
 
     The claim comes before the turn starts, so the turn can't end before the mark exists, and the turn-start hold
     reads the go as used (plan_holds_build). With ``stranded``, the claim replaces that mark, which a process that
-    ended mid-send left (_claim_stranded).
+    ended mid-send left (claim_stranded).
     """
     with write_transaction(db_uri=db_uri) as db:
         newest = _newest_plan_ask(db=db, session_id=session_id)
@@ -200,7 +201,7 @@ def _claim_go(*, db_uri: str, session_id: str, stranded: datetime | None = None)
         return GoClaim(ask_id=newest.ask_id, used_at=newest.go_used_at)
 
 
-def _clear_claim(*, db_uri: str, claim: GoClaim) -> None:
+def clear_claim(*, db_uri: str, claim: GoClaim) -> None:
     """Clear a claim whose build turn did not start, so its go stays due. A mark that is no longer this claim's stays."""
     with write_transaction(db_uri=db_uri) as db:
         ask = db.get(AskRow, claim.ask_id)
@@ -215,23 +216,24 @@ def hold_revised_plan(*, db_uri: str, session_id: str, service: ModeTurns) -> bo
 
     A plan the writer revises after its go needs a go of its own. From the writer's next turn on, plan task mode
     keeps its sandbox read-only, and the revised plan's go sends its build turn again (send_build_turn). A writer
-    that never opened a Plan ask keeps its mode. It holds the writer's sender lock (_sender_lock).
+    that never opened a Plan ask keeps its mode. It holds the writer's sender lock (sender_lock).
     """
-    with _sender_lock(session_id):
+    with sender_lock(session_id):
         if not plan_holds_build(db_uri=db_uri, session_id=session_id):
             return False
         task = _code_task(service, session_id)
-        if task is None or task.task_mode != "build" or task.status in _TURN_RUNNING:
+        if task is None or task.task_mode != "build" or task.status in TURN_RUNNING:
             return False
         service.return_to_plan(session_id)
         return True
 
 
-def _claim_stranded(*, mark: datetime, task: CodingSession) -> bool:
-    """Whether a go's claim outlived the send that made it, on a task in plan that runs no turn. The send writes build
-    to the task before it starts the build turn, and clears its claim when the turn doesn't start (send_build_turn).
-    So a claim that nothing changed the task after comes from a process that ended in between, such as an app quit
-    right after the go. Every change but Code's own bookkeeping moves the task's ``updated_at``
+def claim_stranded(*, mark: datetime, task: CodingSession) -> bool:
+    """Whether a claim outlived the send that made it, on a task that runs no turn. A go's send writes build to the
+    task before it starts the build turn (send_build_turn), and a Sign off line's send queues or starts its turn
+    (``cowork.factory.sign_off_line.send_engine_line``), and each clears its claim when its turn doesn't start. So a
+    claim that nothing changed the task after comes from a process that ended in between, such as an app quit right
+    after the click. Every change but Code's own bookkeeping moves the task's ``updated_at``
     (``cowork.coding.store``'s ``touch_updated_at``)."""
     return task.updated_at < mark
 
@@ -251,11 +253,11 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
     after the go stands: the go is used, so neither a turn's end nor the sweep moves the task back to build. A submit
     that raises, such as one a Stop's reservation refuses, clears the claim, so the go stays due for the next sender.
     A process that ends between the claim and the mode write leaves its claim on a task still in plan, and the next
-    send claims that go again (_claim_stranded). The send holds the writer's sender lock (_sender_lock) from its
+    send claims that go again (claim_stranded). The send holds the writer's sender lock (sender_lock) from its
     first read to its clear, so a Stop's reconcile that comes while a turn end's refused send still holds its claim
     waits for the clear, and then reads the go as due.
     """
-    with _sender_lock(session_id):
+    with sender_lock(session_id):
         with read_transaction(db_uri=db_uri) as db:
             flow_agent = _open_writer(db=db, session_id=session_id)
             newest = _newest_plan_ask(db=db, session_id=session_id)
@@ -265,9 +267,9 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
                 return False
             mark = newest.go_used_at
         task = _code_task(service, session_id)
-        if task is None or task.task_mode != "plan" or task.status in _TURN_RUNNING:
+        if task is None or task.task_mode != "plan" or task.status in TURN_RUNNING:
             return False
-        if mark is not None and not _claim_stranded(mark=mark, task=task):
+        if mark is not None and not claim_stranded(mark=mark, task=task):
             return False
         if not credentials.minds_api_key:
             return False
@@ -280,7 +282,7 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
                 task_mode="build", prompt=build_line(flow_agent), expected_event_count=task.event_count,
             ), credentials)
         except Exception:
-            _clear_claim(db_uri=db_uri, claim=claim)
+            clear_claim(db_uri=db_uri, claim=claim)
             raise
         return True
 
@@ -289,9 +291,9 @@ def reconcile_writer(*, db_uri: str, session_id: str, service: ModeTurns, creden
     """Hold a plan the writer revised after its go, then send the build turn a go made due.
 
     Each step reads the ask and the task again, so a go that lands while the hold moves the task to plan is sent.
-    The writer's sender lock (_sender_lock) covers both steps.
+    The writer's sender lock (sender_lock) covers both steps.
     """
-    with _sender_lock(session_id):
+    with sender_lock(session_id):
         hold_revised_plan(db_uri=db_uri, session_id=session_id, service=service)
         send_build_turn(db_uri=db_uri, session_id=session_id, service=service, credentials=credentials)
 
@@ -308,7 +310,7 @@ def desktop_credentials() -> EngineCredentials:
     from cowork.common.settings.user_settings import get_user_settings
     from cowork.db.scoped import LOCAL_SCOPE
 
-    return engine_credentials(get_user_settings(LOCAL_SCOPE))
+    return engine_credentials(get_user_settings(LOCAL_SCOPE), LOCAL_SCOPE)
 
 
 def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:
@@ -322,13 +324,13 @@ def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:
     (send_due_build_turns). A hold that fails here also runs when the task's next turn starts (plan_holds_build).
 
     A move that Code refuses for a moment, while a reservation holds the task or because the task just changed, is
-    tried again after each of the _REFUSED_MOVE_WAITS: an idle writer has no turn whose end would try again soon.
+    tried again after each of the REFUSED_MOVE_WAITS: an idle writer has no turn whose end would try again soon.
     """
     service = desktop_code_service(db_uri=db_uri)
     if service is None:
         return
     credentials = desktop_credentials()
-    for wait in (*_REFUSED_MOVE_WAITS, None):
+    for wait in (*REFUSED_MOVE_WAITS, None):
         try:
             reconcile_writer(db_uri=db_uri, session_id=session_id, service=service, credentials=credentials)
             return

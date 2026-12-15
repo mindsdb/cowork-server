@@ -208,6 +208,24 @@ ALLOWLIST = (
         "shell-free local Code Project commands, refused before execution in org mode",
     ),
     (
+        "coding/check_sandbox.py",
+        "<module>",
+        "subprocess",
+        "import backing desktop-only sandboxed Code Project checks and commit hooks",
+    ),
+    (
+        "coding/check_sandbox.py",
+        "git_metadata",
+        "subprocess.run(git)",
+        "read-only Git directory lookup for a local Code Project folder, refused by _org_mode()",
+    ),
+    (
+        "coding/check_sandbox.py",
+        "run_sandboxed",
+        "subprocess.run",
+        "shell-free commit hook inside the task's Codex sandbox, refused by _org_mode()",
+    ),
+    (
         "coding/workspace.py",
         "<module>",
         "subprocess",
@@ -216,14 +234,14 @@ ALLOWLIST = (
     (
         "coding/workspace.py",
         "GitRunner.run",
-        "subprocess.run(git)",
-        "shell-free local Git operations, refused before spawn by _org_mode()",
+        "subprocess.run",
+        "fixed Git command, optionally wrapped by the bundled sandbox for filtered reads; refused in org mode",
     ),
     (
         "coding/workspace.py",
         "GitRunner.run",
-        "subprocess.Popen(git)",
-        "the same Git command, arguments and environment as subprocess.run(git), started so a caller can "
+        "subprocess.Popen",
+        "the same Git argv and environment as subprocess.run above, started so a caller can "
         "stop it (a clone the window stops); refused before spawn by _org_mode()",
     ),
     (

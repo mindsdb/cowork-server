@@ -526,10 +526,10 @@ def test_multi_repository_commit_rolls_back_commits_without_losing_changes(
     second_path = prepared.workspaces[1].workspace_path
     real_commit = manager.workspaces.commit
 
-    def fail_second_commit(workspace_path: str, message: str):
+    def fail_second_commit(workspace_path: str, message: str, checks=None, **kwargs):
         if workspace_path == second_path:
             raise WorkspaceError("simulated commit failure")
-        return real_commit(workspace_path, message)
+        return real_commit(workspace_path, message, checks, **kwargs)
 
     monkeypatch.setattr(manager.workspaces, "commit", fail_second_commit)
 
@@ -541,6 +541,19 @@ def test_multi_repository_commit_rolls_back_commits_without_losing_changes(
         assert git(root, "rev-parse", "HEAD") == original_revisions[workspace.folder_id]
         assert (root / "README.md").read_text(encoding="utf-8") == "task\n"
         assert git(root, "status", "--short") == "M README.md"
+
+
+def test_rollback_preserves_a_later_commit(tmp_path: Path) -> None:
+    repo = repository(tmp_path, "app")
+    manager = WorkspaceManager(tmp_path / "coding")
+    (repo / "README.md").write_text("task change\n")
+    recorded = []
+    manager.commit(str(repo), "Task change", on_recorded=recorded.append)
+    git(repo, "commit", "--allow-empty", "-m", "Later commit")
+    later = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(WorkspaceError):
+        manager.rollback_commit(str(repo), recorded[0])
+    assert git(repo, "rev-parse", "HEAD") == later
 
 
 def test_multi_repository_commit_asks_for_a_git_identity_before_touching_any_repository(
@@ -1287,7 +1300,7 @@ def test_a_clone_refuses_a_relative_parent_folder(tmp_path: Path, monkeypatch, p
     assert list((tmp_path / "Projects").iterdir()) == []
 
 
-def test_a_clone_through_a_connection_uses_its_remote_and_follows_no_redirect(tmp_path: Path, monkeypatch) -> None:
+def test_a_clone_through_a_connection_uses_its_remote_and_git_environment(tmp_path: Path, monkeypatch) -> None:
     parent = tmp_path / "Projects"
     parent.mkdir()
     projects = CodeProjectService(tmp_path / "coding")
@@ -1318,12 +1331,7 @@ def test_a_clone_through_a_connection_uses_its_remote_and_follows_no_redirect(tm
 
     [(args, environment)] = calls
     assert args[:4] == ("clone", "--quiet", "--", "https://github.com/acme/app.git")
-    assert environment == {
-        **credentials.environment,
-        "GIT_CONFIG_COUNT": "2",
-        "GIT_CONFIG_KEY_1": "http.followRedirects",
-        "GIT_CONFIG_VALUE_1": "false",
-    }
+    assert environment == credentials.environment
 
 
 def test_a_clone_through_an_account_keeps_its_token_out_of_the_checkout(tmp_path: Path) -> None:
@@ -1548,7 +1556,10 @@ def test_stopping_a_clone_ends_the_helpers_git_started(tmp_path: Path, monkeypat
     run = projects.workspaces.git.run
     running = threading.Event()
 
-    def clone_that_hangs_in_a_helper(cwd, *args, started, **_kwargs):
+    def clone_that_hangs_in_a_helper(cwd, *args, started=None, **kwargs):
+        if started is None:
+            # The run's own reads, such as its filter settings, run as usual.
+            return run(cwd, *args, **kwargs)
         (Path(args[-1]) / ".git").mkdir(parents=True)
 
         def record(started_process) -> None:

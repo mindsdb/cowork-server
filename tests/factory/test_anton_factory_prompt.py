@@ -1,6 +1,7 @@
 """The project context an Anton turn's prompt opens with: a Factory agent's names its checkouts as its files and
 leaves the Project folder to the user, and an ordinary chat's keeps its text."""
 
+import mimetypes
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,7 +25,9 @@ from cowork.factory.standards import STANDARDS_BEFORE_MEMORY_PRECEDENCE, STANDAR
 from cowork.harnesses.anton_harness import harness
 from cowork.harnesses.memory.registry import StandardSlot
 from cowork.harnesses.memory.store import ProjectMemoryStore
+from cowork.models.file import File
 from cowork.services.conversations import ConversationService
+from cowork.services.files import attachment_purpose
 from tests._turns import close_turn, stub_turn_settings
 from tests.factory.test_anton_factory_connections import needs_paired_anton
 
@@ -87,11 +90,17 @@ async def build_suffix(factory_home, factory_work_item_project, monkeypatch):
         monkeypatch.setattr(anton_session, "ChatSessionConfig", PairedConfig)
     built = []
 
-    async def build(workspace: AntonTurnWorkspace | None) -> BuiltPrompt:
+    async def build(workspace: AntonTurnWorkspace | None, *, attachment: Path | None = None) -> BuiltPrompt:
+        """``attachment`` is a stored upload, under the files store, that the chat holds before its turn."""
         with db_session.get_open_session(factory_home.db_uri) as db:
             chat = ConversationService(ScopedSession(db, LOCAL_SCOPE)).create_conversation(
                 topic="Turn", project_id=UUID(factory_work_item_project), harness="anton",
             )
+            if attachment is not None:
+                db.add(File(filename=attachment.name, content_type=mimetypes.guess_type(attachment.name)[0] or "",
+                            size=attachment.stat().st_size, purpose=attachment_purpose(str(chat.id)),
+                            path=str(attachment)))
+                db.commit()
             project = Path(chat.project.path)
             built.append(await harness.AntonHarness()._build_chat_session(chat, factory_workspace=workspace))
         config = built[-1].session
@@ -111,8 +120,9 @@ def worktrees(factory_home, *names: str) -> tuple[Path, ...]:
 
 def project_paths_offered(suffix: str, project: Path) -> list[str]:
     """What follows each place the prompt names the Project folder, other than its artifacts, skill drafts and output
-    folder."""
-    allowed = (f"{project}/.anton/artifacts", f"{project}/.anton/skill_drafts", f"{project}/.anton/output")
+    folder, and the folder of the chat's attachment copies."""
+    allowed = (f"{project}/.anton/artifacts", f"{project}/.anton/skill_drafts", f"{project}/.anton/output",
+               f"{project}/conversations/")
     return [suffix[match.end():match.end() + 30]
             for match in re.finditer(re.escape(str(project)), suffix)
             if not suffix.startswith(allowed, match.start())]
@@ -128,7 +138,8 @@ async def test_a_factory_prompt_gives_every_checkout_and_no_project_source_path(
         f"repositories are {second}, {third}. Read and change the work item's files there. The Project folder at "
         f"{project} is the user's own checkout, which you must not read or change (the artifacts under "
         f"`{project}/.anton/artifacts`, the skill drafts under `{project}/.anton/skill_drafts` and the output folder "
-        f"`{project}/.anton/output` are the exceptions)."
+        f"`{project}/.anton/output` are the exceptions). You may also read the copies of the files attached to this "
+        f"conversation under `{project}/conversations/"
     ) in suffix
     assert (
         f"You may read and write the files in every folder assigned to you: {first}, {second}, {third}. The only other "
@@ -139,7 +150,8 @@ async def test_a_factory_prompt_gives_every_checkout_and_no_project_source_path(
     assert (f"Your scratchpad's working directory is {first}: bare relative paths like `open('data.csv')` resolve "
             "from the checkout root.") in suffix
     assert harness._FACTORY_ATTACHMENT_AFFORDANCE in suffix
-    # The Project is named once, as the folder to leave alone, and otherwise only through its artifacts and drafts.
+    # The Project is named once, as the folder to leave alone, and otherwise only through its artifacts and drafts and
+    # the copies of the chat's attachments.
     assert project_paths_offered(suffix, project) == [" is the user's own checkout, w"]
     for ordinary in ("You have access to all of the files in the project", "located outside the project is strictly",
                      harness._ATTACHMENT_AFFORDANCE, "resolve from the project root"):

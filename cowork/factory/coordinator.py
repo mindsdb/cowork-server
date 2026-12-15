@@ -14,10 +14,12 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import proposal_of
+from cowork.factory.contract import HostedHarness, LaunchMode
+from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, read_card
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
-from cowork.factory.models import AskRow
-from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
+from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction, hosted_launch_mode
 from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionState
 from cowork.factory.work_item_contracts import FlowAgent
@@ -47,12 +49,21 @@ class CoordinatorProject(BaseModel):
 
 
 class FactoryCoordinatorSession(BaseModel):
-    """The project's running coordinator. Mirrored in cowork's src/shared/factory-contract.ts."""
+    """The project's coordinator (``project_coordinator_launch``). Mirrored in cowork's
+    src/shared/factory-contract.ts."""
 
     session_id: str
     name: str
+    #: ``stopped`` after the user's Stop, which keeps the launch open, and ``failed`` after its process exited
+    #: while Cowork ran. Either way a relaunch with intent ``resume`` brings it back on its own conversation.
     state: SessionState
     launched_at: AwareDatetime
+    #: The newest launch's seq, which a relaunch names in ``X-Cowork-Launch-Seq``, as the Agents row's does.
+    launch_seq: int
+    #: The hosted harness it runs on: the coordinator starts only in a hosted tab.
+    harness: HostedHarness
+    #: The saved Claude payer a resumed tab will use; Codex has no Claude payer.
+    launch_mode: LaunchMode | None = None
 
 
 class FactoryCoordinatorReply(BaseModel):
@@ -87,6 +98,7 @@ class FactoryCoordinator(BaseModel):
     project_id: str
     name: str
     coordinator: FactoryCoordinatorSession | None
+    lifecycle: LifecycleCard | None = None
     #: Oldest first: the newest ``PANEL_LIST_LIMIT`` of them, from this coordinator and any earlier one.
     replies: list[FactoryCoordinatorReply]
     #: Oldest first: the newest ``PANEL_LIST_LIMIT`` agents started from this project's coordinator proposals,
@@ -154,13 +166,23 @@ def coordinator_name(*, label: str, slug: str) -> str:
 
 
 def coordinator_start_line(*, label: str) -> str:
-    """The coordinator's first prompt, which names its project and its tools."""
+    """The coordinator's first prompt, which names its project, its tools and the project pages it keeps.
+
+    No Factory skill reaches a Codex tab (``factory_skills_reach``), so the line itself carries the project pages'
+    rules for a Codex tab coordinator, and names no skill.
+    """
     project = " ".join(label.split())
     return (
         f'You are the coordinator for the Cowork project "{project}". Answer the user\'s questions about '
         "this project's agents and work items. Read them with session_list, work_item_list and work_item_get. "
         "When an agent should start on a work item, propose it with session_propose, and the user decides "
-        "whether to start it. Start nothing yourself."
+        "whether to start it. When a work item's kind or priority should change, or work items should be split or "
+        "combined, propose it with work_item_propose, and the user decides which changes to apply. Start and "
+        "change nothing yourself. You keep the project's State, Log and Context pages: read "
+        "them with library_read as project:state, project:log and project:context. Add one Log entry with "
+        "library_write and kind log for each close, drop, reopen or hand-off, and check work_item_list's done and "
+        "dropped work items against the Log. Keep Context's Repositories section equal to work_item_list's "
+        "project.repositories, and never write the README."
     )
 
 
@@ -173,16 +195,23 @@ def coordinator_project(*, session: Session, project_id: str) -> CoordinatorProj
     )
 
 
+def project_coordinator_launch(*, session: Session, owner: str, project_id: str) -> FactoryEventRow | None:
+    """The project's one coordinator, read in the caller's transaction: the open or Stopped one, a Stopped one past
+    its process included (``coordinator_lifecycle.current_launch``), or else one whose process failed while Cowork
+    ran and that still offers Resume (``session_launches.coordinator_launch_in_transaction``). The panel shows it,
+    and a coordinator proposal's go refuses to start a second beside it."""
+    return (current_launch(session=session, owner=owner, project_id=project_id)
+            or coordinator_launch_in_transaction(session=session, user_id=owner, project_id=project_id))
+
+
 def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoordinator:
-    """The project's coordinator name, the owner's running coordinator there, its replies and the agents started
-    from its proposals, from one snapshot."""
+    """The project's coordinator name, the owner's coordinator there (``FactoryCoordinatorSession`` says which), its
+    lifecycle card, its replies and the agents started from its proposals, from one snapshot."""
     with read_transaction(db_uri=db_uri) as session:
         project = coordinator_project(session=session, project_id=project_id)
         replies = _replies(session=session, owner=owner, project=project)
         started = _started(session=session, owner=owner, project=project)
-        launch = active_agent_launch_in_transaction(
-            session=session, user_id=owner, project_id=project.project_id, flow_agent="coordinator",
-        )
+        launch = project_coordinator_launch(session=session, owner=owner, project_id=project.project_id)
         if launch is None or launch.session_id is None:
             return FactoryCoordinator(
                 project_id=project.project_id, name=project.name, coordinator=None, replies=replies, started=started,
@@ -190,6 +219,9 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         row = read_session_row_in_transaction(
             session=session, user_id=owner, project_id=project.project_id, session_id=launch.session_id,
         )
+        tab = session.get(FactoryHostedTab, launch.session_id)
+        launch_mode = hosted_launch_mode(launch=launch, tab=tab)
+        card = read_card(session=session, owner=owner, project_id=project.project_id, session_id=launch.session_id)
     # The go check refuses a session ID that launched before, and its launch
     # event writes the agent's row in the same write, so the row is there.
     # Should a store lack it, the panel answers from the launch alone.
@@ -198,7 +230,10 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         name=row.name if row is not None else SessionLaunchingData.model_validate(launch.data).name,
         state=row.state if row is not None else "starting",
         launched_at=launch.at,
+        launch_seq=launch.seq,
+        harness=launch.harness,
+        launch_mode=launch_mode,
     )
     return FactoryCoordinator(
-        project_id=project.project_id, name=project.name, coordinator=running, replies=replies, started=started,
+        project_id=project.project_id, name=project.name, coordinator=running, lifecycle=card, replies=replies, started=started,
     )

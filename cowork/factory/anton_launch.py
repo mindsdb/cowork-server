@@ -184,27 +184,55 @@ class AntonWorkspaceUnavailable(ValueError):
 
 #: What a Factory Anton turn writes to the ``.anton/.gitignore`` of the Project and of each of the agent's working
 #: folders: Git then ignores the whole folder, which Anton fills with its memory, artifacts, output and scratchpad
-#: environments, so ``git status`` stays clean and the agent's ``git add -A`` commits none of it.
+#: environments, so ``git status`` stays clean and the agent's ``git add -A`` commits none of it. The turn writes it
+#: to the Project's conversation folder too (``ignore_conversation_folder``).
 ANTON_FOLDER_IGNORE = "*\n"
 
 
-def ignore_anton_folder(*, root: Path) -> None:
-    """Write ``<root>/.anton/.gitignore`` holding ``*`` when no such file exists, where ``root`` is the Project or one
-    of the agent's working folders. An existing file stays as it is, and the repository's ``.git/info/exclude`` is
-    never touched. A folder that can't be written only logs, so the turn still runs.
+def _ignore_folder(*, root: Path, names: tuple[str, ...]) -> None:
+    """Write ``<root>/<names...>/.gitignore`` holding ``*`` when no such file exists. An existing file stays as it is,
+    and the repository's ``.git/info/exclude`` is never touched. A folder that can't be written only logs, so the
+    turn still runs.
 
-    The folder is made and opened without following a link (``opened_subdir_nofollow``, as the harness makes its
+    The folders are made and opened without following a link (``opened_subdir_nofollow``, as the harness makes its
     own ``.anton`` folders under the code sandbox), and the file is created only where nothing stands. Git reads no
     ignore file through a linked folder, so a write through one would only land outside ``root``."""
     try:
-        with opened_subdir_nofollow(root, ".anton", create=True) as folder:
+        with opened_subdir_nofollow(root, *names, create=True) as folder:
             descriptor = dir_open(folder, ".gitignore", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
             with os.fdopen(descriptor, "wb") as ignore:
                 ignore.write(ANTON_FOLDER_IGNORE.encode())
     except FileExistsError:
         return
     except OSError:
-        logger.warning("Factory couldn't write .anton/.gitignore", extra={"folder_path": str(root)}, exc_info=True)
+        logger.warning("Factory couldn't write %s/.gitignore", "/".join(names), extra={"folder_path": str(root)},
+                       exc_info=True)
+
+
+def ignore_anton_folder(*, root: Path) -> None:
+    """Write ``<root>/.anton/.gitignore`` holding ``*`` (``_ignore_folder``), where ``root`` is the Project or one of
+    the agent's working folders."""
+    _ignore_folder(root=root, names=(".anton",))
+
+
+def _conversation_folder_names(conversation_id: UUID) -> tuple[str, str]:
+    """The folders from the Project down to the one where every local Anton turn copies its conversation's
+    attachments (``cowork.services.files.staged_attachment_path``) and their web copies
+    (``FileService.stage_web_images``)."""
+    return ("conversations", str(conversation_id))
+
+
+def conversation_folder(*, root: Path, conversation_id: UUID) -> Path:
+    """The folder in the Project ``root`` that holds the copies of the conversation's attachments."""
+    return root.joinpath(*_conversation_folder_names(conversation_id))
+
+
+def ignore_conversation_folder(*, root: Path, conversation_id: UUID) -> None:
+    """Write ``.gitignore`` holding ``*`` into the Project's ``conversation_folder`` (``_ignore_folder``). For a
+    Factory agent the Project is the user's own checkout, so the copies of the chat's attachments stay out of its git
+    status, as the turn's .anton folder does. Only this conversation's folder is ignored, never the Project's own
+    ``conversations`` folder, which may hold the user's files."""
+    _ignore_folder(root=root, names=_conversation_folder_names(conversation_id))
 
 
 def _workspace(*, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
@@ -265,7 +293,7 @@ def anton_turn_workspace(*, db_uri: str | None, conversation_id: str, project_id
         try:
             use.enter_context(branch_workspace_use(db_uri=db_uri, session_id=conversation_id))
             with read_transaction(db_uri=db_uri) as db:
-                launch = read_anton_launch(db=db, session_id=conversation_id)
+                launch = read_anton_launch(db=db, db_uri=db_uri, session_id=conversation_id)
                 if (launch is None or launch.scope.project_id != project_id or not launch.scope.work_item_id
                         or launch.scope.user_id != factory_owner_user_id()):
                     raise AntonWorkspaceUnavailable("This Factory agent no longer has an active launch.")

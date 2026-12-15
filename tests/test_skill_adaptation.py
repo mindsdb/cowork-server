@@ -28,6 +28,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.db.session import get_open_session
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.schemas.skills import SkillUpdateRequest
+from cowork.services.skills import SkillStoreFolders
 from cowork.services.skill_adaptation import (
     ADAPT_UNAVAILABLE,
     ADAPTED_FORM,
@@ -66,6 +67,13 @@ WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF}
 
 
 # ── fixtures and helpers ─────────────────────────────────────────────────────
+
+
+def _folders(service: SkillService) -> SkillStoreFolders:
+    """The folders the routes hand the adaptation functions: built from the service's scope
+    and store name, as SkillStoreFolders.for_scope builds them for a request."""
+    return SkillStoreFolders.for_scope(service._scope, store=service.store_name)
+
 
 
 @pytest.fixture
@@ -160,7 +168,7 @@ def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, 
     forms = {form: seeded(tmp_path / form.value / "skills", monkeypatch=monkeypatch) for form in AdaptedForm}
     for form, service in forms.items():
         for slug in sorted(FACTORY_SKILL_SLUGS):
-            adapt(service=service, slug=slug, form=form, body=body_for(slug, form))
+            adapt(service=service, folders=_folders(service), slug=slug, form=form, body=body_for(slug, form))
 
     # The release that ships the change raises the set's version too, as every release that
     # changes a built-in does; no state reads it.
@@ -168,7 +176,7 @@ def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, 
     ship_a_change(package, SLUG)
 
     states = {
-        (form, slug): adaptation_of(service, service.get_skill(slug)).state
+        (form, slug): adaptation_of(service, service.get_skill(slug), folders=_folders(service)).state
         for form, service in forms.items()
         for slug in FACTORY_SKILL_SLUGS
     }
@@ -201,17 +209,17 @@ def test_a_built_in_changed_only_in_its_settings_is_still_the_built_in(package, 
     changed = service.update_skill(SLUG, **settings)
     assert not service.is_packaged_skill(changed)
 
-    assert adaptation_of(service, changed) is None
-    assert is_builtin_as_shipped(service, changed)
+    assert adaptation_of(service, changed, folders=_folders(service)) is None
+    assert is_builtin_as_shipped(service, changed, folders=_folders(service))
     with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
-        reset(service=service, slug=SLUG)
+        reset(service=service, folders=_folders(service), slug=SLUG)
     with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
-        keep_mine(service=service, slug=SLUG)
+        keep_mine(service=service, folders=_folders(service), slug=SLUG)
 
-    adapted = adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body=body_for(SLUG, AdaptedForm.COPY))
+    adapted = adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body=body_for(SLUG, AdaptedForm.COPY))
     assert (adapted.enabled, adapted.projects) == (changed.enabled, changed.projects)
-    assert adaptation_of(service, adapted).state == AdaptationState.UP_TO_DATE
-    assert not is_builtin_as_shipped(service, adapted)
+    assert adaptation_of(service, adapted, folders=_folders(service)).state == AdaptationState.UP_TO_DATE
+    assert not is_builtin_as_shipped(service, adapted, folders=_folders(service))
 
 
 def test_turning_every_built_in_off_flags_none_and_an_edit_still_flags(package, desktop):
@@ -220,13 +228,13 @@ def test_turning_every_built_in_off_flags_none_and_an_edit_still_flags(package, 
     service = seeded()
     for slug in sorted(FACTORY_SKILL_SLUGS):
         service.update_skill(slug, enabled=False)
-    flagged = [slug for slug in FACTORY_SKILL_SLUGS if adaptation_of(service, service.get_skill(slug)) is not None]
+    flagged = [slug for slug in FACTORY_SKILL_SLUGS if adaptation_of(service, service.get_skill(slug), folders=_folders(service)) is not None]
     assert flagged == []
-    assert all(is_builtin_as_shipped(service, service.get_skill(slug)) for slug in FACTORY_SKILL_SLUGS)
+    assert all(is_builtin_as_shipped(service, service.get_skill(slug), folders=_folders(service)) for slug in FACTORY_SKILL_SLUGS)
 
     edited = service.update_skill(SLUG, description="My own description.")
-    assert adaptation_of(service, edited).state == AdaptationState.UPDATE_AVAILABLE
-    assert not is_builtin_as_shipped(service, edited)
+    assert adaptation_of(service, edited, folders=_folders(service)).state == AdaptationState.UPDATE_AVAILABLE
+    assert not is_builtin_as_shipped(service, edited, folders=_folders(service))
 
 
 def test_a_built_in_with_an_extra_file_is_no_longer_the_built_in(package, desktop):
@@ -234,17 +242,17 @@ def test_a_built_in_with_an_extra_file_is_no_longer_the_built_in(package, deskto
     service.update_skill(SLUG, enabled=False)
     (service.root / SLUG / "notes.md").write_text("Mine.\n", encoding="utf-8")
     skill = service.get_skill(SLUG)
-    assert adaptation_of(service, skill).state == AdaptationState.UPDATE_AVAILABLE
-    assert not is_builtin_as_shipped(service, skill)
+    assert adaptation_of(service, skill, folders=_folders(service)).state == AdaptationState.UPDATE_AVAILABLE
+    assert not is_builtin_as_shipped(service, skill, folders=_folders(service))
 
 
 @pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
 def test_the_state_reads_the_recorded_form_and_source(package, desktop, form):
     service = seeded()
-    adapted = adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
-    assert adaptation_of(service, adapted).state == AdaptationState.UP_TO_DATE
+    adapted = adapt(service=service, folders=_folders(service), slug=SLUG, form=form, body=body_for(SLUG, form))
+    assert adaptation_of(service, adapted, folders=_folders(service)).state == AdaptationState.UP_TO_DATE
     ship_a_change(package, SLUG)
-    changed = adaptation_of(service, service.get_skill(SLUG))
+    changed = adaptation_of(service, service.get_skill(SLUG), folders=_folders(service))
     assert changed.form == form
     assert changed.adapted_from != changed.current == source_of(package)
     expected = AdaptationState.SOURCE_CHANGED if form == AdaptedForm.THIN else AdaptationState.UPDATE_AVAILABLE
@@ -254,18 +262,18 @@ def test_the_state_reads_the_recorded_form_and_source(package, desktop, form):
 def test_only_an_adapted_factory_skill_has_an_adaptation(package, desktop):
     service = seeded()
     # The packaged copy itself.
-    assert adaptation_of(service, service.get_skill(SLUG)) is None
+    assert adaptation_of(service, service.get_skill(SLUG), folders=_folders(service)) is None
     # A name outside the Factory set, carrying a Factory origin all the same.
     service.create_skill("my-notes", "Notes.")
     notes = service.get_skill("my-notes")
     notes.metadata[FACTORY_BUILTIN_ORIGIN] = "my-notes"
-    assert adaptation_of(service, notes) is None
+    assert adaptation_of(service, notes, folders=_folders(service)) is None
     # A Factory name whose skill names another built-in as its origin, or none.
     debug = service.update_skill("debug", instructions="Mine.")
     debug.metadata[FACTORY_BUILTIN_ORIGIN] = SLUG
-    assert adaptation_of(service, debug) is None
+    assert adaptation_of(service, debug, folders=_folders(service)) is None
     debug.metadata.pop(FACTORY_BUILTIN_ORIGIN)
-    assert adaptation_of(service, debug) is None
+    assert adaptation_of(service, debug, folders=_folders(service)) is None
 
 
 @pytest.mark.parametrize(
@@ -277,7 +285,7 @@ def test_a_copy_edited_before_adapt_reads_as_a_copy_with_an_update(package, desk
     service = seeded()
     edited = service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
     edited.metadata.update(metadata)
-    adaptation = adaptation_of(service, edited)
+    adaptation = adaptation_of(service, edited, folders=_folders(service))
     assert (adaptation.form, adaptation.adapted_from, adaptation.state) == (
         AdaptedForm.COPY, None, AdaptationState.UPDATE_AVAILABLE,
     )
@@ -299,10 +307,10 @@ def test_a_store_read_error_is_never_read_as_not_adapted(package, desktop, monke
     with pytest.raises(OSError):
         service.is_packaged_skill(skill, strict=True)
     with pytest.raises(OSError):
-        adaptation_of(service, skill)
+        adaptation_of(service, skill, folders=_folders(service))
     for change in (
-        lambda: adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine."),
-        lambda: reset(service=service, slug=SLUG),
+        lambda: adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine."),
+        lambda: reset(service=service, folders=_folders(service), slug=SLUG),
     ):
         with pytest.raises(OSError):
             change()
@@ -324,7 +332,7 @@ def test_adapt_writes_the_package_frontmatter_the_body_and_the_two_keys(package,
     before = {path.name for path in service.root.iterdir()}
     body = body_for(SLUG, form)
 
-    adapt(service=service, slug=SLUG, form=form, body=body)
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=form, body=body)
 
     frontmatter, written_body = frontmatter_and_body(skill_md(service))
     shipped, _ = frontmatter_and_body(package / SLUG / "SKILL.md")
@@ -353,15 +361,15 @@ def test_a_thin_body_without_its_first_line_or_a_change_is_refused_and_writes_no
     before = skill_md(service).read_bytes()
     for body in ("Keep it short.", f"Intro.\n{THIN_HEADER}\n", f"{THIN_HEADER} and more\n- Short.\n", ""):
         with pytest.raises(ThinHeaderMissing, match=f"^{THIN_HEADER_MISSING}$"):
-            adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body)
+            adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.THIN, body=body)
     for body in (THIN_HEADER, f"{THIN_HEADER}\n", f"\ufeff{THIN_HEADER}\r\n \r\n\t\n"):
         with pytest.raises(ThinHeaderMissing, match=f"^{THIN_CHANGES_MISSING}$"):
-            adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body)
+            adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.THIN, body=body)
     assert skill_md(service).read_bytes() == before
     assert not starting_texts(service).exists()
     # A byte order mark, leading whitespace, trailing spaces and a Windows line ending still
     # begin with the line.
-    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=f"\ufeff\n  {THIN_HEADER} \t\r\n- Short.\r\n")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.THIN, body=f"\ufeff\n  {THIN_HEADER} \t\r\n- Short.\r\n")
 
 
 THIN_BODIES = {
@@ -388,16 +396,16 @@ def test_the_thin_check_reads_the_first_line_and_wants_a_change(case):
 
 def test_adapt_refuses_a_name_already_replaced_and_a_name_outside_the_factory_set(package, desktop):
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     adapted = skill_md(service).read_bytes()
     for form in AdaptedForm:
         with pytest.raises(AdaptationConflict, match=f"^{already_replaces(SLUG)}$"):
-            adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
+            adapt(service=service, folders=_folders(service), slug=SLUG, form=form, body=body_for(SLUG, form))
     assert skill_md(service).read_bytes() == adapted
 
     for slug in ("pdf", "my-notes"):
         with pytest.raises(SkillNotFoundError):
-            adapt(service=service, slug=slug, form=AdaptedForm.COPY, body="Mine.")
+            adapt(service=service, folders=_folders(service), slug=slug, form=AdaptedForm.COPY, body="Mine.")
     assert not (service.root / "my-notes").exists()
 
 
@@ -406,14 +414,14 @@ def test_adapt_refuses_a_folder_it_cant_read_as_the_packaged_copy(package, deskt
     service = seeded()
     skill_md(service).write_text("not a skill", encoding="utf-8")
     with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
-        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+        adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     assert skill_md(service).read_text(encoding="utf-8") == "not a skill"
 
     shutil.rmtree(service.root / SLUG)
     (service.root / SLUG).symlink_to(service.root / "debug")
     debug = skill_md(service, "debug").read_bytes()
     with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
-        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+        adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     assert skill_md(service, "debug").read_bytes() == debug
 
 
@@ -431,7 +439,7 @@ def test_adapt_into_a_folder_made_since_it_looked_is_refused(package, desktop, m
     texts = tree(service.root.parent / "skill-bases")
     monkeypatch.setattr(adaptation_mod.os.path, "lexists", lambda path: False)
     with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
-        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+        adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     assert skill_md(service).read_bytes() == before
     assert tree(service.root.parent / "skill-bases") == texts
 
@@ -446,10 +454,10 @@ def test_adapt_over_a_folder_a_crashed_create_left_adapts_as_if_it_were_absent(p
     if leftover == "write-temp":
         (service.root / SLUG / ".SKILL.md.k2j3q9.tmp").write_text("---\nname: kick", encoding="utf-8")
 
-    adapted = adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapted = adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
 
     assert sorted(path.name for path in (service.root / SLUG).iterdir()) == ["SKILL.md"]
-    assert adaptation_of(service, adapted).state == AdaptationState.UP_TO_DATE
+    assert adaptation_of(service, adapted, folders=_folders(service)).state == AdaptationState.UP_TO_DATE
 
 
 def test_adapt_keeps_a_folder_that_holds_a_persons_files_but_no_skill(package, desktop):
@@ -460,7 +468,7 @@ def test_adapt_keeps_a_folder_that_holds_a_persons_files_but_no_skill(package, d
     (service.root / SLUG).mkdir()
     (service.root / SLUG / "notes.md").write_text("Mine.\n", encoding="utf-8")
     with pytest.raises(AdaptationConflict, match=already_replaces(SLUG)):
-        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+        adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     assert sorted(path.name for path in (service.root / SLUG).iterdir()) == ["notes.md"]
 
 
@@ -469,9 +477,9 @@ def test_every_change_refuses_a_name_the_managed_folder_holds(package, desktop, 
     shutil.copytree(package / SLUG, managed_dir.skills_dir / SLUG)
     before = skill_md(service).read_bytes()
     for change in (
-        lambda: adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine."),
-        lambda: keep_mine(service=service, slug=SLUG),
-        lambda: reset(service=service, slug=SLUG),
+        lambda: adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine."),
+        lambda: keep_mine(service=service, folders=_folders(service), slug=SLUG),
+        lambda: reset(service=service, folders=_folders(service), slug=SLUG),
     ):
         with pytest.raises(SkillImmutableError, match=SHARED_SKILL_REFUSAL):
             change()
@@ -484,14 +492,14 @@ def test_every_change_refuses_a_name_the_managed_folder_holds(package, desktop, 
 @pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
 def test_keep_mine_moves_the_source_and_leaves_the_body_byte_for_byte(package, desktop, form):
     service = seeded()
-    adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=form, body=body_for(SLUG, form))
     ship_a_change(package, SLUG)
     _, body = frontmatter_and_body(skill_md(service))
-    assert adaptation_of(service, service.get_skill(SLUG)).state != AdaptationState.UP_TO_DATE
+    assert adaptation_of(service, service.get_skill(SLUG), folders=_folders(service)).state != AdaptationState.UP_TO_DATE
 
-    kept = keep_mine(service=service, slug=SLUG)
+    kept = keep_mine(service=service, folders=_folders(service), slug=SLUG)
 
-    adaptation = adaptation_of(service, kept)
+    adaptation = adaptation_of(service, kept, folders=_folders(service))
     assert (adaptation.form, adaptation.adapted_from, adaptation.state) == (
         form, source_of(package), AdaptationState.UP_TO_DATE,
     )
@@ -505,40 +513,40 @@ def test_keep_mine_records_a_copy_edited_before_adapt(package, desktop):
     service = seeded()
     service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
     _, body = frontmatter_and_body(skill_md(service))
-    legacy = adaptation_of(service, service.get_skill(SLUG))
+    legacy = adaptation_of(service, service.get_skill(SLUG), folders=_folders(service))
     assert (legacy.adapted_from, legacy.state) == (None, AdaptationState.UPDATE_AVAILABLE)
 
-    kept = keep_mine(service=service, slug=SLUG)
+    kept = keep_mine(service=service, folders=_folders(service), slug=SLUG)
 
     assert (kept.metadata[ADAPTED_FROM], kept.metadata[ADAPTED_FORM]) == (source_of(package), "copy")
-    assert adaptation_of(service, kept).state == AdaptationState.UP_TO_DATE
+    assert adaptation_of(service, kept, folders=_folders(service)).state == AdaptationState.UP_TO_DATE
     assert frontmatter_and_body(skill_md(service))[1] == body
 
 
 def test_keep_mine_and_the_update_view_refuse_a_skill_that_replaces_no_built_in(package, desktop):
     service = seeded()
     before = skill_md(service).read_bytes()
-    for change in (lambda: keep_mine(service=service, slug=SLUG), lambda: builtin_update(service=service, slug=SLUG)):
+    for change in (lambda: keep_mine(service=service, folders=_folders(service), slug=SLUG), lambda: builtin_update(service=service, folders=_folders(service), slug=SLUG)):
         with pytest.raises(AdaptationConflict, match=f"^{NOT_ADAPTED}$"):
             change()
     assert skill_md(service).read_bytes() == before
     # A folder with no skill the store can read, and one that is another name's through a link.
     shutil.rmtree(service.root / SLUG)
     with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
-        keep_mine(service=service, slug=SLUG)
-    adapt(service=service, slug="debug", form=AdaptedForm.COPY, body="Mine.")
+        keep_mine(service=service, folders=_folders(service), slug=SLUG)
+    adapt(service=service, folders=_folders(service), slug="debug", form=AdaptedForm.COPY, body="Mine.")
     (service.root / SLUG).symlink_to(service.root / "debug")
     with pytest.raises(AdaptationConflict, match=NOT_ADAPTED):
-        keep_mine(service=service, slug=SLUG)
+        keep_mine(service=service, folders=_folders(service), slug=SLUG)
     with pytest.raises(SkillNotFoundError):
-        keep_mine(service=service, slug="pdf")
+        keep_mine(service=service, folders=_folders(service), slug="pdf")
 
 
 def test_a_keep_mine_whose_write_fails_keeps_the_text_the_update_view_diffs(package, desktop, monkeypatch):
     """The new starting text is written first and the older one dropped only after the
     skill is written, so a failed write leaves Review its diff."""
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     started = source_of(package).removeprefix("built-in@") + ".md"
     ship_a_change(package, SLUG)
     before = skill_md(service).read_bytes()
@@ -553,11 +561,11 @@ def test_a_keep_mine_whose_write_fails_keeps_the_text_the_update_view_diffs(pack
 
     monkeypatch.setattr(SkillService, "_write", fails_once)
     with pytest.raises(OSError):
-        keep_mine(service=service, slug=SLUG)
+        keep_mine(service=service, folders=_folders(service), slug=SLUG)
 
     assert failed and skill_md(service).read_bytes() == before
     assert [path.name for path in starting_texts(service).iterdir()] == [started]
-    assert "+A step the next release adds.\n" in builtin_update(service=service, slug=SLUG).diff
+    assert "+A step the next release adds.\n" in builtin_update(service=service, folders=_folders(service), slug=SLUG).diff
 
 
 # ── the update view ──────────────────────────────────────────────────────────
@@ -568,12 +576,12 @@ def test_the_update_view_diffs_the_starting_text_against_the_built_in_shipped_no
 
     service = seeded()
     old = (package / SLUG / "SKILL.md").read_text(encoding="utf-8")
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
-    assert builtin_update(service=service, slug=SLUG).diff == ""
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert builtin_update(service=service, folders=_folders(service), slug=SLUG).diff == ""
     ship_a_change(package, SLUG)
     new = (package / SLUG / "SKILL.md").read_text(encoding="utf-8")
 
-    update = builtin_update(service=service, slug=SLUG)
+    update = builtin_update(service=service, folders=_folders(service), slug=SLUG)
 
     assert update.current == new
     assert update.diff == "".join(
@@ -585,7 +593,7 @@ def test_the_update_view_diffs_the_starting_text_against_the_built_in_shipped_no
     assert "+A step the next release adds.\n" in update.diff
 
     shutil.rmtree(starting_texts(service))
-    assert builtin_update(service=service, slug=SLUG).model_dump() == {"diff": None, "current": new}
+    assert builtin_update(service=service, folders=_folders(service), slug=SLUG).model_dump() == {"diff": None, "current": new}
 
 
 def test_the_update_view_ends_the_last_line_of_a_text_with_no_final_newline(package, desktop):
@@ -595,11 +603,11 @@ def test_the_update_view_ends_the_last_line_of_a_text_with_no_final_newline(pack
     skills_mod._packaged_factory_skill.cache_clear()
     last = path.read_text(encoding="utf-8").rsplit("\n", 1)[1]
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
-    assert builtin_update(service=service, slug=SLUG).diff == ""
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    assert builtin_update(service=service, folders=_folders(service), slug=SLUG).diff == ""
     ship_a_change(package, SLUG)
 
-    diff = builtin_update(service=service, slug=SLUG).diff
+    diff = builtin_update(service=service, folders=_folders(service), slug=SLUG).diff
 
     assert f" {last}\n+A step the next release adds.\n" in diff
     assert all(line[:1] in (" ", "+", "-", "@") for line in diff.splitlines(keepends=True)), diff
@@ -608,28 +616,28 @@ def test_the_update_view_ends_the_last_line_of_a_text_with_no_final_newline(pack
 def test_the_update_view_has_no_diff_without_a_recorded_source(package, desktop):
     service = seeded()
     service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
-    update = builtin_update(service=service, slug=SLUG)
+    update = builtin_update(service=service, folders=_folders(service), slug=SLUG)
     assert update.diff is None and update.current == (package / SLUG / "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_the_update_view_reads_no_file_a_recorded_source_points_outside_its_folder(package, desktop):
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     (starting_texts(service).parent / "outside.md").write_text("planted\n", encoding="utf-8")
     adapted = service.get_skill(SLUG)
     adapted.metadata[ADAPTED_FROM] = "built-in@../outside"
     service._write(adapted)
-    assert builtin_update(service=service, slug=SLUG).diff is None
+    assert builtin_update(service=service, folders=_folders(service), slug=SLUG).diff is None
 
 
 def test_the_update_view_raises_a_starting_text_it_cant_read(package, desktop):
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     kept = next(starting_texts(service).iterdir())
     kept.unlink()
     kept.mkdir()  # an entry that exists and can't be read as a file
     with pytest.raises(IsADirectoryError):
-        builtin_update(service=service, slug=SLUG)
+        builtin_update(service=service, folders=_folders(service), slug=SLUG)
 
 
 # ── Reset ────────────────────────────────────────────────────────────────────
@@ -637,7 +645,7 @@ def test_the_update_view_raises_a_starting_text_it_cant_read(package, desktop):
 
 def test_reset_puts_the_package_back_exactly(package, desktop):
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body_for(SLUG, AdaptedForm.THIN))
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.THIN, body=body_for(SLUG, AdaptedForm.THIN))
     folder = service.root / SLUG
     (folder / "stats.json").write_text('{"total_recalls": 3}')
     (folder / "notes.md").write_text("mine")
@@ -645,24 +653,24 @@ def test_reset_puts_the_package_back_exactly(package, desktop):
     (folder / "scripts" / "run.sh").write_text("echo")
     assert starting_texts(service).exists()
 
-    restored = reset(service=service, slug=SLUG)
+    restored = reset(service=service, folders=_folders(service), slug=SLUG)
 
     assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
     assert sorted(path.name for path in folder.iterdir()) == ["SKILL.md", "stats.json"]
     assert (folder / "stats.json").read_text() == '{"total_recalls": 3}'
     assert service.is_packaged_skill(restored, strict=True)
-    assert adaptation_of(service, restored) is None
+    assert adaptation_of(service, restored, folders=_folders(service)) is None
     assert not starting_texts(service).exists()
 
 
 def test_reset_replaces_a_skill_written_under_the_name_before_it_was_a_built_in(package, desktop):
     service = seeded()
     skill_md(service).write_text("---\nname: kickoff-ticket\ndescription: Mine.\n---\nMine.\n", encoding="utf-8")
-    assert adaptation_of(service, service.get_skill(SLUG)) is None
-    assert service.is_packaged_skill(reset(service=service, slug=SLUG), strict=True)
+    assert adaptation_of(service, service.get_skill(SLUG), folders=_folders(service)) is None
+    assert service.is_packaged_skill(reset(service=service, folders=_folders(service), slug=SLUG), strict=True)
     # A folder whose SKILL.md the store can't parse is replaced too.
     skill_md(service).write_text("not a skill", encoding="utf-8")
-    reset(service=service, slug=SLUG)
+    reset(service=service, folders=_folders(service), slug=SLUG)
     assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
 
 
@@ -680,7 +688,7 @@ def test_reset_takes_the_name_out_of_every_project_it_was_linked_into(package, d
     link = project / "skills" / SLUG
     assert link.is_symlink()
 
-    reset(service=service, slug=SLUG)
+    reset(service=service, folders=_folders(service), slug=SLUG)
 
     assert not os.path.lexists(link)
 
@@ -689,21 +697,21 @@ def test_reset_refuses_the_packaged_copy_an_absent_folder_and_a_name_outside_the
     service = seeded()
     before = skill_md(service).read_bytes()
     with pytest.raises(AdaptationConflict, match=f"^{NOT_ADAPTED}$"):
-        reset(service=service, slug=SLUG)
+        reset(service=service, folders=_folders(service), slug=SLUG)
     assert skill_md(service).read_bytes() == before
     shutil.rmtree(service.root / SLUG)
     with pytest.raises(AdaptationConflict, match=f"^{NOT_ADAPTED}$"):
-        reset(service=service, slug=SLUG)
+        reset(service=service, folders=_folders(service), slug=SLUG)
     assert not (service.root / SLUG).exists()
     with pytest.raises(SkillNotFoundError):
-        reset(service=service, slug="pdf")
+        reset(service=service, folders=_folders(service), slug="pdf")
 
 
 def test_reset_with_no_starting_text_kept_still_puts_the_package_back(package, desktop):
     service = seeded()
     service.update_skill(SLUG, instructions="\nMy edits from before Adapt.\n")
     assert not (service.root.parent / "skill-bases").exists()
-    reset(service=service, slug=SLUG)
+    reset(service=service, folders=_folders(service), slug=SLUG)
     assert skill_md(service).read_bytes() == (package / SLUG / "SKILL.md").read_bytes()
 
 
@@ -713,7 +721,7 @@ def test_a_reset_whose_restore_fails_keeps_the_starting_text(package, desktop, m
     import cowork.services.skill_adaptation as adaptation_mod
 
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     texts = tree(starting_texts(service))
     adapted = skill_md(service).read_bytes()
 
@@ -722,11 +730,11 @@ def test_a_reset_whose_restore_fails_keeps_the_starting_text(package, desktop, m
 
     monkeypatch.setattr(adaptation_mod, "_restore_package", unwritable)
     with pytest.raises(OSError):
-        reset(service=service, slug=SLUG)
+        reset(service=service, folders=_folders(service), slug=SLUG)
 
     assert texts and tree(starting_texts(service)) == texts
     assert skill_md(service).read_bytes() == adapted
-    assert builtin_update(service=service, slug=SLUG).diff == ""
+    assert builtin_update(service=service, folders=_folders(service), slug=SLUG).diff == ""
 
 
 # ── seeding ──────────────────────────────────────────────────────────────────
@@ -736,7 +744,7 @@ def test_a_reset_whose_restore_fails_keeps_the_starting_text(package, desktop, m
 def test_seeding_a_new_version_leaves_an_adapted_skill_as_it_is(package, desktop, monkeypatch, form):
     """The same seeding run updates a packaged copy of the release before, so it did run."""
     service = seeded()
-    adapt(service=service, slug=SLUG, form=form, body=body_for(SLUG, form))
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=form, body=body_for(SLUG, form))
     adapted = skill_md(service).read_bytes()
     earlier = {slug: builtin_fingerprint(package / slug) for slug in (SLUG, "debug")}
     ship_a_change(package, SLUG)
@@ -782,8 +790,8 @@ def test_a_copy_a_failed_refresh_left_at_an_earlier_release_is_still_the_built_i
 
     stale = service.get_skill(SLUG)
     assert not service.is_packaged_skill(stale)
-    assert is_builtin_as_shipped(service, stale)
-    assert adaptation_of(service, stale) is None
+    assert is_builtin_as_shipped(service, stale, folders=_folders(service))
+    assert adaptation_of(service, stale, folders=_folders(service)) is None
     listed = _listed(api)[SLUG]
     assert listed["canAdapt"] is True and "adaptation" not in listed
     refused = api.put(f"{SKILLS}/{SLUG}", json={"declarative": "My own steps."}, headers=WINDOW)
@@ -926,7 +934,7 @@ def test_the_listing_reads_each_factory_skill_against_the_package_once(api, pack
     import cowork.services.skill_adaptation as adaptation_mod
 
     service = seeded()
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
     service.update_skill("debug", enabled=False)
     hashed: Counter[str] = Counter()
     compared: Counter[str] = Counter()
@@ -937,9 +945,9 @@ def test_the_listing_reads_each_factory_skill_against_the_package_once(api, pack
         hashed[folder.name] += 1
         return real_fingerprint(folder)
 
-    def as_shipped(service, skill):
+    def as_shipped(service, skill, *, folders):
         compared[skill.name] += 1
-        return real_as_shipped(service, skill)
+        return real_as_shipped(service, skill, folders=folders)
 
     monkeypatch.setattr(adaptation_mod, "builtin_fingerprint", fingerprint)
     monkeypatch.setattr(adaptation_mod, "is_builtin_as_shipped", as_shipped)
@@ -1033,11 +1041,11 @@ def test_an_edit_of_a_built_in_turned_off_is_refused_too(api, package):
 
 
 def _thin_version(service: SkillService) -> None:
-    adapt(service=service, slug=SLUG, form=AdaptedForm.THIN, body=body_for(SLUG, AdaptedForm.THIN))
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.THIN, body=body_for(SLUG, AdaptedForm.THIN))
 
 
 def _adapted_copy(service: SkillService) -> None:
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body=body_for(SLUG, AdaptedForm.COPY))
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body=body_for(SLUG, AdaptedForm.COPY))
 
 
 def _edited_before_adapt(service: SkillService) -> None:
@@ -1123,7 +1131,7 @@ def test_reset_of_a_version_adapted_while_off_turns_the_built_in_on_again(api, p
 
 
 def _adapted_first(service: SkillService) -> None:
-    adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
+    adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="Mine.")
 
 
 WINDOW_PROOF_CASES = {
@@ -1242,11 +1250,11 @@ def test_where_skills_are_left_shared_a_person_cant_adapt_the_operators_copy(
                 )
             assert (edit.value.status_code, edit.value.detail) == answer
         assert skill_md(service).read_bytes() == packaged
-        refused(lambda service, slug: adapt(service=service, slug=slug, form=AdaptedForm.COPY, body="Mine."))
+        refused(lambda service, folders, slug: adapt(service=service, folders=folders, slug=slug, form=AdaptedForm.COPY, body="Mine."))
         assert skill_md(service).read_bytes() == packaged
         assert not os.path.exists(service.root.parent / "skill-bases")
         # The operator view adapts it; the person still changes nothing.
-        adapt(service=service, slug=SLUG, form=AdaptedForm.COPY, body="The operator's.")
+        adapt(service=service, folders=_folders(service), slug=SLUG, form=AdaptedForm.COPY, body="The operator's.")
         adapted = skill_md(service).read_bytes()
         refused(keep_mine)
         refused(reset)

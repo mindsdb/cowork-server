@@ -10,10 +10,11 @@ factory path.
 """
 
 import asyncio
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import require_single_user
@@ -27,17 +28,35 @@ from cowork.factory.checkout import read_checkout_revision
 from cowork.factory.contract import (
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
     FACTORY_SIGNED_IN_HEADER,
+    SESSION_EVENTS_DEFAULT_LIMIT,
+    SESSION_EVENTS_MAX_LIMIT,
+    SESSION_EVENTS_PATH,
+    SESSION_PICKS_EFFORT_REQUIRED,
+    SESSION_PICKS_LOCKED,
+    SESSION_PICKS_PATH,
     ExtraFolders,
     ExtraFoldersWrite,
+    SessionIdText,
 )
-from cowork.factory.environment import factory_owner_user_id, require_factory_owner
-from cowork.factory.event_stream import event_frames, parse_after, parse_event_id, stream_position
+from cowork.factory.environment import factory_desktop_owner, factory_owner_user_id, require_factory_owner
+from cowork.factory.event_stream import (
+    SessionEventsPage,
+    UnknownSession,
+    event_frames,
+    parse_after,
+    parse_event_id,
+    read_session_events,
+    stream_position,
+)
 from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
+from cowork.factory.inbox_routes import router as inbox_router
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
 from cowork.factory.launch_routes import factory_route, router as launch_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.mail_history import MailHistory, read_history
+from cowork.factory.measurement_contracts import SQLITE_MAX
+from cowork.factory.new_work_coordinator import router as new_work_coordinator_router
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
 from cowork.factory.note_continuation import router as note_continuation_router
 from cowork.factory.otlp import router as otlp_router
@@ -58,12 +77,15 @@ from cowork.factory.lifecycle_routes import router as lifecycle_router
 from cowork.factory.prompt_origins import router as prompt_router
 from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
-from cowork.factory.schemas import FactoryState, FactoryVersion, StreamRefusal
+from cowork.factory.repository_memory_routes import router as repository_memory_router
+from cowork.factory.schemas import FactoryState, FactoryVersion, SessionPicks, SessionPicksWrite, StreamRefusal
 from cowork.factory.session_end_routes import router as session_end_router
+from cowork.factory.session_picks import EffortRequired, PicksLocked, save_session_picks
 from cowork.factory.session_resume_routes import router as session_resume_router
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.standards_routes import router as standards_router
 from cowork.factory.start_routes import router as start_router, start_owner
+from cowork.factory.todo_routes import router as todo_router
 from cowork.factory.token_routes import router as token_router
 from cowork.factory.tray_routes import router as tray_router
 from cowork.factory.work_item_contracts import WorkItem, WorkItemPatch
@@ -80,6 +102,8 @@ router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
 router.include_router(ask_router)
 router.include_router(start_router)
 router.include_router(lifecycle_router)
+router.include_router(todo_router)
+router.include_router(inbox_router)
 router.include_router(kind_of_work_router)
 router.include_router(standards_router)
 router.include_router(library_router)
@@ -96,11 +120,13 @@ router.include_router(worktree_folder_router)
 router.include_router(worktree_router)
 router.include_router(launch_router)
 router.include_router(branch_router)
+router.include_router(new_work_coordinator_router)
 router.include_router(session_end_router)
 router.include_router(session_resume_router)
 router.include_router(agent_view_router)
 router.include_router(records_delete_router)
 router.include_router(worktree_file_router)
+router.include_router(repository_memory_router)
 
 def _db_uri() -> str:
     return get_app_settings().database.uri
@@ -267,3 +293,84 @@ async def stream_factory_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get(
+    factory_route(SESSION_EVENTS_PATH), dependencies=[Depends(require_single_user)],
+    responses={
+        200: {"model": SessionEventsPage},
+        401: {"description": "signed_in_account_required: the Factory desktop's window is signed out"},
+        403: {"description": "not available on shared deployments yet"},
+        404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
+    },
+)
+async def get_session_events(
+    *,
+    session_id: SessionIdText,
+    # SQLite can't bind a larger integer, and no seq passes it.
+    after: int = Query(default=0, ge=0, le=SQLITE_MAX),
+    limit: int = Query(default=SESSION_EVENTS_DEFAULT_LIMIT, ge=1, le=SESSION_EVENTS_MAX_LIMIT),
+) -> Response:
+    """One page of an agent's stored chat events (``SessionEventsPage``), for
+    its Chat to load before it follows the stream. It writes nothing, so it
+    needs no window proof.
+
+    In the Factory desktop it serves only the signed-in account's own agent,
+    and only that account's events of it. Outside the desktop, with no owner
+    in the launch environment, it serves every event of the session, as the
+    stream sends every event in full there. The page's JSON is built on a
+    worker thread, so a page of large tool steps never holds the event loop
+    that serves the stream.
+    """
+    owner = factory_desktop_owner()
+    if owner == "":
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+
+    def page_json() -> str:
+        return read_session_events(
+            db_uri=_db_uri(), session_id=session_id, owner=owner, after=after, limit=limit,
+        ).model_dump_json()
+
+    try:
+        body = await asyncio.to_thread(page_json)
+    except UnknownSession:
+        raise HTTPException(status_code=404, detail="session_not_found") from None
+    return Response(body, media_type="application/json")
+
+
+@router.put(
+    factory_route(SESSION_PICKS_PATH), response_model=SessionPicks, dependencies=[Depends(require(WindowProof))],
+    responses={
+        401: {"description": "signed_in_account_required: no signed-in account owns the window"},
+        403: {"description": f"{WindowProof.REFUSAL}: the caller didn't prove it is the window"},
+        404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
+        409: {"description": f"{SESSION_PICKS_LOCKED}: the window can't change this agent's picks"},
+        422: {"description": (
+            f"{SESSION_PICKS_EFFORT_REQUIRED}: Ultracode has no effort to ride on; a body the model refuses gets the "
+            "standard validation error"
+        )},
+    },
+)
+async def put_session_picks(
+    *, session_id: SessionIdText, write: SessionPicksWrite, owner: Annotated[str, Depends(start_owner)],
+) -> SessionPicks:
+    """Save a hosted Claude Code agent's model and effort picks from its
+    composer, for its next resume to pass as ``--model`` and ``--effort``
+    (``cowork.factory.session_picks``). Answers the agent's picks after the
+    save. A Codex tab, a Codex engine agent, an Anton agent, a Done agent, an
+    agent whose newest launch's process hasn't registered and a coordinator
+    whose newest launch is open get 409 ``SESSION_PICKS_LOCKED``. Ultracode
+    with no level for the resume to pass it beside gets 422
+    ``SESSION_PICKS_EFFORT_REQUIRED``, and an effort Claude Code doesn't take
+    gets the standard 422.
+    """
+    try:
+        return await asyncio.to_thread(
+            save_session_picks, db_uri=_db_uri(), owner=owner, session_id=session_id, write=write,
+        )
+    except UnknownSession:
+        raise HTTPException(status_code=404, detail="session_not_found") from None
+    except PicksLocked:
+        raise HTTPException(status_code=409, detail=SESSION_PICKS_LOCKED) from None
+    except EffortRequired:
+        raise HTTPException(status_code=422, detail=SESSION_PICKS_EFFORT_REQUIRED) from None

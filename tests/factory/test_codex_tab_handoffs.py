@@ -15,6 +15,7 @@ from cowork.factory.codex_hook_adapter import store_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.contract import GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, SESSION_END_PATH
 from cowork.factory.event_stream import events_after
+from cowork.factory.first_start import _first_start_line
 from cowork.factory.go_records import CODEX_START_LINE_SHELL, CodexStartLineShell, codex_shell_line, record_go
 from cowork.factory.handoffs import (
     CONVERSATION_CHANGED, PLAN_STEPS, HandoffError, StepDoneInput, _proposal, read_gate_decisions, start_line_for_harness,
@@ -24,6 +25,7 @@ from cowork.factory.hooks import ReceivedHook
 from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH, StartPrefill
 from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.starter_skills import REVIEW_FACTS_TIMING
 from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -37,6 +39,7 @@ from tests.factory.test_hosted_tab_relaunch import relaunch, seq_headers
 from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, open_next_agent
 from tests.factory.test_start_box import PICK, START
 from tests.factory.test_worktrees import make_repository
+
 
 api = test_start_box.api
 body = test_start_box.body
@@ -84,6 +87,17 @@ async def codex_exits(client, session_id: str, seq: int, *, exit_code: int | Non
     posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
                                json={"quitting": False, "exit_code": exit_code, "pid": PID})
     assert posted.status_code == 204, posted.text
+
+
+async def build_hands_off_after_sign_off(client, home, *, item_id: str, project_id: str, build: str, seq: int) -> None:
+    """The person's Sign off on a Codex tab Build, then Build's own hand-off, which opens Review's card. Build opens
+    its draft PRs with pr_create_draft between the two, so the Sign off offers no next agent."""
+    await _gate(client, item_id, "sign_off")
+    assert (await _answer(client, _only_card(home), "sign_off")).status_code == 200
+    assert read_factory_state(db_uri=home.db_uri).open_asks == []
+    scope = SessionScope(db_uri=home.db_uri, user_id=OWNER, project_id=project_id, work_item_id=item_id,
+                         harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+    step_done(session_id=build, scope=scope, args=StepDoneInput(summary="Done", next="review"))
 
 
 def item_of(home, item_id: str):
@@ -167,6 +181,27 @@ def test_a_hand_offs_proposal_carries_its_opening_words_on_each_harness_its_card
         "anton": claude_line, "claude_code": claude_line, "codex_engine": claude_line, "codex_tab": codex_line,
     }
     assert proposal.start_line == claude_line + "\nCheck the release notes first."
+
+
+def test_a_review_line_on_a_codex_tab_says_when_to_read_the_repositorys_facts(store):
+    """No Factory skill reaches a Codex tab, so its Review and PR review lines carry the skills' time to read the
+    facts: only after the provisional findings."""
+    item = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                            item=WorkItemCreate(title="Add the export", work_kind="feature"))
+    opening = StartPrefill.model_validate({"prefill_source": "harness_default", "prefill": {
+        "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None, "mode": "manual",
+    }})
+    heads = _proposal(item=item, next_agent="review", note=None, opening=opening, update_page_id=None).start_line_heads
+    assert heads["codex_tab"].endswith(f"Read it with work_item_get for {item.id}. {REVIEW_FACTS_TIMING}")
+    assert all(REVIEW_FACTS_TIMING not in heads[harness] for harness in ("claude_code", "codex_engine"))
+    build = _proposal(item=item, next_agent="build", note=None, opening=opening, update_page_id=None)
+    assert REVIEW_FACTS_TIMING not in build.start_line_heads["codex_tab"]
+    review = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                              item=WorkItemCreate(title="Review the patch", work_kind="pr_review"))
+    lines = {harness: _first_start_line(item=review, agent="pr_review", harness=harness, update_page_id=None)
+             for harness in ("claude_code", "codex_engine", "codex_tab")}
+    assert lines["codex_tab"].endswith(f"save your findings with library_write. {REVIEW_FACTS_TIMING}")
+    assert all(REVIEW_FACTS_TIMING not in lines[harness] for harness in ("claude_code", "codex_engine"))
 
 
 @pytest.mark.parametrize("picked", ["codex_tab", "claude_code"])
@@ -461,10 +496,10 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         folders = prepared.json()["worktrees"]
         await codex_registers(client, build, seq, cwd=folders[0]["path"], worktree=folders[0]["worktree_id"],
                               extra_dirs=[entry["path"] for entry in folders[1:]])
-        await _gate(client, item_id, "sign_off")
-        assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
-        await _gate(client, item_id)
+        await build_hands_off_after_sign_off(client, factory_home, item_id=item_id, project_id=body["project_id"],
+                                             build=build, seq=seq)
         review = _only_card(factory_home)
+        assert review.proposal.flow_agent == "review"
         opening = {"work_item_id": item_id, "flow_agent": "review", "ask_id": review.ask_id,
                    "opened_seq": review.opened_seq}
 
@@ -486,7 +521,8 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         _projection_fields(factory_home, build, watch_level="none")
         _set_state(factory_home, build, "starting")
         assert holder(await preview()) == (build, True, "holder_codex_terminal")
-        # Review was offered by the person's sign-off. Ending Build releases its branch and keeps that prompt.
+        # Build's hand-off after the person's Sign off offered Review. Ending Build releases its branch and keeps
+        # that prompt.
         assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
         await codex_exits(client, build, seq, exit_code=None)
         assert _only_card(factory_home).ask_id == review.ask_id
@@ -555,9 +591,8 @@ async def hosted_codex_writer(
     if role == "review":
         assert (await _branch_start(client, card, pick=CODEX)).status_code == 200
         build, build_seq, _ = await codex_writer_registers(client, card, conversation=CODEX_CONVERSATION)
-        await _gate(client, item_id, "sign_off")
-        assert (await _answer(client, _only_card(home), "sign_off")).status_code == 200
-        await _gate(client, item_id)
+        await build_hands_off_after_sign_off(client, home, item_id=item_id, project_id=body["project_id"],
+                                             build=build, seq=build_seq)
         assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
         await codex_exits(client, build, build_seq, exit_code=None)
         card = _only_card(home)

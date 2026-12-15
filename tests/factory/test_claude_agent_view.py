@@ -18,10 +18,11 @@ from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import ask_from_row
 from cowork.factory.claude_agent_view import SEEN_TTL, observe_agent_view, record_sidecar_restart
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
-from cowork.factory.claude_permission_asks import ClaudePermissions, inbox_answers
+from cowork.factory.claude_hook_decisions import SetMode
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, inbox_answers
 from cowork.factory.contract import (
     AGENT_VIEW_PATH, AGENT_VIEW_SESSIONS_MAX, AGENT_VIEW_WAITING_FOR_MAX_CHARS, AgentViewAnswer, AgentViewPoll,
-    AgentViewRow, AgentViewSession, HostedTabExit, HostedTabSpawned,
+    AgentViewRow, AgentViewSession, HostedTabExit, HostedTabSpawned, PermissionModeFlag,
 )
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hook_inputs import HOOK_INPUT
@@ -35,6 +36,7 @@ from cowork.factory.records import launch_pick
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_turns import LaunchTurns, Place
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
 from cowork.server import create_app
 
@@ -70,18 +72,25 @@ def home(factory_home, monkeypatch):
     return factory_home
 
 
-def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, harness_version: str | None = VERSION) -> int:
+def _work_item(flow_agent: FlowAgent) -> str | None:
+    """The coordinator joins no work item."""
+    return None if flow_agent == "coordinator" else "item"
+
+
+def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, harness_version: str | None = VERSION,
+           flow_agent: FlowAgent = "build", permission_pick: PermissionModeFlag | None = None) -> int:
+    """Launch and spawn the agent, with the ``--permission-mode`` its go passed, as desktop main registers it."""
     pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
     seq = append_event(db_uri=home.db_uri, event=events.SessionLaunching(
-        user_id="owner", project_id="project", session_id=session_id, work_item_id="item",
+        user_id="owner", project_id="project", session_id=session_id, work_item_id=_work_item(flow_agent),
         harness="claude_code", source="launcher", at=launched_at, data=events.SessionLaunchingData(
-            name="Agent list", mode="manual", flow_agent="build", launch_mode="own_login", harness_version=harness_version,
+            name="Agent list", mode="manual", flow_agent=flow_agent, launch_mode="own_login", harness_version=harness_version,
             launch=launch_pick(launched=pick), started_by="user",
         ),
     )).row.seq
     record_spawned(db_uri=home.db_uri, session_id=session_id, expected_seq=seq, spawned=HostedTabSpawned(
         harness_session_id=CONVERSATION, pid=PID, cwd="/test/project", worktree=None, extra_dirs=[],
-        resume_effort=None, permission_pick=None, cowork_tools="flags",
+        resume_effort=None, permission_pick=permission_pick, cowork_tools="flags",
     ))
     return seq
 
@@ -98,20 +107,24 @@ def poll(home, seq: int, seconds: float, status=None, waiting_for=None, *, sessi
 
 
 def hook(home, seq: int, seconds: float, kind: str, *, permissions: ClaudePermissions | None = None,
-         session_id: str = SESSION, **fields) -> None:
+         session_id: str = SESSION, flow_agent: FlowAgent = "build", **fields) -> HookWait | None:
+    """Store one hook. Returns the hold of a PermissionRequest the Inbox can answer."""
     capability = CapabilityRecord(purpose="hooks", session_id=session_id, scope=SessionScope(
-        db_uri=home.db_uri, user_id="owner", project_id="project", work_item_id="item", harness="claude_code",
-        flow_agent="build", launch_mode="own_login", launch_seq=seq,
+        db_uri=home.db_uri, user_id="owner", project_id="project", work_item_id=_work_item(flow_agent),
+        harness="claude_code", flow_agent=flow_agent, launch_mode="own_login", launch_seq=seq,
     ))
-    store_hook_with_permissions(ReceivedHook(capability=capability, received_at=at(seconds), payload=HOOK_INPUT.validate_python(
-        {"session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/test/project", **fields},
-    )), permissions=permissions)
+    _, wait = store_hook_with_permissions(ReceivedHook(
+        capability=capability, received_at=at(seconds), payload=HOOK_INPUT.validate_python(
+            {"session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/test/project", **fields},
+        ),
+    ), permissions=permissions)
+    return wait
 
 
 def bash(seconds: float, home, seq: int, permissions: ClaudePermissions, *, prompt: str = "p1",
-         command: str = "make test", tool: str = "Bash") -> None:
+         command: str = "make test", tool: str = "Bash", **fields) -> None:
     hook(home, seq, seconds, "PermissionRequest", permissions=permissions, prompt_id=prompt, tool_name=tool,
-         tool_input={"command": command} if tool == "Bash" else {"plan": "Ship it"})
+         tool_input={"command": command} if tool == "Bash" else {"plan": "Ship it"}, **fields)
 
 
 def stored(home, *, session_id: str = SESSION, after: int = 0) -> list[tuple[str, str, dict]]:
@@ -378,7 +391,7 @@ def test_a_restart_marks_the_unwatched_gap_of_each_running_tab_once(home):
 
 
 @pytest.mark.parametrize(("tool", "kind", "answerable_in"), [
-    ("Bash", "permission", ["inbox", "tab"]), ("ExitPlanMode", "plan_review", ["tab"]),
+    ("Bash", "permission", ["inbox", "tab"]), ("ExitPlanMode", "plan_review", ["inbox", "tab"]),
 ])
 def test_a_row_that_moves_on_closes_the_ask_a_waiting_row_showed(home, tool, kind, answerable_in):
     seq = launch(home)
@@ -457,6 +470,74 @@ def test_an_ask_from_before_this_sidecar_started_closes_on_a_row_that_moved_on(h
     record_sidecar_restart(db_uri=home.db_uri, now=at(5))
     poll(home, seq, 6, "busy")
     assert asks(home)[0].state == "answered_in_tab"
+
+
+def test_a_plan_held_across_a_sidecar_restart_closes_in_the_tab_when_the_list_moves_on(home):
+    """The new sidecar process holds no hook, so the plan stays for the Terminal alone, and the agent list closes
+    it once Claude Code's prompt is answered there."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Plan it", prompt_id="p1", permission_mode="plan")
+    wait = hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="ExitPlanMode",
+                tool_input={"plan": "# Plan\n\n1. Split the parser."}, permission_mode="plan")
+    plan, = asks(home)
+    assert (plan.kind, plan.answerable_in) == ("plan_review", ["inbox", "tab"])
+    broker = get_ask_broker(db_uri=home.db_uri)
+    record_sidecar_restart(db_uri=home.db_uri, now=at(5))
+    broker.recover()
+    # The previous process's hook gets no decision, and Claude Code's own prompt stays on screen.
+    assert wait is not None and wait.response.result(timeout=1) is None
+    restored, = asks(home)
+    assert (restored.state, restored.answerable_in) == ("open", ["tab"])
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id=plan.ask_id, body={"decision": "plan_accepted"})
+    assert refused.value.status_code == 409
+    poll(home, seq, 6, "waiting", "permission prompt")
+    poll(home, seq, 8, "waiting", "permission prompt")
+    assert asks(home)[0].state == "open"
+    # Approve in the Terminal: the next row moves on.
+    poll(home, seq, 11, "busy")
+    closed, = asks(home)
+    assert (closed.ask_id, closed.state, closed.answered_in, closed.answered_at, closed.decision) == (
+        plan.ask_id, "answered_in_tab", "tab", at(11), None,
+    )
+    answered, = [(source, data) for kind, source, data in stored(home) if kind == "ask.answered"]
+    assert answered[0] == "agent_view" and answered[1]["ask_id"] == plan.ask_id
+
+
+@pytest.mark.parametrize(("permission_pick", "mode"), [("default", "default"), (None, "acceptEdits")])
+def test_the_flag_an_ask_first_go_passed_sets_default_after_the_plan(home, permission_pick, mode):
+    """Ask in the Inbox starts the writer with ``--permission-mode default``, which desktop main registers as the
+    tab's ``permission_pick``. That flag, not the mode the first hook reports, gives Approve plan ``default``. With
+    no flag, the reported mode decides."""
+    seq = launch(home, permission_pick=permission_pick)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Plan it", prompt_id="p1", permission_mode="acceptEdits")
+    wait = hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="ExitPlanMode",
+                tool_input={"plan": "# Plan\n\n1. Split the parser."}, permission_mode="plan")
+    assert wait is not None
+    plan, = asks(home)
+    get_ask_broker(db_uri=home.db_uri).answer(ask_id=plan.ask_id, body={"decision": "plan_accepted"})
+    decided = wait.response.result(timeout=1)
+    assert decided is not None
+    assert decided.hook_specific_output.decision.updated_permissions == [SetMode(mode=mode)]
+
+
+def test_a_dialogs_reminder_takes_over_the_lists_card_for_the_dialog_it_reminds_of(home):
+    """Claude Code sends its permission_prompt notification about 6 s after the dialog opens, so the list's card for
+    that dialog can come first, and the reminder still reports the same wait."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 8, "waiting", "permission prompt")
+    card, = asks(home)
+    hook(home, seq, 9, "Notification", permissions=ClaudePermissions(home.db_uri), notification_type="permission_prompt",
+         message="Claude needs your permission", prompt_id="p1", started_at=at(9).isoformat())
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.state) == (card.ask_id, "hook", "open")
 
 
 @pytest.mark.parametrize(("version", "answers"), [
@@ -555,7 +636,8 @@ def test_a_hooked_session_waits_a_poll_for_its_hook_and_a_later_hook_report_take
     # The same label as the Notification's generic card, not Claude Code's English wording.
     assert (ask.source, ask.kind, ask.summary, ask.answerable_in) == ("agent_view", "permission", "Permission", ["tab"])
     assert projection(home).state == "needs_you"
-    bash(11, home, seq, permissions)
+    # The hook's shim started as the dialog opened at 4, and the relay delivered it after the list's card.
+    bash(11, home, seq, permissions, started_at=at(4).isoformat())
     # One wait, one card: the hook's report keeps the list's ask id, with no second opening or withdrawal.
     adopted, = asks(home)
     assert (adopted.ask_id, adopted.source, adopted.state, adopted.summary, adopted.answerable_in) == (
@@ -571,6 +653,61 @@ def test_a_hooked_session_waits_a_poll_for_its_hook_and_a_later_hook_report_take
     answered, = [data for kind, _, data in stored(home) if kind == "ask.answered"]
     assert (answered["ask_id"], answered["display_kind"], answered["display_summary"]) == (ask.ask_id, "permission", "Bash")
     assert projection(home).state == "working"
+
+
+@pytest.mark.parametrize(("tool", "tool_input", "kind", "body"), [
+    ("AskUserQuestion", {"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]}, "question",
+     {"answers": [{"index": 0, "values": ["streaming"]}]}),
+    ("ExitPlanMode", {"plan": "# Plan\n\n1. Split the parser."}, "plan_review", {"decision": "plan_accepted"}),
+])
+def test_a_dialogs_hook_takes_over_the_lists_card_with_its_questions_or_plan_and_its_hold(home, tool, tool_input,
+                                                                                          kind, body):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    card, = asks(home)
+    assert (card.source, card.answerable_in, card.questions, card.plan) == ("agent_view", ["tab"], [], None)
+    hook(home, seq, 11, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name=tool,
+         tool_input=tool_input, started_at=at(4).isoformat())
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.kind, adopted.answerable_in) == (
+        card.ask_id, "hook", kind, ["inbox", "tab"],
+    )
+    if kind == "question":
+        assert [(question["text"], question["is_other"]) for question in adopted.questions] == [("Which parser?", True)]
+    else:
+        assert adopted.plan == tool_input["plan"]
+    broker = get_ask_broker(db_uri=home.db_uri)
+    assert broker.holding(ask_id=card.ask_id)
+    assert broker.answer(ask_id=card.ask_id, body=body).sent_at is not None
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened", "ask.sent"]
+
+
+def test_a_question_only_the_tab_answers_takes_over_the_lists_card_with_its_questions_and_no_hold(home):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    card, = asks(home)
+    # A multi-select answer joins its labels with ", ", so a label holding it keeps the question in the tab.
+    tool_input = {"questions": [{"question": "Which checks run?", "multiSelect": True,
+                                 "options": [{"label": "Lint, format"}, {"label": "Tests"}]}]}
+    assert hook(home, seq, 11, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="AskUserQuestion",
+                tool_input=tool_input, started_at=at(4).isoformat()) is None
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.kind, adopted.summary, adopted.answerable_in) == (
+        card.ask_id, "hook", "question", "AskUserQuestion", ["tab"],
+    )
+    assert [(question["text"], [option["label"] for option in question["options"]]) for question in adopted.questions] == [
+        ("Which checks run?", ["Lint, format", "Tests"]),
+    ]
+    assert not get_ask_broker(db_uri=home.db_uri).holding(ask_id=card.ask_id)
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened"]
 
 
 def test_an_allow_that_leaves_the_prompt_showing_sends_the_tool_back_to_the_terminal(home, monkeypatch):

@@ -8,14 +8,51 @@ import threading
 import zlib
 from collections import OrderedDict
 from collections.abc import AsyncIterator
+from typing import NamedTuple
 from uuid import uuid4
 
 import httpx
 from fastapi import Request
+from pydantic import BaseModel, Field, ValidationError
 from starlette.responses import JSONResponse, Response
 
 from cowork.coding.inference_proxy import _inference_client, _UpstreamStreamingResponse
+from cowork.common.claude_identifiers import model_identifier
 from cowork.common.settings.app_settings import caller_inference_origin
+
+# Anthropic's Messages request limit applies to the forwarded body and to its decoded model projection.
+MAX_MESSAGES_BODY_BYTES = 32 * 1024 * 1024
+
+
+class _MessagesRequest(BaseModel):
+    """The sole request field retained for metering. All other members are ignored."""
+
+    model: str = Field(strict=True)
+
+
+class ProxyModels(NamedTuple):
+    served: str
+    requested: str | None
+
+
+def request_model(body: bytes, encoding: str = "identity") -> str | None:
+    """Read only the wire alias. A malformed, unsupported or oversized encoding leaves it unknown."""
+    if len(body) > MAX_MESSAGES_BODY_BYTES:
+        return None
+    encoding = encoding.strip().lower()
+    try:
+        if encoding in {"gzip", "deflate"}:
+            window = zlib.MAX_WBITS + 16 if encoding == "gzip" else zlib.MAX_WBITS
+            decoder = zlib.decompressobj(window)
+            body = decoder.decompress(body, MAX_MESSAGES_BODY_BYTES + 1)
+            if not decoder.eof or decoder.unused_data or len(body) > MAX_MESSAGES_BODY_BYTES:
+                return None
+        elif encoding != "identity":
+            return None
+        return model_identifier(_MessagesRequest.model_validate_json(body).model)
+    except (ValidationError, zlib.error):
+        return None
+
 
 _PATHS = {"v1/messages", "v1/messages/count_tokens"}
 _REQUEST_HEADERS = {b"content-type", b"content-encoding", b"accept", b"user-agent", b"x-app"}
@@ -24,7 +61,7 @@ _HOP_BY_HOP = {
     b"proxy-connection", b"te", b"trailer", b"transfer-encoding", b"upgrade",
 }
 _MODEL_CAPACITY = 4096
-_models: OrderedDict[tuple[str, str], str] = OrderedDict()
+_models: OrderedDict[tuple[str | None, str, str], ProxyModels] = OrderedDict()
 _models_lock = threading.Lock()
 # A message_start contains the model and an empty content list. Stop looking
 # after this much metadata, including for a peer that never terminates a frame.
@@ -33,14 +70,19 @@ _JSON = json.JSONDecoder()
 _JSON_SPACE = re.compile(r"[ \t\n\r]*")
 
 
-def served_model(*, request_id: str, task_id: str | None = None) -> str | None:
+def response_models(*, request_id: str, task_id: str | None = None, store: str | None = None) -> ProxyModels | None:
     """Resolve a gateway request ID. A repeated ID needs its saved task to disambiguate."""
     with _models_lock:
         if task_id is not None:
-            return _models.get((task_id, request_id))
-        matches = (model for (_, key), model in _models.items() if key == request_id)
+            return _models.get((store, task_id, request_id))
+        matches = (model for (db, _, key), model in _models.items() if db == store and key == request_id)
         first = next(matches, None)
         return first if next(matches, None) is None else None
+
+
+def served_model(*, request_id: str, task_id: str | None = None, store: str | None = None) -> str | None:
+    models = response_models(request_id=request_id, task_id=task_id, store=store)
+    return models.served if models else None
 
 
 def anthropic_error(status: int, kind: str, message: str) -> JSONResponse:
@@ -51,12 +93,15 @@ def anthropic_error(status: int, kind: str, message: str) -> JSONResponse:
     )
 
 
-def _remember(task_id: str, request_id: str, model: object) -> bool:
-    if not isinstance(model, str) or not 0 < len(model) <= 512 or len(request_id) > 256:
+def _remember(
+    task_id: str, request_id: str, model: object, *, store: str | None = None, requested_model: str | None = None,
+) -> bool:
+    served = model_identifier(model)
+    if served is None or len(request_id) > 256:
         return False
-    key = (task_id, request_id)
+    key = (store, task_id, request_id)
     with _models_lock:
-        _models[key] = model
+        _models[key] = ProxyModels(served=served, requested=model_identifier(requested_model))
         _models.move_to_end(key)
         if len(_models) > _MODEL_CAPACITY:
             _models.popitem(last=False)
@@ -90,6 +135,8 @@ def _model_in_prefix(prefix: bytes | bytearray) -> object:
     if not text.startswith("{", index):
         return None
     index += 1
+    model = None
+    is_message = False
     try:
         while True:
             key, index = _JSON.raw_decode(text, _JSON_SPACE.match(text, index).end())
@@ -98,9 +145,13 @@ def _model_in_prefix(prefix: bytes | bytearray) -> object:
                 return None
             value, index = _JSON.raw_decode(text, _JSON_SPACE.match(text, index + 1).end())
             if key == "model":
-                return value
-            if key == "type" and value != "message":
-                return None
+                model = value
+            elif key == "type":
+                if value != "message":
+                    return None
+                is_message = True
+            if is_message and model is not None:
+                return model
             index = _JSON_SPACE.match(text, index).end()
             if not text.startswith(",", index):
                 return None
@@ -112,7 +163,10 @@ def _model_in_prefix(prefix: bytes | bytearray) -> object:
 class _ModelObserver:
     """Read a bounded prefix without holding up or changing the outgoing bytes."""
 
-    def __init__(self, upstream: httpx.Response, task_id: str, request_id: str) -> None:
+    def __init__(self, upstream: httpx.Response, task_id: str, request_id: str, store: str | None,
+                 requested_model: str | None = None) -> None:
+        self.requested_model = requested_model
+        self.store = store
         self.task_id = task_id
         self.request_id = request_id
         media_type = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
@@ -157,7 +211,8 @@ class _ModelObserver:
             payload = b"\n".join(
                 line[5:].removeprefix(b" ") for line in frame.split(b"\n") if line.startswith(b"data:")
             )
-            if payload and _remember(self.task_id, self.request_id, _model_in(payload, streaming=True)):
+            if payload and _remember(self.task_id, self.request_id, _model_in(payload, streaming=True),
+                                     store=self.store, requested_model=self.requested_model):
                 self.remaining = 0
                 self.buffer.clear()
                 return
@@ -169,13 +224,14 @@ class _ModelObserver:
             return
         # A reply larger than the window still names its model near the start.
         model = _model_in(self.buffer, streaming=False) if self.remaining else _model_in_prefix(self.buffer)
-        _remember(self.task_id, self.request_id, model)
+        _remember(self.task_id, self.request_id, model, store=self.store, requested_model=self.requested_model)
 
 
 class _AnthropicResponse(_UpstreamStreamingResponse):
     """Use the inference client's disconnect-safe close with raw end-to-end headers and bytes."""
 
-    def __init__(self, upstream: httpx.Response, *, task_id: str, observe_model: bool) -> None:
+    def __init__(self, upstream: httpx.Response, *, task_id: str, observe_model: bool, store: str | None,
+                 requested_model: str | None) -> None:
         super().__init__(upstream)
         connection_headers = {
             token.strip().lower() for name, value in upstream.headers.raw
@@ -186,7 +242,9 @@ class _AnthropicResponse(_UpstreamStreamingResponse):
         request_id = self.headers.get("request-id") or self.headers.get("x-request-id") or str(uuid4())
         if not self.headers.get("request-id"):
             self.headers["request-id"] = request_id
-        observer = _ModelObserver(upstream, task_id, request_id) if observe_model and upstream.is_success else None
+        observer = None
+        if observe_model and upstream.is_success:
+            observer = _ModelObserver(upstream, task_id, request_id, store, requested_model)
         self.body_iterator = self._forward(upstream, observer)
 
     @staticmethod
@@ -195,20 +253,45 @@ class _AnthropicResponse(_UpstreamStreamingResponse):
             # A custom transport may supply a response already read into memory.
             if observer is not None:
                 observer.feed(upstream.content)
+                observer.finish()
             yield upstream.content
-        else:
-            async for chunk in upstream.aiter_raw():
-                if observer is not None:
-                    observer.feed(chunk)
+            return
+        last_chunk = None
+        observing_json = observer is not None and not observer.streaming and observer.remaining > 0
+        async for chunk in upstream.aiter_raw():
+            if not chunk:
+                continue
+            if observer is not None:
+                observer.feed(chunk)
+                if observing_json and not observer.remaining:
+                    # The bounded prefix is complete even if the upstream keeps sending bytes.
+                    observer.finish()
+                    observer = None
+                    observing_json = False
+                    if last_chunk is not None:
+                        yield last_chunk
+                        last_chunk = None
+            if observing_json:
+                # A client with Content-Length can finish before our iterator is exhausted.
+                # Hold one JSON chunk so the model is visible before it receives the final bytes.
+                if last_chunk is not None:
+                    yield last_chunk
+                last_chunk = chunk
+            else:
                 yield chunk
         if observer is not None:
             observer.finish()
+        if last_chunk is not None:
+            yield last_chunk
 
 
-async def forward_anthropic(*, request: Request, body: bytes, path: str, credential: str, task_id: str) -> Response:
+async def forward_anthropic(
+    *, request: Request, body: bytes, path: str, credential: str, task_id: str, store: str | None = None,
+    requested_model: str | None = None, usage_session_id: str | None = None,
+) -> Response:
     """Send one request to the fixed gateway, returning its status and body even on errors.
 
-    Langfuse groups the turns by the saved Code task or the hosted Factory session named by ``task_id``.
+    Langfuse groups hosted usage by the payer period and standalone usage by the saved Code task.
     """
     if path not in _PATHS:
         return anthropic_error(404, "not_found_error", "Unknown Messages API path")
@@ -218,7 +301,7 @@ async def forward_anthropic(*, request: Request, body: bytes, path: str, credent
     ]
     headers.extend([
         (b"authorization", f"Bearer {credential}".encode("ascii")),
-        (b"langfuse-session-id", task_id.encode("ascii")),
+        (b"langfuse-session-id", (usage_session_id or task_id).encode("ascii")),
         (b"accept-encoding", b"identity"),
     ])
     # The caller's credential goes only to the origin that minted it: a desktop
@@ -232,7 +315,8 @@ async def forward_anthropic(*, request: Request, body: bytes, path: str, credent
         upstream = await _inference_client().send(outgoing, stream=True, follow_redirects=False)
     except httpx.HTTPError:
         return anthropic_error(502, "api_error", "MindsHub inference is unavailable")
-    response = _AnthropicResponse(upstream, task_id=task_id, observe_model=path == "v1/messages")
+    response = _AnthropicResponse(upstream, task_id=task_id, observe_model=path == "v1/messages",
+                                  store=store, requested_model=requested_model)
     if "x-request-id" in response.headers:
         request.state.preserve_upstream_request_id = True
     return response

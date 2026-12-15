@@ -243,18 +243,13 @@ jobs:
     # process behind. The job also runs the migration backup tests: on
     # Windows, the copy a SQLite migration takes first goes through a pinned
     # folder with no directory descriptor and through Windows' rename and
-    # fsync, which Linux never runs.
+    # fsync, which Linux never runs. On Windows it also runs tests/windows/,
+    # so a new Windows-only test goes in that folder, not in this file.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            native-case: tests/test_project_file_import.py::test_on_windows_a_file_open_elsewhere_refuses_the_import_and_changes_nothing
-          - os: macos-latest
-            native-case: ""
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    env:
-      NATIVE_CASE: ${{ matrix.native-case }}
     timeout-minutes: 30
     steps:
       - name: Keep line endings as committed
@@ -264,8 +259,10 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Choose test evidence directory
-        run: echo "TEST_REPORT_DIR=$RUNNER_TEMP/test-inventory/desktop-export" >> "$GITHUB_ENV"
+      - name: Choose test evidence directories
+        run: |
+          echo "TEST_REPORT_DIR=$RUNNER_TEMP/test-inventory/desktop-export" >> "$GITHUB_ENV"
+          echo "NATIVE_REPORT_DIR=$RUNNER_TEMP/test-inventory/windows" >> "$GITHUB_ENV"
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v7
@@ -275,7 +272,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run export, migration backup, skill upload boundary, Claude transcript, and Factory skill bundle tests
+      - name: Run export, migration backup, skill upload boundary, Claude transcript, Factory skill bundle, and draft PR tests
         # -rs names every skipped test and its reason in the log. The export
         # service tests and the migration backup tests place files through
         # Windows' rename, which runs only here. The transcript reader opens
@@ -285,6 +282,10 @@ jobs:
         # and Python 3.12 walks into a junction; their link and POSIX mode
         # cases skip here. Codex on Windows can report a skill's path in its
         # verbatim form, which a Factory task's skill hide must still match.
+        # A Factory draft PR's push leaves out the user's global and system
+        # Git config, which Git for Windows' installer writes, through
+        # Windows' null device, and the tests run a remote's hook and a
+        # planted credential helper through Git for Windows' shell.
         run: >-
           uv run python -m pytest -rs
           tests/test_artifact_files.py
@@ -306,7 +307,7 @@ jobs:
           tests/factory/test_team_skill_layer.py
           tests/test_coding_codex_adapter.py::test_a_skill_nested_in_a_bundled_skills_folder_is_hidden
           tests/test_coding_codex_adapter.py::test_a_verbatim_path_codex_reports_for_the_bundled_skill_stays_visible
-          ${NATIVE_CASE:+"$NATIVE_CASE"}
+          tests/factory/test_draft_prs.py
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"
@@ -316,7 +317,22 @@ jobs:
         run: >-
           uv run python scripts/test_inventory.py check
           "$TEST_REPORT_DIR/inventory.json" --junit "$TEST_REPORT_DIR/junit.xml"
-          ${NATIVE_CASE:+--require-passed "$NATIVE_CASE"}
+
+      - name: Run the Windows tests
+        if: runner.os == 'Windows'
+        run: >-
+          uv run python -m pytest -rs tests/windows/
+          -p scripts.pytest_inventory --test-cohort=windows
+          --test-inventory="$NATIVE_REPORT_DIR/inventory.json"
+          --junitxml="$NATIVE_REPORT_DIR/junit.xml"
+
+      - name: Check the Windows test evidence
+        # A test in tests/windows/ that skips here, or an empty folder, fails the job.
+        if: always() && runner.os == 'Windows'
+        run: >-
+          uv run python scripts/test_inventory.py check
+          "$NATIVE_REPORT_DIR/inventory.json" --junit "$NATIVE_REPORT_DIR/junit.xml"
+          --require-all-passed
 
       - name: Upload test evidence
         if: always()
@@ -324,7 +340,7 @@ jobs:
         with:
           name: test-inventory-desktop-export-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ env.TEST_REPORT_DIR }}/inventory.json
-            ${{ env.TEST_REPORT_DIR }}/junit.xml
+            ${{ env.TEST_REPORT_DIR }}/
+            ${{ env.NATIVE_REPORT_DIR }}/
           if-no-files-found: error
           retention-days: 14

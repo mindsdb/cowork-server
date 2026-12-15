@@ -286,6 +286,10 @@ async def _end_remote_turns() -> None:
     stopping = [task for task in (poll_loop, heal_sweep, *self_heals) if task is not None]
     if stopping:
         await asyncio.wait(stopping, timeout=remaining())
+    # A run waiting on a ZDR refusal's model list refresh stops waiting; its fallback would be refused anyway.
+    from cowork.services.model_list_refresh import cancel_background_refreshes
+
+    await cancel_background_refreshes(timeout=min(remaining(), 3.0))
     unfinished = await wait_for_scheduled_runs(timeout_seconds=remaining())
     if unfinished:
         logger.warning(
@@ -882,8 +886,10 @@ async def lifespan(app: FastAPI):
     watchdog = None
     request_settlement = None
     codex_trust_watch = None
-    library_purge = None
+    coordinator_watch = None
     library_reminders = None
+    inbox_watch = None
+    tray_checks = None
     mindshub_reads = None
     library_watch = None
     pr_worker = None
@@ -907,15 +913,20 @@ async def lifespan(app: FastAPI):
 
             from cowork.factory.measurement_writer import settle_pending_requests
             from cowork.factory.mindshub_reads import read_due_totals
-            from cowork.factory.library_purge import purge_trash_hourly
+            from cowork.factory.coordinator_lifecycle import watch_coordinators
+            from cowork.factory.inbox_watch import watch_inbox
             from cowork.factory.library_reminders import watch_library_reminders
             from cowork.factory.library_watcher import watch_library
             from cowork.factory.pr_worker import follow_work_item_prs
+            from cowork.factory.tray_checks import watch_send_checks
             from cowork.factory.work_item_lifecycle import follow_pending_cleanup
 
             request_settlement = asyncio.create_task(settle_pending_requests(db_uri=factory_store))
-            library_purge = asyncio.create_task(purge_trash_hourly(db_uri=factory_store))
+            coordinator_watch = asyncio.create_task(watch_coordinators(db_uri=factory_store))
             library_reminders = asyncio.create_task(watch_library_reminders(db_uri=factory_store))
+            inbox_watch = asyncio.create_task(watch_inbox(db_uri=factory_store))
+            # Its first pass settles the send checks that fell due while no sidecar ran.
+            tray_checks = asyncio.create_task(watch_send_checks(db_uri=factory_store))
             library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
             if factory_owner_user_id():
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
@@ -965,8 +976,10 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(pr_worker)
         await _cancel_and_wait(request_settlement)
         await _cancel_and_wait(codex_trust_watch)
-        await _cancel_and_wait(library_purge)
+        await _cancel_and_wait(coordinator_watch)
         await _cancel_and_wait(library_reminders)
+        await _cancel_and_wait(inbox_watch)
+        await _cancel_and_wait(tray_checks)
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)
         await _cancel_and_wait(price_refresh)
@@ -990,6 +1003,7 @@ async def lifespan(app: FastAPI):
         from cowork.handlers.jev_route import close_client as close_jev_client
         from cowork.services.artifacts import shutdown_launched_backends
         from cowork.services.memory_compaction import cancel_compactions
+        from cowork.services.model_list_refresh import cancel_background_refreshes as cancel_model_list_refreshes
         from cowork.services.scratchpad_runtime import close_all as close_scratchpads
         from cowork.coding.service import close_cached_coding_service
 
@@ -1019,6 +1033,7 @@ async def lifespan(app: FastAPI):
         await app.state.channel_ingress.stop_all()
         await drain_background_tasks()
         await cancel_compactions()
+        await cancel_model_list_refreshes()
         # After the turn drains above, whose endings may each have started a
         # push, and the scheduled runs, which push when they finish.
         await drain_push_notifications()

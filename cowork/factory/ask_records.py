@@ -6,7 +6,10 @@ from typing import Literal, Self, get_args
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness
+from cowork.factory.contract import (
+    ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness, WorkItemChangeOutcome,
+    WorkItemChangeRefusal,
+)
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
@@ -50,13 +53,17 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
+    "coordinator_replace", "coordinator_restart",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
 #: or cancels in the Inbox (``cowork.factory.session_end``).
-NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
+NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
+                                    "coordinator_replace", "coordinator_restart"})
 MemorySlot = Literal["profile", "rules", "lessons"]
-MemoryScope = Literal["global", "project"]
+#: A repository item is a fact an agent learned about one of its work item's
+#: repositories; it lives in that repository's ``lessons`` slot.
+MemoryScope = Literal["global", "project", "repository"]
 
 
 class Grant(BaseModel):
@@ -97,6 +104,8 @@ class ProposedPart(BaseModel):
 
 
 class Proposal(BaseModel):
+    #: The predecessor's immutable session ID on a coordinator replacement.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None
@@ -152,6 +161,10 @@ class Handoff(BaseModel):
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set on a sign-off the person signed off when the sign-off opened no next agent, so the agent's own work goes on
+    #: after it, on a harness Cowork has a sender for: Cowork sends the agent ``SIGN_OFF_LINE`` as the person's input
+    #: (``cowork.factory.sign_off_line``).
+    continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The note the user typed with Send back, which Send back stores when it answers a sign-off, so the answered
     #: sign-off shows what the agent was asked to redo. It is never part of an opening.
     note: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -169,17 +182,35 @@ class RuleItem(BaseModel):
     replaces: str | None = None
     replaces_kind: Literal["always", "never", "when"] | None = Field(default=None, exclude_if=lambda value: value is None)
     learned_by_anton: bool = False
+    #: A repository fact's tier: the host and repository path, such as ``github.com/mindsdb/cowork-server``.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The repository path's last segment, such as ``cowork-server``.
+    repo_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The command the fact's evidence ran, as Cowork displays it.
+    command: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sequence of the ``tool.used`` event the fact cites; a Save copies that event beside the fact.
+    evidence_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _repository(self) -> Self:
+        if (self.scope == "repository") != (self.repo is not None) or (self.repo is None) != (self.repo_name is None):
+            raise ValueError("Only a repository fact names its repository")
+        if self.scope == "repository" and self.slot != "lessons":
+            raise ValueError("A repository fact is a lesson")
+        return self
 
 
-#: Where the changed file sits: a memory tier, or the user's standards in Cowork's home. Mirrored in cowork's
-#: parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
-MemoryChangeScope = Literal["global", "project", "managed", "standards"]
+#: Where the changed file sits: a memory tier, a repository's facts, or the user's standards in Cowork's home.
+#: Mirrored in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+MemoryChangeScope = Literal["global", "project", "managed", "repository", "standards"]
 
 
 class MemoryChange(BaseModel):
     #: A ``StandardSlot`` exactly when ``scope`` is ``standards``.
     slot: MemorySlot | StandardSlot
     scope: MemoryChangeScope
+    #: The repository tier's host and path, for the repository scope only.
+    repo: str | None = Field(default=None, exclude_if=lambda value: value is None)
     external_version_id: str
     diff: str
     initial_snapshot: bool = False
@@ -203,13 +234,56 @@ class MemoryChange(BaseModel):
         return self
 
 
+WorkItemChangeAction = Literal["set_kind", "set_priority", "combine", "split"]
+
+
 class WorkItemChange(BaseModel):
-    action: Literal["set_kind", "set_priority", "combine", "split"]
+    """One row of a coordinator's change card (``cowork.factory.change_proposals``). The answer fills ``outcome``,
+    ``refusal``, ``before`` and ``undo`` (``cowork.factory.change_decisions``); an open card's rows hold none."""
+
+    action: WorkItemChangeAction
     work_item_id: str
     target_id: str | None = None
     value: int | WorkKind | None = None
     reason: str
     selected: bool
+    #: The work item's title, and the combine target's, when the coordinator proposed the row.
+    title: str | None = None
+    target_title: str | None = None
+    outcome: WorkItemChangeOutcome | None = None
+    #: Set on a ``refused`` row only.
+    refusal: WorkItemChangeRefusal | None = None
+    #: The field's value before the apply, which Undo sends back through the work item PATCH: a priority, or a
+    #: kind of work, None for a work item that had no kind. None on a row that didn't apply.
+    before: int | WorkKind | None = None
+    #: Whether the applied row offers Undo: a priority row, and a kind row whose apply left the kind unfixed.
+    undo: bool = False
+
+
+#: The agents that call ``pr_create_draft``, as a draft PR ask names its asker. ``cowork.factory.draft_prs``'s
+#: ``DRAFT_PR_AGENTS`` holds the same set, and a test checks that the two agree. Mirrored in cowork's
+#: src/shared/factory-contract.ts (``DRAFT_PR_AGENTS`` and ``DraftPrAgent``).
+DraftPrAgent = Literal["build", "debug", "review"]
+
+
+class DraftPr(BaseModel):
+    """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
+    whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
+    has an open or draft PR, the allow pushes ``head`` and returns that PR, whose title and body stay as they were.
+    ``merge_after`` names the work item's PRs that merge first, as ``owner/name#number``. ``agent`` is the work item's
+    agent that asks. Mirrored in cowork's src/shared/factory-contract.ts (``DraftPr``, read by ``readDraftPr``)."""
+
+    repo: str
+    head: str
+    base: str
+    title: str
+    body: str
+    merge_after: list[str] = Field(default_factory=list)
+    agent: DraftPrAgent
+    #: The ``Depends-On:`` lines Cowork writes after the caller's body, with a blank line before them when the body
+    #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
+    #: hook, which opens its ask before the call, never holds any. Left off when empty.
+    published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
 
 
 class AskOpening(BaseModel):
@@ -234,6 +308,8 @@ class AskOpening(BaseModel):
     handoff: Handoff | None = Field(default=None, exclude_if=lambda value: value is None)
     changes: list[WorkItemChange] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
+    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
+    draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: AwareDatetime | None = None
@@ -265,7 +341,8 @@ class AskOpenedData(AskOpening):
 #: Why an ask went back to its Terminal: ``still_asks`` when Claude Code still
 #: showed its permission prompt after the window's allow
 #: (``cowork.factory.claude_agent_view``), and for that tool's later asks in
-#: the same session. Mirrored in cowork's
+#: the same session, or would still show it, as for an MCP tool whose server
+#: marks it ``requiresUserInteraction``. Mirrored in cowork's
 #: src/renderer/cowork/factory/asks/types.ts (``ASK_TERMINAL_REASONS``).
 TerminalReason = Literal["still_asks"]
 
@@ -302,6 +379,23 @@ class HookMatch(BaseModel):
     #: The user's Esc or Ctrl+C rejected the dialog or stopped its turn (an
     #: Interrupt hook), so no key in the tab answered it.
     interrupted: bool = False
+    #: The digest of the Codex thread whose call waits on the card's
+    #: ``permission_request`` call, when the call named its thread
+    #: (``cowork.factory.codex_permission_asks``). That thread's next sampling
+    #: request closes a card the tab answers.
+    thread: str | None = None
+    #: A Codex tab's hook showed that the agent moved past the card while its
+    #: sent answer waited on the bridge's receipt: the call's PostToolUse, its
+    #: turn's Stop or Interrupt, or the writer's prompt of a new turn. A lost
+    #: receipt then closes the card rather than returning it to the tab
+    #: (``ask_broker._lose_hold``).
+    moved_past: bool = False
+    #: Its thread's next sampling request closed this Codex shell card before
+    #: the PostToolUse of the command's run came. A command that outlasts its
+    #: call reports its run in the PostToolUse of a later ``write_stdin``
+    #: poll, which pairs with this card rather than with a newer card for the
+    #: same command (``cowork.factory.codex_hook_adapter``).
+    run_unreported: bool = False
 
 
 class Ask(AskOpening):
@@ -330,6 +424,8 @@ class Ask(AskOpening):
 
 
 class OpenAsk(Ask):
+    #: A replacement waiting for the incumbent's handoff has no action for the user yet.
+    coordinator_writing: bool = Field(default=False, exclude_if=lambda value: not value)
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     opened_seq: int = 0
     project_id: str
@@ -386,3 +482,8 @@ def ask_from_row(*, row: AskRow) -> Ask:
 def proposal_of(*, row: AskRow) -> Proposal | None:
     """The stored proposal of a next-agent ask, read as its model; None for an ask that carries none."""
     return None if row.proposal is None else Proposal.model_validate(row.proposal)
+
+
+def draft_pr_of(*, row: AskRow) -> DraftPr | None:
+    """The stored push and PR of a draft PR ask, read as its model; None for an ask that carries none."""
+    return None if row.draft_pr is None else DraftPr.model_validate(row.draft_pr)

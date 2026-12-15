@@ -50,6 +50,7 @@ timeout never follows a committed launch.
 import logging
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
@@ -80,7 +81,6 @@ from cowork.factory.contract import (
     RestorableTab,
     RestorableTabs,
     SessionIdText,
-    waiting_for_served_model_records,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -88,10 +88,12 @@ from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick
 from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import (
     TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
     skill_refusal_headers, unique_launch_name,
 )
+from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
@@ -104,6 +106,7 @@ from cowork.factory.records import (
 from cowork.factory.session_launches import (
     LaunchSequenceError,
     ended_by_user_in_transaction,
+    hosted_launch_mode,
     last_launch_state_in_transaction,
     launch_for_sequence,
     launch_name_held_in_transaction,
@@ -296,7 +299,11 @@ def _model_picked_since_turn(
     Stop ended it. A turn that started before the change keeps the older model
     even when its Stop arrives after a ``/model``, an Esc before any reply ends
     a turn with no Stop, and another conversation's turns, as before a
-    ``/resume``, are not the one the resume reopens.
+    ``/resume``, are not the one the resume reopens. The agent's composer
+    saves a pick (``cowork.factory.session_picks``) without changing the
+    running process's model, so a turn replied on that pick only when it
+    started after a later launch began, one that started the process again
+    with ``--model``.
 
     A records delete removes the model changes and turns that say whether
     the conversation's last reply carries the pick, and opens the agent's
@@ -311,6 +318,15 @@ def _model_picked_since_turn(
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if model is None or changed is None or changed.data.get("to_model") != model:
         return None
+    since = changed.seq
+    if changed.source == "window":
+        relaunched = session.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == session_id, FactoryEventRow.source == "launcher",
+            FactoryEventRow.kind == "session.launching", FactoryEventRow.seq > changed.seq,
+        ).order_by(col(FactoryEventRow.seq)).limit(1)).first()
+        if relaunched is None:
+            return model
+        since = relaunched
     started = aliased(FactoryEventRow)
     ended = aliased(FactoryEventRow)
     replied = select(ended.seq).where(
@@ -319,7 +335,7 @@ def _model_picked_since_turn(
         col(ended.data)["reason"].as_string() == "stop",
     ).exists()
     turn_since = session.exec(select(started.seq).where(
-        started.session_id == session_id, started.kind == "turn.started", started.seq > changed.seq,
+        started.session_id == session_id, started.kind == "turn.started", started.seq > since,
         started.harness_session_id == harness_session_id, replied,
     ).limit(1)).first()
     return model if turn_since is None else None
@@ -433,12 +449,14 @@ def _withdraw_ended_recovery(*, session: Session, launch: FactoryEventRow) -> li
 
 
 class _Relaunched(NamedTuple):
-    """The relaunch's write: its answer, the asks it withdrew, and whether it resolved the agent's skills into a
-    snapshot of its own (``launches.RelaunchSkills``)."""
+    """The relaunch's write: its answer, the asks it withdrew, whether it resolved the agent's skills into a
+    snapshot of its own (``launches.RelaunchSkills``), and the project pages a coordinator's relaunch created,
+    which ``relaunch`` publishes once the write commits."""
 
     answer: RelaunchAnswer
     withdrawn: list[str]
     resolved_skills: bool
+    created_page_ids: list[str]
 
 
 def _relaunch_in_transaction(
@@ -465,13 +483,11 @@ def _relaunch_in_transaction(
     started = newest.data
     # Only a registered process completed the switch. A failed transcript import
     # leaves that conversation in its previous configuration and on its original payer.
-    launch_mode = None if codex else (tab.launch_mode or started.launch_mode or "own_login")
+    launch_mode = hosted_launch_mode(launch=launch, tab=tab)
     if request.launch_mode is not None:
         if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
-    if waiting_for_served_model_records(mode=launch_mode):
-        raise RelaunchRefused(status_code=409, detail="mindshub_cost_records_pending")
     # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
     # keeps a Codex tab's flags.
     go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first() if codex else None
@@ -522,11 +538,21 @@ def _relaunch_in_transaction(
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
+            replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
     launched = append_in_transaction(session=session, event=event)
     withdrawn = withdraw_for_session_event(session=session, event=event)
     withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
+    created_page_ids: list[str] = []
+    if started.flow_agent == "coordinator" and launch.work_item_id is None:
+        # A coordinator whose go came before Cowork made the project's pages gets them now, as a go would.
+        label = _project_label(session=session, project_id=launch.project_id)
+        if label is not None:
+            created_page_ids = create_project_pages_in_transaction(
+                session=session, owner_user_id=launch.user_id, project_id=launch.project_id, project_label=label,
+                at=datetime.now(UTC),
+            )
     shared = RelaunchAnswerFields(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
@@ -593,11 +619,14 @@ def _relaunch_in_transaction(
             permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
         )
-    return _Relaunched(answer=answer, withdrawn=withdrawn, resolved_skills=resolved_skills)
+    return _Relaunched(
+        answer=answer, withdrawn=withdrawn, resolved_skills=resolved_skills, created_page_ids=created_page_ids,
+    )
 
 
 def relaunch(
     *, db_uri: str, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
+    after_response: AfterResponse | None = None,
 ) -> RelaunchAnswer:
     """Record a new launch of the session for ``request.intent`` and answer
     what desktop main needs to start it. A refusal raises ``RelaunchRefused``
@@ -622,6 +651,9 @@ def relaunch(
             session=db, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
         )
         project_path = memory_project_path(session=db, project_id=launch.project_id)
+        tiers = work_item_repository_tiers(
+            session=db, owner_user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
+        )
         tab = db.get(FactoryHostedTab, session_id)
         own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
@@ -630,7 +662,7 @@ def relaunch(
         # A failed repair, as on a full disk, is the sidecar's own failure, as
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
-    memory_md = FactoryLaunchMemory().compose(project_path=project_path)
+    memory_md = FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
     # Only Claude Code has a memory folder setting, as at the go.
     auto_memory_directory = (
         effective_memory_folder(db_uri=db_uri, owner=launch.user_id, project_id=launch.project_id)
@@ -655,6 +687,7 @@ def relaunch(
         raise
     assert relaunched is not None
     notifier_for(db_uri=db_uri).publish()
+    publish_new_pages_after(db_uri=db_uri, page_ids=relaunched.created_page_ids, after_response=after_response)
     if relaunched.withdrawn:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=relaunched.withdrawn)
     return relaunched.answer
