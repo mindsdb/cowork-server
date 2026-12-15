@@ -1077,6 +1077,30 @@ class ProjectReferenceRewrite:
     updated_skill: Skill
 
 
+@dataclass(frozen=True)
+class SkillStoreFolders:
+    """Where a skills store keeps its files: the store's own folder for a scope, the
+    folder beside it that keeps each adapted skill's starting text, and the packaged
+    built-ins. Built from the scope and the store's name alone, never from who reads the
+    store: a SkillService's viewer only filters what it shows, so no path rests on it."""
+
+    root: Path
+    starting_texts: Path
+    packaged: Path
+
+    @classmethod
+    def for_scope(cls, scope: TenantScope | None, *, store: str = "skills") -> SkillStoreFolders:
+        base = Path(get_app_settings().skill.root_dir)
+        if store != "skills":
+            base = base.parent / store
+        root = scoped_storage_root(base, scope, store=store)
+        return cls(
+            root=root,
+            starting_texts=scoped_storage_root(root.parent / "skill-bases", scope, store="skill-bases"),
+            packaged=BUILTIN_SKILLS_DIR,
+        )
+
+
 class SkillService:
     """File-backed skill store using the agentskills.io ``SKILL.md`` format.
 
@@ -1138,10 +1162,7 @@ class SkillService:
         # turn reads them in its own unit of work, else read once from
         # ``session``. Without either, none.
         self._off_for_me = off_for_me
-        base = Path(settings.skill.root_dir)
-        if self.store_name != "skills":
-            base = base.parent / self.store_name
-        self.root = scoped_storage_root(base, scope, store=self.store_name)
+        self.root = SkillStoreFolders.for_scope(scope, store=self.store_name).root
         # Symlink distribution resolves the unkeyed root and scans all project
         # dirs, so it runs only where skills and projects stay unpartitioned
         # (links_apply_to). Keyed on deployment mode too, not just scope — an
