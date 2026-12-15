@@ -507,7 +507,7 @@ async def _waiting(*, desk: Desk, agent: FlowAgent, wait: Wait) -> Item:
         # The last agent has no next-agent ask to start, so its pending go is its ended card's Rerun.
         await _end_agent(desk=desk, session_id=session_id)
         ended = _open_handoff(desk=desk, item_id=item.item_id, kind="ended")
-        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun")
+        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun", memory_level="warning")
         await _start(desk=desk, item=item, ask=_open_handoff(desk=desk, item_id=item.item_id, kind="next"))
     elif wait in ("next_open", "go_pending", "not_now", "not_now_ended"):
         # The user's Sign off leads to the following agent's ask.
@@ -515,7 +515,7 @@ async def _waiting(*, desk: Desk, agent: FlowAgent, wait: Wait) -> Item:
         if wait == "go_pending":
             await _start(desk=desk, item=item, ask=ask)
         elif wait != "next_open":
-            await _answer(desk=desk, ask_id=ask.ask_id, decision="not_now")
+            await _answer(desk=desk, ask_id=ask.ask_id, decision="not_now", memory_level="warning")
         if wait == "not_now_ended":
             await _end_agent(desk=desk, session_id=session_id)
     else:
@@ -553,7 +553,7 @@ async def _no_kind(*, desk: Desk, wait: Wait) -> Item:
     await _end_agent(desk=desk, session_id=item.agent.session_id)
     if wait == "go_pending":
         ended = _open_handoff(desk=desk, item_id=item.item_id, kind="ended")
-        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun")
+        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun", memory_level="warning")
         await _start(desk=desk, item=item, ask=_open_handoff(desk=desk, item_id=item.item_id, kind="next"))
     return item
 

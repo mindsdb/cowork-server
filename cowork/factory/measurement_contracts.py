@@ -35,6 +35,7 @@ CoverageUnpricedReason = Literal[
     "no_row", "price_ambiguous", "fast_tier", "tier_unknown", "served_unknown", "not_proxied",
 ]
 UnpricedReason = CoverageUnpricedReason | Literal["usage_unknown", "cost_out_of_range"]
+RecordedUnpricedReason = UnpricedReason | Literal["unknown"]
 
 #: What a request was for: the main conversation, a subagent, a compaction, or anything else.
 QuerySource = Literal["main", "subagent", "compaction", "other"]

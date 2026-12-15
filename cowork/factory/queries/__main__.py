@@ -3,10 +3,13 @@
     uv run python -m cowork.factory.queries cost-per-task --db ~/.cowork-factory/cowork.db
     uv run python -m cowork.factory.queries codex-turn-costs --db ~/.cowork-factory/cowork.db
     uv run python -m cowork.factory.queries work-items --db <store>/cowork.db > lines.json
+    uv run python -m cowork.factory.queries work-items --db <store>/cowork.db --owner <user id>
     uv run python -m cowork.factory.queries cost-per-task --lines lines.json summary.zip
 
 ``--db`` opens the store read-only (SQLite ``mode=ro``), so the command takes
-no write lock and writes nothing, even while the app runs. ``--lines`` reads
+no write lock and writes nothing, even while the app runs. It reads every
+account's lines, and with ``--owner`` only that account's, as the account's
+usage summary holds them. ``--lines`` reads
 the cost lines that ``work-items`` printed, or a usage summary, as its .zip
 or its JSON, which holds them under ``cost_lines``. It counts each work
 item once across the files, with its line from the newest file.
@@ -62,9 +65,11 @@ def _checked_store(*, path: Path) -> Iterator[Session]:
         yield session
 
 
-def read_store(path: Path, *, since: datetime | None, until: datetime | None) -> CostLines:
+def read_store(
+    path: Path, *, since: datetime | None, until: datetime | None, owner_user_id: str | None = None,
+) -> CostLines:
     with _checked_store(path=path) as session:
-        return read_cost_lines(session=session, since=since, until=until)
+        return read_cost_lines(session=session, since=since, until=until, owner_user_id=owner_user_id)
 
 
 def _codex_turn_costs(*, path: Path, since: datetime | None, until: datetime | None) -> int:
@@ -188,15 +193,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--since", type=_moment, help="first start counted, an ISO date or time")
     parser.add_argument("--until", type=_moment, help="first start not counted, an ISO date or time")
     parser.add_argument("--json", action="store_true", help="print the typed rows as JSON")
+    parser.add_argument("--owner", help="with --db, only this account's work items and coordinators")
     args = parser.parse_args(argv)
+    if args.owner is not None and not args.db:
+        parser.error("--owner filters a store's records and requires --db")
 
     window = {"since": args.since, "until": args.until}
     try:
         if args.command == "codex-turn-costs":
             if not args.db:
                 parser.error("codex-turn-costs reads individual turns and requires --db")
+            if args.owner is not None:
+                parser.error("codex-turn-costs reads every account's turns and takes no --owner")
             return _codex_turn_costs(path=args.db, **window)
-        lines = read_store(args.db, **window) if args.db else read_files(args.lines, **window)
+        if args.db:
+            lines = read_store(args.db, **window, owner_user_id=args.owner)
+        else:
+            lines = read_files(args.lines, **window)
     except UnreadableInput as error:
         print(error, file=sys.stderr)
         return 2
