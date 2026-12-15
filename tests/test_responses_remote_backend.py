@@ -1216,7 +1216,6 @@ async def test_a_stop_while_the_artifact_record_times_out_still_logs_the_unrecor
     _no_workspace_or_memory_units(monkeypatch)
     monkeypatch.setattr(units.db_session.settings.database, "pool_timeout", 1)
     logged = owned_logger(responses_mod.logger.name)
-    monkeypatch.setattr(units.logger, "disabled", False)
     monkeypatch.setattr(
         ResponsesHandler, "_remote_artifacts_context",
         staticmethod(lambda session, conv_id: _RemoteArtifactsDir(
