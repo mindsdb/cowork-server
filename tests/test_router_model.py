@@ -268,10 +268,8 @@ def _listing_with_router():
 
 
 @pytest.mark.parametrize("value", [AUTO, f"latest:{AUTO}"])
-@pytest.mark.parametrize("key, rejected", [
-    ("planning_model", False), ("coding_model", False), ("router_model", True),
-])
-def test_a_router_is_rejected_only_for_the_summarization_role(monkeypatch, key, rejected, value):
+@pytest.mark.parametrize("key", ["planning_model", "coding_model", "router_model"])
+def test_a_router_is_accepted_for_every_chat_role(monkeypatch, key, value):
     monkeypatch.setattr(providers, "fetch_minds_models", AsyncMock(return_value=_listing_with_router()))
     settings = UserSettings.model_validate(dict(
         minds_api_key="sk-test", minds_url="https://api.mindshub.ai",
@@ -279,17 +277,11 @@ def test_a_router_is_rejected_only_for_the_summarization_role(monkeypatch, key, 
         router_provider=Provider.MINDS_CLOUD,
     ))
 
-    reason = asyncio.run(providers.model_value_rejection(settings, key, value))
-
-    assert (reason is not None) is rejected
-    if rejected:
-        assert "picks a model per request" in reason
+    assert asyncio.run(providers.model_value_rejection(settings, key, value)) is None
 
 
-@pytest.mark.parametrize("key, rejected", [
-    ("planning_model", False), ("coding_model", False), ("router_model", True),
-])
-def test_a_stored_router_is_rejected_when_the_listing_fails(monkeypatch, key, rejected):
+@pytest.mark.parametrize("key", ["planning_model", "coding_model", "router_model"])
+def test_a_stored_router_is_accepted_when_the_listing_fails(monkeypatch, key):
     monkeypatch.setattr(providers, "fetch_minds_models", AsyncMock(return_value=providers._empty_listing()))
     settings = UserSettings.model_validate(dict(
         minds_api_key="sk-test", minds_url="https://api.mindshub.ai",
@@ -297,12 +289,10 @@ def test_a_stored_router_is_rejected_when_the_listing_fails(monkeypatch, key, re
         router_provider=Provider.MINDS_CLOUD, minds_router_models=json.dumps([AUTO]),
     ))
 
-    reason = asyncio.run(providers.model_value_rejection(settings, key, AUTO))
-
-    assert (reason is not None) is rejected
+    assert asyncio.run(providers.model_value_rejection(settings, key, AUTO)) is None
 
 
-@pytest.mark.parametrize("key", ["planning_model", "coding_model"])
+@pytest.mark.parametrize("key", ["planning_model", "coding_model", "router_model"])
 @pytest.mark.parametrize("stored_enabled, allowed", [(True, True), (False, False)])
 def test_a_carried_router_can_be_picked_while_its_fetch_fails(monkeypatch, stored_enabled, allowed, key):
     # The picker offers the stored router, so saving it must not be refused as unknown.
@@ -355,24 +345,18 @@ def test_a_router_ranked_first_never_starts_a_role(tenancy):
         assert model != AUTO
 
 
-@pytest.mark.parametrize("role", ["planning", "coding"])
+@pytest.mark.parametrize("role", ["planning", "coding", "router"])
 def test_a_pin_on_the_router_is_kept(role):
     s = _minds(**{f"{role}_model": AUTO}, minds_model_enabled=json.dumps({AIR: True, AUTO: True}))
 
     assert getattr(s, f"resolved_{role}_model") == AUTO
 
 
-@pytest.mark.parametrize("role", ["planning", "coding"])
+@pytest.mark.parametrize("role", ["planning", "coding", "router"])
 def test_a_locked_pin_never_falls_back_to_the_router(role):
     s = _minds(**{f"{role}_model": "opus"}, minds_model_enabled=json.dumps({AUTO: True, "opus": False, AIR: True}))
 
     assert getattr(s, f"resolved_{role}_model") == AIR
-
-
-def test_a_stored_router_pin_on_the_summarization_role_falls_back():
-    s = _minds(router_model=AUTO, minds_model_enabled=json.dumps({AUTO: True, AIR: True}))
-
-    assert s.resolved_router_model == AIR
 
 
 def test_the_zdr_coding_fallback_skips_the_router(monkeypatch):

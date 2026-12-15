@@ -1202,17 +1202,6 @@ async def model_value_rejection(
 
     bare = value[len(_LEGACY_MODEL_PREFIX):] if value.startswith(_LEGACY_MODEL_PREFIX) else value
 
-    def _router_rejection() -> str:
-        return (
-            f"'{value}' picks a model per request, so it can't be the summarization model. "
-            "Pick a specific model from the model list in Settings."
-        )
-
-    # Checked before the fetch too: the stored routers refuse it even when the listing fails.
-    router_role = key == "router_model"
-    if router_role and bare in router_model_ids(settings, org_id=org_id, user_id=user_id):
-        return _router_rejection()
-
     try:
         if org_id and user_id and bearer_token:
             listing = await fetch_org_model_catalog(
@@ -1232,17 +1221,14 @@ async def model_value_rejection(
     # no chat models; in both cases we hold no evidence, so we allow. An image
     # model is refused by any good catalog that lacks it, even one listing none.
     served = list(listing.image_models) if image else listing.ids
-    if router_role and bare in listing.router_models:
-        return _router_rejection()
     if (
         not image
-        and not router_role
         and not listing.routers_known
         and bare in settings._minds_router_ids()
         and settings._minds_enabled_map().get(bare)
     ):
         # The router fetch failed, so the live ids lack a router the picker still
-        # offers from the stored list; a planning or coding pick of it is allowed.
+        # offers from the stored list; a pick of it is allowed for any role.
         return None
     if image and not served and (listing.ids or listing.enabled):
         return (
@@ -2227,11 +2213,9 @@ def build_llm_client(
         if model_override and same_coding_provider
         else settings.resolved_coding_model
     )
-    # A router override (`auto`) never reaches summaries; they keep their own model.
-    summary_override = model_override if model_override not in routers else None
     router_model = (
-        summary_override
-        if summary_override and settings.resolved_router_provider == settings.resolved_planning_provider
+        model_override
+        if model_override and settings.resolved_router_provider == settings.resolved_planning_provider
         else settings.resolved_router_model
     )
 
@@ -2421,7 +2405,7 @@ def build_llm_client(
     # default, Haiku 4.5, takes no effort at all.
     router_effort = (
         _effort_for(settings.router_model, router_model, settings.router_reasoning_effort)
-        if settings.resolved_gate_model == router_model
+        if settings.resolved_gate_model == router_model and router_model not in routers
         else None
     )
     router_kw: dict = {}

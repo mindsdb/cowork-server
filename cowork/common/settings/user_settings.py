@@ -1391,7 +1391,7 @@ class UserSettings(Settings):
         return _id_set(self.minds_router_models)
 
     def _minds_fallback_map(self) -> dict[str, bool]:
-        """``_minds_enabled_map`` without routers: what defaults, fallbacks and the summarization role use."""
+        """``_minds_enabled_map`` without routers: what defaults and fallbacks use."""
         routers = self._minds_router_ids()
         enabled = self._minds_enabled_map()
         return {k: v for k, v in enabled.items() if k not in routers} if routers else enabled
@@ -1624,9 +1624,10 @@ class UserSettings(Settings):
             self.router_provider,
             self.router_model,
             self._defaults_for_role("router", ROUTER_MODEL_DEFAULTS),
-            self._minds_fallback_map(),
+            self._minds_enabled_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
+            routers=self._minds_router_ids(),
         )
 
     @property
