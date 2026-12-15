@@ -310,13 +310,13 @@ def test_a_chart_whose_table_id_is_gone_relinks_to_the_table_with_its_columns():
 _PRICES = "| Vendor | Price | Seats |\n| --- | ---: | ---: |\n| **Acme** | $10 | 3 |\n| Beta | 20 | n/a |"
 
 
-def _price_chart(y=("Price", "Seats")):
+def _price_chart(x="Vendor", y=("Price", "Seats")):
     return "```chart\n" + json.dumps({"type": "bar", "title": "Cost", "unit": "$", "source": {
-        "table": "previous", "x": "Vendor", "y": list(y)}}) + "\n```"
+        "table": "previous", "x": x, "y": y}}) + "\n```"
 
 
-def _linked_doc(**chart):
-    return build_new_doc("Plan", markdown=f"{_PRICES}\n\n{_price_chart(**chart)}")
+def _linked_doc():
+    return build_new_doc("Plan", markdown=f"{_PRICES}\n\n{_price_chart()}")
 
 
 _LAST_DRAWN = {"x": ["Acme", "Beta"], "series": [{"name": "Price", "values": [10, 20]},
@@ -372,7 +372,7 @@ def test_a_chart_keeps_its_last_numbers_when_a_rename_comes_with_the_delete(ops)
 
 def test_a_chart_labelled_by_a_column_with_no_name_is_not_linked_to_a_table_without_one():
     quarters = "| {} | Q1 | Q2 |\n| --- | ---: | ---: |\n| Sales | 1 | 2 |"
-    chart = '```chart\n{"type":"bar","title":"Q","source":{"table":"previous","x":"","y":["Q1"]}}\n```'
+    chart = _price_chart(x="", y=["Q1"])
     doc = build_new_doc("Plan", markdown=f"{quarters.format('Team')}\n\nThen:\n\n{quarters.format('')}\n\n{chart}")
     for by in ("user", "agent"):
         new, _ = apply_ops(doc, [{"op": "delete", "target": _blocks(doc, "table")[1]["id"]}], by=by)
@@ -381,8 +381,7 @@ def test_a_chart_labelled_by_a_column_with_no_name_is_not_linked_to_a_table_with
 
 def test_a_kept_series_without_a_name_gets_the_one_the_format_gives_it():
     doc = build_new_doc("Plan", markdown=(
-        "| Vendor |  |\n| --- | ---: |\n| Acme | 10 |\n\n"
-        '```chart\n{"type":"bar","title":"Q","source":{"table":"previous","x":"Vendor","y":[""]}}\n```'))
+        "| Vendor |  |\n| --- | ---: |\n| Acme | 10 |\n\n" + _price_chart(y=[""])))
     new, _ = apply_ops(doc, [{"op": "delete", "target": [_blocks(doc, "table")[0]["id"]]}], by="user")
     assert _blocks(new, "chart")[0]["series"] == [{"name": "Series", "values": [10]}]
 
