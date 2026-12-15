@@ -48,8 +48,8 @@ HAND_OFF_CARRIES: dict[FlowAgent, str] = {
     "start_work": "the draft and what remains",
     "build": "the test results, the PRs in merge order and the pending work",
     "debug": "the exact reproduction for Review to repeat",
-    "review": "a findings object with numeric raised, confirmed and refuted counts, zeroes included",
-    "pr_review": "a findings object with raised, confirmed and refuted counts, and which comments posted",
+    "review": "what the fixes and checks found",
+    "pr_review": "which comments posted",
     "answer": "the answer and its Library link",
 }
 #: Each agent on each kind it runs on, with the kind as the frame writes it.
@@ -607,6 +607,7 @@ def test_the_hand_off_says_what_its_summary_carries(flow_agent, kind, harness):
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
     assert f"The summary carries {HAND_OFF_CARRIES[flow_agent]}." in frame
+    assert ("in the findings argument" in frame) == (flow_agent in ("review", "pr_review"))
     # The frame names the resume card only where the sidecar serves its tool, and then says what it holds.
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=ITEM_ID)
     assert ("`resume_card_write`" in frame) == ("resume_card_write" in served)

@@ -45,6 +45,7 @@ from cowork.factory.hook_inputs import (
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
 from cowork.factory.notifier import notifier_for
+from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent
 
 if TYPE_CHECKING:
@@ -836,7 +837,9 @@ def _observe_hook(
     # When the hook's shim started, which Claude Code runs as it fires the hook. A relay that sent no start leaves
     # its receipt, the latest time the shim can have started.
     began = hook.relay_started_at() or hook.received_at
+    estimate_text = None
     if kind == "plan_review" and payload.agent_id is None:
+        estimate_text = plan_estimate_text(session=db, session_id=session_id, scope=scope)
         changes.closed += _close_earlier_plans(db=db, rows=rows, at=began)
     placeholder = _placeholder(rows, payload) if isinstance(payload, (PermissionRequest, Elicitation)) else None
     if placeholder is None:
@@ -844,7 +847,7 @@ def _observe_hook(
     ask = Ask(
         ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at, draft_pr=draft_pr,
-        questions=questions, plan=plan, answerable_in=["inbox", "tab"] if actionable else ["tab"],
+        questions=questions, plan=plan, estimate_text=estimate_text, answerable_in=["inbox", "tab"] if actionable else ["tab"],
     )
     hold = None
     if actionable and isinstance(payload, PermissionRequest):
@@ -882,6 +885,7 @@ def _observe_hook(
         placeholder.draft_pr = prepared.draft_pr.model_dump(mode="json") if prepared.draft_pr else None
         placeholder.questions = [question.model_dump(mode="json") for question in prepared.questions]
         placeholder.plan = prepared.plan
+        placeholder.estimate_text = prepared.estimate_text
         placeholder.answerable_in = prepared.answerable_in
         placeholder.hook_match = mark.model_copy(update={"enriched": True}).model_dump(mode="json")
         if receipt is not None:

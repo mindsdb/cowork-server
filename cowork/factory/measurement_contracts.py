@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from math import isfinite
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import (
@@ -273,7 +274,8 @@ def estimate_ratio(*, basis: EstimateBasis, high_hours: float, took_hours: float
     """Took over the high estimate, set only for an estimate of the build after a go."""
     if basis != "build_after_go" or took_hours is None or not high_hours:
         return None
-    return took_hours / high_hours
+    ratio = took_hours / high_hours
+    return ratio if isfinite(ratio) else None
 
 
 class _Rollup(_Versioned, _PriceTotals):

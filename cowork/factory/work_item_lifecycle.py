@@ -166,7 +166,8 @@ def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime,
             member.record_version += 1
     ensure_work_item_rollup(session=db, work_item_id=item.id, work_kind=item.work_kind, started_at=item.created_at,
                             sources=item.sources, awaiting_first_session=True)
-    set_work_item_outcome(session=db, work_item_id=item.id, outcome=outcome, finished_at=finished)
+    set_work_item_outcome(session=db, work_item_id=item.id, outcome=outcome, finished_at=finished,
+                          closed_as_done=action == "done")
 
 
 def _commit(db: Session, *, check: Check, action: Action, group: str | None, when: datetime, selection: str,
