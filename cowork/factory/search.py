@@ -23,7 +23,7 @@ from cowork.factory.models import (
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.start_routes import start_owner
 from cowork.factory.work_item_contracts import (
-    CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, WorkItemState, WorkKind,
+    CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, ItemType, WorkItemState, WorkKind,
 )
 from cowork.factory.write_path import read_transaction
 
@@ -43,7 +43,7 @@ class _Hit(BaseModel):
 
 class WorkItemHit(_Hit):
     type: Literal["work_item"] = "work_item"
-    item_type: Literal["work_item", "todo"]
+    item_type: ItemType
     state: WorkItemState
     work_kind: WorkKind | None
     flow_step: FlowAgent | None
