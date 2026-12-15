@@ -177,6 +177,45 @@ def test_cold_codex_cleanup_removes_only_the_former_holders_copies(make_item, fa
             assert db.get(FactoryBranchWorktree, row_id).holder_session_id == holder
 
 
+@pytest.mark.parametrize("registration", ["absolute", "relative", "sibling"])
+def test_cold_codex_cleanup_uses_only_the_index_registered_to_its_checkout(make_item, registration, monkeypatch):
+    args, repos = make_item("api")
+    source = repos["api"].checkout
+    _, folder = make_folder(args, repos["api"])
+    session_id = str(uuid4())
+    skill = folder / ".agents" / "skills" / f"cowork-{session_id}-build"
+    skill.mkdir(parents=True)
+    (skill / ".gitignore").write_bytes(b"*\n")
+    (skill / "SKILL.md").write_text("Keep staged instructions")
+    git(folder, "add", "-f", "--", str(skill / "SKILL.md"))
+    admin = Path(git(folder, "rev-parse", "--absolute-git-dir"))
+    if registration == "relative":
+        (admin / "gitdir").write_text(os.path.relpath(folder / ".git", admin) + "\n")
+    elif registration == "sibling":
+        sibling = folder.parent / "former-checkout"
+        sibling.mkdir()
+        (admin / "gitdir").write_text(str(sibling / ".git") + "\n")
+
+    queries = []
+    run_git = cleanup._git
+
+    def record_query(cwd, *argv):
+        if "ls-files" in argv:
+            queries.append(argv)
+        return run_git(cwd, *argv)
+
+    monkeypatch.setattr(cleanup, "_git", record_query)
+    with cleanup.pinned_dir(folder, nofollow_base=True) as checkout:
+        if registration == "sibling":
+            with pytest.raises(WorkspaceError, match="registration belongs to another checkout"):
+                cleanup._remove_codex_skills(checkout, frozenset({session_id}), source=source)
+            assert queries == []
+        else:
+            cleanup._remove_codex_skills(checkout, frozenset({session_id}), source=source)
+            assert queries == [(f"--git-dir={admin}", f"--work-tree={folder}", "ls-files", "-z", "--", ":(icase).agents/skills")]
+    assert (skill / "SKILL.md").read_text() == "Keep staged instructions"
+
+
 def test_same_path_and_staged_bytes_and_moves_require_fresh_consent(make_item):
     args, repos = make_item("api")
     repo = repos["api"]

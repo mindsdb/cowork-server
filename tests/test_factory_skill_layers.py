@@ -1325,6 +1325,44 @@ def test_a_snapshot_removal_clears_a_read_only_bit_that_refuses_an_unlink(tmp_pa
     skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session")
 
 
+@LINKS
+def test_a_linked_bundle_marker_cannot_establish_ownership_of_a_snapshot(tmp_path):
+    snapshot = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / "session"
+    snapshot.mkdir(parents=True)
+    marker = tmp_path / "another-bundle.json"
+    marker.write_text("{}")
+    (snapshot / BUNDLE_FILE).symlink_to(marker)
+    instructions = snapshot / "SKILL.md"
+    instructions.write_text("Keep the ordinary snapshot")
+
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session", factory_only=True)
+
+    assert instructions.read_text() == "Keep the ordinary snapshot"
+    assert (snapshot / BUNDLE_FILE).is_symlink() and marker.read_text() == "{}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Removal through a pinned directory descriptor is POSIX-only")
+def test_factory_snapshot_cleanup_preserves_a_replacement_at_the_same_path(tmp_path, monkeypatch):
+    snapshot = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / "session"
+    snapshot.mkdir(parents=True)
+    (snapshot / BUNDLE_FILE).write_text("{}")
+    (snapshot / "SKILL.md").write_text("Factory copy")
+    moved = snapshot.with_name("previous")
+    scan = skill_runtime.dir_scandir
+
+    def move_before_listing(directory):
+        snapshot.rename(moved)
+        snapshot.mkdir()
+        (snapshot / "SKILL.md").write_text("Replacement")
+        return scan(directory)
+
+    monkeypatch.setattr(skill_runtime, "dir_scandir", move_before_listing)
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session", factory_only=True)
+
+    assert (snapshot / "SKILL.md").read_text() == "Replacement"
+    assert list(moved.iterdir()) == []
+
+
 @pytest.mark.parametrize("removal", ["cleanup", "resolve_again"])
 def test_a_snapshot_a_task_leaves_read_only_is_removed_and_replaced(resolver, own, managed, monkeypatch, removal):
     """A task's cleanup, and a resolve that writes the session's snapshot afresh, clear the same bit, so the old

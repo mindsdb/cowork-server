@@ -23,8 +23,9 @@ from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, PinnedDir, dir_atomic_write, dir_exists, dir_lstat, dir_open, dir_rename_exclusively,
     dir_rmdir, dir_rmtree, dir_scandir, dir_unlink,
-    is_child_name, open_pinned_child, pinned_dir,
+    is_child_name, open_pinned_child, opened_subdir_nofollow, pinned_dir,
 )
+from cowork.common.record_files import read_record_bytes
 from cowork.factory import branch_worktrees, worktrees
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
@@ -801,6 +802,37 @@ def remove_tab_skill_copies(*, session: Session, session_id: str, owner: str) ->
         _remove_codex_skills(checkout, frozenset({session_id}), source=Path(row.source_path))
 
 
+def _codex_worktree_git_dir(checkout: PinnedDir, source: Path) -> Path:
+    """Find the index registered for this checkout in the recorded repository."""
+    pointer = dir_lstat(checkout, ".git")
+    if not stat.S_ISREG(pointer.st_mode) or getattr(pointer, "st_reparse_tag", 0):
+        raise WorkspaceError("The recorded Codex worktree no longer has its Git pointer.")
+    identity = _git(checkout.path, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                    "--git-common-dir", "--absolute-git-dir").stdout.splitlines()
+    common = Path(_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.rstrip("\n"))
+    if len(identity) != 3 or list(map(Path, identity[:2])) != [checkout.path, common]:
+        raise WorkspaceError("The recorded Codex worktree belongs to another checkout.")
+    admin = Path(identity[2])
+    if admin.parent != common / "worktrees" or not is_child_name(admin.name):
+        raise WorkspaceError("The recorded Codex worktree has no linked-worktree registration.")
+    with opened_subdir_nofollow(common, "worktrees", admin.name) as registration:
+        backlink = dir_lstat(registration, "gitdir")
+        if not stat.S_ISREG(backlink.st_mode) or getattr(backlink, "st_reparse_tag", 0):
+            raise WorkspaceError("The Codex worktree registration no longer identifies its checkout.")
+        content = read_record_bytes(directory=registration, name="gitdir")
+    # Compare against Git's absolute or relative spelling without opening a path supplied by the backlink.
+    registered = Path(os.fsdecode(content).rstrip("\r\n"))
+    expected = checkout.path / ".git"
+    if not registered.is_absolute():
+        try:
+            expected = Path(os.path.relpath(expected, admin))
+        except ValueError as error:
+            raise WorkspaceError("The Codex worktree registration is on a different volume.") from error
+    if registered != expected:
+        raise WorkspaceError("The Codex worktree registration belongs to another checkout.")
+    return admin
+
+
 def _remove_codex_skills(checkout: PinnedDir, session_ids: frozenset[str], *, source: Path | None = None) -> None:
     """Remove this item's desktop copies, using the ownership checks in worktree-sideload.ts."""
     with ExitStack() as stack:
@@ -818,17 +850,11 @@ def _remove_codex_skills(checkout: PinnedDir, session_ids: frozenset[str], *, so
             names = [entry.name for entry in entries if entry.name.startswith(prefixes)]
         if not names:
             return
+        git_options: tuple[str, ...] = ()
         if source is not None:
-            # The owned directory can outlive its linked checkout. Only use the recorded repository's index.
-            if not stat.S_ISREG(dir_lstat(checkout, ".git").st_mode):
-                raise WorkspaceError("The recorded Codex worktree no longer has its Git pointer.")
-            identity = _git(checkout.path, "rev-parse", "--path-format=absolute", "--show-toplevel",
-                            "--git-common-dir", "--absolute-git-dir").stdout.splitlines()
-            common = Path(_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
-            if (len(identity) != 3 or list(map(Path, identity[:2])) != [checkout.path, common]
-                    or Path(identity[2]).parent != common / "worktrees"):
-                raise WorkspaceError("The recorded Codex worktree belongs to another checkout.")
-        raw = _git(checkout.path, "ls-files", "-z", "--", ":(icase).agents/skills").stdout
+            admin = _codex_worktree_git_dir(checkout, source)
+            git_options = (f"--git-dir={admin}", f"--work-tree={checkout.path}")
+        raw = _git(checkout.path, *git_options, "ls-files", "-z", "--", ":(icase).agents/skills").stdout
         if checkout.fd is not None and not os.path.samestat(os.fstat(checkout.fd), checkout.path.lstat()):
             raise WorkspaceError("The checkout moved while Git checked its tracked skill folders.")
         tracked = set()

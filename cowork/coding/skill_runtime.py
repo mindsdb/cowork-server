@@ -11,6 +11,7 @@ import stat
 import tempfile
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -49,7 +50,10 @@ from cowork.coding.skill_layers import (
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
 from cowork.coding.workspace import WorkspaceError
-from cowork.common.paths import dir_atomic_write, dir_rename, is_child_name, pinned_dir, retry_while_file_is_held, safe_join
+from cowork.common.paths import (
+    dir_atomic_write, dir_lstat, dir_rename, dir_rmtree, dir_scandir, dir_unlink, is_child_name,
+    pinned_dir, retry_while_file_is_held, safe_join,
+)
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
@@ -296,9 +300,43 @@ def remove_skill_snapshot(*, coding_root: Path, session_id: str, factory_only: b
     failure. Any failure ``_remove_folder`` can't clear raises once ``retry_while_file_is_held``'s tries are spent,
     so a records delete reports it."""
     folder = _snapshot_directory(coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER, session_id)
-    if factory_only and not (folder / BUNDLE_FILE).is_file():
+    if factory_only:
+        retry_while_file_is_held(operation=partial(_remove_marked_snapshot, folder))
         return
     retry_while_file_is_held(operation=partial(_remove_folder, path=folder, strict=True))
+
+
+def _remove_marked_snapshot(folder: Path) -> None:
+    """Without a surviving Factory record, only clear the directory that held the bundle marker."""
+    try:
+        info = folder.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+        return
+    try:
+        with pinned_dir(folder, nofollow_base=True) as snapshot:
+            marker = dir_lstat(snapshot, BUNDLE_FILE)
+            if not stat.S_ISREG(marker.st_mode) or getattr(marker, "st_reparse_tag", 0):
+                return
+            if snapshot.fd is None:
+                # Windows uses paths and may need to clear read-only bits during removal.
+                _remove_folder(path=folder, strict=True)
+                return
+            with dir_scandir(snapshot) as entries:
+                children = [(entry.name, entry.is_dir(follow_symlinks=False))
+                            for entry in entries if entry.name != BUNDLE_FILE]
+            for name, directory in children:
+                with suppress(FileNotFoundError):
+                    if directory:
+                        dir_rmtree(snapshot, name)
+                    else:
+                        dir_unlink(snapshot, name)
+            dir_unlink(snapshot, BUNDLE_FILE)
+            if os.path.samestat(os.fstat(snapshot.fd), folder.lstat()):
+                folder.rmdir()
+    except FileNotFoundError:
+        return
 
 
 def _remove_folder(*, path: Path, strict: bool) -> None:
