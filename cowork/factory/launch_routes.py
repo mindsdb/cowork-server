@@ -39,6 +39,7 @@ from cowork.factory.contract import (
     HOSTED_TAB_EXIT_PATH,
     HOSTED_TAB_PATH,
     HOSTED_TAB_RELAUNCH_PATH,
+    HOSTED_TAB_REOPEN_PATH,
     HOSTED_TAB_VISIBILITY_PATH,
     HOSTED_TABS_RESTORABLE_PATH,
     PROJECT_SKILLS_OFF_HEADER,
@@ -86,7 +87,8 @@ from cowork.factory.launches import (
     CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
     reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
 )
-from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, restorable_tabs
+from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, reopen, restorable_tabs
+from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest
 from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_session
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore
@@ -429,6 +431,33 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
     try:
         return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
                         after_response=background.add_task)
+    except RelaunchRefused as refusal:
+        raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
+    except StaleRelaunch as stale:
+        raise HTTPException(
+            status_code=stale.status_code, detail=str(stale), headers={NEWEST_LAUNCH_SEQ_HEADER: str(stale.newest_seq)},
+        ) from None
+    except ExtraFolderUnavailable as unavailable:
+        raise _extra_folder_unavailable(unavailable) from None
+
+
+@router.post(factory_route(HOSTED_TAB_REOPEN_PATH), response_model=TrayReopenAnswer, responses={
+    404: {"description": "session_not_found, as the relaunch answers it"},
+    409: {"description": (
+        "reopen_unavailable: the send no longer waits for the writer's reopen, or the user's Reopen recorded no "
+        "go; go_used: an earlier reopen used that go; branch_not_held: another agent holds the writer's branch "
+        "folders, or they are gone; and every 409 the relaunch answers; nothing was written"
+    )},
+    412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
+    503: {"description": "relaunch_late or mcp_shim_unavailable, as the relaunch answers them"},
+})
+def reopen_hosted_tab(session_id: SessionIdText, body: TrayReopenRequest, db_uri: RegistrationStore,
+                      background: BackgroundTasks, launch_seq: LaunchSequence = None) -> TrayReopenAnswer:
+    """Reopen an ended agent with a Proposed tray send's notes, on the go the user's Reopen recorded, and answer
+    how to start its process and the send."""
+    try:
+        return reopen(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
+                      after_response=background.add_task)
     except RelaunchRefused as refusal:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except StaleRelaunch as stale:

@@ -53,13 +53,15 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
-    "coordinator_replace", "coordinator_restart",
+    "coordinator_replace", "coordinator_restart", "writer_reopen",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
-#: or cancels in the Inbox (``cowork.factory.session_end``).
+#: or cancels in the Inbox (``cowork.factory.session_end``). A
+#: ``writer_reopen`` is the tray's go to reopen an ended writer with a send's
+#: notes, which only that send's Sent row shows (``cowork.factory.tray_reopen``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
-                                    "coordinator_replace", "coordinator_restart"})
+                                    "coordinator_replace", "coordinator_restart", "writer_reopen"})
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.

@@ -787,6 +787,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/hosted-tabs/{session_id}", ("PUT",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/exit", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/relaunch", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}/reopen", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/sessions/{session_id}/end", ("POST",)): DESKTOP_MAIN_LAUNCH,
     # Artifacts.
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,

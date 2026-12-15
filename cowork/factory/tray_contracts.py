@@ -18,7 +18,11 @@ from cowork.factory.contract import (
     TRAY_NOTE_MAX_CHARS,
     TRAY_RECENT_PROMPTS,
     TRAY_SEND_MAX_NOTES,
+    ClaudeStartEffort,
+    HarnessVersionText,
+    RelaunchAnswer,
     SessionState,
+    TelemetryChoice,
 )
 from cowork.factory.library_contracts import ANCHOR_QUOTE_PART, Anchor
 
@@ -41,15 +45,17 @@ from cowork.factory.library_contracts import ANCHOR_QUOTE_PART, Anchor
 #: it, and a late prompt that reads a ``typed_not_sent`` send moves it to
 #: ``read``.
 TraySendState = Literal[
-    "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved", "needs_attention",
-    "finished_unanswered",
+    "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
+    "needs_attention", "finished_unanswered",
 ]
 
 #: The states the tray's Sent tab counts and lists as open, with Resolve and
 #: Back to tray, and that desktop main's limit of open sends for one tab
-#: counts.
+#: counts. A ``proposed`` send went to an ended writer: its notes wait, out of
+#: the tray, for the user's go to reopen that writer (``tray_reopen``).
 TRAY_OPEN_STATES: frozenset[TraySendState] = frozenset({
-    "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
+    "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention",
+    "finished_unanswered",
 })
 
 #: The states the user's Retry (``needs_attention``) and Ask again
@@ -291,8 +297,25 @@ _TIMED_RESULTS: frozenset[TrayDeliveryResult] = frozenset({"taken_back", "hooks_
 
 #: A hosted message goes to the terminal or waits in its queue. An engine
 #: instruction can start a turn immediately. A repeated transfer or native
-#: retry returns already_dispatched with no message for a second dispatch.
-TrayDelivered = Literal["to_type", "queued", "held", "started", "already_dispatched"]
+#: retry returns already_dispatched with no message for a second dispatch. A
+#: send to an ended writer is ``proposed``: nothing types until the user's go
+#: reopens the writer (``TrayReopen``).
+TrayDelivered = Literal["to_type", "queued", "held", "started", "already_dispatched", "proposed"]
+#: Where a Proposed send's go stands: ``open`` until the user's Reopen
+#: records it, ``recorded`` until the reopen's launch uses it, then ``used``.
+TrayReopenGo = Literal["open", "recorded", "used"]
+#: Why a Proposed send's Reopen is off: the writer's Claude Code transcript is
+#: gone, which desktop main found at an earlier Reopen.
+TrayReopenOff = Literal["transcript_missing"]
+
+
+class TrayReopen(BaseModel):
+    """A Proposed send's reopen of its ended writer: the go the user's Reopen
+    answers, its state, and why Reopen is off, if it is."""
+
+    ask_id: str
+    go: TrayReopenGo
+    off: TrayReopenOff | None = None
 TrayRecipient = Literal["writer", "coordinator"]
 TrayIntent = Literal["discuss", "start_line"]
 TrayWriterContext = Literal["same", "restarted", "ended", "unknown"]
@@ -506,6 +529,39 @@ class TraySendAnswer(BaseModel):
     #: The writer's latest prompts in its launch, newest first, at most
     #: ``TRAY_RECENT_PROMPTS``. Empty unless ``delivered`` is ``to_type``.
     recent_prompts: list[TrayPrompt] = Field(default_factory=list, max_length=TRAY_RECENT_PROMPTS)
+    #: Set only when ``delivered`` is ``proposed``.
+    reopen: TrayReopen | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class TrayReopenGoAnswer(BaseModel):
+    """The window's Reopen on a Proposed send: the go the send's ``writer_reopen`` ask records, at the opening the
+    Sent row showed."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    decision: Literal["reopen"]
+    opened_seq: int = Field(gt=0)
+
+
+class TrayReopenRequest(BaseModel):
+    """Desktop main's reopen of an ended hosted writer with a Proposed send's notes, after the user's go. The
+    relaunch fields are the relaunch's own (``RelaunchRequest``), whose intent is ``reopen``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    send_id: str
+    harness_version: HarnessVersionText | None
+    telemetry: TelemetryChoice
+    shell_effort_override: ClaudeStartEffort | None = None
+
+
+class TrayReopenAnswer(BaseModel):
+    """How to start the reopened writer's process, and its send. Claude Code takes the send's message as the
+    prompt after ``--`` (``delivered`` ``proposed``). A Codex tab's send is ``queued``, for desktop main's queue to
+    type once the writer is idle."""
+
+    launch: RelaunchAnswer
+    send: TraySendAnswer
 
 
 class TrayStaleNotes(BaseModel):
@@ -669,6 +725,8 @@ class TraySendRow(BaseModel):
     #: The Sent tab gets the carried passages in send order. Returned notes are back
     #: in the tray. Delivery, resolve and desktop main's watch omit this field.
     passages: list[TraySentPassage] | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set only while the send is ``proposed``.
+    reopen: TrayReopen | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TraySendList(BaseModel):

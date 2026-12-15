@@ -414,6 +414,8 @@ def _open_asks(
             _asks_with_agent_name().where(
                 AskRow.state == "open",
                 or_(col(AskRow.kind).not_in(OWNER_ONLY_ASK_KINDS), AskRow.user_id == owner),
+                # A tray send's reopen go shows on that send's Sent row alone.
+                AskRow.kind != "writer_reopen",
             ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]

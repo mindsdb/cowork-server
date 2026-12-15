@@ -136,6 +136,8 @@ def open_ask(store: Store, session_id: str | None, kind: str, *, harness: str = 
         source = "sidecar"
         extra = {"memory_change": MemoryChange(slot="rules", scope="project", external_version_id="v2",
                                                diff="+ Run the tests first")}
+    elif kind == "writer_reopen":
+        source = "sidecar"
     elif kind == "question" and fields.get("page_id"):
         source = "sidecar"
     elif kind == "question" and fields.get("expiry_effect") == "no_answer":
@@ -257,7 +259,7 @@ HOLDS = [*HOLD_KINDS, "engine_hold", "hold_after_failure", "agent_question"]
 FREE = ["no_ask", "rule_card", "library_question", "answered", "expired", "expired_agent_question", "other_agent",
         "other_agents_close_request",
         "next_agent", "sessionless_next_agent", "work_item_change", "memory_change", "own_close_request",
-        "stopped_engine", "failed_after_exit"]
+        "stopped_engine", "failed_after_exit", "writer_reopen"]
 #: The cases that plant on a Codex · MindsHub agent; every other case plants on Claude Code.
 ENGINE_CASES = {"expired", "engine_hold", "stopped_engine"}
 
@@ -309,6 +311,9 @@ def plant(store: Store, case: str, session_id: str, launch_seq: int) -> str | No
         assert request_close(store, other, other_seq) is not None
     elif case in ("next_agent", "work_item_change"):
         open_ask(store, session_id, case)
+    elif case == "writer_reopen":
+        # A tray send's go to reopen the agent, which only that send's Sent row answers or withdraws.
+        open_ask(store, session_id, "writer_reopen")
     elif case == "sessionless_next_agent":
         # A Next agent ask no agent raised, on the agent's own work item.
         open_ask(store, None, "next_agent")
@@ -385,7 +390,7 @@ async def test_ending_the_coordinator_retires_its_card_without_a_blocking_ask(co
 
 def test_the_both_ways_table_covers_every_ask_kind():
     planted = {*HOLD_KINDS, *COORDINATOR_CARDS, "rule_proposal", "question", "next_agent", "work_item_change",
-               "memory_change", "session_close"}
+               "memory_change", "session_close", "writer_reopen"}
     assert planted == set(get_args(AskKind))
     assert len(HOLDS) + len(FREE) >= 12
 

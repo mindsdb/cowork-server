@@ -179,8 +179,8 @@ def test_the_tray_literals_and_bodies():
     """The send states, reasons and body fields the window and desktop main
     read under these names."""
     assert get_args(tray_contracts.TraySendState) == (
-        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved", "needs_attention",
-        "finished_unanswered",
+        "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
+        "needs_attention", "finished_unanswered",
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
@@ -218,15 +218,26 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayDeliveryResult) == (
         "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed",
     )
-    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held", "started", "already_dispatched")
+    assert get_args(tray_contracts.TrayDelivered) == (
+        "to_type", "queued", "held", "started", "already_dispatched", "proposed",
+    )
+    assert get_args(tray_contracts.TrayReopenGo) == ("open", "recorded", "used")
+    assert get_args(tray_contracts.TrayReopenOff) == ("transcript_missing",)
+    assert sorted(tray_contracts.TrayReopen.model_fields) == ["ask_id", "go", "off"]
+    assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
+    assert list(tray_contracts.TrayReopenRequest.model_fields) == [
+        "send_id", "harness_version", "telemetry", "shell_effort_override",
+    ]
+    assert list(tray_contracts.TrayReopenAnswer.model_fields) == ["launch", "send"]
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
     assert tray_contracts.TRAY_OPEN_STATES == {
-        "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
+        "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention",
+        "finished_unanswered",
     }
     assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
         "agent_name", "anton_attempt_id", "asked_since_prompt", "conversation_id", "delivered", "harness", "inline", "parts", "project_id",
-        "reason", "recent_prompts",
+        "reason", "recent_prompts", "reopen",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
@@ -246,8 +257,8 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
-        "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "sent_message",
-        "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
+        "page_id", "passages", "project_id", "read_at", "reason", "reopen", "reply", "resolved_at", "send_id",
+        "sent_message", "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):
@@ -851,13 +862,14 @@ def test_the_relaunch_routes_and_values():
 
     assert contract.HOSTED_TABS_RESTORABLE_PATH == "/api/v1/factory/hosted-tabs/restorable"
     assert contract.HOSTED_TAB_RELAUNCH_PATH == "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+    assert contract.HOSTED_TAB_REOPEN_PATH == "/api/v1/factory/hosted-tabs/{session_id}/reopen"
     assert contract.NEWEST_LAUNCH_SEQ_HEADER == "X-Cowork-Newest-Launch-Seq"
     assert get_args(contract.RelaunchIntent) == ("restore", "resume", "reopen", "start_again")
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
         "extra_folder_unavailable", "mindshub_cost_records_pending",
-        "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
+        "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable", "reopen_unavailable", "go_used",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",

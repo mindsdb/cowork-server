@@ -1536,6 +1536,9 @@ HOSTED_TABS_RESTORABLE_PATH = "/api/v1/factory/hosted-tabs/restorable"
 #: launch in ``X-Cowork-Launch-Seq``. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 HOSTED_TAB_RELAUNCH_PATH = "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+#: Reopen an ended hosted writer with a Proposed tray send's notes, on the user's go
+#: (``tray_contracts.TrayReopenRequest``).
+HOSTED_TAB_REOPEN_PATH = "/api/v1/factory/hosted-tabs/{session_id}/reopen"
 
 #: The relaunch's 412 names the session's newest launch seq in this header,
 #: so desktop main can retry, on that launch, a relaunch whose answer it
@@ -1596,6 +1599,11 @@ RelaunchRefusal = Literal[
     "skill_cycle",
     # 409: as the go check's, for a relaunch that resolves the agent's skills.
     "team_sources_unreadable",
+    # 409: a reopen with a tray send's notes (``HOSTED_TAB_REOPEN_PATH``) whose send no longer waits for the
+    # writer's reopen, or whose go the user's Reopen never recorded.
+    "reopen_unavailable",
+    # 409: an earlier reopen already used that send's go.
+    "go_used",
 ]
 
 
