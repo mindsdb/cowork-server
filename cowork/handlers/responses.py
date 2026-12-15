@@ -85,6 +85,7 @@ from cowork.streaming import liveness
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
 from cowork.streaming.records import TerminalReason
 from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.factory.input_contracts import TrayInput
 from cowork.streaming.turn_observers import TurnPicks
 from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
@@ -586,6 +587,7 @@ class _TurnStart:
     # Set when the conversation is a contained model-comparison side: what it
     # was set up with, read here because the side row stays in the unit.
     comparison_pin: "_ComparisonPin | None" = None
+    factory_anton: bool = False
     # The model and effort the turn runs on as the chat saved them, which an
     # Anton agent's observer compares with the agent's recorded pick.
     picks: TurnPicks | None = None
@@ -683,6 +685,22 @@ def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) 
     conversation = ConversationService(session).get_conversation(conversation_id)
     _ = conversation.project
     return conversation
+
+
+def _factory_anton_turn(session: ScopedSession, conversation_id: UUID, conversation: Conversation | None) -> bool:
+    """Route a local Factory chat only while its agent still owns it. A missing one cannot be adopted."""
+    from cowork.factory.anton_events import registered_anton_store
+
+    store = registered_anton_store()
+    if store is None or store != str(session.get_bind().url):
+        return False
+    from cowork.factory.anton_launch import AntonWorkspaceUnavailable, requires_anton_turn
+
+    try:
+        return requires_anton_turn(session=unsafe_unscoped_session(session), conversation_id=str(conversation_id),
+                                   project_id=str(conversation.project_id) if conversation is not None else None)
+    except AntonWorkspaceUnavailable as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 def _start_turn(
@@ -1038,6 +1056,8 @@ class ResponsesHandler:
     schedule_id: str | None = None
     schedule_timezone: str | None = None
     wrap_up_attempt_id: str | None = None
+    before_start: Callable[[], Awaitable[None]] | None = None
+    tray_input: TrayInput | None = None
     adopt_missing_conversation: bool = True
 
     def __init__(
@@ -1244,6 +1264,7 @@ class ResponsesHandler:
                     has_always_on_skills=start.always_on_skills,
                     has_files=has_files,
                     is_comparison_side=start.comparison_pin is not None,
+                    is_factory_anton=start.factory_anton,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
                     is_wrap_up=self.wrap_up_attempt_id is not None,
                     trace_metadata=trace_metadata,
@@ -1384,6 +1405,7 @@ class ResponsesHandler:
                     interactive=self.interactive,
                     harness=self.harness_name,
                     picks=start.picks,
+                    tray_input=self.tray_input, before_start=self.before_start,
                     zdr=self.turn_zdr,
                     wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
@@ -1538,6 +1560,7 @@ class ResponsesHandler:
                 except ValueError as missing:
                     if not self.adopt_missing_conversation:
                         raise HTTPException(status_code=404, detail="Conversation not found") from missing
+                    _factory_anton_turn(session, conv_id, None)
                     # Unknown UUID — the composer allocates a conversation id
                     # up front so attachments can be uploaded against it before
                     # the first stream. Adopt it, otherwise those uploads strand
@@ -1603,6 +1626,13 @@ class ResponsesHandler:
             )
 
         conversation_id = conversation.id
+        factory_anton = _factory_anton_turn(session, conversation_id, conversation)
+        if self.tray_input is not None and (
+            not factory_anton or conversation.harness != "anton" or conversation.project_id != request.project_id
+        ):
+            raise HTTPException(status_code=409, detail="tray_handoff_changed")
+        if factory_anton:
+            harness_name = "anton"
         side = ComparisonService(session).contained_side(conversation)
         comparison_pin = _ComparisonPin(side.model, side.reasoning_effort) if side is not None else None
         if comparison_pin is None:
@@ -1634,6 +1664,7 @@ class ResponsesHandler:
             has_attachments=bool(request.attachment_ids),
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=comparison_pin is not None,
+            is_factory_anton=factory_anton,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
             is_wrap_up=self.wrap_up_attempt_id is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
@@ -1666,6 +1697,7 @@ class ResponsesHandler:
             attached_files=attached_files,
             project_path=project_path,
             comparison_pin=comparison_pin,
+            factory_anton=factory_anton,
             picks=picks,
         )
 
@@ -1793,6 +1825,7 @@ class ResponsesHandler:
         has_always_on_skills: bool = False,
         has_files: bool = False,
         is_comparison_side: bool = False,
+        is_factory_anton: bool = False,
         is_pinned_schedule: bool = False,
         is_wrap_up: bool = False,
         trace_metadata: dict[str, str] | None = None,
@@ -1826,6 +1859,7 @@ class ResponsesHandler:
             has_attachments=has_attachments,
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=is_comparison_side,
+            is_factory_anton=is_factory_anton,
             is_pinned_schedule=is_pinned_schedule,
             is_wrap_up=is_wrap_up,
             has_doc=has_doc,
@@ -2285,6 +2319,7 @@ class ResponsesHandler:
         lifecycle = TurnLifecycle(
             identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
             harness=self.harness_name, picks=picks, zdr=self.turn_zdr, wrap_up_attempt_id=self.wrap_up_attempt_id,
+            tray_input=self.tray_input, before_start=self.before_start,
         )
         handle = await registry.start(
             conversation_id=str(conversation_id),

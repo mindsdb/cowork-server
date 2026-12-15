@@ -61,6 +61,10 @@ STANDARD_AGENTS: dict[StandardSlot, frozenset[FlowAgent]] = {
 }
 STANDARDS_HEADING = "# Your standards"
 STANDARDS_PRECEDENCE = "Where one of your rules above conflicts with a standard, follow the rule."
+#: The same rule for an Anton agent, whose memory follows its standards in the system prompt.
+STANDARDS_BEFORE_MEMORY_PRECEDENCE = (
+    "Where one of the rules in your memory below conflicts with a standard, follow the rule."
+)
 
 #: The ``source_name`` a standard's version stores for text the user typed or cleared in Cowork. No import sends it,
 #: since ``StandardWrite.source_name`` takes at least one character. NULL is an edit made outside Cowork, and any
@@ -179,16 +183,19 @@ def launch_standards(*, session: Session) -> dict[StandardSlot, str]:
     return texts
 
 
-def with_standards(*, memory_md: str, standards: Mapping[StandardSlot, str], flow_agent: FlowAgent) -> str:
-    """``memory_md`` and then the standards ``flow_agent`` takes, under their own heading. ``memory_md``
-    unchanged when it takes none that holds text."""
+def with_standards(
+    *, memory_md: str, standards: Mapping[StandardSlot, str], flow_agent: FlowAgent,
+    precedence: str = STANDARDS_PRECEDENCE,
+) -> str:
+    """``memory_md`` and then the standards ``flow_agent`` takes, under their own heading and ``precedence``, the
+    line that puts the user's rules first. ``memory_md`` unchanged when it takes none that holds text."""
     sections = [
         f"## {STANDARD_REGISTRY[kind].description}\n{text}"
         for kind, text in standards.items() if flow_agent in STANDARD_AGENTS[kind]
     ]
     if not sections:
         return memory_md
-    block = "\n\n".join((STANDARDS_HEADING, STANDARDS_PRECEDENCE, *sections))
+    block = "\n\n".join((STANDARDS_HEADING, precedence, *sections))
     return "\n\n".join(filter(None, (memory_md, block)))
 
 

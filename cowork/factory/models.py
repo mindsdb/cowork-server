@@ -969,6 +969,10 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     #: Micro-USD.
     usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
     input_tokens: int
+    usd_priced: int = Field(default=0, sa_type=sa.BigInteger, sa_column_kwargs={"server_default": "0"})
+    unpriced_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    unattributed_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    has_codex_measurements: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
 
 
 class MeasurementClock(FactoryModel, table=True):
@@ -1079,6 +1083,43 @@ class ClaudeUnkeyedToolCount(FactoryModel, table=True):
     hook_failures: int = 0
     reports: int = 0
     report_failures: int = 0
+
+
+
+class FactoryCodexTelemetryGap(FactoryModel, table=True):
+    """The first outstanding deadline for a Codex tab, or its visible warning after expiry."""
+
+    __tablename__ = "factory_codex_telemetry_gaps"
+    __table_args__ = (
+        sa.Index("ix_factory_codex_gap_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),
+    )
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    launch_seq: int
+    # NULL means the timer fired. A healthy match removes the row.
+    due_at: datetime | None = Field(sa_type=UTCDateTime)
+
+
+class FactoryCodexObservation(FactoryModel, table=True):
+    """A private, replayable projection of one Codex measurement, scoped to its authenticated launch."""
+
+    __tablename__ = "factory_codex_observations"
+    __table_args__ = (
+        sa.Index("ix_factory_codex_pair", "session_id", "launch_seq", "thread_id", "counts_key",
+                 "source", "matched", "at"),
+        sa.Index("ix_factory_codex_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),
+    )
+
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    launch_seq: int = Field(primary_key=True)
+    observation_id: str = Field(primary_key=True)
+    source: str
+    thread_id: str
+    counts_key: str | None = None
+    at: datetime = Field(sa_type=UTCDateTime)
+    due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    matched: bool = False
+    payload: dict[str, Any] = Field(sa_type=sa.JSON)
 
 
 class PendingMeasurement(FactoryModel, table=True):
@@ -1407,7 +1448,15 @@ class LibraryTraySendRow(FactoryModel, table=True):
     owner_user_id: str
     project_id: str
     page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE")
-    #: The recipient, the page's writer when the send was made.
+    #: Legacy sends carried the writer's passages for discussion.
+    recipient_kind: str = Field(default="writer", sa_column_kwargs={"server_default": "writer"})
+    recipient_reason: str = Field(default="wrote_page", sa_column_kwargs={"server_default": "wrote_page"})
+    intent: str = Field(default="discuss", sa_column_kwargs={"server_default": "discuss"})
+    summary: str | None = None
+    writer_context: str | None = None
+    engine_instruction_id: str | None = None
+    transfer_attempt_id: str | None = None
+    #: The current recipient authorized to read the carried notes.
     session_id: str
     agent_name: str
     harness: str
@@ -1649,9 +1698,10 @@ class FactoryRequestRecordRow(FactoryModel, table=True):
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     harness_session_id: str | None = Field(default=None)
     conversation_index: int
-    turn_index: int
+    turn_index: int | None
     schema_version: int
     request_id: str = Field(primary_key=True)
+    kind: str | None = None
     attempt_key: int = Field(primary_key=True)
     maker: str
     agent_id: str | None = Field(default=None)
@@ -1676,6 +1726,8 @@ class FactoryRequestRecordRow(FactoryModel, table=True):
     working_seconds: float
     usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)
     price_source: str
+    price_source_url: str | None = None
+    price_effective_from: date | None = None
     unpriced_reason: str | None = Field(default=None)
     #: The model that answered a MindsHub request in place of the model its
     #: requested alias named in the price catalog when the request settled (a
@@ -1803,3 +1855,18 @@ class FactoryPromptSubmission(FactoryModel, table=True):
     at: datetime = Field(sa_type=UTCDateTime)
     prompt: str
     spans: list[dict] = Field(sa_type=sa.JSON)
+
+
+class FactoryHookTimingRow(FactoryModel, table=True):
+    """How long the sidecar took to validate and queue one hook it handled
+    (``cowork.factory.hook_timings``). A row names the hook's event and none
+    of its session, user or text, so it outlives a records delete."""
+
+    __tablename__ = "factory_hook_timings"
+    __table_args__ = (sa.CheckConstraint("handling_ms >= 0", name="ck_factory_hook_timings_handling_ms"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    received_at: datetime = Field(sa_type=UTCDateTime, index=True)  # type: ignore[call-overload]
+    #: The hook's event name, such as ``PostToolUse``.
+    kind: str
+    handling_ms: float

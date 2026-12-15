@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Annotated, Any, AsyncIterator, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -58,6 +58,9 @@ from cowork.schemas.responses import (
 from cowork.schemas.artifact_card import ArtifactCard
 from cowork.streaming.addons import TurnAddon
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, model_wait_sse
+
+if TYPE_CHECKING:
+    from cowork.factory.worktree_file_routes import SessionWorkingFolders
 
 logger = logging.getLogger(__name__)
 
@@ -177,12 +180,17 @@ class TurnContext:
     doesn't write is marked as an earlier answer's when one of those answers
     wrote it in the same form with an origin other than none
     (figure_sources.mark_repeated_figures); nothing of that answer is
-    copied."""
+    copied.
+
+    ``working_folders`` is a Factory agent's turn's: the working folders its
+    session was given, outside the project, where the agent saves an image
+    ``generate_image`` draws in its checkout. None for any other turn."""
 
     question: str
     files: AgentFiles | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
     earlier_answers: tuple[EarlierAnswer, ...] = ()
+    working_folders: SessionWorkingFolders | None = None
 
 
 @dataclass(frozen=True)
@@ -801,7 +809,9 @@ def _image_project_path(literal: str, files: AgentFiles) -> str | None:
     return project_path if shared is not None and shared.path is not None else None
 
 
-def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
+def generated_images(
+    content: str, files: AgentFiles, *, working_folders: SessionWorkingFolders | None = None,
+) -> list[dict[str, str]]:
     """The images a ``generate_image`` result names, as project files the UI
     can fetch (``GET /projects/{name}/files-raw/{path}``): ``[{"path": ...}]``.
 
@@ -813,6 +823,11 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
     that resolves to no image file in the project, an attachment included, is
     left out, and a result that is not a JSON object or list (a refusal, an
     error) names none.
+
+    In a Factory agent's turn, an image outside the project that lies in one
+    of ``working_folders`` is named by its absolute path, which the agent tab
+    reads through the session's worktree file route
+    (``cowork.factory.worktree_file_routes.get_worktree_file``).
     """
     try:
         parsed = json.loads(content)
@@ -823,7 +838,7 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         for literal in names:
             if not literal.lower().endswith(_IMAGE_SUFFIXES):
                 continue
-            path = _image_project_path(literal, files)
+            path = _shown_image_path(literal, files=files, working_folders=working_folders)
             if path is None:
                 continue
             if {"path": path} not in images:
@@ -832,6 +847,19 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         if len(images) >= _MAX_IMAGES_PER_RESULT:
             break
     return images
+
+
+def _shown_image_path(
+    literal: str, *, files: AgentFiles, working_folders: SessionWorkingFolders | None,
+) -> str | None:
+    """The path the UI reads the image ``literal`` names by: its project path
+    (``_image_project_path``), or in a Factory agent's turn, for a file outside
+    the project, its absolute path in one of the session's working folders.
+    None for an attachment and for any other place."""
+    path = _image_project_path(literal, files)
+    if path is not None or working_folders is None or files.reported_file(literal) is not None:
+        return path
+    return working_folders.served_path(literal)
 
 
 async def format_responses_stream(
@@ -1137,14 +1165,19 @@ async def format_responses_stream(
             # The result's path is the one the agent's OS read: the project's
             # on the desktop, but a mount of the conversation's folder on a cloud
             # pod, which the UI cannot map. So the files it names are also
-            # given as project paths, the ones files-raw serves. Always present,
-            # empty when none resolves to an image in the project, so the UI
-            # shows nothing rather than guessing from the raw path, which on a
-            # pod can name a different file at the project root.
+            # given as project paths, the ones files-raw serves, or for a
+            # Factory agent's checkout the absolute paths its worktree file
+            # route serves. Always present, empty when none resolves to an
+            # image the UI can read, so the UI shows nothing rather than
+            # guessing from the raw path, which on a pod can name a different
+            # file at the project root.
             images: list[dict[str, str]] = []
             if turn_context.files is not None:
                 try:
-                    images = await asyncio.to_thread(generated_images, event.content, turn_context.files)
+                    images = await asyncio.to_thread(
+                        generated_images, event.content, turn_context.files,
+                        working_folders=turn_context.working_folders,
+                    )
                 except Exception:
                     # Never fail the turn over showing an image: the content
                     # still names the file.

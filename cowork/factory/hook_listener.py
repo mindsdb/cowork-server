@@ -236,7 +236,8 @@ async def start_hook_listener(api: FastAPI, *, factory_store: str | None = None)
 
     home = cowork_home()
     db_uri = factory_store or get_app_settings().database.uri
-    app = create_hook_app(db_uri=db_uri, account_home=home)
+    # Only a factory store has the timings' table.
+    app = create_hook_app(db_uri=db_uri, account_home=home, keep_timings=factory_store is not None)
     if factory_store is not None:
         from cowork.factory.claude_mail_feedback import pending_feedback
 

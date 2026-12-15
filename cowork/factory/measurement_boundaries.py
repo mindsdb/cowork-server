@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory.events import Stopped, TurnEnded, TurnStarted
-from cowork.factory.models import FactoryEventRow, PendingMeasurement
+from cowork.factory.models import FactoryEventRow, MeasurementClock, PendingMeasurement
 
 
 #: An event's turn index, spelled as ``ix_factory_event_turn_boundary`` spells it so SQLite can use that index.
@@ -25,9 +25,14 @@ def _key(session_id: str, turn_index: int, kind: str):
 
 def last_turn_index(*, db: Session, session_id: str) -> int | None:
     """The highest turn index any source stored for the session. Turn indexes span its launches."""
-    return db.exec(select(sa.func.max(_TURN_INDEX)).where(
+    journal = db.exec(select(sa.func.max(_TURN_INDEX)).where(
         FactoryEventRow.session_id == session_id, col(FactoryEventRow.kind).in_(("turn.started", "turn.ended")),
     )).one()
+    # A Codex /compact can own a measured turn with no user-prompt journal entry.
+    measured = db.exec(select(sa.func.max(MeasurementClock.turn_index)).where(
+        MeasurementClock.session_id == session_id,
+    )).one()
+    return max(journal or 0, measured or 0) if journal is not None or measured is not None else None
 
 
 def recorded_stop(session: Session, session_id: str, turn_index: int) -> datetime | None:

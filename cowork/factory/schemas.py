@@ -17,6 +17,7 @@ from cowork.factory.go_records import GoPick
 from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
+from cowork.factory.prices import UnpricedReason
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
 
@@ -163,6 +164,8 @@ class SnapshotSessionRow(SessionRow):
     #: no end, so the row keeps its state and the next start's restore
     #: relaunches it.
     owes_start_line: bool
+    #: True once the current Codex tab launch has waited 30 seconds for request telemetry.
+    codex_telemetry_missing: bool = False
     #: The listed page of an analysis kind (``library_contracts.ANALYSIS_KINDS``)
     #: the agent most recently saved with ``library_write`` in its project: its
     #: own page or a page it saves through an update grant, whichever it saved
@@ -207,9 +210,12 @@ class SessionCost(BaseModel):
     #: request got that model. A request on the user's own Claude sign-in never
     #: names one.
     served_by: list[str] = Field(default_factory=list)
-    #: True when a launch of the agent left Cowork's telemetry out
-    #: (``telemetry`` ``user_exporter``), or its row's ``watch_codes`` hold
-    #: ``cost_unavailable``: either way requests can be missing from the totals.
+    #: True when the agent's telemetry state (``cowork.factory.coverage.telemetry_states``)
+    #: is off or not arriving: a launch left Cowork's telemetry out
+    #: (``telemetry`` ``user_exporter``), or no request record reached a turn
+    #: that ended over 30 seconds earlier. Also true when its row's
+    #: ``watch_codes`` hold ``cost_unavailable``. Either way requests can be
+    #: missing from the totals.
     cost_unavailable: bool
 
 
@@ -227,6 +233,9 @@ class TodayTotals(BaseModel):
     unpriced_requests: NonNegativeInt = 0
     #: The working time of the owner's turns that began at or after ``since``.
     working_seconds: float = 0
+    #: The owner's listed agents whose cost is unavailable (``SessionCost.cost_unavailable``), so the total leaves
+    #: their spend out.
+    agents_without_cost: NonNegativeInt = 0
 
 
 #: The most answered change cards ``FactoryState.recent_change_cards`` lists.
@@ -434,7 +443,8 @@ class WorkItemEventsPage(BaseModel):
 
 
 #: The coverage route's path, relative to the factory router, which serves
-#: under ``/api/v1/factory``. No route serves this body yet. cowork's
+#: under ``/api/v1/factory``. ``cowork.factory.coverage_routes`` serves the
+#: body, which ``cowork.factory.coverage.read_factory_coverage`` reads. cowork's
 #: src/renderer/cowork/factory/health/coverage.ts mirrors the path, the
 #: literals and the models below. Change both sides together.
 FACTORY_COVERAGE_PATH = "/coverage"
@@ -442,7 +452,9 @@ FACTORY_COVERAGE_PATH = "/coverage"
 #: Whether an open session's telemetry reaches Cowork. ``off_user_exporter``:
 #: its launch recorded ``telemetry`` ``user_exporter``. ``off_nothing_arriving``:
 #: Cowork's telemetry block was set but no request record arrived for a turn
-#: that ended over 30 seconds earlier. ``not_used``: the session's requests
+#: that ended over 30 seconds earlier. ``codex_not_arriving``: a Codex tab's
+#: launch recorded ``telemetry`` ``user_exporter``, so Cowork's telemetry
+#: never reaches it. ``not_used``: the session's requests
 #: reach the records another way (Code mode's proxy, Anton's sink).
 TelemetryState = Literal["on", "off_user_exporter", "off_nothing_arriving", "codex_not_arriving", "not_used"]
 
@@ -453,6 +465,11 @@ LaunchPath = Literal["claude_own_login", "claude_mindshub", "codex_tab", "codex_
 #: The harnesses engineers are counted by, with Codex's tab and engine counted
 #: as one harness.
 EngineerHarness = Literal["claude_code", "codex", "anton"]
+
+#: Who pays for an Anton request. An Anton launch records no MindsHub-or-key
+#: choice, so every Anton session's requests count under ``mindshub``; a
+#: per-request payer arrives with the call records of key-paid Anton calls.
+AntonPayer = Literal["mindshub"]
 
 
 class CoverageGroup(BaseModel):
@@ -476,7 +493,16 @@ class CoverageGroup(BaseModel):
     #: Turns with ``complete`` false, counted apart, since some of their
     #: requests may be missing.
     incomplete_turns: NonNegativeInt
+    #: The requests of the group's turns, complete or not, by who made them.
+    #: The counts below cover the same requests.
     requests_by_maker: dict[Maker, NonNegativeInt] = Field(default_factory=dict)
+    #: Requests with a list price.
+    priced_requests: NonNegativeInt = 0
+    #: Requests with no list price (``usd_list`` empty, as the rollups count
+    #: ``unpriced_requests``), by the ``unpriced_reason`` the pricing gave.
+    unpriced_requests_by_reason: dict[UnpricedReason, NonNegativeInt] = Field(default_factory=dict)
+    #: An Anton group's requests by payer; empty for every other harness.
+    anton_requests_by_payer: dict[AntonPayer, NonNegativeInt] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _turns_with_requests_fit_in_turns(self) -> Self:

@@ -230,6 +230,7 @@ NEXT_ASK_CASES: list[tuple[str, Any, bool]] = [
     ("the work item is done", _item(state="done"), False),
     ("the next agent runs on the user's own Claude sign-in", _proposal(launch_mode="own_login"), False),
     ("the next agent runs in a Codex tab", _proposal(harness="codex_tab", launch_mode=None, model=None, effort="high"), False),
+    ("the next agent runs on Anton", _proposal(harness="anton", launch_mode=None, model=None, effort=None), False),
     ("the person's own picks for the agent run on their Claude sign-in", _own(launch_mode="own_login"), False),
     ("the person's own picks for the agent run in a Codex tab", _own(harness="codex_tab", launch_mode=None), False),
     ("the start failed and its ask opened again", _row(launch_failure_reason="spawn_failed"), False),

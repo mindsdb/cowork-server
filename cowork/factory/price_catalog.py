@@ -1,7 +1,7 @@
 """Read the Factory's dated price snapshot and the shared MindsHub catalog."""
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from importlib.resources import files
 from typing import Annotated, Literal
@@ -37,8 +37,22 @@ class PriceEntry(BaseModel):
     usd_per_mtok_output_long: Rate | None = None
     usd_per_mtok_cache_read_long: Rate | None = None
     usd_per_mtok_cache_write_long: Rate | None = None
-    source: Literal["mindshub_catalog"] = "mindshub_catalog"
+    source: Literal["mindshub_catalog", "provider_page"] = "mindshub_catalog"
     source_url: str = "https://mindshub.ai/pricing"
+
+
+class ProviderPagePrice(PriceEntry):
+    """A bundled OpenAI price for a model missing from the live catalog."""
+
+    provider: Literal["openai"] = "openai"
+    source: Literal["provider_page"] = "provider_page"
+    source_url: str = Field(pattern=r"^https://")
+    effective_from: date
+
+
+# Every publicly priced model in the recorded Codex picker is in the bundled catalog.
+# A model without a published price stays unpriced.
+CODEX_PROVIDER_PRICES: dict[str, ProviderPagePrice] = {}
 
 
 def _usd_from_price_point(value: object) -> Decimal:

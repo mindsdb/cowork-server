@@ -34,14 +34,14 @@ from cowork.factory.events import ReasonData, SessionEnded
 from cowork.factory.go_records import GoPick, engine_task_mode
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.memory_versions import save_standard
-from cowork.factory.models import KindOfWorkRow
+from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorkItemRow, KindOfWorkRow
 from cowork.factory.records import read_interventions, read_session_record
 from cowork.factory.session_rows import read_session_state
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS, starter_skill_names
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
 from cowork.factory.work_items import get_work_item
-from cowork.factory.write_path import write_transaction, writer_lock
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 from cowork.harnesses.memory.registry import StandardSlot
 from cowork.models.project import Project
 from cowork.services.skills import SkillService
@@ -827,6 +827,40 @@ async def test_failed_launch_commit_cannot_run_unbound_and_same_go_can_retry(api
         retry = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
         assert retry.status_code == 200, retry.text
         await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+
+
+async def test_an_engine_start_that_fails_after_its_item_closed_keeps_the_go_answered(
+    api, body, local_engine, factory_home, monkeypatch,
+):
+    """Thread start can fail after the go commits. When the work item closed meanwhile, no go on it can start, so
+    the failure ends the launch and binds its cancellation, and the go's ask stays answered rather than reopening."""
+    from cowork.factory import launch_routes
+
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    session_id = str(uuid4())
+
+    def closing_creator(*, db_uri):
+        def create_task(*, body, factory_workspace):
+            factory_workspace.before_start()
+            with write_transaction(db_uri=db_uri) as db:
+                db.get(FactoryWorkItemRow, receipt["id"]).state = "dropped"
+            raise RuntimeError("thread start failed")
+
+        return create_task
+
+    monkeypatch.setattr(launch_routes, "engine_task_creator", closing_creator)
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        failed = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+    assert (failed.status_code, failed.json()["detail"]) == (409, "engine_start_failed")
+    assert not engine.prompts and not service.list_sessions().items
+    assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        go = db.get(AskRow, receipt["proposal_ask_id"])
+        assert (go.state, go.launch_session_id) == ("answered", session_id)
+        assert db.get(FactoryLaunchCancellation, session_id).ask_id == go.ask_id
 
 
 async def test_setup_failure_requires_start_anyway_and_checked_reservation(api, body, local_engine, factory_home, monkeypatch):

@@ -35,6 +35,7 @@ from cowork.common.logger import log_context
 from cowork.streaming import answers, turn_claim
 from cowork.streaming.buffer import RedisStreamBuffer, StreamBuffer
 from cowork.streaming.turn_claim import TurnClaim, TurnClaimUnavailable
+from cowork.factory.input_contracts import TrayInput
 from cowork.streaming.turn_observers import TurnContext, TurnObservation, TurnPicks, observe_turn
 from cowork.turnqueue.redis_client import DISCARDED_CANCEL_REASON, SYNC_CALL_BUDGET_S, redis_deadline
 
@@ -226,6 +227,10 @@ class TurnLifecycle:
     identity: RunIdentity = field(default_factory=RunIdentity)
     zdr: ZdrState | None = None
     wrap_up_attempt_id: str | None = None
+    # Created only when a launcher needs the producer's first durable write before replying.
+    question_or_end: asyncio.Event | None = field(default=None, repr=False, compare=False)
+    before_start: Callable[[], Awaitable[None]] | None = None
+    tray_input: TrayInput | None = None
 
     def note_zdr(self, state: ZdrState) -> None:
         """Record the ZDR state the turn read, unless one is recorded already."""
@@ -275,6 +280,16 @@ class RunHandle:
     def note_ended(self, task: asyncio.Task) -> None:
         """Done callback of ``task``: note when it ended."""
         self.ended_at_monotonic = task.get_loop().time()
+        if self.lifecycle.question_or_end is not None:
+            self.lifecycle.question_or_end.set()
+
+    async def wait_for_saved_question(self) -> bool:
+        """Wait for this run's first committed question, or return False when it ends before saving one."""
+        if not self.lifecycle.saved_question and not self.task.done():
+            if self.lifecycle.question_or_end is None:
+                self.lifecycle.question_or_end = asyncio.Event()
+            await self.lifecycle.question_or_end.wait()
+        return self.lifecycle.saved_question
 
     def request_cancel(self) -> bool:
         """Signal this captured task, without waiting for its persistence to finish."""
@@ -521,6 +536,8 @@ async def mark_question_saved(*, lifecycle: TurnLifecycle, conversation_id: str)
     conversation's turns, so it is not stamped.
     """
     lifecycle.saved_question = True
+    if lifecycle.question_or_end is not None:
+        lifecycle.question_or_end.set()
     from cowork.streaming.backend import get_backend
 
     if get_backend() != "redis" or lifecycle.discarded:
@@ -867,8 +884,15 @@ class RunRegistry:
                 observation = await observe_turn(context=TurnContext(
                     conversation_id=conversation_id, turn_id=turn_id, run_id=lifecycle.identity.run_id,
                     interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
-                    picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id,
+                    picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id, tray_input=lifecycle.tray_input,
                 ))
+                if lifecycle.before_start is not None:
+                    try:
+                        await lifecycle.before_start()
+                    except BaseException:
+                        if published:
+                            await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
+                        raise
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the
                 # registry either refuses this turn here or finds it in _by_cid.

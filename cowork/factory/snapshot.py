@@ -32,6 +32,7 @@ from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_answer
+from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, holds_launch, plan_picks, suggests_picks
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
@@ -609,6 +610,10 @@ def _read_snapshot(
         held_gos = held_approvals_in_transaction(
             session=session, session_ids=[row.session_id for row in rows if row.harness == "claude_code"],
         )
+        missing = missing_telemetry(
+            session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
+        )
+        costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch,
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
@@ -618,14 +623,17 @@ def _read_snapshot(
             recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
             sessions=[
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
-                                   latest_page=pages.get(row.session_id),
+                                   latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
                                    plan_go_held=holds_launch(held=held_gos.get(row.session_id), launch_seq=row.launch_seq))
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),
             unread=read_unread(session=session, user_id=owner_user_id) if owner_user_id is not None else [],
-            session_costs=read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id),
-            today=read_today(session=session, owner_user_id=owner_user_id, since=local_midnight(now=now)),
+            session_costs=costs,
+            today=read_today(
+                session=session, owner_user_id=owner_user_id, since=local_midnight(now=now),
+                agents_without_cost=sum(cost.cost_unavailable for cost in costs),
+            ),
         )
 
 

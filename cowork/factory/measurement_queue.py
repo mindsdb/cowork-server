@@ -190,6 +190,11 @@ def submit_request(*, session: Session, owner: FactorySessionRecordRow, request:
     result = QueueResult()
     if _duplicate(session, request):
         return result
+    if request.turn_index is None:
+        # The Codex receiver has reconciled this observation through its deadline.
+        # It identifies a conversation but cannot establish any foreground interval.
+        settle(session, request, 0)
+        return QueueResult(stored=1)
     clock = session.get(MeasurementClock, (request.session_id, request.turn_index))
     request = resolve_conversation(session, request, clock, owner)
     if clock is None:

@@ -156,7 +156,7 @@ async def test_the_snapshot_answers_the_newest_seq_and_the_epoch(stream_server):
         "sessions": [], "work_items": [], "unread": [], "session_costs": [],
     }
     assert datetime.fromisoformat(today.pop("since")) in {first_midnight, last_midnight}
-    assert today == {"usd_priced": 0, "unpriced_requests": 0, "working_seconds": 0}
+    assert today == {"usd_priced": 0, "unpriced_requests": 0, "working_seconds": 0, "agents_without_cost": 0}
 
 
 @pytest.mark.usefixtures("work_item_ids_against_creation_order")

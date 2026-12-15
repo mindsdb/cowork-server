@@ -32,6 +32,7 @@ import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -124,6 +125,7 @@ _SCRUBBED_FOLDED = tuple(prefix.lower() for prefix in SCRUBBED_PREFIXES)
 RefusalCode = Literal[
     "base_branch_missing", "checkout_failed", "branch_taken", "agent_writes_code", "no_repository_selected",
     "no_remote_repository", "worktrees_folder_project_unavailable", "worktrees_folder_default_unavailable",
+    "anton_git_source_unwritable", "anton_port_name_not_supported",
 ]
 
 
@@ -333,12 +335,31 @@ def without_cowork_variables(environment: dict[str, str]) -> dict[str, str]:
     return {name: value for name, value in environment.items() if not name.lower().startswith(_SCRUBBED_FOLDED)}
 
 
+_git_deadline: ContextVar[float | None] = ContextVar("factory_git_deadline", default=None)
+
+
+@contextmanager
+def git_deadline(deadline: float) -> Iterator[None]:
+    """Share one remaining launch budget among the worktree's Git checks."""
+    token = _git_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _git_deadline.reset(token)
+
+
 class _FactoryGit(GitRunner):
     """Code mode's Git runner. A failed command whose only text is Git's
     progress line, as when a post-checkout hook fails ``git worktree add``,
     also names Git's exit status."""
 
     def run(self, cwd: Path, *args: str, check: bool = True, **options: Any) -> CompletedProcess[str]:
+        deadline = _git_deadline.get()
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise WorkspaceError("Factory checkout verification timed out")
+            options["timeout"] = min(left, options.get("timeout", 120))
         result = super().run(cwd, *args, check=False, **options)
         if check and result.returncode != 0:
             raise WorkspaceError(git_failure(result))
@@ -828,22 +849,67 @@ def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorksp
     return tuple(paths)
 
 
+class ReaderMoved(WorktreeRefused):
+    """A reader's detached checkout left the revision Factory prepared it at: another commit, or a branch."""
+
+    def __init__(self) -> None:
+        super().__init__("checkout_failed", "The reader no longer holds its recorded revision")
+
+
+def _at_revision(*, row: FactoryWorktree, path: Path) -> bool:
+    git = _manager(_row_root(row)).git
+    at = git.run(path, "rev-parse", "--show-toplevel", "HEAD").stdout.splitlines()
+    return (len(at) == 2 and Path(at[0]) == path and at[1] == row.commit
+            and git.run(path, "symbolic-ref", "--quiet", "HEAD", check=False).returncode == 1)
+
+
+def reader_left_revision(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether one of a reader's detached checkouts now holds another revision or a branch. A checkout Git can't
+    read here is left to ``checkout_gone`` when its folder is gone, and to the turn's own check otherwise."""
+    for row in _session_rows(session, owner_user_id=owner, session_id=session_id):
+        if row.kind != "worktree" or row.removed_at is not None or row.resource_id is None:
+            continue
+        try:
+            path = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{row.resource_id}")
+            if path.is_dir() and not _at_revision(row=row, path=path):
+                return True
+        except (WorktreeRefused, WorkspaceError, OSError):
+            continue
+    return False
+
+
+def checkout_gone(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether a folder Cowork made for the session's agent is no longer a folder on disk, as when the person deleted
+    it: a branch folder the agent leases, or else one of its own folders, the ones ``engine_workspaces`` hands its
+    turn. The Project's own folders are the person's, and the turn's own check reads them."""
+    from cowork.factory.branch_worktrees import branch_leases
+
+    rows = ([entry.folder for entry in branch_leases(session=session, session_id=session_id)]
+            or _session_rows(session, owner_user_id=owner, session_id=session_id))
+    return any(row.kind != "project_folder" and row.removed_at is None and not Path(row.path).is_dir() for row in rows)
+
+
 def engine_workspaces(
     *, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
+    resumed_reader: bool = False, confined_anton_writer: bool = False,
 ) -> tuple[TaskWorkspace, ...]:
     """Read only the folders prepared for this owner, workspace reservation and work item."""
     from cowork.factory.branch_worktrees import session_folders, verify_folder
 
     branch_rows = session_folders(session=session, session_id=session_id, owner=owner)
+    project = _project(session, project_id=item.project_id) if confined_anton_writer else None
     for entry in branch_rows:
-        verify_folder(manager=_manager(_row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch)
+        verify_folder(manager=_manager(_row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch,
+                      confined_project=Path(project.folder) if project else None)
     if bool(branch_rows) != (flow_agent in WRITERS):
         raise WorktreeRefused("checkout_failed", "The prepared Factory workspace does not match the agent's role")
     rows = [entry.folder for entry in branch_rows] if branch_rows else _session_rows(session, owner_user_id=owner, session_id=session_id)
     setup = _last_setup(rows)
-    if (not branch_rows and not _same_selection(rows, item, retired_branch_tips(session=session, work_item_id=item.id))) or (setup and not setup.ok and not allow_failed_setup):
+    selection_changed = not branch_rows and not resumed_reader and not _same_selection(
+        rows, item, retired_branch_tips(session=session, work_item_id=item.id),
+    )
+    if selection_changed or (setup and not setup.ok and not allow_failed_setup):
         raise WorktreeRefused("checkout_failed", "Factory workspace setup is incomplete")
-    project: _ProjectFolders | None = None
     result = []
     for row in rows:
         if row.work_item_id != item.id or row.removed_at is not None or row.prepared_at is None:
@@ -859,6 +925,8 @@ def engine_workspaces(
             expected_path = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{name}")
         if not path.is_dir() or path.resolve() != expected_path:
             raise WorktreeRefused("checkout_failed", "The prepared Factory folder has moved")
+        if resumed_reader and not branch_rows and row.kind == "worktree" and not _at_revision(row=row, path=expected_path):
+            raise ReaderMoved()
         # Factory owns removal of its detached worktrees. Code runs in place
         # inside those folders and never uses the user's original checkout.
         result.append(TaskWorkspace(
@@ -1539,11 +1607,17 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
             # Keep this check inside the same session lock as prepare and restore. A retry
             # cannot remove folders the replacement process has already acquired.
             launch = launch_for_sequence(session=session, session_id=session_id, expected_seq=expected_seq)
-            if expected_seq is None and launch is not None and launch.harness == "codex_engine":
+            if expected_seq is None and launch is not None and launch.harness in ("codex_engine", "anton"):
                 # An engine prepare may have queued this release before its go
                 # committed. Only the confirmed launch can release it now.
                 if active_launch_in_transaction(session=session, session_id=session_id) is not None:
                     raise LaunchSequenceError(status_code=428, detail="X-Cowork-Launch-Seq is required for the active engine launch")
+            if launch is not None and launch.harness == "anton":
+                from cowork.factory.engine_branch_use import engine_branch_busy
+
+                if (engine_branch_busy(db_uri=db_uri, session_id=session_id)
+                        or active_launch_in_transaction(session=session, session_id=session_id) is not None):
+                    raise LaunchSequenceError(status_code=409, detail="The Anton agent is still using its working folders.")
             if release_in_transaction(session=session, session_id=session_id, owner=owner_user_id):
                 return []
             if not rows:

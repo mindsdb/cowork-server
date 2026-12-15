@@ -3,8 +3,9 @@
 ``auto_answer`` is the whole allow-list. It answers four kinds of ask and every other ask waits on the user:
 
 - a next-agent ask that an agent's hand-off or the sign-off before it opened: Start, on the picks the ask
-  opened on, when the person's own picks for that agent run on MindsHub too, so a suggestion never moves an
-  Auto start onto other billing. An ask opened again after a start that failed or that the person ended waits;
+  opened on, when they start Claude · MindsHub or Codex · MindsHub and the person's own picks for that agent run
+  on MindsHub too, so a suggestion never moves an Auto start onto other billing. An Anton agent's start waits,
+  and so does an ask opened again after a start that failed or that the person ended;
 - Build's, Debug's and Review's own Claude Code plan, a split Build plan and a Codex · MindsHub writer's plan:
   the approval, as written, with the effort and Ultracode the plan suggested. Auto restarts an agent for its
   plan's suggestion once, and approves each later plan of that agent for the process as it runs. While an
@@ -86,7 +87,9 @@ NOT_STARTED_BECAUSE: dict[NotStartedReason, str] = {
 }
 _LAUNCH_FAILED_BECAUSE = "its launch failed"
 
-_HARNESS_LABELS: dict[str, str] = {"claude_code": "Claude · MindsHub", "codex_engine": "Codex · MindsHub"}
+#: The harnesses Auto starts an agent on, each with the name its decision log gives it. A Codex tab runs on the
+#: person's own sign-in, and an Anton agent's start waits on the user.
+_HARNESS_LABELS: dict[StartHarness, str] = {"claude_code": "Claude · MindsHub", "codex_engine": "Codex · MindsHub"}
 
 
 class SkipsAsksRead(Protocol):
@@ -148,7 +151,7 @@ def _start_pick(
     # work item page's Start and of an agent that ended without a hand-off, and a send back opens a run again.
     if (handoff is None or handoff.kind != "next" or handoff.redo_of is not None or row.source != "sidecar"
             or proposal is None or proposal.proposed_by_session_id is not None
-            or proposal.harness not in get_args(StartHarness)
+            or proposal.harness not in _HARNESS_LABELS
             or not runs_on_mindshub(harness=proposal.harness, launch_mode=proposal.launch_mode)):
         return None
     # A start that failed, or that the person ended while it started, opens its ask again. Starting it again
