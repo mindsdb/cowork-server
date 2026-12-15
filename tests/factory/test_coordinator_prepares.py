@@ -17,7 +17,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.model_menu import FactoryModelMenu, ModelMenuEntry, model_menu, record_model_menu
-from cowork.factory.models import AskRow, FactorySendRecordRow, FactoryWorkItemRow
+from cowork.factory.models import AskRow, FactorySendRecordRow, FactoryWorkItemRow, KindOfWorkRow
 from cowork.factory.records import read_session_record
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import FactoryStartRequest
@@ -27,6 +27,7 @@ from cowork.factory import start_box
 from tests.factory import test_start_box
 from tests.factory.test_pr_fix_start import TARGET as PR_TARGET
 from tests.factory.test_pr_fix_start import pr_body  # noqa: F401 - a fixture
+from tests.factory.test_codex_tab import codex_check
 from tests.factory.test_launch_go import BEARER, OWNER, WINDOW, check
 from tests.factory.test_start_box import START
 
@@ -75,10 +76,10 @@ def _suggest_picks_off(home) -> None:
                             settings=FactoryWorkSettings(suggest_picks=False, new_work_item_mode="manual"))
 
 
-async def _opening(client, project_id: str, kind: str | None) -> dict:
+async def _opening(client, project_id: str, kind: str | None, harness: str = "claude_code") -> dict:
     # The Start box leaves the kind out of its read for a Start with no kind of work.
     result = await client.get(FACTORY_START_PREFILL_PATH, headers=START, params={
-        **({"work_kind": kind} if kind else {}), "project_id": project_id, "harness": "claude_code",
+        **({"work_kind": kind} if kind else {}), "project_id": project_id, "harness": harness,
     })
     assert result.status_code == 200, result.text
     return result.json()
@@ -356,8 +357,10 @@ CODEX_TAB = HarnessPick(harness="codex_tab", model="gpt-sol-6-1", effort="ultra"
     ("thorough with another model", FEATURE, SONNET, "thorough", (SONNET, "high", False)),
     ("lean on a Codex tab", CODEX_TAB, None, "lean", ("gpt-sol-6-1", "low", False)),
     ("thorough on a Codex tab", CODEX_TAB, None, "thorough", ("gpt-sol-6-1", "ultra", False)),
-    # A model the Claude Code menu lists moves a Codex row to Claude Code, where ultra becomes the highest below it.
-    ("a Claude model over a Codex row", CODEX_TAB, SONNET, "thorough", (SONNET, "max", False)),
+    # The suggestion never moves the row's harness, so a model from the Claude Code menu leaves a Codex row its own
+    # model, and the depth maps onto that model's levels on the Codex tab.
+    ("a Claude model over a Codex row, thorough", CODEX_TAB, SONNET, "thorough", ("gpt-sol-6-1", "ultra", False)),
+    ("a Claude model over a Codex row, lean", CODEX_TAB, SONNET, "lean", ("gpt-sol-6-1", "low", False)),
 ])
 def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project, case, row, model, depth, expected):
     _launch_coordinator(factory_home.db_uri, factory_work_item_project)
@@ -373,6 +376,65 @@ def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project
             session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
         )
     assert tuple(recommendation) == expected
+
+
+def test_a_start_while_no_menu_is_known_keeps_the_rows_model(
+    factory_home, factory_work_item_project, monkeypatch,
+):
+    """A sidecar that restarted knows no menu until the window names it again, so it can't tell which harness the
+    suggested model came from, and the row keeps its own model."""
+    _launch_coordinator(factory_home.db_uri, factory_work_item_project)
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: []}))
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Split the auth module"))
+    _suggest(factory_home, factory_work_item_project, item.id, model=SONNET, depth="thorough")
+    monkeypatch.setattr("cowork.factory.coordinator_suggestions.model_menu", lambda **kwargs: None)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        recommendation = suggested_recommendation(
+            session=session, db_uri=factory_home.db_uri, item=item, opening=FEATURE, opening_kind=None,
+        )
+    assert tuple(recommendation) == (OPUS, "high", False)
+
+
+@pytest.mark.parametrize(("case", "codex_row", "pick"), [
+    # On Small fix's Claude Code row, the suggested model takes the row's place at Lean's low.
+    ("a Claude row takes the model", False, {"model": OPUS, "effort": "low", "ultracode": False}),
+    # On a Codex tab row the box keeps the row's model, since a suggestion never moves the harness, at Lean's low.
+    ("a Codex row keeps its model", True, {"harness": "codex_tab", "model": GPT, "effort": "low", "ultracode": False}),
+])
+async def test_a_start_on_the_shown_picks_takes_a_suggested_model_only_on_the_menus_harness(
+    api, body, factory_home, case, codex_row, pick,
+):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: []}))
+    harness = pick.get("harness", "claude_code")
+    if codex_row:
+        with write_transaction(db_uri=factory_home.db_uri) as session:
+            session.add(KindOfWorkRow(
+                id="small-fix-on-codex", owner_user_id=OWNER, project_id=body["project_id"], work_kind="small_fix",
+                harness="codex_tab", model=GPT, effort="high", ultracode=False, mode="manual",
+            ))
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], model=OPUS, depth="lean")
+        opening = await _opening(client, body["project_id"], "small_fix", harness=harness)
+        assert opening["prefill"]["harness"] == harness
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": pick,
+        })
+        assert posted.status_code == 201, posted.text
+        session_id = str(uuid4())
+        launch = await (codex_check if codex_row else check)(
+            client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"],
+        )
+        assert launch.status_code == 200, launch.text
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.recommended.model_dump(), record.launch.took) == (
+        {"model": pick["model"], "effort": "low"}, "recommendation")
 
 
 @pytest.mark.parametrize("source", ["menu", "catalog"])

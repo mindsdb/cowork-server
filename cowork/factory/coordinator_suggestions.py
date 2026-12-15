@@ -223,9 +223,11 @@ def suggested_recommendation(
     The suggestion lays its picks over the row of the work item's kind, or of the suggested kind when the item has
     none: ``opening`` when it was read for that kind, and otherwise the kind's row as the Start box's prefill and
     ``work_item_get``'s ``kind_rows`` read it (``kind_of_work.resolve_start_prefill``). So a Start on the picks the
-    card showed reads the same whether the card applied the suggested kind first or not. A suggested model runs on
-    the harness whose menu listed it, and a depth maps onto the levels that harness takes for the start's model
-    (``_levels``, ``_depth_effort``). An effort the proposal can't keep as recommended records the harness's own.
+    card showed reads the same whether the card applied the suggested kind first or not. The suggestion never moves
+    the row's harness: its model applies only to a row on the harness whose menu listed it, as the window's box
+    applies it, and a row on another harness, or a start while no menu is known, keeps the row's model. A depth maps
+    onto the levels the row's harness takes for the start's model (``_levels``, ``_depth_effort``). An effort the
+    proposal can't keep as recommended records the harness's own.
     None when the work item holds no suggestion, or while "Suggest each agent's picks" is off; a setting that can't
     be read raises, as the Start's own reads do."""
     row = session.get(FactoryCoordinatorSuggestionRow, item.id)
@@ -237,13 +239,13 @@ def suggested_recommendation(
             session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=kind, mode=item.mode,
         ).prefill
     menu = model_menu(db_uri=db_uri, owner=item.owner_user_id)
-    harness = menu.harness if row.model is not None and menu is not None else opening.harness
-    model = row.model if row.model is not None else (opening.model if harness == opening.harness else None)
+    on_menu = menu is not None and menu.harness == opening.harness
+    model = row.model if row.model is not None and on_menu else opening.model
     effort = _depth_effort(
         depth=row.depth, row_effort=opening.effort,
-        levels=_levels(session=session, menu=menu, harness=harness, model=model),
+        levels=_levels(session=session, menu=menu, harness=opening.harness, model=model),
     )
-    ultracode = row.depth != "lean" and harness == "claude_code" and opening.ultracode
+    ultracode = row.depth != "lean" and opening.harness == "claude_code" and opening.ultracode
     return StartRecommendation(model=model, effort=_recordable_effort(effort), ultracode=ultracode)
 
 
