@@ -123,11 +123,19 @@ class FactoryStartRequest(BaseModel):
         default=None, exclude_if=lambda value: value is None,
     )
     #: True while the project's coordinator takes the prepare line the window types after this Start: the Start then
-    #: creates the Draft and opens its first agent's card with no go, and the user's Start on that card starts it.
+    #: creates the Draft and opens Start work's card with no go, and the user's Start on that card starts it.
     #: False records the click as the go and starts the agent at once. The window decides it from the coordinator's
-    #: state; the sidecar refuses true for a project with no coordinator session at all (``NO_COORDINATOR``).
-    #: Left out at its default, so a retry from an older window still hashes to its stored digest.
+    #: state; the sidecar refuses true for a project with no coordinator session at all (``NO_COORDINATOR``), and
+    #: reads it as false where the first agent isn't Start work (``waits_for_the_coordinator``). Left out at its
+    #: default, so a retry from an older window still hashes to its stored digest.
     coordinator_prepares: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+
+    @property
+    def waits_for_the_coordinator(self) -> bool:
+        """Whether this Start leaves its first agent's card waiting for the user's Start while the coordinator
+        prepares the work item. Only Start work's card waits: PR review's and Fix my PR's Review start on the box's
+        click, as their Start always records it as the go, whatever the window sends."""
+        return self.coordinator_prepares and first_agent(self.work_kind) == "start_work"
 
     @field_validator("opening")
     @classmethod
@@ -542,7 +550,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             if request.work_kind == PR_FIX and pr is None:
                 # A replay found a row that has gone again: check the PR as a first click does.
                 raise AskError(status_code=409, body={"reason": "start_request_conflict"})
-            if request.coordinator_prepares and project_coordinator_launch(
+            if request.waits_for_the_coordinator and project_coordinator_launch(
                 session=session, owner=owner, project_id=str(request.project_id),
             ) is None:
                 # No coordinator could prepare the work, so its card would wait on a line nobody reads.
@@ -563,7 +571,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             else:
                 item = _start_todo(session=session, owner=owner, request=request, draft=draft, pr=pr, mode=mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
-            if not request.coordinator_prepares:
+            if not request.waits_for_the_coordinator:
                 _record_click(
                     session=session, db_uri=db_uri, row=row, proposal=proposal, pick=request.pick,
                     memory_level=request.memory_level,

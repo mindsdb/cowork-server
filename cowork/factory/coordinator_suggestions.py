@@ -19,14 +19,14 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import NamedTuple, get_args
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import SuggestedPicks
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort
+from cowork.factory.contract import ClaudeStartEffort, CodexEffort, StartHarness
 from cowork.factory.events import HarnessPick
-from cowork.factory.kind_of_work import EngineStartEfforts
+from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
 from cowork.factory.model_menu import model_menu
 from cowork.factory.models import FactoryCoordinatorSuggestionRow
 from cowork.factory.notifier import notifier_for
@@ -230,3 +230,34 @@ def read_suggestion(*, db_uri: str, item: WorkItem) -> CoordinatorSuggestion | N
     """The work item's suggestion, whatever "Suggest each agent's picks" says, for ``work_item_get``."""
     with read_transaction(db_uri=db_uri) as session:
         return suggestions_in_transaction(session=session, owner=item.owner_user_id, items=[item]).get(item.id)
+
+
+class KindRowPicks(BaseModel):
+    """The picks the Start box opens a kind of work's first agent on, as ``work_item_get`` gives them to the
+    coordinator, so its suggestion leaves out each pick that equals them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    work_kind: WorkKind
+    harness: StartHarness
+    #: None for the harness's own model.
+    model: str | None
+    #: None for the harness's own effort.
+    effort: str | None
+    ultracode: bool
+
+
+def read_kind_rows(*, db_uri: str, owner: str, project_id: str) -> list[KindRowPicks]:
+    """For every kind of work, in ``WorkKind``'s order, the picks the Start box opens its first agent on in the
+    project: the kind's row, the project's over the user's, or the defaults below it when the row is gone or can't
+    start, read as the Start box's own prefill reads them (``kind_of_work.resolve_start_prefill``)."""
+    with read_transaction(db_uri=db_uri) as session:
+        rows = []
+        for kind in get_args(WorkKind):
+            pick = resolve_start_prefill(
+                session=session, owner=owner, project_id=project_id, work_kind=kind, mode="manual",
+            ).prefill
+            rows.append(KindRowPicks(
+                work_kind=kind, harness=pick.harness, model=pick.model, effort=pick.effort, ultracode=pick.ultracode,
+            ))
+        return rows

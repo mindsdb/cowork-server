@@ -4,24 +4,26 @@ nothing else."""
 
 import logging
 from dataclasses import replace
-from uuid import uuid4
+from typing import get_args
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.exc import OperationalError
-from sqlmodel import Session, select
+from sqlmodel import Session, delete, select
 
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import coordinator_suggestions, events
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.inbox_new import marked_seqs, read_unread
+from cowork.factory.kind_of_work import SHIPPED_PICKS, resolve_start_prefill, save_kind_of_work, seed_kind_of_work
 from cowork.factory.model_menu import FactoryModelMenu, record_model_menu
-from cowork.factory.models import AskRow, FactoryCoordinatorSuggestionRow, FactoryWorkItemRow
+from cowork.factory.models import AskRow, FactoryCoordinatorSuggestionRow, FactoryWorkItemRow, KindOfWorkRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import FactoryStartRequest, start_work_item
 from cowork.factory.todos import capture_todo, delete_todo
-from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate
-from cowork.factory.work_items import create_work_item
+from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate, WorkKind
+from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.work_settings import FactoryWorkSettings, write_work_settings
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import agent_token, call, caller, rpc  # noqa: F401 - caller is a fixture
@@ -341,3 +343,42 @@ async def test_a_setting_the_snapshot_cannot_read_shows_no_suggestion_and_logs_o
     assert [entry.suggestion for entry in state.work_items] == [None]
     warned = [record for record in caplog.records if record.name == coordinator_suggestions.__name__]
     assert [(record.levelno, record.error_type) for record in warned] == [(logging.WARNING, "OperationalError")]
+
+
+async def test_the_coordinators_read_lists_each_kinds_row_and_no_other_agents_does(coordinator):
+    """The coordinator leaves out each pick that equals the kind's row, so its work_item_get names every kind's
+    picks as the Start box opens them: a project's row over the user's, and the defaults under a removed row."""
+    scope, token, client = coordinator
+    seed_kind_of_work(db_uri=scope.db_uri, owner=scope.user_id)
+    with write_transaction(db_uri=scope.db_uri) as session:
+        save_kind_of_work(session=session, owner=scope.user_id, project_id=UUID(scope.project_id),
+                          work_kind="small_fix", pick=SHIPPED_PICKS["small_fix"].model_copy(
+                              update={"model": OPUS, "effort": "low"}))
+        session.exec(delete(KindOfWorkRow).where(KindOfWorkRow.owner_user_id == scope.user_id,
+                                                 KindOfWorkRow.work_kind == "docs"))
+    item = _work_item(scope)
+    rows = {row["work_kind"]: row for row in (await call(client, token, "work_item_get", work_item_id=item.id))["kind_rows"]}
+    assert list(rows) == list(get_args(WorkKind))
+    assert {kind: tuple(rows[kind].values())[1:] for kind in ("feature", "small_fix", "architecture", "pr_review",
+                                                               "general", "docs")} == {
+        "feature": ("claude_code", OPUS, "high", False),
+        # The project's own row wins over the user's.
+        "small_fix": ("claude_code", OPUS, "low", False),
+        "architecture": ("claude_code", OPUS, "xhigh", True),
+        "pr_review": ("codex_engine", "gpt-sol-6-1", "high", False),
+        "general": ("anton", SONNET, "medium", False),
+        # With its row removed, the box opens on the harness's own picks.
+        "docs": ("claude_code", None, None, False),
+    }
+    # Each row is the Start box's own opening for that kind.
+    with read_transaction(db_uri=scope.db_uri) as session:
+        for kind in ("small_fix", "docs"):
+            opening = resolve_start_prefill(session=session, owner=scope.user_id, project_id=scope.project_id,
+                                            work_kind=kind, mode="manual").prefill
+            assert (opening.harness, opening.model, opening.effort, opening.ultracode) == tuple(rows[kind].values())[1:]
+    member = agent_token(scope, "start-session", flow_agent="start_work", work_item_id=item.id)
+    join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, session_id="start-session")
+    assert "kind_rows" not in await call(client, member, "work_item_get", work_item_id=item.id)
+    tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
+    assert "kind_rows lists each kind's row" in tools["work_item_suggest"]["description"]
+    assert "The coordinator also gets kind_rows" in tools["work_item_get"]["description"]

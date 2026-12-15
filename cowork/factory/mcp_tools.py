@@ -24,7 +24,9 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
 from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId
-from cowork.factory.coordinator_suggestions import WorkItemSuggestRefused, read_suggestion, store_suggestion
+from cowork.factory.coordinator_suggestions import (
+    WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
+)
 from cowork.factory.draft_prs import (
     DRAFT_PR_AGENTS, DRAFT_PR_TITLE_MAX_CHARS, DRAFT_PR_TOOL, PUSH_ALLOWANCE_SECONDS, DraftPrInput, DraftPrRefusal,
     draft_pr_calls,
@@ -513,6 +515,9 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     sent_back = (read_sent_back_draft(db_uri=caller.scope.db_uri, item=item)
                  if caller.scope.flow_agent == "start_work" else None)
     suggestion = read_suggestion(db_uri=caller.scope.db_uri, item=item)
+    # The coordinator compares its suggestion with each kind's row, which no other agent needs.
+    kind_rows = (read_kind_rows(db_uri=caller.scope.db_uri, owner=item.owner_user_id, project_id=item.project_id)
+                 if caller.scope.flow_agent == "coordinator" else None)
     return {
         "gates": {agent: "ask_me" for agent in flow_agents(item.work_kind)},
         **decisions,
@@ -528,6 +533,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         **({"sent_back_draft": sent_back.model_dump(mode="json")} if sent_back is not None else {}),
         # The coordinator's own suggestion, whatever "Suggest each agent's picks" says.
         "suggestion": suggestion.model_dump(mode="json") if suggestion is not None else None,
+        **({"kind_rows": [row.model_dump(mode="json") for row in kind_rows]} if kind_rows is not None else {}),
     }
 
 
@@ -877,7 +883,9 @@ WORK_ITEM_GET = Tool(
     description=(
         "Read your work item, or a work item in the project you coordinate. When the person sent Start work's draft"
         " back, Start work also gets sent_back_draft: that draft, whole, and the note the person sent it back with."
-        " suggestion is the coordinator's newest work_item_suggest for it, or null."
+        " suggestion is the coordinator's newest work_item_suggest for it, or null. The coordinator also gets"
+        " kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start box opens its first"
+        " agent on, where a null model or effort is the harness's own."
     ),
     input_model=WorkItemGetInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
@@ -970,9 +978,10 @@ WORK_ITEM_SUGGEST = Tool(
     name="work_item_suggest",
     description=(
         "Store your suggestion for a work item or a to-do in the project you coordinate: a kind of work, a model from"
-        " the default harness's model menu and a depth, with one sentence on why. The kind's row in Settings ›"
-        " Factory › Kinds of work already sets Start work's model, effort and Ultracode, for the kind the user picked"
-        " or else the kind you suggest. Leave out each pick that equals that row: work_kind when the item has a kind,"
+        " the default harness's model menu and a depth, with one sentence on why. The kind's row already sets Start"
+        " work's model, effort and Ultracode, for the kind the user picked or else the kind you suggest, and"
+        " work_item_get's kind_rows lists each kind's row. Leave out each pick that equals that row: work_kind when"
+        " the item has a kind,"
         " model when the row's model fits, and depth when the row's effort and Ultracode fit. Send only the reason"
         " when every pick fits. Pick thorough for a change across several modules, a security change, or work you"
         " can't size, and lean otherwise. A newer call replaces your older suggestion. Storing changes nothing: no"

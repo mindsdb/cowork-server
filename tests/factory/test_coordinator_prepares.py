@@ -22,7 +22,10 @@ from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import FactoryStartRequest
 from cowork.factory.work_settings import FactoryWorkSettings, write_work_settings
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory import start_box
 from tests.factory import test_start_box
+from tests.factory.test_pr_fix_start import TARGET as PR_TARGET
+from tests.factory.test_pr_fix_start import pr_body  # noqa: F401 - a fixture
 from tests.factory.test_launch_go import BEARER, OWNER, WINDOW, check
 from tests.factory.test_start_box import START
 
@@ -137,6 +140,27 @@ async def test_a_start_that_asks_for_no_go_is_refused_where_the_project_has_no_c
             # Without a coordinator, a Start that records the go starts at once, as it always has.
             assert posted.status_code == 201, posted.text
             assert _kinds(factory_home) == ["work_item.created", "ask.opened", "ask.answered"]
+
+
+@pytest.mark.parametrize("coordinator", [False, True], ids=["no-coordinator", "coordinator"])
+@pytest.mark.parametrize(("kind", "agent"), [("pr_review", "pr_review"), ("pr_fix", "review")])
+async def test_pr_review_and_fix_my_pr_start_at_once_whatever_the_window_sends(
+    api, pr_body, factory_home, monkeypatch, kind, agent, coordinator,
+):
+    """Only Start work's card waits while the coordinator prepares the work item: the first agent of PR review and of
+    Fix my PR starts on the box's click, so a true field is read as false there, and refuses nothing."""
+    monkeypatch.setattr(start_box, "check_own_pr", lambda **kwargs: PR_TARGET)
+    if coordinator:
+        _launch_coordinator(factory_home.db_uri, pr_body["project_id"])
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **pr_body, "work_kind": kind, "coordinator_prepares": True,
+        })
+        assert posted.status_code == 201, posted.text
+        assert _kinds(factory_home)[-3:] == ["work_item.created", "ask.opened", "ask.answered"]
+        launch = await check(client, session_id=str(uuid4()), ask_id=posted.json()["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+        assert launch.json()["flow_agent"] == agent
 
 
 async def test_a_start_from_an_older_window_hashes_as_one_that_records_the_go(api, body, factory_home):

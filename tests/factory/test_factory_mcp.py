@@ -23,6 +23,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import events, hook_listener, launches, library, mcp_tools, session_rows, start_box
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, GoCheckRequest
+from cowork.factory.coordinator_suggestions import read_kind_rows
 from cowork.factory.credentials import HOOKS_PATH, MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
@@ -447,7 +448,10 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
         "combined_from": [], "suggestion": None,
     }
     assert await read(member, item.id) == (False, expected)
-    assert await read(coordinator, item.id) == (False, expected)
+    # The coordinator also reads each kind's row, which its suggestion leaves out where it matches.
+    kind_rows = [row.model_dump(mode="json") for row in read_kind_rows(
+        db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id)]
+    assert await read(coordinator, item.id) == (False, {**expected, "kind_rows": kind_rows})
     assert (await library_call(client, member, "library_read", address=item.notes_page_id))["markdown"] == original
     assert (await library_call(client, coordinator, "library_read", address=item.notes_page_id))["markdown"] == original
     assert await library_call(client, member, "library_read", address=other.notes_page_id) == "not_found"
