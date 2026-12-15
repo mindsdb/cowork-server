@@ -20,7 +20,9 @@ from cowork.factory.write_path import dispose_engines, write_transaction
 from tests._launch_handoff import PROOF
 from tests.factory.test_ask_broker import Hold
 from tests.factory.test_pr_records import REPO, START, _confirm, _launch, _pr, scope
-from tests.factory.test_session_end import DRAFT_PR, Store, ask_row, launch, open_ask
+from tests.factory.test_session_end import (
+    DRAFT_PR, Store, ask_row, claude_code_asks, codex_tab_question, launch, open_ask,
+)
 from tests.factory.test_stop_commands import HEADERS as PROCESS_HEADERS, agent, desktop
 from tests.factory.test_work_item_patch import work_item_api
 
@@ -133,6 +135,33 @@ def test_the_close_check_names_a_draft_pr_asks_push_and_pr_for_the_window_to_wor
                                "draft_pr": DRAFT_PR.model_dump(mode="json")}
     # Every other ask leaves the field off.
     assert named[permission] == {"work_item_id": item.id, "ask_id": permission, "summary": "The permission ask"}
+
+
+def test_the_close_check_names_a_claude_code_question_by_its_texts_as_its_card_does(work_item_api, factory_home):
+    client, item = work_item_api
+    running(factory_home.db_uri, item.id)
+    store = Store(factory_home.db_uri, item.project_id, item.id)
+    agent_id, launch_seq = launch(store)
+    join_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
+    opened = claude_code_asks(store, agent_id, launch_seq)
+    codex_tab, _ = launch(store, harness="codex_tab", name="build-3f9a1c2e-b")
+    join_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id, session_id=codex_tab)
+    codex_question = codex_tab_question(store, codex_tab)
+    check = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
+    assert check["needs_confirm"]
+    named = {ask["ask_id"]: ask for ask in check["open_asks"]}
+    assert named == {
+        opened["draft_pr"]: {"work_item_id": item.id, "ask_id": opened["draft_pr"], "summary": "The reaches_people ask",
+                             "draft_pr": DRAFT_PR.model_dump(mode="json")},
+        opened["checks"]: {"work_item_id": item.id, "ask_id": opened["checks"], "summary": "AskUserQuestion",
+                           "question_texts": ["Which checks run?"]},
+        opened["two"]: {"work_item_id": item.id, "ask_id": opened["two"], "summary": "AskUserQuestion",
+                        "question_texts": ["Which parser?", "Which checks run first?"]},
+        # Every other question leaves the field off and keeps its summary.
+        opened["form"]: {"work_item_id": item.id, "ask_id": opened["form"], "summary": "calendar"},
+        opened["ask_user"]: {"work_item_id": item.id, "ask_id": opened["ask_user"], "summary": "The question ask"},
+        codex_question: {"work_item_id": item.id, "ask_id": codex_question, "summary": "request_user_input"},
+    }
 
 
 def test_rule_and_ordinary_handoff_close_silently(work_item_api, factory_home):

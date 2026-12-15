@@ -21,13 +21,16 @@ from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, set
 from cowork.factory.ask_records import (
     Ask, AskKind, DraftPr, Grant, MemoryChange, Proposal, RuleItem, WorkItemChange,
 )
+from cowork.factory.claude_hook_adapter import store_hook_with_permissions
+from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.contract import (
     SESSION_CLOSE_CHECK_PATH, SESSION_CLOSE_KEEP_PATH, SESSION_END_PATH, HostedTabExit, HostedTabSpawned,
 )
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
-from cowork.factory.hooks import create_hook_app
+from cowork.factory.hook_inputs import HOOK_INPUT
+from cowork.factory.hooks import ReceivedHook, create_hook_app
 from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow, FactoryHostedTab
@@ -146,6 +149,37 @@ def open_ask(store: Store, session_id: str | None, kind: str, *, harness: str = 
     )
     assert opened is not None
     return ask_id
+
+
+#: The conversation a Claude Code agent's hooks name.
+CONVERSATION = "6f1d2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b"
+
+
+def hook_ask(store: Store, session_id: str, launch_seq: int, kind: str, **fields) -> str:
+    """Store one hook of a Claude Code agent as the hook route does, and return the id of the ask it opened."""
+    capability = caps.CapabilityRecord(purpose="hooks", session_id=session_id, scope=SessionScope(
+        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=store.work_item_id,
+        harness="claude_code", flow_agent="build", launch_mode="own_login", launch_seq=launch_seq,
+    ))
+    store_hook_with_permissions(ReceivedHook(
+        capability=capability, received_at=datetime.now(UTC), payload=HOOK_INPUT.validate_python(
+            {"session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/w", "prompt_id": "p1", **fields},
+        ),
+    ), permissions=ClaudePermissions(store.db_uri))
+    with read_transaction(db_uri=store.db_uri) as db:
+        return db.exec(select(AskRow.ask_id).where(AskRow.session_id == session_id, AskRow.source == "hook")
+                       .order_by(AskRow.opened_seq.desc())).first()
+
+
+def codex_tab_question(store: Store, session_id: str) -> str:
+    """Open a Codex tab's Plan mode question as its hook adapter does: named by its tool, for the tab alone."""
+    opened = get_ask_broker(db_uri=store.db_uri).open(
+        ask=Ask(ask_id=f"codex-question-{uuid4().hex[:8]}", kind="question", summary="request_user_input",
+                session_id=session_id, work_item_id=store.work_item_id, harness="codex_tab", answerable_in=["tab"]),
+        user_id=OWNER, project_id=store.project_id, source="hook", tool_name="request_user_input",
+    )
+    assert opened is not None
+    return opened.ask_id
 
 
 def ask_row(store: Store, ask_id: str) -> AskRow:
@@ -390,6 +424,56 @@ async def test_the_close_check_names_a_draft_pr_asks_push_and_pr_for_the_window_
          "draft_pr": DRAFT_PR.model_dump(mode="json")},
         # Every other ask leaves the field off.
         {"ask_id": permission, "kind": "permission", "summary": "The permission ask"},
+    ]
+
+
+#: A multi-select question whose label holds ", ", which a multi-select answer would read as two, so only the
+#: agent's tab answers it.
+CHECKS = {"question": "Which checks run?", "multiSelect": True,
+          "options": [{"label": "Lint, format"}, {"label": "Tests"}]}
+PARSER = {"question": "Which parser?", "options": [{"label": "streaming"}, {"label": "batch"}]}
+
+
+def claude_code_asks(store: Store, session_id: str, launch_seq: int) -> dict[str, str]:
+    """Open, oldest first, a draft PR ask, two Claude Code questions, an MCP server's form and an ``ask_user``
+    question on the agent, the way each one's producer opens it, by the names the close checks' tests read."""
+    return {
+        "draft_pr": open_ask(store, session_id, "reaches_people", draft_pr=DRAFT_PR),
+        "checks": hook_ask(store, session_id, launch_seq, "PermissionRequest", tool_name="AskUserQuestion",
+                           tool_input={"questions": [CHECKS]}),
+        "two": hook_ask(store, session_id, launch_seq, "PermissionRequest", tool_name="AskUserQuestion",
+                        tool_input={"questions": [PARSER, {**CHECKS, "question": "Which checks run first?"}]}),
+        # An MCP server's form is a Claude Code question that holds no questions.
+        "form": hook_ask(store, session_id, launch_seq, "Elicitation", mcp_server_name="calendar",
+                         message="Pick a slot", elicitation_id="form-1"),
+        # The agent's ``ask_user`` call, whose question the Factory MCP server opens.
+        "ask_user": open_ask(store, session_id, "question", expiry_effect="no_answer",
+                             expires_at=datetime.now(UTC) + timedelta(minutes=10)),
+    }
+
+
+async def test_the_close_check_names_a_claude_code_question_by_its_texts_as_its_card_does(store):
+    session_id, launch_seq = launch(store)
+    opened = claude_code_asks(store, session_id, launch_seq)
+    codex_tab, _ = launch(store, harness="codex_tab", name="build-3f9a1c2e-b")
+    codex_question = codex_tab_question(store, codex_tab)
+    async with _client() as client:
+        check = await client.get(SESSION_CLOSE_CHECK_PATH.format(session_id=session_id), headers=BEARER)
+        codex_check = await client.get(SESSION_CLOSE_CHECK_PATH.format(session_id=codex_tab), headers=BEARER)
+    assert check.status_code == codex_check.status_code == 200
+    assert check.json()["open_asks"] == [
+        {"ask_id": opened["draft_pr"], "kind": "reaches_people", "summary": "The reaches_people ask",
+         "draft_pr": DRAFT_PR.model_dump(mode="json")},
+        {"ask_id": opened["checks"], "kind": "question", "summary": "AskUserQuestion",
+         "question_texts": ["Which checks run?"]},
+        {"ask_id": opened["two"], "kind": "question", "summary": "AskUserQuestion",
+         "question_texts": ["Which parser?", "Which checks run first?"]},
+        # Every other question leaves the field off and keeps its summary.
+        {"ask_id": opened["form"], "kind": "question", "summary": "calendar"},
+        {"ask_id": opened["ask_user"], "kind": "question", "summary": "The question ask"},
+    ]
+    assert codex_check.json()["open_asks"] == [
+        {"ask_id": codex_question, "kind": "question", "summary": "request_user_input"},
     ]
 
 
