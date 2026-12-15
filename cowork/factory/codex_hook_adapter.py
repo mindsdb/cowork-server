@@ -160,16 +160,18 @@ def store_conversation_start(*, capability: CapabilityRecord, conversation: str)
         launch = tab_launch(db=db, capability=capability)
         if launch is None or events.SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
             return
-        now = datetime.now(UTC)
-        state = _receipt(db=db, launch=launch, at=now)
-        if state.harness_session_id is not None:
-            return
-        _remember(db=db, state=state, conversation=conversation)
-        event = events.SessionStarted(**_scope(launch=launch, conversation=conversation, at=now, source="otel"),
-                                      source_event_id=f"codex:telemetry:{launch.seq}",
-                                      data=events.SessionStartedData(cwd=""))
-        append_in_transaction(session=db, event=event)
+        accept_conversation_start(db=db, launch=launch, conversation=conversation, now=datetime.now(UTC))
     notifier_for(db_uri=db_uri).publish()
+
+
+def accept_conversation_start(*, db: Session, launch: FactoryEventRow, conversation: str, now: datetime) -> None:
+    state = _receipt(db=db, launch=launch, at=now)
+    if state.harness_session_id is not None:
+        return
+    _remember(db=db, state=state, conversation=conversation)
+    event = events.SessionStarted(**_scope(launch=launch, conversation=conversation, at=now, source="otel"),
+                                  source_event_id=f"codex:telemetry:{launch.seq}", data=events.SessionStartedData(cwd=""))
+    append_in_transaction(session=db, event=event)
 
 
 def _current_turn(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHook) -> int:
@@ -629,6 +631,13 @@ def store_hook(*, hook: ReceivedHook) -> bool:
         observations = observe_tray_turns(session=db, observations=observations, relayed_at=hook.answered_at())
         for observation in observations:
             append_in_transaction(session=db, event=observation.event, cut_fields=observation.cut_fields)
+        if seen is None and (
+            isinstance(payload, (inputs.AfterRequest, inputs.Subagent, inputs.Prompt))
+            or isinstance(payload, inputs.BeforeRequest) and payload.kind == "foreground_compaction"
+        ):
+            from cowork.factory.codex_measurements import measure_hook
+
+            measure_hook(session=db, launch=launch, payload=payload, at=hook.received_at)
         closed: list[str] = []
         if seen is None:
             # After the hook's own events: a question's tool.requested comes before its card, and a call's tool.used

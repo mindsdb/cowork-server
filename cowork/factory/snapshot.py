@@ -29,6 +29,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
+from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
     queues_inbox_answers,
@@ -571,6 +572,9 @@ def _read_snapshot(
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
         pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
+        missing = missing_telemetry(
+            session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
+        )
         costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch,
@@ -581,7 +585,7 @@ def _read_snapshot(
             recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
             sessions=[
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
-                                   latest_page=pages.get(row.session_id))
+                                   latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing)
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),

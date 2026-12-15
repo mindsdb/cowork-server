@@ -180,6 +180,11 @@ def test_codex_tabs_read_their_telemetry_and_the_other_harnesses_read_not_used(s
         assert telemetry_states(session=session, session_ids=["tab", "engine", "unknown"], now=NOW) == {
             "tab": "on", "engine": "not_used",
         }
+    # A relaunch restores live coverage. The total over both launches still includes the exporter interval.
+    _launch(store=store, project=project, session_id="tab-own", harness="codex_tab", telemetry="cowork")
+    assert _sessions(_coverage(store))["tab-own"] == (None, "on")
+    with read_transaction(db_uri=store.db_uri) as session:
+        assert telemetry_states(session=session, session_ids=["tab-own"], now=NOW) == {"tab-own": "codex_not_arriving"}
 
 
 def test_the_groups_count_incomplete_turns_apart_and_requests_by_maker_price_and_payer(store, project):

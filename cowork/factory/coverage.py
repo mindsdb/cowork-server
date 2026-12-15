@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlmodel import Session, col
 
 from cowork.factory.ask_records import Harness
+from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.events import LaunchPick
 from cowork.factory.models import (
     FactoryEventRow,
@@ -257,11 +258,12 @@ def _open_sessions(*, session: Session, user_id: str, now: datetime) -> list[Ses
     hold for the session, complete or not.
     """
     event, turn = FactoryEventRow, FactoryTurnRecordRow
-    open_ids = sorted({
-        session_id for (session_id,) in session.execute(
-            _open_launches().where(FactoryEventRow.user_id == user_id).with_only_columns(col(FactoryEventRow.session_id))
-        ) if session_id is not None
-    })
+    launches = session.execute(
+        _open_launches().where(event.user_id == user_id, col(event.session_id).is_not(None)).with_only_columns(
+            col(event.session_id), col(event.seq), col(event.harness), col(event.data)["telemetry"].as_string().label("exporter"),
+        )
+    ).all()
+    open_ids = sorted(launch.session_id for launch in launches)
     if not open_ids:
         return []
     hooked = sa.exists().where(
@@ -276,7 +278,15 @@ def _open_sessions(*, session: Session, user_id: str, now: datetime) -> list[Ses
             .group_by(col(turn.session_id))
         )
     }
-    states = telemetry_states(session=session, session_ids=open_ids, now=now)
+    # Factory health reports the open tab's current exporter and hook/telemetry pairing.
+    # Cost and daily usage keep the coverage of earlier launches in their own totals.
+    tabs = {launch.session_id: launch.seq for launch in launches if launch.harness == "codex_tab"}
+    missing = missing_telemetry(session=session, launches=tabs, now=now)
+    states = telemetry_states(session=session, session_ids=[session_id for session_id in open_ids if session_id not in tabs], now=now)
+    for launch in launches:
+        if launch.session_id in tabs:
+            unavailable = launch.exporter == "user_exporter" or launch.session_id in missing
+            states[launch.session_id] = "codex_not_arriving" if unavailable else "on"
     return [
         SessionCoverage(session_id=session_id, hook_turn_share=shares.get(session_id), telemetry=states[session_id])
         for session_id in open_ids
