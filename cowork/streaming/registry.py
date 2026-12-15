@@ -35,6 +35,7 @@ from cowork.common.logger import log_context
 from cowork.streaming import answers, turn_claim
 from cowork.streaming.buffer import RedisStreamBuffer, StreamBuffer
 from cowork.streaming.turn_claim import TurnClaim, TurnClaimUnavailable
+from cowork.factory.input_contracts import TrayInput
 from cowork.streaming.turn_observers import TurnContext, TurnObservation, TurnPicks, observe_turn
 from cowork.turnqueue.redis_client import DISCARDED_CANCEL_REASON, SYNC_CALL_BUDGET_S, redis_deadline
 
@@ -228,6 +229,8 @@ class TurnLifecycle:
     wrap_up_attempt_id: str | None = None
     # Created only when a launcher needs the producer's first durable write before replying.
     question_or_end: asyncio.Event | None = field(default=None, repr=False, compare=False)
+    before_start: Callable[[], Awaitable[None]] | None = None
+    tray_input: TrayInput | None = None
 
     def note_zdr(self, state: ZdrState) -> None:
         """Record the ZDR state the turn read, unless one is recorded already."""
@@ -881,8 +884,15 @@ class RunRegistry:
                 observation = await observe_turn(context=TurnContext(
                     conversation_id=conversation_id, turn_id=turn_id, run_id=lifecycle.identity.run_id,
                     interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
-                    picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id,
+                    picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id, tray_input=lifecycle.tray_input,
                 ))
+                if lifecycle.before_start is not None:
+                    try:
+                        await lifecycle.before_start()
+                    except BaseException:
+                        if published:
+                            await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
+                        raise
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the
                 # registry either refuses this turn here or finds it in _by_cid.

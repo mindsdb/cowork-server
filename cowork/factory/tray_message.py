@@ -47,9 +47,9 @@ from cowork.factory.contract import TRAY_TYPED_MAX_CHARS
 from cowork.factory.events import PromptSpan
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.source_text import strip_hidden_characters
-from cowork.factory.tray_contracts import TrayPart, TrayPartKind
+from cowork.factory.tray_contracts import TrayIntent, TrayPart, TrayPartKind, TrayWriterHarness
 
-TrayRecipientHarness = Literal["claude_code", "codex_tab"]
+TrayRecipientHarness = TrayWriterHarness
 
 #: Marks a fence's text as the page's, not the user's.
 PAGE_TEXT_INFO = "page-text"
@@ -233,6 +233,7 @@ class TrayMessage(BaseModel):
     #: False when the message carries only the send id, and the writer reads
     #: the notes with ``tray_read``.
     inline: bool
+    formatted_length: int
 
     def answer_parts(self) -> list[TrayPart]:
         return [TrayPart(kind=part.kind, text=part.text) for part in self.parts]
@@ -278,7 +279,7 @@ def page_passage(*, anchor: Anchor, harness: TrayRecipientHarness) -> str:
     passage = inert_mentions(text=tray_text(text=anchor.quote))
     if anchor.end_quote is not None:
         passage = f"{passage}\n{_ELLIPSIS}\n{inert_mentions(text=tray_text(text=anchor.end_quote))}"
-    if harness == "codex_tab":
+    if harness in ("codex_tab", "codex_engine"):
         passage = _CODEX_DOLLAR.sub("$" + WORD_JOINER, passage)
     return passage
 
@@ -302,11 +303,15 @@ def _header(*, send_id: str, file_name: str) -> str:
     return f"{send_id}: notes from the Library tray on {file_name}"
 
 
-def _thread_lines(*, send_id: str, page_id: str) -> str:
+def _thread_lines(*, send_id: str, page_id: str, intent: TrayIntent = "discuss") -> str:
     """The message's closing lines: the send's thread address, once, and
     where the writer answers, citing each passage by its number."""
+    request = (
+        "Read each passage at its line and answer the notes." if intent == "discuss" else
+        "Return one start line for new work from these notes. The user will review it in the Start box."
+    )
     return (
-        f"\n\nThread: library:{page_id}#{send_id}\nReply under \"Replies to your notes\" on your own findings page,"
+        f"\n\nThread: library:{page_id}#{send_id}\n{request}\nReply under \"Replies to your notes\" on your own findings page,"
         " never on another writer's page, citing each passage by its number and this thread address; if you have no"
         " findings page, create it with library_write, kind findings."
     )
@@ -314,14 +319,23 @@ def _thread_lines(*, send_id: str, page_id: str) -> str:
 
 def build_message(
     *, send_id: str, page_id: str, file_name: str, harness: TrayRecipientHarness, notes: Sequence[TrayMessageNote],
+    summary: str | None = None, intent: TrayIntent = "discuss",
 ) -> TrayMessage:
     page_texts = [file_name] + [text for item in notes for text in (item.anchor.quote, item.anchor.end_quote) if text]
     fullwidth = any(_mentions_a_file(text=text) for text in page_texts)
     # The file name is typed as the user's words, so it loses its hidden
     # characters too, and it is the page's, so it mentions no file.
     file_name = inert_mentions(text=tray_text(text=file_name))
+    if harness in ("codex_tab", "codex_engine"):
+        file_name = _CODEX_DOLLAR.sub("$" + WORD_JOINER, file_name)
     builder = _Builder()
-    first_line = _header(send_id=send_id, file_name=file_name) + "."
+    summary = typed_note(note=summary)
+    if summary:
+        builder.add(kind="typed", text=f"{send_id}: ")
+        builder.add(kind="typed", text=summary, origin="typed")
+        first_line = f"\nNotes from the Library tray on {file_name}."
+    else:
+        first_line = _header(send_id=send_id, file_name=file_name) + "."
     builder.add(kind="typed", text=f"{first_line} {FULLWIDTH_AT_NOTE}" if fullwidth else first_line)
     for item in notes:
         where = f"{file_name}:{item.line}"
@@ -334,15 +348,27 @@ def build_message(
             builder.add(kind="typed", text="\nMy note: ")
             builder.add(kind="typed", text=note, origin="typed")
         builder.add(kind="typed", text=f"\n[{where}](library:{page_id}#L{item.line})")
-    thread = _thread_lines(send_id=send_id, page_id=page_id)
+    thread = _thread_lines(send_id=send_id, page_id=page_id, intent=intent)
     builder.add(kind="typed", text=thread)
-    if builder.length <= TRAY_TYPED_MAX_CHARS:
-        return TrayMessage(parts=builder.parts, spans=builder.spans, inline=True)
+    if harness != "claude_code" or builder.length <= TRAY_TYPED_MAX_CHARS:
+        return TrayMessage(parts=builder.parts, spans=builder.spans, inline=True, formatted_length=builder.length)
     pointer = (
         f"{_header(send_id=send_id, file_name=file_name)}, too long to type here. Read them with the tray_read"
         f" tool: call it with send_id {send_id}, then again with each next cursor until next is null.{thread}"
     )
-    return TrayMessage(parts=[TrayMessagePart(kind="typed", text=pointer, offset=0)], spans=[], inline=False)
+    spans = []
+    if summary:
+        start = len(send_id) + 2
+        room = TRAY_TYPED_MAX_CHARS - len(pointer) - 1
+        continuation = "… (full summary in tray_read)"
+        excerpt = summary if len(summary) <= room else summary[:max(0, room - len(continuation))]
+        suffix = continuation if len(excerpt) < len(summary) else ""
+        pointer = f"{send_id}: {excerpt}{suffix}\nNotes" + pointer.removeprefix(f"{send_id}: notes")
+        spans.append(TraySpanLabel(start=start, end=start + len(excerpt), origin="typed"))
+    return TrayMessage(
+        parts=[TrayMessagePart(kind="typed", text=pointer, offset=0)], spans=spans,
+        inline=False, formatted_length=builder.length,
+    )
 
 
 def prompt_spans(*, prompt: str, parts: Sequence[TrayMessagePart], spans: Sequence[TraySpanLabel]) -> list[PromptSpan]:

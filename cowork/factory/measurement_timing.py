@@ -9,8 +9,8 @@ from sqlmodel import Session, col, select
 from cowork.factory import measurement_intervals as intervals
 from cowork.factory import measurement_rollups as rollups
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS
-from cowork.factory.events import FactoryEvent, ToolUsed, TurnStarted, ran_late
-from cowork.factory.measurement_boundaries import boundary_event, latest_observation, observations
+from cowork.factory.events import FactoryEvent, ToolUsed, TurnEnded, TurnEndedData, TurnStarted, ran_late
+from cowork.factory.measurement_boundaries import boundary_event, latest_observation, observations, recorded_boundary
 from cowork.factory.measurement_contracts import TurnRecord
 from cowork.factory.models import (
     AskRow, FactoryConversationRecordRow, FactoryEventRow, MeasurementAskWindow, MeasurementClock,
@@ -93,7 +93,26 @@ def _schedule(session: Session, session_id: str, at: datetime, turn_index: int |
     session.execute(pending.values(due_at=at + SETTLE_DELAY))
 
 
+def open_compaction_clock(session: Session, *, session_id: str, conversation: str, conversation_index: int,
+                          turn_index: int, at: datetime) -> None:
+    """Start a measured standalone manual command from PreCompact, with its own recorded native turn id."""
+    session.add(MeasurementClock(
+        session_id=session_id, harness_session_id=conversation, turn_index=turn_index, conversation_index=conversation_index,
+        opened_by="compaction", source="hook", began_at=at, observed_at=at,
+        open_asks=_initial_asks(session, session_id, at), compactions={"manual": 1},
+    ))
+
+
 def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: datetime, close_turn: CloseTurn) -> None:
+    if event.harness == "codex_tab" and event.kind in {"turn.started", "session.ended", "session.launching"}:
+        # A new prompt or a process boundary proves the previous sampling failure was terminal. A retry can take
+        # over a minute, so a silence timer would hide genuine later attempts and truncate the user's turn.
+        failure = _final_codex_failure(session, clock, through=at)
+        if failure is not None:
+            at = failure.at
+            event = TurnEnded(user_id=failure.user_id, project_id=failure.project_id, work_item_id=failure.work_item_id,
+                              session_id=clock.session_id, harness="codex_tab", harness_session_id=clock.harness_session_id,
+                              source="hook", at=at, data=TurnEndedData(turn_index=clock.turn_index, reason="failed"))
     ended = max(at, clock.began_at)
     if event.harness == "claude_code":
         from cowork.factory.otlp_store import reconcile_closing_turn
@@ -121,6 +140,22 @@ def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: d
     })
     close_turn(session, turn)
     _schedule(session, clock.session_id, ended, clock.turn_index)
+
+
+def _final_codex_failure(session: Session, clock: MeasurementClock, *, through: datetime) -> FactoryEventRow | None:
+    opener = recorded_boundary(session, clock.session_id, clock.turn_index, "turn.started", source="hook")
+    if opener is None:
+        return None
+    native = session.get(FactoryEventRow, opener)
+    if not native.prompt_id or not clock.harness_session_id:
+        return None
+    event = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == clock.session_id, FactoryEventRow.seq > opener,
+        FactoryEventRow.kind == "model_request.observed", FactoryEventRow.source == "hook",
+        FactoryEventRow.harness_session_id == clock.harness_session_id, FactoryEventRow.prompt_id == native.prompt_id,
+        col(FactoryEventRow.data)["thread_id"].as_string() == clock.harness_session_id, FactoryEventRow.at <= through,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    return event if event and event.data["phase"] == "failed" and event.data["kind"] == "sampling" else None
 
 
 def _recover_time(session: Session, clock: MeasurementClock, ended: datetime) -> None:

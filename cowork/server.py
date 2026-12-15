@@ -886,6 +886,7 @@ async def lifespan(app: FastAPI):
     watchdog = None
     request_settlement = None
     codex_trust_watch = None
+    codex_measurements_watch = None
     coordinator_watch = None
     library_reminders = None
     inbox_watch = None
@@ -908,6 +909,7 @@ async def lifespan(app: FastAPI):
 
             from cowork.factory.checkout import read_checkout_revision
             from cowork.factory.claude_agent_view import record_sidecar_restart
+            from cowork.factory.codex_health import watch_codex_measurements
             from cowork.factory.codex_trust import watch_codex_trust
             from cowork.factory.engine_events import recover_asks_on_start
             from cowork.factory.environment import factory_owner_user_id
@@ -948,6 +950,7 @@ async def lifespan(app: FastAPI):
             # The hosted tabs that kept running while no sidecar watched them.
             await asyncio.to_thread(record_sidecar_restart, db_uri=factory_store, now=datetime.now(UTC))
             codex_trust_watch = asyncio.create_task(watch_codex_trust(db_uri=factory_store))
+            codex_measurements_watch = asyncio.create_task(watch_codex_measurements(db_uri=factory_store))
             # After the restart recovery above. What it or the engine adapter's
             # thread appends marks its own reads; the worker's start sweep marks
             # the agents whose activity no read has covered.
@@ -980,6 +983,7 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(pr_worker)
         await _cancel_and_wait(request_settlement)
         await _cancel_and_wait(codex_trust_watch)
+        await _cancel_and_wait(codex_measurements_watch)
         await _cancel_and_wait(coordinator_watch)
         await _cancel_and_wait(library_reminders)
         await _cancel_and_wait(inbox_watch)
@@ -1000,6 +1004,7 @@ async def lifespan(app: FastAPI):
         await stop_hook_listener(hook_listener)
         if (receiver := getattr(app.state, "hook_receiver", None)) is not None:
             await receiver.stop_feedback()
+            await receiver.stop_timings()
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes

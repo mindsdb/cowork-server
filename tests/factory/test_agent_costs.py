@@ -176,7 +176,7 @@ def test_the_cost_sums_every_request_and_keeps_counting_after_a_clear(client, st
     assert by_conversation == [(1, _micros(*first_costs)), (2, _micros(*second_costs))]
     assert store.rows(sql="SELECT SUM(usd_list) FROM factory_request_records") == [(cost["usd_priced"],)]
     assert state["today"]["since"].endswith("Z")
-    assert set(state["today"]) == {"since", "usd_priced", "unpriced_requests", "working_seconds"}
+    assert set(state["today"]) == {"since", "usd_priced", "unpriced_requests", "working_seconds", "agents_without_cost"}
 
 
 def test_an_unpriced_request_leaves_the_list_price_unknown_and_is_counted(client, store, project):
@@ -276,8 +276,9 @@ def test_served_by_never_names_a_model_on_the_users_own_claude_sign_in(store, pr
 
 def test_a_snapshot_reads_the_request_records_through_their_indexes(store, project):
     """Today's total searches each of the owner's agents' requests from local
-    midnight on, and "served by" reads only the index that failovers enter, so
-    no snapshot scans the whole request table."""
+    midnight on, "served by" reads only the index that failovers enter, and the
+    telemetry state looks up one turn's requests per agent, so no snapshot
+    scans the whole request table."""
     began = datetime(2026, 11, 2, 9, tzinfo=UTC)
     _launch(store=store, project=project, session_id="agent", work_item_id=None, at=began)
     _turn(store=store, project=project, session_id="agent", index=0, began=began, requests=[
@@ -303,9 +304,10 @@ def test_a_snapshot_reads_the_request_records_through_their_indexes(store, proje
              if "factory_request_records" in row[-1]]
             for sql, parameters in statements
         ]
-    assert len(plans) == 2 and all(plans), plans
+    assert len(plans) == 3 and all(plans), plans
+    indexes = ("ix_factory_request_session_time", "ix_factory_request_served_model", "ix_factory_request_turn_time")
     for detail in (detail for plan in plans for detail in plan):
-        assert "ix_factory_request_session_time" in detail or "ix_factory_request_served_model" in detail, plans
+        assert any(index in detail for index in indexes), plans
 
 
 def test_cost_is_unavailable_for_a_user_exporter_launch_or_a_row_without_hooks(store, project):
@@ -417,7 +419,7 @@ def test_without_an_owner_today_is_zero_from_midnight_and_no_agent_carries_a_cos
     state = _read_snapshot(db_uri=store.db_uri, now=NOW, owner_user_id=None)
 
     assert state.today.model_dump() == {"since": MIDNIGHT, "usd_priced": 0, "unpriced_requests": 0,
-                                        "working_seconds": 0}
+                                        "working_seconds": 0, "agents_without_cost": 0}
     # The agent has a priced run and a row; with no owner, as with work items, it carries no cost.
     assert store.rows(sql="SELECT session_id, usd_priced FROM factory_run_rollups") == [("agent", 10_000)]
     assert [row.session_id for row in state.sessions] == ["agent"]

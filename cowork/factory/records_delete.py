@@ -228,6 +228,8 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_measurement_ask_windows",
     "factory_measurement_gaps",
     "factory_pending_claude_observations",
+    "factory_codex_observations",
+    "factory_codex_telemetry_gaps",
     "factory_claude_managed_settings",
     "factory_claude_hook_policies",
     "factory_claude_tool_receipts",

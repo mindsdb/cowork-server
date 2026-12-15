@@ -1,6 +1,7 @@
 """Run the cost reads from a checkout.
 
     uv run python -m cowork.factory.queries cost-per-task --db ~/.cowork-factory/cowork.db
+    uv run python -m cowork.factory.queries codex-turn-costs --db ~/.cowork-factory/cowork.db
     uv run python -m cowork.factory.queries work-items --db <store>/cowork.db > lines.json
     uv run python -m cowork.factory.queries cost-per-task --lines lines.json summary.zip
 
@@ -17,20 +18,23 @@ import argparse
 import json
 import sys
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from cowork.factory.cost_line_contracts import CostLines
 from cowork.factory.lineage import factory_heads, factory_script
+from cowork.factory.measurement_rollups import get_turn_rollup
+from cowork.factory.models import FactorySessionRecordRow, FactoryTurnRecordDataRow
 from cowork.factory.queries.contracts import CostPerTaskRow
 from cowork.factory.queries.cost_per_task import by_served_model, cost_per_task, estimates, pool, unassigned
 from cowork.factory.start import read_only_connection
 from cowork.factory.work_item_cost import read_cost_lines
 
-COMMANDS = ("cost-per-task", "by-served-model", "estimates", "work-items")
+COMMANDS = ("cost-per-task", "by-served-model", "estimates", "work-items", "codex-turn-costs")
 
 
 class UnreadableInput(Exception):
@@ -41,7 +45,8 @@ class StoreNotAtHead(UnreadableInput):
     """The store's factory revision isn't the one this checkout reads."""
 
 
-def read_store(path: Path, *, since: datetime | None, until: datetime | None) -> CostLines:
+@contextmanager
+def _checked_store(*, path: Path) -> Iterator[Session]:
     database = path.expanduser()
     if not database.is_file():
         raise UnreadableInput(f"{database} doesn't exist. Pass a store's cowork.db, such as ~/.cowork-factory/cowork.db.")
@@ -54,7 +59,41 @@ def read_store(path: Path, *, since: datetime | None, until: datetime | None) ->
                 f"{', '.join(expected)}. Start the app from this checkout once (make dev) so it migrates the store, "
                 "or check out the commit that last ran on it, then run this again."
             )
+        yield session
+
+
+def read_store(path: Path, *, since: datetime | None, until: datetime | None) -> CostLines:
+    with _checked_store(path=path) as session:
         return read_cost_lines(session=session, since=since, until=until)
+
+
+def _codex_turn_costs(*, path: Path, since: datetime | None, until: datetime | None) -> int:
+    """Compare the vendor's turn estimates with the recorded requests, in micro-USD."""
+    turn = FactoryTurnRecordDataRow
+    query = select(turn.session_id, turn.turn_index).join(
+        FactorySessionRecordRow, FactorySessionRecordRow.session_id == turn.session_id,
+    ).where(FactorySessionRecordRow.agent == "codex_tab")
+    if since is not None:
+        query = query.where(turn.began_at >= since)
+    if until is not None:
+        query = query.where(turn.began_at < until)
+    rows = []
+    failed = False
+    with _checked_store(path=path) as session:
+        for session_id, turn_index in session.exec(query.order_by(turn.session_id, turn.turn_index)):
+            totals = get_turn_rollup(session=session, session_id=session_id, turn_index=turn_index)
+            if totals is None:
+                continue
+            failed |= totals.vendor_comparison_passed is False
+            rows.append({
+                "session_id": session_id, "turn_index": turn_index, "vendor_turn_usd": totals.vendor_turn_usd,
+                "usd_priced": sum(part.usd_priced for part in totals.slices),
+                "unpriced_requests": sum(part.unpriced_requests for part in totals.slices),
+                "gap_micro_usd": totals.vendor_gap_usd, "tolerance_micro_usd": totals.vendor_tolerance_usd,
+                "passed": totals.vendor_comparison_passed,
+            })
+    _print_json(rows)
+    return int(failed)
 
 
 def _file_text(path: Path) -> str:
@@ -152,6 +191,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     window = {"since": args.since, "until": args.until}
     try:
+        if args.command == "codex-turn-costs":
+            if not args.db:
+                parser.error("codex-turn-costs reads individual turns and requires --db")
+            return _codex_turn_costs(path=args.db, **window)
         lines = read_store(args.db, **window) if args.db else read_files(args.lines, **window)
     except UnreadableInput as error:
         print(error, file=sys.stderr)

@@ -188,6 +188,10 @@ def test_the_mirrored_tray_values():
     assert contract.FACTORY_TRAY_DELIVERY_PATH == "/api/v1/factory/library/tray/sends/{send_id}/delivery"
     assert contract.FACTORY_TRAY_RESOLVE_PATH == "/api/v1/factory/library/tray/sends/{send_id}/resolve"
     assert contract.FACTORY_TRAY_TAKE_BACK_PATH == "/api/v1/factory/library/tray/sends/{send_id}/take_back"
+    assert contract.FACTORY_TRAY_COORDINATOR_PATH == "/api/v1/factory/library/tray/sends/{send_id}/coordinator"
+    assert contract.FACTORY_TRAY_PREVIEW_PATH == "/api/v1/factory/library/tray/preview"
+    assert contract.TRAY_CODEX_ENGINE_MAX_CHARS == 200_000
+    assert contract.TRAY_CODEX_TAB_MAX_CHARS == 1_048_576
     assert contract.TRAY_TYPED_MAX_CHARS == 16_000
     assert contract.TRAY_NOTE_MAX_CHARS == 4_000
     assert contract.TRAY_SEND_MAX_NOTES == 200
@@ -215,7 +219,8 @@ def test_the_tray_literals_and_bodies():
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
-        "stale_passage", "no_writer", "harness_not_supported", "input_not_clear", "not_delivered", "taken_back",
+        "stale_passage", "no_writer", "harness_not_supported", "queue_full", "engine_unavailable", "message_too_long",
+        "no_coordinator", "input_not_clear", "not_delivered", "taken_back",
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
         "removed_by_user", "restarted", "switched_accounts",
         "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
@@ -248,35 +253,36 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayDeliveryResult) == (
         "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed",
     )
-    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held")
+    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held", "started", "already_dispatched")
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
     assert tray_contracts.TRAY_OPEN_STATES == {
         "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
     }
     assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
-        "agent_name", "asked_since_prompt", "delivered", "harness", "inline", "parts", "reason", "recent_prompts",
+        "agent_name", "anton_attempt_id", "asked_since_prompt", "conversation_id", "delivered", "harness", "inline", "parts", "project_id",
+        "reason", "recent_prompts",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
     assert sorted(tray_contracts.TrayDelivery.model_fields) == [
-        "after_keys", "at", "entered_at", "evidence", "reason", "result", "send_now",
+        "after_keys", "anton_attempt_id", "at", "entered_at", "evidence", "reason", "recipient_session_id", "result", "send_now",
     ]
-    assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "screen", "send_now"]
+    assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "recipient_session_id", "screen", "send_now"]
     assert tray_contracts.TRAY_RELEASE_ATTEMPT_ID_PATTERN == r"^ra_[0-9a-f]{32}$"
     assert sorted(tray_contracts.TrayNotesEdit.model_fields) == ["notes"]
     assert sorted(tray_contracts.TrayNoteEdit.model_fields) == ["note", "note_id"]
     assert sorted(tray_contracts.TraySendRowNote.model_fields) == ["anchor", "line", "note", "note_id"]
-    assert sorted(tray_contracts.TraySendRequest.model_fields) == ["notes", "page_id", "screen", "to"]
+    assert sorted(tray_contracts.TraySendRequest.model_fields) == ["intent", "notes", "page_id", "screen", "summary", "to"]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
-    assert sorted(tray_contracts.TrayNoteList.model_fields) == ["notes", "returned", "writer"]
-    assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id"]
+    assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
+    assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id", "state"]
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "note_count", "reason", "returned_at", "send_id"]
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
-        "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
+        "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
         "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "sent_message",
-        "sent_notes", "session_id", "state", "updated_at", "work_item_id",
+        "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):

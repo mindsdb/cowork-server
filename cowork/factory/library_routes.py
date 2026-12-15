@@ -47,6 +47,8 @@ from cowork.factory.library_contracts import (
 from cowork.factory.library_files import PAGE_IMAGE_HEADERS, PastedImage, read_page_image, store_pasted_image
 from cowork.factory.library_intake import attachment_available, create_attachment_page, create_source_page
 from cowork.factory.library_watcher import WatcherStopStatus, watcher_status
+from cowork.factory.tray import page_writer_context
+from cowork.factory.tray_contracts import TrayWriterContext
 from cowork.services.content_safety import MAX_FILE_BYTES, ContentSafetySettings, check_file_bytes
 
 router = APIRouter(prefix="/library/pages")
@@ -58,6 +60,7 @@ class PageList(BaseModel):
 
 
 class WindowPageDetail(PageDetail):
+    writer_context: TrayWriterContext | None = None
     watcher_stopped: WatcherStopStatus | None = None
 
 
@@ -184,7 +187,8 @@ def read_library_page(page_id: str) -> WindowPageDetail:
     with _page_or_404():
         page = get_page(db_uri=db_uri, owner_user_id=owner, page_id=page_id)
     stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id)
-    return WindowPageDetail(**page.model_dump(), watcher_stopped=stopped)
+    context = page_writer_context(db_uri=db_uri, owner=owner, page_id=page.page_id) if page.writer_session_id else None
+    return WindowPageDetail(**page.model_dump(), watcher_stopped=stopped, writer_context=context)
 
 
 @router.get("/{page_id}/versions/{version}", response_model=PageVersionDetail)

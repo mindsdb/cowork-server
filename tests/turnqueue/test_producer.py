@@ -3364,6 +3364,32 @@ async def test_the_job_carries_the_organizations_jev_opt_out(monkeypatch, enable
     assert json.loads(fake.added[0][1]["payload"])["params"]["jev_decisions"] is enabled
 
 
+@pytest.mark.parametrize("on", [True, False])
+async def test_the_job_carries_the_multi_file_switch(monkeypatch, on):
+    """COWORK_MULTI_FILE_ARTIFACTS (ENG-5509) reaches the pod's anton with the
+    turn: sent only while on, so an older controller or pod sees nothing new."""
+    from cowork.common.settings import user_settings
+    from cowork.common.settings.app_settings import get_app_settings
+
+    monkeypatch.setattr(
+        user_settings, "get_user_settings",
+        lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m", hub_workspace_id=""),
+    )
+    monkeypatch.setenv("COWORK_MULTI_FILE_ARTIFACTS", "true" if on else "false")
+    get_app_settings.cache_clear()
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    try:
+        await _drain(prod.stream_remote_replies(
+            conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m", zdr=ZdrState.OFF))
+    finally:
+        get_app_settings.cache_clear()
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("multi_file_artifacts") is (True if on else None)
+
+
 @pytest.mark.parametrize(("handed", "read", "sent"), [
     (ZdrState.ON, None, False),
     (ZdrState.OFF, None, True),

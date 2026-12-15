@@ -408,6 +408,11 @@ class EngineEventAdapter:
                                                      project_id=owner.project_id, work_item_id=owner.work_item_id)
                         if event.kind in {"turn.ended", "failed"}:
                             released.extend(withdraw_for_session_event(session=db, event=event))
+                if "factory_tray_instruction" in raw.data:
+                    from cowork.factory.tray_native import read_engine_receipt
+
+                    read_engine_receipt(db=db, launch=owner, raw=raw)
+                    published = True
                 cursor.last_seq = raw.seq
                 cursor.last_at = raw.timestamp
             cursor.last_seq = max(cursor.last_seq, through)
